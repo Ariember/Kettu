@@ -13,6 +13,7 @@ import type { PairedDevice } from '@shared/remote/device'
 import {
   encodeInboxControlFrame,
   INBOX_MAX_CONTROL_FRAME_BYTES,
+  INBOX_SEND_TIMEOUT_MS,
   parseInboxCompleteReply,
   parseInboxOffer,
   parseInboxOfferReply,
@@ -47,7 +48,6 @@ import {
 
 const SEND_CHUNK_BYTES = TRANSFER_CHUNK_BYTES
 const MAX_SEND_CHUNK_BYTES = 1024 * 1024
-const DEFAULT_CONFIRM_TIMEOUT_MS = 60_000
 const DEFAULT_MAX_CONCURRENT_PER_DEVICE = 8
 const MAX_RECENT_INBOX_ITEMS = 10
 
@@ -86,9 +86,12 @@ export interface HostInboxServiceOptions {
   defaultInboxDir?: () => string
   /** Injectable free-disk-space probe in bytes; defaults to `fs.promises.statfs`. */
   checkDiskFreeBytes?: (dirPath: string) => Promise<number>
-  /** Explicit host confirmation hook when `config.requireConfirm === true`; fail-closed if unset. */
-  requestConfirmation?: (offer: InboxOffer, device: PairedDevice) => Promise<boolean>
-  /** Confirmation timeout in milliseconds (default 60 s); timeout declines the transfer. */
+  /**
+   * Explicit host confirmation hook when `config.requireConfirm === true`; fail-closed if unset.
+   * `signal` aborts once the answer no longer matters: the sender cancelled, or time ran out.
+   */
+  requestConfirmation?: RequestInboxConfirmation
+  /** Confirmation timeout in milliseconds (defaults to sender timeout); timeout declines the transfer. */
   confirmTimeoutMs?: number
   /** Maximum concurrent inbox transfers per paired device (default 8). */
   maxConcurrentPerDevice?: number
@@ -161,6 +164,45 @@ async function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number, fallba
   }
 }
 
+export type RequestInboxConfirmation = (
+  offer: InboxOffer,
+  device: PairedDevice,
+  signal: AbortSignal,
+) => Promise<boolean>
+
+/**
+ * Asks the user of this computer about `offer`. No answer in time or a failed question declines it,
+ * and a sender that cancels withdraws the question.
+ */
+export async function askToReceive(
+  requestConfirmation: RequestInboxConfirmation,
+  offer: InboxOffer,
+  device: PairedDevice,
+  stream: MuxStream,
+  timeoutMs: number,
+): Promise<'accepted' | 'declined' | 'cancelled'> {
+  // The sender may already have cancelled: do not ask about it.
+  if (stream.closed) return 'cancelled'
+  const asking = new AbortController()
+  let confirmed: boolean
+  try {
+    confirmed = await waitWithTimeout(
+      Promise.race([
+        requestConfirmation(offer, device, asking.signal),
+        stream.done.then(() => false),
+      ]),
+      timeoutMs,
+      false,
+    )
+  } catch {
+    confirmed = false
+  } finally {
+    asking.abort()
+  }
+  if (stream.closed) return 'cancelled'
+  return confirmed ? 'accepted' : 'declined'
+}
+
 /**
  * Host streaming file inbox service mounted on `DataLaneRouter` under `core:inbox`.
  */
@@ -176,7 +218,7 @@ export class HostInboxService {
   constructor(private readonly options: HostInboxServiceOptions) {
     this.defaultInboxDir = options.defaultInboxDir ?? defaultInboxDirFn
     this.checkDiskFreeBytes = options.checkDiskFreeBytes ?? defaultCheckDiskFreeBytes
-    this.confirmTimeoutMs = options.confirmTimeoutMs ?? DEFAULT_CONFIRM_TIMEOUT_MS
+    this.confirmTimeoutMs = options.confirmTimeoutMs ?? INBOX_SEND_TIMEOUT_MS
     this.maxConcurrentPerDevice =
       options.maxConcurrentPerDevice ?? DEFAULT_MAX_CONCURRENT_PER_DEVICE
   }
@@ -339,17 +381,16 @@ export class HostInboxService {
           })
           return
         }
-        let confirmed: boolean
-        try {
-          confirmed = await waitWithTimeout(
-            this.options.requestConfirmation(offer, request.device),
-            this.confirmTimeoutMs,
-            false,
-          )
-        } catch {
-          confirmed = false
-        }
-        if (!confirmed) {
+        const answer = await askToReceive(
+          this.options.requestConfirmation,
+          offer,
+          request.device,
+          stream,
+          this.confirmTimeoutMs,
+        )
+        // A cancelled transfer frees its lock and slot now, even if the approval came with it.
+        if (answer === 'cancelled') return
+        if (answer === 'declined') {
           await this.replyAndEnd(stream, {
             ok: false,
             error: 'declined',

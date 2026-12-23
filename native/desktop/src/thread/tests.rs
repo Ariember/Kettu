@@ -7,7 +7,8 @@ use crate::{Message, settings::Settings, ui::Theme};
 use super::{
     CopiedTarget, ThreadState, ToolRowPlan, anchor_list_before_collapse, assistant_closes_turn,
     cards::{
-        ToolStatus, inspect_tool, selection_pill_origin, summarize_tool_group, tool_has_real_body,
+        ToolStatus, described_tool, inspect_tool, selection_pill_origin, summarize_tool_group,
+        tool_has_expandable_body, tool_has_real_body, tool_selectable_texts,
     },
     markdown::{CachedMarkdown, MdBlockKind, build_code_block_data, code_block_is_folded},
     quote::{QuoteDraftResult, format_quote_block, merge_quote_into_draft, normalize_quote_text},
@@ -787,6 +788,19 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
                 actions: vec![],
                 unsupported: None,
                 genui: None,
+                decision_versions: Vec::new(),
+                ssh_access: None,
+                ssh_exec: None,
+                bot_target: None,
+                bot_channel_reply: None,
+                bot_delivery: None,
+                bot_handoff_result: None,
+                bot_links: Vec::new(),
+                work_options: Vec::new(),
+                work_questions: Vec::new(),
+                work_elicitation: None,
+                file_access: None,
+                market_publish: None,
             }),
         })),
         expanded: false,
@@ -1261,4 +1275,156 @@ fn reply_command_language_and_transcript_extraction_match_platform_rules() {
         extract_reply_command_from_markdown(unclosed, 0, false),
         None
     );
+}
+
+#[test]
+fn hook_failure_rows_summarize_bilingually_expand_raw_details_and_collect_selectable_segments() {
+    let en = test_theme();
+    let zh = Theme { zh: true, ..en };
+
+    let ps = r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\alice\.claude\hooks\guard-workflow.ps1""#;
+    let title = format!("Hook failed (PreToolUse: Bash): {ps}");
+    let body = "Hook: PreToolUse (Bash)\nExit code: 1\n\nstderr:\n```\nExecutionPolicy blocked script\n```";
+    let info = Arc::new(crate::session::ToolInfo {
+        kind: "other".into(),
+        status: "failed".into(),
+        path: None,
+        changes: vec![],
+        review: None,
+    });
+
+    // Structured ToolInfo path (live Claude Code / ACP hook failures).
+    let en_meta = described_tool(&title, body, &info, en);
+    assert!(en_meta.is_hook_failure);
+    assert_eq!(en_meta.status, ToolStatus::Failed);
+    assert!(en_meta.has_real_body);
+    assert_eq!(en_meta.verb.as_ref(), "Hook failed");
+    assert_eq!(
+        en_meta.target.as_deref(),
+        Some(
+            "PreToolUse hook (Bash) · powershell.exe · guard-workflow.ps1 · exit 1 · ExecutionPolicy blocked script"
+        )
+    );
+
+    let zh_meta = described_tool(&title, body, &info, zh);
+    assert_eq!(zh_meta.verb.as_ref(), "Hook 失败");
+    assert_eq!(
+        zh_meta.target.as_deref(),
+        Some(
+            "PreToolUse Hook（Bash） · powershell.exe · guard-workflow.ps1 · exit 1 · ExecutionPolicy blocked script"
+        )
+    );
+
+    // Even if an agent classifies a hook failure as `execute`, it still renders as a hook failure.
+    let exec_info = Arc::new(crate::session::ToolInfo {
+        kind: "execute".into(),
+        status: "failed".into(),
+        path: None,
+        changes: vec![],
+        review: None,
+    });
+    let exec_meta = described_tool(&title, "Failed", &exec_info, en);
+    assert!(exec_meta.is_hook_failure);
+    assert!(exec_meta.has_real_body);
+    assert_eq!(exec_meta.verb.as_ref(), "Hook failed");
+    assert_eq!(
+        exec_meta.target.as_deref(),
+        Some("PreToolUse hook (Bash) · powershell.exe · guard-workflow.ps1")
+    );
+
+    // Unstructured fallback (`info: None`) also recognizes hook failure and keeps sentinel body expandable.
+    let bare_meta = inspect_tool(&title, "Failed", false, zh);
+    assert!(bare_meta.is_hook_failure);
+    assert_eq!(bare_meta.status, ToolStatus::Failed);
+    assert!(bare_meta.has_real_body);
+    assert_eq!(bare_meta.verb.as_ref(), "Hook 失败");
+
+    // Empty/"Failed" hook failures & long failed non-hook titles are expandable under AutoExpandTools::Failed.
+    let long_failed =
+        "Failed to invoke external hook runner with powershell.exe -NoProfile -NonInteractive";
+    let mut settings = Settings::default();
+    settings.auto_expand_tools_mode = 1;
+    settings.auto_expand_depth = 1;
+    let thread = ThreadState::default();
+    let messages = vec![
+        Message::User("Run build".into()),
+        Message::Tool {
+            title: title.clone(),
+            body: "Failed".into(),
+            info: Some(Arc::clone(&info)),
+            expanded: false,
+        },
+        Message::Tool {
+            title: long_failed.into(),
+            body: "Failed".into(),
+            info: Some(Arc::clone(&info)),
+            expanded: false,
+        },
+        Message::Tool {
+            title: title.clone(),
+            body: body.into(),
+            info: Some(Arc::clone(&info)),
+            expanded: false,
+        },
+        Message::Tool {
+            title: "Bash".into(),
+            body: "Failed".into(),
+            info: Some(Arc::clone(&info)),
+            expanded: false,
+        },
+    ];
+    assert!(tool_has_expandable_body(
+        &title,
+        "Failed",
+        Some(&info),
+        false
+    ));
+    assert!(thread.effective_tool_expanded(0, 1, &messages, false, &settings));
+    assert!(thread.effective_tool_expanded(0, 2, &messages, false, &settings));
+    assert!(thread.effective_tool_expanded(0, 3, &messages, false, &settings));
+    assert!(!thread.effective_tool_expanded(0, 4, &messages, false, &settings));
+
+    // Selectable segments match the rendered Command + Result sections for copy/drag-selection.
+    let segs_cmd_only = tool_selectable_texts(&title, "Failed", Some(&info), false);
+    assert_eq!(segs_cmd_only.len(), 1);
+    assert_eq!(segs_cmd_only[0].as_ref(), ps);
+
+    let segs_both = tool_selectable_texts(&title, body, Some(&info), false);
+    assert_eq!(segs_both.len(), 2);
+    assert_eq!(segs_both[0].as_ref(), ps);
+    assert_eq!(segs_both[1].as_ref(), body);
+
+    let segs_long_title = tool_selectable_texts(long_failed, "Failed", Some(&info), false);
+    assert_eq!(segs_long_title.len(), 1);
+    assert_eq!(segs_long_title[0].as_ref(), long_failed);
+
+    let collected = thread.collect_range_segments(0, &messages, false, &settings, 1..=3);
+    assert!(collected.iter().any(|s| s.node
+        == SelectableId {
+            msg_ix: 1,
+            seg_ix: 0
+        }
+        && s.raw_text.as_ref() == ps));
+    assert!(collected.iter().any(|s| s.node
+        == SelectableId {
+            msg_ix: 2,
+            seg_ix: 0
+        }
+        && s.raw_text.as_ref() == long_failed));
+    assert!(collected.iter().any(|s| s.node
+        == SelectableId {
+            msg_ix: 3,
+            seg_ix: 0
+        }
+        && s.raw_text.as_ref() == ps));
+    assert!(collected.iter().any(|s| s.node
+        == SelectableId {
+            msg_ix: 3,
+            seg_ix: 1
+        }
+        && s.raw_text.as_ref() == body));
+
+    // Tool group summary accurately counts failed hooks.
+    let group = summarize_tool_group(&messages, 1, 3, en);
+    assert_eq!(group.failed_count, 3);
 }

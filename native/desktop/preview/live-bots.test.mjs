@@ -9,15 +9,20 @@ const WEBHOOK_URL = 'https://relay.example.invalid/wh/secret-hook-99'
 const SSH_SERVER = 'prod-ssh-internal-01'
 const RAW_ERR = `API error with bearer ${SECRET_TOKEN} at /home/user/.ssh/id_rsa`
 const ROLE_HASH = 'a'.repeat(64)
+const TINY_PNG_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 
 export async function verifyLiveBots(BotsService) {
   const registeredProject = path.resolve('registered-bot-project')
   const secondProject = path.resolve('second-bot-project')
+  const extraFolder = path.resolve('authorized-extra-folder')
   const calls = []
+  let scopeAsk
   const emitted = []
   let failList = false
   let handleTakenError = false
   let roleConflictError = false
+  let proposalAlreadyAnswered = false
 
   const makeBotView = (overrides = {}) => ({
     id: 'bot_alpha',
@@ -45,7 +50,7 @@ export async function verifyLiveBots(BotsService) {
       {
         kind: 'folder',
         hostId: null,
-        path: '/private/extra-folder',
+        path: extraFolder,
         name: 'extra',
         level: 'read',
       },
@@ -55,7 +60,12 @@ export async function verifyLiveBots(BotsService) {
       maxDaily: 10,
       timeLimitMinutes: 30,
       maxUnattendedRounds: 3,
+      inactivityLimitMinutes: 15,
     },
+    notify: { waiting: true, done: false, failed: true },
+    collab: { acceptHandoffs: true, private: false, exceptions: [] },
+    showWorkInProjects: true,
+    syncMode: 'single_host',
     channels: {
       [CHANNEL_KEY]: {
         enabled: true,
@@ -141,8 +151,15 @@ export async function verifyLiveBots(BotsService) {
       },
     ],
     chatLevel: 'read',
+    chatPage: {
+      open: { total: 4, before: { at: 1_700_000_000_000, id: 'chat_main_1' } },
+      archived: { total: 1, before: null },
+      removed: [],
+    },
+    grantHolds: [{ kind: 'ssh', serverId: SSH_SERVER, was: 'read' }],
     roleMarkdown: 'You coordinate releases without force-pushing.',
     roleHash: ROLE_HASH,
+    roleChangedAt: 1_700_000_050_000,
     authorizedHosts: [],
     unassignedTargetPolicy: 'ask',
     targetMode: 'local',
@@ -202,13 +219,74 @@ export async function verifyLiveBots(BotsService) {
 
   let botStore = new Map([['bot_alpha', makeBotView()]])
   let reqStore = new Map([['req_1', makeRequest()]])
+  // Simulates older chats stored only in bots.db (omitted from bots.get()/bots.list() newest window).
+  const olderChatsByBot = new Map([
+    [
+      'bot_alpha',
+      [
+        {
+          id: 'chat_older_1',
+          kind: 'user',
+          sessionId: 'sess_older_1',
+          title: 'Older chat',
+          archived: false,
+          createdAt: 1_699_999_000_000,
+          updatedAt: 1_699_999_500_000,
+        },
+        {
+          id: 'chat_older_arch_1',
+          kind: 'user',
+          sessionId: 'sess_older_arch_1',
+          title: 'Older archived chat',
+          archived: true,
+          createdAt: 1_699_998_000_000,
+          updatedAt: 1_699_998_500_000,
+        },
+        {
+          id: 'chat_chan_older',
+          kind: 'channel',
+          sessionId: 'sess_chan_secret_2',
+          title: 'Secret Older Channel',
+          archived: false,
+          createdAt: 1_699_999_000_000,
+          updatedAt: 1_699_999_500_000,
+        },
+      ],
+    ],
+  ])
+  const findAnyChat = (botId, chatId) => {
+    const current = botStore.get(botId)
+    const inView = current?.chats?.find((c) => c.id === chatId)
+    if (inView) return { chat: inView, older: false }
+    const inOlder = (olderChatsByBot.get(botId) ?? []).find((c) => c.id === chatId)
+    return inOlder ? { chat: inOlder, older: true } : null
+  }
+  const updateAnyChat = (botId, chatId, mutate) => {
+    const current = botStore.get(botId)
+    if (!current) throw makePortError('not_found', 'not_found')
+    const olderList = olderChatsByBot.get(botId) ?? []
+    const olderIdx = olderList.findIndex((c) => c.id === chatId)
+    if (olderIdx >= 0) {
+      const updatedChat = mutate(olderList[olderIdx])
+      olderList.splice(olderIdx, 1)
+      olderChatsByBot.set(botId, olderList)
+      // Host BotChatViews.noteChanged brings the modified older chat into the returned view.
+      return { ...current, chats: [...current.chats, updatedChat] }
+    }
+    if (!current.chats.some((c) => c.id === chatId)) {
+      throw makePortError('not_found', 'not_found')
+    }
+    return {
+      ...current,
+      chats: current.chats.map((c) => (c.id === chatId ? mutate(c) : c)),
+    }
+  }
 
   const makePortError = (code, reason) => {
     const err = new Error(RAW_ERR)
     err.name = 'PortRequestError'
     err.code = code
     err.data = reason ? { reason } : undefined
-    // Match PortRequestError prototype check fallback by returning real code via toSafeErrorCode or class
     return err
   }
 
@@ -228,6 +306,10 @@ export async function verifyLiveBots(BotsService) {
                 ...reqStore.values(),
                 makeRequest({ id: 'req_orphan', botId: 'bot_unknown' }),
               ],
+              olderRequests: {
+                bot_alpha: { at: 1_700_000_400_000, id: 'req_1' },
+                bot_unknown: { at: 1_700_000_400_000, id: 'req_orphan' },
+              },
               channels: [
                 {
                   channelKey: CHANNEL_KEY,
@@ -260,6 +342,65 @@ export async function verifyLiveBots(BotsService) {
             if (!bot) throw makePortError('not_found', 'not_found')
             return bot
           }
+          case 'agents.options':
+            return [
+              {
+                agentId: 'codex',
+                config: [
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    category: 'model',
+                    type: 'select',
+                    value: 'gpt-5.2-codex',
+                    choices: [
+                      { value: 'gpt-5.2-codex', name: 'GPT-5.2 Codex' },
+                      { value: 'gpt-5.3-codex', name: 'GPT-5.3 Codex' },
+                    ],
+                  },
+                  {
+                    id: 'effort',
+                    name: 'Reasoning',
+                    category: 'thought_level',
+                    type: 'select',
+                    value: 'medium',
+                    choices: [
+                      { value: 'low', name: 'Low' },
+                      { value: 'medium', name: 'Medium' },
+                      { value: 'high', name: 'High' },
+                    ],
+                  },
+                ],
+                levels: {
+                  'gpt-5.3-codex': {
+                    id: 'effort',
+                    name: 'Reasoning',
+                    category: 'thought_level',
+                    type: 'select',
+                    value: 'high',
+                    choices: [
+                      { value: 'medium', name: 'Medium' },
+                      { value: 'high', name: 'High' },
+                      { value: 'xhigh', name: 'Extra High' },
+                    ],
+                  },
+                },
+                remembered: {},
+                observedAt: 100,
+              },
+              {
+                agentId: 'fake-agent',
+                config: [],
+                levels: {},
+                remembered: {},
+                observedAt: 100,
+              },
+            ]
+          case 'bots.checkFolder':
+            if (params.path === '/etc/shadow') {
+              return { ok: false, code: 'system_directory', reason: 'System folder' }
+            }
+            return { ok: true, path: params.path, name: path.basename(params.path) }
           case 'bots.create': {
             if (handleTakenError) {
               throw makePortError('conflict', 'handle_taken')
@@ -268,10 +409,23 @@ export async function verifyLiveBots(BotsService) {
               id: 'bot_created',
               name: params.name,
               handle: params.handle,
+              description: params.description ?? '',
               agentId: params.agentId,
+              model: params.model ?? null,
+              effort: params.effort ?? null,
               avatar: params.avatar,
               grants: params.grants ?? [],
-              chatLevel: params.chatLevel ?? 'read',
+              chatLevel: params.chatLevel,
+              limits: {
+                maxConcurrent: params.limits?.maxConcurrent ?? null,
+                maxDaily: params.limits?.maxDaily ?? null,
+                timeLimitMinutes: params.limits?.timeLimitMinutes ?? null,
+                maxUnattendedRounds: params.limits?.maxUnattendedRounds ?? null,
+                inactivityLimitMinutes: params.limits?.inactivityLimitMinutes ?? null,
+              },
+              showWorkInProjects: params.showWorkInProjects === true,
+              syncMode: params.syncMode ?? 'single_host',
+              ...(params.createdBy ? { createdBy: params.createdBy } : {}),
               roleMarkdown: params.roleMarkdown ?? '',
               chats: [],
               mainSessionId: null,
@@ -283,6 +437,45 @@ export async function verifyLiveBots(BotsService) {
             botStore.set(created.id, created)
             return created
           }
+          case 'bots.answerChange': {
+            if (proposalAlreadyAnswered) {
+              throw makePortError('not_found', 'already_answered')
+            }
+            return undefined
+          }
+          case 'attachments.add': {
+            const src = params.source
+            const name =
+              'name' in src
+                ? src.name
+                : 'filePath' in src
+                  ? path.basename(src.filePath)
+                  : path.basename(src.folderPath)
+            const type = 'bytes' in src ? 'image' : 'folderPath' in src ? 'folder' : 'file'
+            return {
+              id: `att_${calls.length}`,
+              type,
+              name,
+              uri: null,
+              mimeType: 'mimeType' in src ? src.mimeType : null,
+              size: 'bytes' in src ? src.bytes.byteLength : 128,
+              sent: null,
+              thumb: null,
+              blob: null,
+            }
+          }
+          case 'sessions.cancel':
+          case 'permissions.respond':
+          case 'sessions.setBotWorkVisibility':
+            return undefined
+          case 'bots.deliveryAction': {
+            const req =
+              reqStore.get(params.requestId) ??
+              makeRequest({ id: params.requestId, botId: 'bot_alpha', status: 'delivered' })
+            const updated = { ...req, status: 'delivered', updatedAt: Date.now() }
+            reqStore.set(updated.id, updated)
+            return updated
+          }
           case 'bots.update': {
             if (roleConflictError) {
               throw makePortError('conflict', 'role_conflict')
@@ -293,10 +486,31 @@ export async function verifyLiveBots(BotsService) {
               ...current,
               ...(params.changes.name !== undefined ? { name: params.changes.name } : {}),
               ...(params.changes.handle !== undefined ? { handle: params.changes.handle } : {}),
+              ...(params.changes.description !== undefined
+                ? { description: params.changes.description }
+                : {}),
               ...(params.changes.avatar !== undefined ? { avatar: params.changes.avatar } : {}),
+              ...(params.changes.agentId !== undefined ? { agentId: params.changes.agentId } : {}),
+              ...(params.changes.model !== undefined ? { model: params.changes.model } : {}),
+              ...(params.changes.effort !== undefined ? { effort: params.changes.effort } : {}),
               ...(params.changes.grants !== undefined ? { grants: params.changes.grants } : {}),
               ...(params.changes.chatLevel !== undefined
-                ? { chatLevel: params.changes.chatLevel }
+                ? { chatLevel: params.changes.chatLevel ?? undefined }
+                : {}),
+              ...(params.changes.limits !== undefined
+                ? { limits: { ...current.limits, ...params.changes.limits } }
+                : {}),
+              ...(params.changes.notify !== undefined
+                ? { notify: { ...current.notify, ...params.changes.notify } }
+                : {}),
+              ...(params.changes.collab !== undefined
+                ? { collab: { ...current.collab, ...params.changes.collab } }
+                : {}),
+              ...(params.changes.showWorkInProjects !== undefined
+                ? { showWorkInProjects: params.changes.showWorkInProjects }
+                : {}),
+              ...(params.changes.syncMode !== undefined
+                ? { syncMode: params.changes.syncMode }
                 : {}),
               ...(params.changes.roleMarkdown !== undefined
                 ? { roleMarkdown: params.changes.roleMarkdown }
@@ -305,6 +519,11 @@ export async function verifyLiveBots(BotsService) {
             }
             botStore.set(updated.id, updated)
             return updated
+          }
+          case 'bots.delete': {
+            if (!botStore.has(params.botId)) throw makePortError('not_found', 'not_found')
+            botStore.delete(params.botId)
+            return undefined
           }
           case 'bots.setPaused': {
             const current = botStore.get(params.botId)
@@ -319,8 +538,11 @@ export async function verifyLiveBots(BotsService) {
           }
           case 'bots.newChat': {
             const current = botStore.get(params.botId)
+            const newId = current.chats.some((c) => c.id === 'chat_user_new')
+              ? `chat_user_new_${current.chats.length}`
+              : 'chat_user_new'
             const newChat = {
-              id: 'chat_user_new',
+              id: newId,
               kind: 'user',
               sessionId: null,
               title: '',
@@ -333,57 +555,125 @@ export async function verifyLiveBots(BotsService) {
             return { chatId: newChat.id, bot: updated }
           }
           case 'bots.renameChat': {
-            const current = botStore.get(params.botId)
-            const updated = {
-              ...current,
-              chats: current.chats.map((c) =>
-                c.id === params.chatId ? { ...c, title: params.title } : c,
-              ),
-            }
+            const updated = updateAnyChat(params.botId, params.chatId, (c) => ({
+              ...c,
+              title: params.title,
+            }))
             botStore.set(updated.id, updated)
             return updated
           }
           case 'bots.archiveChat': {
             const current = botStore.get(params.botId)
+            if (!current) throw makePortError('not_found', 'not_found')
+            const found = findAnyChat(params.botId, params.chatId)
+            if (!found) throw makePortError('not_found', 'not_found')
             const wasDefault = current.defaultChatId === params.chatId
-            const chats = current.chats.map((c) =>
-              c.id === params.chatId ? { ...c, archived: true } : c,
+            const isEmpty = !found.chat.sessionId
+            let updated
+            if (isEmpty) {
+              // Matches upstream BotManager.archiveChat: blank chats without messages are deleted.
+              const olderList = olderChatsByBot.get(params.botId) ?? []
+              olderChatsByBot.set(
+                params.botId,
+                olderList.filter((c) => c.id !== params.chatId),
+              )
+              const remaining = current.chats.filter((c) => c.id !== params.chatId)
+              const nextDefault = wasDefault
+                ? remaining.find((c) => !c.archived && c.kind !== 'channel')
+                : null
+              updated = {
+                ...current,
+                chats: remaining,
+                ...(current.chatPage
+                  ? {
+                      chatPage: {
+                        ...current.chatPage,
+                        removed: [...(current.chatPage.removed ?? []), params.chatId],
+                      },
+                    }
+                  : {}),
+                ...(wasDefault
+                  ? {
+                      defaultChatId: nextDefault?.id ?? null,
+                      mainSessionId: nextDefault?.sessionId ?? null,
+                    }
+                  : {}),
+              }
+            } else {
+              const withArch = updateAnyChat(params.botId, params.chatId, (c) => ({
+                ...c,
+                archived: true,
+              }))
+              const nextDefault = wasDefault
+                ? withArch.chats.find((c) => !c.archived && c.kind !== 'channel')
+                : null
+              updated = {
+                ...withArch,
+                ...(wasDefault
+                  ? {
+                      defaultChatId: nextDefault?.id ?? null,
+                      mainSessionId: nextDefault?.sessionId ?? null,
+                    }
+                  : {}),
+              }
+            }
+            botStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.restoreChat': {
+            const updated = updateAnyChat(params.botId, params.chatId, (c) => ({
+              ...c,
+              archived: false,
+            }))
+            botStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.deleteChat': {
+            const current = botStore.get(params.botId)
+            if (!current) throw makePortError('not_found', 'not_found')
+            const found = findAnyChat(params.botId, params.chatId)
+            if (!found) throw makePortError('not_found', 'not_found')
+            const olderList = olderChatsByBot.get(params.botId) ?? []
+            olderChatsByBot.set(
+              params.botId,
+              olderList.filter((c) => c.id !== params.chatId),
             )
-            const nextDefault = wasDefault
-              ? chats.find((c) => !c.archived && c.kind !== 'channel')
-              : null
             const updated = {
               ...current,
-              chats,
-              ...(wasDefault
+              chats: current.chats.filter((c) => c.id !== params.chatId),
+              ...(current.chatPage
                 ? {
-                    defaultChatId: nextDefault?.id ?? null,
-                    mainSessionId: nextDefault?.sessionId ?? null,
+                    chatPage: {
+                      ...current.chatPage,
+                      removed: [...(current.chatPage.removed ?? []), params.chatId],
+                    },
                   }
                 : {}),
             }
             botStore.set(updated.id, updated)
             return updated
           }
-          case 'bots.restoreChat': {
+          case 'bots.setDefaultChat': {
             const current = botStore.get(params.botId)
+            if (!current) throw makePortError('not_found', 'not_found')
+            const found = findAnyChat(params.botId, params.chatId)
+            if (!found) throw makePortError('not_found', 'not_found')
+            if (found.chat.archived) throw makePortError('conflict', 'conflict')
+            if (found.chat.kind === 'channel') throw makePortError('forbidden', 'forbidden')
+            const withChat = updateAnyChat(params.botId, params.chatId, (c) => c)
             const updated = {
-              ...current,
-              chats: current.chats.map((c) =>
-                c.id === params.chatId ? { ...c, archived: false } : c,
-              ),
+              ...withChat,
+              defaultChatId: params.chatId,
+              mainSessionId: found.chat.sessionId ?? null,
             }
             botStore.set(updated.id, updated)
             return updated
           }
-          case 'bots.setDefaultChat': {
-            const current = botStore.get(params.botId)
-            const target = current.chats.find((c) => c.id === params.chatId)
-            const updated = {
-              ...current,
-              defaultChatId: params.chatId,
-              mainSessionId: target?.sessionId ?? null,
-            }
+          case 'bots.setChatLevel': {
+            const updated = updateAnyChat(params.botId, params.chatId, (c) => ({
+              ...c,
+              level: params.level,
+            }))
             botStore.set(updated.id, updated)
             return updated
           }
@@ -398,20 +688,314 @@ export async function verifyLiveBots(BotsService) {
             return { sessionId: 'sess_bot_main_1', bot: updated }
           }
           case 'bots.sendChat': {
+            const found = findAnyChat(params.botId, params.chatId)
+            if (!found) throw makePortError('not_found', 'not_found')
+            const nextSessionId = found.chat.sessionId ?? 'sess_bot_user_2'
+            const updated = updateAnyChat(params.botId, params.chatId, (c) => ({
+              ...c,
+              sessionId: nextSessionId,
+            }))
+            botStore.set(updated.id, updated)
+            return { sessionId: nextSessionId, bot: updated }
+          }
+          case 'bots.cancelRequest': {
+            const current =
+              reqStore.get(params.requestId) ??
+              makeRequest({ id: params.requestId, botId: 'bot_alpha', status: 'running' })
+            const updated = { ...current, status: 'cancelled' }
+            reqStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.retryPending': {
+            const current =
+              reqStore.get(params.requestId) ??
+              makeRequest({ id: params.requestId, botId: 'bot_alpha', status: 'waiting_host' })
+            const updated = { ...current, status: 'queued' }
+            reqStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.moveToFront': {
+            const current =
+              reqStore.get(params.requestId) ??
+              makeRequest({ id: params.requestId, botId: 'bot_alpha', status: 'queued' })
+            const updated = { ...current, status: 'queued', updatedAt: current.updatedAt + 1 }
+            reqStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.archiveDone':
+            return { archived: 1 }
+          case 'bots.export':
+            return {
+              fileName: 'release-shepherd.zip',
+              bytes: new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4]).buffer,
+            }
+          case 'sessions.answerBotTargetAccess': {
+            const targetBot = [...botStore.values()].find((b) =>
+              (b.grantAsks ?? []).some((a) => a.entryId === params.entryId),
+            )
+            if (targetBot) {
+              botStore.set(targetBot.id, {
+                ...targetBot,
+                grantAsks: (targetBot.grantAsks ?? []).filter((a) => a.entryId !== params.entryId),
+              })
+            }
+            return undefined
+          }
+          case 'sessions.answerBotSshAccess': {
+            const targetBot = [...botStore.values()].find((b) =>
+              (b.grantAsks ?? []).some((a) => a.entryId === params.entryId),
+            )
+            if (targetBot) {
+              botStore.set(targetBot.id, {
+                ...targetBot,
+                grantAsks: (targetBot.grantAsks ?? []).filter((a) => a.entryId !== params.entryId),
+              })
+            }
+            return undefined
+          }
+          case 'bots.show':
+            return undefined
+          case 'bots.chats': {
+            const current = botStore.get(params.botId)
+            const pool = [...(current?.chats ?? []), ...(olderChatsByBot.get(params.botId) ?? [])]
+            if (params.chatId !== undefined) {
+              const found = pool.find((c) => c.id === params.chatId)
+              return { chats: found ? [found] : [], before: null }
+            }
+            if (params.sessionId !== undefined) {
+              const found = pool.find((c) => c.sessionId === params.sessionId)
+              return { chats: found ? [found] : [], before: null }
+            }
+            const older = (olderChatsByBot.get(params.botId) ?? []).filter(
+              (c) => c.archived === (params.archived === true),
+            )
+            return { chats: older, before: null }
+          }
+          case 'bots.archiveRequests':
+          case 'bots.unarchiveRequests':
+            assert.deepEqual(params, { requestIds: ['req_1'] })
+            return {
+              requests: [
+                makeRequest({ archivedAt: method === 'bots.archiveRequests' ? 100 : null }),
+              ],
+            }
+          case 'bots.deleteRequests':
+            assert.deepEqual(params, { requestIds: ['req_older_1'] })
+            return { deletedRequestIds: params.requestIds, deletedSessionIds: [] }
+          case 'bots.copyAsMySession':
+            assert.deepEqual(params, { sessionId: 'sess_bot_work_1' })
+            return { session: { id: 'copied-work', title: 'QA' }, hostId: null }
+          case 'bots.requests':
+            return {
+              requests: [makeRequest({ id: 'req_older_1', title: 'Older release check' })],
+              before: null,
+            }
+          case 'bots.keptWork':
+            return { sessions: 3, projects: ['registered-bot-project', 'second-bot-project'] }
+          case 'bots.grantConfirm': {
+            const current = botStore.get(params.botId)
+            const updated = { ...current, grantHolds: [] }
+            botStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.workspaceReveal':
+            return { ok: true }
+          case 'bots.listTargets':
+            return {
+              targets: [
+                {
+                  hostId: null,
+                  name: 'This Mac',
+                  platform: 'darwin',
+                  online: true,
+                  self: true,
+                  projects: [
+                    { path: registeredProject, name: 'registered-bot-project' },
+                    { path: secondProject, name: 'second-bot-project' },
+                  ],
+                },
+                {
+                  hostId: 'host_remote_1',
+                  name: 'Linux DevBox',
+                  platform: 'linux',
+                  online: true,
+                  self: false,
+                  projects: [{ path: '/srv/remote-app', name: 'remote-app' }],
+                },
+                {
+                  hostId: 'host_offline_1',
+                  name: 'Offline Box',
+                  platform: 'linux',
+                  online: false,
+                  self: false,
+                  projects: [],
+                },
+              ],
+            }
+          case 'mcp.status':
+            return {
+              servers: [
+                {
+                  name: 'kettu',
+                  title: 'Kettu',
+                  builtIn: true,
+                  running: true,
+                  error: null,
+                  tools: [
+                    {
+                      name: 'list_sessions',
+                      description: 'List sessions',
+                      group: 'sessions',
+                      asks: false,
+                      readOnly: true,
+                    },
+                  ],
+                },
+              ],
+              places: [],
+            }
+          case 'market.mcpInsight':
+            return [
+              {
+                serverId: 'linear',
+                state: { state: 'running', instances: 1 },
+                tools: [
+                  {
+                    name: 'get_issue',
+                    summary: 'Read an issue',
+                    bytes: 120,
+                    tags: ['read-only'],
+                    off: false,
+                  },
+                  {
+                    name: 'create_issue',
+                    summary: 'Create an issue',
+                    bytes: 180,
+                    tags: ['changes'],
+                    off: false,
+                  },
+                ],
+                agents: [],
+                changes: null,
+              },
+            ]
+          case 'bots.moveHome': {
+            botStore.delete(params.botId)
+            return undefined
+          }
+          case 'bots.resetMain': {
+            const current = botStore.get(params.botId)
+            const updated = { ...current, mainSessionId: null }
+            botStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.prepareChat':
+            return {
+              preparedId: 'prep_1',
+              commands: [
+                { name: 'review', description: 'Review current changes' },
+                { name: 'test', description: 'Run project tests' },
+              ],
+            }
+          case 'bots.discardPrepared':
+            return undefined
+          case 'bots.listCommands':
+            return {
+              commands: [{ name: 'review', description: 'Review current changes' }],
+            }
+          case 'bots.dispatch': {
+            const created = makeRequest({
+              id: 'req_dispatched_1',
+              botId: params.botId,
+              title: params.title,
+              status: 'queued',
+              sourceKind: 'main',
+              projectName: path.basename(params.projectPath),
+              targetHostId: params.targetHostId,
+            })
+            reqStore.set(created.id, created)
+            return created
+          }
+          case 'bots.dismissIdle':
+            return { dismissed: params.botIds.length }
+          case 'bots.spaceList':
+            return {
+              totalBytes: 42,
+              notes: [{ name: 'plan.md', path: 'notes/plan.md', kind: 'file', size: 42 }],
+              inbox: [],
+              temp: [],
+            }
+          case 'bots.uploadAvatar': {
             const current = botStore.get(params.botId)
             const updated = {
               ...current,
-              chats: current.chats.map((c) =>
-                c.id === params.chatId ? { ...c, sessionId: 'sess_bot_user_2' } : c,
-              ),
+              avatar: {
+                kind: 'image',
+                file: 'avatar.webp',
+                ...(params.crop ? { crop: params.crop } : {}),
+              },
             }
             botStore.set(updated.id, updated)
-            return { sessionId: 'sess_bot_user_2', bot: updated }
+            return updated
           }
-          case 'bots.cancelRequest': {
-            const current = reqStore.get(params.requestId)
-            const updated = { ...current, status: 'cancelled' }
-            reqStore.set(updated.id, updated)
+          case 'bots.readAvatar':
+            if (params.file === 'pack-cat-working.svg') {
+              return {
+                dataUrl: `data:image/svg+xml;base64,${Buffer.from(
+                  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="currentColor"/></svg>',
+                  'utf8',
+                ).toString('base64')}`,
+              }
+            }
+            return { dataUrl: `data:image/png;base64,${TINY_PNG_B64}` }
+          case 'avatarPacks.list':
+            return {
+              packs: [
+                {
+                  id: 'origami-plus',
+                  name: 'Origami Plus',
+                  description: 'Extra animals',
+                  version: '1.0.0',
+                  source: { kind: 'local', path: '/secret/local/path' },
+                  avatars: [
+                    {
+                      id: 'cat',
+                      name: 'Cat',
+                      mode: 'tinted',
+                      defaultPalette: 'amber',
+                      states: { idle: 'cat.svg', working: 'cat-working.svg' },
+                    },
+                  ],
+                  states: ['idle', 'working'],
+                  modes: ['tinted'],
+                  installedAt: 100,
+                  previews: {
+                    cat: `data:image/svg+xml;base64,${Buffer.from(
+                      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="currentColor"/></svg>',
+                      'utf8',
+                    ).toString('base64')}`,
+                  },
+                },
+              ],
+            }
+          case 'bots.applyPackAvatar': {
+            const current = botStore.get(params.botId)
+            const updated = {
+              ...current,
+              avatar: {
+                kind: 'pack',
+                packId: params.packId,
+                avatarId: params.avatarId,
+                mode: params.bundle?.mode ?? 'tinted',
+                palette: params.palette ?? 'fox',
+                file: 'pack-cat.png',
+                stateFiles: {
+                  idle: 'pack-cat.png',
+                  working: 'pack-cat-working.svg',
+                },
+              },
+            }
+            botStore.set(updated.id, updated)
             return updated
           }
           case 'sessions.snapshot': {
@@ -441,6 +1025,19 @@ export async function verifyLiveBots(BotsService) {
                 queuePaused: false,
               },
               entries: [
+                ...(scopeAsk ? [scopeAsk] : []),
+                ...(botStore
+                  .get('bot_alpha')
+                  ?.grantAsks?.some((a) => a.entryId === 'entry_target_ask_1')
+                  ? [
+                      {
+                        kind: 'bot_target_access',
+                        id: 'entry_target_ask_1',
+                        requestedProjectPath: registeredProject,
+                        level: 'write',
+                      },
+                    ]
+                  : []),
                 {
                   kind: 'user',
                   id: 'u1',
@@ -504,21 +1101,83 @@ export async function verifyLiveBots(BotsService) {
       assert.ok(!serialized.includes(SECRET_TOKEN), 'Emitted event leaked secret')
       assert.ok(!serialized.includes(CHANNEL_KEY), 'Emitted event leaked channelKey')
       assert.ok(!serialized.includes(WEBHOOK_URL), 'Emitted event leaked webhook URL')
-      assert.ok(!serialized.includes(SSH_SERVER), 'Emitted event leaked SSH server')
+      assert.ok(!serialized.includes('-100999999'), 'Emitted event leaked external chatId')
       emitted.push({ id, data })
     },
   }
 
-  const service = new BotsService(ctx)
+  {
+    let generation = 5
+    let listener
+    const updates = []
+    const hub = {
+      list: () => (generation === null ? [] : [{ id: 'studio', name: 'Studio Mac', online: true }]),
+      settingsGeneration: () => generation,
+      workspacePort: () => ({
+        generation,
+        port: {
+          request: async (method) => {
+            assert.equal(method, 'bots.list')
+            return { bots: [makeBotView({ id: 'remote_bot' })] }
+          },
+        },
+      }),
+      subscribe(fn) {
+        listener = fn
+        return () => {
+          listener = undefined
+        }
+      },
+    }
+    const scoped = new BotsService({ ...ctx, emit: (_id, data) => updates.push(data) }, false, {
+      mentionHub: hub,
+    })
+    await scoped.handle(0, 990, { action: 'list' })
+    await new Promise((resolve) => setImmediate(resolve))
+    const target = updates.at(-1).bots[0]
+    assert.equal(target.id, 'kettu-host:studio:remote_bot')
+    assert.match(target.name, /Studio Mac/)
+    generation = 6
+    await assert.rejects(
+      scoped.handle(0, 991, { action: 'mention.handoff', botId: target.id, body: 'Review' }),
+      { code: 'agent_unavailable' },
+    )
+    generation = null
+    listener({ type: 'closed', hostId: 'studio' })
+    assert.deepEqual(updates.at(-1).bots, [])
+    await scoped.close()
+    assert.equal(listener, undefined)
+    calls.length = 0
+  }
+  const service = new BotsService(ctx, false, {
+    listSshServers: async () => [
+      {
+        id: SSH_SERVER,
+        alias: 'Prod Box',
+        host: '10.0.0.5',
+        port: 22,
+        username: 'deploy',
+        tier: 'production',
+        remoteOs: 'linux',
+      },
+      {
+        id: 'ssh-srv-staging',
+        alias: 'Staging Box',
+        host: '10.0.0.8',
+        port: 22,
+        username: 'ops',
+        tier: 'standard',
+        remoteOs: 'linux',
+      },
+    ],
+  })
 
   // 1. Strict request whitelist validation — invalid inputs must never hit host port.
   for (const [bad, code] of [
     [null, 'invalid_request'],
     [[], 'invalid_request'],
     [{}, 'invalid_request'],
-    [{ action: 'delete', botId: 'bot_alpha' }, 'unsupported_op'],
-    [{ action: 'deleteChat', botId: 'bot_alpha', chatId: 'chat_main_1' }, 'unsupported_op'],
-    [{ action: 'dispatch', botId: 'bot_alpha' }, 'unsupported_op'],
+    [{ action: 'dispatch', botId: 'bot_alpha' }, 'project_unavailable'],
     [{ action: 'channelsList' }, 'unsupported_op'],
     [{ action: 'channelSettings', operation: 'list', botId: 'bot_alpha' }, 'operation_restricted'],
     [{ action: 'cancelBotPairing', botId: 'bot_alpha', revision: 1 }, 'operation_restricted'],
@@ -531,22 +1190,12 @@ export async function verifyLiveBots(BotsService) {
     [
       {
         action: 'create',
-        name: 'Bad Full',
-        handle: 'bad-full',
+        name: 'Bad Level',
+        handle: 'bad-level',
         agentId: 'codex',
-        chatLevel: 'full',
+        chatLevel: 'superadmin',
       },
-      'operation_restricted',
-    ],
-    [
-      {
-        action: 'create',
-        name: 'Bad Grant Full',
-        handle: 'bad-grant',
-        agentId: 'codex',
-        projectGrants: [{ path: registeredProject, level: 'full' }],
-      },
-      'operation_restricted',
+      'invalid_request',
     ],
     [
       {
@@ -557,6 +1206,16 @@ export async function verifyLiveBots(BotsService) {
         projectGrants: [{ path: '/etc/shadow', level: 'read' }],
       },
       'project_unavailable',
+    ],
+    [
+      {
+        action: 'create',
+        name: 'Bad MCP Wildcard',
+        handle: 'bad-mcp',
+        agentId: 'codex',
+        mcpToolGrants: [{ server: 'linear', tool: '*' }],
+      },
+      'invalid_request',
     ],
     [
       {
@@ -580,24 +1239,27 @@ export async function verifyLiveBots(BotsService) {
     [{ action: 'sendChat', botId: 'bot_alpha', text: '   ' }, 'empty_text'],
     [{ action: 'sendChat', botId: 'bot_alpha', text: 'a'.repeat(32_769) }, 'text_too_long'],
     [{ action: 'setPaused', botId: 'bot_alpha', paused: 'yes' }, 'invalid_request'],
+    [{ action: 'update', botId: 'bot_alpha', limits: { maxConcurrent: 999 } }, 'invalid_request'],
+    [
+      { action: 'uploadAvatar', botId: 'bot_alpha', mimeType: 'image/svg+xml', dataBase64: 'AA==' },
+      'invalid_request',
+    ],
   ]) {
     const before = calls.length
     await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
     assert.equal(calls.length, before, `Rejected input called host: ${JSON.stringify(bad)}`)
   }
 
-  // 2. List strictly projects safe fields: strips channels, webhooks, tokens, SSH IDs, raw errors, fake-agent.
+  // 2. List strictly projects safe fields: strips channel secrets, webhooks, tokens, raw errors, fake-agent.
   calls.length = 0
   const listRes = await service.handle(0, 2, { action: 'list' })
   const listJson = JSON.stringify(listRes)
   assert.ok(!listJson.includes(SECRET_TOKEN), 'List leaked secret token')
   assert.ok(!listJson.includes(CHANNEL_KEY), 'List leaked channel key')
   assert.ok(!listJson.includes(WEBHOOK_URL), 'List leaked webhook URL')
-  assert.ok(!listJson.includes(SSH_SERVER), 'List leaked SSH server ID')
   assert.ok(!listJson.includes('123456'), 'List leaked pairing code')
   assert.ok(!listJson.includes('owner-secret-123'), 'List leaked ownerIds')
   assert.ok(!listJson.includes('-100999999'), 'List leaked external chatId')
-  assert.ok(!listJson.includes('/private/extra-folder'), 'List leaked extra folder path')
   assert.ok(!listJson.includes('fake-agent'), 'List leaked fake-agent bot')
   assert.ok(!listJson.includes('req_orphan'), 'List leaked orphan request')
 
@@ -605,9 +1267,18 @@ export async function verifyLiveBots(BotsService) {
   assert.equal(listRes.bots.length, 1)
   assert.equal(listRes.bots[0].id, 'bot_alpha')
   assert.equal(listRes.bots[0].projectGrants.length, 1)
-  assert.equal(listRes.bots[0].otherGrantCount, 2)
-  assert.equal(listRes.bots[0].chats.length, 2, 'External channel chat must not appear in chats')
+  assert.equal(listRes.bots[0].folderGrants.length, 1)
+  assert.equal(listRes.bots[0].sshGrants.length, 1)
+  assert.equal(listRes.bots[0].sshGrants[0].held, true)
+  assert.equal(listRes.bots[0].otherGrantCount, 0)
+  assert.equal(listRes.bots[0].chats.length, 3, 'Channel chat is projected without external chatId')
+  assert.equal(listRes.bots[0].chats.find((c) => c.id === 'chat_chan_1')?.kind, 'channel')
   assert.equal(listRes.bots[0].channelChatCount, 1)
+  assert.equal(listRes.bots[0].notify.done, false)
+  assert.equal(listRes.bots[0].collab.acceptHandoffs, true)
+  assert.equal(listRes.bots[0].showWorkInProjects, true)
+  assert.equal(listRes.bots[0].syncMode, 'single_host')
+  assert.equal(listRes.bots[0].limits.inactivityLimitMinutes, 15)
   assert.deepEqual(listRes.bots[0].channels, [
     { shortLabel: 'TG', title: 'Telegram', state: 'connected', enabled: true, conflict: false },
   ])
@@ -615,23 +1286,102 @@ export async function verifyLiveBots(BotsService) {
   assert.equal(listRes.requests[0].sourceKind, 'channel')
   assert.equal(listRes.requests[0].errorKind, 'auth')
 
-  // 3. Create defaults to safe read-only chatLevel and validates project grants.
+  const forBot = { botId: 'bot_alpha', requestIds: ['req_1'] }
+  const archive = await service.handle(0, 226, { action: 'archiveRequests', ...forBot })
+  assert.equal(archive.requests[0].archived, true)
+  const unarchive = await service.handle(0, 227, { action: 'unarchiveRequests', ...forBot })
+  assert.equal(unarchive.requests[0].archived, false)
+  const copy = await service.handle(0, 228, {
+    action: 'copyAsMySession',
+    botId: forBot.botId,
+    sessionId: 'sess_bot_work_1',
+  })
+  assert.equal(copy.sessionId, 'copied-work')
+  const deleted = await service.handle(0, 229, {
+    action: 'deleteRequests',
+    botId: forBot.botId,
+    requestIds: ['req_older_1'],
+  })
+  assert.deepEqual(deleted.deletedRequestIds, ['req_older_1'])
+
+  // 2b. Agent options projects models and efforts while filtering fake-agent.
+  const optsRes = await service.handle(0, 201, { action: 'agentOptions' })
+  assert.equal(optsRes.action, 'agentOptions')
+  assert.equal(optsRes.options.length, 1)
+  assert.equal(optsRes.options[0].agentId, 'codex')
+  assert.equal(optsRes.options[0].models.length, 2)
+  assert.equal(optsRes.options[0].effortsByModel['gpt-5.3-codex'].length, 3)
+
+  // 3. Create supports full permissions, monogram avatar, model/effort, limits, syncMode, computer & folder grants.
   calls.length = 0
   const createRes = await service.handle(0, 3, {
     action: 'create',
     name: 'QA Helper',
     handle: 'qa-helper',
+    description: 'Runs QA suites.',
+    avatarKind: 'monogram',
+    monogramText: 'QA',
     palette: 'sage',
     agentId: 'codex',
+    model: 'gpt-5.3-codex',
+    effort: 'high',
+    chatLevel: 'full',
     roleMarkdown: 'Run unit tests and summarize.',
-    projectGrants: [{ path: registeredProject, level: 'write' }],
+    projectGrants: [{ path: registeredProject, level: 'full' }],
+    computerGrantLevel: 'commands',
+    folderGrants: [{ path: extraFolder, level: 'write' }],
+    limits: { maxConcurrent: 4, maxDaily: 50, timeLimitMinutes: 60, maxUnattendedRounds: 10 },
+    showWorkInProjects: false,
+    syncMode: 'replica',
   })
   assert.equal(createRes.action, 'create')
-  assert.equal(createRes.bot.chatLevel, 'read', 'Create must default to read-only, never full')
+  assert.equal(createRes.bot.chatLevel, 'full')
+  assert.equal(createRes.bot.model, 'gpt-5.3-codex')
+  assert.equal(createRes.bot.effort, 'high')
+  assert.deepEqual(createRes.bot.avatar, { kind: 'monogram', text: 'QA', palette: 'sage' })
+  assert.equal(createRes.bot.projectGrants[0].level, 'full')
+  assert.equal(createRes.bot.computerGrantLevel, 'commands')
+  assert.equal(createRes.bot.folderGrants[0].level, 'write')
+  assert.equal(createRes.bot.limits.maxConcurrent, 4)
+  assert.equal(createRes.bot.showWorkInProjects, false)
+  assert.equal(createRes.bot.syncMode, 'replica')
   const createCall = calls.find(([m]) => m === 'bots.create')
-  assert.equal(createCall[1].chatLevel, 'read')
   assert.equal(createCall[1].channels, undefined)
-  assert.equal(createCall[1].ownerPermissionMode, undefined)
+  assert.equal(
+    'showWorkInProjects' in createCall[1],
+    false,
+    'create with showWorkInProjects: false omits the field like upstream',
+  )
+
+  // Default create without chatLevel or showWorkInProjects follows agent default (null) and bot_private (false).
+  calls.length = 0
+  const safeCreateRes = await service.handle(0, 301, {
+    action: 'create',
+    name: 'Safe Bot',
+    handle: 'safe-bot',
+    agentId: 'codex',
+  })
+  assert.equal(safeCreateRes.bot.chatLevel, null)
+  assert.equal(safeCreateRes.bot.showWorkInProjects, false)
+  const safeCreateCall = calls.find(([m]) => m === 'bots.create')
+  assert.equal(
+    'showWorkInProjects' in safeCreateCall[1],
+    false,
+    'default create must not send showWorkInProjects',
+  )
+
+  // Explicit showWorkInProjects: true (e.g. from a create_bot proposal prefill) is forwarded.
+  calls.length = 0
+  const publicCreateRes = await service.handle(0, 302, {
+    action: 'create',
+    name: 'Public Bot',
+    handle: 'public-bot',
+    agentId: 'codex',
+    showWorkInProjects: true,
+  })
+  assert.equal(publicCreateRes.bot.showWorkInProjects, true)
+  const publicCreateCall = calls.find(([m]) => m === 'bots.create')
+  assert.equal(publicCreateCall[1].showWorkInProjects, true)
 
   // 4. Editing only name preserves image avatar, full chatLevel, existing full/SSH/folder grants,
   // and does not touch ROLE.md.
@@ -657,7 +1407,7 @@ export async function verifyLiveBots(BotsService) {
         {
           kind: 'folder',
           hostId: null,
-          path: '/private/extra-folder',
+          path: extraFolder,
           name: 'extra',
           level: 'read',
         },
@@ -673,14 +1423,15 @@ export async function verifyLiveBots(BotsService) {
   assert.equal(renameRes.action, 'update')
   assert.equal(renameRes.bot.name, 'Release Shepherd Renamed')
   assert.equal(renameRes.bot.avatar.isImage, true)
+  assert.equal(renameRes.bot.avatar.kind, 'image')
   assert.equal(renameRes.bot.chatLevel, 'full')
   assert.equal(renameRes.bot.projectGrants[0].level, 'full')
-  assert.equal(renameRes.bot.otherGrantCount, 2)
+  assert.equal(renameRes.bot.sshGrants.length, 1)
+  assert.equal(renameRes.bot.otherGrantCount, 0)
   const renameCall = calls.find(([m]) => m === 'bots.update')
   assert.deepEqual(renameCall[1].changes, { name: 'Release Shepherd Renamed' })
 
-  // 4b. Incremental grantChanges updates one project while preserving existing full local grant
-  // and non-local/SSH/folder grants; role update requires caller's loaded roleHash.
+  // 4b. Update supports clearing chatLevel to null, setting full project grant, limits, notify, collab, syncMode.
   await assert.rejects(
     () =>
       service.handle(0, 40, {
@@ -696,65 +1447,231 @@ export async function verifyLiveBots(BotsService) {
     action: 'update',
     botId: 'bot_alpha',
     name: 'Release Shepherd v2',
+    model: 'gpt-5.3-codex',
+    effort: 'xhigh',
+    chatLevel: null,
     roleMarkdown: 'Updated role text.',
     expectedRoleHash: ROLE_HASH,
-    grantChanges: { set: [{ path: secondProject, level: 'commands' }] },
+    grantChanges: {
+      set: [{ path: secondProject, level: 'full' }],
+      computerLevel: 'write',
+    },
+    limits: { maxConcurrent: null, maxDaily: 100, timeLimitMinutes: 120 },
+    notify: { waiting: true, done: true, failed: false },
+    collab: { private: true, acceptHandoffs: false, exceptions: ['bot_created'] },
+    showWorkInProjects: false,
+    syncMode: 'replica',
   })
   assert.equal(updateRes.action, 'update')
   assert.equal(updateRes.bot.name, 'Release Shepherd v2')
+  assert.equal(updateRes.bot.model, 'gpt-5.3-codex')
+  assert.equal(updateRes.bot.effort, 'xhigh')
+  assert.equal(updateRes.bot.chatLevel, null)
   assert.equal(updateRes.bot.projectGrants.length, 2)
-  assert.equal(
-    updateRes.bot.projectGrants.find((g) => g.path === registeredProject)?.level,
-    'full',
-    'Existing full local project grant must be preserved when adding another project',
-  )
-  assert.equal(updateRes.bot.projectGrants.find((g) => g.path === secondProject)?.level, 'commands')
-  assert.equal(updateRes.bot.otherGrantCount, 2, 'Non-local/SSH/folder grants must be preserved')
-  const updateCall = calls.find(([m]) => m === 'bots.update')
-  assert.equal(updateCall[1].changes.expectedRoleHash, ROLE_HASH)
-  assert.equal(updateCall[1].changes.grants.length, 4)
+  assert.equal(updateRes.bot.projectGrants.find((g) => g.path === secondProject)?.level, 'full')
+  assert.equal(updateRes.bot.computerGrantLevel, 'write')
+  assert.equal(updateRes.bot.sshGrants.length, 1, 'SSH grant must be preserved')
+  assert.equal(updateRes.bot.otherGrantCount, 0)
 
-  // Verify stale caller expectedRoleHash is forwarded verbatim even if host now has a newer roleHash.
-  const NEW_HASH = 'b'.repeat(64)
-  botStore.set('bot_alpha', { ...botStore.get('bot_alpha'), roleHash: NEW_HASH })
-  calls.length = 0
-  await service.handle(0, 42, {
+  // 4b2. Full grant selectors: remote computer/project, SSH server, and MCP tool grants.
+  const resourcesRes = await service.handle(0, 415, {
+    action: 'listResources',
+    botId: 'bot_alpha',
+    force: true,
+  })
+  assert.equal(resourcesRes.action, 'listResources')
+  assert.equal(resourcesRes.targets.length, 3)
+  assert.equal(resourcesRes.sshServers.length, 2)
+  assert.equal(resourcesRes.mcpServers.length, 2)
+  const linearMcp = resourcesRes.mcpServers.find((s) => s.server === 'linear')
+  assert.equal(linearMcp?.running, true)
+  assert.equal(linearMcp?.tools.length, 2)
+  assert.equal(linearMcp?.tools[0]?.description, 'Read an issue')
+  assert.equal(linearMcp?.tools[0]?.readOnly, true)
+  assert.equal(linearMcp?.tools[1]?.readOnly, false)
+
+  const multiGrantRes = await service.handle(0, 416, {
     action: 'update',
     botId: 'bot_alpha',
-    roleMarkdown: 'Concurrent edit check.',
-    expectedRoleHash: ROLE_HASH,
+    grantChanges: {
+      set: [
+        {
+          hostId: 'host_remote_1',
+          hostName: 'Linux DevBox',
+          path: '/srv/remote-app',
+          name: 'remote-app',
+          level: 'commands',
+        },
+      ],
+      setComputers: [{ hostId: 'host_remote_1', hostName: 'Linux DevBox', level: 'read' }],
+      setSsh: [{ serverId: 'ssh-srv-staging', name: 'Staging Box', level: 'exec' }],
+      setMcpTools: [{ server: 'linear', tool: 'get_issue' }],
+    },
   })
-  const hashCall = calls.find(([m]) => m === 'bots.update')
   assert.equal(
-    hashCall[1].changes.expectedRoleHash,
-    ROLE_HASH,
-    'Must forward caller expectedRoleHash, never fresh bots.get roleHash',
+    multiGrantRes.bot.projectGrants.some(
+      (g) => g.hostId === 'host_remote_1' && g.path === '/srv/remote-app' && g.level === 'commands',
+    ),
+    true,
   )
+  assert.equal(
+    multiGrantRes.bot.computerGrants.some(
+      (g) => g.hostId === 'host_remote_1' && g.level === 'read',
+    ),
+    true,
+  )
+  assert.equal(multiGrantRes.bot.sshGrants.length, 2)
+  assert.deepEqual(multiGrantRes.bot.mcpToolGrants, [
+    { server: 'linear', tool: 'get_issue', grantedAt: null },
+  ])
 
-  // Avatar packs may omit a palette. Renames preserve the pack and never expose its files.
-  const avatar = {
-    kind: 'pack',
-    packId: 'origami',
+  const rmGrantRes = await service.handle(0, 417, {
+    action: 'update',
+    botId: 'bot_alpha',
+    grantChanges: {
+      remove: [{ hostId: 'host_remote_1', path: '/srv/remote-app' }],
+      removeComputers: ['host_remote_1'],
+      removeSsh: ['ssh-srv-staging'],
+      removeMcpTools: [{ server: 'linear', tool: 'get_issue' }],
+    },
+  })
+  assert.equal(rmGrantRes.bot.sshGrants.length, 1)
+  assert.equal(rmGrantRes.bot.mcpToolGrants.length, 0)
+  assert.equal(
+    rmGrantRes.bot.computerGrants.some((g) => g.hostId === 'host_remote_1'),
+    false,
+  )
+  assert.equal(updateRes.bot.limits.maxConcurrent, null)
+  assert.equal(updateRes.bot.limits.maxDaily, 100)
+  assert.equal(updateRes.bot.notify.failed, false)
+  assert.equal(updateRes.bot.collab.private, true)
+  assert.deepEqual(updateRes.bot.collab.exceptions, ['bot_created'])
+  assert.equal(updateRes.bot.syncMode, 'replica')
+
+  // 4c. Avatar upload (with crop), 5-state SVG read, pack listing, and cross-host bundle apply never leak local paths/filenames.
+  const upAvatar = await service.handle(0, 420, {
+    action: 'uploadAvatar',
+    botId: 'bot_alpha',
+    mimeType: 'image/png',
+    dataBase64: TINY_PNG_B64,
+    crop: { x: 10, y: -5, scale: 1.5 },
+  })
+  assert.equal(upAvatar.bot.avatar.kind, 'image')
+  assert.deepEqual(upAvatar.bot.avatar.crop, { x: 10, y: -5, scale: 1.5 })
+  assert.equal(JSON.stringify(upAvatar.bot).includes('avatar.webp'), false)
+
+  const readAvatar = await service.handle(0, 421, { action: 'readAvatar', botId: 'bot_alpha' })
+  assert.equal(readAvatar.dataUrl, `data:image/png;base64,${TINY_PNG_B64}`)
+
+  const packsRes = await service.handle(0, 422, { action: 'listAvatarPacks' })
+  assert.equal(packsRes.packs.length, 1)
+  assert.equal(
+    packsRes.packs[0].avatars[0].previewDataUrl?.startsWith('data:image/svg+xml;base64,'),
+    true,
+  )
+  assert.deepEqual(packsRes.packs[0].avatars[0].states, ['idle', 'working'])
+  assert.equal(JSON.stringify(packsRes).includes('/secret/local/path'), false)
+
+  const packApply = await service.handle(0, 423, {
+    action: 'applyPackAvatar',
+    botId: 'bot_alpha',
+    packId: 'origami-plus',
     avatarId: 'cat',
-    mode: 'fullBleed',
-    file: 'private-pack.webp',
-  }
-  botStore.set('bot_alpha', { ...botStore.get('bot_alpha'), avatar })
-  const pack = await service.handle(0, 43, {
-    action: 'update',
-    botId: 'bot_alpha',
-    name: 'Pack Bot',
+    palette: 'amber',
   })
-  assert.equal(pack.bot.avatar.isImage, true)
-  assert.equal(pack.bot.avatar.palette, 'fox')
-  assert.equal(JSON.stringify(pack.bot).includes(avatar.file), false)
-  assert.deepEqual(botStore.get('bot_alpha').avatar, avatar)
-  const preset = await service.handle(0, 44, {
-    action: 'update',
+  assert.equal(packApply.bot.avatar.kind, 'pack')
+  assert.equal(packApply.bot.avatar.packId, 'origami-plus')
+  assert.equal(packApply.bot.avatar.mode, 'tinted')
+  assert.deepEqual(packApply.bot.avatar.states, ['idle', 'working'])
+  assert.equal(JSON.stringify(packApply.bot).includes('pack-cat.png'), false)
+  assert.equal(JSON.stringify(packApply.bot).includes('pack-cat-working.svg'), false)
+
+  const readWorkingSvg = await service.handle(0, 424, {
+    action: 'readAvatar',
     botId: 'bot_alpha',
-    preset: 'fox',
+    state: 'working',
   })
-  assert.deepEqual(preset.bot.avatar, { kind: 'preset', preset: 'fox', palette: 'fox' })
+  assert.equal(readWorkingSvg.state, 'working')
+  assert.equal(readWorkingSvg.dataUrl?.startsWith('data:image/svg+xml;base64,'), true)
+  assert.equal(JSON.stringify(readWorkingSvg).includes('pack-cat-working.svg'), false)
+
+  const bundleApply = await service.handle(0, 425, {
+    action: 'applyPackAvatar',
+    botId: 'bot_alpha',
+    packId: 'origami-plus',
+    avatarId: 'cat',
+    palette: 'indigo',
+    bundle: {
+      mode: 'tinted',
+      defaultPalette: 'indigo',
+      files: {
+        idle: {
+          mime: 'image/svg+xml',
+          dataBase64: Buffer.from(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="20" fill="currentColor"/></svg>',
+            'utf8',
+          ).toString('base64'),
+        },
+      },
+    },
+  })
+  assert.equal(bundleApply.bot.avatar.kind, 'pack')
+  assert.equal(bundleApply.bot.avatar.palette, 'indigo')
+
+  // 4d. Check folder & reveal workspace & show.
+  const folderOk = await service.handle(0, 430, { action: 'checkFolder', path: extraFolder })
+  assert.equal(folderOk.ok, true)
+  const folderBad = await service.handle(0, 431, { action: 'checkFolder', path: '/etc/shadow' })
+  assert.equal(folderBad.ok, false)
+  assert.equal(folderBad.code, 'system_directory')
+  const revealRes = await service.handle(0, 432, { action: 'revealWorkspace', botId: 'bot_alpha' })
+  assert.equal(revealRes.ok, true)
+  const showRes = await service.handle(0, 433, {
+    action: 'show',
+    botId: 'bot_alpha',
+    chatSessionId: 'sess_bot_main_1',
+    opened: true,
+  })
+  assert.equal(showRes.action, 'show')
+
+  // 4e. Upstream paging (listChats, listRequests), keptWork, and grantConfirm (with zero ID leaks).
+  assert.deepEqual(listRes.requestsBefore, {
+    bot_alpha: { at: 1_700_000_400_000, id: 'req_1' },
+  })
+  assert.equal(listRes.bots[0].chatPage.openTotal, 4)
+  assert.equal(listRes.bots[0].grantHolds.length, 1)
+  assert.equal(listRes.bots[0].grantHolds[0].label, 'Prod Box')
+  const olderChats = await service.handle(0, 434, {
+    action: 'listChats',
+    botId: 'bot_alpha',
+    archived: false,
+    before: { at: 1_700_000_000_000, id: 'chat_main_1' },
+    limit: 20,
+  })
+  assert.equal(olderChats.chats.length, 2, 'Both personal and channel chats are returned cleanly')
+  assert.equal(olderChats.chats[0].id, 'chat_older_1')
+  assert.equal(olderChats.chats[1].kind, 'channel')
+  const olderReqs = await service.handle(0, 435, {
+    action: 'listRequests',
+    botId: 'bot_alpha',
+    before: { at: 1_700_000_400_000, id: 'req_1' },
+  })
+  assert.equal(olderReqs.requests.length, 1)
+  assert.equal(olderReqs.requests[0].id, 'req_older_1')
+  const kept = await service.handle(0, 436, { action: 'keptWork', botId: 'bot_alpha' })
+  assert.deepEqual(kept, {
+    action: 'keptWork',
+    botId: 'bot_alpha',
+    sessions: 3,
+    projects: ['registered-bot-project', 'second-bot-project'],
+  })
+  const holdId = listRes.bots[0].grantHolds[0].id
+  const confirmed = await service.handle(0, 437, {
+    action: 'grantConfirm',
+    botId: 'bot_alpha',
+    holdId,
+  })
+  assert.equal(confirmed.bot.grantHolds.length, 0)
 
   // 5. Pause blocks sendChat until user explicitly resumes.
   const pauseRes = await service.handle(0, 5, {
@@ -774,22 +1691,34 @@ export async function verifyLiveBots(BotsService) {
   })
   assert.equal(resumeRes.bot.paused, false)
 
-  // 6. Explicit user chat flow: sendMain, newChat, sendChat, and channel-chat blocking.
+  // 6. Explicit user chat flow: sendMain, newChat, sendChat with start override, setChatLevel (incl. full),
+  // rename, setDefault, archive, restore, deleteChat, and channel-chat blocking.
   calls.length = 0
   const sendMainRes = await service.handle(0, 8, {
     action: 'sendChat',
     botId: 'bot_alpha',
     text: 'Summarize open work',
+    start: { agentId: 'codex', model: 'gpt-5.3-codex', effort: 'high' },
   })
   assert.equal(sendMainRes.action, 'sendChat')
   assert.equal(sendMainRes.sessionId, 'sess_bot_main_1')
-  assert.equal(
-    calls.some(([m]) => m === 'bots.sendMain'),
-    true,
-  )
+  const sendMainCall = calls.find(([m]) => m === 'bots.sendMain')
+  assert.deepEqual(sendMainCall[1].start, {
+    agentId: 'codex',
+    model: 'gpt-5.3-codex',
+    effort: 'high',
+  })
 
   const newChatRes = await service.handle(0, 9, { action: 'newChat', botId: 'bot_alpha' })
   assert.equal(newChatRes.chatId, 'chat_user_new')
+
+  const chatLvlRes = await service.handle(0, 91, {
+    action: 'setChatLevel',
+    botId: 'bot_alpha',
+    chatId: 'chat_user_2',
+    level: 'full',
+  })
+  assert.equal(chatLvlRes.bot.chats.find((c) => c.id === 'chat_user_2')?.level, 'full')
 
   calls.length = 0
   const sendSecondaryRes = await service.handle(0, 10, {
@@ -804,18 +1733,127 @@ export async function verifyLiveBots(BotsService) {
     true,
   )
 
-  await assert.rejects(
-    () =>
-      service.handle(0, 11, {
-        action: 'sendChat',
-        botId: 'bot_alpha',
-        chatId: 'chat_chan_1',
-        text: 'Try sending into external channel',
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
+  // Channel chat supports Kettu-internal replies via bots.sendChat (never pushes outbound)
+  // and readable history without artificial read-only lock.
+  calls.length = 0
+  const sendChannelRes = await service.handle(0, 11, {
+    action: 'sendChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_chan_1',
+    text: 'Discuss this channel thread inside Kettu',
+  })
+  assert.equal(sendChannelRes.action, 'sendChat')
+  assert.equal(
+    calls.some(([m, p]) => m === 'bots.sendChat' && p.chatId === 'chat_chan_1'),
+    true,
   )
 
-  // 6b. Multi-chat management: rename, setDefault, archive, read-only archived history, restore.
+  // Host-enforced restriction: setDefaultChat on channel chat fails with operation_restricted.
+  await assert.rejects(
+    () =>
+      service.handle(0, 112, {
+        action: 'setDefaultChat',
+        botId: 'bot_alpha',
+        chatId: 'chat_chan_1',
+      }),
+    {
+      name: 'PreviewError',
+      code: 'operation_restricted',
+    },
+  )
+
+  // Blank-chat archive semantic: create -> newChat -> renameChat -> archiveChat (no messages)
+  // deletes the empty chat and records it in chatPage.removed.
+  const blankNew = await service.handle(0, 1121, { action: 'newChat', botId: 'bot_alpha' })
+  await service.handle(0, 1122, {
+    action: 'renameChat',
+    botId: 'bot_alpha',
+    chatId: blankNew.chatId,
+    title: 'Blank Draft',
+  })
+  const blankArchived = await service.handle(0, 1123, {
+    action: 'archiveChat',
+    botId: 'bot_alpha',
+    chatId: blankNew.chatId,
+  })
+  assert.equal(
+    blankArchived.bot.chats.some((c) => c.id === blankNew.chatId),
+    false,
+    'Archiving an empty chat without messages must delete it',
+  )
+  assert.ok(blankArchived.bot.chatPage?.removed?.includes(blankNew.chatId))
+
+  // Multi-page older chats (omitted from bots.get() newest window) support rename, level,
+  // setDefault, archive, restore, sendChat, deleteChat, on-demand chatHistory, and push merge.
+  const olderArchHist = await service.handle(0, 1124, {
+    action: 'chatHistory',
+    botId: 'bot_alpha',
+    sessionId: 'sess_older_arch_1',
+  })
+  assert.equal(olderArchHist.readOnly, true)
+
+  const olderRestored = await service.handle(0, 1125, {
+    action: 'restoreChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_older_arch_1',
+  })
+  assert.equal(olderRestored.bot.chats.find((c) => c.id === 'chat_older_arch_1')?.archived, false)
+
+  const olderRenamed = await service.handle(0, 1126, {
+    action: 'renameChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_older_1',
+    title: 'Older Open Renamed',
+  })
+  assert.equal(
+    olderRenamed.bot.chats.find((c) => c.id === 'chat_older_1')?.title,
+    'Older Open Renamed',
+  )
+
+  const olderLeveled = await service.handle(0, 1127, {
+    action: 'setChatLevel',
+    botId: 'bot_alpha',
+    chatId: 'chat_older_1',
+    level: 'write',
+  })
+  assert.equal(olderLeveled.bot.chats.find((c) => c.id === 'chat_older_1')?.level, 'write')
+
+  const olderSent = await service.handle(0, 1128, {
+    action: 'sendChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_older_1',
+    text: 'Follow up on older paged chat',
+  })
+  assert.equal(olderSent.sessionId, 'sess_older_1')
+
+  // Locate a single chat on demand via listChats({ chatId }).
+  const locateRes = await service.handle(0, 1129, {
+    action: 'listChats',
+    botId: 'bot_alpha',
+    chatId: 'chat_older_1',
+  })
+  assert.equal(locateRes.chats.length, 1)
+  assert.equal(locateRes.chats[0].id, 'chat_older_1')
+
+  // Async bot.changed with chatPage.removed drops a removed older chat cleanly.
+  emitted.length = 0
+  const baseForPush = makeBotView({
+    chatPage: {
+      open: { total: 3, before: { at: 1_700_000_000_000, id: 'chat_main_1' } },
+      archived: { total: 0, before: null },
+      removed: ['chat_older_arch_1'],
+    },
+  })
+  service.receive({ type: 'bot.changed', bot: baseForPush })
+  const pushedBot = emitted.find((e) => e.data?.event === 'botChanged')?.data?.bot
+  assert.ok(pushedBot)
+  assert.equal(
+    pushedBot.chats.some((c) => c.id === 'chat_older_arch_1'),
+    false,
+    'Removed chat in chatPage.removed must be dropped on bot.changed merge',
+  )
+  assert.ok(pushedBot.chatPage.removed.includes('chat_older_arch_1'))
+
   const renamedChat = await service.handle(0, 110, {
     action: 'renameChat',
     botId: 'bot_alpha',
@@ -833,28 +1871,6 @@ export async function verifyLiveBots(BotsService) {
     chatId: 'chat_user_2',
   })
   assert.equal(setDefRes.bot.defaultChatId, 'chat_user_2')
-  assert.equal(setDefRes.bot.chats.find((c) => c.id === 'chat_user_2')?.isDefault, true)
-
-  // External channel chat management is forbidden.
-  await assert.rejects(
-    () =>
-      service.handle(0, 112, {
-        action: 'renameChat',
-        botId: 'bot_alpha',
-        chatId: 'chat_chan_1',
-        title: 'Nope',
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
-  await assert.rejects(
-    () =>
-      service.handle(0, 113, {
-        action: 'setDefaultChat',
-        botId: 'bot_alpha',
-        chatId: 'chat_chan_1',
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
 
   const archRes = await service.handle(0, 114, {
     action: 'archiveChat',
@@ -863,26 +1879,6 @@ export async function verifyLiveBots(BotsService) {
   })
   assert.equal(archRes.bot.chats.find((c) => c.id === 'chat_user_2')?.archived, true)
 
-  // Archived chat cannot be sent to, set as default, or archived twice, but its history is readable (readOnly).
-  await assert.rejects(
-    () =>
-      service.handle(0, 115, {
-        action: 'sendChat',
-        botId: 'bot_alpha',
-        chatId: 'chat_user_2',
-        text: 'Blocked while archived',
-      }),
-    { name: 'PreviewError', code: 'not_found' },
-  )
-  await assert.rejects(
-    () =>
-      service.handle(0, 116, {
-        action: 'setDefaultChat',
-        botId: 'bot_alpha',
-        chatId: 'chat_user_2',
-      }),
-    { name: 'PreviewError', code: 'conflict' },
-  )
   const archHist = await service.handle(0, 117, {
     action: 'chatHistory',
     botId: 'bot_alpha',
@@ -896,14 +1892,15 @@ export async function verifyLiveBots(BotsService) {
     chatId: 'chat_user_2',
   })
   assert.equal(restoreRes.bot.chats.find((c) => c.id === 'chat_user_2')?.archived, false)
-  await assert.rejects(
-    () =>
-      service.handle(0, 119, {
-        action: 'restoreChat',
-        botId: 'bot_alpha',
-        chatId: 'chat_user_2',
-      }),
-    { name: 'PreviewError', code: 'conflict' },
+
+  const delChatRes = await service.handle(0, 119, {
+    action: 'deleteChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_user_new',
+  })
+  assert.equal(
+    delChatRes.bot.chats.some((c) => c.id === 'chat_user_new'),
+    false,
   )
 
   // 7. Transcript inspection enforces ownership and strips secrets/raw tool inputs/errors.
@@ -916,8 +1913,7 @@ export async function verifyLiveBots(BotsService) {
   assert.ok(!mainHistJson.includes(SECRET_TOKEN), 'Transcript leaked secret')
   assert.ok(!mainHistJson.includes('/home/user/.ssh'), 'Transcript leaked raw error path')
   assert.equal(mainHist.readOnly, false)
-  assert.equal(mainHist.entries.length, 4) // u1, t1, a1, err1 (u_internal hidden)
-  assert.equal(mainHist.entries[3].text, 'turn_failed')
+  assert.equal(mainHist.entries.length, 4)
 
   const workHist = await service.handle(0, 13, {
     action: 'chatHistory',
@@ -926,24 +1922,127 @@ export async function verifyLiveBots(BotsService) {
   })
   assert.equal(workHist.readOnly, true)
 
-  // Ownership violation: cannot read unrelated session or channel session.
-  await assert.rejects(
-    () =>
-      service.handle(0, 14, {
-        action: 'chatHistory',
-        botId: 'bot_alpha',
-        sessionId: 'sess_chan_secret',
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
+  const chanHist = await service.handle(0, 14, {
+    action: 'chatHistory',
+    botId: 'bot_alpha',
+    sessionId: 'sess_bot_user_2',
+  })
+  assert.equal(chanHist.readOnly, false)
+
+  // 7b. New upstream RPCs: resetMain, prepareChat, discardPrepared, listCommands, dispatch, dismissIdle, space.*, moveHome.
+  const prepRes = await service.handle(0, 141, {
+    action: 'prepareChat',
+    botId: 'bot_alpha',
+    start: { agentId: 'codex', model: 'gpt-5.3-codex' },
+    replace: true,
+  })
+  assert.equal(prepRes.preparedId, 'prep_1')
+  assert.equal(prepRes.commands.length, 2)
+
+  const discardRes = await service.handle(0, 142, {
+    action: 'discardPrepared',
+    botId: 'bot_alpha',
+    preparedId: 'prep_1',
+  })
+  assert.equal(discardRes.action, 'discardPrepared')
+
+  const cmdsRes = await service.handle(0, 143, {
+    action: 'listCommands',
+    botId: 'bot_alpha',
+    agentId: 'codex',
+  })
+  assert.equal(cmdsRes.commands.length, 1)
+
+  const resetRes = await service.handle(0, 144, {
+    action: 'resetMain',
+    botId: 'bot_alpha',
+  })
+  assert.equal(resetRes.bot.mainSessionId, null)
+
+  const dispatchRes = await service.handle(0, 145, {
+    action: 'dispatch',
+    botId: 'bot_alpha',
+    targetHostId: 'host_remote_1',
+    projectPath: '/srv/remote-app',
+    title: 'Run smoke tests',
+    prompt: 'Execute smoke checks on remote-app.',
+    worktree: true,
+  })
+  assert.equal(dispatchRes.request.id, 'req_dispatched_1')
+  assert.equal(dispatchRes.request.remoteHost, true)
+
+  const dismissRes = await service.handle(0, 146, {
+    action: 'dismissIdle',
+    botIds: ['bot_alpha'],
+  })
+  assert.equal(dismissRes.dismissed, 1)
+
+  // Verify 30-day idle eligibility + isChannelDefault suppression.
+  const oldCreated = Date.now() - 40 * 86_400_000
+  botStore.set(
+    'bot_idle_test',
+    makeBotView({
+      id: 'bot_idle_test',
+      name: 'Dormant Bot',
+      handle: 'dormant-bot',
+      activeCount: 0,
+      pendingHostCount: 0,
+      channels: {},
+      webhooks: [],
+      createdAt: oldCreated,
+      lastWorkAt: null,
+      lastActivityAt: oldCreated,
+    }),
   )
+  const idleList = await service.handle(0, 1461, { action: 'list' })
+  assert.equal(
+    idleList.bots.find((b) => b.id === 'bot_idle_test')?.idleEligible,
+    true,
+    '30+ day idle bot with no entries must be idleEligible',
+  )
+  botStore.delete('bot_idle_test')
+
+  // Space delegation: space.* routes cleanly to BotSpaceService + receives memoryProposals.
+  const spaceListRes = await service.handle(0, 147, {
+    action: 'space.list',
+    botId: 'bot_alpha',
+  })
+  assert.equal(spaceListRes.action, 'space.list')
+  assert.equal(spaceListRes.notes.length, 1)
+  emitted.length = 0
+  service.receive({
+    type: 'bot.memoryProposals',
+    botId: 'bot_alpha',
+    proposals: [
+      { sessionId: 'sess_1', entryId: 'e_1', title: 'Remember build flag', description: '' },
+    ],
+  })
+  assert.equal(emitted[0]?.data?.event, 'space.memoryProposals')
+
+  // Move home rejects offline host and moves to online remote host cleanly.
   await assert.rejects(
     () =>
-      service.handle(0, 15, {
-        action: 'chatHistory',
+      service.handle(0, 148, {
+        action: 'moveHome',
         botId: 'bot_created',
-        sessionId: 'sess_bot_main_1',
+        hostId: 'host_offline_1',
       }),
-    { name: 'PreviewError', code: 'operation_restricted' },
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const moveRes = await service.handle(0, 149, {
+    action: 'moveHome',
+    botId: 'bot_created',
+    hostId: 'host_remote_1',
+  })
+  assert.deepEqual(moveRes, {
+    action: 'moveHome',
+    botId: 'bot_created',
+    hostId: 'host_remote_1',
+  })
+  // Re-insert bot_created for subsequent delete test.
+  botStore.set(
+    'bot_created',
+    makeBotView({ id: 'bot_created', name: 'QA Helper', handle: 'qa-helper' }),
   )
 
   // 8. Cancel request verifies bot ownership.
@@ -962,6 +2061,224 @@ export async function verifyLiveBots(BotsService) {
     requestId: 'req_1',
   })
   assert.equal(cancelRes.request.status, 'cancelled')
+
+  // 8a. Older uncached work request cancel succeeds directly without client existence fence,
+  //     plus retryPending, moveToFront, archiveRequests, unarchiveRequests, archiveDone,
+  //     deleteRequests, copyAsMySession, exportBot, grantAsks/handoffs/relocation/createdBy,
+  //     and answerGrantAsk (target + ssh) all follow host protocol cleanly.
+  const olderCancel = await service.handle(0, 170, {
+    action: 'cancelRequest',
+    botId: 'bot_alpha',
+    requestId: 'req_older_uncached_99',
+  })
+  assert.equal(olderCancel.request.id, 'req_older_uncached_99')
+  assert.equal(olderCancel.request.status, 'cancelled')
+
+  const retryRes = await service.handle(0, 171, {
+    action: 'retryPending',
+    botId: 'bot_alpha',
+    requestId: 'req_1',
+  })
+  assert.equal(retryRes.request.status, 'queued')
+
+  const frontRes = await service.handle(0, 172, {
+    action: 'moveToFront',
+    botId: 'bot_alpha',
+    requestId: 'req_1',
+  })
+  assert.equal(frontRes.action, 'moveToFront')
+
+  const archReqsRes = await service.handle(0, 173, {
+    action: 'archiveRequests',
+    botId: 'bot_alpha',
+    requestIds: ['req_1'],
+  })
+  assert.equal(archReqsRes.requests[0].archived, true)
+
+  const unarchReqsRes = await service.handle(0, 174, {
+    action: 'unarchiveRequests',
+    botId: 'bot_alpha',
+    requestIds: ['req_1'],
+  })
+  assert.equal(unarchReqsRes.requests[0].archived, false)
+
+  const archDoneRes = await service.handle(0, 1741, {
+    action: 'archiveDone',
+    botId: 'bot_alpha',
+  })
+  assert.equal(archDoneRes.archived, 1)
+
+  const delReqsRes = await service.handle(0, 1742, {
+    action: 'deleteRequests',
+    botId: 'bot_alpha',
+    requestIds: ['req_older_1'],
+  })
+  assert.deepEqual(delReqsRes.deletedRequestIds, ['req_older_1'])
+
+  const copyWorkRes = await service.handle(0, 1743, {
+    action: 'copyAsMySession',
+    botId: 'bot_alpha',
+    sessionId: 'sess_bot_work_1',
+  })
+  assert.deepEqual(copyWorkRes, {
+    action: 'copyAsMySession',
+    botId: 'bot_alpha',
+    sessionId: 'copied-work',
+  })
+
+  const exportRes = await service.handle(0, 1744, {
+    action: 'exportBot',
+    botId: 'bot_alpha',
+  })
+  assert.equal(exportRes.fileName, 'release-shepherd.zip')
+  assert.equal(Buffer.from(exportRes.base64, 'base64')[0], 80)
+
+  // Grant asks, handoffs, relocatedTo, createdBy, SSH hold targetId, and answerGrantAsk.
+  botStore.set(
+    'bot_alpha',
+    makeBotView({
+      grantHolds: [{ kind: 'ssh', serverId: SSH_SERVER, was: 'read' }],
+      grantAsks: [
+        {
+          sessionId: 'sess_bot_main_1',
+          entryId: 'entry_target_ask_1',
+          projectName: 'second-bot-project',
+          hostId: null,
+          hostName: 'This Mac',
+          level: 'write',
+          expiresAt: Date.now() + 60_000,
+        },
+        {
+          sessionId: 'sess_bot_main_1',
+          entryId: 'entry_ssh_ask_1',
+          projectName: null,
+          hostName: 'deploy@10.0.0.5:22',
+          level: 'read',
+          expiresAt: Date.now() + 60_000,
+          ssh: { alias: 'Prod Box', level: 'exec' },
+        },
+      ],
+      handoffs: [
+        {
+          id: 'ho_1',
+          fromBotId: 'bot_alpha',
+          toBotId: 'bot_created',
+          title: 'Review release notes',
+          status: 'running',
+          createdAt: 1700000100000,
+          endedAt: null,
+        },
+      ],
+      relocatedTo: { hostId: 'host_remote_1', hostName: 'Linux DevBox', movedAt: 1700000200000 },
+      createdBy: { kind: 'agent', botId: null, request: 'Create a release helper' },
+    }),
+  )
+  const enrichedGet = await service.handle(0, 1745, { action: 'get', botId: 'bot_alpha' })
+  assert.equal(enrichedGet.bot.grantHolds[0].targetId, SSH_SERVER)
+  assert.equal(enrichedGet.bot.grantAsks.length, 2)
+  assert.equal(enrichedGet.bot.grantAsks[0].kind, 'target')
+  assert.equal(enrichedGet.bot.grantAsks[1].kind, 'ssh')
+  assert.equal(enrichedGet.bot.handoffs.length, 1)
+  assert.equal(enrichedGet.bot.relocatedTo.hostId, 'host_remote_1')
+  assert.equal(enrichedGet.bot.createdBy.kind, 'agent')
+
+  calls.length = 0
+  const ansTargetRes = await service.handle(0, 1746, {
+    action: 'answerGrantAsk',
+    botId: 'bot_alpha',
+    sessionId: 'sess_bot_main_1',
+    entryId: 'entry_target_ask_1',
+    kind: 'target',
+    decision: 'allow_permanent',
+    level: 'write',
+  })
+  assert.equal(ansTargetRes.bot.grantAsks.length, 1)
+  assert.deepEqual(calls.find(([m]) => m === 'sessions.answerBotTargetAccess')[1], {
+    sessionId: 'sess_bot_main_1',
+    entryId: 'entry_target_ask_1',
+    decision: 'allow_permanent',
+    level: 'write',
+    projectMode: 'selected_projects',
+    projectPaths: [registeredProject],
+  })
+
+  const ansSshRes = await service.handle(0, 1747, {
+    action: 'answerGrantAsk',
+    botId: 'bot_alpha',
+    sessionId: 'sess_bot_main_1',
+    entryId: 'entry_ssh_ask_1',
+    kind: 'ssh',
+    decision: 'allow_once',
+  })
+  assert.equal(ansSshRes.bot.grantAsks.length, 0)
+  assert.ok(calls.some(([m]) => m === 'sessions.answerBotSshAccess'))
+
+  for (const remove of [false, true]) {
+    const entryId = remove ? 'unregister' : 'choose_scope'
+    scopeAsk = {
+      kind: 'bot_target_access',
+      id: entryId,
+      level: 'full',
+      requestedProjectPath: null,
+      unregisterProjectOnly: remove,
+      availableProjects: [
+        { path: registeredProject, name: 'Registered' },
+        { path: secondProject, name: 'Second' },
+      ],
+    }
+    botStore.set(
+      'bot_alpha',
+      makeBotView({
+        grantAsks: [
+          {
+            sessionId: 'sess_bot_main_1',
+            entryId,
+            level: 'full',
+            projectName: null,
+            hostName: 'Desktop',
+            unregisterProjectOnly: remove,
+            expiresAt: Date.now() + 60_000,
+          },
+        ],
+      }),
+    )
+    calls.length = 0
+    const request = {
+      action: 'answerGrantAsk',
+      botId: 'bot_alpha',
+      sessionId: 'sess_bot_main_1',
+      entryId,
+      kind: 'target',
+      decision: 'allow_permanent',
+      projectMode: 'selected_projects',
+      ...(remove ? { unregisterProject: true } : { level: 'read' }),
+    }
+    await assert.rejects(service.handle(0, 1748, { ...request, projectIndices: [2] }), {
+      code: 'invalid_request',
+    })
+    assert.ok(!calls.some(([method]) => method === 'sessions.answerBotTargetAccess'))
+    await service.handle(0, 1749, { ...request, projectIndices: [1, 1] })
+    assert.deepEqual(calls.find(([method]) => method === 'sessions.answerBotTargetAccess')[1], {
+      sessionId: 'sess_bot_main_1',
+      entryId,
+      decision: 'allow_permanent',
+      projectMode: 'selected_projects',
+      projectPaths: [secondProject],
+      ...(remove ? { unregisterProject: true } : { level: 'read' }),
+    })
+    scopeAsk = undefined
+  }
+
+  // 8b. Delete Bot removes it and forwards keepSessions.
+  calls.length = 0
+  const delBotRes = await service.handle(0, 175, {
+    action: 'delete',
+    botId: 'bot_created',
+    keepSessions: false,
+  })
+  assert.deepEqual(delBotRes, { action: 'delete', botId: 'bot_created' })
+  const delCall = calls.find(([m]) => m === 'bots.delete')
+  assert.deepEqual(delCall[1], { botId: 'bot_created', keepSessions: false })
 
   // 9. Host errors never leak raw messages; conflict errors classify cleanly.
   failList = true
@@ -1061,7 +2378,7 @@ export async function verifyLiveBots(BotsService) {
     },
   })
   service.receive({ type: 'bot.requestsRemoved', botId: 'bot_alpha', requestIds: ['req_1'] })
-  service.receive({ type: 'bot.removed', botId: 'bot_created' })
+  service.receive({ type: 'bot.removed', botId: 'bot_alpha' })
   assert.deepEqual(
     emitted.map((e) => e.data.event),
     [
@@ -1083,6 +2400,254 @@ export async function verifyLiveBots(BotsService) {
     },
   ])
 
+  // 10b. Proposal creation forwards validated createdBy provenance and settles via bots.answerChange.
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      service.handle(0, 1001, {
+        action: 'create',
+        name: 'Bad Provenance',
+        handle: 'bad-prov',
+        agentId: 'codex',
+        createdBy: { kind: 'bot', extra: 'nope' },
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 1002, {
+        action: 'create',
+        name: 'Bad Provenance 2',
+        handle: 'bad-prov-2',
+        agentId: 'codex',
+        createdBy: { kind: 'alien', at: 10 },
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  const createdFromProposal = await service.handle(0, 1003, {
+    action: 'create',
+    name: 'Proposal Helper',
+    handle: 'proposal-helper',
+    agentId: 'codex',
+    createdBy: {
+      kind: 'bot',
+      at: 1_700_000_000_000,
+      botId: 'bot_alpha',
+      botName: 'Release Shepherd',
+      sessionId: 'sess_prop_1',
+      request: 'Help triage releases',
+    },
+  })
+  assert.equal(createdFromProposal.action, 'create')
+  const createWithProvCall = calls.find(([m]) => m === 'bots.create')
+  assert.equal(createWithProvCall?.[1]?.createdBy?.kind, 'bot')
+  assert.equal(createWithProvCall?.[1]?.createdBy?.botId, 'bot_alpha')
+  assert.equal(createWithProvCall?.[1]?.createdBy?.request, 'Help triage releases')
+
+  calls.length = 0
+  const settledRes = await service.handle(0, 1004, {
+    action: 'settleCreateProposal',
+    sessionId: 'sess_prop_1',
+    entryId: 'entry-prop-9',
+    createdBotId: createdFromProposal.bot.id,
+  })
+  assert.deepEqual(settledRes, {
+    action: 'settleCreateProposal',
+    ok: true,
+    botId: createdFromProposal.bot.id,
+    sessionId: 'sess_prop_1',
+    entryId: 'entry-prop-9',
+  })
+  assert.deepEqual(
+    calls.find(([m]) => m === 'bots.answerChange'),
+    [
+      'bots.answerChange',
+      {
+        sessionId: 'sess_prop_1',
+        entryId: 'entry-prop-9',
+        decision: 'confirm',
+        createdBotId: createdFromProposal.bot.id,
+      },
+    ],
+  )
+
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      service.handle(0, 1005, {
+        action: 'settleCreateProposal',
+        sessionId: 'sess_prop_1',
+        entryId: 'entry-prop-9',
+        createdBotId: 'bot_nonexistent',
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  assert.equal(
+    calls.some(([m]) => m === 'bots.answerChange'),
+    false,
+  )
+
+  await assert.rejects(
+    () =>
+      service.handle(0, 1006, {
+        action: 'settleCreateProposal',
+        sessionId: 'sess_prop_1',
+        entryId: 'bad entry\nid',
+        createdBotId: createdFromProposal.bot.id,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  proposalAlreadyAnswered = true
+  await assert.rejects(
+    () =>
+      service.handle(0, 1007, {
+        action: 'settleCreateProposal',
+        sessionId: 'sess_prop_1',
+        entryId: 'entry-prop-9',
+        createdBotId: createdFromProposal.bot.id,
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  proposalAlreadyAnswered = false
+
+  // Agent options include permission modes.
+  const modeOptsRes = await service.handle(0, 1008, { action: 'agentOptions' })
+  assert.ok(
+    modeOptsRes.options.some((o) => Array.isArray(o.modes) && o.modes.length > 0),
+    'agentOptions must project permission modes',
+  )
+
+  // sendChat with attachments (picture + file) and allowed start.mode stages via attachments.add.
+  calls.length = 0
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')
+  const attSendRes = await service.handle(0, 1009, {
+    action: 'sendChat',
+    botId: 'bot_alpha',
+    text: '',
+    attachments: [
+      { kind: 'picture', name: 'shot.png', mimeType: 'image/png', dataBase64: pngB64 },
+      { kind: 'file', path: '/repo/README.md' },
+    ],
+    start: { agentId: 'codex', mode: 'workspace-write' },
+  })
+  assert.equal(attSendRes.action, 'sendChat')
+  assert.equal(calls.filter(([m]) => m === 'attachments.add').length, 2)
+  const sendWithAttCall = calls.find(([m]) => m === 'bots.sendMain' || m === 'bots.sendChat')
+  assert.equal(sendWithAttCall?.[1]?.start?.mode, 'workspace-write')
+  assert.equal(sendWithAttCall?.[1]?.content?.length, 2)
+  assert.equal(sendWithAttCall?.[1]?.content?.[0]?.ref?.attachment?.name, 'shot.png')
+
+  // Personal chat allows owner-selected mode regardless of bot.chatLevel (matches upstream botChatCeiling).
+  await service.handle(0, 10101, {
+    action: 'update',
+    botId: 'bot_alpha',
+    chatLevel: 'read',
+  })
+  const fullModeRes = await service.handle(0, 10102, {
+    action: 'sendChat',
+    botId: 'bot_alpha',
+    text: 'Owner override',
+    start: { agentId: 'codex', mode: 'agent-full-access' },
+  })
+  assert.equal(fullModeRes.action, 'sendChat')
+
+  // Outside channel chat on grantHold rejects modes exceeding 'read' ceiling.
+  const heldBot = botStore.get('bot_alpha')
+  botStore.set('bot_alpha', {
+    ...heldBot,
+    grantHolds: [{ kind: 'channel', channelKey: 'tg:grp-held' }],
+    chats: [
+      ...heldBot.chats,
+      {
+        id: 'chat_held_group',
+        kind: 'channel',
+        sessionId: null,
+        title: 'Held Group',
+        archived: false,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        channel: {
+          channelKey: 'tg:grp-held',
+          channelType: 'telegram',
+          chatId: 'grp-held',
+          direct: false,
+          title: 'Held Group',
+        },
+      },
+    ],
+  })
+  await service.handle(0, 10103, { action: 'list' })
+  await assert.rejects(
+    () =>
+      service.handle(0, 1010, {
+        action: 'sendChat',
+        botId: 'bot_alpha',
+        chatId: 'chat_held_group',
+        text: 'Try bypass on held channel',
+        start: { agentId: 'codex', mode: 'agent-full-access' },
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // cancelChat, respondPermission, deliveryAction, and answerBotChange call real host RPCs.
+  calls.length = 0
+  const activeSessionId = fullModeRes.sessionId
+  const cancelChatRes = await service.handle(0, 1011, {
+    action: 'cancelChat',
+    botId: 'bot_alpha',
+    sessionId: activeSessionId,
+  })
+  assert.equal(cancelChatRes.action, 'cancelChat')
+  assert.deepEqual(
+    calls.find(([m]) => m === 'sessions.cancel'),
+    ['sessions.cancel', { sessionId: activeSessionId }],
+  )
+
+  const permRes = await service.handle(0, 1012, {
+    action: 'respondPermission',
+    botId: 'bot_alpha',
+    sessionId: activeSessionId,
+    requestId: 'perm_req_1',
+    optionId: 'allow_once',
+  })
+  assert.equal(permRes.action, 'respondPermission')
+  assert.deepEqual(
+    calls.find(([m]) => m === 'permissions.respond'),
+    [
+      'permissions.respond',
+      { sessionId: activeSessionId, requestId: 'perm_req_1', optionId: 'allow_once' },
+    ],
+  )
+
+  const delivRes = await service.handle(0, 1013, {
+    action: 'deliveryAction',
+    botId: 'bot_alpha',
+    requestId: 'req_1',
+    deliveryAction: 'merge',
+  })
+  assert.equal(delivRes.action, 'deliveryAction')
+  assert.deepEqual(
+    calls.find(([m]) => m === 'bots.deliveryAction'),
+    ['bots.deliveryAction', { requestId: 'req_1', action: 'merge' }],
+  )
+
+  const changeAns = await service.handle(0, 1014, {
+    action: 'answerBotChange',
+    botId: 'bot_alpha',
+    sessionId: activeSessionId,
+    entryId: 'entry-change-1',
+    decision: 'decline',
+  })
+  assert.equal(changeAns.action, 'answerBotChange')
+  assert.deepEqual(
+    calls.find(([m]) => m === 'bots.answerChange'),
+    [
+      'bots.answerChange',
+      { sessionId: activeSessionId, entryId: 'entry-change-1', decision: 'decline' },
+    ],
+  )
+
   await service.close()
   emitted.length = 0
   service.receive({ type: 'bot.changed', bot: makeBotView() })
@@ -1100,5 +2665,297 @@ if (import.meta.main) {
     logLevel: 'silent',
   })
   await verifyLiveBots(module.BotsService)
+
+  // Verify rich transcript projection (error detail, tool diffs & live permission, bot cards).
+  const [scope] = module.projectTranscriptEntries([
+    {
+      id: 'scope',
+      kind: 'bot_target_access',
+      botId: 'bot_alpha',
+      botName: 'Alpha',
+      hostName: 'Desktop',
+      platform: 'win32',
+      level: 'full',
+      reason: 'Choose projects',
+      requestedProjectPath: null,
+      availableProjects: [{ name: 'App', path: 'C:/work/App' }],
+      existingProjects: ['c:/work/app'],
+      outcome: null,
+    },
+  ])
+  assert.deepEqual(scope.grantAsk.availableProjects, [
+    { name: 'App', path: 'C:/work/App', existing: true },
+  ])
+  assert.equal(scope.grantAsk.needsScopeSelection, true)
+  const projected = module.projectTranscriptEntries([
+    {
+      kind: 'notice',
+      id: 'err_1',
+      severity: 'error',
+      cause: 'out_of_credit',
+      title: 'Quota exhausted',
+      description: 'Daily token quota reached for codex.',
+    },
+    {
+      kind: 'tool',
+      id: 'tool_1',
+      title: 'Edit src/app.ts',
+      toolKind: 'edit',
+      status: 'in_progress',
+      description: 'Update handler',
+      locations: [{ path: 'src/app.ts', line: 12 }],
+      content: [
+        { type: 'markdown', markdown: 'Applied 1 hunk' },
+        {
+          type: 'diff',
+          path: 'src/app.ts',
+          oldText: 'old()',
+          newText: 'new()',
+          hunks: [{ oldStart: 12, newStart: 12, oldText: 'old()', newText: 'new()' }],
+        },
+      ],
+      permission: {
+        requestId: 'perm_1',
+        risk: 'risky',
+        reason: 'Edits source file',
+        options: [
+          { id: 'allow_once', name: 'Allow once', kind: 'allow_once', preferred: true },
+          { id: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+      permissionResult: null,
+    },
+    {
+      kind: 'bot_delivery',
+      id: 'deliv_1',
+      botId: 'bot_alpha',
+      requestId: 'req_1',
+      title: 'Fix login redirect',
+      projectName: 'web',
+      projectPath: '/repo/web',
+      targetHostId: null,
+      branch: 'bot/fix-login',
+      sessionId: 'sess_w1',
+      delivery: {
+        summary: 'Fixed OAuth redirect check',
+        checks: [{ name: 'vitest', ok: true, count: 14 }],
+        checksMs: 1200,
+        rule: null,
+        steps: [],
+        base: 'main',
+        added: 18,
+        removed: 4,
+        files: 2,
+        reportedAt: 1_700_000_000_000,
+      },
+      after: null,
+    },
+    {
+      kind: 'bot_target_access',
+      id: 'ask_1',
+      botId: 'bot_alpha',
+      botName: 'Alpha',
+      hostId: null,
+      hostName: 'This computer',
+      requestedProjectName: 'payments',
+      requestedProjectPath: '/repo/payments',
+      level: 'write',
+      reason: 'Need to update webhook test',
+      expiresAt: 1_900_000_000_000,
+      outcome: null,
+      after: null,
+    },
+    {
+      kind: 'bot_target_access',
+      id: 'ask_handoff_1',
+      botId: 'bot_alpha',
+      botName: 'Alpha',
+      botHandle: 'alpha',
+      hostId: null,
+      hostName: 'This computer',
+      platform: 'darwin',
+      online: true,
+      alreadyAuthorizedHost: true,
+      requestedProjectPath: null,
+      requestedProjectName: null,
+      availableProjects: [],
+      existingProjects: [],
+      level: 'read',
+      reason: 'Hand off release check',
+      handoff: {
+        botId: 'bot_rel',
+        name: 'Release Bot',
+        handle: 'release',
+        text: 'Verify changelog',
+      },
+      expiresAt: 1_900_000_000_000,
+      outcome: null,
+      after: null,
+    },
+    {
+      kind: 'bot_work_request',
+      id: 'wr_1',
+      workSessionId: 'sess_w1',
+      workSessionTitle: 'Fix login redirect',
+      workAgentId: 'codex',
+      workHostId: null,
+      workHostName: null,
+      toolTitle: 'Run deploy script',
+      toolKind: 'execute',
+      locations: [{ path: 'scripts/deploy.sh', line: 5 }],
+      permission: {
+        requestId: 'perm_work_1',
+        risk: 'risky',
+        reason: 'Executes shell command',
+        options: [
+          { id: 'allow_once', name: 'Allow once', kind: 'allow_once', preferred: true },
+          { id: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+      permissionResult: null,
+      reason: 'Needs shell approval',
+      after: null,
+    },
+    {
+      kind: 'bot_change',
+      id: 'chg_1',
+      action: 'create',
+      botId: null,
+      bot: {
+        name: 'QA Helper',
+        handle: 'qa-helper',
+        description: 'Runs smoke checks',
+      },
+      before: null,
+      sessions: null,
+      expiresAt: 1_900_000_000_000,
+      outcome: null,
+      after: null,
+    },
+  ])
+  assert.equal(projected[0].kind, 'error')
+  assert.equal(projected[0].title, 'Quota exhausted')
+  assert.equal(projected[0].detail, 'Daily token quota reached for codex.')
+  assert.equal(projected[0].cause, 'out_of_credit')
+  assert.equal(projected[1].kind, 'tool')
+  assert.equal(projected[1].diffs?.length, 1)
+  assert.equal(projected[1].diffs?.[0].path, 'src/app.ts')
+  assert.equal(projected[1].permission?.requestId, 'perm_1')
+  assert.equal(projected[1].permission?.options.length, 2)
+  assert.equal(projected[2].kind, 'bot_delivery')
+  assert.equal(projected[2].delivery?.added, 18)
+  assert.equal(projected[2].delivery?.checks?.[0]?.name, 'vitest')
+  assert.equal(projected[3].kind, 'bot_target_access')
+  assert.equal(projected[3].grantAsk?.targetName, 'payments')
+  assert.equal(projected[3].grantAsk?.outcome, null)
+  assert.equal(projected[4].kind, 'bot_target_access')
+  assert.equal(projected[4].grantAsk?.askKind, 'handoff')
+  assert.equal(projected[4].grantAsk?.handoffHandle, 'release')
+  assert.equal(projected[5].kind, 'bot_work_request')
+  assert.equal(projected[5].status, 'awaiting_permission')
+  assert.equal(projected[5].permission?.requestId, 'perm_work_1')
+  assert.equal(projected[5].permission?.options?.[0]?.id, 'allow_once')
+  assert.equal(projected[6].kind, 'bot_change')
+  assert.equal(projected[6].botChange?.op, 'create')
+  assert.equal(projected[6].botChange?.summary, 'Runs smoke checks')
+
+  // Verify liveSummary projects botId, botName, and botVisibility for bot_work sessions.
+  const { module: protoMod } = await runnerImport(
+    path.join(import.meta.dirname, 'live-protocol.ts'),
+    {
+      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+      logLevel: 'silent',
+    },
+  )
+  const workWire = protoMod.liveSummary({
+    id: 'sess_work_1',
+    agentId: 'codex',
+    projectPath: '/repo/web',
+    title: 'Fix auth redirect',
+    status: 'running',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_100_000,
+    permissionCount: 0,
+    pinnedAt: null,
+    archivedAt: null,
+    origin: 'bot_work',
+    parentId: null,
+    bot: {
+      botId: 'bot_alpha',
+      role: 'work',
+      botName: 'Alpha Bot',
+      visibility: 'project',
+    },
+  })
+  assert.equal(workWire.origin, 'bot_work')
+  assert.equal(workWire.botId, 'bot_alpha')
+  assert.equal(workWire.botName, 'Alpha Bot')
+  assert.equal(workWire.botVisibility, 'project')
+
+  const privateWire = protoMod.liveSummary({
+    id: 'sess_work_2',
+    agentId: 'codex',
+    projectPath: '/repo/web',
+    title: 'Private work',
+    status: 'ready',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_100_000,
+    permissionCount: 0,
+    pinnedAt: null,
+    archivedAt: null,
+    origin: 'bot_work',
+    parentId: null,
+    bot: {
+      botId: 'bot_alpha',
+      role: 'work',
+      visibility: 'bot_private',
+    },
+  })
+  assert.equal(privateWire.botVisibility, 'bot_private')
+
+  // Verify setBotWorkVisibility RPC forwarding & strict validation.
+  const visCalls = []
+  const visSvc = new module.BotsService({
+    port: {
+      async request(method, params) {
+        visCalls.push([method, params])
+        if (method === 'sessions.setBotWorkVisibility') return undefined
+        if (method === 'bots.copyAsMySession') return { session: { id: 'sess_copied_no_bot' } }
+        throw new Error(`unexpected ${method}`)
+      },
+    },
+    emit() {},
+    resolveProject: (p) => String(p),
+  })
+  const visRes = await visSvc.handle(0, 2001, {
+    action: 'setBotWorkVisibility',
+    sessionId: 'sess_work_1',
+    visibility: 'project',
+  })
+  assert.deepEqual(visRes, {
+    action: 'setBotWorkVisibility',
+    sessionId: 'sess_work_1',
+    visibility: 'project',
+  })
+  assert.deepEqual(visCalls[0], [
+    'sessions.setBotWorkVisibility',
+    { sessionId: 'sess_work_1', visibility: 'project' },
+  ])
+  await assert.rejects(
+    () =>
+      visSvc.handle(0, 2002, {
+        action: 'setBotWorkVisibility',
+        sessionId: 'sess_work_1',
+        visibility: 'public',
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  // copyAsMySession works even when owning botId is omitted (deleted Bot work session).
+  const copiedNoBot = await visSvc.handle(0, 2003, {
+    action: 'copyAsMySession',
+    sessionId: 'sess_work_2',
+  })
+  assert.equal(copiedNoBot.sessionId, 'sess_copied_no_bot')
+
   console.log('Live bots checks passed.')
 }

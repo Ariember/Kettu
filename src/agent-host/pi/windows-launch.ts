@@ -5,8 +5,8 @@
 import { open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
-import { executableProbe, findCommand, needsShell, type Env } from '../find-command'
-import { quoteCmd } from '../quote'
+import { findCommand, executableProbe, needsShell, type Env } from '../find-command'
+import { batchCommandLine } from '../windows-batch'
 
 /** Safe ceiling for `cmd.exe` command lines (leaves headroom below 8,191 for `/d /s /c` and `%*`). */
 export const WINDOWS_CMD_SAFE_LIMIT = 7_500
@@ -274,8 +274,8 @@ export function estimateWindowsCommandLineLength(
   args: readonly string[],
   shell: boolean,
 ): number {
-  const quote = shell ? quoteCmd : quoteWin32Arg
-  return [command, ...args].map(quote).join(' ').length
+  if (shell) return batchCommandLine(command, args).length
+  return [command, ...args].map(quoteWin32Arg).join(' ').length
 }
 
 export type WindowsCommandBudgetResult =

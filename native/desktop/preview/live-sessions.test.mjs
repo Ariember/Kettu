@@ -68,6 +68,11 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   let forkError
   let forkCount = 0
   let openEntries = new Map()
+  let gitChangesHandler
+  let runningWorkError
+  let worktreeInspectHandler
+  let worktreeRemoveHandler
+  let deleteError
   const port = {
     async request(method, data) {
       calls.push([method, data])
@@ -103,7 +108,46 @@ export async function verifyLiveSessions(LiveClient, PortError) {
             entries: [{ id: hidden }],
           }
         case 'sessions.runningWork':
+          if (runningWorkError) throw runningWorkError
           return { sessions: work }
+        case 'git.changes':
+          if (gitChangesHandler) return await gitChangesHandler(data)
+          return []
+        case 'worktrees.inspect':
+          if (worktreeInspectHandler) return await worktreeInspectHandler(data)
+          return {
+            exists: true,
+            branchExists: true,
+            head: 'abc123',
+            uncommitted: 0,
+            unpushed: 0,
+            merged: true,
+            others: [],
+          }
+        case 'worktrees.remove':
+          if (worktreeRemoveHandler) return await worktreeRemoveHandler(data)
+          return {
+            ...record,
+            worktree: record.worktree ? { ...record.worktree, state: 'removed' } : undefined,
+          }
+        case 'sessions.delete': {
+          if (deleteError) throw deleteError
+          const toDelete = new Set([data.sessionId])
+          let grew = true
+          while (grew) {
+            grew = false
+            for (const row of records) {
+              if (row.parentId && toDelete.has(row.parentId) && !toDelete.has(row.id)) {
+                toDelete.add(row.id)
+                grew = true
+              }
+            }
+          }
+          for (let i = records.length - 1; i >= 0; i -= 1) {
+            if (toDelete.has(records[i].id)) records.splice(i, 1)
+          }
+          return
+        }
         case 'sessions.open':
           return {
             session: {
@@ -184,7 +228,12 @@ export async function verifyLiveSessions(LiveClient, PortError) {
           }
           if (ignoreWrite) return
           if (method === 'sessions.rename') record.title = data.title ?? 'Generated'
-          if (method === 'sessions.pin') record.pinnedAt = data.pinned ? 3 : null
+          if (method === 'sessions.pin') {
+            record.pinnedAt = data.pinned ? 3 : null
+            if (!data.pinned) delete record.pinScope
+            else if (data.scope === 'project' && !record.scratch) record.pinScope = 'project'
+            else delete record.pinScope
+          }
           if (method === 'sessions.markUnread') {
             record.attention = data.unread ? 'unread' : 'none'
           }
@@ -213,6 +262,9 @@ export async function verifyLiveSessions(LiveClient, PortError) {
         settings: {
           remember: async (id) => remembered.push(id),
           locale: () => 'en',
+          snapshot: () => ({ updates: { automatic: 'off', source: 'auto', channel: 'stable' } }),
+          onUpdatesPreferenceChange: () => () => {},
+          desktopUpdatesRuntimeSnapshot: () => null,
           onExternalChange: () => () => {},
         },
         agentsReady: () => Promise.resolve(),
@@ -265,12 +317,18 @@ export async function verifyLiveSessions(LiveClient, PortError) {
     null,
     { action: 'archive', session: 'saved' },
     { action: 'archive', handle: 'saved' },
-    { action: 'archive', handle, subSessions: true },
+    { action: 'archive', handle, subSessions: 'yes' },
     { action: 'restore', handle },
     { action: 'sessions.delete', handle },
+    { action: 'delete', handle, removeWorktree: 'bad' },
+    { action: 'inspectDelete', handles: [] },
+    { action: 'inspectDelete', handles: [''] },
+    { action: 'inspectArchive', handles: 'not-array' },
     { action: 'list', page: 1 },
     { action: 'list', page: 0, cursor: hidden },
     { action: 'pin', handle, pinned: 1 },
+    { action: 'pin', handle, pinned: true, scope: 'invalid' },
+    { action: 'pin', handle, pinned: false, scope: 'project' },
     { action: 'pin', handle, pinned: true, sessionId: 'other' },
     ...['', ' ', '\ud800', '\n', '\0x', '🦊'.repeat(101), 0].map((title) => ({
       action: 'rename',
@@ -1068,7 +1126,313 @@ export async function verifyLiveSessions(LiveClient, PortError) {
       .error,
     'operation_restricted',
   )
+  lookup = undefined
 
+  await client.close()
+
+  // Scoped pin, archive with subSessions, inspectDelete (at-stake / fail-closed), and real delete
+  // (active, parent+descendants, archived, busy rejection, worktree removal, and error recovery).
+  const wtPath = path.resolve('session-project-wt-del')
+  const delParent = {
+    ...saved,
+    id: 'del-parent',
+    title: 'Parent session',
+    agentId: 'codex',
+    parentId: null,
+    archivedAt: null,
+    pinnedAt: null,
+    worktree: {
+      branch: 'kettu/del-feat',
+      path: wtPath,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  const delChild = {
+    ...saved,
+    id: 'del-child',
+    title: 'Child session',
+    agentId: 'codex',
+    parentId: 'del-parent',
+    archivedAt: null,
+    pinnedAt: null,
+    worktree: undefined,
+  }
+  const delClean = {
+    ...saved,
+    id: 'del-clean',
+    title: 'Clean session',
+    agentId: 'codex',
+    parentId: null,
+    archivedAt: null,
+    pinnedAt: null,
+    worktree: undefined,
+  }
+  const delBusy = {
+    ...saved,
+    id: 'del-busy',
+    title: 'Busy session',
+    agentId: 'codex',
+    status: 'running',
+    parentId: null,
+    archivedAt: null,
+    pinnedAt: null,
+    worktree: undefined,
+  }
+  const delArchived = {
+    ...saved,
+    id: 'del-archived',
+    title: 'Archived session',
+    agentId: 'codex',
+    parentId: null,
+    archivedAt: 99,
+    pinnedAt: null,
+    worktree: undefined,
+  }
+  records.splice(0, records.length, delParent, delChild, delClean, delBusy, delArchived)
+  projects = [project]
+  archivedPage = undefined
+  work = []
+  runningWorkError = undefined
+  gitChangesHandler = undefined
+  worktreeInspectHandler = undefined
+  worktreeRemoveHandler = undefined
+  deleteError = undefined
+  frames.length = 0
+
+  const delCatalog = await connect()
+  const handleOf = (id) => delCatalog.find((row) => row.id === id).handle
+  const cleanHandle = handleOf('del-clean')
+  const parentHandle = handleOf('del-parent')
+  const childHandle = handleOf('del-child')
+  const busyHandle = handleOf('del-busy')
+
+  // Scoped pin to project then switch to global then unpin.
+  const pinProjRes = await invoke(
+    { action: 'pin', handle: cleanHandle, pinned: true, scope: 'project' },
+    11,
+  )
+  assert.equal(pinProjRes.data.session.pinScope, 'project')
+  assert.deepEqual(params('sessions.pin').at(-1), {
+    sessionId: 'del-clean',
+    pinned: true,
+    scope: 'project',
+  })
+  const pinGlobalRes = await invoke(
+    { action: 'pin', handle: cleanHandle, pinned: true, scope: 'global' },
+    11,
+  )
+  assert.equal(pinGlobalRes.data.session.pinScope, undefined)
+  assert.equal(pinGlobalRes.data.session.pinnedAt, 3)
+  assert.equal(
+    (await invoke({ action: 'pin', handle: cleanHandle, pinned: false }, 11)).data.session.pinnedAt,
+    null,
+  )
+
+  // inspectArchive reports unselected sub-sessions and fails closed on runningWork errors.
+  const archInspect = (await invoke({ action: 'inspectArchive', handles: [parentHandle] }, 0)).data
+  assert.equal(archInspect.subSessionCount, 1)
+  assert.equal(archInspect.runningWork.unverified, false)
+  const archInspectBoth = (
+    await invoke({ action: 'inspectArchive', handles: [parentHandle, childHandle] }, 0)
+  ).data
+  assert.equal(archInspectBoth.subSessionCount, 0)
+
+  // archive with subSessions: true blocks when a child has running work, succeeds when idle.
+  work = [{ sessionId: 'del-child', turn: true, title: hidden }]
+  assert.equal(
+    (await invoke({ action: 'archive', handle: parentHandle, subSessions: true }, 12)).error,
+    'session_busy',
+  )
+  work = []
+  assert.equal(
+    (await invoke({ action: 'archive', handle: cleanHandle, subSessions: true }, 11)).data.session
+      .archivedAt,
+    4,
+  )
+  assert.deepEqual(params('sessions.archive').at(-1), { sessionId: 'del-clean', subSessions: true })
+  // Restore clean so we can test delete flows on it.
+  assert.equal(
+    (await invoke({ action: 'restore', handle: cleanHandle }, 11)).data.session.archivedAt,
+    null,
+  )
+
+  // inspectDelete: clean session -> canDeleteAtOnce: true.
+  gitChangesHandler = async () => []
+  const inspectClean = (await invoke({ action: 'inspectDelete', handles: [cleanHandle] }, 0)).data
+  assert.equal(inspectClean.canDeleteAtOnce, true)
+  assert.equal(inspectClean.canArchive, true)
+  assert.equal(inspectClean.descendantCount, 0)
+  assert.equal(inspectClean.runningWork.unverified, false)
+
+  // inspectDelete: uncommitted git changes block quick delete.
+  gitChangesHandler = async () => [{ path: 'a.ts' }, { path: 'b.ts' }]
+  const inspectDirty = (await invoke({ action: 'inspectDelete', handles: [cleanHandle] }, 0)).data
+  assert.equal(inspectDirty.canDeleteAtOnce, false)
+  assert.equal(inspectDirty.folders[0].files, 2)
+
+  // inspectDelete: git.changes failure fails closed (files: null).
+  gitChangesHandler = async () => {
+    throw new Error(hidden)
+  }
+  const inspectGitFail = (await invoke({ action: 'inspectDelete', handles: [cleanHandle] }, 0)).data
+  assert.equal(inspectGitFail.canDeleteAtOnce, false)
+  assert.equal(inspectGitFail.folders[0].files, null)
+
+  // inspectDelete: runningWork failure fails closed (unverified: true).
+  gitChangesHandler = async () => []
+  runningWorkError = new Error(hidden)
+  const inspectWorkFail = (await invoke({ action: 'inspectDelete', handles: [cleanHandle] }, 0))
+    .data
+  assert.equal(inspectWorkFail.canDeleteAtOnce, false)
+  assert.equal(inspectWorkFail.runningWork.unverified, true)
+  runningWorkError = undefined
+
+  // inspectDelete: parent + child dedupes roots, counts descendants, and inspects live worktree.
+  worktreeInspectHandler = async () => ({
+    exists: true,
+    branchExists: true,
+    head: 'deadbeef',
+    uncommitted: 1,
+    unpushed: 2,
+    merged: false,
+    others: [],
+  })
+  const inspectTree = (
+    await invoke({ action: 'inspectDelete', handles: [parentHandle, childHandle] }, 0)
+  ).data
+  assert.deepEqual(inspectTree.rootHandles, [parentHandle])
+  assert.equal(inspectTree.descendantCount, 1)
+  assert.equal(inspectTree.canDeleteAtOnce, false)
+  assert.equal(inspectTree.worktrees.length, 1)
+  assert.equal(inspectTree.worktrees[0].branch, 'kettu/del-feat')
+  assert.equal(inspectTree.worktrees[0].uncommitted, 1)
+  assert.equal(inspectTree.worktrees[0].unpushed, 2)
+  assert.equal(inspectTree.worktrees[0].othersCount, 0)
+
+  // delete rejects busy/running sessions without calling sessions.delete.
+  assert.equal((await invoke({ action: 'delete', handle: busyHandle }, 14)).error, 'session_busy')
+  assert.equal(params('sessions.delete').length, 0)
+
+  // delete error recovery: host failure keeps session in directory so follow-up rename/delete works.
+  deleteError = makePortError(PortError, 'conflict', hidden)
+  assert.equal(
+    (await invoke({ action: 'delete', handle: cleanHandle }, 11)).error,
+    'request_failed',
+  )
+  deleteError = undefined
+  assert.equal(
+    (await invoke({ action: 'rename', handle: cleanHandle, title: 'Still alive' }, 11)).data.session
+      .title,
+    'Still alive',
+  )
+  const deletedClean = (await invoke({ action: 'delete', handle: cleanHandle }, 11)).data
+  assert.equal(deletedClean.key, 'del-clean')
+  assert.deepEqual(deletedClean.deleted, ['del-clean'])
+  assert.equal(
+    (await invoke({ action: 'rename', handle: cleanHandle, title: 'Gone' }, 11)).error,
+    'not_found',
+  )
+
+  // delete with removeWorktree: failure in worktrees.remove aborts before sessions.delete.
+  worktreeRemoveHandler = async () => {
+    throw makePortError(PortError, 'busy', hidden)
+  }
+  const delBeforeWtFail = params('sessions.delete').length
+  assert.equal(
+    (await invoke({ action: 'delete', handle: parentHandle, removeWorktree: 'delete_branch' }, 12))
+      .error,
+    'session_busy',
+  )
+  assert.equal(params('sessions.delete').length, delBeforeWtFail)
+
+  // delete parent with removeWorktree: 'keep_branch' removes worktree then deletes parent + child.
+  worktreeRemoveHandler = undefined
+  const deletedParent = (
+    await invoke({ action: 'delete', handle: parentHandle, removeWorktree: 'keep_branch' }, 12)
+  ).data
+  assert.equal(deletedParent.key, 'del-parent')
+  assert.equal(deletedParent.worktreeRemoved, true)
+  assert.deepEqual(deletedParent.deleted, ['del-parent', 'del-child'])
+  assert.equal(params('worktrees.remove').at(-1).branch, 'keep')
+  assert.equal((await invoke({ action: 'delete', handle: childHandle }, 13)).error, 'not_found')
+
+  // Archived sessions can be deleted directly using handle from archived page (id = 0).
+  const archivedList = (await invoke({ action: 'list', page: 0 }, 0)).data
+  const archivedHandle = archivedList.sessions.find((s) => s.id === 'del-archived').handle
+  const deletedArch = (await invoke({ action: 'delete', handle: archivedHandle }, 0)).data
+  assert.equal(deletedArch.key, 'del-archived')
+  assert.deepEqual(deletedArch.deleted, ['del-archived'])
+  assert.equal((await invoke({ action: 'restore', handle: archivedHandle }, 0)).error, 'not_found')
+
+  await client.close()
+
+  // Task, routine and Bot threads open by id without polluting the session catalog.
+  const linkedRows = [
+    {
+      ...saved,
+      id: 'task-work',
+      origin: 'task',
+      task: { taskId: 'task-1', stepId: 's1', stepName: 'Review' },
+    },
+    { ...saved, id: 'routine-work', origin: 'routine', routine: { routineId: 'routine-1' } },
+    { ...saved, id: 'bot-work', origin: 'bot_work', bot: { botId: 'bot-1' } },
+    { ...saved, id: 'bot-main', origin: 'bot_main', bot: { botId: 'bot-2' } },
+  ]
+  records.splice(0, records.length, ...linkedRows)
+  calls.length = 0
+  frames.length = 0
+  lookup = undefined
+  assert.deepEqual(await connect(), [])
+  for (const [n, row] of linkedRows.entries()) {
+    const id = 20 + n
+    const req = { action: 'openLinked', sessionId: row.id }
+    const response = await invoke(req, 0)
+    assert.equal(response.error, undefined)
+    assert.equal(response.data.action, 'openLinked')
+    const projected = response.data.session
+    assert.equal(projected.id, row.id)
+    assert.equal(projected.origin, row.origin)
+    assert.equal(projected.taskId, row.task?.taskId)
+    assert.equal(projected.stepName, row.task?.stepName)
+    assert.equal(projected.routineId, row.routine?.routineId)
+    assert.equal(projected.botId, row.bot?.botId)
+    frames.length = 0
+    send({ op: 'open', session: row.id, id, epoch: 7 })
+    await client.drain()
+    assert.ok(frames.some((frame) => frame.op === 'thread' && frame.id === id && frame.epoch === 7))
+    frames.length = 0
+    client.receive({ type: 'session.summary', summary: { ...row, title: 'Updated work' } })
+    assert.ok(
+      frames.some((frame) => frame.op === 'summary' && frame.session.title === 'Updated work'),
+    )
+    if (row.origin === 'bot_work') {
+      client.receive({
+        type: 'session.summary',
+        summary: { ...row, origin: 'user', bot: null, title: 'Detached' },
+      })
+      assert.ok(
+        frames.some(
+          (frame) =>
+            frame.op === 'summary' &&
+            frame.session.id === row.id &&
+            !frame.session.origin &&
+            !frame.session.botId,
+        ),
+      )
+    }
+    send({ op: 'detach', id, epoch: 7 })
+    await client.drain()
+    frames.length = 0
+  }
+  const openLinked = { action: 'openLinked', sessionId: 'unavailable' }
+  lookup = { summary: { ...linkedRows[0], id: 'unavailable', archivedAt: 77 } }
+  assert.equal((await invoke(openLinked, 0)).error, 'not_found')
+  lookup = { summary: { ...linkedRows[1] } }
+  assert.equal((await invoke(openLinked, 0)).error, 'invalid_session_id')
+  lookup = { summary: { ...saved, id: 'unavailable', prepared: {} } }
+  assert.equal((await invoke(openLinked, 0)).error, 'invalid_session_id')
+  assert.equal((await invoke({ ...openLinked, path: projectPath }, 0)).error, 'invalid_request')
   await client.close()
 }
 
@@ -1080,10 +1444,12 @@ if (import.meta.main) {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
   }
-  const [{ module }, { module: rpc }] = await Promise.all([
+  const [{ module }, { module: rpc }, { verifyLiveSessionControls }] = await Promise.all([
     runnerImport(path.join(import.meta.dirname, 'live-client.ts'), options),
     runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'), options),
+    import('./live-session-controls.test.mjs'),
   ])
   await verifyLiveSessions(module.LiveClient, rpc.PortRequestError)
+  await verifyLiveSessionControls(module.LiveClient, rpc.PortRequestError)
   console.log('Live session management checks passed.')
 }

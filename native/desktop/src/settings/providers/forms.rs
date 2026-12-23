@@ -7,15 +7,15 @@ use gpui_component::input::{Input, InputState};
 
 use super::{
     super::controls::{
-        PillTone, card, ghost_btn, inline_select_menu, primary_btn, segmented, select_trigger,
-        status_pill, switch_btn,
+        PillTone, card, danger_btn, ghost_btn, inline_select_menu, primary_btn, segmented,
+        select_trigger, status_pill, switch_btn,
     },
     ViewCtx,
 };
 use crate::{
     Workbench,
     providers_live::{
-        AuthKind, DraftError, EndpointKeyPolicy, Protocol, ProtocolFlags, ProviderEditor,
+        AuthKind, DraftError, EndpointKeyPolicy, Mutation, Protocol, ProtocolFlags, ProviderEditor,
         ProviderItem, Snapshot,
     },
     ui::{Theme, col, icon, row},
@@ -307,6 +307,7 @@ struct EditorShellMeta<'a> {
     subtitle: String,
     submit_id: &'static str,
     submit_label: &'a str,
+    start_action: Option<Div>,
 }
 
 fn render_editor_shell(
@@ -379,7 +380,16 @@ fn render_editor_shell(
                 |this, window, cx| this.stage_active_provider_editor(window, cx),
             ));
         if narrow {
-            col().gap(px(8.)).child(actions)
+            col()
+                .gap(px(8.))
+                .when_some(meta.start_action, |el, start| el.child(start))
+                .child(actions)
+        } else if let Some(start) = meta.start_action {
+            row()
+                .justify_between()
+                .gap(px(8.))
+                .child(start)
+                .child(actions)
         } else {
             row().justify_end().child(actions)
         }
@@ -585,7 +595,8 @@ pub(super) fn render_editor_card(
                     ),
                     subtitle: t.setting("providers.add.nextFromSettings").to_owned(),
                     submit_id: "live-provider-create-stage",
-                    submit_label: t.tr("Review & add", "核对并添加"),
+                    submit_label: t.tr("Add provider", "添加服务商"),
+                    start_action: None,
                 },
                 body,
                 cx,
@@ -679,7 +690,9 @@ pub(super) fn render_editor_card(
                     cx,
                 ));
 
-                if provider.has_custom_headers || provider.has_balance_spec {
+                if (provider.has_custom_headers || provider.has_balance_spec)
+                    && *key_policy != EndpointKeyPolicy::Keep
+                {
                     body = body.child(
                         row()
                             .gap(px(8.))
@@ -696,8 +709,8 @@ pub(super) fn render_editor_card(
                                     .line_height(px(17.))
                                     .text_color(t.c("settings-warn-ink"))
                                     .child(t.tr(
-                                        "This provider has custom headers and/or balance endpoint config on the host. Changing addresses clears them automatically so old tokens or endpoints are never reused across addresses.",
-                                        "该服务商在本机宿主中存在自定义请求头或余额接口配置。修改地址时会自动将其清除，防止旧令牌或配置跨地址复用。",
+                                        "Clearing or replacing the key on an address change also clears custom headers and balance endpoint config on the host.",
+                                        "在变更地址时选择清除或替换密钥，将同时清除宿主上与原地址绑定的自定义请求头和余额接口配置。",
                                     )),
                             ),
                     );
@@ -709,13 +722,13 @@ pub(super) fn render_editor_card(
                             .gap(px(8.))
                             .p(px(12.))
                             .rounded(px(9.))
-                            .bg(t.c("settings-warn-bg"))
+                            .bg(t.c("bg-subtle"))
                             .border_1()
                             .border_color(t.c("border-default"))
                             .child(
                                 row()
                                     .gap(px(6.))
-                                    .child(icon("Shield01Icon", 14., t.c("settings-warn-ink")))
+                                    .child(icon("Shield01Icon", 14., t.c("shell-ink")))
                                     .child(
                                         div()
                                             .flex_1()
@@ -724,8 +737,8 @@ pub(super) fn render_editor_card(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.c("shell-strong"))
                                             .child(t.tr(
-                                                "Credential protection on address change",
-                                                "地址变更凭据保护",
+                                                "Saved API key handling",
+                                                "已存 API 密钥处理方式",
                                             )),
                                     ),
                             )
@@ -733,10 +746,10 @@ pub(super) fn render_editor_card(
                                 div()
                                     .text_size(px(t.ui - 1.))
                                     .line_height(px(17.))
-                                    .text_color(t.c("settings-warn-ink"))
+                                    .text_color(t.c("shell-muted"))
                                     .child(t.tr(
-                                        "To prevent sending the previous API key to a new address, choose whether to clear the stored key or replace it with a new key.",
-                                        "为杜绝将旧凭据静默发往新地址，请选择先清除旧密钥，或输入新地址对应的新密钥进行替换。",
+                                        "By default the host keeps your saved key and pauses requests until you confirm the new destination host, or you can clear/replace it now.",
+                                        "默认保留已存密钥；若目标主机发生变化，宿主会自动暂停请求直到你在详情页确认新地址，也可在此直接清除或替换密钥。",
                                     )),
                             )
                             .child(segmented(
@@ -745,12 +758,16 @@ pub(super) fn render_editor_card(
                                 *key_policy,
                                 &[
                                     (
+                                        EndpointKeyPolicy::Keep,
+                                        t.tr("Keep saved key", "保留旧密钥"),
+                                    ),
+                                    (
                                         EndpointKeyPolicy::Clear,
-                                        t.tr("Clear old key (safe)", "清除旧密钥（安全默认）"),
+                                        t.tr("Clear key", "清除旧密钥"),
                                     ),
                                     (
                                         EndpointKeyPolicy::Replace,
-                                        t.tr("Replace with new key", "替换为新密钥"),
+                                        t.tr("Replace key", "替换为新密钥"),
                                     ),
                                 ],
                                 cx,
@@ -816,12 +833,13 @@ pub(super) fn render_editor_card(
                     title,
                     subtitle: t
                         .tr(
-                            "Update display name, auth mode, or protocol endpoints. Every change requires confirmation.",
-                            "更新显示名称、鉴权方式或协议接口地址。保存前需明确确认。",
+                            "Update display name, auth mode, or protocol endpoints on the local host.",
+                            "更新本机宿主上的显示名称、鉴权方式或协议接口地址。",
                         )
                         .to_owned(),
                     submit_id: "live-provider-edit-stage",
-                    submit_label: t.tr("Review & save", "核对并保存"),
+                    submit_label: t.tr("Save", "保存"),
+                    start_action: None,
                 },
                 body,
                 cx,
@@ -885,6 +903,26 @@ pub(super) fn render_editor_card(
                 format!("Set API key for \"{}\"", provider.name)
             };
 
+            let clear_action = provider.key_configured.then(|| {
+                let clear_pid = provider.id.clone();
+                div().child(danger_btn(
+                    t,
+                    "live-provider-key-clear",
+                    t.tr("Clear key", "清除密钥"),
+                    false,
+                    cx,
+                    move |this, window, cx| {
+                        this.execute_provider_mutation(
+                            Mutation::ClearKey {
+                                provider_id: clear_pid.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    },
+                ))
+            });
+
             Some(render_editor_shell(
                 view,
                 EditorShellMeta {
@@ -896,7 +934,8 @@ pub(super) fn render_editor_card(
                         )
                         .to_owned(),
                     submit_id: "live-provider-key-stage",
-                    submit_label: t.tr("Review & save key", "核对并保存密钥"),
+                    submit_label: t.tr("Save key", "保存密钥"),
+                    start_action: clear_action,
                 },
                 body,
                 cx,
@@ -911,10 +950,7 @@ pub(super) fn render_editor_card(
             protocols,
             validation_error,
         } => {
-            let provider = snapshot
-                .providers
-                .iter()
-                .find(|p| p.id == *provider_id && !p.is_read_only())?;
+            let provider = snapshot.providers.iter().find(|p| p.id == *provider_id)?;
             let mut body = col().gap(px(12.));
             if let Some(err) = *validation_error {
                 body = body.child(render_validation_error(t, err));
@@ -973,10 +1009,6 @@ pub(super) fn render_editor_card(
                 ));
             }
 
-            let protected_disable = editing_model_id
-                .as_deref()
-                .is_some_and(|mid| !snapshot.model_protected_by(&provider.id, mid).is_empty());
-
             body = body.child(
                 row()
                     .gap(px(16.))
@@ -1012,7 +1044,7 @@ pub(super) fn render_editor_card(
                                 t,
                                 "live-provider-model-enabled",
                                 *enabled,
-                                busy || (protected_disable && *enabled),
+                                busy,
                                 cx,
                                 |this, _, cx| this.toggle_model_editor_enabled(cx),
                             )),
@@ -1060,16 +1092,223 @@ pub(super) fn render_editor_card(
                     title,
                     subtitle: t
                         .tr(
-                            "Model changes apply to this provider on the local host after confirmation.",
-                            "确认后将把模型配置写入本机宿主中的该服务商。",
+                            "Saves this model entry to the provider on the local host.",
+                            "将把此模型配置保存到本机宿主中的该服务商。",
                         )
                         .to_owned(),
                     submit_id: "live-provider-model-stage",
                     submit_label: if editing_model_id.is_some() {
-                        t.tr("Review & save model", "核对并保存模型")
+                        t.tr("Save model", "保存模型")
                     } else {
-                        t.tr("Review & add model", "核对并添加模型")
+                        t.tr("Add model", "添加模型")
                     },
+                    start_action: None,
+                },
+                body,
+                cx,
+            ))
+        }
+
+        ProviderEditor::ImportDiscovered {
+            opaque_id,
+            bind_agent,
+            validation_error,
+        } => {
+            let entry = snapshot
+                .discovered
+                .iter()
+                .find(|d| d.opaque_id == *opaque_id)?;
+            let mut body = col().gap(px(12.));
+            if let Some(err) = *validation_error {
+                body = body.child(render_validation_error(t, err));
+            }
+            let key_summary = if entry.key_found {
+                t.tr(
+                    "Detected in config (stays on local host only)",
+                    "在配置文件中检测到密钥（仅保留在本机宿主）",
+                )
+            } else if entry.is_local {
+                t.tr("Local endpoint (no key required)", "本机地址（无需密钥）")
+            } else {
+                t.tr("No API key detected", "未检测到 API 密钥")
+            };
+            let fact = |label: &str, value: String, mono: bool| {
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(SharedString::from(label.to_owned())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_right()
+                            .truncate()
+                            .when(mono, |el| el.font_family("JetBrains Mono"))
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-ink"))
+                            .child(SharedString::from(value)),
+                    )
+            };
+            let mut facts = col()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(px(9.))
+                .bg(t.c("bg-subtle"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .child(fact(
+                    t.tr("Agent", "来源智能体"),
+                    entry.agent_name.clone(),
+                    false,
+                ))
+                .child(fact(
+                    t.tr("Config file", "配置文件"),
+                    entry.source_file_name.clone(),
+                    true,
+                ))
+                .child(fact(
+                    t.tr("Host", "目标主机"),
+                    entry.host_label.clone(),
+                    true,
+                ))
+                .child(fact(
+                    t.tr("Protocol", "协议"),
+                    entry.protocol.label().to_owned(),
+                    false,
+                ))
+                .child(fact(t.tr("API key", "密钥"), key_summary.to_owned(), false));
+            if let Some(model) = &entry.model {
+                facts = facts.child(fact(t.tr("Model", "默认模型"), model.clone(), true));
+            }
+            body = body.child(facts);
+
+            if let Some(matched_name) = entry
+                .matched_provider_name
+                .as_deref()
+                .or(entry.matched_provider_id.as_deref())
+            {
+                let msg = if t.zh {
+                    format!(
+                        "服务商库中已存在「{matched_name}」，确认后将直接关联到 {}，不会重复创建。",
+                        entry.agent_name
+                    )
+                } else {
+                    format!(
+                        "Already in library as \"{matched_name}\". Confirming links it to {} without creating a duplicate.",
+                        entry.agent_name
+                    )
+                };
+                body = body.child(
+                    row()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.c("bg-subtle"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(icon("CheckmarkCircle02Icon", 14., t.c("control-on")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("shell-ink"))
+                                .child(SharedString::from(msg)),
+                        ),
+                );
+            } else if let Some(name_ent) = inputs.name.as_ref() {
+                let invalid = matches!(
+                    validation_error,
+                    Some(
+                        DraftError::NameRequired
+                            | DraftError::NameTooLong
+                            | DraftError::NameInvalid
+                    )
+                );
+                body = body.child(field_block(
+                    t,
+                    t.setting("providers.add.nameLabel"),
+                    None,
+                    styled_input(t, name_ent, false, invalid),
+                ));
+            }
+
+            if entry.matched_provider_id.is_none() {
+                let bind_label = if t.zh {
+                    format!("导入后同时绑定到 {}", entry.agent_name)
+                } else {
+                    format!("Bind to {} after import", entry.agent_name)
+                };
+                body = body.child(
+                    row()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(t.c("bg-subtle"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(t.ui - 0.5))
+                                .text_color(t.c("shell-ink"))
+                                .child(SharedString::from(bind_label)),
+                        )
+                        .child(switch_btn(
+                            t,
+                            "live-provider-import-bind",
+                            *bind_agent,
+                            busy,
+                            cx,
+                            |this, _, cx| this.toggle_import_discovered_bind(cx),
+                        )),
+                );
+            }
+
+            body = body.child(
+                div()
+                    .text_size(px(t.ui - 1.5))
+                    .line_height(px(16.))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.tr(
+                        "Reads the source file only and never modifies your agent configuration.",
+                        "仅只读解析该配置文件，绝不修改原有智能体配置。",
+                    )),
+            );
+
+            let title = if t.zh {
+                format!("导入「{}」", entry.display_name)
+            } else {
+                format!("Import \"{}\"", entry.display_name)
+            };
+            let subtitle = if t.zh {
+                format!(
+                    "从 {} 的 {} 发现的配置",
+                    entry.agent_name, entry.source_file_name
+                )
+            } else {
+                format!(
+                    "Discovered from {} ({})",
+                    entry.agent_name, entry.source_file_name
+                )
+            };
+            Some(render_editor_shell(
+                view,
+                EditorShellMeta {
+                    title,
+                    subtitle,
+                    submit_id: "live-provider-import-confirm",
+                    submit_label: t.setting("providers.discovered.dialog.confirm"),
+                    start_action: None,
                 },
                 body,
                 cx,

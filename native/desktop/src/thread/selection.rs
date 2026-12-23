@@ -55,6 +55,15 @@ pub(super) struct AnchorSpan {
     pub bottom: Pixels,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct FindMarks {
+    pub words: Arc<[String]>,
+    pub active_msg_ix: Option<usize>,
+    pub active_occurrence: usize,
+    pub match_color: Hsla,
+    pub active_color: Hsla,
+}
+
 #[derive(Default)]
 pub(super) struct SelectionState {
     pub anchor: Option<TextPoint>,
@@ -67,6 +76,7 @@ pub(super) struct SelectionState {
     pub down_point: Option<Point<Pixels>>,
     pub hovered_link: Option<(SelectableId, usize)>,
     pub quoted_mark: Option<(TextPoint, TextPoint)>,
+    pub find_marks: Option<FindMarks>,
 }
 
 impl SelectionState {
@@ -113,6 +123,12 @@ impl SelectionState {
                 seg.node.msg_ix += delta;
             }
         }
+        if let Some(marks) = &mut self.find_marks
+            && let Some(active) = &mut marks.active_msg_ix
+            && *active >= from
+        {
+            *active += delta;
+        }
     }
 
     pub fn clamp_len(&mut self, msg_count: usize) {
@@ -133,6 +149,59 @@ impl SelectionState {
         {
             self.quoted_mark = None;
         }
+        if let Some(marks) = &mut self.find_marks
+            && marks.active_msg_ix.is_some_and(|ix| ix >= msg_count)
+        {
+            marks.active_msg_ix = None;
+        }
+    }
+
+    /// Computes vertical screen bounds `(top, bottom)` of the `occurrence`-th match
+    /// inside `msg_ix` across painted segments so the thread scroller can bring the
+    /// exact matching line into view.
+    pub fn find_occurrence_vertical_bounds(
+        &self,
+        msg_ix: usize,
+        occurrence: usize,
+        words: &[String],
+    ) -> Option<(Pixels, Pixels)> {
+        if words.is_empty() {
+            return None;
+        }
+        let mut segments: Vec<&PaintedSegment> = self
+            .painted
+            .iter()
+            .filter(|seg| seg.node.msg_ix == msg_ix)
+            .collect();
+        if segments.is_empty() {
+            return None;
+        }
+        segments.sort_by_key(|seg| seg.node.seg_ix);
+
+        let mut running = 0usize;
+        let mut last_hit: Option<(&PaintedSegment, Range<usize>)> = None;
+        for seg in segments {
+            let ranges = super::find::find_match_ranges(&seg.raw_text, words, &seg.pad_bytes, 512);
+            for range in ranges {
+                if running == occurrence {
+                    let top = seg
+                        .layout
+                        .position_for_index(range.start)
+                        .map_or(seg.bounds.top(), |p| p.y);
+                    let line_h = seg.layout.line_height().max(px(16.0));
+                    return Some((top, top + line_h));
+                }
+                last_hit = Some((seg, range));
+                running += 1;
+            }
+        }
+        let (seg, range) = last_hit?;
+        let top = seg
+            .layout
+            .position_for_index(range.start)
+            .map_or(seg.bounds.top(), |p| p.y);
+        let line_h = seg.layout.line_height().max(px(16.0));
+        Some((top, top + line_h))
     }
 
     pub fn update_hovered_link(&mut self, pos: Point<Pixels>) -> bool {
@@ -701,7 +770,7 @@ impl Element for SelectableText {
     ) {
         let layout = self.styled_text.layout();
 
-        let (sel_range, quoted_range, hovered_link_ix) = {
+        let (sel_range, quoted_range, hovered_link_ix, find_spans) = {
             let sel = self.selection.borrow();
             let range = sel.range_for_node(self.node, self.raw_text.len());
             let quoted = if range.is_none() {
@@ -718,7 +787,48 @@ impl Element for SelectableText {
                 } else {
                     None
                 };
-            (range, quoted, hovered_ix)
+            let find_spans = sel.find_marks.as_ref().and_then(|marks| {
+                let ranges = super::find::find_match_ranges(
+                    &self.raw_text,
+                    &marks.words,
+                    &self.pad_bytes,
+                    512,
+                );
+                if ranges.is_empty() {
+                    return None;
+                }
+                let active_local = if marks.active_msg_ix == Some(self.node.msg_ix) {
+                    let mut prior = 0usize;
+                    let mut later = 0usize;
+                    for seg in &sel.painted {
+                        if seg.node.msg_ix != self.node.msg_ix
+                            || seg.node.seg_ix == self.node.seg_ix
+                        {
+                            continue;
+                        }
+                        let cnt = super::find::find_match_ranges(
+                            &seg.raw_text,
+                            &marks.words,
+                            &seg.pad_bytes,
+                            512,
+                        )
+                        .len();
+                        if seg.node.seg_ix < self.node.seg_ix {
+                            prior += cnt;
+                        } else {
+                            later += cnt;
+                        }
+                    }
+                    let total_in_msg = prior + ranges.len() + later;
+                    let clamped_occ = marks.active_occurrence.min(total_in_msg.saturating_sub(1));
+                    (clamped_occ >= prior && clamped_occ < prior + ranges.len())
+                        .then_some(clamped_occ - prior)
+                } else {
+                    None
+                };
+                Some((ranges, active_local, marks.match_color, marks.active_color))
+            });
+            (range, quoted, hovered_ix, find_spans)
         };
 
         window.set_cursor_style(
@@ -762,6 +872,24 @@ impl Element for SelectableText {
         }
 
         let _ = layout.paint_background(window, cx);
+
+        if let Some((ranges, active_local, match_color, active_color)) = find_spans {
+            for (idx, range) in ranges.into_iter().enumerate() {
+                let is_active = active_local == Some(idx);
+                paint_span_quads(
+                    layout,
+                    &self.raw_text,
+                    bounds,
+                    range,
+                    SpanPaint {
+                        color: if is_active { active_color } else { match_color },
+                        radius: px(2.5),
+                        inset_y: px(0.5),
+                    },
+                    window,
+                );
+            }
+        }
 
         if let Some(range) = quoted_range {
             paint_span_quads(

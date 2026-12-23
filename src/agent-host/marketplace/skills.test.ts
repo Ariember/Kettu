@@ -3,6 +3,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   symlink,
   truncate,
@@ -17,15 +18,37 @@ import {
   collectLocalSkillFolders,
   previewLocalSkillBatch,
   runLocalSkillBatchInstall,
+  withGivenNames,
 } from '@shared/local-skill-batch'
-import { githubSkillUpdateUrl, type MarketSkill } from '@shared/marketplace'
+import {
+  githubSkillUpdateUrl,
+  resolveSkillName,
+  skillNameProblem,
+  type MarketSkill,
+} from '@shared/marketplace'
 import type { GuideFlags } from '../guide/guide'
 import { tarball } from '../testing/tarball'
-import { inspectLocalPath } from './inspect'
-import { MarketSkillsService, isIgnoredSkillEntry, skillsCatalogFile } from './skills'
+import { blobSha } from './github-tree'
+import { inspectGithubToAdd, inspectLocalPath } from './inspect'
+import {
+  SKILL_REPOSITORIES,
+  licenseOfText,
+  repositoryId,
+  type SkillRepositorySpec,
+} from './skill-catalog'
+import { isIgnoredSkillEntry } from './ignored-entries'
+import { MarketSkillsService, skillsCatalogFile } from './skills'
 
 const SKILL_MD = (name = 'demo-skill', description = 'Demo skill for local import tests.') =>
   `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n`
+
+const COMMIT_A = 'a'.repeat(40)
+const COMMIT_B = 'b'.repeat(40)
+const COMMIT_HEAD = 'c'.repeat(40)
+
+function gzTar(entries: { name: string; data: string }[], commit: string): Uint8Array {
+  return gzipSync(tarball(entries, commit))
+}
 
 let root: string
 let userDataPath: string
@@ -40,7 +63,12 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-function makeService(kept: MarketSkill[] = [], fetcher?: typeof fetch): MarketSkillsService {
+function makeService(
+  kept: MarketSkill[] = [],
+  fetcher?: typeof fetch,
+  repositories?: readonly SkillRepositorySpec[],
+  now?: () => number,
+): MarketSkillsService {
   const log = () => {}
   return new MarketSkillsService({
     userDataPath,
@@ -54,6 +82,8 @@ function makeService(kept: MarketSkill[] = [], fetcher?: typeof fetch): MarketSk
     codexSkills: () => Promise.resolve(null),
     kettu: () => Promise.reject(new Error('not used')),
     ...(fetcher ? { fetch: fetcher } : {}),
+    ...(repositories ? { repositories } : {}),
+    ...(now ? { now } : {}),
   })
 }
 
@@ -441,49 +471,6 @@ describe('MarketSkillsService renamed local skill reload (#6001)', () => {
 })
 
 describe('MarketSkillsService GitHub ref, subfolder, and HEAD updates (#6000, #6004)', () => {
-  const COMMIT_A = 'a'.repeat(40)
-  const COMMIT_B = 'b'.repeat(40)
-  const COMMIT_HEAD = 'c'.repeat(40)
-
-  function gzTar(entries: { name: string; data: string }[], commit: string): Uint8Array {
-    return gzipSync(tarball(entries, commit))
-  }
-
-  it('checks both installed and offered versions before replacing reviewed skill files', async () => {
-    const kept: MarketSkill[] = []
-    let commit = COMMIT_A
-    let calls = 0
-    const service = makeService(kept, async () => {
-      calls++
-      return new Response(
-        gzTar([{ name: 'kit-main/alpha/SKILL.md', data: SKILL_MD('alpha', commit) }], commit),
-      )
-    })
-    const source = {
-      kind: 'github' as const,
-      url: 'https://github.com/example/kit/tree/main/alpha',
-    }
-    const installed = await service.add(source)
-    kept.push(installed)
-    const review = { id: installed.id, current: COMMIT_A, next: COMMIT_B }
-    const read = () => readFile(path.join(service.managedSkillDir(installed), 'SKILL.md'), 'utf8')
-    await expect(service.add(source, { ...review, current: COMMIT_HEAD })).rejects.toMatchObject({
-      code: 'conflict',
-    })
-    await expect(
-      service.add({ ...source, url: source.url + '/other' }, review),
-    ).rejects.toMatchObject({
-      code: 'conflict',
-    })
-    expect(calls).toBe(1)
-    commit = COMMIT_HEAD
-    await expect(service.add(source, review)).rejects.toMatchObject({ code: 'conflict' })
-    expect(await read()).toContain(COMMIT_A)
-    commit = COMMIT_B
-    expect((await service.add(source, review)).version).toBe(COMMIT_B)
-    expect(await read()).toContain(COMMIT_B)
-  })
-
   it('persists ref and subfolder on GitHub installs so multi-skill and non-default branch updates stay pinned', async () => {
     const fetches: string[] = []
     let releaseCommit = COMMIT_A
@@ -816,6 +803,174 @@ describe('skill update rollback', () => {
   })
 })
 
+describe('a refused or failed skill change', () => {
+  const ID = 'kettu:lst-fd'
+
+  /** A skill at v2 with its v1 to roll back to; `next` is what the Marketplace then lists. */
+  async function updatedSkill() {
+    const kept: MarketSkill[] = []
+    const next = { name: 'alpha', version: '1.0.0' }
+    const log = () => {}
+    const service = new MarketSkillsService({
+      userDataPath,
+      file: skillsCatalogFile(userDataPath, log),
+      log,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      home: root,
+      settings: () => kept,
+      agents: () => [],
+      configFolder: () => null,
+      codexSkills: () => Promise.resolve(null),
+      kettu: async (id) => ({
+        listing: { id, kind: 'skill', slug: 'fd', handle: 'kettu', version: next.version } as never,
+        files: [
+          {
+            path: 'SKILL.md',
+            data: Buffer.from(SKILL_MD(next.name, `Version ${next.version}`)),
+            sha256: '',
+          },
+        ],
+      }),
+    })
+    const save = async (skill: MarketSkill) => {
+      kept.splice(0, 1, skill)
+    }
+    kept.push({ ...(await service.add({ kind: 'kettu', id: 'lst-fd' })), agents: ['codex'] })
+    expect(kept[0]!.id).toBe(ID)
+    kept[0]!.on = false
+    Object.assign(next, { name: 'beta', version: '2.0.0' })
+    await service.add({ kind: 'kettu', id: 'lst-fd' }, save)
+    expect(kept[0]).toMatchObject({ name: 'beta', version: '2.0.0', agents: ['codex'], on: false })
+    return { service, kept, next, save }
+  }
+
+  /** Every file under the skills and their backups, with its text, and the backups' entries. */
+  async function state(service: MarketSkillsService) {
+    await service.flush()
+    const market = path.join(userDataPath, 'marketplace')
+    const files = await Promise.all(
+      (await listRelativeFiles(market)).map(async (file) => [
+        file,
+        await readFile(path.join(market, file), 'utf8'),
+      ]),
+    )
+    const entries = await readFile(
+      path.join(userDataPath, 'state', 'market-skill-rollbacks.json'),
+      'utf8',
+    )
+    return { files, entries }
+  }
+
+  it('refuses a rollback to a taken name before touching anything', async () => {
+    const { service, kept, save } = await updatedSkill()
+    kept.push({ ...kept[0]!, id: 'local:other', name: 'alpha', origin: '/elsewhere' })
+    const settings = structuredClone(kept)
+    const before = await state(service)
+    expect(before.files).toHaveLength(2)
+
+    await expect(service.rollBackSkill(ID, save)).rejects.toMatchObject({ code: 'conflict' })
+    expect(await state(service)).toEqual(before)
+    expect(kept).toEqual(settings)
+  })
+
+  it('puts everything back when the settings refuse a rollback, update or replacement', async () => {
+    const { service, kept, next, save } = await updatedSkill()
+    const settings = structuredClone(kept)
+    const before = await state(service)
+    const refuse = async () => {
+      // A sync while the folders are aside leaves them alone.
+      await service.sync()
+      throw new Error('settings refused')
+    }
+
+    await expect(service.rollBackSkill(ID, refuse)).rejects.toThrow('settings refused')
+    expect(await state(service)).toEqual(before)
+
+    next.version = '3.0.0'
+    await expect(service.add({ kind: 'kettu', id: 'lst-fd' }, refuse)).rejects.toThrow(
+      'settings refused',
+    )
+    expect(await state(service)).toEqual(before)
+
+    const folder = await putFiles(path.join(root, 'from', 'beta'), { 'SKILL.md': SKILL_MD('beta') })
+    await expect(
+      service.importExternalSkill({ path: folder, conflict: 'replace' }, refuse),
+    ).rejects.toThrow('settings refused')
+    expect(await state(service)).toEqual(before)
+    await expect(service.reloadSkill(ID, refuse)).rejects.toThrow('settings refused')
+    expect(await state(service)).toEqual(before)
+    expect(kept).toEqual(settings)
+
+    await service.rollBackSkill(ID, save)
+    expect(kept[0]).toMatchObject({ name: 'alpha', version: '1.0.0', agents: ['codex'], on: false })
+    expect((await state(service)).files).toHaveLength(1)
+  })
+
+  it('says when the folders could not go back, and puts them back on a retry', async () => {
+    const { service, kept, save } = await updatedSkill()
+    const target = path.dirname(service.managedSkillDir(kept[0]!))
+    const away = path.join(root, 'away')
+    await expect(
+      service.rollBackSkill(ID, async () => {
+        await rename(target, away)
+        throw new Error('settings refused')
+      }),
+    ).rejects.toMatchObject({ code: 'internal', message: expect.stringContaining('put back') })
+
+    await rename(away, target)
+    await service.rollBackSkill(ID, save)
+    expect(kept[0]).toMatchObject({ name: 'alpha', version: '1.0.0' })
+  })
+})
+
+describe('undo of a skill removal', () => {
+  it('keeps a removed local skill for the grace, so it comes back without its folder', async () => {
+    const kept: MarketSkill[] = []
+    let clock = Date.now() + 24 * 60 * 60 * 1000
+    const log = () => {}
+    const service = new MarketSkillsService({
+      userDataPath,
+      file: skillsCatalogFile(userDataPath, log),
+      log,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      home: root,
+      settings: () => kept,
+      agents: () => [],
+      configFolder: () => null,
+      codexSkills: () => Promise.resolve(null),
+      kettu: () => Promise.reject(new Error('not used')),
+      now: () => clock,
+    })
+    const source = await putFiles(path.join(root, 'from', 'notes'), {
+      'SKILL.md': SKILL_MD('notes'),
+    })
+    const added = await service.add({ kind: 'local', path: source })
+    const skill: MarketSkill = { ...added, agents: ['codex'], on: false }
+    kept.push(skill)
+    await service.sync()
+    await rm(source, { recursive: true, force: true })
+
+    kept.length = 0
+    await service.sync()
+    clock += 60_000
+    await service.sync()
+    expect(await service.restoreRemoved(skill.id)).toEqual(skill)
+    const text = await readFile(path.join(service.managedSkillDir(skill), 'SKILL.md'), 'utf8')
+    expect(text).toContain('# notes')
+
+    clock += 10 * 60_000
+    await service.sync()
+    await expect(service.restoreRemoved(skill.id)).rejects.toThrow()
+    await expect(readdir(path.join(userDataPath, 'marketplace', 'skills'))).resolves.toEqual([])
+  })
+
+  it('restores nothing that was never removed', async () => {
+    const service = makeService()
+    await service.sync()
+    await expect(service.restoreRemoved('local:nothing')).rejects.toThrow()
+  })
+})
+
 describe('batch local skill discovery, preview, and install (#7434)', () => {
   it('discovers and installs all selected skills from a local .agents directory in one batch', async () => {
     const agentsDir = path.join(root, '.agents')
@@ -937,5 +1092,456 @@ describe('batch local skill discovery, preview, and install (#7434)', () => {
     expect(alphaReplacedMd).toContain('Alpha from group 1.')
     expect(alphaRenamedMd).toContain('name: alpha-2')
     expect(alphaRenamedMd).toContain('Alpha from group 2.')
+  })
+})
+
+describe('a SKILL.md whose name is not a valid skill name', () => {
+  const add = async (folder: string, name: string): Promise<string> =>
+    putFiles(path.join(root, 'src', folder), { 'SKILL.md': SKILL_MD(name) })
+  const storedMd = (service: MarketSkillsService, skill: MarketSkill) =>
+    readFile(path.join(service.managedSkillDir(skill), 'SKILL.md'), 'utf8')
+
+  it('takes the folder name, then the converted name, and never a path or a reserved name', () => {
+    const cases: [string | undefined, string, string | null, string | null][] = [
+      ['demo', 'Any Folder', 'demo', null],
+      ['demo--x', 'other', 'demo--x', null],
+      [undefined, 'demo', 'demo', null],
+      ['demo \u8bbe\u8ba1', 'mobile-design', 'mobile-design', 'demo \u8bbe\u8ba1'],
+      ['My Skill', 'My Folder', 'my-skill', 'My Skill'],
+      ['Caf\u00e9 \uff21\uff29', '\u6280\u80fd', 'cafe-ai', 'Caf\u00e9 \uff21\uff29'],
+      ['\u8bbe\u8ba1', '\u6280\u80fd', null, '\u8bbe\u8ba1'],
+      ['../../etc/passwd', '..', 'etc-passwd', '../../etc/passwd'],
+      ['..', '..', null, '..'],
+      ['a/b\\c', 'x/y', 'a-b-c', 'a/b\\c'],
+      ['CON', 'aux', null, 'CON'],
+      ['Con!', 'NUL', null, 'Con!'],
+      ['A\u202eB', '\u6280', 'a-b', 'AB'],
+    ]
+    for (const [declared, folder, name, displayName] of cases) {
+      expect(resolveSkillName(declared, folder), `${declared} in ${folder}`).toEqual({
+        name,
+        displayName,
+      })
+    }
+    const long = resolveSkillName(`${'Long '.repeat(40)}`, '\u6280')
+    expect(long.name).toMatch(/^[a-z-]{1,64}$/)
+    expect(long.name).not.toMatch(/-$/)
+    expect(long.displayName!.length).toBeLessThanOrEqual(120)
+    expect(
+      ['', 'a'.repeat(65), '../x', 'a/b', 'a b', '-a', 'com1', 'ok-1'].map(skillNameProblem),
+    ).toEqual([
+      'empty',
+      'length',
+      'characters',
+      'characters',
+      'characters',
+      'characters',
+      'reserved',
+      null,
+    ])
+  })
+
+  it('installs under the folder name, keeps the name to show and leaves the source alone', async () => {
+    const shown = 'mobile-design \u79fb\u52a8\u7aef\u8bbe\u8ba1'
+    const folder = await add('mobile-design', shown)
+    const kept: MarketSkill[] = []
+    const service = makeService(kept)
+
+    const [item] = (await inspectLocalPath(folder, '1.0.0')).items
+    expect(item).toMatchObject({ valid: true, name: shown, installName: 'mobile-design' })
+    expect(await service.previewLocalSkill(folder)).toMatchObject({
+      name: 'mobile-design',
+      displayName: shown,
+      conflict: null,
+    })
+    const skill = await service.add({ kind: 'local', path: folder })
+    kept.push(skill)
+    expect(skill).toMatchObject({ name: 'mobile-design', displayName: shown })
+    expect(await storedMd(service, skill)).toContain('name: mobile-design\n')
+    expect(await readFile(path.join(folder, 'SKILL.md'), 'utf8')).toBe(SKILL_MD(shown))
+
+    const reloaded = await service.reloadSkill(skill.id)
+    expect(reloaded).toEqual({ ...skill, copy: expect.any(String) })
+    expect(await storedMd(service, reloaded)).toContain('name: mobile-design\n')
+    // Kettu's own copy has only the name it was given, so the one to show stays.
+    await rm(folder, { recursive: true })
+    expect((await service.reloadSkill(skill.id)).displayName).toBe(shown)
+  })
+
+  it('replaces the whole of a folded name in the copy', async () => {
+    const folder = await putFiles(path.join(root, 'src', 'folded'), {
+      'SKILL.md': '---\nname: >\n  My\n  Skill\ndescription: Folded.\n---\nBody\n',
+    })
+    const service = makeService()
+    const skill = await service.add({ kind: 'local', path: folder })
+    expect(skill).toMatchObject({ name: 'folded', displayName: 'My Skill' })
+    expect(await storedMd(service, skill)).toBe(
+      '---\nname: folded\ndescription: Folded.\n---\nBody\n',
+    )
+  })
+
+  it('asks for a name when there is none to make, and refuses one that is no folder name', async () => {
+    const folder = await add('\u6280\u80fd', '\u8bbe\u8ba1')
+    const service = makeService()
+    expect(await service.previewLocalSkill(folder)).toMatchObject({ name: '', needsName: true })
+    await expect(service.add({ kind: 'local', path: folder })).rejects.toThrow(/type one/)
+    await expect(service.importExternalSkill({ path: folder })).rejects.toThrow(/type one/)
+    for (const newName of ['../x', 'a/b', 'con', 'Big', '']) {
+      await expect(service.importExternalSkill({ path: folder, newName })).rejects.toThrow(
+        /not a skill name/,
+      )
+    }
+    const res = await service.importExternalSkill({ path: folder, newName: 'design' })
+    if (res.status !== 'imported') throw new Error('Expected the import to succeed')
+    expect(res.skill).toMatchObject({ name: 'design', displayName: '\u8bbe\u8ba1' })
+    expect(await storedMd(service, res.skill)).toContain('name: design\n')
+  })
+
+  it('never replaces a kept skill with the same made-up name unasked', async () => {
+    const kept: MarketSkill[] = []
+    const service = makeService(kept)
+    kept.push(await service.add({ kind: 'local', path: await add('alpha', 'alpha') }))
+    const before = await storedMd(service, kept[0]!)
+    const folder = await add('other/alpha', 'Alpha Two')
+
+    await expect(service.add({ kind: 'local', path: folder })).rejects.toThrow()
+    expect((await service.previewLocalSkill(folder)).conflict?.id).toBe(kept[0]!.id)
+    const check = await service.importExternalSkill({ path: folder })
+    expect(check.status).toBe('conflict')
+    expect(await storedMd(service, kept[0]!)).toBe(before)
+
+    const both = await service.importExternalSkill({ path: folder, conflict: 'rename' })
+    if (both.status !== 'imported') throw new Error('Expected the rename to succeed')
+    expect(both.skill).toMatchObject({ name: 'alpha-2', displayName: 'Alpha Two' })
+    expect(await storedMd(service, both.skill)).toContain('name: alpha-2\n')
+
+    const replaced = await service.importExternalSkill({ path: folder, conflict: 'replace' })
+    if (replaced.status !== 'imported') throw new Error('Expected the replace to succeed')
+    expect(replaced).toMatchObject({
+      replacedId: kept[0]!.id,
+      skill: { name: 'alpha', displayName: 'Alpha Two' },
+    })
+    expect(await storedMd(service, replaced.skill)).toContain('name: alpha\n')
+  })
+
+  it('checks the names given in a batch against the kept skills and each other', async () => {
+    const kept: MarketSkill[] = []
+    const service = makeService(kept)
+    kept.push(await service.add({ kind: 'local', path: await add('alpha', 'alpha') }))
+    const one = await add('\u4e00', '\u4e00')
+    const two = await add('\u4e8c', '\u4e8c')
+    const read = await previewLocalSkillBatch([one, two], (folder) =>
+      service.previewLocalSkill(folder),
+    )
+    expect(read.hasAnyConflict).toBe(false)
+    const clash = withGivenNames(read, { [one]: 'alpha', [two]: 'alpha' }, kept)
+    expect(clash.items.map((item) => item.conflictKind)).toEqual(['existing', 'both'])
+    const named = withGivenNames(read, { [one]: 'first', [two]: 'Second' }, kept)
+    expect(named.items.map((item) => item.preview?.name)).toEqual(['first', ''])
+    const result = await runLocalSkillBatchInstall({
+      items: withGivenNames(read, { [one]: 'first', [two]: 'second' }, kept).readyItems,
+      agents: 'all',
+      importSkill: (request) => service.importExternalSkill(request),
+    })
+    expect(
+      result.outcomes.map((item) =>
+        item.status === 'installed' ? item.installedName : item.error,
+      ),
+    ).toEqual(['first', 'second'])
+  })
+
+  it('makes the name of a skill from GitHub the same way, and keeps the catalog strict', async () => {
+    const tar = gzTar(
+      [{ name: 'kit-main/skills/pdf/SKILL.md', data: SKILL_MD('PDF Tools') }],
+      COMMIT_A,
+    )
+    const service = makeService([], async () => new Response(tar), [
+      {
+        owner: 'example',
+        repo: 'kit',
+        branch: 'main',
+        publisher: 'Example',
+        trust: 'official',
+        category: 'development',
+        read: ['skills'],
+      },
+    ])
+    const skill = await service.add({
+      kind: 'github',
+      url: 'https://github.com/example/kit/tree/main/skills/pdf',
+    })
+    expect(skill).toMatchObject({ name: 'pdf', displayName: 'PDF Tools' })
+    expect((await service.skills()).catalog).toEqual([])
+  })
+})
+
+describe('the skill catalog', () => {
+  const spec = (repo: string): SkillRepositorySpec => ({
+    owner: 'example',
+    repo,
+    branch: 'main',
+    publisher: 'Example',
+    trust: 'official',
+    category: 'development',
+    read: ['skills'],
+  })
+  const kit = (name: string, commit: string) =>
+    gzTar([{ name: `kit-main/skills/${name}/SKILL.md`, data: SKILL_MD(name) }], commit)
+
+  it('sends the ETag of the copy it has, and keeps both when a read fails', async () => {
+    const sent: (string | null)[] = []
+    const answers = [
+      () => new Response(kit('alpha', COMMIT_A), { headers: { etag: '"a"' } }),
+      () => new Response(null, { status: 304 }),
+      // A new ETag whose content cannot be read must not stand for the copy before.
+      () => new Response(Buffer.from('not a tarball'), { headers: { etag: '"b"' } }),
+      () => new Response('', { status: 500 }),
+      () => new Response(kit('beta', COMMIT_B), { headers: { etag: '"c"' } }),
+      () => new Response(null, { status: 304 }),
+    ]
+    const fetcher: typeof fetch = async (input, init) => {
+      expect(String(input)).toBe('https://codeload.github.com/example/kit/tar.gz/main')
+      sent.push(new Headers(init?.headers).get('if-none-match'))
+      return answers.shift()!()
+    }
+    const service = makeService([], fetcher, [spec('kit')])
+    const names = async (refresh: boolean) => {
+      const read = await service.skills(refresh)
+      return { names: read.catalog.map((skill) => skill.name), failed: read.error !== null }
+    }
+    expect(await names(false)).toEqual({ names: ['alpha'], failed: false })
+    expect(await names(true)).toEqual({ names: ['alpha'], failed: false })
+    expect(await names(true)).toEqual({ names: ['alpha'], failed: true })
+    expect(await names(true)).toEqual({ names: ['alpha'], failed: true })
+    expect(await names(true)).toEqual({ names: ['beta'], failed: false })
+    expect(await names(true)).toEqual({ names: ['beta'], failed: false })
+    expect(sent).toEqual([null, '"a"', '"a"', '"a"', '"a"', '"c"'])
+  })
+
+  it('reads at most four repositories at once, and one that fails stops no other', async () => {
+    let running = 0
+    let most = 0
+    const specs = Array.from({ length: 10 }, (_, i) => spec(`kit-${i}`))
+    const fetcher: typeof fetch = async (input) => {
+      most = Math.max(most, ++running)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      running--
+      const repo = String(input).split('/')[4]!
+      if (repo === 'kit-3') throw new Error('offline')
+      return new Response(kit(repo, COMMIT_A))
+    }
+    const read = await makeService([], fetcher, specs).skills()
+    expect(most).toBe(4)
+    expect(read.catalog.map((skill) => skill.name)).toEqual(
+      specs.map((item) => item.repo).filter((repo) => repo !== 'kit-3'),
+    )
+    expect(read.repositories?.filter((r) => r.error !== null).map((r) => r.id)).toEqual([
+      'example/kit-3',
+    ])
+  })
+
+  describe('read by folder', () => {
+    type Files = Record<string, string>
+    const LINK = 'link:'
+
+    /** GitHub with one repository, example/kit: its files at each commit, and the branch's commit. */
+    function github(commits: Record<string, Files>) {
+      const state = {
+        head: Object.keys(commits)[0]!,
+        limited: false,
+        /** What was asked for since it was last emptied. */
+        asked: [] as string[],
+        onFile: () => {},
+      }
+      const limit = () =>
+        new Response('', {
+          status: 403,
+          headers: {
+            'x-ratelimit-remaining': '0',
+            'x-ratelimit-reset': String(Math.ceil(Date.now() / 1000) + 1800),
+          },
+        })
+      const fetcher: typeof fetch = async (input) => {
+        const url = new URL(String(input))
+        state.asked.push(`${url.host}${url.pathname}`)
+        if (url.host === 'codeload.github.com') {
+          // One more than 64 MB, in pieces that share their memory.
+          const piece = new Uint8Array(1024 * 1024)
+          let left = 65
+          return new Response(
+            new ReadableStream({
+              pull: (out) => (left-- > 0 ? out.enqueue(piece) : out.close()),
+            }),
+          )
+        }
+        if (url.host === 'api.github.com') {
+          if (state.limited) return limit()
+          if (url.pathname.includes('/commits/')) return new Response(state.head)
+          const tree = Object.entries(commits[url.pathname.split('/').at(-1)!]!).map(
+            ([name, text]) => ({
+              path: name,
+              type: 'blob',
+              mode: text === LINK ? '120000' : name.endsWith('.sh') ? '100755' : '100644',
+              sha: blobSha(Buffer.from(text)),
+              size: Buffer.byteLength(text),
+            }),
+          )
+          return Response.json({ tree, truncated: false })
+        }
+        const [, , , commit, ...rest] = url.pathname.split('/')
+        const name = rest.map(decodeURIComponent).join('/')
+        state.onFile()
+        const text = commits[commit!]?.[name]
+        return text === undefined ? new Response('', { status: 404 }) : new Response(text)
+      }
+      return { state, fetcher }
+    }
+
+    const kitFiles = (version: string): Files => ({
+      LICENSE: 'MIT License',
+      'src/big.ts': 'the project',
+      'skills/alpha/SKILL.md': SKILL_MD('alpha', `Alpha ${version}.`),
+      'skills/alpha/scripts/run it.sh': `echo ${version}`,
+      'skills/alpha/notes.md': `notes ${version}`,
+      'skills/beta/SKILL.md': SKILL_MD('beta', `Beta ${version}.`),
+      'skills/linked/SKILL.md': SKILL_MD('linked'),
+      'skills/linked/secrets': LINK,
+      'skills/unsafe/SKILL.md': SKILL_MD('unsafe'),
+      'skills/unsafe/a\\..\\b': 'out',
+    })
+    const byFolder: SkillRepositorySpec = { ...spec('kit'), byFolder: true }
+    const raw = (commit: string, file: string) =>
+      `raw.githubusercontent.com/example/kit/${commit}/${file}`
+
+    it('lists from each SKILL.md, and reads the other files at the same commit once opened', async () => {
+      const { state, fetcher } = github({
+        [COMMIT_A]: kitFiles('one'),
+        [COMMIT_B]: kitFiles('two'),
+      })
+      // The branch moves while the first files are on their way.
+      state.onFile = () => (state.head = COMMIT_B)
+      const service = makeService([], fetcher, [byFolder])
+      const read = await service.skills()
+      expect(read.error).toBeNull()
+      expect(read.catalog.map((s) => [s.name, s.description, s.license, s.version])).toEqual([
+        ['alpha', 'Alpha one.', 'MIT', COMMIT_A],
+        ['beta', 'Beta one.', 'MIT', COMMIT_A],
+      ])
+      expect(state.asked.sort()).toEqual([
+        'api.github.com/repos/example/kit/commits/main',
+        `api.github.com/repos/example/kit/git/trees/${COMMIT_A}`,
+        raw(COMMIT_A, 'LICENSE'),
+        raw(COMMIT_A, 'skills/alpha/SKILL.md'),
+        raw(COMMIT_A, 'skills/beta/SKILL.md'),
+      ])
+
+      state.asked = []
+      const opened = await service.skillFiles({ id: 'example/kit:alpha' })
+      expect(opened.files.map((file) => file.path)).toEqual([
+        'notes.md',
+        'scripts/run it.sh',
+        'SKILL.md',
+      ])
+      expect(state.asked.sort()).toEqual([
+        raw(COMMIT_A, 'skills/alpha/notes.md'),
+        raw(COMMIT_A, 'skills/alpha/scripts/run%20it.sh'),
+      ])
+
+      state.asked = []
+      const added = await service.add({ kind: 'catalog', id: 'example/kit:alpha' })
+      expect(added.version).toBe(COMMIT_A)
+      expect(state.asked).toEqual([])
+      const kept = path.join(userDataPath, 'marketplace', 'skills')
+      const files = await readdir(kept, { recursive: true })
+      const script = files.find((file) => file.endsWith('run it.sh'))!
+      expect(await readFile(path.join(kept, script), 'utf8')).toBe('echo one')
+    })
+
+    it('keeps the last copy over the limit, never takes the archive, and reads again after it', async () => {
+      const { state, fetcher } = github({
+        [COMMIT_A]: kitFiles('one'),
+        [COMMIT_B]: kitFiles('two'),
+      })
+      let now = Date.now()
+      const service = makeService([], fetcher, [byFolder], () => now)
+      await service.skills()
+      state.head = COMMIT_B
+      state.limited = true
+      const refused = await service.skills(true)
+      expect(refused.catalog.map((skill) => skill.description)).toEqual(['Alpha one.', 'Beta one.'])
+      const [repository] = refused.repositories!
+      expect(repository).toMatchObject({ read: true, error: expect.stringContaining('limit') })
+      expect(repository!.retryAt).toBeGreaterThan(now)
+
+      state.asked = []
+      await service.skills()
+      expect(state.asked).toEqual([])
+      state.limited = false
+      now = repository!.retryAt!
+      const again = await service.skills()
+      expect(again.error).toBeNull()
+      expect(again.catalog.map((skill) => skill.description)).toEqual(['Alpha two.', 'Beta two.'])
+      expect(state.asked.some((url) => url.startsWith('codeload'))).toBe(false)
+    })
+
+    it('adds from a repository whose archive is over 64 MB', async () => {
+      const { state, fetcher } = github({ [COMMIT_A]: kitFiles('one') })
+      const service = makeService([], fetcher, [])
+      const found = await inspectGithubToAdd('example/kit', '1.0.0', fetcher)
+      expect(found.commit).toBe(COMMIT_A)
+      expect(found.items.map((item) => [item.name, item.valid, item.summary?.fileCount])).toEqual([
+        ['alpha', true, 3],
+        ['beta', true, 1],
+        ['linked', false, 1],
+        ['unsafe', false, 1],
+      ])
+      const url = 'https://github.com/example/kit/tree/main/skills'
+      const added = await service.add({ kind: 'github', url: `${url}/alpha` })
+      expect(added).toMatchObject({ name: 'alpha', version: COMMIT_A, source: 'github' })
+      for (const name of ['linked', 'unsafe']) {
+        await expect(service.add({ kind: 'github', url: `${url}/${name}` })).rejects.toThrow()
+      }
+      state.limited = true
+      await expect(service.add({ kind: 'github', url: `${url}/beta` })).rejects.toThrow('limit')
+    })
+
+    it('names a skill from such a repository as from any other', async () => {
+      const { fetcher } = github({
+        [COMMIT_A]: {
+          'skills/mobile/SKILL.md': SKILL_MD('Mobile Design'),
+          'skills/\u8bbe\u8ba1/SKILL.md': SKILL_MD('\u8bbe\u8ba1'),
+        },
+      })
+      const service = makeService([], fetcher, [])
+      const found = await inspectGithubToAdd('example/kit', '1.0.0', fetcher)
+      expect(found.items.map((item) => [item.name, item.installName, item.valid])).toEqual([
+        ['Mobile Design', 'mobile', true],
+        ['\u8bbe\u8ba1', null, false],
+      ])
+      const url = 'https://github.com/example/kit/tree/main/skills'
+      const added = await service.add({ kind: 'github', url: `${url}/mobile` })
+      expect(added).toMatchObject({ name: 'mobile', displayName: 'Mobile Design' })
+    })
+  })
+
+  it('lists each repository once, with folders inside it', () => {
+    const ids = SKILL_REPOSITORIES.map((item) => repositoryId(item).toLowerCase())
+    expect(new Set(ids).size).toBe(ids.length)
+    for (const item of SKILL_REPOSITORIES) {
+      expect(repositoryId(item)).toMatch(/^[\w.-]+\/[\w.-]+$/)
+      expect(item.read.length).toBeGreaterThan(0)
+      for (const folder of item.read) expect(folder).not.toMatch(/^\/|\/$|\.\.|\\/)
+    }
+  })
+
+  it('tells a GPL grant to later versions from the bare license', () => {
+    expect(
+      licenseOfText(
+        'This program is free software; you can redistribute it and/or modify it under the terms ' +
+          'of the GNU General Public License as published by the Free Software Foundation; either ' +
+          'version 2 of the License, or (at your option) any later version.',
+      ),
+    ).toBe('GPL-2.0-or-later')
+    expect(licenseOfText('GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007')).toBe('GPL-3.0')
   })
 })

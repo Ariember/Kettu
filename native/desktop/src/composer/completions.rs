@@ -8,11 +8,17 @@ use gpui::{
 
 use super::{ComposerMenu, SLASH_COMMANDS, SlashSpec, Workbench, active_slash_query, mentions};
 use crate::{
+    bots_live::{LiveBotAvatar, avatar::render_bot_avatar},
     commands_live::{CommandKind, LiveCommand},
+    market_live::contributions::model::{
+        ContributionError, ContributionMentionItem, contribution_error_label,
+        contribution_icon_name,
+    },
     ui::{col, icon, row, scrollbar},
 };
 use live::Feedback;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub(super) struct MentionTarget {
     session: usize,
@@ -77,11 +83,31 @@ impl Highlight {
 enum Choice {
     Slash(&'static SlashSpec),
     LiveSlash(LiveCommand),
+    Bot {
+        id: String,
+        name: String,
+        handle: String,
+        avatar: LiveBotAvatar,
+        raster: Option<Arc<gpui::Image>>,
+        paused: bool,
+        group_first: bool,
+    },
     File {
         path: SharedString,
         scope: SharedString,
         folder: bool,
         accessed: bool,
+    },
+    PluginMention {
+        plugin_id: String,
+        plugin_title: String,
+        plugin_icon: Option<String>,
+        source_id: String,
+        source_title: String,
+        default_icon: Option<String>,
+        item: ContributionMentionItem,
+        group_first: bool,
+        group_truncated: bool,
     },
 }
 
@@ -109,7 +135,9 @@ impl Choice {
         match self {
             Self::Slash(spec) => spec.command,
             Self::LiveSlash(cmd) => &cmd.command,
+            Self::Bot { handle, .. } => handle,
             Self::File { path, .. } => path,
+            Self::PluginMention { item, .. } => &item.title,
         }
     }
 
@@ -117,6 +145,7 @@ impl Choice {
         match self {
             Self::Slash(spec) => spec.command.to_owned(),
             Self::LiveSlash(cmd) => cmd.command.to_string(),
+            Self::Bot { id, .. } => format!("bot:{id}"),
             Self::File { path, folder, .. } => {
                 if *folder {
                     format!("{path}/")
@@ -124,6 +153,12 @@ impl Choice {
                     path.to_string()
                 }
             }
+            Self::PluginMention {
+                plugin_id,
+                source_id,
+                item,
+                ..
+            } => format!("plugin:{plugin_id}:{source_id}:{}", item.id),
         }
     }
 }
@@ -290,6 +325,7 @@ impl Workbench {
         ) {
             self.composer.open_menu = None;
             self.composer.clear_mention_browse();
+            self.live_market.contributions.clear_mention_search_quiet();
         }
     }
 
@@ -401,6 +437,7 @@ impl Workbench {
         }
         if self.live.is_some() {
             self.prepare_mention_list("", Some(folder), false, window, cx);
+            self.sync_market_contributions_mention_query(None, cx);
         }
         self.composer.highlight.reset();
         self.composer.focus(window, cx);
@@ -445,6 +482,11 @@ impl Workbench {
         }
         if self.live.is_some() {
             self.prepare_mention_list("", next_folder.as_deref(), false, window, cx);
+            if next_folder.is_none() {
+                self.sync_market_contributions_mention_query(Some(""), cx);
+            } else {
+                self.sync_market_contributions_mention_query(None, cx);
+            }
         }
         self.apply_mention_restore_or_reset(cx);
         self.composer.focus(window, cx);
@@ -506,6 +548,7 @@ impl Workbench {
         if at_end && slash_query_for_mode(text, self.live.is_some()).is_some() {
             self.composer.open_menu = Some(ComposerMenu::Slash);
             self.composer.clear_mention_browse();
+            self.live_market.contributions.clear_mention_search_quiet();
             if self.live.is_some() {
                 self.prepare_live_commands(false, window, cx);
             }
@@ -525,6 +568,12 @@ impl Workbench {
             if self.live.is_some() {
                 // A keyboard choice can arrive before the next paint.
                 self.prepare_mention_list(span.query, browse.as_deref(), false, window, cx);
+                if browse.is_none() {
+                    self.ensure_live_bots_for_mentions(cx);
+                    self.sync_market_contributions_mention_query(Some(span.query), cx);
+                } else {
+                    self.sync_market_contributions_mention_query(None, cx);
+                }
             }
             self.apply_mention_restore_or_reset(cx);
         } else {
@@ -550,7 +599,53 @@ impl Workbench {
                 };
                 let browse = self.active_mention_browse_folder(cx);
                 if self.live.is_some() {
-                    return self.live_mention_choices(&query, browse.as_deref());
+                    let mut choices = self.live_mention_choices(&query, browse.as_deref());
+                    if browse.is_none() {
+                        let bot_rows = self.mentionable_bots_for_active(&query);
+                        if !bot_rows.is_empty() {
+                            if matches!(choices.feedback, Some(Feedback::SelectProject)) {
+                                choices.feedback = None;
+                            }
+                            let mut prefixed =
+                                Vec::with_capacity(bot_rows.len() + choices.rows.len());
+                            for (i, bot) in bot_rows.into_iter().enumerate() {
+                                let raster = self
+                                    .live_bots
+                                    .bots
+                                    .iter()
+                                    .find(|b| b.id == bot.id)
+                                    .and_then(|b| self.live_bots.avatar_image_for(b))
+                                    .cloned();
+                                prefixed.push(Choice::Bot {
+                                    id: bot.id,
+                                    name: bot.name,
+                                    handle: bot.handle,
+                                    avatar: bot.avatar,
+                                    raster,
+                                    paused: bot.paused,
+                                    group_first: i == 0,
+                                });
+                            }
+                            prefixed.append(&mut choices.rows);
+                            choices.rows = prefixed;
+                        }
+                        for group in self.market_contributions_mention_groups() {
+                            for (i, item) in group.items.into_iter().enumerate() {
+                                choices.rows.push(Choice::PluginMention {
+                                    plugin_id: group.plugin_id.clone(),
+                                    plugin_title: group.plugin_title.clone(),
+                                    plugin_icon: group.plugin_icon.clone(),
+                                    source_id: group.source_id.clone(),
+                                    source_title: group.source_title.clone(),
+                                    default_icon: group.default_icon.clone(),
+                                    item,
+                                    group_first: i == 0,
+                                    group_truncated: group.truncated,
+                                });
+                            }
+                        }
+                    }
+                    return choices;
                 }
                 preview_mention_rows(&query, browse.as_deref(), self.preview_mention_candidates())
             }
@@ -627,6 +722,23 @@ impl Workbench {
         match choice {
             Choice::Slash(spec) => self.apply_slash_command(spec.command, window, cx),
             Choice::LiveSlash(cmd) => return self.apply_live_slash_choice(cmd, window, cx),
+            Choice::Bot { id, handle, .. } => {
+                let Some((updated, caret)) =
+                    super::bot_mentions::replace_bot_mention_at(&text, selection, handle)
+                else {
+                    return false;
+                };
+                if super::bot_mentions::parse_leading_bot_mention(&updated)
+                    .is_some_and(|mention| mention.handle.eq_ignore_ascii_case(handle))
+                {
+                    self.composer.bot_handoff.preferred =
+                        Some((self.active, handle.to_owned(), id.to_owned()));
+                }
+                self.composer
+                    .set_value_with_selection(updated, caret..caret, window, cx);
+                self.composer.focus(window, cx);
+                cx.notify();
+            }
             Choice::File { path, folder, .. } => {
                 if matches!(accept, Accept::Tab) && *folder {
                     let folder_path = path.to_string();
@@ -639,6 +751,29 @@ impl Workbench {
                 };
                 self.composer
                     .set_value_with_selection(updated, caret..caret, window, cx);
+                self.composer.focus(window, cx);
+                cx.notify();
+            }
+            Choice::PluginMention {
+                plugin_id,
+                source_id,
+                item,
+                ..
+            } => {
+                let Some((updated, caret)) = self.apply_market_contributions_mention_at(
+                    plugin_id.clone(),
+                    source_id.clone(),
+                    item.clone(),
+                    &text,
+                    selection,
+                    cx,
+                ) else {
+                    return true;
+                };
+                self.composer
+                    .set_value_with_selection(updated, caret..caret, window, cx);
+                self.composer.open_menu = None;
+                self.composer.clear_mention_browse();
                 self.composer.focus(window, cx);
                 cx.notify();
             }
@@ -686,6 +821,32 @@ impl Workbench {
             )
         };
         let choices = self.inline_choices(cx);
+        let has_bot_rows = !slash
+            && browse_folder.is_none()
+            && choices
+                .rows
+                .iter()
+                .any(|choice| matches!(choice, Choice::Bot { .. }));
+        let show_bot_direct_hint = has_bot_rows && self.supports_bot_direct_handoff(self.active);
+        let plugin_notes: Vec<(String, bool, Option<ContributionError>)> =
+            if !slash && self.live.is_some() && browse_folder.is_none() {
+                self.market_contributions_mention_groups()
+                    .into_iter()
+                    .filter(|g| g.items.is_empty() && (g.searching || g.error.is_some()))
+                    .map(|g| {
+                        let heading = if g.source_title.is_empty() {
+                            g.plugin_title
+                        } else if g.plugin_title.is_empty() || g.plugin_title == g.source_title {
+                            g.source_title
+                        } else {
+                            format!("{} · {}", g.plugin_title, g.source_title)
+                        };
+                        (heading, g.searching, g.error)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let revision = self.composer.highlight.revision;
         let active = self.active;
         let header = if let Some(folder) = browse_folder.as_deref() {
@@ -741,7 +902,10 @@ impl Workbench {
                     .child(heading),
             )
         };
-        let mut panel = col().gap(px(2.)).child(header);
+        let mut panel = col().gap(px(2.));
+        if !has_bot_rows {
+            panel = panel.child(header);
+        }
         if let Some(feedback) = choices.feedback {
             let label = feedback.label(t);
             let status_id = if slash {
@@ -782,7 +946,10 @@ impl Workbench {
                 });
             panel = panel.child(status);
         }
-        if choices.rows.is_empty() && choices.feedback.is_none_or(Feedback::partial) {
+        if choices.rows.is_empty()
+            && plugin_notes.is_empty()
+            && choices.feedback.is_none_or(Feedback::partial)
+        {
             panel = panel.child(
                 div()
                     .px(px(8.))
@@ -801,6 +968,8 @@ impl Workbench {
                 .max_h(px(if slash { 280. } else { 340. }))
                 .overflow_y_scroll()
                 .track_scroll(&highlight.scroll);
+            let mono = self.settings.code_family();
+            let mut first_file_seen = false;
             for (idx, choice) in choices.rows.into_iter().enumerate() {
                 let selected = idx == highlight.index;
                 let name = choice.click_token();
@@ -842,6 +1011,40 @@ impl Workbench {
                             this.accept_inline(Accept::Click(idx, &name), window, cx);
                         }
                     }));
+                let is_bot_group_first = matches!(
+                    &choice,
+                    Choice::Bot {
+                        group_first: true,
+                        ..
+                    }
+                );
+                let is_first_file_after_bots =
+                    if has_bot_rows && !first_file_seen && matches!(&choice, Choice::File { .. }) {
+                        first_file_seen = true;
+                        true
+                    } else {
+                        false
+                    };
+                let group_header: Option<(String, Option<String>, bool)> = match &choice {
+                    Choice::PluginMention {
+                        plugin_title,
+                        plugin_icon,
+                        source_title,
+                        group_first: true,
+                        group_truncated,
+                        ..
+                    } => {
+                        let label = if source_title.is_empty() {
+                            plugin_title.clone()
+                        } else if plugin_title.is_empty() || plugin_title == source_title {
+                            source_title.clone()
+                        } else {
+                            format!("{plugin_title} · {source_title}")
+                        };
+                        Some((label, plugin_icon.clone(), *group_truncated))
+                    }
+                    _ => None,
+                };
                 let line = match choice {
                     Choice::Slash(spec) => line
                         .py(px(6.))
@@ -963,6 +1166,56 @@ impl Workbench {
                                     ),
                             )
                     }
+                    Choice::Bot {
+                        name: bot_name,
+                        handle,
+                        avatar,
+                        raster,
+                        paused,
+                        ..
+                    } => {
+                        let avatar_el =
+                            render_bot_avatar(&avatar, &bot_name, raster.as_ref(), 20., t);
+                        let handle_text = format!("@{handle}");
+                        line.h(px(30.))
+                            .aria_label(format!("{bot_name} ({handle_text})"))
+                            .aria_description(handle_text.clone())
+                            .child(
+                                row().gap(px(8.)).min_w_0().flex_1().child(avatar_el).child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .child(bot_name),
+                                ),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(5.))
+                                    .flex_shrink_0()
+                                    .when(paused, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(t.c("bg-subtle"))
+                                                .text_size(px(10.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(t.tr("Paused", "已暂停")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family(mono)
+                                            .text_size(px(11.))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(handle_text),
+                                    ),
+                            )
+                    }
                     Choice::File {
                         path,
                         scope,
@@ -1074,14 +1327,245 @@ impl Workbench {
                                     }),
                             )
                     }
+                    Choice::PluginMention {
+                        default_icon, item, ..
+                    } => {
+                        let glyph = contribution_icon_name(
+                            item.icon.as_deref().or(default_icon.as_deref()),
+                            "Tag01Icon",
+                        );
+                        let end_text = item
+                            .end
+                            .clone()
+                            .unwrap_or_else(|| format!("@{}", item.word));
+                        let sub = item.subtitle.clone().unwrap_or_default();
+                        line.py(px(5.))
+                            .aria_description(if sub.is_empty() {
+                                end_text.clone()
+                            } else {
+                                sub.clone()
+                            })
+                            .child(
+                                row()
+                                    .gap(px(7.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(icon(glyph, 14., t.c("text-secondary")))
+                                    .child(
+                                        col()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.c("text-primary"))
+                                                    .truncate()
+                                                    .child(item.title),
+                                            )
+                                            .when(!sub.is_empty(), |c| {
+                                                c.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(t.c("text-tertiary"))
+                                                        .truncate()
+                                                        .child(sub),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(108.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(t.c("bg-subtle"))
+                                    .text_size(px(10.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(end_text),
+                            )
+                    }
                 };
-                list = list.child(line);
+                if is_bot_group_first {
+                    list = list.child(
+                        col()
+                            .w_full()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(t.tr("Bots", "Bot")),
+                                    )
+                                    .when(show_bot_direct_hint, |r| {
+                                        r.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(t.tr(
+                                                    "Start with @ to hand off directly",
+                                                    "句首 @ 直达 Bot",
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(line),
+                    );
+                } else if is_first_file_after_bots {
+                    list = list.child(
+                        col()
+                            .w_full()
+                            .gap(px(2.))
+                            .pt(px(4.))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .px(px(8.))
+                                    .pt(px(5.))
+                                    .pb(px(2.))
+                                    .border_t_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(heading),
+                                    ),
+                            )
+                            .child(line),
+                    );
+                } else if let Some((label, plugin_icon, group_truncated)) = group_header {
+                    let decoded_icon = plugin_icon
+                        .as_deref()
+                        .and_then(|url| self.cached_contribution_image(url, 28, 28, true));
+                    list = list.child(
+                        col()
+                            .w_full()
+                            .gap(px(2.))
+                            .pt(px(if idx == 0 { 0. } else { 4. }))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .border_t_1()
+                                    .border_color(if idx == 0 {
+                                        gpui::transparent_black()
+                                    } else {
+                                        t.c("border-subtle")
+                                    })
+                                    .child(
+                                        row()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(5.))
+                                            .when_some(decoded_icon, |r, im| {
+                                                r.child(
+                                                    div()
+                                                        .size(px(14.))
+                                                        .rounded(px(3.))
+                                                        .overflow_hidden()
+                                                        .flex_shrink_0()
+                                                        .child(
+                                                            gpui::img(im)
+                                                                .size_full()
+                                                                .object_fit(gpui::ObjectFit::Cover),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .truncate()
+                                                    .child(label),
+                                            ),
+                                    )
+                                    .when(group_truncated, |r| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(t.tr("Type to filter", "继续输入筛选")),
+                                        )
+                                    }),
+                            )
+                            .child(line),
+                    );
+                } else {
+                    list = list.child(line);
+                }
             }
             panel = panel.child(div().relative().child(list).child(scrollbar(
                 "composer-completions-scroll",
                 &highlight.scroll,
                 t,
             )));
+        }
+        for (group_heading, searching, err) in plugin_notes {
+            let note_text = if searching {
+                t.tr("Searching…", "搜索中…").to_owned()
+            } else if let Some(err) = err {
+                if matches!(err.code.as_str(), "failed" | "invalid")
+                    && let Some(detail) = err.detail
+                {
+                    detail
+                } else {
+                    contribution_error_label(&err.code, t).to_owned()
+                }
+            } else {
+                continue;
+            };
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .gap(px(6.))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-tertiary"))
+                            .truncate()
+                            .child(group_heading),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(if searching {
+                                t.c("text-tertiary")
+                            } else {
+                                t.c("danger")
+                            })
+                            .child(note_text),
+                    ),
+            );
         }
         self.render_popup_surface(
             kind,

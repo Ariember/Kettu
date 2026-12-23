@@ -13,9 +13,11 @@ enum Service {
     Account,
     Admin,
     Artifacts,
+    Attachments,
     Board,
     Bots,
     Commands,
+    Computer,
     Devices,
     Drafts,
     Files,
@@ -24,9 +26,11 @@ enum Service {
     Hosting,
     Hosts,
     Inbox,
+    Insights,
     Linkpreview,
     Market,
     Memory,
+    Migration,
     Options,
     Projects,
     #[serde(rename = "providerBridge")]
@@ -48,6 +52,7 @@ enum Service {
     Ssh,
     Tasks,
     Terminal,
+    Tunnels,
     Turnundo,
     Usage,
     Workflows,
@@ -130,6 +135,7 @@ impl Workbench {
             Service::Account => self.receive_account(id, token, result, window, cx),
             Service::Admin => self.receive_admin(id, token, result, window, cx),
             Service::Artifacts => self.receive_artifacts(id, token, result, window, cx),
+            Service::Attachments => self.receive_attachments_service(id, token, result, cx),
             Service::Board => self.receive_board(id, token, result, window, cx),
             Service::Bots => self.receive_bots(id, token, result, window, cx),
             Service::Commands => self.receive_commands(id, token, result, window, cx),
@@ -157,13 +163,35 @@ impl Workbench {
             Service::Roles => self.receive_roles(id, token, result, window, cx),
             Service::Routines => self.receive_routines(id, token, result, window, cx),
             Service::Search => self.receive_search(id, token, result, window, cx),
-            Service::Sessions => self.receive_sessions(id, token, result, window, cx),
-            Service::Settings => self.receive_settings(id, token, result, window, cx),
+            Service::Computer => {
+                self.receive_computer_control(token, &result, cx);
+            }
+            Service::Insights => {
+                self.receive_thread_insights(id, token, &result, window, cx);
+            }
+            Service::Sessions => {
+                if !self.receive_linked_session(id, token, &result, window, cx)
+                    && !self.receive_session_controls(id, token, &result, window, cx)
+                {
+                    self.receive_sessions(id, token, result, window, cx);
+                }
+            }
+            Service::Migration => {
+                self.receive_migration(id, token, &result, window, cx);
+            }
+            Service::Settings => {
+                if !self.receive_migration(id, token, &result, window, cx)
+                    && !self.receive_session_browser(id, token, &result, window, cx)
+                {
+                    self.receive_settings(id, token, result, window, cx);
+                }
+            }
             Service::Sharing => self.receive_sharing(id, token, result, window, cx),
             Service::Sideagents => self.receive_sideagents(id, token, result, window, cx),
             Service::Ssh => self.receive_ssh(id, token, result, window, cx),
             Service::Tasks => self.receive_tasks(id, token, result, window, cx),
             Service::Terminal => self.receive_terminal(id, token, result, window, cx),
+            Service::Tunnels => self.receive_tunnels(id, token, result, cx),
             Service::Turnundo => self.receive_turnundo(id, token, result, window, cx),
             Service::Usage => self.receive_usage(id, token, result, window, cx),
             Service::Workflows => self.receive_workflows(id, token, result, window, cx),
@@ -208,14 +236,25 @@ impl Workbench {
         self.live_account = Default::default();
         self.live_git = Default::default();
         self.composer.worktree.disconnect();
+        self.disconnect_attachments_service();
         self.live_files.disconnect();
         self.live_terminal = Default::default();
         self.live_usage = Default::default();
         self.live_inbox = Default::default();
         self.live_artifacts = Default::default();
         self.live_routines = Default::default();
+        self.clear_plugin_search();
+        self.clear_plugin_export_on_disconnect();
+        self.clear_overview_plugin_cards_on_disconnect();
+        self.clear_usage_plugin_cards_on_disconnect();
+        self.clear_active_plugin_sidebar_page();
+        self.clear_market_views_on_disconnect();
         self.live_market = Default::default();
-        self.live_bots = Default::default();
+        if self.is_remote_workspace() {
+            self.live_bots.clear_pending_for_offline();
+        } else {
+            self.live_bots.clear_for_disconnect();
+        }
         self.live_workflows = Default::default();
         self.live_tasks = Default::default();
         self.live_roles = Default::default();
@@ -225,6 +264,10 @@ impl Workbench {
         self.live_access = Default::default();
         self.live_worktrees = Default::default();
         self.live_recovery = Default::default();
+        self.reset_migration();
+        self.session_controls.disconnect();
+        self.session_browser.disconnect();
+        self.thread_insights.disconnect();
         self.live_review = Default::default();
         self.live_handoff = Default::default();
         self.live_turnundo = Default::default();
@@ -237,6 +280,7 @@ impl Workbench {
         self.live_board = Default::default();
         self.live_linkpreview = Default::default();
         self.live_hosts = Default::default();
+        self.init_workspace_selection();
         self.live_ssh = Default::default();
         self.live_sharing = Default::default();
         self.disconnect_remote();
@@ -299,6 +343,7 @@ mod tests {
             ("tasks", Service::Tasks),
             ("roles", Service::Roles),
             ("memory", Service::Memory),
+            ("migration", Service::Migration),
             ("providers", Service::Providers),
             ("access", Service::Access),
             ("worktrees", Service::Worktrees),
@@ -317,6 +362,7 @@ mod tests {
             ("linkpreview", Service::Linkpreview),
             ("hosts", Service::Hosts),
             ("hosting", Service::Hosting),
+            ("tunnels", Service::Tunnels),
             ("remote", Service::Remote),
             ("rd", Service::Rd),
             ("ssh", Service::Ssh),
@@ -360,6 +406,7 @@ mod tests {
             "links.preview",
             "hosts.pair",
             "hosting.start",
+            "tunnels.open",
             "remote.open",
             "rd.connect",
             "ssh.probe",

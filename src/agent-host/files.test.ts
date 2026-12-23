@@ -4,6 +4,7 @@ import {
   link,
   lstat,
   mkdir,
+  open,
   readdir,
   readFile,
   readlink,
@@ -18,14 +19,29 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import {
+  FILE_LIST_LIMIT,
   FILE_MATCH_CHARS,
   FILE_READ_LIMIT,
   HTML_PREVIEW_LIMIT,
   isDirectoryReadError,
 } from '@shared/files'
-import { FilesService, type FilesLimits } from './files'
+import {
+  answerFileList,
+  atomicWriteTempPathFor,
+  copyName,
+  FilesService,
+  isDirectoryRenameIntoItself,
+  oversizeVersionFromHandle,
+  readBytesAt,
+  versionOf,
+  writeAll,
+  writeHandleInPlace,
+  type FilesLimits,
+} from './files'
 import { createExec, type Exec } from './git/exec'
+import { encodeAs } from './testing/encode'
 import { tempFolder } from './testing/temp'
+import { NO_CHOICE } from './text-encoding/decode'
 
 const noGit: Exec = async () => ({
   code: null,
@@ -2381,5 +2397,512 @@ describe('FilesService native file I/O contracts', () => {
 
     // Subsequent stale write conflicts cleanly.
     await rejectsWith(files.write(root, 'prod-b.txt', 'stale', initial.version), 'conflict')
+  })
+})
+
+describe('FilesService upstream parity helpers and endpoints', () => {
+  it('answerFileList omits paths only when the caller holds the matching digest', () => {
+    const list = { paths: ['a.ts', 'b.ts'], folders: ['empty'], truncated: false }
+    const first = answerFileList(list, undefined)
+    expect(first).toEqual({ ...list, digest: expect.any(String) })
+    expect(answerFileList({ ...list }, first.digest)).toEqual({
+      paths: [],
+      folders: [],
+      truncated: false,
+      digest: first.digest,
+      unchanged: true,
+    })
+    const changed = answerFileList({ ...list, folders: [] }, first.digest)
+    expect(changed).toEqual({ ...list, folders: [], digest: expect.any(String) })
+    expect(changed.digest).not.toBe(first.digest)
+  })
+
+  it('clamps copyName, builds fixed-length temp paths, and detects self-contained directory renames', () => {
+    const len251 = `${'a'.repeat(247)}.txt`
+    expect(copyName(len251, 1, false, 'win32')).toBe(`${'a'.repeat(246)} copy.txt`)
+    expect(copyName(len251, 2, false, 'win32')).toBe(`${'a'.repeat(244)} copy 2.txt`)
+    expect(copyName(`a.${'x'.repeat(253)}`, 1, false, 'win32')).toBeNull()
+
+    const winTemp = atomicWriteTempPathFor(`C:\\proj\\${'f'.repeat(232)}.txt`, 'win32')
+    expect(path.win32.dirname(winTemp)).toBe('C:\\proj')
+    expect(path.win32.basename(winTemp)).toMatch(/^\.kettu-[0-9a-f]{16}\.kettu-tmp$/)
+
+    expect(isDirectoryRenameIntoItself('folder', 'Folder/new/deep', 'win32')).toBe(true)
+    expect(isDirectoryRenameIntoItself('folder', 'Folder', 'win32')).toBe(false)
+    expect(isDirectoryRenameIntoItself('folder', 'Folder/new/deep', 'linux')).toBe(false)
+  })
+
+  it('decodes legacy text encodings when choiceOf is provided and keeps agent reads UTF-8 (#6679)', async () => {
+    const { files, root } = await setup()
+    const text = '// 初始化数据库连接，失败时返回错误\n'
+    const bytes = encodeAs(text, 'gb18030')
+    await writeFile(path.join(root, 'a.cs'), bytes)
+
+    const asked: string[] = []
+    const shown = await files.read(root, 'a.cs', false, false, async (file) => {
+      asked.push(file)
+      return NO_CHOICE
+    })
+    expect(shown).toMatchObject({
+      kind: 'text',
+      text,
+      size: bytes.length,
+      editable: false,
+      encoding: { used: 'gb18030', chosen: null },
+    })
+    expect(asked).toEqual([path.join(root, 'a.cs')])
+
+    // asText=true with choiceOf bypasses media handling while still decoding with choiceOf.
+    const forcedText = await files.read(root, 'a.cs', true, false, async () => NO_CHOICE)
+    expect(forcedText).toMatchObject({
+      kind: 'text',
+      text,
+      editable: false,
+      encoding: { used: 'gb18030', chosen: null },
+    })
+
+    // Without choiceOf, reads remain UTF-8 without an encoding field.
+    const agentRead = await files.read(root, 'a.cs', true)
+    expect(agentRead).toMatchObject({
+      kind: 'text',
+      text: bytes.toString('utf8'),
+      editable: false,
+    })
+    expect(agentRead).not.toHaveProperty('encoding')
+
+    // UTF-8 files become read-only while another encoding is chosen.
+    await writeFile(path.join(root, 'utf8.txt'), text)
+    expect(
+      await files.read(root, 'utf8.txt', false, false, async () => ({ file: null, project: null })),
+    ).toMatchObject({ text, editable: true, encoding: { used: 'utf-8', chosen: null } })
+    expect(
+      await files.read(root, 'utf8.txt', false, false, async () => ({
+        file: 'big5',
+        project: null,
+      })),
+    ).toMatchObject({ editable: false, encoding: { used: 'big5', chosen: 'big5' } })
+
+    // Binary files stay binary with chosen encoding metadata.
+    await writeFile(path.join(root, 'a.bin'), Buffer.from([0xd6, 0xd0, 0, 1]))
+    expect(
+      await files.read(root, 'a.bin', false, false, async () => ({
+        file: 'gb18030',
+        project: 'gb18030',
+      })),
+    ).toMatchObject({ kind: 'binary', size: 4, encoding: { used: null, chosen: 'gb18030' } })
+  })
+
+  it('resolves linkTarget and reports outside_project reason on external folder links (#9269)', async () => {
+    const { files, root, outside } = await setup()
+    await mkdir(path.join(root, 'src'))
+    await writeFile(path.join(outside, 'secret.txt'), 'outside')
+    await symlink(outside, path.join(root, 'lib'), 'junction')
+    await symlink(path.join(root, 'src'), path.join(root, 'inner'), 'junction')
+    await symlink(path.join(outside, 'missing-dir'), path.join(root, 'dangling'), 'junction')
+
+    expect(await files.linkTarget(root, 'lib')).toEqual({
+      kind: 'outside',
+      path: 'lib',
+      target: outside,
+    })
+    // Stops at the first escaping link without probing beyond it.
+    expect(await files.linkTarget(root, 'lib/no-such/file.txt')).toEqual({
+      kind: 'outside',
+      path: 'lib',
+      target: outside,
+    })
+    expect(await files.linkTarget(root, 'inner')).toEqual({ kind: 'inside' })
+    expect(await files.linkTarget(root, 'dangling')).toEqual({ kind: 'missing' })
+    await rejectsWith(files.linkTarget(root, '../outside'), 'invalid_params')
+
+    const refused = { code: 'invalid_params', data: { reason: 'outside_project' } }
+    await expect(files.listFolder(root, 'lib')).rejects.toMatchObject(refused)
+    await expect(files.read(root, 'lib/secret.txt')).rejects.toMatchObject(refused)
+    await expect(files.read(root, 'lib/secret.txt', true)).rejects.toMatchObject(refused)
+  })
+
+  it('supports exclusive locking, replaceAllowed pre-rename checks, custom search limits, and handle helpers', async () => {
+    const { files, root } = await setup()
+    await mkdir(path.join(root, 'dir'))
+    const file = path.join(root, 'dir', 'note.txt')
+    await writeFile(file, 'alpha\nbeta\ngamma\n')
+
+    // exclusive serializes descendant work against concurrent parent folder rename.
+    let releaseLock!: () => void
+    const held = new Promise<void>((resolve) => {
+      releaseLock = resolve
+    })
+    let entered!: () => void
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const lockTask = files.exclusive(root, [file], async () => {
+      entered()
+      await held
+    })
+    await inside
+
+    let renamed = false
+    const renameTask = files.rename(root, 'dir', 'dir-moved').then(() => {
+      renamed = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(renamed).toBe(false)
+    releaseLock()
+    await Promise.all([lockTask, renameTask])
+    expect(renamed).toBe(true)
+
+    const movedFile = path.join(root, 'dir-moved', 'note.txt')
+    // replaceAllowed aborts before rename if check throws, and writes atomically when check passes.
+    await expect(
+      files.replaceAllowed(movedFile, Buffer.from('aborted'), 0o644, async () => {
+        throw new Error('guard tripped')
+      }),
+    ).rejects.toThrow('guard tripped')
+    expect(await readFile(movedFile, 'utf8')).toBe('alpha\nbeta\ngamma\n')
+
+    const replaced = await files.replaceAllowed(
+      movedFile,
+      Buffer.from('one hit\ntwo hit\nthree hit\n'),
+      0o644,
+      async () => {},
+    )
+    expect(replaced.version).toBe(versionOf(Buffer.from('one hit\ntwo hit\nthree hit\n')))
+    expect(await readFile(movedFile, 'utf8')).toBe('one hit\ntwo hit\nthree hit\n')
+
+    // search respects explicit custom limit (used by plugin-runtime pagination).
+    const limited = await files.search(root, 'hit', 2)
+    expect(limited.matches).toHaveLength(2)
+    expect(limited.truncated).toBe(true)
+
+    // Low-level handle helpers used by plugin-runtime.
+    const handle = await open(movedFile, 'r+')
+    try {
+      expect((await readBytesAt(handle, 4, 3)).toString('utf8')).toBe('hit')
+      const info = await handle.stat({ bigint: true })
+      const oversize = await oversizeVersionFromHandle(handle, info)
+      expect(oversize.startsWith('stat:')).toBe(true)
+      await writeAll(handle, Buffer.from('ZERO'), 0)
+      const inPlace = await writeHandleInPlace(handle, Buffer.from('rewritten'), FILE_READ_LIMIT)
+      expect(inPlace).toEqual({ size: 9, version: versionOf(Buffer.from('rewritten')) })
+    } finally {
+      await handle.close()
+    }
+    expect(await readFile(movedFile, 'utf8')).toBe('rewritten')
+  })
+
+  it('reports is_directory on both read and write when a file is replaced by a same-name directory (#7081)', async () => {
+    const { root, files } = await setup()
+    const target = path.join(root, 'config')
+    await writeFile(target, 'port=8080')
+
+    const initial = await files.read(root, 'config', true)
+    expect(initial.kind).toBe('text')
+    if (initial.kind !== 'text') return
+
+    await rm(target)
+    await mkdir(target)
+
+    await expect(files.read(root, 'config', true)).rejects.toSatisfy(
+      (err: unknown) =>
+        (err as { code?: string })?.code === 'invalid_params' && isDirectoryReadError(err),
+    )
+    await expect(files.write(root, 'config', 'port=9090', initial.version)).rejects.toSatisfy(
+      (err: unknown) =>
+        (err as { code?: string })?.code === 'invalid_params' && isDirectoryReadError(err),
+    )
+  })
+
+  it('scans empty untracked folders in deterministic code-unit order when hitting folderScan budget (#7011)', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const { root } = base
+    const git = (...args: string[]) => exec('git', args, { cwd: root, timeoutMs: 10_000 })
+    expect((await git('init', '-q')).code).toBe(0)
+    await writeFile(path.join(root, 'kept.md'), '')
+    for (const name of ['z-root', 'm-root', 'a-root']) {
+      for (const child of ['d-z', 'd-m', 'd-a']) {
+        await mkdir(path.join(root, name, child), { recursive: true })
+      }
+    }
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { folderScan: 7 },
+    })
+
+    const first = await files.list(root)
+    const second = await files.list(root)
+    expect(first.folders).toEqual([
+      'a-root/d-a',
+      'a-root/d-m',
+      'a-root/d-z',
+      'm-root/d-a',
+      'm-root/d-m',
+      'm-root/d-z',
+    ])
+    expect(second.folders).toEqual(first.folders)
+  })
+})
+
+describe('FilesService truncated listings and partialFolders (#6748)', () => {
+  async function write(root: string, relative: string) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true })
+    await writeFile(path.join(root, relative), '')
+  }
+
+  it('reports partialFolders past FILE_LIST_LIMIT (50,000) in git repos without touching non-truncated siblings', async () => {
+    const stageLines: string[] = [
+      '100644 deadbeef 0\tREADME.md',
+      '100644 deadbeef 0\tsrc/index.ts',
+      '100644 deadbeef 0\tpackages/app/package.json',
+      '100644 deadbeef 0\tpackages/app/src/main.ts',
+      '100644 deadbeef 0\tpackages/app/src/components/Button.tsx',
+      '100644 deadbeef 0\tpackages/app/zeta/deep/file.ts',
+    ]
+    for (let i = 0; i < FILE_LIST_LIMIT + 5; i++) {
+      stageLines.push(
+        `100644 deadbeef 0\tpackages/app/data/item-${String(i).padStart(5, '0')}.json`,
+      )
+    }
+    const stageOutput = `${stageLines.join('\0')}\0`
+
+    const fakeGit: Exec = async (_cmd, args) => {
+      if (args.includes('--stage')) {
+        return { code: 0, stdout: stageOutput, stderr: '', failure: null, message: '' }
+      }
+      return { code: 0, stdout: '', stderr: '', failure: null, message: '' }
+    }
+
+    const { root } = await setup(fakeGit)
+    const files = new FilesService({
+      exec: fakeGit,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+    })
+
+    const listed = await files.list(root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(FILE_LIST_LIMIT)
+    expect(listed.paths).toContain('README.md')
+    expect(listed.paths).toContain('src/index.ts')
+    expect(listed.paths).toContain('packages/app/package.json')
+    expect(listed.partialFolders).toEqual([
+      'packages/app/data',
+      'packages/app/src',
+      'packages/app/zeta',
+    ])
+  })
+
+  it('returns partialFolders for truncated git repos and loads omitted subtrees on demand via listFolder', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 12 },
+    })
+    const { root, outside } = base
+    const git = (...args: string[]) => exec('git', args, { cwd: root, timeoutMs: 10_000 })
+    expect((await git('init', '-q')).code).toBe(0)
+
+    await writeFile(path.join(root, '.gitignore'), 'dist/\n')
+    await write(root, 'dist/bundle.js')
+    await write(root, 'src/index.ts')
+    await write(root, 'packages/app/package.json')
+    for (let i = 0; i < 20; i++) {
+      await write(root, `packages/app/data/row-${String(i).padStart(2, '0')}.json`)
+    }
+    await write(root, 'packages/app/src/main.ts')
+    await write(root, 'packages/app/src/nested/leaf.ts')
+    await write(root, 'packages/app/zeta/final.ts')
+    await symlink(outside, path.join(root, 'packages/app/zeta/escape'), 'junction')
+
+    const listed = await files.list(root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(12)
+    expect(listed.paths).toContain('.gitignore')
+    expect(listed.paths).toContain('src/index.ts')
+    expect(listed.paths).toContain('packages/app/package.json')
+    expect(listed.partialFolders).toEqual([
+      'packages/app/data',
+      'packages/app/src',
+      'packages/app/zeta',
+    ])
+
+    const dataChildren = await files.listFolder(root, 'packages/app/data')
+    expect(dataChildren.files).toHaveLength(12)
+    expect(dataChildren.files).toContain('packages/app/data/row-11.json')
+    expect(dataChildren.truncated).toBe(true)
+
+    const zetaChildren = await files.listFolder(root, 'packages/app/zeta')
+    expect(zetaChildren).toEqual({
+      files: ['packages/app/zeta/final.ts'],
+      folders: [],
+      externalSymlinks: ['packages/app/zeta/escape'],
+      truncated: false,
+    })
+    await rejectsWith(files.listFolder(root, 'packages/app/zeta/escape'), 'invalid_params')
+
+    await writeFile(path.join(root, '.gitignore'), 'dist/\npackages/app/data/\n')
+    const afterIgnore = await files.list(root)
+    expect(afterIgnore.truncated).toBe(false)
+    expect(afterIgnore.partialFolders).toBeUndefined()
+    expect(afterIgnore.ignoredFolders).toEqual(['dist', 'packages/app/data'])
+  })
+
+  it('returns partialFolders for truncated non-git walks, BFS stops, nested repos, and folder-limit collapsing', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup()
+    const files = new FilesService({
+      exec: noGit,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 8 },
+    })
+    const { root } = base
+
+    for (const branch of ['a', 'b', 'c']) {
+      for (let i = 0; i < 4; i++) await write(root, `${branch}/f${i}.txt`)
+    }
+    await write(root, 'd/sub/deep.txt')
+
+    const listed = await files.list(root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(8)
+    expect(listed.partialFolders).toEqual(['a', 'b', 'c', 'd'])
+
+    // Root-truncated nested repository propagates into parent partialFolders without ''.
+    const nestedBase = await setup(exec)
+    const nestedFiles = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 6 },
+    })
+    for (let i = 0; i < 10; i++) {
+      await write(nestedBase.root, `root-${String(i).padStart(2, '0')}.txt`)
+    }
+    const subRepo = path.join(nestedBase.root, 'child-repo')
+    await mkdir(subRepo, { recursive: true })
+    expect((await exec('git', ['init', '-q'], { cwd: subRepo, timeoutMs: 10_000 })).code).toBe(0)
+    for (let i = 0; i < 10; i++) await write(subRepo, `top-${String(i).padStart(2, '0')}.ts`)
+
+    const nestedListed = await nestedFiles.list(nestedBase.root)
+    expect(nestedListed.truncated).toBe(true)
+    expect(nestedListed.partialFolders).toEqual(['child-repo'])
+    expect(nestedListed.partialFolders?.includes('')).toBe(false)
+
+    // Collapsing deepest partialFolders stays within limits.folders.
+    const collapseBase = await setup()
+    const collapseFiles = new FilesService({
+      exec: noGit,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 5, folders: 3 },
+    })
+    await write(collapseBase.root, 'keep/ok.ts')
+    for (let i = 0; i < 6; i++) {
+      await write(collapseBase.root, `bulk/d${i}/a.txt`)
+      await write(collapseBase.root, `bulk/d${i}/b.txt`)
+    }
+    const collapsed = await collapseFiles.list(collapseBase.root)
+    expect(collapsed.truncated).toBe(true)
+    expect(collapsed.partialFolders).toEqual(['bulk'])
+  })
+})
+
+describe('FilesService move rollback, long-name copy, and long-name atomic write (#7268, #7269, #7239)', () => {
+  it('rejects folder rename into a case-variant descendant without leaving empty subdirectories (#7268)', async () => {
+    const { root, files } = await setup()
+    await mkdir(path.join(root, 'folder'))
+    await writeFile(path.join(root, 'folder/keep.txt'), 'keep')
+    await mkdir(path.join(root, 'plain'))
+    await writeFile(path.join(root, 'plain/keep.txt'), 'keep')
+
+    await rejectsWith(files.rename(root, 'plain', 'plain/new/deep'), 'invalid_params')
+    expect(await exists(path.join(root, 'plain/new'))).toBe(false)
+
+    const caseInsensitive = await lstat(path.join(root, 'Folder')).then(
+      () => true,
+      () => false,
+    )
+    if (caseInsensitive) {
+      await rejectsWith(files.rename(root, 'folder', 'Folder/new/deep'), 'invalid_params')
+      expect(await readdir(path.join(root, 'folder'))).toEqual(['keep.txt'])
+      expect(await exists(path.join(root, 'folder/new'))).toBe(false)
+    }
+
+    // Mid-creation failure (creating a folder under a file) rolls back earlier newly created parents.
+    await mkdir(path.join(root, 'existing'))
+    await writeFile(path.join(root, 'existing/blocker'), 'file')
+    await rejectsWith(files.create(root, 'existing/blocker/sub/file.txt', 'file'), 'invalid_params')
+    expect(await readFile(path.join(root, 'existing/blocker'), 'utf8')).toBe('file')
+
+    // Control: renaming into an independent nested target succeeds cleanly.
+    await files.rename(root, 'folder', 'target/new/deep')
+    expect(await exists(path.join(root, 'folder'))).toBe(false)
+    expect(await readFile(path.join(root, 'target/new/deep/keep.txt'), 'utf8')).toBe('keep')
+  })
+
+  it('copies 251-char long filenames in the same folder by clamping the stem and rejects unclamped extensions (#7269)', async () => {
+    const { root, files } = await setup()
+    const name251 = `${'a'.repeat(247)}.txt`
+    const name250 = `${'b'.repeat(246)}.txt`
+    const emptyDir = 'empty-dest'
+    await mkdir(path.join(root, emptyDir))
+    await writeFile(path.join(root, name251), 'long-251', 'utf8')
+    await writeFile(path.join(root, name250), 'long-250', 'utf8')
+
+    expect(await files.copy(root, [name251], emptyDir)).toEqual([`${emptyDir}/${name251}`])
+    const firstCopy = await files.copy(root, [name251], '')
+    expect(firstCopy).toEqual([`${'a'.repeat(246)} copy.txt`])
+    expect(firstCopy[0]!.length).toBe(255)
+    expect(await readFile(path.join(root, firstCopy[0]!), 'utf8')).toBe('long-251')
+
+    const secondCopy = await files.copy(root, [name251], '')
+    expect(secondCopy).toEqual([`${'a'.repeat(244)} copy 2.txt`])
+    expect(secondCopy[0]!.length).toBe(255)
+
+    expect(await files.copy(root, [name250], '')).toEqual([`${'b'.repeat(246)} copy.txt`])
+
+    const giantExt = `a.${'x'.repeat(253)}`
+    await writeFile(path.join(root, giantExt), 'giant-ext', 'utf8')
+    await rejectsWith(files.copy(root, [giantExt], ''), 'invalid_params')
+  })
+
+  it('atomically saves 236-255 char filenames without leaving temp files (#7239)', async () => {
+    const { root, files } = await setup()
+    for (const totalLen of [235, 236, 237, 250, 255]) {
+      const fileName = `${'f'.repeat(totalLen - 4)}.txt`
+      expect(fileName).toHaveLength(totalLen)
+      await writeFile(path.join(root, fileName), 'OLD', 'utf8')
+
+      const read = await files.read(root, fileName)
+      expect(read.kind).toBe('text')
+      if (read.kind !== 'text') continue
+      expect(read.text).toBe('OLD')
+
+      const written = await files.write(root, fileName, 'NEW', read.version)
+      expect(written.size).toBe(3)
+      expect(await readFile(path.join(root, fileName), 'utf8')).toBe('NEW')
+    }
+
+    const entries = await readdir(root)
+    expect(entries.some((name) => name.includes('.kettu-tmp'))).toBe(false)
   })
 })

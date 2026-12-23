@@ -10,7 +10,8 @@ import { DEFAULT_BOT_LIMITS, type BotChangeOutcome } from '@shared/bots'
 import type { HostSyncBotPersonaItem } from '@shared/config-sync-bridge'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { HostError } from '../errors'
-import { BotManager, type BotSessionBridge } from './manager'
+import { BotManager } from './manager'
+import type { BotSessionBridge } from './manager-deps'
 import { BotRoleConflictError, BotStorage, hashRoleMarkdown } from './storage'
 import { BotTools, UPDATE_BOT, type BotAnswer, type BotAsk } from './tools'
 
@@ -553,10 +554,14 @@ describe('Bot ROLE.md 解耦落盘与外部编辑冲突保护 (#4639)', () => {
     rawConfig.relocatedTo = { hostId: 'host-b', hostName: 'Mac B', at: 5000 }
     await writeFile(botJsonOf(bot.id), `${JSON.stringify(rawConfig, null, 2)}\n`, 'utf8')
     const storage = new BotStorage(dir, () => {})
-    const healed = (await storage.loadAllBots()).find((entry) => entry.bot.id === bot.id)?.bot
-    expect(healed?.syncMode).toBe('replica')
-    expect(healed?.relocatedTo).toBeUndefined()
-    expect(healed?.paused).toBe(false)
+    try {
+      const healed = (await storage.loadAllBots()).find((entry) => entry.bot.id === bot.id)?.bot
+      expect(healed?.syncMode).toBe('replica')
+      expect(healed?.relocatedTo).toBeUndefined()
+      expect(healed?.paused).toBe(false)
+    } finally {
+      await storage.close()
+    }
   })
 
   it('syncDeletePersona protects active single-host Bots while allowing replica and relocated stub deletions (#6391)', async () => {

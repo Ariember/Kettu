@@ -1,4 +1,10 @@
-import type { AvatarPackProblem, InstalledAvatarPack, MarketAvatarPackAsset } from './avatar-packs'
+import type {
+  AvatarPackProblem,
+  InstalledAvatarPack,
+  MarketAvatarPackAsset,
+  PackAvatarBundle,
+} from './avatar-packs'
+import type { IdleArchiveDays } from './idle-archive'
 import type { KettuBuiltinGroup } from './kettu-builtin'
 import type { McpCheck, McpDiscovery, McpDiscoveryRow, McpImportChoice } from './mcp-discovery'
 import type {
@@ -10,7 +16,117 @@ import type {
   McpTerminalRow,
   McpTerminalTarget,
 } from './mcp-terminal'
+import type {
+  DetectedSource,
+  MigratedBot,
+  MigratedBotMemory,
+  MigratedBotRoutine,
+  MigratedProject,
+  MigratedRepoInitScript,
+  MigratedSession,
+  MigratedTranscriptTurn,
+  MigrationApplyOptions,
+  MigrationApplyParams,
+  MigrationApplyResult,
+  MigrationCacheStatus,
+  MigrationCancelScanParams,
+  MigrationDetectResult,
+  MigrationImportTier,
+  MigrationInspectOfflineParams,
+  MigrationPlanPreview,
+  MigrationPlanV1,
+  MigrationPreviewSummary,
+  MigrationProgressEvent,
+  MigrationProgressStage,
+  MigrationScanParams,
+  MigrationSourceId,
+  MigrationWarning,
+  MigratorBundleInfo,
+  MigratorReleaseManifest,
+  SkippedItem,
+  SkippedItemCategory,
+} from './migration-contract'
+export type {
+  DetectedSource,
+  MigratedBot,
+  MigratedBotMemory,
+  MigratedBotRoutine,
+  MigratedProject,
+  MigratedRepoInitScript,
+  MigratedSession,
+  MigratedTranscriptTurn,
+  MigrationApplyOptions,
+  MigrationApplyParams,
+  MigrationApplyResult,
+  MigrationCacheStatus,
+  MigrationCancelScanParams,
+  MigrationDetectResult,
+  MigrationImportTier,
+  MigrationInspectOfflineParams,
+  MigrationPlanPreview,
+  MigrationPlanV1,
+  MigrationPreviewSummary,
+  MigrationProgressEvent,
+  MigrationProgressStage,
+  MigrationScanParams,
+  MigrationSourceId,
+  MigrationWarning,
+  MigratorBundleInfo,
+  MigratorReleaseManifest,
+  SkippedItem,
+  SkippedItemCategory,
+}
 import type { SessionFailureReason } from './session-failure'
+import type {
+  DiscoverImportableParams,
+  DiscoverImportableResult,
+  DiscoveredImportProject,
+  DiscoveredImportSession,
+  DiscoveryWarning,
+  ImportReplicaPayload,
+  ImportReplicaTurn,
+  PreviewImportableParams,
+  PreviewTurn,
+  RegisterImportConfigDirParams,
+  RegisterImportConfigDirResult,
+  SessionDiscoveryChannel,
+  SessionImportBatchItem,
+  SessionImportBatchItemResult,
+  SessionImportBatchParams,
+  SessionImportBatchResult,
+  SessionImportInfo,
+  SessionImportItemErrorCode,
+  SessionImportParams,
+  SessionImportPreview,
+  SessionImportTier,
+  UnregisteredConfigDir,
+} from './session-import'
+
+export type {
+  DiscoverImportableParams,
+  DiscoverImportableResult,
+  DiscoveredImportProject,
+  DiscoveredImportSession,
+  DiscoveryWarning,
+  ImportReplicaPayload,
+  ImportReplicaTurn,
+  PreviewImportableParams,
+  PreviewTurn,
+  RegisterImportConfigDirParams,
+  RegisterImportConfigDirResult,
+  SessionDiscoveryChannel,
+  SessionImportBatchItem,
+  SessionImportBatchItemResult,
+  SessionImportBatchParams,
+  SessionImportBatchResult,
+  SessionImportInfo,
+  SessionImportItemErrorCode,
+  SessionImportParams,
+  SessionImportPreview,
+  SessionImportTier,
+  UnregisteredConfigDir,
+}
+import type { ProxyHealthStatus, ProxyTestParams, ProxyTestResult } from './proxy-health'
 import type { SkillTerminalRow } from './skill-terminal'
 // The contract between the renderer and the agent host, over the agent host port.
 
@@ -30,15 +146,22 @@ import type {
   RemoteComputerControlAction,
   RemoteComputerHoldSnapshot,
 } from './computer-use'
+import type { CliAgentsCommand } from './cli-agents'
 import type { ExternalMcpStatus } from './external-mcp'
 import type { ExternalQuotaRefreshInput, ExternalQuotaSnapshot } from './external-quotas'
 import type {
   SshAccessLease,
+  SshAgentKeysResult,
+  SshAgentProvider,
+  SshDraftProbeParams,
+  SshDraftProbeResult,
   SshLeaseDurationMinutes,
+  SshLocalKeyFile,
   SshPortForward,
   SshRevokeLeaseParams,
   SshTestResult,
 } from './ssh-vault'
+import type { SshSignInAsk, SshSignInEnd } from './ssh-sign-in'
 import type {
   AgentDefaultProviderChoice,
   AgentProviderBindingUpdateInput,
@@ -52,10 +175,12 @@ import type {
   ModelProvider as ProviderEntry,
   ProviderBalance as ProviderBalanceReading,
   ProviderCreateInput,
+  ProviderEndpoints,
   ProviderDiscoverInput,
   ProviderImportInput,
   ProviderImportResult,
   ProviderPresetsState,
+  ProviderRefreshBalancesInput,
   ProviderRefreshModelsInput,
   ProviderRefreshModelsResult,
   ProviderSyncApplyInput,
@@ -83,7 +208,7 @@ import type {
   ArtifactWritingPlace,
   VersionSummary,
 } from './artifacts'
-import type { CommentAnchor, CommentThread } from './artifact-comments'
+import type { CommentAnchor, CommentThread, SentThreadScope } from './artifact-comments'
 import type { CanvasEvent, CanvasState } from './artifact-canvas'
 import type { CanvasOp } from './canvas-doc'
 import type { ParamValue } from './artifact-params'
@@ -92,6 +217,17 @@ import type { PreviewStyle } from './artifact-runtime/page-messages'
 import type { ArtifactExportFormat, ArtifactTypeInfo } from './artifact-types'
 import type { SheetResults } from './artifact-sheet'
 import type { BotDeliveryAction } from './bot-delivery'
+import type {
+  BotChannelGroupsQuery,
+  BotChannelGroupsResult,
+  BotChatsQuery,
+  BotChatsResult,
+  BotKeptWork,
+  BotRequestsQuery,
+  BotRequestsResult,
+  BotWebhookCallsQuery,
+  BotWebhookCallsResult,
+} from './bot-paging'
 import type {
   BotAvatarMimeType,
   BotAvatarPalette,
@@ -103,6 +239,7 @@ import type {
   BotCheckFolderResult,
   BotDraft,
   BotGrantLevel,
+  BotGrantRef,
   BotHostProjectMode,
   BotHostTarget,
   BotList,
@@ -134,6 +271,7 @@ export type { SessionBrowserTab } from './browser'
 import type { ComputerAppDecision } from './computer-use'
 import type { ControlOutcome, SurfaceAccessDecision } from './control'
 import type { ContextBreakdown, ContextEstimates } from './context'
+import type { TextEncoding } from './text-encoding'
 import type {
   DeviceFileContent,
   FileContent,
@@ -144,6 +282,9 @@ import type {
   HostFsListDirResult,
   HostFsRootsResult,
   HostFsStatResult,
+  ProjectFolderLink,
+  ProjectLinkTarget,
+  OutsidePathStat,
   ProjectPathStat,
 } from './files'
 import type { ArtifactContentFile, BackgroundWork } from './host-control'
@@ -153,6 +294,7 @@ import type {
   RemoteDispatchResult,
   RemoteHistoryTurn,
   RemoteSessionInspect,
+  RemoteStepPaths,
   RemoteStarterRef,
   RemoteToolDelivery,
   RemoteToolMarkReadResult,
@@ -196,6 +338,9 @@ import type {
   MarketConnections,
   MarketKeyState,
   MarketSearch,
+  LocalSkillSourcesResult,
+  LocalSkillSyncItem,
+  LocalSkillSyncResult,
   MarketSkill,
   MarketSkillRepository,
   MarketSkills,
@@ -207,6 +352,7 @@ import type {
   SkillUpdatesResult,
 } from './marketplace'
 import type {
+  ListingOrigins,
   LocalThemePublishCandidate,
   MarketInspectGithubResult,
   MarketInspectItem,
@@ -225,10 +371,15 @@ export type {
   PublishThemeCheckSummary,
 }
 import type { ThemeInstallResult } from './themes'
+import type { PublishListingFacts } from './listing-manifest'
 import type {
+  GithubAccess,
   ListingChange,
+  ListingTextWrite,
   MarketAccount,
   MarketDirectorySort,
+  MarketIcon,
+  MarketIconType,
   MarketProblem,
   MarketPublished,
   MarketPublisher,
@@ -236,41 +387,31 @@ import type {
   MarketVersionFiles,
   MineListing,
   PublishDraft,
+  PublishDraftEdits,
   PublishListingText,
+  PublishManifest,
   PublishResult,
   PublishVisibility,
   PublishableKind,
+  SourceDraft,
+  SourceFollow,
 } from './market-publish'
-import type { PluginNoticeKind } from './plugin-channels'
+import type { PluginReportEntry } from './plugin-activity'
 import type { ConvertFrom, PluginConverted } from './plugin-convert'
 import type {
   BundlePlan,
   CommunityDirectory,
   CommunityInstalled,
+  CommunityItem,
   CommunityListing,
   CommunityWorkflow,
 } from './market-community'
-import type {
-  PluginLinkResult,
-  PluginMentionResult,
-  PluginRefSource,
-  WebLinkPreviewResult,
-} from './plugin-refs'
-import type {
-  PluginViewActionInput,
-  PluginViewActionResult,
-  PluginViewParams,
-  PluginViewResult,
-} from './plugin-views'
-import type {
-  InstalledKettuPlugin,
-  PluginLogEntry,
-  PluginPlan,
-  PluginProjectAddAsk,
-  PluginResource,
-  PluginSource,
-  PluginTemplateSummary,
-} from './plugins'
+import type { WebLinkPreviewResult } from './plugin-refs'
+import { PLUGIN_METHODS, type PluginContract } from './plugin-contract'
+import type { PluginReportCategory } from './plugin-recalls'
+import type { PluginUiEvent } from './plugin-slot-content'
+import type { PluginFrameToldEvent, PluginViewChangedEvent } from './plugin-views'
+import type { PluginEvent } from './plugins'
 import type { MediaAuthorization, MediaOpenResult } from './media'
 import type {
   McpCallQuery,
@@ -309,6 +450,8 @@ import type {
   GitTools,
   IssueLookup,
   LogCommit,
+  MergeMethod,
+  MergeOptions,
   PullRequest,
   PullRequestStackLookup,
   PullRequestState,
@@ -324,7 +467,7 @@ import type {
   WorktreeInspection,
 } from './git'
 import type { PortConnectionState } from './port-rpc'
-import type { PathCompletion } from './remote/host-admin'
+import type { PathCompletion, PathPlaces } from './remote/host-admin'
 import type { ReportOrigin } from './report'
 import type {
   PermissionScope,
@@ -362,6 +505,9 @@ import type { TurnPhase } from './turn-phase'
 import type { TurnUndoFileDigest, TurnUndoPreview, TurnUndoResult } from './turn-undo'
 import type {
   ApprovedWorkflow,
+  ApprovedWorkflowEntry,
+  PendingWorkflowRead,
+  RoleCheck,
   SessionTaskRef,
   WorkflowAddSource,
   WorkflowPlanParams,
@@ -411,6 +557,7 @@ import type {
   SessionInterrupted,
   SessionProviderView,
   SessionSnapshot,
+  SessionRestartState,
   SessionStatus,
   SessionUsage,
   SlashCommand,
@@ -437,6 +584,11 @@ export interface AgentAccount {
   email: string | null
   /** The subscription's multiple of the base plan, such as "5x" of Claude Max; absent when unknown. */
   tier?: string
+  /**
+   * An opaque hash of the vendor's own id for the account, the same on every computer, for an agent
+   * whose sign-in may name no email. Only for comparing accounts: never shown, logged or reported.
+   */
+  id?: string
 }
 
 export interface PlanLimit {
@@ -485,6 +637,8 @@ export type LimitsReason =
   | 'not-yet-supported'
   // Signed in with an API key or a cloud project, whose use the provider's console shows.
   | 'console-managed'
+  // The vendor refuses the account because it does not serve its region.
+  | 'region-unavailable'
 
 /** Why a harness cannot run on a model API of the user's own, for the line on its page. */
 export type ModelApiReason =
@@ -756,6 +910,19 @@ export interface AgentCli {
   // A newer version found by the last check, even when Kettu cannot run an update command for how
   // the program was installed; null when current or unchecked, absent on older hosts.
   newerVersion?: string | null
+  // Why no command updates it, beside `newerVersion`; absent on older hosts.
+  manual?: AgentCliManual
+}
+
+/**
+ * Why Kettu runs no update for the user's own program: a manager it has no command for installed
+ * it (`manager` names it), npm or pnpm installed it outside a global folder, as into a project, a
+ * desktop app brings it, a launcher of the user's starts it, its route has no update command, or
+ * how it was installed cannot be told.
+ */
+export interface AgentCliManual {
+  reason: 'manager' | 'not-global' | 'app' | 'launcher' | 'unsupported' | 'unknown'
+  manager?: string
 }
 
 export interface InstalledCli {
@@ -774,7 +941,9 @@ export type InstalledCliProblem =
  * Why detection found that a harness cannot run. `needs-node` carries the harness's own minimum
  * (null when it names none) and the version found (null when none was, or `unreadable` when
  * `node --version` did not answer); `needs-uv` the same for uv; `too-old` the user's program's;
- * `cannot-run` says why in the user's terms; `no-version` is no version for this computer.
+ * `cannot-run` says why in the user's terms, with `missing` when the program picked in Settings is
+ * no longer at `path`, and the one of its name `found` on PATH, if any; `no-version` is no version
+ * for this computer.
  */
 export type HarnessReason =
   | { kind: 'not-installed' }
@@ -782,7 +951,7 @@ export type HarnessReason =
   | { kind: 'needs-npm' }
   | { kind: 'needs-uv'; minimum: string | null; installed: string | null }
   | { kind: 'too-old'; minimum: string; installed: string | null }
-  | { kind: 'cannot-run'; why: string }
+  | { kind: 'cannot-run'; why: string; missing?: { path: string; found: string | null } }
   | { kind: 'no-version' }
 
 /**
@@ -907,6 +1076,8 @@ export interface AgentStatus {
   harnessId: HarnessId
   harnessName: string
   isDefault: boolean
+  /** The plugin that added it, whose agent leaves with it; `icon` is an image URL. */
+  plugin?: { id: string; name: string; icon: string | null }
   registered?: boolean // absent on older hosts; catalog entries are not necessarily agents
   uninstalled?: boolean // removed from Kettu; Install brings it back
   /** The command that removes the user's own program, when its install route has one. */
@@ -1000,6 +1171,8 @@ export interface AgentStatus {
   // older hosts.
   protocol?: AgentProtocol | null
   binaryOverride: string | null // the program picked in Settings, if any
+  // Where that program is now, when it is in a Windows app package that an update moved.
+  movedBinary?: { from: string; to: string }
   binaryCommand: string | null // the command a binary agent's launch runs; null for the others
   // The harness's program as its page names it, which one picked in Settings replaces; `onPath`
   // when Kettu looks for the user's own on PATH first. Null for a harness that runs none of its
@@ -1053,6 +1226,9 @@ export interface AgentStatus {
   // its place; null when none did, and absent on older hosts.
   failedVersion?: { version: string; reason: string; runs: string | null } | null
   updateSkipped: boolean // the user dismissed this update in the sidebar's notice
+  // The host does not look for newer versions by itself: only the agent's own page shows an update,
+  // one the user checked for by hand. Absent while it does, and on older hosts.
+  updateChecksOff?: true
   task: AgentTask | null
   installMethods: AgentInstallMethod[] // a binary agent's ways to install; empty for the others
   cli: AgentCli | null // the user's own program a harness runs; null for the others
@@ -1064,10 +1240,18 @@ export interface AgentStatus {
   kettuServer: { runs: boolean; active: boolean | null }
   // Whether a session of the agent gets the skills turned on for it; absent on older hosts.
   skills?: boolean
+  // Whether the agent can follow a terminal the user runs a reply's block in: it has Kettu's
+  // server (the running process, or a start while none runs) with `terminal_wait` and
+  // `terminal_read` on. Absent on older hosts, which always tell it.
+  followsTerminals?: boolean
   capabilities: {
     loadSession: boolean
     listSessions: boolean
     listAllSessions?: boolean // lists sessions across every folder, for moved/worktree imports
+    /** True when the host can discover this agent's local sessions directly from disk without spawning it. */
+    diskDiscovery?: boolean
+    /** True when disk discovery unlocks cross-folder (`allFolders: true`) session listing for this agent. */
+    diskListAllSessions?: boolean
     resumeSession: boolean
     closeSession: boolean
     deleteSession: boolean
@@ -1129,7 +1313,30 @@ export interface AgentOptions {
 }
 
 /** How many models an agent's model menu may have pinned, all of them in its main list. */
-export const MAX_PINNED_MODELS = 4
+export const MAX_PINNED_MODELS = 8
+/** The most a host takes that does not say how many, as `HostInfo.maxPinnedModels` does. */
+export const LEGACY_MAX_PINNED_MODELS = 4
+/**
+ * The pins to keep when a client sets `models` as the whole list. One that knows of only
+ * `LEGACY_MAX_PINNED_MODELS` shows no more than that and sends back just those, so the pins past
+ * them stay, after the ones it sent. An empty list clears them all.
+ */
+export function mergePinnedModels(pinned: readonly string[], models: readonly string[]): string[] {
+  const sent = new Set(models)
+  if (sent.size === 0 || sent.size > LEGACY_MAX_PINNED_MODELS) return [...sent]
+  return [...new Set([...sent, ...pinned.slice(LEGACY_MAX_PINNED_MODELS)])]
+}
+/**
+ * `pinned` with the models `order` names in that order, in the places they held between them. A pin
+ * `order` leaves out keeps its place, and a model that is no pin is not added.
+ */
+export function reorderPinnedModels(pinned: readonly string[], order: readonly string[]): string[] {
+  const moved = [...new Set(order)].filter((model) => pinned.includes(model))
+  const moving = new Set(moved)
+  let next = 0
+  return pinned.map((model) => (moving.has(model) ? moved[next++]! : model))
+}
+
 /** How many of an agent's recently used models the host keeps. */
 export const MAX_RECENT_MODELS = 8
 
@@ -1246,6 +1453,32 @@ export interface McpToolSummary {
   locked?: boolean
 }
 
+/** What the publish page asks a lightweight model to write for a listing; nothing is saved. */
+export type ListingWriteRequest =
+  | {
+      task: 'category'
+      /** The folder on the host, whose files the model reads for context. */
+      path: string
+      name: string
+      description: string
+      /** Category slugs to pick one from. */
+      categories: string[]
+    }
+  | {
+      task: 'readme'
+      path: string
+      name: string
+      description: string
+      /** The language to write it in. */
+      language: string
+    }
+
+/** What a lightweight model wrote for a listing: only the parts its task asked for are set. */
+export interface ListingWritten {
+  category: string | null
+  readme: string | null
+}
+
 /**
  * A folder checked for Marketplace › Published's From a folder: what the confirmation shows, as a
  * session's card does, and what keeps it from being published. `ask` is null when the folder is
@@ -1255,6 +1488,11 @@ export interface PublishPlan {
   ask: MarketPublishAsk | null
   /** The longer text the folder gave for the listing's about, when its one line is shorter. */
   about?: string
+  /**
+   * The listing's text as the folder gives it, by language, with what keeps a first publish back
+   * (`issues`) and the interface languages it leaves to machine translation.
+   */
+  listing?: PublishListingFacts
   problems: MarketProblem[]
   /** The folder is a plugin of this harness, which converts into a Kettu plugin. */
   convertible?: ConvertFrom
@@ -1272,7 +1510,20 @@ export interface PublishPlan {
     commit: string | null
     canonicalUrl: string
     subpath: string
+    /** The release's tag, when the address was one's page or the listing follows releases. */
+    tag?: string
+    /** What stands between the account and publishing the repository, when the service can say. */
+    access?: GithubAccess
+    /** What new versions will follow, when the service can bring them. */
+    follow?: SourceFollow
   }
+  /** Where the repository gave each field. */
+  origins?: ListingOrigins
+  /**
+   * The repository's READMEs the page shows but does not edit, by language: those in other
+   * languages, and under '' the original when it is longer than `about` may be.
+   */
+  readmes?: Record<string, string>
 }
 
 /** For Marketplace › Installed: Kettu's own server, and where each agent keeps its own servers. */
@@ -1296,6 +1547,8 @@ export interface McpStatus {
   }[]
   /** 对外开放给本机其他 Agent 的 Kettu 内置 MCP 实时状态与连接信息。 */
   external?: ExternalMcpStatus
+  /** What runs `kettu agents` here; null when this build has no command line, absent from older hosts. */
+  cli?: CliAgentsCommand | null
 }
 
 /** Where the agent environment came from, for Settings › Agents. */
@@ -1403,6 +1656,8 @@ export interface Project {
   worktreeDefault?: 'local' | 'worktree'
   /** Project-level default repositories for multi-repo worktrees; omitted when using the default <= 8 rule. */
   worktreeRepositories?: 'all' | string[]
+  /** Bots may work on the current branch here when they ask to; absent when off and on older hosts. */
+  botsOnCurrentBranch?: true
 }
 
 /** One external folder suggested by a `.code-workspace` file in the project folder. */
@@ -1491,6 +1746,12 @@ export const REMOVED_WHILE_STARTING = 'removed_while_starting'
  */
 export const ALREADY_ANSWERED = 'already_answered'
 
+/**
+ * The `reason` in the `data` of the `not_found` a queued message's requests fail with when it was
+ * sent or taken out already; hosts before it answer with a bare `not_found`.
+ */
+export const NOT_QUEUED = 'not_queued'
+
 /** A message the host kept to give back, to a session's composer or New session's (null). */
 export interface ReturnedMessage {
   sessionId: string | null
@@ -1534,6 +1795,9 @@ export interface SessionSummary {
   /** 会话当前或最近一次失败的具体错误信息（仅存在错误时提供，旧版本宿主可能省略）。 */
   error?: string | null
   attention: SessionAttention
+  // The user marked it unread, which lasts until they open it again. `attention` still names a wait
+  // or a failure first; absent otherwise and from older hosts
+  manualUnread?: true
   // What waits for the user in this session alone: its requests, and on newer hosts its workflow
   // suggestions that wait for an answer, until answered or the session's next turn starts
   permissionCount: number
@@ -1549,6 +1813,12 @@ export interface SessionSummary {
   routine: RoutineRef | null // a routine's run, listed under its routine rather than its project
   task?: SessionTaskRef | null // a workflow step's session, listed under its task; absent from older hosts
   bot?: BotSessionRef | null // Owning Bot metadata for bot_main and bot_work sessions
+  /** A webhook's work session whose permissions the owner never changed, so its calls may go on in it. */
+  botOutsideOnly?: true
+  /** A webhook's work session whose computer runs each call at that call's own level. */
+  botOutsideTurns?: true
+  /** Webhook calls the session took but never ran, by delivery id, the latest last. */
+  botDroppedCalls?: string[]
   description: string | null // a subagent's purpose, as its parent described it
   missing: boolean // a subagent the parent's replay did not mention
   branch: string | null // the branch checked out when its last turn ended
@@ -1569,6 +1839,10 @@ export interface SessionSummary {
   empty?: true
   prepared?: PreparedInfo // a prepared session, outside the index until its first message
   worktree?: SessionWorktree // the worktree it works in; absent when it works in projectPath
+  /** True when imported from an external Git worktree that Kettu never auto-cleans. */
+  externalWorktree?: true
+  /** Import metadata (tier, original tool history marker, source harness); absent on non-imported sessions. */
+  importInfo?: SessionImportInfo | null
   agentWorktree?: { path: string; branch: string | null } // one its agent made for this subagent
   // Its latest plan's progress; null without one and for a closed session; absent from older hosts
   plan?: PlanProgress | null
@@ -1587,17 +1861,36 @@ export interface SessionSummary {
   // Background work currently running for this session (between turns and during active turns);
   // null when nothing runs in the background; absent from older hosts
   stillRunning?: StillRunning | null
+  // A restart of its agent the user asked for that waits or is under way; absent otherwise
+  restart?: SessionRestartState
   // Set on a Bot's session between turns while sub-sessions it started, its subagents or reports
   // owed to it still run, so its work is not done yet; absent otherwise and from older hosts
   workPending?: true
   // When a Bot's work session for another computer last reported its change ready to deliver,
   // which that computer then reads; absent otherwise and from older hosts
   botDeliveryAt?: number
+  // When the user last sent a Bot's work session for another computer on, by that computer's clock,
+  // so the Bot counts its work as running again; absent otherwise and from older hosts
+  botResumedAt?: number
   // Set when an actively running turn was interrupted by a restart, update, or crash; absent when
   // cleared or on older hosts
   interrupted?: SessionInterrupted | null
   /** 活跃或历史 Swarm 协同的轻量徽标摘要；非 Swarm 会话缺省或为 null。 */
   swarm?: SwarmBadgeSummary | null
+}
+
+/**
+ * Whether a session shows as failed. One that could not start stays failed until it is retried,
+ * but once the failure was seen the user's own unread mark shows instead.
+ */
+export function showsFailure(
+  summary: Pick<SessionSummary, 'status' | 'attention' | 'manualUnread'>,
+): boolean {
+  if (summary.attention === 'error') return true
+  return (
+    summary.status === 'failed' &&
+    !(summary.manualUnread === true && summary.attention === 'unread')
+  )
 }
 
 /**
@@ -1611,6 +1904,8 @@ export interface StillRunning {
   subagents: number
   /** Running monitors (e.g. timeout-watched commands). Optional for older hosts. */
   monitors?: number
+  /** Running workflows, counted under `commands` by older hosts. */
+  workflows?: number
   /** Running scheduled timers or recurring crons. Optional for older hosts. */
   scheduled?: number
   /** The agent starts a turn of its own to report once that work ends. */
@@ -1629,7 +1924,7 @@ export function isWaitingBackground(summary: Pick<SessionSummary, 'status' | 'ph
 
 /**
  * Whether a session currently has active background work expected to finish or report back
- * (non-daemon commands, sub-agents, monitors, schedules, or an unnamed wait). When the host
+ * (non-daemon commands, sub-agents, monitors, workflows, schedules, or an unnamed wait). When the host
  * explicitly reports `stillRunning: null`, passive waits (such as idle Swarm workers or daemon
  * preview servers) do not count as active background work even while the prompt stays open.
  */
@@ -1642,6 +1937,7 @@ export function hasActiveBackgroundWork(
       still.commands > 0 ||
       still.subagents > 0 ||
       (still.monitors ?? 0) > 0 ||
+      (still.workflows ?? 0) > 0 ||
       (still.scheduled ?? 0) > 0 ||
       still.unnamed === true
     )
@@ -1659,6 +1955,56 @@ export function isActivelyRunning(summary: Pick<SessionSummary, 'status' | 'phas
     summary.status === 'awaiting_permission' ||
     (summary.status === 'running' && summary.phase !== 'waiting_background')
   )
+}
+
+/** Allowlisted reasons why automatic continuation after a plan limit reset was paused. */
+export const CONTINUE_PAUSED_REASONS = ['cold_cache'] as const
+
+export type ContinuePausedReason = (typeof CONTINUE_PAUSED_REASONS)[number]
+
+/** Structured metadata explaining why Kettu paused automatic continuation on a limit-stopped turn. */
+export interface ContinuePausedInfo {
+  reason: ContinuePausedReason
+  /** Context size in tokens that triggered the pause, when known. */
+  contextTokens?: number
+}
+
+const CONTINUE_PAUSED_REASON_SET: ReadonlySet<unknown> = new Set(CONTINUE_PAUSED_REASONS)
+
+export function isContinuePausedReason(value: unknown): value is ContinuePausedReason {
+  return CONTINUE_PAUSED_REASON_SET.has(value)
+}
+
+/** Strict validator for persisted or wire `ContinuePausedInfo` objects. */
+export function isContinuePausedInfo(value: unknown): value is ContinuePausedInfo {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  if (!isContinuePausedReason(record.reason)) return false
+  if (record.contextTokens !== undefined) {
+    if (
+      typeof record.contextTokens !== 'number' ||
+      !Number.isInteger(record.contextTokens) ||
+      record.contextTokens <= 0
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Sanitizes persisted `ContinuePausedInfo`, dropping invalid token counts or unknown reasons. */
+export function sanitizeContinuePaused(value: unknown): ContinuePausedInfo | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (!isContinuePausedReason(record.reason)) return undefined
+  const rawTokens = record.contextTokens
+  const contextTokens =
+    typeof rawTokens === 'number' && Number.isInteger(rawTokens) && rawTokens > 0
+      ? rawTokens
+      : undefined
+  return contextTokens !== undefined
+    ? { reason: record.reason, contextTokens }
+    : { reason: record.reason }
 }
 
 /**
@@ -1687,9 +2033,15 @@ export interface LastTurn {
   limit?: LastTurnLimit
   /**
    * When Kettu sends the session a message to carry on once the window has reset, in ms since the
-   * epoch; null once the user chose not to, absent when none is planned.
+   * epoch; null once the user chose not to or Kettu paused auto-continue, absent when none is
+   * planned.
    */
   continuesAt?: number | null
+  /**
+   * Structured reason why Kettu paused automatic continue instead of scheduling it (for example,
+   * when prompt cache expiry on a heavy context is guaranteed by reset time).
+   */
+  continuePaused?: ContinuePausedInfo
 }
 
 export interface LastTurnLimit {
@@ -1923,7 +2275,7 @@ export interface EditableKettuRole {
 /** Input to create or update a user-owned role under `marketplace/roles/<slug>.md`. */
 export interface SaveKettuRoleParams {
   slug: string
-  /** Previous slug when renaming an existing user role; omitted when creating or saving in place. */
+  /** Existing slug being updated (equal to `slug` for in-place edits, different for renames); omitted when creating a new role. */
   previousSlug?: string
   title: string
   description?: string
@@ -1957,6 +2309,42 @@ export interface ImportableSession {
   cache?: PromptCache | null
   /** A Claude Code process outside Kettu, such as a terminal, still has it open. */
   held?: boolean
+  /** Harness that produced this session. */
+  harnessId?: HarnessId
+  /** Creation timestamp (ISO 8601) when available from disk metadata. */
+  createdAt?: string | null
+  /** Short first-prompt snippet read from disk metadata when available. */
+  firstPrompt?: string | null
+  /** Model identifier recorded for the session, when known. */
+  model?: string | null
+  /** Estimated message count when known from local disk metadata. */
+  messageCount?: number | null
+  /** Discovered config directory for this session, when applicable. */
+  configDir?: string | null
+  /** Canonical config directory key used for deduplication. */
+  canonicalConfigDir?: string
+  /** True when the session belongs to an unregistered isolated CLI config directory. */
+  unregisteredConfigDir?: boolean
+  /** Main repository root when `cwd` is an external linked Git worktree. */
+  attributedProjectPath?: string | null
+  /** Linked worktree root when `externalWorktree` is true. */
+  worktreePath?: string | null
+  /** Git branch name read read-only from `.git`, when known. */
+  worktreeBranch?: string | null
+  /** True when `cwd` resides in an external linked Git worktree. */
+  externalWorktree?: boolean
+  /** Recommended import tier (`native`, `resumable`, or `replica`). */
+  tier?: SessionImportTier
+  /** True when earlier transcript history stays in the original tool (Tier B). */
+  historyInOriginalTool?: boolean
+  /** Remote session ID when distinct from `acpSessionId` (for example ZCode `zcodeSid`). */
+  remoteSessionId?: string | null
+  /** Discovery channel that produced this entry (`disk`, `protocol`, or `merged`). */
+  channel?: SessionDiscoveryChannel
+  /** Canonical cross-source deduplication key `(harnessId, canonicalConfigDir, nativeSessionId)`. */
+  dedupeKey?: string
+  /** True when the recorded `cwd` no longer exists on disk. */
+  cwdMissing?: boolean
 }
 
 export interface TrafficRecord {
@@ -2028,13 +2416,19 @@ export interface PullRequestExpectedTarget {
 }
 
 /** Every request the agent host accepts, keyed by method name. */
-export interface HostContract {
+/** `sessions.create`'s worktree choice: a new worktree cut from `base`, or an existing one by `path`. */
+export type SessionCreateWorktree =
+  { base: string; branch?: string; repositories?: string[] } | { path: string }
+
+export interface HostContract extends PluginContract {
   'agents.list': { params: void; result: AgentStatus[] }
   'agents.check': { params: { agentId?: AgentId }; result: AgentStatus[] }
   'agents.reloadEnvironment': { params: void; result: AgentStatus[] }
   // Detects again, then names the harnesses whose user program is found, in the order to add them.
   'agents.detectedPrograms': { params: void; result: HarnessId[] }
   'agents.environment': { params: void; result: EnvironmentInfo }
+  'proxy.status': { params: void; result: ProxyHealthStatus }
+  'proxy.test': { params: ProxyTestParams; result: ProxyTestResult }
   // Its page, when it hands one over, comes to the asking port as `agents.signInLink`. A paired
   // device may not run an agent method that opens a browser on this computer instead.
   'agents.authenticate': { params: { agentId: AgentId; methodId: string }; result: void }
@@ -2054,6 +2448,12 @@ export interface HostContract {
   'agents.logout': { params: { agentId: AgentId }; result: void }
   /** Removes expired local credentials for an agent that supports explicit recovery cleanup. */
   'agents.clearCredentials': { params: { agentId: AgentId }; result: void }
+  // The account a sign-in shared with the vendor's own apps was changed to outside Kettu, null when
+  // the user knows it. `accept` is the changed account the user chose to go on with.
+  'agents.checkSharedAccount': {
+    params: { agentId: AgentId; accept?: string }
+    result: { account: string | null }
+  }
   'agents.providerAction': { params: AgentProviderAction; result: void }
   'agents.retry': { params: { agentId: AgentId }; result: void }
   'agents.reinstall': { params: { agentId: AgentId }; result: void }
@@ -2128,11 +2528,18 @@ export interface HostContract {
     result: { sessions: ImportableSession[]; nextCursor: string | null }
   }
   'agents.options': { params: void; result: AgentOptions[] }
-  // Pins a model to the top of the agent's model menu, or unpins it; a fifth pin is refused.
+  // Pins a model to the top of the agent's model menu, or unpins it; one more than the host's
+  // `maxPinnedModels` is refused.
   'agents.pinModel': { params: { agentId: AgentId; model: string; pinned: boolean }; result: void }
-  // Sets the agent's pins in the order given, at most four, or clears them with none; older hosts
-  // lack it, as their info's `pinnedModels` says.
-  'agents.setPinnedModels': { params: { agentId: AgentId; models: string[] }; result: void }
+  // Sets the agent's pins in the order given, at most the host's `maxPinnedModels`, or clears them
+  // with none; older hosts lack it, as their info's `pinnedModels` says. A list of up to four leaves
+  // the pins past the fourth, which older clients do not show: drop one with `agents.pinModel`. With `reorder` it only orders the pins the host
+  // has, never adding or dropping one; hosts before it take `models` as the whole list, so it
+  // names every pin the client knows of.
+  'agents.setPinnedModels': {
+    params: { agentId: AgentId; models: string[]; reorder?: boolean }
+    result: void
+  }
   // The agents the lightweight tasks' model may be pinned to; older hosts lack it.
   'agents.lightAgents': { params: void; result: { agents: LightAgent[] } }
   // A draft of a problem report's description, written by the agent the report is about, else the
@@ -2259,6 +2666,13 @@ export interface HostContract {
   }
   // 从原始本地目录或托管目录重新读取 SKILL.md 元数据并写回更新。
   'market.reloadSkill': { params: { id: string }; result: MarketSkill }
+  // Compares skills added from local folders with those folders, all of them without `ids`.
+  'market.localSkillSources': { params: { ids?: string[] }; result: LocalSkillSourcesResult }
+  // Brings skills in line with their local folders, each on its own; one result per item.
+  'market.syncLocalSkills': {
+    params: { items: LocalSkillSyncItem[] }
+    result: { results: LocalSkillSyncResult[] }
+  }
   // 预检本地技能文件夹（解析 SKILL.md、文件清单与同名冲突），不落盘。
   'market.previewLocalSkill': { params: { path: string }; result: LocalSkillPreview }
   // 从外部 Agent 目录一键导入技能到 Kettu 托管库，支持同名冲突检查、覆盖或重命名。
@@ -2277,6 +2691,8 @@ export interface HostContract {
   'market.skillUsage': { params: void; result: MarketSkillUsageResult }
   // Rolls back a recently updated Skill to its previous version on disk.
   'market.rollBackSkill': { params: { id: string }; result: MarketSkill }
+  /** Takes back a skill removed in the last minutes, as it was, while its files are kept. */
+  'market.restoreSkill': { params: { id: string }; result: MarketSkill }
   // 读取 Kettu 内置 kettu-* 技能列表、启停状态及文件内容。
   'market.builtinSkills': { params: void; result: BuiltinSkillsResult }
   // 列出当前主机各 Agent 终端 CLI 目录的受管 Skills 软链同步状态。
@@ -2290,7 +2706,8 @@ export interface HostContract {
   'market.commandsAndRoles': { params: void; result: CommandsAndRolesResult }
   // Any window's or device's answer to a Marketplace card: Publish (or Unlist) or Not now; the
   // first counts. On a first publish, Publish carries the publisher name, which is set before
-  // anything else and refused with the reason when the service does not take it.
+  // anything else and refused with the reason when the service does not take it, and the listing's
+  // text as the publish page left it.
   'market.answerPublish': {
     params: {
       sessionId: string
@@ -2299,6 +2716,7 @@ export interface HostContract {
       visibility?: PublishVisibility
       notes?: string
       handle?: string
+      listing?: PublishListingText
     }
     result: void
   }
@@ -2314,6 +2732,16 @@ export interface HostContract {
   // What was put off or refused, newest first, kept on the host to publish later.
   'market.publishDrafts': { params: void; result: { drafts: PublishDraft[] } }
   'market.discardPublishDraft': { params: { id: string }; result: void }
+  /** Keeps the publish page's edits with the folder's draft, making one when it has none. */
+  'market.saveDraftEdits': {
+    params: {
+      path: string
+      listingId: string | null
+      manifest: Pick<PublishManifest, 'slug' | 'name' | 'kind' | 'description' | 'version'>
+      edits: PublishDraftEdits
+    }
+    result: PublishDraft
+  }
   // The Kettu Marketplace's public listings and the account's own Only me ones, matching `q` and
   // of `kind` when given, read again after a few minutes or on `refresh`. Reads no file of any.
   'market.community': {
@@ -2330,6 +2758,8 @@ export interface HostContract {
     result: CommunityDirectory
   }
   'market.communityListing': { params: { id: string }; result: CommunityListing }
+  // What a person at Kettu picked for Discover's Featured, in order; empty when nobody did.
+  'market.communityFeatured': { params: { refresh?: boolean }; result: CommunityItem[] }
   // A workflow listing's flow for its page, before it is added: only the current version's
   // `workflow.yaml` is read, checked and parsed; nothing is kept on the host or run.
   'market.communityWorkflow': { params: { id: string }; result: CommunityWorkflow }
@@ -2341,7 +2771,22 @@ export interface HostContract {
     params: { id: string; approve?: boolean; reviewed?: WorkflowListingReview }
     result: WireWorkflowEntry
   }
-  'market.reportCommunity': { params: { id: string; message: string }; result: void }
+  // Reports a listing; an older host reads only the message.
+  'market.reportCommunity': {
+    params: {
+      id: string
+      message: string
+      category?: PluginReportCategory
+      activity?: PluginReportEntry[]
+    }
+    result: void
+  }
+  // A listing's description in `language` (a BCP 47 tag), translated by the lightweight model for
+  // its page on demand; nothing is stored.
+  'market.translateListing': {
+    params: { text: string; language: string }
+    result: { translation: string }
+  }
   // A server listing's MCP bundle, in two steps: prepare downloads, checks and stages it and says
   // what it runs and asks for, running nothing; commit moves it into place with the values its
   // arguments take and gives the server to keep; cancel removes what was staged.
@@ -2359,6 +2804,17 @@ export interface HostContract {
   'market.published': { params: void; result: MarketPublished }
   'market.setPublisher': { params: { handle: string }; result: MarketPublisher }
   'market.updateListing': { params: { id: string; change: ListingChange }; result: MineListing }
+  'market.writeListingText': {
+    params: { id: string; locale: string; text: ListingTextWrite }
+    result: MineListing
+  }
+  /** Adds a screenshot, the image's bytes in base64, after the listing's others. */
+  'market.uploadScreenshot': {
+    params: { id: string; type: MarketIconType; data: string }
+    result: MineListing
+  }
+  /** A listing's screenshot as a checked data URL; null when it did not come or did not pass. */
+  'market.screenshot': { params: { shot: MarketIcon }; result: string | null }
   'market.withdrawVersion': { params: { id: string; version: string }; result: MineListing }
   'market.deleteListing': { params: { id: string }; result: void }
   'market.versionFiles': { params: { id: string; version: string }; result: MarketVersionFiles }
@@ -2369,6 +2825,8 @@ export interface HostContract {
   'market.inspectGithub': { params: { url: string }; result: MarketInspectGithubResult }
   // Inspects a local folder or file (.zip/.json/.yaml/.mcpb) to identify its asset kind(s).
   'market.inspectLocal': { params: { path: string }; result: MarketInspectLocalResult }
+  // Removes the unpacked copy of a .zip whose skill, at `path`, is not being installed after all.
+  'market.releaseLocal': { params: { path: string }; result: void }
   // Installs a validated theme package or single JSON theme directly from a GitHub URL.
   'market.installGithubTheme': {
     params: { url: string; use?: boolean }
@@ -2382,10 +2840,22 @@ export interface HostContract {
   // Lists local user-installed themes on this host with their publishable paths.
   'market.localThemes': { params: void; result: { themes: LocalThemePublishCandidate[] } }
   // Downloads a public GitHub repo/ref/subpath snapshot into managed temp staging and checks it for publish.
+  // `commit`, from the answer that listed several items, has the picked one read from the same commit.
   'market.checkGithubPublish': {
-    params: { url: string; subpath?: string }
+    params: { url: string; subpath?: string; commit?: string; follow?: SourceFollow }
     result: PublishPlan
   }
+  // What stands between the account and a repository, `owner/repo`, asked of the service again.
+  'market.githubAccess': { params: { repository: string }; result: GithubAccess }
+  // Takes over another publisher's listing of a repository the account manages.
+  'market.claimListing': { params: { id: string }; result: MineListing }
+  // A listing that follows a repository: a draft of its branch as it is now, or null when the
+  // current version is of that commit; a waiting draft staged and checked for the publish page;
+  // one put away; and a changed field set back to follow the repository.
+  'market.createSourceDraft': { params: { id: string }; result: SourceDraft | null }
+  'market.checkSourceDraft': { params: { id: string; draft: string }; result: PublishPlan }
+  'market.dismissSourceDraft': { params: { id: string; draft: string }; result: void }
+  'market.unpinField': { params: { id: string; path: string }; result: MineListing }
   // Safely unpacks an uploaded .zip archive into managed temp staging and checks it for publish.
   'market.checkZipPublish': {
     params: { fileName: string; dataBase64: string }
@@ -2397,6 +2867,13 @@ export interface HostContract {
   // written as a Kettu plugin into a new folder; the original is not changed.
   'market.convertFolder': { params: { path: string }; result: PluginConverted }
   'market.convertListing': { params: { id: string }; result: PluginConverted }
+  // A lightweight model writes a listing's text in place on the publish page, saving nothing:
+  // `prepare` translates the name and one line into `languages` and picks one of `categories`;
+  // `readme` writes the README in `language` from the folder's own files.
+  'market.writeListing': {
+    params: ListingWriteRequest
+    result: ListingWritten
+  }
   'market.publishFolder': {
     params: {
       path: string
@@ -2424,6 +2901,9 @@ export interface HostContract {
       scripts?: ProjectScript[]
       // Optional sidebar project group ID on this host; null ungroups the project.
       groupId?: string | null
+      // The link the one new folder of `folders` was found through. It is resolved again before the
+      // folder is added, which fails with `conflict` when it no longer leads to `target`.
+      folderLink?: ProjectFolderLink
     }
     result: Project
   }
@@ -2484,6 +2964,12 @@ export interface HostContract {
     params: { path: string; settings: ProjectWorktreeSettings }
     result: void
   }
+  // Changes only the settings `changes` names, on top of what the host has now, and answers them
+  // all. A host from before it takes only the whole of them, through `projects.setWorktreeSettings`.
+  'projects.updateWorktreeSettings': {
+    params: { path: string; changes: Partial<ProjectWorktreeSettings> }
+    result: ProjectWorktreeSettings
+  }
   // Read-only overview of project-declared MCP servers (`.mcp.json`, etc.) and folder consent status.
   'projects.mcp': { params: { path: string }; result: ProjectMcpOverview }
   // The entries of a folder on the host that start as `path`'s last part does, for a path being
@@ -2492,6 +2978,9 @@ export interface HostContract {
   // A Windows host's drives that answer now, by their roots (`C:\`), to go up past a drive's root;
   // other systems list none. Older hosts lack it, as their info's `drives` says.
   'paths.drives': { params: void; result: string[] }
+  // The home folder and the mounted data disks, for a folder picker to start from. Older hosts
+  // lack it, as their info's `places` says.
+  'paths.places': { params: void; result: PathPlaces }
   // Creates a single new folder named `name` directly inside `parent` on the host. Older hosts
   // lack it, as their info's `mkdir` says.
   'paths.mkdir': { params: { parent: string; name: string }; result: { path: string } }
@@ -2540,7 +3029,8 @@ export interface HostContract {
       preparedId?: string
       // A new worktree, cut from `base`, to work in; `branch` is the user's name for its branch,
       // and `repositories` lists selected source repository roots for multi-repository projects.
-      worktree?: { base: string; branch?: string; repositories?: string[] }
+      // Or `{ path }` to start a new session in an existing active worktree.
+      worktree?: SessionCreateWorktree
       // A role to start as, by its `ref`: its instructions go to the agent with the session.
       role?: string
       // Optional explicit session title (used by remote Bot work dispatches).
@@ -2558,6 +3048,9 @@ export interface HostContract {
       bot?: BotSessionRef
       // What a remote Bot work session is told about delivering its change, as its home would.
       botContext?: string
+      // A Bot asks to work on the project's current branch instead of in a worktree. The host
+      // follows it only where the project's own setting allows it.
+      currentBranch?: boolean
       // Set false to skip adding the folder to the main sidebar project list (used by Bot extra folders).
       registerProject?: boolean
       // Optional authorized grant roots that must contain the resolved `projectPath` via realpath
@@ -2567,6 +3060,12 @@ export interface HostContract {
       from?: FromSession
       // 跨主机派生来源标识，用于在目标机限制最大跳数为 1，避免跨机环路套娃。
       remoteStartedBy?: RemoteStarterRef
+      // Optional client-generated id of the start; a retry with the same one gets the session an
+      // earlier request made or is making, as when its answer was lost, instead of a second one.
+      requestId?: string
+      // The user took the agent that was set instead of picking one for this session, so a plugin
+      // they let route turns may start it on an account that stands in for it.
+      routable?: true
     }
     result: SessionSummary
   }
@@ -2594,11 +3093,21 @@ export interface HostContract {
   // Bots: persistent coordinators, external channels, and dispatch ledger.
   'bots.list': { params: void; result: BotList }
   'bots.get': { params: { botId: string }; result: BotView }
+  /** What a Bot's view leaves out of lists that grow without end, a page at a time. */
+  'bots.chats': { params: BotChatsQuery; result: BotChatsResult }
+  'bots.requests': { params: BotRequestsQuery; result: BotRequestsResult }
+  'bots.keptWork': { params: { botId: string }; result: BotKeptWork }
+  'bots.webhookCalls': { params: BotWebhookCallsQuery; result: BotWebhookCallsResult }
+  'bots.channelGroups': { params: BotChannelGroupsQuery; result: BotChannelGroupsResult }
   /**
    * Reports which Bot workbench this port currently shows (null when viewing another page), and
-   * which of its chats by session ID (the main chat when absent).
+   * which of its chats by session ID (the main chat when absent). `opened` says whether the user
+   * just opened that chat, as for `sessions.show`; without it, a chat that comes into view was.
    */
-  'bots.show': { params: { botId: string | null; chatSessionId?: string | null }; result: void }
+  'bots.show': {
+    params: { botId: string | null; chatSessionId?: string | null; opened?: boolean }
+    result: void
+  }
   'bots.create': { params: BotDraft; result: BotView }
   'bots.update': { params: { botId: string; changes: BotChanges }; result: BotView }
   /**
@@ -2748,6 +3257,8 @@ export interface HostContract {
       packId: string
       avatarId: string
       palette?: BotAvatarPalette
+      /** Optional self-contained character bundle transferred when the pack lives on another host. */
+      bundle?: PackAvatarBundle
     }
     result: BotView
   }
@@ -2774,6 +3285,10 @@ export interface HostContract {
   'avatarPacks.asset': {
     params: { packId: string; path: string }
     result: { dataUrl: string } | null
+  }
+  'avatarPacks.readAvatar': {
+    params: { packId: string; avatarId: string }
+    result: { bundle: PackAvatarBundle } | null
   }
   'avatarPacks.previewAsset': {
     params: { asset: MarketAvatarPackAsset }
@@ -2818,6 +3333,11 @@ export interface HostContract {
    */
   'bots.channelBind': {
     params: { botId: string; channelKey: string; binding: BotChannelBindingPatch }
+    result: BotView
+  }
+  /** The user confirms an authorization an update raised, which then takes effect as it is. */
+  'bots.grantConfirm': {
+    params: { botId: string; grant: BotGrantRef }
     result: BotView
   }
   /** Joins, or declines, a group the Bot's own bot was mentioned in; joining takes that mention. */
@@ -2918,124 +3438,20 @@ export interface HostContract {
     params: { botId: string; sessionId: string; entryId: string; decision: MemoryDecision }
     result: void
   }
-  // Kettu's plugins: packages in the Agent Plugins format, installed on the host. See plugins.
-  'plugins.list': { params: void; result: { plugins: InstalledKettuPlugin[] } }
-  // Reads a package from its source and says what it holds and would run. Nothing is installed
-  // and nothing of it runs; the answer's token names the package for plugins.install.
-  'plugins.inspect': { params: { source: PluginSource }; result: PluginPlan }
-  // Installs the package an inspection showed, once the user confirmed it: its skills and MCP
-  // servers go into settings.marketplace marked with the plugin, its workflows into the library.
-  'plugins.install': { params: { token: string }; result: InstalledKettuPlugin }
-  'plugins.discard': { params: { token: string }; result: void }
-  // Removes the plugin with every item it brought.
-  'plugins.uninstall': { params: { pluginId: string }; result: void }
-  'plugins.setEnabled': {
-    params: { pluginId: string; enabled: boolean }
-    result: InstalledKettuPlugin
-  }
-  // Sets a setting the plugin declares, other than a secret, to a value its declaration takes.
-  'plugins.setSetting': {
-    params: { pluginId: string; key: string; value: string | boolean }
-    result: InstalledKettuPlugin
-  }
-  // Sets a secret the plugin declares, or with null clears it. The host keeps it in the system's
-  // key store and never gives it back: the plugin's `secretsSet` only says it is set.
-  'plugins.setSecret': {
-    params: { pluginId: string; key: string; value: string | null }
-    result: InstalledKettuPlugin
-  }
-  // Picks which kinds of notice go to one of the plugin's declared channels, in place of what it
-  // had; none turns the channel off.
-  'plugins.setChannelKinds': {
-    params: { pluginId: string; channel: string; kinds: PluginNoticeKind[] }
-    result: InstalledKettuPlugin
-  }
-  // Picks the agents the plugin's tools go to on Kettu's MCP service, in place of what it had.
-  'plugins.setToolAgents': {
-    params: { pluginId: string; agents: 'all' | AgentId[] }
-    result: InstalledKettuPlugin
-  }
-  // Copies a development plugin's folder again, in place of the copy installed.
-  'plugins.reload': { params: { pluginId: string }; result: InstalledKettuPlugin }
-  // Looks for newer versions, of one plugin or all: a newer one is installed and the one before
-  // kept, but one that adds a script or asks for more permissions waits as the plugin's `held`.
-  'plugins.checkUpdates': {
-    params: { pluginId?: string }
-    result: { plugins: InstalledKettuPlugin[] }
-  }
-  // The user's answer to an update that waits: install it, or stay on the version in place.
-  'plugins.applyUpdate': {
-    params: { pluginId: string; expectedUpdate?: string }
-    result: InstalledKettuPlugin
-  }
-  'plugins.declineUpdate': {
-    params: { pluginId: string; expectedUpdate?: string }
-    result: InstalledKettuPlugin
-  }
-  // Goes back to the version before the last update.
-  'plugins.rollBack': {
-    params: { pluginId: string; expectedUpdate?: string }
-    result: InstalledKettuPlugin
-  }
-  // A view of a plugin that is on, as its script gives it now. A script that fails, hangs or
-  // answers badly gives `ok: false` with why, never an error, so one view alone shows it.
-  'plugins.viewData': {
-    params: { pluginId: string; viewId: string; params?: PluginViewParams }
-    result: PluginViewResult
-  }
-  // Tells a view's script that one of its actions ran, with a form's values, and says what it answered.
-  'plugins.viewAction': {
-    params: { pluginId: string; viewId: string; params?: PluginViewParams } & PluginViewActionInput
-    result: PluginViewActionResult
-  }
-  // Runs an action a plugin declares for Search. Its answer may open a pane of the plugin; like a
-  // view's, a failure is `ok: false` with why, never an error.
-  'plugins.actionRun': {
-    params: { pluginId: string; actionId: string }
-    result: PluginViewActionResult
-  }
-  // What the plugins that are on declare for the composer's `@` menu and for links in replies.
-  'plugins.refs': { params: void; result: { plugins: PluginRefSource[] } }
-  // The items a plugin's mention source offers for what was typed after the `@`. A script that
-  // fails, hangs or answers badly gives `ok: false` with why, never an error.
-  'plugins.mentionSearch': {
-    params: { pluginId: string; source: string; query: string }
-    result: PluginMentionResult
-  }
-  // The card a plugin gives for a link in a reply, when it names the address.
-  'plugins.linkCard': {
-    params: { pluginId: string; link: string; url: string }
-    result: PluginLinkResult
-  }
   // Automatic Open Graph / meta preview for an ordinary public web link in a reply.
   'links.preview': {
     params: { url: string }
     result: WebLinkPreviewResult
   }
-  // The commands, roles, themes or templates of the plugins that are on, with each one's file.
-  'plugins.resources': {
-    params: { kind: 'commands' | 'roles' | 'themes' | 'templates' }
-    result: { items: PluginResource[] }
-  }
-  // Validated artifact templates provided by enabled plugins.
-  'plugins.templates': { params: void; result: { templates: PluginTemplateSummary[] } }
-  // Recent redacted runtime and lifecycle log entries buffered in memory for one plugin.
-  'plugins.logs': {
-    params: { pluginId: string }
-    result: { logs: PluginLogEntry[]; limit: number }
-  }
-  // Clears the in-memory runtime log buffer for one plugin.
-  'plugins.clearLogs': { params: { pluginId: string }; result: void }
-  // Currently pending `projects.add` confirmation cards waiting for the user on this host.
-  'plugins.pendingProjectAdds': { params: void; result: { asks: PluginProjectAddAsk[] } }
-  // The user's answer to a `plugins.projectAddAsked` card; the first answer settles it everywhere.
-  'plugins.answerProjectAdd': { params: { requestId: string; allow: boolean }; result: void }
   // Kettu's commands that the plugins that are on and the user's own folder hold, for the slash list.
   'commands.list': { params: void; result: { commands: KettuCommand[] } }
   // Kettu's roles that the plugins that are on and the user's own folder hold, for New session and sessions.
   'roles.list': { params: void; result: { roles: KettuRole[] } }
   // Full role definitions (including instructions and dependencies) for Settings > Roles.
-  'roles.listEditable': { params: void; result: { roles: EditableKettuRole[]; rolesDir: string } }
+  'roles.listEditable': {
+    params: void
+    result: { roles: EditableKettuRole[]; rolesDir: string; occupiedSlugs?: string[] }
+  }
   // Creates or updates a user-authored role Markdown file under marketplace/roles/<slug>.md.
   'roles.save': { params: SaveKettuRoleParams; result: { role: EditableKettuRole } }
   // Deletes a user-authored role Markdown file under marketplace/roles/<slug>.md.
@@ -3052,6 +3468,8 @@ export interface HostContract {
        * an older host.
        */
       approved?: ApprovedWorkflow | null
+      /** A new version waiting for approval beside the approved one. Absent from an older host. */
+      pending?: PendingWorkflowRead | null
     }
   }
   // Unapproved until `workflows.approve` names the hash the user was shown.
@@ -3067,7 +3485,22 @@ export interface HostContract {
     params: { workflowId: string; reviewed?: GithubWorkflowReview }
     result: { entry: WireWorkflowEntry; changed: boolean }
   }
-  'workflows.approve': { params: { workflowId: string; hash: string }; result: WireWorkflowEntry }
+  // Approves the file the user was shown; naming a waiting version's hash makes it the one used.
+  'workflows.approve': {
+    params: { workflowId: string; hash: string }
+    result: ApprovedWorkflowEntry<WireWorkflowEntry>
+  }
+  // Keeps the user's own file over the waiting version of that hash, which is not offered again. An
+  // older host has no such method and leaves `keepable` off its waiting versions.
+  'workflows.keepMine': {
+    params: { workflowId: string; hash: string }
+    result: WireWorkflowEntry
+  }
+  // Puts back the user's file an approval replaced, its approval and the waiting version with it.
+  'workflows.undoApprove': {
+    params: { workflowId: string; copyId: string }
+    result: WireWorkflowEntry
+  }
   'workflows.remove': { params: { workflowId: string }; result: void }
   // Who does a step for every task of the workflow; null goes back to Auto.
   'workflows.pin': {
@@ -3116,6 +3549,13 @@ export interface HostContract {
   'tasks.get': { params: { taskId: string }; result: TaskView }
   // The summaries of its steps' sessions still there, which the session list leaves out.
   'tasks.sessions': { params: { taskId: string }; result: SessionSummary[] }
+  // Which roles its steps name are missing on the computers they run on, for a library workflow
+  // or the text of one not saved yet, with the choices the start would be given.
+  'tasks.checkRoles': {
+    params: Pick<TaskStart, 'pins' | 'stepOverrides' | 'stepRoles'> &
+      ({ workflowId: string } | { text: string })
+    result: RoleCheck
+  }
   // `from` is the session whose agent suggested it.
   'tasks.start': { params: TaskStart & { from?: { sessionId: string } }; result: TaskView }
   // Approves what a step handed in, or sends it back to the same step with a note.
@@ -3245,8 +3685,28 @@ export interface HostContract {
   'sessions.discard': { params: { sessionId: string }; result: void }
   // `fork`: a copy of the session is imported instead, for one another program still has open.
   'sessions.import': {
-    params: { agentId: AgentId; projectPath: string; acpSessionId: string; fork?: boolean }
+    params: SessionImportParams
     result: SessionSummary
+  }
+  // Dual-channel (disk primary, protocol fallback) Session Import 2.0 discovery across harnesses.
+  'sessions.discoverImportable': {
+    params: DiscoverImportableParams
+    result: DiscoverImportableResult
+  }
+  // Ephemeral on-demand preview for a discovered importable session (never persisted or logged).
+  'sessions.previewImportable': {
+    params: PreviewImportableParams
+    result: SessionImportPreview
+  }
+  // Bounded concurrent batch import without re-paginating `listSessions` per item.
+  'sessions.importBatch': {
+    params: SessionImportBatchParams
+    result: SessionImportBatchResult<SessionSummary>
+  }
+  // Registers an isolated CLI config directory as an independent Kettu Agent without copying credentials.
+  'sessions.registerImportConfigDir': {
+    params: RegisterImportConfigDirParams
+    result: RegisterImportConfigDirResult
   }
   'sessions.open': {
     params: { sessionId: string }
@@ -3335,13 +3795,15 @@ export interface HostContract {
   'sessions.outlineTitles': { params: { sessionId: string }; result: { titles: OutlineTitle[] } }
   // Translates a displayed thinking summary into `language` (a BCP 47 tag) using the configured
   // thinking translation model (or falling back to the lightweight task model) without mutating
-  // the stored thread entry.
+  // the stored thread entry. `auto` marks one nobody asked for, which runs once for every window:
+  // asked again, it answers with the first outcome, and with `unavailable` without a usable agent.
   'sessions.translateThought': {
     params: {
       sessionId: string
       entryId: string
       text: string
       language: string
+      auto?: boolean
     }
     result: {
       translation: string
@@ -3353,8 +3815,13 @@ export interface HostContract {
   'sessions.watch': { params: { sessionId: string }; result: void }
   'sessions.unwatch': { params: { sessionId: string }; result: void }
   // The sessions a port shows in front, none for a page; a turn that ends out of view is unread.
-  // `focused` reports whether that window has OS focus (defaults to true when omitted).
-  'sessions.show': { params: { sessionIds: string[]; focused?: boolean }; result: void }
+  // `focused` reports whether that window has OS focus (defaults to true when omitted). `opened`
+  // names those the user just opened, which ends their manual unread mark; without it, as from an
+  // older client, each one that comes into view counts as opened.
+  'sessions.show': {
+    params: { sessionIds: string[]; focused?: boolean; opened?: string[] }
+    result: void
+  }
   'sessions.prompt': {
     params: { sessionId: string; content: UserContent[]; language?: string }
     result: void
@@ -3542,13 +4009,23 @@ export interface HostContract {
   }
   // 统一跨机调度 RPC：返回本机可用 Agent、选项缓存与角色列表。
   'sessions.toolCatalog': {
-    params: { agentId?: AgentId }
+    params: { agentId?: AgentId; limits?: true }
     result: RemoteAgentCatalog
   }
   // 统一跨机调度 RPC：返回单会话摘要、最新完整回复、权限模式与模型选项。
   'sessions.toolInspect': {
     params: { sessionId: string }
     result: RemoteSessionInspect
+  }
+  // Records the files again before a paired computer's step sends its next round to the session.
+  'sessions.recordStepPaths': {
+    params: { sessionId: string }
+    result: { recorded: boolean }
+  }
+  // The files changed since then that `allowedPaths` does not cover.
+  'sessions.checkStepPaths': {
+    params: { sessionId: string; allowedPaths: string[] }
+    result: RemoteStepPaths
   }
   // 统一跨机调度 RPC：返回单会话的全部格式化轮次历史，用于远端分页读取。
   'sessions.toolHistory': {
@@ -3641,13 +4118,16 @@ export interface HostContract {
       content: UserContent[]
       comments?: QueuedComments
       language?: string
+      /** Optional client-generated idempotency key; retries with the same key return the prior result without enqueueing twice. */
+      requestId?: string
     }
     result: { itemId: string | null } // null when it was sent at once
   }
   /**
    * Runs a shell code block of the session's agent's reply in a new terminal of the session, and
    * unless `notify` is false tells the agent which, queued while a turn runs. `notified` is false
-   * when that message could not go, while the terminal runs anyway.
+   * when that message could not go, or the agent cannot follow terminals (`followsTerminals`),
+   * while the terminal runs anyway.
    */
   'sessions.runCommand': {
     params: { sessionId: string; command: string; notify: boolean }
@@ -3661,7 +4141,7 @@ export interface HostContract {
     result: { terminalId: string }
   }
   'sessions.unqueue': {
-    params: { sessionId: string; itemId: string; holdForUndo?: boolean }
+    params: { sessionId: string; itemId: string; holdForUndo?: boolean; holdForEdit?: boolean }
     result: void
   }
   'sessions.restoreUnqueued': {
@@ -3673,6 +4153,8 @@ export interface HostContract {
     result: void
   }
   'sessions.steer': { params: { sessionId: string; itemId: string }; result: void }
+  /** Sends a message plugins changed again as the user wrote it, queued while a turn runs. */
+  'sessions.sendOriginal': { params: { sessionId: string; entryId: string }; result: void }
   // Steers where the agent can; otherwise stops the turn and sends the prompt as the next one.
   'sessions.sendNow': { params: { sessionId: string; itemId: string }; result: void }
   'sessions.resumeQueue': { params: { sessionId: string }; result: void }
@@ -3689,6 +4171,16 @@ export interface HostContract {
    * library's MCP servers as they are.
    */
   'sessions.applyMcp': { params: { sessionId: string }; result: void }
+  /**
+   * Ends the session's agent and opens the same session again with the extensions as they are.
+   * While a turn runs, `now` stops it and `afterTurn` waits for its end. Answers once accepted;
+   * `SessionView.restart` tells how it goes.
+   */
+  'sessions.restart': { params: { sessionId: string; when: 'now' | 'afterTurn' }; result: void }
+  // Takes back a restart that still waits for the turn.
+  'sessions.cancelRestart': { params: { sessionId: string }; result: void }
+  // Hides `SessionView.restartHint` until the extensions change again.
+  'sessions.dismissRestartHint': { params: { sessionId: string }; result: void }
   // The library servers the session's agent was handed, with their state.
   'sessions.mcpServers': { params: { sessionId: string }; result: SessionMcpServer[] }
   // Reconnects one, or turns it off or on for this session alone.
@@ -3738,6 +4230,11 @@ export interface HostContract {
   'sessions.delete': { params: { sessionId: string }; result: void }
   // Once per index: the sessions left with no message go, except `keep`, those with a draft.
   'sessions.removeEmpty': { params: { keep: string[] }; result: void }
+  // The sessions this client holds an unsent draft for, all of them, which are not archived on
+  // their own; ids that are not this host's are left out.
+  'sessions.reportDrafts': { params: { sessionIds: string[] }; result: void }
+  // How many sessions archiving after these days without activity would take now.
+  'sessions.countInactive': { params: { days: IdleArchiveDays }; result: { count: number } }
   // Messages the host kept to give back, oldest first, for a session or for New session (null);
   // with no sessionId, every one.
   'sessions.takeReturned': { params: { sessionId?: string | null }; result: ReturnedMessage[] }
@@ -3795,6 +4292,15 @@ export interface HostContract {
       draft: boolean
       expected?: PullRequestExpectedTarget
     }
+    /** `existing` when the branch already had this one open, so none was created. */
+    result: PullRequest & { existing?: boolean }
+  }
+  // How the checked out branch's pull request at `url` can be merged, read from the platform now.
+  'git.mergeOptions': { params: { projectPath: string; url: string }; result: MergeOptions }
+  // Merges it as the user saw it: another head or base refuses with a `MergeFailure`. Only a window
+  // of the app or a paired device may ask.
+  'git.mergePullRequest': {
+    params: { projectPath: string; url: string; headOid: string; base: string; method: MergeMethod }
     result: PullRequest
   }
   'git.commit': { params: { projectPath: string; oid: string }; result: CommitDetails }
@@ -3929,12 +4435,14 @@ export interface HostContract {
   'attachments.remove': { params: { id: string }; result: void }
   // The ids of these the host still holds, for the drafts that name them; each is kept from now.
   'attachments.held': { params: { ids: string[] }; result: string[] }
-  'files.list': { params: { projectPath: string }; result: FileList }
+  // `known` is the digest of the list the caller holds: while it is still right the answer says so
+  // and leaves the list out, which is megabytes in a large project.
+  'files.list': { params: { projectPath: string; known?: string }; result: FileList }
   // Keeps the connection told, with `files.changed`, when the project's folder changes on disk,
   // until `files.unwatch`.
   'files.watch': { params: { projectPath: string }; result: void }
   'files.unwatch': { params: { projectPath: string }; result: void }
-  // A folder's direct children, for an ignored folder that `files.list` leaves unread.
+  // A folder's direct children, for an ignored or truncated folder that `files.list` leaves unread.
   // Optional `sessionId` allows read-only access inside directories granted to that session's Bot.
   'files.listFolder': {
     params: { projectPath: string; path: string; sessionId?: string }
@@ -3944,6 +4452,17 @@ export interface HostContract {
   'files.stat': {
     params: { projectPath: string; path: string; sessionId?: string }
     result: ProjectPathStat | null
+  }
+  // Whether an absolute or `~/` path a reply names outside the project exists, and nothing else of it.
+  // Null too for network and device paths, which are never looked up.
+  'files.statOutside': {
+    params: { projectPath: string; path: string }
+    result: OutsidePathStat | null
+  }
+  // Where a link the user opened leads, when that is a folder outside the project.
+  'files.linkTarget': {
+    params: { projectPath: string; path: string }
+    result: ProjectLinkTarget
   }
   // `asText` reads a media file as any other file, as an SVG's source.
   'files.read': {
@@ -3957,6 +4476,19 @@ export interface HostContract {
   'files.agentFolder': { params: { sessionId: string }; result: string | null }
   // A file of that folder, by its absolute path; read-only and never media.
   'files.readAgentFile': { params: { sessionId: string; path: string }; result: FileContent }
+  // The encoding a file is shown in, kept with its project and tried first for the project's other
+  // files that are not UTF-8; null recognizes them again. The file itself never changes. With
+  // `repository`, `path` is relative to the repository's root, as in `git.fileDiff`.
+  'files.setEncoding': {
+    params: {
+      projectPath: string
+      path: string
+      encoding: TextEncoding | null
+      repository?: boolean
+      sessionId?: string
+    }
+    result: void
+  }
   // A null `version` overwrites whatever the file holds.
   'files.write': {
     params: { projectPath: string; path: string; text: string; version: string | null }
@@ -4169,7 +4701,13 @@ export interface HostContract {
   }
   // The user sent the threads to a session.
   'artifacts.markSent': {
-    params: { id: string; threadIds: string[]; sessionId: string }
+    params: {
+      id: string
+      threadIds: string[]
+      sessionId: string
+      /** Exact unsent user comments included in the sent prompt, so concurrent newer replies stay unsent. */
+      sentComments?: SentThreadScope[]
+    }
     result: void
   }
   // The canvas page this client shows the artifact at, for the others' faces and agents' reads.
@@ -4268,6 +4806,8 @@ export interface HostContract {
   'browser.tabs': { params: { sessionId: string }; result: { tabs: SessionBrowserTab[] } }
   // A paired desktop app reports its current browser tabs for one session; empty clears them.
   'browser.reportTabs': { params: { sessionId: string; tabs: SessionBrowserTab[] }; result: void }
+  // A paired desktop app explicitly binds this session's browser route to its own browser.
+  'browser.bind': { params: { sessionId: string }; result: void }
   // Any window's or device's Done or Skip on the card of a step an agent asked the user to do,
   // which goes to the page; the first counts.
   'control.answerAsk': {
@@ -4471,6 +5011,7 @@ export interface HostContract {
     result: MemoryEntry
   }
   'memory.remove': { params: { scope: MemoryScope; id: string }; result: void }
+  'memory.undo': { params: { undo: string }; result: 'undone' | 'changed' | 'gone' }
   // Moves a project's entry to global memory; the user asking is the consent global writes need.
   'memory.moveToGlobal': { params: { project: string; id: string }; result: MemoryEntry }
   // Off: no index and no memory tools, and each harness keeps its own memory as it had it.
@@ -4607,9 +5148,41 @@ export interface HostContract {
     params: { id?: string; sessionId?: string; all?: boolean }
     result: { stopped: number }
   }
+  /** With `signIn`, the window that asks shows what the server asks only the user, like a code. */
   'ssh.probeServers': {
-    params: { serverIds: string[] }
+    params: { serverIds: string[]; signIn?: boolean }
     result: SshTestResult[]
+  }
+  /** Checks a server that is not saved yet; sends no secret before its host key is trusted. */
+  'ssh.probeDraft': {
+    params: SshDraftProbeParams
+    result: SshDraftProbeResult
+  }
+  'ssh.cancelDraftProbe': {
+    params: { requestId: string }
+    result: void
+  }
+  /**
+   * This window has the user at it and takes the sign-in `ssh.signInOffer` told of; `taken` is
+   * false when another window did, or it is over.
+   */
+  'ssh.claimSignIn': {
+    params: { askId: string }
+    result: { taken: boolean }
+  }
+  /** The user's own answers to one round of a server's questions, or null when they cancelled. */
+  'ssh.answerSignIn': {
+    params: { askId: string; round: number; answers: string[] | null }
+    result: { accepted: boolean }
+  }
+  /** Private key files in this computer's `~/.ssh`, without their contents. */
+  'ssh.listKeyFiles': {
+    params: void
+    result: SshLocalKeyFile[]
+  }
+  'ssh.listAgentKeys': {
+    params: { agentProvider: SshAgentProvider; agentSocketPath?: string }
+    result: SshAgentKeysResult
   }
   // 本机静态模型服务商库（不含自建运行时网关）。
   'providers.list': { params: void; result: ProviderEntry[] }
@@ -4624,12 +5197,22 @@ export interface HostContract {
     params: { providerId: string; apiKey: string }
     result: ProviderEntry
   }
+  /** Uses the saved key with `endpoints`, which have to be the provider's current ones. */
+  'providers.confirmKey': {
+    params: { providerId: string; endpoints: ProviderEndpoints }
+    result: ProviderEntry
+  }
   'providers.clearKey': { params: { providerId: string }; result: ProviderEntry }
   'providers.remove': { params: { providerId: string }; result: void }
   'providers.test': { params: ProviderTestInput; result: ProviderTestResult }
   'providers.refreshBalance': {
     params: { providerId: string }
     result: ProviderBalanceReading | null
+  }
+  /** Reads the balances that are due; the host limits how often, so clients ask on every opening. */
+  'providers.refreshBalances': {
+    params: ProviderRefreshBalancesInput | undefined
+    result: void
   }
   'providers.syncModels': { params: { providerId: string }; result: ProviderSyncModelsResult }
   'providers.applyModelSync': { params: ProviderSyncApplyInput; result: ProviderEntry }
@@ -4687,6 +5270,18 @@ export interface HostContract {
     }
     result: SessionProviderSwitchResult
   }
+  // External workbench migration (#3451): millisecond directory check, on-demand verified migrator,
+  // offline bundle inspection, idempotent apply, and cache management.
+  'migration.detect': { params: void; result: MigrationDetectResult }
+  'migration.cacheStatus': { params: void; result: MigrationCacheStatus }
+  'migration.clearCache': { params: void; result: { cleared: boolean } }
+  'migration.scan': { params: MigrationScanParams; result: MigrationPlanPreview }
+  'migration.cancelScan': { params: MigrationCancelScanParams; result: { cancelled: boolean } }
+  'migration.inspectOffline': {
+    params: MigrationInspectOfflineParams
+    result: MigrationPlanPreview
+  }
+  'migration.apply': { params: MigrationApplyParams; result: MigrationApplyResult }
 }
 
 export type HostMethod = keyof HostContract
@@ -4719,6 +5314,8 @@ export const HOST_METHODS = [
   'agents.reloadEnvironment',
   'agents.detectedPrograms',
   'agents.environment',
+  'proxy.status',
+  'proxy.test',
   'agents.authenticate',
   'agents.cancelSignIn',
   'agents.startAgyLogin',
@@ -4727,6 +5324,7 @@ export const HOST_METHODS = [
   'agents.probeAgyFolder',
   'agents.logout',
   'agents.clearCredentials',
+  'agents.checkSharedAccount',
   'agents.providerAction',
   'agents.retry',
   'agents.reinstall',
@@ -4805,26 +5403,33 @@ export const HOST_METHODS = [
   'market.addSkill',
   'market.skillFiles',
   'market.reloadSkill',
+  'market.localSkillSources',
+  'market.syncLocalSkills',
   'market.previewLocalSkill',
   'market.importExternalSkill',
   'market.checkSkillUpdates',
   'market.skillUsage',
   'market.rollBackSkill',
+  'market.restoreSkill',
   'market.builtinSkills',
   'market.skillTerminal',
   'market.setSkillTerminal',
   'market.commandsAndRoles',
   'market.answerPublish',
+  'market.writeListing',
   'settings.answerChange',
   'settings.undoChange',
   'market.publishDrafts',
   'market.discardPublishDraft',
+  'market.saveDraftEdits',
   'market.community',
   'market.communityListing',
+  'market.communityFeatured',
   'market.communityWorkflow',
   'market.communityInstalled',
   'market.addCommunityWorkflow',
   'market.reportCommunity',
+  'market.translateListing',
   'market.bundlePrepare',
   'market.bundlePrepareLocal',
   'market.bundleCommit',
@@ -4833,16 +5438,26 @@ export const HOST_METHODS = [
   'market.published',
   'market.setPublisher',
   'market.updateListing',
+  'market.writeListingText',
+  'market.uploadScreenshot',
+  'market.screenshot',
   'market.withdrawVersion',
   'market.deleteListing',
   'market.versionFiles',
   'market.checkFolder',
   'market.inspectGithub',
   'market.inspectLocal',
+  'market.releaseLocal',
   'market.installGithubTheme',
   'market.installLocalTheme',
   'market.localThemes',
   'market.checkGithubPublish',
+  'market.githubAccess',
+  'market.claimListing',
+  'market.createSourceDraft',
+  'market.checkSourceDraft',
+  'market.dismissSourceDraft',
+  'market.unpinField',
   'market.checkZipPublish',
   'market.discardPublishStaging',
   'market.convertFolder',
@@ -4872,9 +5487,11 @@ export const HOST_METHODS = [
   'projects.noProject',
   'projects.worktreeSettings',
   'projects.setWorktreeSettings',
+  'projects.updateWorktreeSettings',
   'projects.mcp',
   'paths.complete',
   'paths.drives',
+  'paths.places',
   'paths.mkdir',
   'sessions.list',
   'sessions.listArchived',
@@ -4884,6 +5501,10 @@ export const HOST_METHODS = [
   'sessions.prepare',
   'sessions.discard',
   'sessions.import',
+  'sessions.discoverImportable',
+  'sessions.previewImportable',
+  'sessions.importBatch',
+  'sessions.registerImportConfigDir',
   'sessions.open',
   'sessions.snapshot',
   'sessions.page',
@@ -4943,6 +5564,8 @@ export const HOST_METHODS = [
   'sessions.recordRemoteDelegation',
   'sessions.toolCatalog',
   'sessions.toolInspect',
+  'sessions.recordStepPaths',
+  'sessions.checkStepPaths',
   'sessions.toolHistory',
   'sessions.toolSend',
   'sessions.botSend',
@@ -4965,12 +5588,16 @@ export const HOST_METHODS = [
   'sessions.restoreUnqueued',
   'sessions.discardUnqueued',
   'sessions.steer',
+  'sessions.sendOriginal',
   'sessions.sendNow',
   'sessions.resumeQueue',
   'sessions.blob',
   'sessions.setConfigOption',
   'sessions.refreshModels',
   'sessions.applyMcp',
+  'sessions.restart',
+  'sessions.cancelRestart',
+  'sessions.dismissRestartHint',
   'sessions.mcpServers',
   'sessions.mcpServer',
   'sessions.rename',
@@ -4984,6 +5611,8 @@ export const HOST_METHODS = [
   'sessions.markUnread',
   'sessions.dismissReference',
   'sessions.delete',
+  'sessions.reportDrafts',
+  'sessions.countInactive',
   'sessions.removeEmpty',
   'sessions.takeReturned',
   'sessions.previewReturned',
@@ -5000,6 +5629,11 @@ export const HOST_METHODS = [
   'routines.markSeen',
   'bots.list',
   'bots.get',
+  'bots.chats',
+  'bots.requests',
+  'bots.keptWork',
+  'bots.webhookCalls',
+  'bots.channelGroups',
   'bots.show',
   'bots.create',
   'bots.update',
@@ -5042,6 +5676,7 @@ export const HOST_METHODS = [
   'avatarPacks.installMarketplace',
   'avatarPacks.remove',
   'avatarPacks.asset',
+  'avatarPacks.readAvatar',
   'avatarPacks.previewAsset',
   'bots.listTargets',
   'bots.checkFolder',
@@ -5051,6 +5686,7 @@ export const HOST_METHODS = [
   'bots.channelsList',
   'bots.channelConfigure',
   'bots.channelBind',
+  'bots.grantConfirm',
   'bots.channelTest',
   'bots.channelPairStart',
   'bots.channelConnect',
@@ -5071,34 +5707,8 @@ export const HOST_METHODS = [
   'bots.spaceAdd',
   'bots.memoryProposals',
   'bots.answerMemoryProposal',
-  'plugins.list',
-  'plugins.inspect',
-  'plugins.install',
-  'plugins.discard',
-  'plugins.uninstall',
-  'plugins.setEnabled',
-  'plugins.setSetting',
-  'plugins.setSecret',
-  'plugins.setChannelKinds',
-  'plugins.setToolAgents',
-  'plugins.reload',
-  'plugins.checkUpdates',
-  'plugins.applyUpdate',
-  'plugins.declineUpdate',
-  'plugins.rollBack',
-  'plugins.viewData',
-  'plugins.viewAction',
-  'plugins.actionRun',
-  'plugins.refs',
-  'plugins.mentionSearch',
-  'plugins.linkCard',
+  ...PLUGIN_METHODS,
   'links.preview',
-  'plugins.resources',
-  'plugins.templates',
-  'plugins.logs',
-  'plugins.clearLogs',
-  'plugins.pendingProjectAdds',
-  'plugins.answerProjectAdd',
   'commands.list',
   'roles.list',
   'roles.listEditable',
@@ -5112,6 +5722,8 @@ export const HOST_METHODS = [
   'workflows.cancelPlan',
   'workflows.update',
   'workflows.approve',
+  'workflows.keepMine',
+  'workflows.undoApprove',
   'workflows.remove',
   'workflows.pin',
   'workflows.setEnabled',
@@ -5123,6 +5735,7 @@ export const HOST_METHODS = [
   'tasks.list',
   'tasks.get',
   'tasks.sessions',
+  'tasks.checkRoles',
   'tasks.start',
   'tasks.review',
   'tasks.answer',
@@ -5155,6 +5768,8 @@ export const HOST_METHODS = [
   'git.pushTags',
   'git.publish',
   'git.createPullRequest',
+  'git.mergeOptions',
+  'git.mergePullRequest',
   'git.commit',
   'git.changes',
   'git.commitMessage',
@@ -5197,10 +5812,13 @@ export const HOST_METHODS = [
   'files.unwatch',
   'files.listFolder',
   'files.stat',
+  'files.statOutside',
+  'files.linkTarget',
   'files.read',
   'files.search',
   'files.agentFolder',
   'files.readAgentFile',
+  'files.setEncoding',
   'files.write',
   'files.create',
   'files.rename',
@@ -5275,6 +5893,7 @@ export const HOST_METHODS = [
   'browser.askSettled',
   'browser.tabs',
   'browser.reportTabs',
+  'browser.bind',
   'control.answerAsk',
   'genui.saveState',
   'genui.submit',
@@ -5316,6 +5935,7 @@ export const HOST_METHODS = [
   'memory.get',
   'memory.save',
   'memory.remove',
+  'memory.undo',
   'memory.moveToGlobal',
   'memory.setEnabled',
   'memory.setBotEnabled',
@@ -5344,16 +5964,24 @@ export const HOST_METHODS = [
   'ssh.listForwards',
   'ssh.stopForward',
   'ssh.probeServers',
+  'ssh.probeDraft',
+  'ssh.cancelDraftProbe',
+  'ssh.claimSignIn',
+  'ssh.answerSignIn',
+  'ssh.listKeyFiles',
+  'ssh.listAgentKeys',
   'providers.list',
   'providers.get',
   'providers.presets',
   'providers.create',
   'providers.update',
   'providers.setKey',
+  'providers.confirmKey',
   'providers.clearKey',
   'providers.remove',
   'providers.test',
   'providers.refreshBalance',
+  'providers.refreshBalances',
   'providers.syncModels',
   'providers.applyModelSync',
   'providers.refreshModels',
@@ -5370,6 +5998,13 @@ export const HOST_METHODS = [
   'agentProviders.import',
   'protocolBridge.ensure',
   'sessions.setProvider',
+  'migration.detect',
+  'migration.cacheStatus',
+  'migration.clearCache',
+  'migration.scan',
+  'migration.cancelScan',
+  'migration.inspectOffline',
+  'migration.apply',
 ] as const satisfies readonly HostMethod[]
 
 /** `sessions.list({ since })` 返回的修订号增量同步结果。 */
@@ -5406,6 +6041,11 @@ export type HostEvent =
   | { type: 'agent.options'; options: AgentOptions }
   | { type: 'ssh.leases'; leases: SshAccessLease[] }
   | { type: 'ssh.forwards'; forwards: SshPortForward[] }
+  /** A server asks for the user; a window with the user at it takes it by `ssh.claimSignIn`. */
+  | { type: 'ssh.signInOffer'; askId: string }
+  /** The questions, only to the window that took the sign-in. */
+  | { type: 'ssh.signInAsk'; ask: SshSignInAsk }
+  | { type: 'ssh.signInEnded'; askId: string; reason: SshSignInEnd }
   // To the port whose `agents.authenticate` runs: the agent's sign-in page, for its device to open.
   | { type: 'agents.signInLink'; agentId: AgentId; url: string }
   // `noProject` is absent from hosts that cannot pin No project; `projectGroups` is absent from
@@ -5418,6 +6058,7 @@ export type HostEvent =
     }
   | { type: 'projects.deepScanProgress'; progress: ProjectDeepScanProgress }
   | { type: 'environment.changed'; info: EnvironmentInfo }
+  | { type: 'proxy.healthChanged'; status: ProxyHealthStatus }
   | { type: 'git.changed'; status: GitStatus }
   | { type: 'git.pr'; projectPath: string; pr: PullRequest | null }
   | { type: 'git.reference'; url: string; found: ReferenceLookup } // to the ports watching `url`
@@ -5437,9 +6078,10 @@ export type HostEvent =
   | { type: 'market.publishedChanged' }
   // To the windows showing a session: its agent's open_settings, Settings at a row.
   | { type: 'settings.open'; section: CatalogSection; item: string | null; row: string }
-  | { type: 'plugins.changed' } // an installed plugin changed; a page showing them reads again
-  | { type: 'plugins.projectAddAsked'; ask: PluginProjectAddAsk }
-  | { type: 'plugins.projectAddSettled'; requestId: string }
+  | PluginEvent
+  | PluginUiEvent
+  | PluginFrameToldEvent
+  | PluginViewChangedEvent // a plugin has new data for its views; a window showing one reads it again
   | { type: 'memory.changed' } // Kettu's memory or its switch changed; a page showing it reads again
   // A server's sign-in changed; `loginId` and `error` close a Connect the window started.
   | {
@@ -5519,10 +6161,13 @@ export type HostEvent =
   | { type: 'browser.askAnswered'; sessionId: string; outcome: ControlOutcome }
   // To ports watching or showing a session: the session's reported browser tabs changed.
   | { type: 'browser.tabs'; sessionId: string; tabs: SessionBrowserTab[] }
-  | { type: 'providers.changed' }
+  /** `moved` when a provider got another id, for what a client keeps by id itself. */
+  | { type: 'providers.changed'; moved?: { fromId: string; toId: string } }
   | { type: 'agentProviders.changed'; agentId: AgentId }
   // The protocol converter's download started, moved on, finished or failed.
   | { type: 'protocolBridge.changed'; status: ProtocolBridgeStatus }
+  // On-demand external workbench migration scan progress (download, SHA-256 verify, isolated scan).
+  | { type: 'migration.progress'; progress: MigrationProgressEvent }
   // Non-blocking Agent inbox item created/updated, removed, or all marked read.
   | {
       type: 'agentInbox.changed'

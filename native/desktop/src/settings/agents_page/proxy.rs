@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     settings::{ProxyMode, controls::segmented_enabled, local::system::proxy_field},
-    settings_live::system::network::{NetworkIssue, Proxy, endpoint, valid_bypass},
+    settings_live::{
+        LiveProxyTestOutcome, proxy_error_reason,
+        system::network::{NetworkIssue, Proxy, endpoint, valid_bypass},
+    },
 };
 use gpui::{Focusable, Subscription};
 use gpui_component::input::InputEvent;
@@ -125,6 +128,161 @@ impl AgentProxyEditor {
                     false,
                     disabled,
                 ));
+            if let Some(agent_id) = &self.agent_id
+                && this.live.is_some()
+            {
+                let draft_url = self.url.read(cx).value().trim().to_owned();
+                let slot_key = format!("agent:{agent_id}");
+                let reset_key = format!("agent:{agent_id}:{draft_url}");
+                let test_state = this
+                    .live_settings
+                    .agents_extra
+                    .controls
+                    .proxy_test_for(&slot_key, &reset_key);
+                let testing = matches!(test_state, Some(LiveProxyTestOutcome::Testing));
+                let can_test = !draft_url.is_empty() && problem.is_none() && !disabled && !testing;
+                let (status_color, status_text): (Hsla, String) = match test_state {
+                    Some(LiveProxyTestOutcome::Testing) => (
+                        t.c("shell-muted"),
+                        t.tr("Testing connection…", "正在测试连接…").to_owned(),
+                    ),
+                    Some(LiveProxyTestOutcome::Error(msg)) => (t.c("danger"), msg.clone()),
+                    Some(LiveProxyTestOutcome::Result(res)) => match res.status.as_str() {
+                        "reachable" => {
+                            let ep = res.proxy_url.as_deref().unwrap_or(&draft_url);
+                            let ms = res.latency_ms.unwrap_or(0);
+                            (
+                                t.c("success"),
+                                if t.zh {
+                                    format!("代理可达：{ep}（{ms} ms）")
+                                } else {
+                                    format!("Reachable via {ep} ({ms} ms)")
+                                },
+                            )
+                        }
+                        "unreachable" => {
+                            let ep = res.proxy_url.as_deref().unwrap_or(&draft_url);
+                            let reason = proxy_error_reason(res.error_code.as_deref(), t);
+                            (
+                                t.c("danger"),
+                                if t.zh {
+                                    format!("代理不可达：{ep}（{reason}）")
+                                } else {
+                                    format!("Unreachable via {ep} ({reason})")
+                                },
+                            )
+                        }
+                        "direct" => (
+                            t.c("shell-muted"),
+                            t.tr(
+                                "Direct connection (no proxy active).",
+                                "当前直连（未使用代理）。",
+                            )
+                            .to_owned(),
+                        ),
+                        "invalid" => (
+                            t.c("danger"),
+                            t.setting(if res.issue.as_deref() == Some("socks-credentials") {
+                                "agents.proxy.socksCredentials"
+                            } else {
+                                "agents.proxy.invalid"
+                            })
+                            .to_owned(),
+                        ),
+                        _ => (
+                            t.c("shell-muted"),
+                            t.tr("Test proxy reachability.", "测试代理连通性。")
+                                .to_owned(),
+                        ),
+                    },
+                    None => (
+                        t.c("shell-muted"),
+                        t.tr("Test proxy reachability.", "测试代理连通性。")
+                            .to_owned(),
+                    ),
+                };
+                let aid_test = agent_id.clone();
+                let url_test = draft_url.clone();
+                body = body.child(
+                    row()
+                        .gap(px(8.))
+                        .justify_between()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(t.ui - 1.))
+                                .text_color(status_color)
+                                .child(SharedString::from(status_text)),
+                        )
+                        .child(
+                            secondary_btn(
+                                t,
+                                "btn-agent-proxy-test",
+                                if testing {
+                                    t.tr("Testing…", "测试中…")
+                                } else {
+                                    t.tr("Test connection", "测试连接")
+                                },
+                                None,
+                                cx,
+                                move |this, _, cx| {
+                                    if can_test {
+                                        this.test_live_proxy(
+                                            slot_key.clone(),
+                                            reset_key.clone(),
+                                            Some(&aid_test),
+                                            Some(&url_test),
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )
+                            .when(!can_test, |el| el.opacity(0.5).cursor_default()),
+                        ),
+                );
+            }
+        }
+        if let Some(agent_id) = &self.agent_id
+            && let Some(panel) = this
+                .live_settings
+                .agents_extra
+                .controls
+                .panels
+                .get(agent_id)
+            && panel.proxy_affected
+        {
+            let outage = if let Some(ep) = panel
+                .proxy_health
+                .as_ref()
+                .and_then(|h| h.proxy_url.as_deref())
+            {
+                let reason = proxy_error_reason(
+                    panel
+                        .proxy_health
+                        .as_ref()
+                        .and_then(|h| h.error_code.as_deref()),
+                    t,
+                );
+                if t.zh {
+                    format!("当前代理不可达：{ep}（{reason}）")
+                } else {
+                    format!("Active proxy unreachable: {ep} ({reason})")
+                }
+            } else {
+                t.tr(
+                    "The active proxy for this agent is currently unreachable.",
+                    "该智能体当前使用的代理不可达。",
+                )
+                .to_owned()
+            };
+            body = body.child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("danger"))
+                    .child(SharedString::from(outage)),
+            );
         }
         let key = match (self.mode, add) {
             (ProxyMode::System, true) if !url.is_empty() => "agents.proxy.addFollowCustomHint",

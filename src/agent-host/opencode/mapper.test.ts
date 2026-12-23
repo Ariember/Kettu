@@ -197,6 +197,30 @@ describe('tool calls', () => {
       toolKind: 'edit',
       locations: [],
     })
+
+    expect(toolFacts('apply_patch', { patchText: singleApply }, 'C:\\work\\app')).toMatchObject({
+      title: "Edit file 'docs\\guide.md'",
+      toolKind: 'edit',
+      locations: [{ path: 'C:\\work\\app\\docs\\guide.md' }],
+      content: [
+        { type: 'diff', path: 'C:\\work\\app\\docs\\guide.md', oldText: 'old', newText: 'new' },
+      ],
+    })
+
+    expect(
+      toolFacts(
+        'apply_patch',
+        {
+          path: 'docs/guide.md',
+          patchText:
+            '*** Begin Patch\n*** Update File: /work/app/docs/guide.md\n@@\n-a\n+b\n*** End Patch',
+        },
+        CWD,
+      ),
+    ).toMatchObject({
+      title: "Edit file 'docs/guide.md'",
+      locations: [{ path: '/work/app/docs/guide.md' }],
+    })
   })
 
   it('merges extra concrete permission resources onto known edit calls without rescuing unparseable patches (#8118)', () => {

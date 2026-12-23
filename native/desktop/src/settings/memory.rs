@@ -12,8 +12,8 @@ use gpui_component::input::{Input, Textarea};
 use crate::{
     Workbench,
     memory_live::{
-        MemoryEntry, MemoryLayerState, MemoryLayerStatus, MemoryOverview, MemoryScope, MemoryView,
-        error_label, format_memory_timestamp,
+        ForgottenNotice, MemoryBackendStatus, MemoryEntry, MemoryLayerState, MemoryLayerStatus,
+        MemoryOverview, MemoryScope, MemoryView, error_label, format_memory_timestamp,
     },
     ui::{Theme, col, icon, row},
 };
@@ -33,6 +33,9 @@ struct DetailViewArgs {
 
 fn writer_label(this: &Workbench, entry: &MemoryEntry, t: Theme) -> String {
     let Some(agent_id) = entry.source_agent_id.as_deref() else {
+        if entry.is_plugin_source() {
+            return t.tr("Plugin", "插件").to_owned();
+        }
         return t.setting("memory.you").to_owned();
     };
     this.live
@@ -140,7 +143,7 @@ impl Workbench {
             ),
             MemoryView::Editor {
                 scope, entry_id, ..
-            } => self.render_live_memory_editor(scope, entry_id, cx),
+            } => self.render_live_memory_editor(&overview, scope, entry_id, cx),
         }
     }
 }

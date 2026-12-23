@@ -1,4 +1,5 @@
 mod live;
+mod plugin_cards;
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -81,6 +82,7 @@ pub(crate) struct UsageState {
     agent_filter: Option<&'static str>,
     project_filter: Option<String>,
     selected_heat_day: Option<(usize, usize)>,
+    pub(super) plugin_cards: super::overview::plugin_cards::PluginCardsState,
 }
 
 impl UsageState {
@@ -139,8 +141,10 @@ impl Workbench {
         }
 
         let container_width = width - SCROLLBAR_WIDTH;
+        let inner = (container_width - 2.0 * USAGE_SIDE).min(1200.0);
         let narrow = container_width <= 940.0;
         let small = container_width < 680.0;
+        self.sync_usage_plugin_cards(cx);
         let header = self.render_usage_header(cx);
         let plan_limits = self.render_plan_limits(container_width <= 600.0, cx);
         let figures = self.render_usage_figures(narrow);
@@ -186,6 +190,8 @@ impl Workbench {
                 )
         };
 
+        let plugin_cards = self.render_usage_plugin_cards(inner, cx);
+
         let footnote = row()
             .gap(px(6.0))
             .text_size(px(11.5))
@@ -210,6 +216,7 @@ impl Workbench {
                     .child(figures)
                     .child(charts_row)
                     .child(activity_row)
+                    .when_some(plugin_cards, |el, cards| el.child(cards))
                     .child(footnote),
             )
             .into_any_element()

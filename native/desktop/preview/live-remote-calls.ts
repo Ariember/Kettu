@@ -17,25 +17,48 @@ import { createRedactor } from '@shared/log/redact'
 import { isPortError, PortRequestError, type PortErrorCode } from '@shared/port-rpc'
 import { normalizeDeviceName } from '@shared/remote/device'
 import { diffHostDisplayNames, hostDisplayName, type HostStatus } from '@shared/remote/hosts'
+import type { SettingsFile } from '@shared/settings'
 import type { AgentHost } from '../../../src/agent-host/host'
 import {
   botRemoteSessionUpdateEvent,
   handleBotRemoteCall,
 } from '../../../src/host-services/bot-remote-dispatch'
 import { handleHostBridgeCall } from '../../../src/host-services/host-bridge'
+import { OwnRelayCapabilities } from '../../../src/host-services/webhook-route'
 import type { HostClient } from '../../../src/remote-host/client'
+import {
+  resolveLiveBotAccountContext,
+  type BotAccountContextBindings,
+  type BotAccountTokenSource,
+  type BotOwnRelaySecretsReader,
+  type OwnRelayCapabilitiesLike,
+} from './live-bot-account-context'
 import type { RemoteEvent, RemoteHub } from './live-remote-hub'
+import {
+  answerUnboundPluginRemoteCall,
+  type LivePluginRemote,
+  type PluginRemoteHost,
+} from './live-plugin-remote'
 import { PreviewError } from './protocol'
 import type { HostRequester } from './replica'
+
+export type { BotAccountContextBindings, BotAccountTokenSource, BotOwnRelaySecretsReader }
 
 export type RemoteCallHost = Pick<
   AgentHost,
   'hostBridgeResult' | 'hostBridgeEvent' | 'botRemoteResult' | 'botRemoteEvent'
->
+> &
+  Partial<PluginRemoteHost>
 
 export interface LiveRemoteCallsOptions {
   perHostTimeoutMs?: number
   hostName?: () => string
+  pluginRemote?: LivePluginRemote
+  settings?: { snapshot(): SettingsFile }
+  ownRelayCapabilities?: OwnRelayCapabilitiesLike
+  ownRelayProbeWaitMs?: number
+  officialConnectorsUrl?: () => string
+  accountContext?: BotAccountContextBindings
 }
 
 const MAX_HOST_ID_CHARS = 128
@@ -316,6 +339,7 @@ export function answerUnboundRemoteCall(
   host: Partial<RemoteCallHost>,
   message: HostToMain,
 ): boolean {
+  if (answerUnboundPluginRemoteCall(host, message)) return true
   switch (message.type) {
     case 'host:bridge-call':
       if (!Number.isSafeInteger(message.callId)) return true
@@ -360,6 +384,14 @@ export class LiveRemoteCalls {
   private readonly closeSignal: Promise<void>
   private readonly hostName: () => string
   private readonly perHostTimeoutMs: number | undefined
+  private readonly pluginRemote: LivePluginRemote | undefined
+  private readonly settings: { snapshot(): SettingsFile } | undefined
+  private readonly ownRelayCapabilities: OwnRelayCapabilitiesLike
+  private readonly ownRelayProbeWaitMs: number | undefined
+  private readonly officialConnectorsUrl: (() => string) | undefined
+  private accountContext: BotAccountContextBindings | null = null
+  private accountContextEpoch = 0
+  private routeEpoch = 0
 
   constructor(
     private readonly hub: RemoteHub,
@@ -367,6 +399,12 @@ export class LiveRemoteCalls {
   ) {
     this.hostName = options.hostName ?? hostname
     this.perHostTimeoutMs = options.perHostTimeoutMs
+    this.pluginRemote = options.pluginRemote
+    this.settings = options.settings
+    this.ownRelayCapabilities = options.ownRelayCapabilities ?? new OwnRelayCapabilities()
+    this.ownRelayProbeWaitMs = options.ownRelayProbeWaitMs
+    this.officialConnectorsUrl = options.officialConnectorsUrl
+    this.accountContext = options.accountContext ?? null
     this.closeSignal = new Promise<void>((resolve) => {
       this.resolveClose = resolve
     })
@@ -374,14 +412,55 @@ export class LiveRemoteCalls {
     this.unsubscribe = this.hub.subscribe((event) => this.onRemoteEvent(event))
   }
 
+  /**
+   * Binds lazy local AccountService and HostingService own-relay key readers for Bot
+   * `account_context` resolution. Performs zero I/O on bind; returns an idempotent unbind callback.
+   */
+  bindAccountContext(bindings: BotAccountContextBindings): () => void {
+    if (this.closed) return () => {}
+    const epoch = ++this.accountContextEpoch
+    this.accountContext = bindings
+    return () => {
+      if (this.accountContextEpoch !== epoch) return
+      this.accountContextEpoch += 1
+      this.accountContext = null
+    }
+  }
+
+  /** Clears cached self-hosted relay capability probes after own-relay configuration changes. */
+  invalidateOwnRelayCapabilities(): void {
+    if (this.closed) return
+    this.ownRelayCapabilities.clear?.()
+  }
+
+  /** Seeds freshly probed self-hosted relay features so Bot webhook routing updates immediately. */
+  seedOwnRelayCapabilities(url: string, pin: string | null, features: readonly string[]): void {
+    if (this.closed) return
+    const caps = this.ownRelayCapabilities as OwnRelayCapabilitiesLike & {
+      seed?(url: string, pin: string | null, features: readonly string[]): void
+    }
+    if (typeof caps.seed === 'function') caps.seed(url, pin, features)
+    else this.ownRelayCapabilities.clear?.()
+  }
+
   bind(host: RemoteCallHost): void {
     if (this.closed) return
     this.attachHost(host)
+    if (
+      this.pluginRemote &&
+      typeof host.pluginRemoteResult === 'function' &&
+      typeof host.deliverPluginRemoteMessage === 'function'
+    ) {
+      this.pluginRemote.bind(host as PluginRemoteHost)
+    }
   }
 
   handle(host: RemoteCallHost, message: HostToMain): boolean {
     if (!this.closed && !this.host && hasEventReceivers(host)) {
       this.attachHost(host)
+    }
+    if (this.pluginRemote?.handle(host, message)) {
+      return true
     }
     switch (message.type) {
       case 'host:bridge-events':
@@ -421,6 +500,9 @@ export class LiveRemoteCalls {
       // Ignore hub unsubscribe errors during shutdown.
     }
     this.host = null
+    this.accountContextEpoch += 1
+    this.accountContext = null
+    this.ownRelayCapabilities.clear?.()
     this.wantsHostBridgeEvents = false
     this.wantsBotRemoteEvents = false
     this.hasHostSnapshot = false
@@ -429,7 +511,10 @@ export class LiveRemoteCalls {
     for (const abort of [...this.pending.values()]) abort()
     this.pending.clear()
     this.resolveClose()
-    await Promise.allSettled([...this.inFlight])
+    await Promise.allSettled([
+      ...(this.pluginRemote ? [this.pluginRemote.close()] : []),
+      ...this.inFlight,
+    ])
   }
 
   private attachHost(host: RemoteCallHost): void {
@@ -521,21 +606,56 @@ export class LiveRemoteCalls {
     }
   }
 
-  private localAccountContext(): BotAccountContextData {
-    let raw: string
-    try {
-      raw = this.hostName()
-    } catch {
-      raw = ''
+  async refreshWebhookRoute(
+    signedIn: boolean,
+    update: (info: import('@shared/settings').HostWebhookRouteInfo) => void,
+  ): Promise<void> {
+    const epoch = ++this.routeEpoch
+    const bound = this.accountContextEpoch
+    if (this.closed || !this.accountContext || !this.settings) return
+    await resolveLiveBotAccountContext({
+      settings: this.settings,
+      bindings: this.accountContext,
+      hostName: this.hostName,
+      ownRelayCapabilities: this.ownRelayCapabilities,
+      ownRelayProbeWaitMs: this.ownRelayProbeWaitMs,
+      officialUrl: this.officialConnectorsUrl,
+      summary: { signedIn, update },
+      isAlive: () =>
+        !this.closed && this.accountContextEpoch === bound && this.routeEpoch === epoch,
+    })
+  }
+
+  private resolveAccountContext(): Promise<BotAccountContextData> {
+    const epoch = this.accountContextEpoch
+    const bindings = this.accountContext
+    if (this.closed || !this.settings || !bindings) {
+      let raw: string
+      try {
+        const configured = this.settings?.snapshot().remote.name?.trim()
+        raw = configured || this.hostName()
+      } catch {
+        raw = ''
+      }
+      const hostId = normalizeDeviceName(raw) ?? (raw.trim() || 'Kettu')
+      return Promise.resolve({
+        hostId,
+        accessToken: null,
+        webhookRoute: null,
+        webhookUnavailable: null,
+      })
     }
-    const hostId = normalizeDeviceName(raw) ?? (raw.trim() || 'Kettu')
-    // Follow upstream unauthenticated semantics: never touch account credentials or fabricate tokens.
-    return {
-      hostId,
-      accessToken: null,
-      webhookRoute: null,
-      webhookUnavailable: null,
-    }
+    return resolveLiveBotAccountContext({
+      settings: this.settings,
+      bindings,
+      hostName: this.hostName,
+      ownRelayCapabilities: this.ownRelayCapabilities,
+      ...(this.ownRelayProbeWaitMs !== undefined
+        ? { ownRelayProbeWaitMs: this.ownRelayProbeWaitMs }
+        : {}),
+      ...(this.officialConnectorsUrl ? { officialUrl: this.officialConnectorsUrl } : {}),
+      isAlive: () => !this.closed && this.accountContextEpoch === epoch,
+    })
   }
 
   private createSettler<T>(
@@ -678,7 +798,7 @@ export class LiveRemoteCalls {
       call,
       hosts: snapshot.hosts,
       openHostIds: snapshot.openHostIds,
-      getAccountContext: async () => this.localAccountContext(),
+      getAccountContext: () => this.resolveAccountContext(),
       callHost: this.makeCallHost(snapshot, ALLOWED_BOT_RPC_METHODS),
       ...(this.perHostTimeoutMs !== undefined ? { perHostTimeoutMs: this.perHostTimeoutMs } : {}),
     }).then(sanitizeBotAnswer)

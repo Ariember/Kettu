@@ -169,6 +169,7 @@ export async function verifyLiveMcpInstall({
   LiveMcpInstall,
   LiveCredentials,
   LiveSettings,
+  MarketKeys,
   answerUnboundDesktopCall,
   openProcessLog,
   flushLogSync,
@@ -375,32 +376,39 @@ export async function verifyLiveMcpInstall({
     assert.equal(saved2.importedFrom, undefined)
     assert.equal(mock.pushes.at(-1)?.values?.[serverId2]?.MEMORY_TOKEN, `mem-${CANARY}-2`)
 
-    // 4b. Unsafe specs rejected by manualMcpTarget / isManualMcpServer fail before perform() runs,
-    //     and approve() refuses when perform() returns without matching host:mcp-install or with
-    //     a mismatched/spoofed server id.
+    // 4b. Upstream-invalid specs (non-http URL, multiline/NUL command, invalid env name,
+    //     invalid oauth flow) fail before perform() runs, while upstream-valid specs (cmd /c,
+    //     bash -c, HTTP_PROXY, literal headers) are permitted; approve() still refuses when
+    //     perform() returns without matching host:mcp-install or with a spoofed server id.
     {
       let performCalled = false
-      const unsafeSpecs = [
+      const invalidSpecs = [
         {
           type: 'stdio',
           command: 'npx',
           args: ['-y', '@example/mcp-safe'],
-          env: [{ name: 'NODE_OPTIONS', input: true, secret: false, required: true }],
+          env: [{ name: '123INVALID', input: true, secret: false, required: true }],
         },
         {
           type: 'stdio',
-          command: 'bash',
-          args: ['-c', 'echo hi'],
+          command: 'node\nmalicious',
+          args: [],
           env: [],
         },
         {
           type: 'http',
           transport: 'streamable-http',
+          url: 'file:///etc/passwd',
+          headers: [],
+        },
+        {
+          type: 'http',
+          transport: 'streamable-http',
           url: 'https://mcp.example.com/v1',
-          headers: [{ name: 'Authorization', value: `Bearer ${CANARY}-plain` }],
+          headers: [{ name: 'X-Bad', value: 'line1\r\nInjected: 1' }],
         },
       ]
-      for (const badSpec of unsafeSpecs) {
+      for (const badSpec of invalidSpecs) {
         await assert.rejects(
           () =>
             installer.approve({ name: 'unsafe', spec: badSpec }, async () => {
@@ -411,6 +419,28 @@ export async function verifyLiveMcpInstall({
         )
       }
       assert.equal(performCalled, false)
+
+      // Upstream-valid specs (cmd /c shim, HTTP_PROXY env, literal header) are accepted.
+      const compatId = 'manual:cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+      const compatSpec = {
+        type: 'stdio',
+        command: 'cmd',
+        args: ['/c', 'npx', '-y', '@example/mcp-win'],
+        env: [{ name: 'HTTP_PROXY', value: 'http://127.0.0.1:7890' }],
+      }
+      const compatIds = await installer.approve({ name: 'winshim', spec: compatSpec }, async () => {
+        installer.handle(mock.host, {
+          type: 'host:mcp-install',
+          callId: 34,
+          entries: [{ server: makeManualServer(compatId, 'winshim', compatSpec), secrets: {} }],
+        })
+        assert.equal(await mock.waitInstallReply(34), null)
+        return [compatId]
+      })
+      assert.deepEqual(compatIds, [compatId])
+      const compatRow = installer.servers().find((s) => s.id === compatId)
+      assert.ok(compatRow)
+      await installer.change(compatRow, 'remove')
 
       // perform() returns an existing server id without ever invoking host:mcp-install -> rejected.
       await assert.rejects(
@@ -441,14 +471,14 @@ export async function verifyLiveMcpInstall({
       assert.ok(spoofRow)
       await installer.change(spoofRow, 'remove')
 
-      // change() rejects a manual server whose spec violates manualMcpTarget / isManualMcpServer.
+      // change() rejects a manual server whose spec violates upstream schema.
       await assert.rejects(
         () =>
           installer.change(
             makeManualServer('manual:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'badcmd', {
               type: 'stdio',
-              command: 'bash',
-              args: ['-c', 'id'],
+              command: 'node\0bad',
+              args: [],
               env: [],
             }),
             'remove',
@@ -796,6 +826,154 @@ export async function verifyLiveMcpInstall({
       await nonWinCreds.close()
     }
 
+    // 8c. Relaxed non-npx/uvx stdio commands (node, python3, docker) and reusable catalog/community
+    //     installServer / updateServer / setKeys / removeServer lifecycle.
+    if (MarketKeys) {
+      const catalogProfile = path.join(root, 'profile-catalog-servers')
+      await mkdir(catalogProfile)
+      const catalogKeysPath = path.join(catalogProfile, 'market-keys.json')
+      const baseSettings = new LiveSettings(catalogProfile, 'en')
+      await baseSettings.load()
+      let currentSettings = structuredClone(baseSettings.snapshot())
+      currentSettings.marketplace.mcp = [structuredClone(PLUGIN_SERVER)]
+      const catalogSettings = {
+        snapshot: () => currentSettings,
+        async mutate(transform) {
+          currentSettings = transform(currentSettings)
+        },
+      }
+      const catalogCipher = createDummyCipher({ available: true })
+      const catalogKeyStore = await MarketKeys.load({
+        file: catalogKeysPath,
+        cipher: catalogCipher.cipher,
+        plainTextAllowed: false,
+        servers: () => currentSettings.marketplace.mcp,
+        changed: () => {},
+        log: { debug() {}, info() {}, warn() {}, error() {} },
+      })
+      const catalogCreds = {
+        installMarketKeys: (entries, publish) =>
+          catalogKeyStore.install(entries, publish, { requireEncryption: true }),
+        pruneMarketKeys: () => catalogKeyStore.pruneStrict(),
+        setMarketKeys: (patch) => catalogKeyStore.set(patch),
+      }
+      const catalogInstaller = new LiveMcpInstall(catalogSettings, catalogCreds)
+
+      // Manual non-npx/uvx server (python3) succeeds via approve() + change().
+      const pySpec = {
+        type: 'stdio',
+        command: 'python3',
+        args: ['-m', 'my_mcp_server'],
+        env: [{ name: 'SERVICE_API_KEY', input: true, secret: true, required: true }],
+      }
+      const pyId = 'manual:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+      const pyIds = await catalogInstaller.approve({ name: 'pyserver', spec: pySpec }, async () => {
+        catalogInstaller.handle(mock.host, {
+          type: 'host:mcp-install',
+          callId: 95,
+          entries: [
+            {
+              server: makeManualServer(pyId, 'pyserver', pySpec),
+              secrets: { SERVICE_API_KEY: `py-${CANARY}` },
+            },
+          ],
+        })
+        assert.equal(await mock.waitInstallReply(95), null)
+        return [pyId]
+      })
+      assert.deepEqual(pyIds, [pyId])
+
+      // Official registry server (node stdio with runtime:'node') installs via installServer().
+      const registryServer = {
+        id: 'io.github.example/node-mcp',
+        name: 'node-mcp',
+        title: 'Example Node MCP',
+        source: 'registry',
+        version: '1.2.0',
+        spec: {
+          type: 'stdio',
+          command: 'node',
+          args: ['server.mjs'],
+          env: [{ name: 'API_TOKEN', input: true, secret: true, required: true }],
+          runtime: 'node',
+        },
+        agents: 'all',
+        on: true,
+      }
+      await catalogInstaller.installServer(registryServer, { API_TOKEN: `tok-${CANARY}` })
+      assert.deepEqual(catalogKeyStore.state()[registryServer.id], ['API_TOKEN'])
+
+      // Community kettu listing server installs via installServer() and supports updateServer / setKeys / removeServer.
+      const communityServer = {
+        id: 'kettu:abcdefgh23',
+        name: 'community-docker',
+        title: 'Community Docker MCP',
+        source: 'kettu',
+        version: '0.4.0',
+        spec: {
+          type: 'stdio',
+          command: 'docker',
+          args: ['run', '-i', '--rm', 'ghcr.io/example/mcp:latest'],
+          env: [
+            { name: 'TOKEN_A', input: true, secret: true, required: true },
+            { name: 'OPT_B', input: true, secret: false, required: false },
+          ],
+        },
+        agents: ['codex'],
+        on: true,
+      }
+      await catalogInstaller.installServer(communityServer, { TOKEN_A: `c-${CANARY}` })
+      const updated = await catalogInstaller.updateServer(communityServer.id, (cur) => ({
+        ...cur,
+        toolsOff: ['dangerous_tool'],
+        terminal: false,
+        run: { mode: 'folder', idleMinutes: 30, startSeconds: 60 },
+      }))
+      assert.deepEqual(updated.toolsOff, ['dangerous_tool'])
+      assert.equal(updated.terminal, false)
+      assert.equal(updated.run?.mode, 'folder')
+
+      // Partial setKeys and clear key (null) via setMarketKeys.
+      const keyState1 = await catalogInstaller.setKeys(communityServer.id, { OPT_B: 'eu-west' })
+      assert.deepEqual(keyState1?.[communityServer.id]?.sort(), ['OPT_B', 'TOKEN_A'])
+      const keyState2 = await catalogInstaller.setKeys(communityServer.id, { OPT_B: null })
+      assert.deepEqual(keyState2?.[communityServer.id], ['TOKEN_A'])
+      await assert.rejects(
+        () => catalogInstaller.setKeys(communityServer.id, { UNDECLARED: 'x' }),
+        { name: 'PreviewError', code: 'invalid_request' },
+      )
+
+      // Plugin server cannot be uninstalled or have its spec mutated via updateServer/removeServer.
+      await assert.rejects(() => catalogInstaller.removeServer(PLUGIN_SERVER.id), {
+        name: 'PreviewError',
+        code: 'operation_restricted',
+      })
+      await assert.rejects(
+        () =>
+          catalogInstaller.updateServer(PLUGIN_SERVER.id, (cur) => ({
+            ...cur,
+            spec: pySpec,
+          })),
+        { name: 'PreviewError', code: 'operation_restricted' },
+      )
+      // Plugin server CAN toggle toolsOff / on.
+      const toggledPlugin = await catalogInstaller.updateServer(PLUGIN_SERVER.id, (cur) => ({
+        ...cur,
+        toolsOff: ['plugin_tool_x'],
+      }))
+      assert.deepEqual(toggledPlugin.toolsOff, ['plugin_tool_x'])
+
+      // Removing community server prunes its keys.
+      await catalogInstaller.removeServer(communityServer.id)
+      assert.equal(catalogKeyStore.state()[communityServer.id], undefined)
+      assert.equal(
+        catalogInstaller.servers().some((s) => s.id === communityServer.id),
+        false,
+      )
+
+      await catalogInstaller.close()
+    }
+
     // 9. Process logs contain only fixed safe codes and zero secrets, URLs, or raw exceptions.
     flushLogSync()
     const logFiles = (await readdir(logDir)).filter((name) => name.endsWith('.log'))
@@ -842,6 +1020,9 @@ if (import.meta.main) {
         )}\n` +
         `export { LiveSettings } from ${JSON.stringify(
           path.join(import.meta.dirname, 'live-settings.ts'),
+        )}\n` +
+        `export { MarketKeys } from ${JSON.stringify(
+          path.resolve(import.meta.dirname, '../../../src/host-services/market-keys.ts'),
         )}\n` +
         `export { answerUnboundDesktopCall } from ${JSON.stringify(
           path.join(import.meta.dirname, 'live-desktop-calls.ts'),

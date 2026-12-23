@@ -46,20 +46,91 @@ function createMockHost() {
   }
 }
 
-function createCtx(profile) {
-  return {
+function createCtx(profile, overrides = {}) {
+  const portCalls = []
+  const emitted = []
+  let leases = [
+    {
+      id: 'lease-1',
+      sessionId: 'sess-1',
+      agentName: 'Codex',
+      serverIds: ['srv-1'],
+      serverAliases: ['prod-api'],
+      level: 'exec',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 600_000,
+    },
+  ]
+  let forwards = [
+    {
+      id: 'fwd-1',
+      sessionId: 'sess-1',
+      serverId: 'srv-1',
+      serverAlias: 'prod-api',
+      localHost: '127.0.0.1',
+      localPort: 8080,
+      remoteHost: '127.0.0.1',
+      remotePort: 3000,
+      previewUrl: 'http://127.0.0.1:8080',
+      createdAt: Date.now(),
+    },
+  ]
+  const ctx = {
     profile,
     locale: () => 'en',
     cloud: () => false,
-    emit() {},
+    emit(token, payload) {
+      emitted.push({ token, payload })
+    },
     port: {
-      async request(method) {
-        if (method === 'ssh.listLeases') return [{ id: 'lease-1' }]
-        if (method === 'ssh.listForwards') return []
+      async request(method, params) {
+        portCalls.push({ method, params })
+        if (overrides.request) {
+          const custom = await overrides.request(method, params)
+          if (custom !== undefined) return custom
+        }
+        if (method === 'ssh.listLeases') return leases
+        if (method === 'ssh.listForwards') return forwards
+        if (method === 'ssh.revokeLease') {
+          const before = leases.length
+          leases = params?.all ? [] : leases.filter((l) => l.id !== params?.leaseId)
+          return { revoked: before - leases.length }
+        }
+        if (method === 'ssh.stopForward') {
+          const before = forwards.length
+          forwards = params?.all ? [] : forwards.filter((f) => f.id !== params?.id)
+          return { stopped: before - forwards.length }
+        }
+        if (method === 'ssh.cancelDraftProbe') return undefined
+        if (method === 'ssh.claimSignIn') return { claimed: true }
+        if (method === 'ssh.answerSignIn') return { accepted: true }
+        if (method === 'ssh.listKeyFiles') {
+          return [
+            {
+              path: path.join(profile, 'id_ed25519'),
+              displayPath: '~/.ssh/id_ed25519',
+              algorithm: 'ED25519',
+              encrypted: false,
+            },
+          ]
+        }
+        if (method === 'ssh.listAgentKeys') {
+          return {
+            state: 'ok',
+            keys: [
+              {
+                algorithm: 'ssh-ed25519',
+                fingerprint: 'SHA256:' + Buffer.alloc(32, 9).toString('base64').replace(/=+$/, ''),
+                comment: 'dev@laptop',
+              },
+            ],
+          }
+        }
         throw new Error(`unexpected port call ${method}`)
       },
     },
   }
+  return { ctx, portCalls, emitted }
 }
 
 export async function verifyLiveSsh({ LiveSsh, SshService }) {
@@ -109,7 +180,23 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
 
     const files = []
     let editorAvailable = true
-    const svc = new SshService(createCtx(profile), ssh, {
+    let nextProbeResults = []
+    let nextDraftResult = {
+      status: 'verified',
+      algorithm: 'ssh-ed25519',
+      fingerprint: 'SHA256:' + Buffer.alloc(32, 3).toString('base64').replace(/=+$/, ''),
+    }
+    const { ctx, portCalls, emitted } = createCtx(profile, {
+      async request(method, params) {
+        if (method === 'ssh.probeServers') return nextProbeResults
+        if (method === 'ssh.probeDraft') {
+          assert.ok(params.requestId)
+          return nextDraftResult
+        }
+        return undefined
+      },
+    })
+    const svc = new SshService(ctx, ssh, {
       edit: async (file) => {
         files.push(['edit', file])
         return editorAvailable
@@ -123,28 +210,20 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     assert.equal(initial.enabled, false)
     assert.equal(initial.encryptedSecrets, true)
     assert.equal(initial.activeLeases, 1)
-    assert.equal(initial.activeForwards, 0)
+    assert.equal(initial.activeForwards, 1)
+    assert.equal(initial.leases.length, 1)
+    assert.equal(initial.forwards.length, 1)
     assert.deepEqual(initial.servers, [])
     assert.deepEqual(initial.credentials, [])
     assert.deepEqual(initial.audit, [])
     assert.equal(resolveCalls, 0)
 
-    // 2. Writes require explicit confirmation and current expectedRevision.
-    await assert.rejects(
-      () =>
-        svc.handle(0, 2, {
-          action: 'setEnabled',
-          enabled: true,
-          expectedRevision: initial.revision,
-        }),
-      { name: 'PreviewError', code: 'operation_restricted' },
-    )
+    // 2. Writes work without an extra wire-level confirmation gate, while still enforcing expectedRevision.
     await assert.rejects(
       () =>
         svc.handle(0, 3, {
           action: 'setEnabled',
           enabled: true,
-          confirmed: true,
           expectedRevision: 999,
         }),
       { name: 'PreviewError', code: 'conflict' },
@@ -152,7 +231,6 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     const enabledSnap = await svc.handle(0, 4, {
       action: 'setEnabled',
       enabled: true,
-      confirmed: true,
       expectedRevision: initial.revision,
     })
     assert.equal(enabledSnap.enabled, true)
@@ -210,10 +288,8 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
         action: 'openConfig',
         serverId: imported.id,
         expectedRevision: afterImport.revision,
-        confirmed: true,
         ...patch,
       })
-    await assert.rejects(openConfig({ confirmed: false }), { code: 'operation_restricted' })
     await assert.rejects(openConfig({ path: fakeConfigFile }), { code: 'unexpected_field' })
     await assert.rejects(openConfig({ expectedRevision: afterImport.revision - 1 }), {
       code: 'conflict',
@@ -253,9 +329,11 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
         ...changes,
       })
     await assert.rejects(editImported({ host: 'new.example' }), { code: 'operation_restricted' })
-    await assert.rejects(editImported({ jumpServerId: 'no' }), { code: 'operation_restricted' })
-    const annotated = await editImported({ note: 'Annotated' })
+    // Upstream allows setting jumpServerId on ssh_config servers, while still rejecting unknown targets.
+    await assert.rejects(editImported({ jumpServerId: 'no' }), { code: 'invalid_request' })
+    const annotated = await editImported({ name: 'Production Edge', note: 'Annotated' })
     assert.deepEqual(annotated.servers[0].groups, ['Prod'])
+    assert.equal(annotated.servers[0].name, 'Production Edge')
     assert.equal(annotated.servers[0].note, 'Annotated')
 
     // 4. Add SSH Agent credential + encrypted password credential, then add/edit/delete manual server.
@@ -397,15 +475,18 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     assert.equal(JSON.stringify(afterEvents).includes('/etc/shadow'), false)
     assert.equal(afterEvents.servers.find((s) => s.id === devServer.id).checkStatus, 'ready')
 
-    // Delete server with confirmation.
+    // Delete server; upstream SshVault also cleans up credentials used only by the deleted server.
     const afterDelete = await svc.handle(0, 12, {
       action: 'deleteServer',
       serverId: devServer.id,
-      confirmed: true,
       expectedRevision: afterEvents.revision,
     })
     assert.equal(
       afterDelete.servers.some((s) => s.id === devServer.id),
+      false,
+    )
+    assert.equal(
+      afterDelete.credentials.some((c) => c.id === agentCredId),
       false,
     )
     // Credentials are tested with a temporary, throwaway EC key only.
@@ -433,23 +514,22 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       svc.handle(0, 31, {
         action: 'inspectKeyFile',
         expectedRevision: afterDelete.revision,
-        confirmed: true,
         keyFilePath: keyFile,
         ...fields,
       })
     const input = { keyFilePath: keyFile, passphrase: SECRET_CANARY }
-    await assert.rejects(inspect({ confirmed: false }), { code: 'operation_restricted' })
     await assert.rejects(inspect({ expectedRevision: afterDelete.revision + 1 }), {
       code: 'conflict',
     })
     await assert.rejects(inspect({ keyFilePath: 'relative' }), { code: 'invalid_request' })
     await assert.rejects(inspect({ keyFilePath: '//not-a-host/key' }), { code: 'invalid_request' })
-    assert.deepEqual(await inspect(), { format: 'pem', encrypted: true })
+    const inspectedKey = await inspect()
+    assert.equal(inspectedKey.format, 'pem')
+    assert.equal(inspectedKey.encrypted, true)
     const hardlink = path.join(root, 'second-name')
     await link(keyFile, hardlink)
     await assert.rejects(command(input), { code: 'invalid_request' })
     await rm(hardlink)
-    await assert.rejects(command({ ...input, confirmed: false }), { code: 'operation_restricted' })
     await assert.rejects(command({ ...input, expectedRevision: afterDelete.revision + 1 }), {
       code: 'conflict',
     })
@@ -503,6 +583,53 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       expectedRevision: local.revision,
     })
     assert.equal(kept.credentials.find((x) => x.id === reference.id).hasPassphrase, true)
+    // Clearing passphrase on key_file removes the saved passphrase and deletes its secret entry.
+    const clearedKeyFilePass = await command({
+      id: reference.id,
+      authType: 'key_file',
+      name: 'Local renamed',
+      clearPassphrase: true,
+      expectedRevision: kept.revision,
+    })
+    assert.equal(
+      clearedKeyFilePass.credentials.find((x) => x.id === reference.id).hasPassphrase,
+      false,
+    )
+    // Replacing and clearing passphrase on managed_key without re-uploading privateKey.
+    const { privateKey: plainEcKey } = generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      privateKeyEncoding: { type: 'sec1', format: 'pem' },
+    })
+    const unencManaged = await command({
+      name: 'Plain Managed Key',
+      authType: 'managed_key',
+      privateKey: plainEcKey,
+      passphrase: SECRET_CANARY,
+      expectedRevision: clearedKeyFilePass.revision,
+    })
+    const plainCredId = unencManaged.credentialId
+    assert.equal(unencManaged.credentials.find((x) => x.id === plainCredId).hasPassphrase, true)
+    const clearedManagedPass = await command({
+      id: plainCredId,
+      authType: 'managed_key',
+      name: 'Plain Managed Key',
+      clearPassphrase: true,
+      expectedRevision: unencManaged.revision,
+    })
+    assert.equal(
+      clearedManagedPass.credentials.find((x) => x.id === plainCredId).hasPassphrase,
+      false,
+    )
+    // Replacing a managed password and switching authType clears the old secret.
+    const passCred = clearedManagedPass.credentials.find((x) => x.authType === 'managed_password')
+    const rotatedPass = await command({
+      id: passCred.id,
+      authType: 'managed_password',
+      name: 'Lab Pass Rotated',
+      password: 'rotated-' + SECRET_CANARY,
+      expectedRevision: clearedManagedPass.revision,
+    })
+    assert.equal(JSON.stringify(rotatedPass).includes(SECRET_CANARY), false)
     const agentSocketPath =
       process.platform === 'win32' ? '\\\\.\\pipe\\fixture-agent' : '/tmp/fixture-agent'
     const agentPublicKey = 'SHA256:' + Buffer.alloc(32, 7).toString('base64')
@@ -512,7 +639,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       agentProvider: 'custom',
       agentSocketPath,
       agentPublicKey,
-      expectedRevision: kept.revision,
+      expectedRevision: rotatedPass.revision,
     })
     const row = custom.credentials.find((x) => x.agentProvider === 'custom')
     assert.equal(row.hasAgentKeyFilter, true)
@@ -524,7 +651,32 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       expectedRevision: custom.revision,
     })
     assert.equal(retained.credentials.find((x) => x.id === row.id).hasAgentKeyFilter, true)
-    for (const response of [managed, edited, pasted, local, kept, custom, retained]) {
+    // Explicitly clearing agentPublicKey removes the saved filter; 1password socket can be reset to default.
+    const clearedFilter = await command({
+      id: row.id,
+      name: 'Custom renamed',
+      authType: 'ssh_agent',
+      agentProvider: '1password',
+      agentSocketPath: '',
+      agentPublicKey: '',
+      expectedRevision: retained.revision,
+    })
+    assert.equal(clearedFilter.credentials.find((x) => x.id === row.id).hasAgentKeyFilter, false)
+    assert.equal(clearedFilter.credentials.find((x) => x.id === row.id).hasAgentSocket, false)
+    for (const response of [
+      managed,
+      edited,
+      pasted,
+      local,
+      kept,
+      clearedKeyFilePass,
+      unencManaged,
+      clearedManagedPass,
+      rotatedPass,
+      custom,
+      retained,
+      clearedFilter,
+    ]) {
       const projected = JSON.stringify(response)
       for (const hidden of [
         SECRET_CANARY,
@@ -564,23 +716,22 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       { line: 6, code: 'user' },
       { line: 7, code: 'port' },
     ])
-    assert.equal(selected.revision, retained.revision)
+    assert.equal(selected.revision, clearedFilter.revision)
     assert(!JSON.stringify(selected).includes(SECRET_CANARY))
     assert(!JSON.stringify(selected).includes('.example'))
     assert.equal(
       (await svc.handle(0, 22, { action: 'get' })).servers.length,
-      retained.servers.length,
+      clearedFilter.servers.length,
     )
+    const csvCredId = row.id
     const accept = (overrides) =>
       svc.handle(0, 23, {
         action: 'importCsv',
-        credentialId: agentCredId,
-        confirmed: true,
+        credentialId: csvCredId,
         expectedRevision: selected.revision,
         importToken: selected.importToken,
         ...overrides,
       })
-    await assert.rejects(accept({ confirmed: false }), { code: 'operation_restricted' })
     await assert.rejects(accept({ importToken: first.importToken }), { code: 'conflict' })
     await assert.rejects(accept({ credentialId: 'missing' }), { code: 'invalid_request' })
     await assert.rejects(accept({ importToken: discovered.importToken }), {
@@ -591,7 +742,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     assert.equal(added.importedCount, 2)
     assert.equal(added.skippedCount, 0)
     const worker = added.servers.find((s) => s.alias === 'worker')
-    assert.equal(worker.credentialId, agentCredId)
+    assert.equal(worker.credentialId, csvCredId)
     assert.equal(worker.source, 'manual')
     await assert.rejects(openConfig({ serverId: worker.id, expectedRevision: added.revision }), {
       code: 'operation_restricted',
@@ -657,13 +808,9 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
         action: 'trustKey',
         serverId: server.id,
         ...review,
-        confirmed: true,
         expectedRevision: snapshot.revision,
         ...patch,
       })
-    await assert.rejects(trust(worker, offered, offeredKey, { confirmed: false }), {
-      code: 'operation_restricted',
-    })
     await assert.rejects(trust(worker, offered, offeredKey, { hostPattern: '*' }), {
       code: 'unexpected_field',
     })
@@ -708,13 +855,323 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     const knownHosts = await readFile(path.join(profile, 'ssh-known-hosts'), 'utf8')
     assert.equal(knownHosts.trim(), '[10.0.0.10]:2222 ssh-ed25519 ' + newKey.publicKeyBase64)
     assert.equal(resolveCalls, callsBeforeCsv)
+
+    // 5b. New upstream RPCs: probeServers, probeDraft, cancelDraftProbe, claimSignIn, answerSignIn,
+    // listKeyFiles, listAgentKeys, bulkUpdateServers, deleteServers, revokeLease, stopForward, and push events.
+    const beforeProbe = await fresh()
+    nextProbeResults = [
+      {
+        serverId: worker.id,
+        alias: worker.alias,
+        host: worker.host,
+        port: worker.port,
+        username: worker.username,
+        status: 'auth_failed',
+        authReason: 'needs_password',
+        errorCode: 'AUTH_FAILED',
+        error: 'Permission denied\x1b[31m (publickey)',
+        latencyMs: 44,
+      },
+    ]
+    const probed = await svc.handle(0, 40, {
+      action: 'probeServers',
+      serverIds: [worker.id],
+      signIn: true,
+    })
+    const probedWorker = probed.servers.find((s) => s.id === worker.id)
+    assert.equal(probedWorker.checkStatus, 'signin_failed')
+    assert.equal(probedWorker.authReason, 'needs_password')
+    assert.equal(probedWorker.errorCode, 'AUTH_FAILED')
+    assert.equal(probedWorker.latencyMs, 44)
+    assert.equal(probedWorker.lastError.includes('\x1b'), false)
+    assert.equal(
+      portCalls.some(
+        (c) =>
+          c.method === 'ssh.probeServers' &&
+          c.params.signIn === true &&
+          c.params.serverIds[0] === worker.id,
+      ),
+      true,
+    )
+
+    // Draft probe with saved credential and typed password (never leaks secret on error).
+    const draftOk = await svc.handle(0, 41, {
+      action: 'probeDraft',
+      requestId: 'draft-1',
+      host: '198.51.100.10',
+      port: 22,
+      username: 'ops',
+      login: { kind: 'saved', credentialId: csvCredId },
+      signIn: true,
+    })
+    assert.equal(draftOk.status, 'verified')
+    const draftTyped = await svc.handle(0, 42, {
+      action: 'probeDraft',
+      requestId: 'draft-2',
+      host: '198.51.100.10',
+      port: 2222,
+      username: 'ops',
+      login: { kind: 'typed', authType: 'managed_password', password: SECRET_CANARY },
+      trustedKey: { algorithm: 'ssh-ed25519', fingerprint: firstKey.fingerprint },
+    })
+    assert.equal(draftTyped.status, 'verified')
+    await assert.rejects(
+      svc.handle(0, 43, {
+        action: 'probeDraft',
+        requestId: 'draft-bad',
+        host: '198.51.100.10',
+        port: 22,
+        username: 'ops',
+        login: { kind: 'saved', credentialId: 'missing-cred' },
+      }),
+      { code: 'not_found' },
+    )
+    const cancelled = await svc.handle(0, 44, {
+      action: 'cancelDraftProbe',
+      requestId: 'draft-2',
+    })
+    assert.deepEqual(cancelled, { cancelled: true })
+
+    // Interactive sign-in push events + claimSignIn / answerSignIn.
+    assert.equal(svc.receive({ type: 'ssh.signInOffer', askId: 'ask-1' }), true)
+    assert.equal(
+      svc.receive({
+        type: 'ssh.signInAsk',
+        ask: {
+          askId: 'ask-1',
+          round: 1,
+          sessionId: null,
+          server: 'worker',
+          address: 'alex@batch.example:2020',
+          title: 'Duo',
+          instructions: 'Enter OTP',
+          prompts: [{ text: 'Code: ', echo: false }],
+          waitMs: 90000,
+        },
+      }),
+      true,
+    )
+    assert.equal(svc.receive({ type: 'ssh.signInEnded', askId: 'ask-1', reason: 'done' }), true)
+    assert.equal(
+      emitted.some((e) => e.token === 0 && e.payload.event === 'signInOffer'),
+      true,
+    )
+    assert.equal(
+      emitted.some((e) => e.token === 0 && e.payload.event === 'signInAsk'),
+      true,
+    )
+    assert.equal(
+      emitted.some((e) => e.token === 0 && e.payload.event === 'signInEnded'),
+      true,
+    )
+    assert.deepEqual(await svc.handle(0, 45, { action: 'claimSignIn', askId: 'ask-1' }), {
+      claimed: true,
+    })
+    assert.deepEqual(
+      await svc.handle(0, 46, {
+        action: 'answerSignIn',
+        askId: 'ask-1',
+        round: 1,
+        answers: ['123456'],
+      }),
+      { accepted: true },
+    )
+    assert.deepEqual(
+      await svc.handle(0, 47, {
+        action: 'answerSignIn',
+        askId: 'ask-1',
+        round: 1,
+        answers: null,
+      }),
+      { accepted: true },
+    )
+    await assert.rejects(
+      svc.handle(0, 48, {
+        action: 'answerSignIn',
+        askId: 'ask-1',
+        round: 1,
+        answers: ['bad\nvalue'],
+      }),
+      { code: 'invalid_request' },
+    )
+
+    // Key file discovery and SSH agent key listing.
+    const keyFiles = await svc.handle(0, 49, { action: 'listKeyFiles' })
+    assert.equal(keyFiles.files.length, 1)
+    assert.equal(keyFiles.files[0].displayPath, '~/.ssh/id_ed25519')
+    const agentKeys = await svc.handle(0, 50, {
+      action: 'listAgentKeys',
+      agentProvider: 'system',
+    })
+    assert.equal(agentKeys.state, 'ok')
+    assert.equal(agentKeys.keys.length, 1)
+    await assert.rejects(svc.handle(0, 51, { action: 'listAgentKeys', agentProvider: 'custom' }), {
+      code: 'invalid_request',
+    })
+    const customAgentKeys = await svc.handle(0, 52, {
+      action: 'listAgentKeys',
+      agentProvider: 'custom',
+      agentSocketPath,
+    })
+    assert.equal(customAgentKeys.state, 'ok')
+
+    // upsertServer with display name, optional alias, and trustKey, plus bulkUpdateServers & deleteServers.
+    const namedAdd = await svc.handle(0, 53, {
+      action: 'upsertServer',
+      name: 'Tokyo Edge',
+      host: '203.0.113.50',
+      port: 22,
+      username: 'ubuntu',
+      tier: 'standard',
+      signIn: 'credential',
+      credentialId: csvCredId,
+      trustKey: { algorithm: 'ssh-ed25519', fingerprint: firstKey.fingerprint },
+      expectedRevision: probed.revision,
+    })
+    const tokyo = namedAdd.servers.find((s) => s.id === namedAdd.serverId)
+    assert.ok(tokyo)
+    assert.equal(tokyo.name, 'Tokyo Edge')
+    assert.equal(tokyo.hasHostKey, true)
+    const bulkUpdated = await svc.handle(0, 54, {
+      action: 'bulkUpdateServers',
+      ids: [worker.id, tokyo.id],
+      patch: { tier: 'production', addGroup: 'Edge' },
+      expectedRevision: namedAdd.revision,
+    })
+    assert.equal(bulkUpdated.servers.find((s) => s.id === tokyo.id).tier, 'production')
+    assert.equal(bulkUpdated.servers.find((s) => s.id === tokyo.id).groups.includes('Edge'), true)
+    const bulkDeleted = await svc.handle(0, 55, {
+      action: 'deleteServers',
+      serverIds: [tokyo.id],
+      expectedRevision: bulkUpdated.revision,
+    })
+    assert.equal(
+      bulkDeleted.servers.some((s) => s.id === tokyo.id),
+      false,
+    )
+
+    // 5c. Atomic inlineLogin on upsertServer (create + trustKey, rollback on conflict, shared password update)
+    // and importCsv with inlineLogin.
+    const credsBeforeRollback = bulkDeleted.credentials.length
+    await assert.rejects(
+      svc.handle(0, 58, {
+        action: 'upsertServer',
+        alias: worker.alias,
+        host: '203.0.113.99',
+        port: 22,
+        username: 'ops',
+        tier: 'standard',
+        signIn: 'credential',
+        inlineLogin: {
+          mode: 'create',
+          name: 'Should Rollback',
+          authType: 'managed_password',
+          password: SECRET_CANARY,
+        },
+        expectedRevision: bulkDeleted.revision,
+      }),
+      { code: 'conflict' },
+    )
+    assert.equal((await fresh()).credentials.length, credsBeforeRollback)
+
+    const inlineCreated = await svc.handle(0, 59, {
+      action: 'upsertServer',
+      name: 'Osaka App',
+      host: '203.0.113.60',
+      port: 22,
+      username: 'deploy',
+      tier: 'standard',
+      signIn: 'credential',
+      trustKey: { algorithm: 'ssh-ed25519', fingerprint: firstKey.fingerprint },
+      inlineLogin: {
+        mode: 'create',
+        name: "Osaka App's password",
+        authType: 'managed_password',
+        password: SECRET_CANARY,
+      },
+      expectedRevision: bulkDeleted.revision,
+    })
+    const osaka = inlineCreated.servers.find((s) => s.id === inlineCreated.serverId)
+    assert.ok(osaka)
+    assert.equal(osaka.hasHostKey, true)
+    assert.equal(osaka.credentialId, inlineCreated.credentialId)
+    assert.equal(JSON.stringify(inlineCreated).includes(SECRET_CANARY), false)
+
+    // Bind a second server to the same password credential, then update it in place via inlineLogin.
+    const osakaReplica = await svc.handle(0, 60, {
+      action: 'upsertServer',
+      name: 'Osaka Replica',
+      host: '203.0.113.61',
+      port: 22,
+      username: 'deploy',
+      tier: 'standard',
+      signIn: 'credential',
+      credentialId: inlineCreated.credentialId,
+      expectedRevision: inlineCreated.revision,
+    })
+    const sharedUpdated = await svc.handle(0, 61, {
+      action: 'upsertServer',
+      id: osaka.id,
+      alias: osaka.alias,
+      name: osaka.name,
+      host: osaka.host,
+      port: osaka.port,
+      username: osaka.username,
+      tier: osaka.tier,
+      signIn: 'credential',
+      credentialId: osaka.credentialId,
+      inlineLogin: {
+        mode: 'update',
+        id: osaka.credentialId,
+        name: "Osaka App's password",
+        authType: 'managed_password',
+        password: 'shared-next-' + SECRET_CANARY,
+      },
+      expectedRevision: osakaReplica.revision,
+    })
+    assert.equal(sharedUpdated.affectedServerIds.includes(osaka.id), true)
+    assert.equal(sharedUpdated.affectedServerIds.includes(osakaReplica.serverId), true)
+    assert.equal(JSON.stringify(sharedUpdated).includes(SECRET_CANARY), false)
+
+    // importCsv with inlineLogin creates credential and binds imported servers atomically.
+    const csvInlinePreview = await csv('batch-inline, ops@203.0.113.70:2222')
+    const csvInlineAdded = await svc.handle(0, 62, {
+      action: 'importCsv',
+      importToken: csvInlinePreview.importToken,
+      inlineLogin: {
+        mode: 'create',
+        name: 'Batch Inline Agent',
+        authType: 'ssh_agent',
+        agentProvider: 'system',
+      },
+      expectedRevision: csvInlinePreview.revision,
+    })
+    assert.equal(csvInlineAdded.importedCount, 1)
+    assert.ok(csvInlineAdded.credentialId)
+    const batchInlineSrv = csvInlineAdded.servers.find((s) => s.alias === 'batch-inline')
+    assert.equal(batchInlineSrv.credentialId, csvInlineAdded.credentialId)
+
+    // Revoke active lease and stop port forward.
+    const afterRevoke = await svc.handle(0, 56, {
+      action: 'revokeLease',
+      leaseId: 'lease-1',
+    })
+    assert.equal(afterRevoke.revoked, 1)
+    assert.equal(afterRevoke.activeLeases, 0)
+    const afterStopFwd = await svc.handle(0, 57, {
+      action: 'stopForward',
+      all: true,
+    })
+    assert.equal(afterStopFwd.stopped, 1)
+    assert.equal(afterStopFwd.activeForwards, 0)
+    assert.ok(beforeProbe.revision < csvInlineAdded.revision)
     await ssh.close()
 
     // 6. Without OS encryption: ssh_config & ssh_agent work, managed_password is strictly refused (no plaintext fallback).
     const noEncProfile = path.join(root, 'profile-no-enc')
     await mkdir(noEncProfile)
     const noEncSsh = await LiveSsh.load(noEncProfile, { cipher: createCipher(false) })
-    const noEncSvc = new SshService(createCtx(noEncProfile), noEncSsh)
+    const noEncSvc = new SshService(createCtx(noEncProfile).ctx, noEncSsh)
     const noEncSnap = await noEncSvc.handle(0, 1, { action: 'get' })
     assert.equal(noEncSnap.encryptedSecrets, false)
     await assert.rejects(
@@ -761,7 +1218,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     const corruptMock = createMockHost()
     corruptSsh.bind(corruptMock.host)
     assert.equal(corruptMock.vaults[0].enabled, false)
-    const corruptSvc = new SshService(createCtx(corruptProfile), corruptSsh)
+    const corruptSvc = new SshService(createCtx(corruptProfile).ctx, corruptSsh)
     await assert.rejects(() => corruptSvc.handle(0, 1, { action: 'get' }), {
       name: 'PreviewError',
       code: 'operation_restricted',
@@ -774,7 +1231,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     const linkProfile = path.join(root, 'profile-link')
     await mkdir(linkProfile)
     const linkSsh = await LiveSsh.load(linkProfile, { cipher: createCipher(true) })
-    const linkSvc = new SshService(createCtx(linkProfile), linkSsh)
+    const linkSvc = new SshService(createCtx(linkProfile).ctx, linkSsh)
     const linkSnap = await linkSvc.handle(0, 1, { action: 'get' })
     const guard = path.join(root, 'guard.txt')
     await writeFile(guard, 'untouched')

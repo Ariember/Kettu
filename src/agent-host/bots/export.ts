@@ -4,6 +4,7 @@
 import type { AgentId } from '@shared/agents'
 import type { Bot, BotMoveFile } from '@shared/bots'
 import { safeName } from '@shared/file-name'
+import { messageMarkdown } from '@shared/markdown-export'
 import type { RenderedTurn } from '../carried-context'
 import { t } from '../i18n'
 import { writeZipBuffer, type NativeZipWriteEntryInput } from '../native-zip-write'
@@ -30,11 +31,11 @@ export function chatMarkdown(chat: BotExportChat, agentName: (agentId: AgentId) 
   const title = chat.title.trim() || t('bot.export.chat')
   const lines = [`# ${title}`, '', new Date(chat.createdAt).toISOString(), '']
   for (const turn of chat.turns) {
-    lines.push(`## ${t('bot.export.you')}`, '', turn.user.trim(), '')
+    lines.push(`## ${t('bot.export.you')}`, '', messageMarkdown(turn.user), '')
     lines.push(
       `## ${agentName(turn.agentId)}`,
       '',
-      turn.assistant.trim() || t('bot.export.noReply'),
+      messageMarkdown(turn.assistant) || t('bot.export.noReply'),
       '',
     )
   }

@@ -245,10 +245,11 @@ fn option_control(
 
 pub(super) fn configure(
     t: Theme,
-    state: &NativeThemes,
+    settings: &Settings,
     entry: &Entry,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let state = &settings.appearance.themes;
     let locked = state.locked();
     let active = state.active.manifest.chosen == entry.id && !state.active.manifest.fallback;
     let mut body = col().w_full().min_w_0().gap(px(12.)).child(
@@ -333,7 +334,7 @@ pub(super) fn configure(
     } else if entry.source == "builtin" {
         body = body.child(note(t, t.setting("marketplace:themes.builtInDescription")));
     }
-    body = body.child(stage::render(t, state, entry, cx));
+    body = body.child(stage::render(t, settings, entry, cx));
     if !entry.options.is_empty() {
         let mut options = panel(t);
         for (i, option) in entry.options.iter().enumerate() {
@@ -387,7 +388,7 @@ pub(super) fn configure(
             t,
             t.setting("marketplace:themes.home.customizeTitle"),
         ))
-        .child(customize(t, state, entry, cx));
+        .child(customize(t, settings, state, entry, cx));
     if entry.tweaked {
         let confirm = Confirm::Reset(entry.id.clone(), entry.name.clone());
         body = body.child(row().justify_end().child(secondary(
@@ -413,7 +414,13 @@ fn prompt(draft: &str, text: &str) -> String {
     }
 }
 
-fn customize(t: Theme, state: &NativeThemes, entry: &Entry, cx: &mut Context<Workbench>) -> Div {
+fn customize(
+    t: Theme,
+    settings: &Settings,
+    state: &NativeThemes,
+    entry: &Entry,
+    cx: &mut Context<Workbench>,
+) -> Div {
     use crate::settings::controls::{ghost_btn, primary_btn, secondary_btn};
 
     let locked = state.locked();
@@ -509,7 +516,7 @@ fn customize(t: Theme, state: &NativeThemes, entry: &Entry, cx: &mut Context<Wor
                 ))
                 .child(buttons),
         )
-        .child(css::render(t, state, entry, cx))
+        .child(css::render(t, settings, entry, cx))
 }
 
 #[cfg(test)]

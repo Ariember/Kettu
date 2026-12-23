@@ -188,8 +188,8 @@ export async function resumeOffset(
 }
 
 export interface EachLineOptions {
-  /** Only lines holding these bytes are decoded and passed on; the rest are skipped unread. */
-  contains?: string
+  /** Only lines holding one of these are decoded and passed on; the rest are skipped unread. */
+  contains?: string | readonly string[]
   signal?: AbortSignal
   /** Explicit native usage kernel override for targeted unit tests. */
   kernel?: NativeUsageKernel

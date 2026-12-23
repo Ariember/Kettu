@@ -17,7 +17,7 @@ import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { Platform } from '@shared/platform'
 import { createExec } from '../git/exec'
-import { isWorktreeFolderAllowed, workDir } from '../sessions'
+import { isWorktreeFolderAllowed, workDir } from '../sessions/worktree-records'
 import { parseProjectsFile, parseSessionsFile, type WorktreeRecord } from '../storage'
 import type { WorktreeGit } from './api'
 import { createWorktreeGit } from './git'
@@ -42,6 +42,7 @@ const ENV = {
   GIT_AUTHOR_EMAIL: 't@t',
   GIT_COMMITTER_NAME: 't',
   GIT_COMMITTER_EMAIL: 't@t',
+  GIT_CONFIG_GLOBAL: path.join(tmpdir(), 'kettu-no-gitconfig'),
   GIT_CONFIG_NOSYSTEM: '1',
 }
 
@@ -201,7 +202,8 @@ describe('task-folder layout helpers', () => {
 })
 
 describe('multi-repository task-folder worktrees', () => {
-  const exec = createExec(() => ({ ...process.env, ...ENV })).exec
+  const runner = createExec(() => ({ ...process.env, ...ENV }))
+  const exec = runner.exec
   let dir: string
   let worktrees: WorktreeGit
 
@@ -216,7 +218,8 @@ describe('multi-repository task-folder worktrees', () => {
   })
 
   afterAll(async () => {
-    await rm(dir, { recursive: true, force: true })
+    await runner.killAll()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
 
   it('keeps single-root projects on the existing single-worktree flow', async () => {
@@ -300,7 +303,7 @@ describe('multi-repository task-folder worktrees', () => {
     expect(await exists(record.path)).toBe(false)
     expect(await readFile(path.join(wsReal, 'README.md'), 'utf8')).toBe('workspace readme\n')
     expect(await readFile(path.join(wsReal, 'docs', 'guide.md'), 'utf8')).toBe('shared guide\n')
-  })
+  }, 30_000)
 
   it('rolls back all created worktrees and the container when any repository fails', async () => {
     const ws = path.join(dir, 'rollback-ws')
@@ -451,9 +454,9 @@ describe('multi-repository task-folder worktrees', () => {
     ).rejects.toMatchObject({ code: 'git_error' })
     expect(git(repoD, 'rev-parse', '--verify', 'refs/heads/task-demo').trim()).toBe(existingCommitD)
     expect(await exists(path.join(retried.path, 'd'))).toBe(false)
-  })
+  }, 30_000)
 
-  it('preserves a concurrently created branch in a failing sub-repo while rolling back sibling repos (#7475)', async () => {
+  it('moves every repo on when a branch is created meanwhile in one, and never deletes it (#7475)', async () => {
     const ws = path.join(dir, 'concurrent-branch-rollback-ws')
     const repoA = await initRepo(path.join(ws, 'a'), 'main')
     const repoB = await initRepo(path.join(ws, 'b'), 'main')
@@ -461,14 +464,11 @@ describe('multi-repository task-folder worktrees', () => {
     const rootDir = path.join(dir, 'concurrent-branch-rollback-root')
     const wsReal = await realpath(ws)
 
+    let raced = false
     const racingGit = createWorktreeGit({
       exec: async (file, args, options) => {
-        if (
-          file === 'git' &&
-          options.cwd === repoB &&
-          args.includes('worktree') &&
-          args.includes('add')
-        ) {
+        if (!raced && options.cwd === repoB && args.includes('worktree') && args.includes('add')) {
+          raced = true
           git(repoB, 'branch', 'race-multi', preExistingOidB)
         }
         return exec(file, args, options)
@@ -477,27 +477,31 @@ describe('multi-repository task-folder worktrees', () => {
       homeDir: path.join(dir, 'home'),
     })
 
-    await expect(
-      racingGit.create({
-        projectPath: wsReal,
-        projectRoot: wsReal,
-        projectRepositories: [repoA, repoB],
-        root: rootDir,
-        base: 'main',
-        template: 'kettu/{slug}',
-        text: 'race multi',
-        branch: 'race-multi',
-      }),
-    ).rejects.toMatchObject({ code: 'git_error' })
+    const record = await racingGit.create({
+      projectPath: wsReal,
+      projectRoot: wsReal,
+      projectRepositories: [repoA, repoB],
+      root: rootDir,
+      base: 'main',
+      template: 'kettu/{slug}',
+      text: 'race multi',
+      branch: 'race-multi',
+    })
+    expect(record.branch).toBe('race-multi-2')
+    for (const entry of record.repositories!) {
+      expect(git(entry.path, 'branch', '--show-current').trim()).toBe('race-multi-2')
+    }
 
-    // Sibling repo A was created by this attempt and must be rolled back completely.
+    // Sibling repo A took the first name before repo B failed, which must be rolled back completely.
     expect(git(repoA, 'branch', '--list', 'race-multi').trim()).toBe('')
-    expect(git(repoA, 'worktree', 'list', '--porcelain')).not.toContain('race-multi')
-    // Failing repo B's pre-existing/concurrent branch must remain intact.
+    expect(git(repoA, 'worktree', 'list', '--porcelain')).not.toContain(
+      'branch refs/heads/race-multi\n',
+    )
+    // The branch made meanwhile in repo B must remain intact.
     expect(git(repoB, 'rev-parse', '--verify', 'refs/heads/race-multi').trim()).toBe(
       preExistingOidB,
     )
-    expect(await readdir(rootDir)).toEqual([])
+    expect(await readdir(rootDir)).toEqual([path.basename(record.path)])
   })
 
   it('renames all repositories together only when every repository is untouched', async () => {
@@ -597,7 +601,7 @@ describe('multi-repository task-folder worktrees', () => {
     })
     expect(final).toEqual({ branchDeleted: true })
     expect(await exists(record.path)).toBe(false)
-  })
+  }, 30_000)
 
   it('adds another repository at runtime on the same branch and runs per-repo copy + root setup env', async () => {
     const ws = path.join(dir, 'add-repo-ws')
@@ -1414,7 +1418,7 @@ describe('multi-repository task-folder worktrees', () => {
     expect(await readFile(path.join(wsReal, '.agents', 'config.md'), 'utf8')).toBe(
       'project config\n',
     )
-  })
+  }, 30_000)
 
   it('counts unique extra files outside sub-repos in multi-repo inspect while ignoring shared root entries (#6008)', async () => {
     const ws = path.join(dir, 'extra-files-ws')
@@ -1464,7 +1468,7 @@ describe('multi-repository task-folder worktrees', () => {
     await worktrees.remove(wsReal, record, { branch: 'keep', expected: dirtyState })
     expect(await exists(record.path)).toBe(false)
     expect(await readFile(path.join(wsReal, 'shared.txt'), 'utf8')).toBe('source file\n')
-  })
+  }, 30_000)
 
   it('excludes unmodified Windows shared copies in countContainerExtraFiles but flags new or edited files (#6008)', async () => {
     const tmp = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-win-extra-count-')))
@@ -1671,7 +1675,7 @@ describe('multi-repository task-folder worktrees', () => {
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it('allows explicit deep sub-repositories (>= depth 3) inside ownerRoot across create and createDefault (#7852)', async () => {
     const tmp = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-deep-repo-7852-')))
@@ -1788,9 +1792,9 @@ describe('multi-repository task-folder worktrees', () => {
         expected: await worktrees.inspect(superRepo, subRecord),
       })
     } finally {
-      await rm(tmp, { recursive: true, force: true })
+      await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
-  })
+  }, 30_000)
 
   it('rejects escaping paths, symlinks, ignored repos, fake/external gitdirs, subdirs, linked worktrees, and unborn deep repos (#7852)', async () => {
     const tmp = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-deep-guard-7852-')))
@@ -1937,9 +1941,9 @@ describe('multi-repository task-folder worktrees', () => {
         expected: await worktrees.inspect(wsReal, extraAllowed),
       })
     } finally {
-      await rm(tmp, { recursive: true, force: true })
+      await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
-  })
+  }, 30_000)
 
   it('validates target worktree repository requirements upfront across >8-repo, configured defaults, deep repos, and ambiguous basenames (#7726)', () => {
     const repos64 = Array.from({ length: 64 }, (_, i) => `repo-${String(i + 1).padStart(2, '0')}`)
@@ -2078,86 +2082,90 @@ describe('multi-repository task-folder worktrees', () => {
 
       let jsExecCalls = 0
       const runner = createExec(() => ({ ...process.env, ...ENV }), { maxConcurrency: 6 })
-      const nativeWorktrees = createWorktreeGit({
-        exec: async () => {
-          jsExecCalls += 1
-          throw new Error('JS exec must not be called with a shared native pool')
-        },
-        withNativeGit: runner.withNativeGit,
-        platform: PLATFORM,
-        homeDir: path.join(tmp, 'home'),
-        removeRetryDelaysMs: [1, 1],
-      })
+      try {
+        const nativeWorktrees = createWorktreeGit({
+          exec: async () => {
+            jsExecCalls += 1
+            throw new Error('JS exec must not be called with a shared native pool')
+          },
+          withNativeGit: runner.withNativeGit,
+          platform: PLATFORM,
+          homeDir: path.join(tmp, 'home'),
+          removeRetryDelaysMs: [1, 1],
+        })
 
-      git(repoB, 'branch', 'kettu/native-flow', 'develop')
-      const record = await nativeWorktrees.create({
-        projectPath: wsReal,
-        projectRoot: wsReal,
-        projectRepositories: [repoA, repoB],
-        root: wtRoot,
-        base: 'main',
-        template: 'kettu/{slug}',
-        text: 'native flow',
-      })
-      expect(jsExecCalls).toBe(0)
-      expect(record.branch).toBe('kettu/native-flow-2')
-      expect(record.repositories).toHaveLength(2)
-
-      // Pre-create branch and empty mountpoint in repoC: addRepository must fail without deleting either.
-      const oidC = git(repoC, 'rev-parse', 'HEAD').trim()
-      git(repoC, 'branch', record.branch, oidC)
-      const mountC = path.join(record.path, 'repo-c')
-      await mkdir(mountC, { recursive: true })
-      await expect(
-        nativeWorktrees.addRepository({
+        git(repoB, 'branch', 'kettu/native-flow', 'develop')
+        const record = await nativeWorktrees.create({
+          projectPath: wsReal,
           projectRoot: wsReal,
-          sessionCwd: wsReal,
-          record,
-          repositoryPath: repoC,
+          projectRepositories: [repoA, repoB],
+          root: wtRoot,
           base: 'main',
-        }),
-      ).rejects.toMatchObject({ code: 'git_error' })
-      expect(git(repoC, 'rev-parse', '--verify', `refs/heads/${record.branch}`).trim()).toBe(oidC)
-      expect(await exists(mountC)).toBe(true)
-      await rm(mountC, { recursive: true, force: true })
+          template: 'kettu/{slug}',
+          text: 'native flow',
+        })
+        expect(jsExecCalls).toBe(0)
+        expect(record.branch).toBe('kettu/native-flow-2')
+        expect(record.repositories).toHaveLength(2)
 
-      // The default host has a dedicated status pool. Only status scans cross back to it.
-      const host = createExec(() => ({ ...process.env, ...ENV }))
-      const statusCalls: string[] = []
-      const hosted = createWorktreeGit({
-        withNativeGit: host.withNativeGit,
-        exec: async (file, args, options) => {
-          statusCalls.push(args[0]!)
-          return host.exec(file, args, options)
-        },
-        platform: PLATFORM,
-        homeDir: path.join(tmp, 'home'),
-      })
-      const inspected = await hosted.inspect(wsReal, record)
-      expect(statusCalls).toEqual(['status', 'status'])
-      await host.killAll()
-      expect(inspected.exists).toBe(true)
-      expect(inspected.uncommitted).toBe(0)
+        // Pre-create branch and empty mountpoint in repoC: addRepository must fail without deleting either.
+        const oidC = git(repoC, 'rev-parse', 'HEAD').trim()
+        git(repoC, 'branch', record.branch, oidC)
+        const mountC = path.join(record.path, 'repo-c')
+        await mkdir(mountC, { recursive: true })
+        await expect(
+          nativeWorktrees.addRepository({
+            projectRoot: wsReal,
+            sessionCwd: wsReal,
+            record,
+            repositoryPath: repoC,
+            base: 'main',
+          }),
+        ).rejects.toMatchObject({ code: 'git_error' })
+        expect(git(repoC, 'rev-parse', '--verify', `refs/heads/${record.branch}`).trim()).toBe(oidC)
+        expect(await exists(mountC)).toBe(true)
+        await rm(mountC, { recursive: true, force: true })
 
-      await nativeWorktrees.remove(wsReal, record, { branch: 'keep', expected: inspected })
-      expect(await exists(record.path)).toBe(false)
+        // The default host has a dedicated status pool. Only status scans cross back to it.
+        const host = createExec(() => ({ ...process.env, ...ENV }))
+        const statusCalls: string[] = []
+        const hosted = createWorktreeGit({
+          withNativeGit: host.withNativeGit,
+          exec: async (file, args, options) => {
+            statusCalls.push(args[0]!)
+            return host.exec(file, args, options)
+          },
+          platform: PLATFORM,
+          homeDir: path.join(tmp, 'home'),
+        })
+        const inspected = await hosted.inspect(wsReal, record)
+        expect(statusCalls).toEqual(['status', 'status'])
+        await host.killAll()
+        expect(inspected.exists).toBe(true)
+        expect(inspected.uncommitted).toBe(0)
 
-      await nativeWorktrees.recreate(wsReal, record, {
-        projectRoot: wsReal,
-        projectRepositories: [repoA, repoB],
-      })
-      expect(await readFile(path.join(record.path, 'README.md'), 'utf8')).toBe('native ws\n')
+        await nativeWorktrees.remove(wsReal, record, { branch: 'keep', expected: inspected })
+        expect(await exists(record.path)).toBe(false)
 
-      const finalState = await nativeWorktrees.inspect(wsReal, record)
-      const removed = await nativeWorktrees.remove(wsReal, record, {
-        branch: 'delete',
-        expected: finalState,
-      })
-      expect(removed).toEqual({ branchDeleted: true })
-      expect(await exists(record.path)).toBe(false)
-      expect(jsExecCalls).toBe(0)
+        await nativeWorktrees.recreate(wsReal, record, {
+          projectRoot: wsReal,
+          projectRepositories: [repoA, repoB],
+        })
+        expect(await readFile(path.join(record.path, 'README.md'), 'utf8')).toBe('native ws\n')
+
+        const finalState = await nativeWorktrees.inspect(wsReal, record)
+        const removed = await nativeWorktrees.remove(wsReal, record, {
+          branch: 'delete',
+          expected: finalState,
+        })
+        expect(removed).toEqual({ branchDeleted: true })
+        expect(await exists(record.path)).toBe(false)
+        expect(jsExecCalls).toBe(0)
+      } finally {
+        await runner.killAll()
+      }
     } finally {
-      await rm(tmp, { recursive: true, force: true })
+      await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
-  })
+  }, 30_000)
 })

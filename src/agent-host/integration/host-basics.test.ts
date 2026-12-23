@@ -13,6 +13,7 @@ import { CLINE } from '../agents/cline'
 import { OPENCODE } from '../agents/opencode'
 import type { AgentConnection } from '../connection'
 import { driverOf, preferredProtocol, protocolFor } from '../drivers'
+import type { Diagnostics } from '../diagnostics'
 import type { HostedDriver } from '../driver'
 import type { ConfigOption, Patch, ThreadEntry, ToolEntry } from '@shared/thread'
 import { withFreshModels } from '../agent-options'
@@ -1579,5 +1580,281 @@ describe('Follow Codex permission mode end-to-end (#7378)', () => {
     expect(window.thread(scopedSession.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
       'read-only',
     )
+  })
+
+  it('keeps danger-full-access + on-request as danger-full-access-ask across Follow Codex prepare, first turn, startMode toggle, and clamping (#8544)', async () => {
+    const server = new FakeAppServer()
+    let threadCount = 0
+    server.on('thread/start', (params) => {
+      const id = `thread-8544-${++threadCount}`
+      const sandbox: ReturnType<typeof threadResponse>['sandbox'] =
+        params.sandbox === 'read-only'
+          ? { type: 'readOnly', networkAccess: false }
+          : params.sandbox === 'workspace-write'
+            ? {
+                type: 'workspaceWrite',
+                writableRoots: [],
+                networkAccess: false,
+                excludeTmpdirEnvVar: false,
+                excludeSlashTmp: false,
+              }
+            : { type: 'dangerFullAccess' }
+      const approvalPolicy =
+        params.approvalPolicy !== undefined
+          ? (params.approvalPolicy as 'on-request' | 'never')
+          : 'on-request'
+      const approvalsReviewer =
+        typeof params.approvalsReviewer === 'string'
+          ? (params.approvalsReviewer as 'user' | 'auto_review')
+          : 'user'
+      return threadResponse(id, {
+        cwd: params.cwd as string,
+        approvalPolicy,
+        approvalsReviewer,
+        sandbox,
+        thread: {
+          ...threadResponse('x').thread,
+          id,
+          ephemeral: !!params.ephemeral,
+        },
+      })
+    })
+    server.on('config/read', () => ({
+      config: {
+        sandbox_mode: 'danger-full-access',
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            sandbox_mode: 'danger-full-access',
+          },
+        },
+      ],
+    }))
+
+    const baseSettings: HostSettings = {
+      locale: 'en',
+      agents: { 'fake-agent': { enabled: true }, codex: { enabled: true } },
+      addedAgents: DEFAULT_SETTINGS.addedAgents,
+      disabledAgents: DEFAULT_SETTINGS.disabledAgents,
+      proxy: DEFAULT_SETTINGS.proxy,
+      git: DEFAULT_SETTINGS.git,
+      mcp: DEFAULT_SETTINGS.mcp,
+      marketplace: DEFAULT_SETTINGS.marketplace,
+      startModes: {},
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      workflow: DEFAULT_SETTINGS.workflow,
+      startedSessions: DEFAULT_SETTINGS.startedSessions,
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      localizeUpstreamTitles: true,
+      sessionTitleConstraints: '',
+      thinkingTranslationModel: { mode: 'follow' },
+      initialSetupDone: true,
+      defaultAgent: null,
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+    const host = await startTestHost({
+      fakeAppServer: server,
+      settings: baseSettings,
+      sessionTimings: { flushMs: 0 },
+    })
+    hosts.push(host)
+    const window = host.connect()
+
+    const codexOptions = async () => {
+      const list = await window.request('agents.options', undefined)
+      return list.find((entry) => entry.agentId === 'codex')
+    }
+
+    // 1. Prepared + adopted session under Follow Codex exposes danger-full-access-ask and omits overrides.
+    const prepared = await window.request('sessions.prepare', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    const preparedMode = prepared.prepared?.config.find((o) => o.id === 'mode')
+    expect(preparedMode?.value).toBe('danger-full-access-ask')
+    expect(preparedMode?.choices?.find((c) => c.value === 'danger-full-access-ask')?.name).toBe(
+      'Full access (on request)',
+    )
+    const followStart = server.sent('thread/start').find((req) => req.ephemeral === false)
+    expect(followStart).not.toHaveProperty('approvalPolicy')
+    expect(followStart).not.toHaveProperty('approvalsReviewer')
+    expect(followStart).not.toHaveProperty('sandbox')
+
+    const adopted = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+      preparedId: prepared.id,
+      options: { mode: 'danger-full-access-ask' },
+      prompt: [{ type: 'text', text: 'check first turn' }],
+    })
+    expect(adopted.id).toBe(prepared.id)
+    await window.open(adopted.id)
+    await vi.waitFor(() => {
+      expect(server.sent('turn/start')).toHaveLength(1)
+    })
+    const firstTurn = server.sent('turn/start')[0]
+    expect(firstTurn).not.toHaveProperty('approvalPolicy')
+    expect(firstTurn).not.toHaveProperty('approvalsReviewer')
+    expect(firstTurn).not.toHaveProperty('sandboxPolicy')
+    const turnId = (firstTurn?.threadId as string) ?? ''
+    server.notify('turn/completed', {
+      threadId: turnId,
+      turn: { id: 'turn-1', items: [], status: 'completed', error: null },
+    })
+    await window.untilStatus(adopted.id, 'ready')
+    expect(window.thread(adopted.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'danger-full-access-ask',
+    )
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'danger-full-access-ask',
+    )
+
+    // 2. Temporary explicit startModes.codex = 'read-only' must not clobber cached danger-full-access-ask.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: { codex: 'read-only' },
+    })
+    const beforeExplicit = server.sent('thread/start').length
+    const explicitSession = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    await window.open(explicitSession.id)
+    await window.untilStatus(explicitSession.id, 'ready')
+    expect(
+      server
+        .sent('thread/start')
+        .slice(beforeExplicit)
+        .find((r) => !r.ephemeral),
+    ).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'danger-full-access-ask',
+    )
+    expect(
+      (await codexOptions())?.config
+        .find((o) => o.id === 'mode')
+        ?.choices?.some((c) => c.value === 'danger-full-access-ask'),
+    ).toBe(true)
+
+    // 3. Clearing startModes back to Follow Codex keeps danger-full-access-ask while cross-scope
+    // starts clamp to agent (workspace-write + auto_review) and never inherit danger-full-access.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: {},
+    })
+    const beforeCross = server.sent('thread/start').length
+    const crossScopeSub = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      startedBy: 'plugin:test',
+      startedMode: { starter: null, wanted: null },
+    })
+    await window.open(crossScopeSub.id)
+    await window.untilStatus(crossScopeSub.id, 'ready')
+    expect(
+      server
+        .sent('thread/start')
+        .slice(beforeCross)
+        .find((r) => !r.ephemeral),
+    ).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      sandbox: 'workspace-write',
+    })
+    expect(window.thread(crossScopeSub.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent',
+    )
+  })
+})
+
+describe('the last used agent (#8054, #6874)', () => {
+  it('follows the sessions the user starts or switches, from any device, and no others', async () => {
+    const host = await startTestHost({ fakeAs: ['pi', 'opencode'] })
+    try {
+      const window = host.connect()
+      const phone = host.connect({
+        id: 'd'.repeat(32),
+        name: 'Phone',
+        platform: 'ios',
+      } as PortDevice)
+      const used = () =>
+        host.sent.flatMap((message) =>
+          message.type === 'host:agent-used' ? [message.agentId] : [],
+        )
+      const content = [{ type: 'text' as const, text: 'hello' }]
+      const start = { projectPath: host.project, prompt: content }
+
+      const own = await window.request('sessions.create', { ...start, agentId: 'pi' })
+      expect(used()).toEqual(['pi'])
+      await phone.request('sessions.create', { ...start, agentId: 'opencode' })
+      expect(used()).toEqual(['pi', 'opencode'])
+
+      const child = await window.request('sessions.create', {
+        ...start,
+        agentId: 'pi',
+        parentId: own.id,
+      })
+      await window.request('sessions.create', {
+        ...start,
+        agentId: 'pi',
+        remoteStartedBy: { hostId: 'e'.repeat(32), sessionId: 's-elsewhere' },
+      })
+      expect(used()).toEqual(['pi', 'opencode'])
+
+      await window.open(own.id)
+      await window.open(child.id)
+      await window.untilStatus(own.id, 'ready')
+      await window.untilStatus(child.id, 'ready')
+      await window.request('sessions.switchAgent', {
+        sessionId: child.id,
+        agentId: 'opencode',
+        content,
+      })
+      expect(used()).toEqual(['pi', 'opencode'])
+      await window.request('sessions.switchAgent', {
+        sessionId: own.id,
+        agentId: 'opencode',
+        content,
+      })
+      expect(used()).toEqual(['pi', 'opencode', 'opencode'])
+    } finally {
+      await host.stop()
+    }
+  })
+})
+
+describe('listing translation', () => {
+  it('says that no agent can translate, and logs it without the text', async () => {
+    // Without deletion no session can be hidden, so nothing may run in the background.
+    const host = await startTestHost({ agentEnv: { FAKE_AGENT_WITHOUT: 'delete,close' } })
+    try {
+      const text = 'Builds the private quarterly numbers page.'
+      await expect(
+        host.connect().request('market.translateListing', { text, language: 'zh-CN' }),
+      ).rejects.toMatchObject({
+        code: 'unavailable',
+        message: expect.stringContaining('lightweight tasks') as string,
+      })
+      const { diagnostics } = host.host as unknown as { diagnostics: Diagnostics }
+      const logged = diagnostics.logEntries().filter((entry) => entry.level === 'warn')
+      expect(logged.map((entry) => entry.message)).toContainEqual(
+        expect.stringMatching(/could not translate a listing: no-(?:hidden-)?agent/),
+      )
+      expect(JSON.stringify(diagnostics.logEntries())).not.toContain('quarterly')
+    } finally {
+      await host.stop()
+    }
   })
 })

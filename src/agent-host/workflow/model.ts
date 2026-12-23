@@ -1,6 +1,7 @@
 // A task as the agent host keeps it in the thread database, and the database calls on it. Only the
 // host writes these records; the check on reading guards what the engine relies on.
 
+import { isContinuePausedInfo } from '@shared/agent-host'
 import { isAgentId } from '@shared/agents'
 import { isTaskPermissionPolicy, type TaskPermissionPolicy } from '@shared/permission-modes'
 import {
@@ -60,6 +61,25 @@ export interface LaneRecord {
   createdAt: number
 }
 
+/** The files of one repository before a step with `allowed_paths` began. */
+export interface PathBase {
+  cwd: string
+  /** Where `cwd` is in the step's folder, empty for the folder itself. */
+  prefix: string
+  /** The Git tree that holds them. */
+  tree: string
+}
+
+export function isPathBases(value: unknown): value is PathBase[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (base) =>
+        isRecord(base) && isString(base.cwd) && isString(base.prefix) && isString(base.tree),
+    )
+  )
+}
+
 /** A pick held for a step that has not started: made by an agent ahead of it. */
 export interface HeldPick {
   by: StepPick
@@ -102,6 +122,10 @@ export interface RoundRecord {
   pausedByCircuitBreaker?: boolean
   /** Lanes still to merge into its folder at a join, the files in conflict, or why it failed. */
   merge: { lanes: string[]; conflicts: string[]; error: string | null } | null
+  /** What the files it changed are found against; only on a step with `allowed_paths`, in Git. */
+  pathBase?: PathBase[]
+  /** The paired computer recorded the files again for this round, which reuses its session. */
+  pathsRecorded?: boolean
   /** It was reminded once to report or pick after a turn ended without it. */
   reminded: boolean
   /** A turn started in its session since it began or was reminded. */
@@ -207,9 +231,18 @@ export interface TaskRecord {
   /** It needed the person when last looked at, so a notification went out. */
   needing: boolean
   from: { sessionId: string } | null
+  /**
+   * Whether the turn that started it was set off by someone else's text, which every step keeps;
+   * absent from records stored before 0.1.97.
+   */
+  outside?: boolean
+  /** Whether the session that started it had come through a channel, which every step keeps. */
+  channel?: true
   pinnedAt: number | null
   archivedAt: number | null
   unread: boolean
+  /** The user marked it unread, which only opening it, or writing in it, takes back. */
+  manualUnread?: true
   createdAt: number
   updatedAt: number
   endedAt: number | null
@@ -303,7 +336,12 @@ function isBlocked(value: unknown): value is BlockedReason {
   if (!isRecord(value)) return false
   switch (value.kind) {
     case 'limit':
-      return isAgentId(value.agentId) && isNullableTime(value.resetsAt)
+      return (
+        isAgentId(value.agentId) &&
+        isNullableTime(value.resetsAt) &&
+        (value.continuePaused === undefined || isContinuePausedInfo(value.continuePaused)) &&
+        (value.limitResetsAt === undefined || isNullableTime(value.limitResetsAt))
+      )
     case 'unusable':
       return isAgentId(value.agentId) && isString(value.why)
     case 'tools':
@@ -413,6 +451,8 @@ function isRound(value: unknown): value is RoundRecord {
         isStringList(merge.lanes) &&
         isStringList(merge.conflicts) &&
         isNullableString(merge.error))) &&
+    (value.pathBase === undefined || isPathBases(value.pathBase)) &&
+    (value.pathsRecorded === undefined || typeof value.pathsRecorded === 'boolean') &&
     typeof value.reminded === 'boolean' &&
     typeof value.turned === 'boolean' &&
     (picks === null ||
@@ -577,9 +617,12 @@ export function taskRecordOf(value: unknown): TaskRecord | null {
         isNullableString(ending.error))) &&
     typeof value.needing === 'boolean' &&
     (value.from === null || (isRecord(value.from) && isString(value.from.sessionId))) &&
+    (value.outside === undefined || typeof value.outside === 'boolean') &&
+    (value.channel === undefined || value.channel === true) &&
     isNullableTime(value.pinnedAt) &&
     isNullableTime(value.archivedAt) &&
     typeof value.unread === 'boolean' &&
+    (value.manualUnread === undefined || value.manualUnread === true) &&
     isTime(value.createdAt) &&
     isTime(value.updatedAt) &&
     isNullableTime(value.endedAt)

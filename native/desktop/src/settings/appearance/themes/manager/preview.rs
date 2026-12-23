@@ -24,7 +24,7 @@ pub(super) fn swatch(t: Theme, entry: &Entry) -> Div {
         palette
             .get(token)
             .map(|value| rgba(*value).into())
-            .unwrap_or_else(|| paint::protected(|| base.c(token)))
+            .unwrap_or_else(|| paint::always_protected(|| base.c(token)))
     };
     let accent = color("primary-to");
     let paper = color("bg-app");
@@ -170,7 +170,7 @@ fn contrast_tooltip(t: Theme, entry: &Entry) -> String {
 
 pub(super) fn contrast(t: Theme, entry: &Entry, index: usize) -> Stateful<Div> {
     let hint = contrast_tooltip(t, entry);
-    paint::protected(|| {
+    paint::always_protected(|| {
         row()
             .id(("theme-contrast", index))
             .aria_label(t.setting("appearance.theme.lowContrast"))

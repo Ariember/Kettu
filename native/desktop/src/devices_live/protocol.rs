@@ -1,4 +1,4 @@
-//! Wire protocol types, strict request builders, response validation, and
+//! Wire protocol types, strict request builders, response/push validation, and
 //! localized error/problem copy for the local `devices` desktop service.
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -7,16 +7,29 @@ use crate::ui::Theme;
 
 pub(crate) const MAX_TEXT_INPUT_CHARS: usize = 512;
 pub(crate) const MAX_TEXT_INPUT_BYTES: usize = 4_096;
+const MAX_SCROLL_DELTA: f64 = 10_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum DeviceAction {
     List,
+    WatchList,
+    UnwatchList,
     Open,
+    Move,
     Close,
+    Shutdown,
     TakeOver,
     HandBack,
+    Appearance,
+    SetAppearance,
+    Watch,
+    Unwatch,
+    Ack,
     Capture,
+    SaveScreenshot,
+    StartRecording,
+    StopRecording,
     Input,
 }
 
@@ -24,13 +37,59 @@ impl DeviceAction {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::List => "list",
+            Self::WatchList => "watchList",
+            Self::UnwatchList => "unwatchList",
             Self::Open => "open",
+            Self::Move => "move",
             Self::Close => "close",
+            Self::Shutdown => "shutdown",
             Self::TakeOver => "takeOver",
             Self::HandBack => "handBack",
+            Self::Appearance => "appearance",
+            Self::SetAppearance => "setAppearance",
+            Self::Watch => "watch",
+            Self::Unwatch => "unwatch",
+            Self::Ack => "ack",
             Self::Capture => "capture",
+            Self::SaveScreenshot => "saveScreenshot",
+            Self::StartRecording => "startRecording",
+            Self::StopRecording => "stopRecording",
             Self::Input => "input",
         }
+    }
+
+    /// Actions that return the cached device snapshot without incrementing the host revision.
+    pub(crate) fn keeps_revision(self) -> bool {
+        matches!(
+            self,
+            Self::Appearance
+                | Self::SetAppearance
+                | Self::Watch
+                | Self::Unwatch
+                | Self::UnwatchList
+                | Self::Ack
+                | Self::SaveScreenshot
+                | Self::StartRecording
+                | Self::StopRecording
+        )
+    }
+
+    /// Actions that represent a blocking lifecycle/user mutation rather than background control
+    /// or streaming input (`Input` serializes in FIFO order on the host without blocking drags).
+    pub(crate) fn is_mutating(self) -> bool {
+        matches!(
+            self,
+            Self::Open
+                | Self::Move
+                | Self::Close
+                | Self::Shutdown
+                | Self::TakeOver
+                | Self::HandBack
+                | Self::SaveScreenshot
+                | Self::StartRecording
+                | Self::StopRecording
+                | Self::Capture
+        )
     }
 }
 
@@ -105,11 +164,45 @@ pub(crate) enum DeviceControl {
     Asks,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeviceAppearance {
+    Light,
+    Dark,
+}
+
+impl DeviceAppearance {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeviceStreamState {
+    Starting,
+    Live,
+    Stopped,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FrameFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceButton {
     Back,
     Home,
     Recents,
+    Lock,
     VolumeDown,
     VolumeUp,
     Rotate,
@@ -122,11 +215,18 @@ impl DeviceButton {
                 Self::Back,
                 Self::Home,
                 Self::Recents,
+                Self::Lock,
                 Self::VolumeDown,
                 Self::VolumeUp,
                 Self::Rotate,
             ],
-            DevicePlatform::Ios => &[Self::Home, Self::VolumeDown, Self::VolumeUp, Self::Rotate],
+            DevicePlatform::Ios => &[
+                Self::Home,
+                Self::Lock,
+                Self::VolumeDown,
+                Self::VolumeUp,
+                Self::Rotate,
+            ],
         }
     }
 
@@ -135,6 +235,7 @@ impl DeviceButton {
             Self::Back => "back",
             Self::Home => "home",
             Self::Recents => "recents",
+            Self::Lock => "lock",
             Self::VolumeDown => "volumeDown",
             Self::VolumeUp => "volumeUp",
             Self::Rotate => "rotate",
@@ -146,6 +247,7 @@ impl DeviceButton {
             Self::Back => "ArrowTurnBackwardIcon",
             Self::Home => "Home01Icon",
             Self::Recents => "DashboardSquare01Icon",
+            Self::Lock => "SquareLock02Icon",
             Self::VolumeDown => "VolumeLowIcon",
             Self::VolumeUp => "VolumeHighIcon",
             Self::Rotate => "RotateClockwiseIcon",
@@ -157,6 +259,7 @@ impl DeviceButton {
             Self::Back => t.tr("Back", "返回"),
             Self::Home => t.tr("Home", "主屏幕"),
             Self::Recents => t.tr("Recents", "多任务"),
+            Self::Lock => t.tr("Lock", "锁屏"),
             Self::VolumeDown => t.tr("Vol -", "音量减"),
             Self::VolumeUp => t.tr("Vol +", "音量加"),
             Self::Rotate => t.tr("Rotate", "旋转"),
@@ -164,10 +267,44 @@ impl DeviceButton {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TouchPhase {
+    Begin,
+    Move,
+    End,
+}
+
+impl TouchPhase {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Begin => "begin",
+            Self::Move => "move",
+            Self::End => "end",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyPhase {
+    Down,
+    Up,
+}
+
+impl KeyPhase {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Up => "up",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DeviceInputPayload {
-    Tap { x: f64, y: f64 },
+    Touch { phase: TouchPhase, x: f64, y: f64 },
+    Scroll { x: f64, y: f64, dx: f64, dy: f64 },
     Button(DeviceButton),
+    Key { phase: KeyPhase, code: &'static str },
     Text(String),
 }
 
@@ -221,29 +358,59 @@ pub(crate) fn build_list_request() -> Value {
     json!({ "action": "list" })
 }
 
-pub(crate) fn build_confirmed_request(
+pub(crate) fn build_watch_list_request() -> Value {
+    json!({ "action": "watchList" })
+}
+
+pub(crate) fn build_unwatch_list_request() -> Value {
+    json!({ "action": "unwatchList" })
+}
+
+pub(crate) fn build_device_action_request(
     action: DeviceAction,
     device_id: &str,
     revision: u64,
 ) -> Value {
-    debug_assert!(matches!(
-        action,
-        DeviceAction::Open | DeviceAction::Close | DeviceAction::TakeOver | DeviceAction::HandBack
-    ));
     json!({
         "action": action.as_str(),
         "deviceId": device_id,
         "revision": revision,
-        "confirmed": true,
     })
 }
 
-pub(crate) fn build_capture_request(device_id: &str, revision: u64) -> Value {
+pub(crate) fn build_set_appearance_request(
+    device_id: &str,
+    revision: u64,
+    appearance: DeviceAppearance,
+) -> Value {
     json!({
-        "action": "capture",
+        "action": "setAppearance",
         "deviceId": device_id,
         "revision": revision,
+        "appearance": appearance.as_str(),
     })
+}
+
+pub(crate) fn build_unwatch_request(device_id: Option<&str>) -> Value {
+    match device_id {
+        Some(id) => json!({ "action": "unwatch", "deviceId": id }),
+        None => json!({ "action": "unwatch" }),
+    }
+}
+
+pub(crate) fn build_ack_request(device_id: &str, seq: u64) -> Value {
+    json!({
+        "action": "ack",
+        "deviceId": device_id,
+        "seq": seq,
+    })
+}
+
+pub(crate) fn build_stop_recording_request(device_id: Option<&str>) -> Value {
+    match device_id {
+        Some(id) => json!({ "action": "stopRecording", "deviceId": id }),
+        None => json!({ "action": "stopRecording" }),
+    }
 }
 
 pub(crate) fn build_input_request(
@@ -252,12 +419,24 @@ pub(crate) fn build_input_request(
     input: &DeviceInputPayload,
 ) -> Option<Value> {
     let payload = match input {
-        DeviceInputPayload::Tap { x, y } => {
+        DeviceInputPayload::Touch { phase, x, y } => {
             let (cx, cy) = validate_tap(*x, *y)?;
-            json!({ "type": "tap", "x": cx, "y": cy })
+            json!({ "type": "touch", "phase": phase.as_str(), "x": cx, "y": cy })
+        }
+        DeviceInputPayload::Scroll { x, y, dx, dy } => {
+            let (cx, cy) = validate_tap(*x, *y)?;
+            if !dx.is_finite() || !dy.is_finite() {
+                return None;
+            }
+            let cdx = dx.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
+            let cdy = dy.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
+            json!({ "type": "scroll", "x": cx, "y": cy, "dx": cdx, "dy": cdy })
         }
         DeviceInputPayload::Button(button) => {
             json!({ "type": "button", "button": button.wire_name() })
+        }
+        DeviceInputPayload::Key { phase, code } => {
+            json!({ "type": "key", "phase": phase.as_str(), "code": code })
         }
         DeviceInputPayload::Text(text) => {
             let valid = validate_text_input(text).ok()?;
@@ -299,8 +478,16 @@ pub(crate) struct DeviceEntry {
     #[serde(default)]
     pub(crate) os_version: Option<String>,
     pub(crate) holder: DeviceHolder,
+    #[serde(default)]
+    pub(crate) holder_title: Option<String>,
+    #[serde(default)]
+    pub(crate) holder_status: Option<String>,
+    #[serde(default)]
+    pub(crate) booted_by_host: bool,
     pub(crate) input: bool,
     pub(crate) control: DeviceControl,
+    #[serde(default)]
+    pub(crate) agent_name: Option<String>,
     #[serde(default)]
     pub(crate) problems: Vec<String>,
 }
@@ -324,11 +511,52 @@ impl DeviceEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct DeviceScreenInfo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    #[serde(default)]
+    pub(crate) orientation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireDeviceStream {
+    pub(crate) device_id: String,
+    pub(crate) state: DeviceStreamState,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+    #[serde(default)]
+    pub(crate) screen: Option<DeviceScreenInfo>,
+    #[serde(default)]
+    pub(crate) can_record: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeviceRecording {
+    pub(crate) device_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedCapture {
+    pub(crate) kind: String,
+    pub(crate) path: String,
+    pub(crate) file_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RawDeviceFrame {
     pub(crate) device_id: String,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) png: String,
+    #[serde(alias = "png")]
+    pub(crate) data: String,
+    #[serde(default)]
+    pub(crate) format: FrameFormat,
+    #[serde(default)]
+    pub(crate) seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -341,6 +569,183 @@ pub(crate) struct DevicesResponse {
     pub(crate) devices: Vec<DeviceEntry>,
     #[serde(default)]
     pub(crate) frame: Option<RawDeviceFrame>,
+    #[serde(default)]
+    pub(crate) target_device_id: Option<String>,
+    #[serde(default)]
+    pub(crate) appearance: Option<DeviceAppearance>,
+    #[serde(default)]
+    pub(crate) stream: Option<WireDeviceStream>,
+    #[serde(default)]
+    pub(crate) recording: Option<DeviceRecording>,
+    #[serde(default)]
+    pub(crate) saved_capture: Option<SavedCapture>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DevicePushEvent {
+    Changed {
+        revision: u64,
+        environment: DeviceEnvironment,
+        devices: Vec<DeviceEntry>,
+    },
+    Opened {
+        revision: u64,
+        device_id: String,
+        environment: DeviceEnvironment,
+        devices: Vec<DeviceEntry>,
+    },
+    Stream(WireDeviceStream),
+    Screen {
+        device_id: String,
+        screen: DeviceScreenInfo,
+    },
+    Frame(RawDeviceFrame),
+    Act {
+        device_id: String,
+        at: Option<(f64, f64)>,
+    },
+    Recording(Option<DeviceRecording>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushChangedWire {
+    session: String,
+    revision: u64,
+    environment: DeviceEnvironment,
+    devices: Vec<DeviceEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushOpenedWire {
+    session: String,
+    revision: u64,
+    device_id: String,
+    environment: DeviceEnvironment,
+    devices: Vec<DeviceEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushStreamWire {
+    session: String,
+    #[serde(flatten)]
+    stream: WireDeviceStream,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushScreenWire {
+    session: String,
+    device_id: String,
+    screen: DeviceScreenInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushFrameWire {
+    session: String,
+    #[serde(flatten)]
+    frame: RawDeviceFrame,
+}
+
+#[derive(Deserialize)]
+struct PushPointWire {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushActWire {
+    session: String,
+    device_id: String,
+    #[serde(default)]
+    at: Option<PushPointWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushRecordingWire {
+    session: String,
+    #[serde(default)]
+    recording: Option<DeviceRecording>,
+}
+
+pub(crate) fn parse_device_push_event(
+    value: Value,
+    expected_session: &str,
+) -> Option<DevicePushEvent> {
+    let kind = value.get("event")?.as_str()?;
+    match kind {
+        "changed" => {
+            let wire: PushChangedWire = serde_json::from_value(value).ok()?;
+            if wire.session != expected_session || wire.revision == 0 {
+                return None;
+            }
+            Some(DevicePushEvent::Changed {
+                revision: wire.revision,
+                environment: wire.environment,
+                devices: wire.devices,
+            })
+        }
+        "opened" => {
+            let wire: PushOpenedWire = serde_json::from_value(value).ok()?;
+            if wire.session != expected_session || wire.revision == 0 || wire.device_id.is_empty() {
+                return None;
+            }
+            Some(DevicePushEvent::Opened {
+                revision: wire.revision,
+                device_id: wire.device_id,
+                environment: wire.environment,
+                devices: wire.devices,
+            })
+        }
+        "stream" => {
+            let wire: PushStreamWire = serde_json::from_value(value).ok()?;
+            if wire.session != expected_session || wire.stream.device_id.is_empty() {
+                return None;
+            }
+            Some(DevicePushEvent::Stream(wire.stream))
+        }
+        "screen" => {
+            let wire: PushScreenWire = serde_json::from_value(value).ok()?;
+            if wire.session != expected_session || wire.device_id.is_empty() {
+                return None;
+            }
+            Some(DevicePushEvent::Screen {
+                device_id: wire.device_id,
+                screen: wire.screen,
+            })
+        }
+        "frame" => {
+            let wire: PushFrameWire = serde_json::from_value(value).ok()?;
+            if wire.session != expected_session || wire.frame.device_id.is_empty() {
+                return None;
+            }
+            Some(DevicePushEvent::Frame(wire.frame))
+        }
+        "act" => {
+            let wire: PushActWire = serde_json::from_value(value).ok()?;
+            if wire.session != expected_session || wire.device_id.is_empty() {
+                return None;
+            }
+            let at = wire.at.and_then(|pt| validate_tap(pt.x, pt.y));
+            Some(DevicePushEvent::Act {
+                device_id: wire.device_id,
+                at,
+            })
+        }
+        "recording" => {
+            let wire: PushRecordingWire = serde_json::from_value(value).ok()?;
+            if wire.session != expected_session {
+                return None;
+            }
+            Some(DevicePushEvent::Recording(wire.recording))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,7 +776,8 @@ pub(crate) fn parse_devices_response(
     if resp.revision == 0 {
         return Err(ResponseError::StaleRevision);
     }
-    if let Some(min_rev) = min_revision
+    if !expected_action.keeps_revision()
+        && let Some(min_rev) = min_revision
         && resp.revision < min_rev
     {
         return Err(ResponseError::StaleRevision);
@@ -385,6 +791,43 @@ pub(crate) fn parse_devices_response(
         return Err(ResponseError::FrameDeviceMismatch);
     }
     Ok(resp)
+}
+
+pub(crate) fn holder_status_label(status: &str, t: Theme) -> &'static str {
+    match status {
+        "starting" => t.tr("Starting", "启动中"),
+        "auth_required" => t.tr("Sign in", "需登录"),
+        "ready" => t.tr("Idle", "空闲"),
+        "running" => t.tr("Running", "运行中"),
+        "awaiting_permission" => t.tr("Waiting", "等待确认"),
+        "failed" => t.tr("Failed", "出错"),
+        "closed" => t.tr("Closed", "已结束"),
+        "archived" => t.tr("Archived", "已归档"),
+        "external" => t.tr("External", "外部连接"),
+        _ => t.tr("In use", "占用中"),
+    }
+}
+
+pub(crate) fn problem_link(code: &str, t: Theme) -> Option<(&'static str, &'static str)> {
+    match code {
+        "xcode-missing" => Some((
+            t.tr("Get Xcode on the App Store", "在 App Store 获取 Xcode"),
+            "https://apps.apple.com/app/xcode/id497799835",
+        )),
+        "android-sdk-missing" => Some((
+            t.tr("Get Android Studio", "获取 Android Studio"),
+            "https://developer.android.com/studio",
+        )),
+        "developer-mode-off" => Some((
+            t.tr("Apple’s steps", "Apple 的步骤"),
+            "https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device",
+        )),
+        "usb-debugging-unauthorized" => Some((
+            t.tr("Android’s steps", "Android 的步骤"),
+            "https://developer.android.com/studio/debug/dev-options",
+        )),
+        _ => None,
+    }
 }
 
 pub(crate) fn problem_label(code: &str, t: Theme) -> &'static str {
@@ -479,8 +922,8 @@ pub(crate) fn safe_error_message(code: &str, t: Theme) -> &'static str {
             "当前会话已关闭，无法继续访问本机设备。",
         ),
         "session_busy" => t.tr(
-            "Another device request is still running. Please wait and try again.",
-            "另一项设备操作仍在执行中，请稍后再试。",
+            "Another device request is still running or the device limit was reached.",
+            "另一项设备操作正在执行，或已达到会话设备数量上限。",
         ),
         "conflict" => t.tr(
             "Device state changed before your action completed. Refresh and try again.",
@@ -499,8 +942,8 @@ pub(crate) fn safe_error_message(code: &str, t: Theme) -> &'static str {
             "继续前需要在设备上完成授权，请检查设备提示后刷新。",
         ),
         "agent_unavailable" | "unsupported_op" => t.tr(
-            "Local mobile device support is unavailable on this computer.",
-            "此电脑暂不可用本机移动设备功能。",
+            "This device action is unavailable on this computer or device.",
+            "此电脑或设备暂不支持该操作。",
         ),
         "invalid_request" | "unexpected_field" | "empty_text" | "missing_text"
         | "text_too_long" => t.tr(
@@ -508,8 +951,8 @@ pub(crate) fn safe_error_message(code: &str, t: Theme) -> &'static str {
             "设备请求校验未通过，请刷新后重试。",
         ),
         "invalid_frame" | "invalid_response" => t.tr(
-            "Received an invalid or oversized screenshot. Refresh to capture again.",
-            "收到无效或超限的截图数据，请重新获取截图。",
+            "Received an invalid or oversized frame. Reconnect to try again.",
+            "收到无效或超限的画面数据，请重新连接。",
         ),
         "disconnected" => t.tr(
             "Local host service disconnected. Reconnect and refresh.",

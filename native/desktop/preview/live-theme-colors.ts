@@ -71,12 +71,16 @@ export function builtinColors(css: string): Record<ThemeMode, Colors> {
   const light = rule(":root, [data-theme='light']")
   const roles = rule(':root, [data-theme]')
   const modes = { light, dark: new Map([...light, ...rule("[data-theme='dark']")]) }
-  const value = (mode: ThemeMode, token: string): string => {
-    const found = modes[mode].get(token) ?? roles.get(token)
-    const reference = found && /^var\(--([\w-]+)\)$/.exec(found)?.[1]
+  const resolveToken = (mode: ThemeMode, candidate: string | undefined): string | null => {
+    if (!candidate) return null
+    const reference = /^var\(--([\w-]+)\)$/.exec(candidate)?.[1]
     if (reference) return value(mode, reference)
-    if (!found || !parseColor(found)) throw new Error(`tokens.css gives --${token} no color`)
-    return found
+    return parseColor(candidate) ? candidate : null
+  }
+  const value = (mode: ThemeMode, token: string): string => {
+    const resolved = resolveToken(mode, modes[mode].get(token) ?? roles.get(token))
+    if (!resolved) throw new Error(`tokens.css gives --${token} no color`)
+    return resolved
   }
   const colors = (mode: ThemeMode) =>
     Object.fromEntries(THEME_TOKENS.map((token) => [token, value(mode, token)])) as Colors

@@ -15,6 +15,7 @@ import type { SettingsFile } from '@shared/settings'
 import type { SessionView } from '@shared/thread'
 import { isAbsolutePath, isInside } from '../../../src/agent-host/paths'
 import { writeFileAtomic } from '../../../src/host-services/json-file'
+import { isValidAttachmentId, isValidThumbDataUrl } from './live-attachments'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
@@ -22,15 +23,25 @@ export const DRAFTS_FILE_NAME = 'composer-drafts.json'
 export const MAX_ITEM_BYTES = 32 * 1024
 export const MAX_STASH_ITEMS = 50
 export const MAX_SESSION_BYTES = 128 * 1024
+export const MAX_DRAFT_QUOTES = 64
+export const MAX_DRAFT_ATTACHMENTS = 20
+const MAX_STORED_ATTACHMENT_THUMB_CHARS = 16 * 1024
 const MAX_STORE_SESSIONS = 64
 const MAX_STORE_FILE_BYTES = 2 * 1024 * 1024
 const MAX_WIRE_STASH_INPUT = 256
+const MAX_WIRE_QUOTES_INPUT = 128
 const MAX_WIRE_TEXT_BYTES = 1024 * 1024
 const MAX_U32 = 0xffff_ffff
 
 const LOAD_KEYS = new Set(['action'])
-const SAVE_KEYS = new Set(['action', 'draft', 'stash'])
+const SAVE_KEYS = new Set(['action', 'draft', 'stash', 'quotes', 'attachments', 'quotedStash'])
 const CLEAR_KEYS = new Set(['action'])
+const QUOTE_KEYS = new Set(['id', 'text', 'entryId', 'start', 'end', 'turnNumber'])
+const ATTACHMENT_KEYS = new Set(['id', 'type', 'name', 'mimeType', 'size', 'thumb', 'animated'])
+const ATTACHMENT_TYPES = new Set(['image', 'file', 'folder', 'text'])
+const QUOTED_STASH_KEYS = new Set(['text', 'quotes'])
+
+const QUOTE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 
 const EXTRA_SENSITIVE_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|Authorization\s*:\s*Bearer\s+\S+|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/
@@ -44,11 +55,40 @@ const SKIP_PRIORITY: Readonly<Record<DraftSkipReason, number>> = {
 
 export type DraftSkipReason = 'disabled' | 'sensitive' | 'command' | 'too_large'
 
+export interface WireDraftQuote {
+  id: string
+  text: string
+  entryId?: string
+  start?: number
+  end?: number
+  turnNumber?: number
+}
+
+export type WireDraftAttachmentType = 'image' | 'file' | 'folder' | 'text'
+
+export interface WireDraftAttachment {
+  id: string
+  type: WireDraftAttachmentType
+  name: string
+  mimeType?: string
+  size?: number
+  thumb?: string
+  animated?: boolean
+}
+
+export interface WireQuotedStashItem {
+  text: string
+  quotes: WireDraftQuote[]
+}
+
 export interface WireDraftsLoadResult {
   action: 'load'
   enabled: boolean
   draft: string | null
   stash: string[]
+  quotes?: WireDraftQuote[]
+  attachments?: WireDraftAttachment[]
+  quotedStash?: WireQuotedStashItem[]
 }
 
 export interface WireDraftsSaveResult {
@@ -77,6 +117,9 @@ export interface DraftsSettings {
 interface StoredSessionDraft {
   draft: string | null
   stash: string[]
+  quotes?: WireDraftQuote[]
+  attachments?: WireDraftAttachment[]
+  quotedStash?: WireQuotedStashItem[]
   updatedAt: number
 }
 
@@ -86,7 +129,16 @@ interface DraftsStoreFile {
 }
 
 type ParsedRequest =
-  { action: 'load' } | { action: 'save'; draft: string; stash: string[] } | { action: 'clearDraft' }
+  | { action: 'load' }
+  | {
+      action: 'save'
+      draft: string
+      stash: string[]
+      quotes: WireDraftQuote[]
+      attachments: WireDraftAttachment[]
+      quotedStash: WireQuotedStashItem[]
+    }
+  | { action: 'clearDraft' }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -132,6 +184,73 @@ function assertAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<st
   }
 }
 
+function parseWireQuote(raw: unknown): WireDraftQuote {
+  if (!isRecord(raw)) throw new PreviewError('invalid_request')
+  assertAllowedKeys(raw, QUOTE_KEYS)
+  if (typeof raw.id !== 'string' || !QUOTE_ID_RE.test(raw.id)) {
+    throw new PreviewError('invalid_request')
+  }
+  if (typeof raw.text !== 'string' || hasForbiddenControl(raw.text)) {
+    throw new PreviewError('invalid_request')
+  }
+  if (Buffer.byteLength(raw.text, 'utf8') > MAX_WIRE_TEXT_BYTES) {
+    throw new PreviewError('text_too_long')
+  }
+  const out: WireDraftQuote = { id: raw.id, text: raw.text }
+  if (raw.entryId !== undefined) {
+    if (
+      typeof raw.entryId !== 'string' ||
+      raw.entryId.length === 0 ||
+      raw.entryId.length > 128 ||
+      hasForbiddenControl(raw.entryId)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    out.entryId = raw.entryId
+  }
+  if (raw.start !== undefined) {
+    if (typeof raw.start !== 'number' || !Number.isSafeInteger(raw.start) || raw.start < 0) {
+      throw new PreviewError('invalid_request')
+    }
+    out.start = raw.start
+  }
+  if (raw.end !== undefined) {
+    if (typeof raw.end !== 'number' || !Number.isSafeInteger(raw.end) || raw.end < 0) {
+      throw new PreviewError('invalid_request')
+    }
+    out.end = raw.end
+  }
+  if (raw.turnNumber !== undefined) {
+    if (
+      typeof raw.turnNumber !== 'number' ||
+      !Number.isSafeInteger(raw.turnNumber) ||
+      raw.turnNumber < 1
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    out.turnNumber = raw.turnNumber
+  }
+  return out
+}
+
+function parseWireQuotedStashItem(raw: unknown): WireQuotedStashItem {
+  if (!isRecord(raw)) throw new PreviewError('invalid_request')
+  assertAllowedKeys(raw, QUOTED_STASH_KEYS)
+  if (typeof raw.text !== 'string' || hasForbiddenControl(raw.text)) {
+    throw new PreviewError('invalid_request')
+  }
+  if (Buffer.byteLength(raw.text, 'utf8') > MAX_WIRE_TEXT_BYTES) {
+    throw new PreviewError('text_too_long')
+  }
+  if (!Array.isArray(raw.quotes) || raw.quotes.length > MAX_WIRE_QUOTES_INPUT) {
+    throw new PreviewError('invalid_request')
+  }
+  return {
+    text: raw.text,
+    quotes: raw.quotes.map(parseWireQuote),
+  }
+}
+
 function parseRequest(data: unknown): ParsedRequest {
   if (!isRecord(data)) throw new PreviewError('invalid_request')
   const { action } = data
@@ -169,7 +288,85 @@ function parseRequest(data: unknown): ParsedRequest {
     }
     stash.push(item)
   }
-  return { action: 'save', draft: data.draft, stash }
+  const quotes: WireDraftQuote[] = []
+  if (data.quotes !== undefined) {
+    if (!Array.isArray(data.quotes)) throw new PreviewError('invalid_request')
+    if (data.quotes.length > MAX_WIRE_QUOTES_INPUT) throw new PreviewError('text_too_long')
+    for (const item of data.quotes) quotes.push(parseWireQuote(item))
+  }
+  const attachments: WireDraftAttachment[] = []
+  if (data.attachments !== undefined) {
+    if (!Array.isArray(data.attachments)) throw new PreviewError('invalid_request')
+    if (data.attachments.length > MAX_DRAFT_ATTACHMENTS) throw new PreviewError('text_too_long')
+    for (const item of data.attachments) attachments.push(parseWireAttachment(item))
+  }
+  const quotedStash: WireQuotedStashItem[] = []
+  if (data.quotedStash !== undefined) {
+    if (!Array.isArray(data.quotedStash)) throw new PreviewError('invalid_request')
+    if (data.quotedStash.length > MAX_WIRE_STASH_INPUT) throw new PreviewError('text_too_long')
+    for (const item of data.quotedStash) quotedStash.push(parseWireQuotedStashItem(item))
+  }
+  return { action: 'save', draft: data.draft, stash, quotes, attachments, quotedStash }
+}
+
+function parseWireAttachment(raw: unknown): WireDraftAttachment {
+  if (!isRecord(raw)) throw new PreviewError('invalid_request')
+  assertAllowedKeys(raw, ATTACHMENT_KEYS)
+  if (!isValidAttachmentId(raw.id)) throw new PreviewError('invalid_request')
+  if (typeof raw.type !== 'string' || !ATTACHMENT_TYPES.has(raw.type)) {
+    throw new PreviewError('invalid_request')
+  }
+  if (
+    typeof raw.name !== 'string' ||
+    raw.name.trim().length === 0 ||
+    raw.name.length > 255 ||
+    /[\\/]/u.test(raw.name) ||
+    hasForbiddenControl(raw.name)
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  const out: WireDraftAttachment = {
+    id: raw.id,
+    type: raw.type as WireDraftAttachmentType,
+    name: raw.name,
+  }
+  if (raw.mimeType !== undefined) {
+    if (
+      typeof raw.mimeType !== 'string' ||
+      raw.mimeType.length === 0 ||
+      raw.mimeType.length > 128 ||
+      hasForbiddenControl(raw.mimeType)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    out.mimeType = raw.mimeType
+  }
+  if (raw.size !== undefined) {
+    if (typeof raw.size !== 'number' || !Number.isSafeInteger(raw.size) || raw.size < 0) {
+      throw new PreviewError('invalid_request')
+    }
+    out.size = raw.size
+  }
+  if (raw.thumb !== undefined) {
+    if (!isValidThumbDataUrl(raw.thumb)) throw new PreviewError('invalid_request')
+    if (raw.thumb.length <= MAX_STORED_ATTACHMENT_THUMB_CHARS) {
+      out.thumb = raw.thumb
+    }
+  }
+  if (raw.animated !== undefined) {
+    if (typeof raw.animated !== 'boolean') throw new PreviewError('invalid_request')
+    if (raw.animated) out.animated = true
+  }
+  return out
+}
+
+function attachmentByteSize(item: WireDraftAttachment): number {
+  return (
+    Buffer.byteLength(item.id, 'utf8') +
+    Buffer.byteLength(item.name, 'utf8') +
+    (item.mimeType ? Buffer.byteLength(item.mimeType, 'utf8') : 0) +
+    (item.thumb ? Buffer.byteLength(item.thumb, 'utf8') : 0)
+  )
 }
 
 function isSensitiveText(text: string): boolean {
@@ -193,6 +390,21 @@ function classifyPersistableText(text: string): 'ok' | Exclude<DraftSkipReason, 
   if (isSlashCommandText(text)) return 'command'
   if (Buffer.byteLength(text, 'utf8') > MAX_ITEM_BYTES) return 'too_large'
   return 'ok'
+}
+
+/** Quotes may legitimately begin with `/` (paths, commands), so only check sensitivity and size. */
+function classifyPersistableQuoteText(text: string): 'ok' | 'sensitive' | 'too_large' {
+  if (isSensitiveText(text)) return 'sensitive'
+  if (Buffer.byteLength(text, 'utf8') > MAX_ITEM_BYTES) return 'too_large'
+  return 'ok'
+}
+
+function quoteByteSize(quote: WireDraftQuote): number {
+  return (
+    Buffer.byteLength(quote.id, 'utf8') +
+    Buffer.byteLength(quote.text, 'utf8') +
+    (quote.entryId ? Buffer.byteLength(quote.entryId, 'utf8') : 0)
+  )
 }
 
 function isEligibleOrigin(origin: SessionView['origin'] | undefined): boolean {
@@ -234,9 +446,35 @@ async function assertSafeRegularOrMissing(filePath: string, maxBytes?: number): 
   return true
 }
 
+function validateStoredQuote(raw: unknown): WireDraftQuote {
+  let quote: WireDraftQuote
+  try {
+    quote = parseWireQuote(raw)
+  } catch {
+    throw new PreviewError('request_failed')
+  }
+  if (quote.text.trim().length === 0 || classifyPersistableQuoteText(quote.text) !== 'ok') {
+    throw new PreviewError('request_failed')
+  }
+  return quote
+}
+
+function validateStoredAttachment(raw: unknown): WireDraftAttachment {
+  let item: WireDraftAttachment
+  try {
+    item = parseWireAttachment(raw)
+  } catch {
+    throw new PreviewError('request_failed')
+  }
+  if (isSensitiveText(item.name)) {
+    throw new PreviewError('request_failed')
+  }
+  return item
+}
+
 function validateStoredEntry(raw: unknown): StoredSessionDraft {
   if (!isRecord(raw)) throw new PreviewError('request_failed')
-  const { draft, stash, updatedAt } = raw
+  const { draft, stash, quotes, attachments, quotedStash, updatedAt } = raw
   if (draft !== null && typeof draft !== 'string') throw new PreviewError('request_failed')
   if (!Array.isArray(stash) || stash.length > MAX_STASH_ITEMS) {
     throw new PreviewError('request_failed')
@@ -267,7 +505,76 @@ function validateStoredEntry(raw: unknown): StoredSessionDraft {
     if (sessionBytes > MAX_SESSION_BYTES) throw new PreviewError('request_failed')
     cleanStash.push(item)
   }
-  return { draft: cleanDraft, stash: cleanStash, updatedAt }
+  const cleanQuotes: WireDraftQuote[] = []
+  if (quotes !== undefined) {
+    if (!Array.isArray(quotes) || quotes.length > MAX_DRAFT_QUOTES) {
+      throw new PreviewError('request_failed')
+    }
+    const seen = new Set<string>()
+    for (const rawQuote of quotes) {
+      const q = validateStoredQuote(rawQuote)
+      if (seen.has(q.id)) throw new PreviewError('request_failed')
+      seen.add(q.id)
+      sessionBytes += quoteByteSize(q)
+      if (sessionBytes > MAX_SESSION_BYTES) throw new PreviewError('request_failed')
+      cleanQuotes.push(q)
+    }
+  }
+  const cleanAttachments: WireDraftAttachment[] = []
+  if (attachments !== undefined) {
+    if (!Array.isArray(attachments) || attachments.length > MAX_DRAFT_ATTACHMENTS) {
+      throw new PreviewError('request_failed')
+    }
+    const seen = new Set<string>()
+    for (const rawAtt of attachments) {
+      const item = validateStoredAttachment(rawAtt)
+      if (seen.has(item.id)) throw new PreviewError('request_failed')
+      seen.add(item.id)
+      sessionBytes += attachmentByteSize(item)
+      if (sessionBytes > MAX_SESSION_BYTES) throw new PreviewError('request_failed')
+      cleanAttachments.push(item)
+    }
+  }
+  const cleanQuotedStash: WireQuotedStashItem[] = []
+  if (quotedStash !== undefined) {
+    if (!Array.isArray(quotedStash) || cleanStash.length + quotedStash.length > MAX_STASH_ITEMS) {
+      throw new PreviewError('request_failed')
+    }
+    for (const rawItem of quotedStash) {
+      let parsed: WireQuotedStashItem
+      try {
+        parsed = parseWireQuotedStashItem(rawItem)
+      } catch {
+        throw new PreviewError('request_failed')
+      }
+      if (parsed.quotes.length === 0 || parsed.quotes.length > MAX_DRAFT_QUOTES) {
+        throw new PreviewError('request_failed')
+      }
+      if (parsed.text.trim().length > 0 && classifyPersistableText(parsed.text) !== 'ok') {
+        throw new PreviewError('request_failed')
+      }
+      sessionBytes += Buffer.byteLength(parsed.text, 'utf8')
+      const seen = new Set<string>()
+      const validatedQuotes: WireDraftQuote[] = []
+      for (const rawQuote of parsed.quotes) {
+        const q = validateStoredQuote(rawQuote)
+        if (seen.has(q.id)) throw new PreviewError('request_failed')
+        seen.add(q.id)
+        sessionBytes += quoteByteSize(q)
+        if (sessionBytes > MAX_SESSION_BYTES) throw new PreviewError('request_failed')
+        validatedQuotes.push(q)
+      }
+      cleanQuotedStash.push({ text: parsed.text, quotes: validatedQuotes })
+    }
+  }
+  return {
+    draft: cleanDraft,
+    stash: cleanStash,
+    ...(cleanQuotes.length > 0 ? { quotes: cleanQuotes } : {}),
+    ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
+    ...(cleanQuotedStash.length > 0 ? { quotedStash: cleanQuotedStash } : {}),
+    updatedAt,
+  }
 }
 
 function parseStoreFile(raw: unknown): DraftsStoreFile {
@@ -490,11 +797,22 @@ export class DraftsService {
           return { action: 'load', enabled: false, draft: null, stash: [] }
         }
         const entry = store.sessions[sessionId]
+        const quotes = entry?.quotes ? entry.quotes.map((q) => ({ ...q })) : []
+        const attachments = entry?.attachments ? entry.attachments.map((a) => ({ ...a })) : []
+        const quotedStash = entry?.quotedStash
+          ? entry.quotedStash.map((item) => ({
+              text: item.text,
+              quotes: item.quotes.map((q) => ({ ...q })),
+            }))
+          : []
         return {
           action: 'load',
           enabled: true,
           draft: entry?.draft ?? null,
           stash: entry ? [...entry.stash] : [],
+          ...(quotes.length > 0 ? { quotes } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(quotedStash.length > 0 ? { quotedStash } : {}),
         }
       }
 
@@ -505,15 +823,22 @@ export class DraftsService {
           return { action: 'clearDraft', cleared: false }
         }
         const existing = store.sessions[sessionId]
-        if (!existing || existing.draft === null) {
+        const hasActiveDraft =
+          existing !== undefined &&
+          (existing.draft !== null ||
+            (existing.quotes?.length ?? 0) > 0 ||
+            (existing.attachments?.length ?? 0) > 0)
+        if (!existing || !hasActiveDraft) {
           return { action: 'clearDraft', cleared: false }
         }
-        if (existing.stash.length === 0) {
+        const keptQuotedStash = existing.quotedStash ?? []
+        if (existing.stash.length === 0 && keptQuotedStash.length === 0) {
           delete store.sessions[sessionId]
         } else {
           store.sessions[sessionId] = {
             draft: null,
             stash: existing.stash,
+            ...(keptQuotedStash.length > 0 ? { quotedStash: keptQuotedStash } : {}),
             updatedAt: Date.now(),
           }
         }
@@ -537,6 +862,58 @@ export class DraftsService {
         }
       }
 
+      const nextQuotes: WireDraftQuote[] = []
+      const seenQuoteIds = new Set<string>()
+      for (const quote of request.quotes) {
+        if (quote.text.trim().length === 0 || seenQuoteIds.has(quote.id)) continue
+        if (nextQuotes.length >= MAX_DRAFT_QUOTES) {
+          skipped = pickSkipReason(skipped, 'too_large')
+          break
+        }
+        const verdict = classifyPersistableQuoteText(quote.text)
+        if (verdict !== 'ok') {
+          skipped = pickSkipReason(skipped, verdict)
+          continue
+        }
+        const bytes = quoteByteSize(quote)
+        if (sessionBytes + bytes > MAX_SESSION_BYTES) {
+          skipped = pickSkipReason(skipped, 'too_large')
+          continue
+        }
+        seenQuoteIds.add(quote.id)
+        nextQuotes.push(quote)
+        sessionBytes += bytes
+      }
+
+      const nextAttachments: WireDraftAttachment[] = []
+      const seenAttachmentIds = new Set<string>()
+      for (const item of request.attachments) {
+        if (seenAttachmentIds.has(item.id)) continue
+        if (nextAttachments.length >= MAX_DRAFT_ATTACHMENTS) {
+          skipped = pickSkipReason(skipped, 'too_large')
+          break
+        }
+        if (isSensitiveText(item.name)) {
+          skipped = pickSkipReason(skipped, 'sensitive')
+          continue
+        }
+        let candidate = item
+        let bytes = attachmentByteSize(candidate)
+        if (candidate.thumb && sessionBytes + bytes > MAX_SESSION_BYTES) {
+          const { thumb: _omitted, ...withoutThumb } = candidate
+          void _omitted
+          candidate = withoutThumb
+          bytes = attachmentByteSize(candidate)
+        }
+        if (sessionBytes + bytes > MAX_SESSION_BYTES) {
+          skipped = pickSkipReason(skipped, 'too_large')
+          continue
+        }
+        seenAttachmentIds.add(candidate.id)
+        nextAttachments.push(candidate)
+        sessionBytes += bytes
+      }
+
       const nextStash: string[] = []
       for (const item of request.stash) {
         if (item.trim().length === 0) continue
@@ -558,18 +935,70 @@ export class DraftsService {
         sessionBytes += itemBytes
       }
 
+      const nextQuotedStash: WireQuotedStashItem[] = []
+      for (const entry of request.quotedStash) {
+        if (entry.quotes.length === 0) continue
+        if (nextStash.length + nextQuotedStash.length >= MAX_STASH_ITEMS) {
+          skipped = pickSkipReason(skipped, 'too_large')
+          break
+        }
+        let entrySkip: DraftSkipReason | undefined
+        if (entry.text.trim().length > 0) {
+          const textVerdict = classifyPersistableText(entry.text)
+          if (textVerdict !== 'ok') entrySkip = pickSkipReason(entrySkip, textVerdict)
+        }
+        const cleanEntryQuotes: WireDraftQuote[] = []
+        const entrySeen = new Set<string>()
+        let entryBytes = Buffer.byteLength(entry.text, 'utf8')
+        for (const q of entry.quotes) {
+          if (q.text.trim().length === 0 || entrySeen.has(q.id)) continue
+          if (cleanEntryQuotes.length >= MAX_DRAFT_QUOTES) {
+            entrySkip = pickSkipReason(entrySkip, 'too_large')
+            break
+          }
+          const qVerdict = classifyPersistableQuoteText(q.text)
+          if (qVerdict !== 'ok') {
+            entrySkip = pickSkipReason(entrySkip, qVerdict)
+            continue
+          }
+          entrySeen.add(q.id)
+          cleanEntryQuotes.push(q)
+          entryBytes += quoteByteSize(q)
+        }
+        if (entrySkip !== undefined) {
+          skipped = pickSkipReason(skipped, entrySkip)
+          continue
+        }
+        if (cleanEntryQuotes.length === 0) continue
+        if (sessionBytes + entryBytes > MAX_SESSION_BYTES) {
+          skipped = pickSkipReason(skipped, 'too_large')
+          continue
+        }
+        nextQuotedStash.push({ text: entry.text, quotes: cleanEntryQuotes })
+        sessionBytes += entryBytes
+      }
+
       const store = await readStore(profile)
       this.assertStable(rowId, sessionId)
       if (!this.restoreEnabled()) {
         return { action: 'save', saved: false, skipped: 'disabled' }
       }
 
-      if (nextDraft === null && nextStash.length === 0) {
+      if (
+        nextDraft === null &&
+        nextQuotes.length === 0 &&
+        nextAttachments.length === 0 &&
+        nextStash.length === 0 &&
+        nextQuotedStash.length === 0
+      ) {
         delete store.sessions[sessionId]
       } else {
         store.sessions[sessionId] = {
           draft: nextDraft,
           stash: nextStash,
+          ...(nextQuotes.length > 0 ? { quotes: nextQuotes } : {}),
+          ...(nextAttachments.length > 0 ? { attachments: nextAttachments } : {}),
+          ...(nextQuotedStash.length > 0 ? { quotedStash: nextQuotedStash } : {}),
           updatedAt: Date.now(),
         }
         pruneStore(store, sessionId)

@@ -610,6 +610,19 @@ describe('withinResolvedScope / resolvedScopeAnswer filesystem identity enforcem
     expect(
       withinResolvedScope(
         { level: 'commands', web: true },
+        f.project,
+        {
+          toolKind: 'edit',
+          locations: [
+            `${f.project}${path.sep}src${path.sep}app.ts${path.sep}..${path.sep}other.ts`,
+          ],
+        },
+        platform,
+      ),
+    ).toBe(false)
+    expect(
+      withinResolvedScope(
+        { level: 'commands', web: true },
         path.join(f.root, 'does-not-exist'),
         { toolKind: 'edit', locations: [path.join(f.root, 'does-not-exist', 'a.ts')] },
         platform,

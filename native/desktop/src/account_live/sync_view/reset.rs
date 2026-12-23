@@ -4,11 +4,7 @@ use crate::settings::controls::danger_btn;
 impl Workbench {
     pub(in crate::account_live) fn reset_vault_visible(&self) -> bool {
         self.live_sync_context().eligible_for_actions()
-            && self
-                .live_account
-                .sync
-                .snapshot()
-                .is_some_and(|s| s.has_key && s.preferences.is_some_and(|p| p.enabled))
+            && self.live_account.sync.snapshot().is_some_and(|s| s.has_key)
     }
 
     pub(super) fn reset_vault_group(&self, page: Div, cx: &mut Context<Self>) -> Div {

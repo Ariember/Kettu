@@ -3,9 +3,15 @@
 //! consume the matching draft.
 use crate::{Workbench, host::Request, ui::Theme};
 use gpui::{Context, Window};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_TEXT_UNITS: usize = 16_000;
+pub(crate) const SIDE_IMAGE_LIMIT: usize = 10;
+pub(crate) const MAX_SIDE_IMAGE_BYTES: usize = 3_932_160;
+pub(crate) const MAX_SIDE_ASK_WIRE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_SIDE_IMAGE_BASE64: usize = (MAX_SIDE_IMAGE_BYTES * 4).div_ceil(3) + 4;
+const MAX_SIDE_IMAGE_NAME: usize = 256;
+const MAX_SIDE_THUMB_CHARS: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,15 +33,139 @@ pub(crate) enum Status {
     Failed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct SideImage {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    pub size: u64,
+    #[serde(default)]
+    pub thumb: Option<String>,
+    pub blob: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct Steer {
+    pub id: String,
+    pub question: String,
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub images: Vec<SideImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SideImageInput {
+    pub mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+}
+
+impl SideImageInput {
+    pub(crate) fn from_stored(img: &SideImage) -> Self {
+        Self {
+            mime_type: img.mime_type.clone(),
+            data: None,
+            blob: Some(img.blob.clone()),
+            name: (!img.name.trim().is_empty()).then(|| img.name.clone()),
+            thumb: img.thumb.clone(),
+        }
+    }
+
+    pub(crate) fn wire_bytes(&self) -> usize {
+        self.data.as_ref().map_or(0, String::len)
+            + self.thumb.as_ref().map_or(0, String::len)
+            + self.name.as_ref().map_or(0, String::len)
+            + 128
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        if !matches!(
+            self.mime_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return false;
+        }
+        if let Some(name) = &self.name
+            && (name.len() > MAX_SIDE_IMAGE_NAME || name.chars().any(char::is_control))
+        {
+            return false;
+        }
+        if let Some(thumb) = &self.thumb {
+            if thumb.len() > MAX_SIDE_THUMB_CHARS {
+                return false;
+            }
+            let Some((prefix, body)) = thumb.split_once(";base64,") else {
+                return false;
+            };
+            if !matches!(
+                prefix,
+                "data:image/png" | "data:image/jpeg" | "data:image/webp"
+            ) || body.is_empty()
+                || !body
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            {
+                return false;
+            }
+        }
+        match (&self.data, &self.blob) {
+            (Some(data), None) => {
+                if data.is_empty()
+                    || data.len() > MAX_SIDE_IMAGE_BASE64
+                    || !data
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                {
+                    return false;
+                }
+                let pad = if data.ends_with("==") {
+                    2
+                } else if data.ends_with('=') {
+                    1
+                } else {
+                    0
+                };
+                let decoded = (data.len() * 3 / 4).saturating_sub(pad);
+                decoded > 0 && decoded <= MAX_SIDE_IMAGE_BYTES
+            }
+            (None, Some(blob)) => {
+                blob.len() == 64
+                    && blob
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Entry {
     pub id: String,
     pub question: String,
     pub quote: Option<String>,
+    #[serde(default)]
+    pub images: Vec<SideImage>,
     #[serde(default, rename = "agentId")]
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: Option<bool>,
     pub status: Status,
     pub answer: String,
+    #[serde(default)]
+    pub steers: Vec<Steer>,
     #[serde(rename = "elapsedMs")]
     pub elapsed_ms: Option<u64>,
     #[serde(default, rename = "sawFork")]
@@ -47,8 +177,16 @@ pub(crate) struct Queued {
     pub id: String,
     pub question: String,
     pub quote: Option<String>,
+    #[serde(default)]
+    pub images: Vec<SideImage>,
     #[serde(default, rename = "agentId")]
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: Option<bool>,
 }
 
 #[derive(Clone, Default, Debug, Deserialize)]
@@ -68,7 +206,12 @@ pub(crate) enum Command {
     Ask {
         question: String,
         quote: Option<String>,
+        images: Vec<SideImageInput>,
         agent: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        fast: Option<bool>,
+        mode: Option<String>,
     },
     Stop,
     Clear {
@@ -85,12 +228,22 @@ impl Command {
             Self::Ask {
                 question,
                 quote,
+                images,
                 agent,
+                model,
+                effort,
+                fast,
+                mode,
             } => Request::SideAsk {
                 token,
                 question: question.clone(),
                 quote: quote.clone(),
+                images: images.clone(),
                 agent: agent.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                fast: *fast,
+                mode: mode.clone(),
             },
             Self::Stop => Request::SideStop { token },
             Self::Clear { undo } => Request::SideClear { token, undo: *undo },
@@ -141,6 +294,9 @@ enum Blocked {
     InFlight,
     Empty,
     TooLong,
+    TooManyImages,
+    InvalidImage,
+    TooLarge,
     Changed,
 }
 
@@ -160,6 +316,18 @@ impl Blocked {
                 "The question and quote can each contain up to 16,000 UTF-16 units.",
                 "侧聊问题和引用分别最多为 16,000 个 UTF-16 代码单元。",
             ),
+            Self::TooManyImages => t.tr(
+                "At most 10 images can be attached to one side question.",
+                "单条侧聊问题最多附加 10 张图片。",
+            ),
+            Self::InvalidImage => t.tr(
+                "One of the attached images is invalid. Remove it and try again.",
+                "附加的图片格式或数据无效，请移除后重试。",
+            ),
+            Self::TooLarge => t.tr(
+                "The attached images exceed the side-chat size limit.",
+                "附加图片总大小超出侧聊限制。",
+            ),
             Self::Changed => t.tr(
                 "The side conversation has changed. Check it before trying again.",
                 "侧聊内容已变化，请检查后重试。",
@@ -175,6 +343,18 @@ fn valid_agent_id(value: &str) -> bool {
         && !value
             .chars()
             .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn valid_override_value(value: &str, max_len: usize) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.len() == value.len()
+        && value.len() <= max_len
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_side_mode(value: &str) -> bool {
+    matches!(value, "queue" | "steer")
 }
 
 impl State {
@@ -204,8 +384,9 @@ impl State {
     pub(crate) fn has_pending_draft(&self) -> bool {
         matches!(
             self.pending.as_ref().map(|pending| &pending.command),
-            Some(Command::Ask { question, quote, .. })
+            Some(Command::Ask { question, quote, images, .. })
                 if !question.trim().is_empty()
+                    || !images.is_empty()
                     || quote.as_deref().is_some_and(|q| !q.trim().is_empty())
         )
     }
@@ -272,12 +453,33 @@ impl State {
             Command::Ask {
                 question,
                 quote,
+                images,
                 agent,
+                model,
+                effort,
+                fast: _,
+                mode,
             } => {
                 if agent.as_deref().is_some_and(|id| !valid_agent_id(id)) {
                     return Err(Blocked::Unavailable);
                 }
-                if question.trim().is_empty() {
+                if model
+                    .as_deref()
+                    .is_some_and(|value| !valid_override_value(value, 256))
+                    || effort
+                        .as_deref()
+                        .is_some_and(|value| !valid_override_value(value, 64))
+                    || mode.as_deref().is_some_and(|value| !valid_side_mode(value))
+                {
+                    return Err(Blocked::Unavailable);
+                }
+                if images.len() > SIDE_IMAGE_LIMIT {
+                    return Err(Blocked::TooManyImages);
+                }
+                if images.iter().any(|img| !img.is_valid()) {
+                    return Err(Blocked::InvalidImage);
+                }
+                if question.trim().is_empty() && images.is_empty() {
                     return Err(Blocked::Empty);
                 }
                 if question.encode_utf16().count() > MAX_TEXT_UNITS
@@ -286,6 +488,12 @@ impl State {
                         .is_some_and(|value| value.encode_utf16().count() > MAX_TEXT_UNITS)
                 {
                     return Err(Blocked::TooLong);
+                }
+                let wire_bytes = question.len()
+                    + quote.as_deref().map_or(0, str::len)
+                    + images.iter().map(SideImageInput::wire_bytes).sum::<usize>();
+                if wire_bytes > MAX_SIDE_ASK_WIRE_BYTES {
+                    return Err(Blocked::TooLarge);
                 }
             }
             Command::Stop
@@ -361,7 +569,13 @@ impl Workbench {
         origin: AskOrigin,
         cx: &mut Context<Self>,
     ) -> bool {
-        if id != self.active || self.host.is_none() || self.sessions[id].messages.is_empty() {
+        let live_session_ready = self.live.is_some()
+            && self.sessions[id].live.current()
+            && !self.sessions[id].is_draft();
+        if id != self.active
+            || self.host.is_none()
+            || (!live_session_ready && self.sessions[id].messages.is_empty())
+        {
             self.notice(Blocked::Unavailable.label(self.theme), cx);
             return false;
         }
@@ -444,7 +658,12 @@ mod tests {
         Command::Ask {
             question: text.to_owned(),
             quote: Some("passage".into()),
+            images: Vec::new(),
             agent: None,
+            model: None,
+            effort: None,
+            fast: None,
+            mode: None,
         }
     }
 
@@ -453,7 +672,12 @@ mod tests {
             id: "side-4".into(),
             question: "Why?".into(),
             answer: "answer".into(),
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
+            steers: Vec::new(),
             elapsed_ms: Some(124),
             saw_fork: true,
             status,
@@ -530,7 +754,12 @@ mod tests {
         let long_quote = Command::Ask {
             question: "a".into(),
             quote: Some(format!("{max}x")),
+            images: Vec::new(),
             agent: None,
+            model: None,
+            effort: None,
+            fast: None,
+            mode: None,
         };
         assert!(matches!(state.begin(long_quote), Err(Blocked::TooLong)));
         assert!(!state.pending());
@@ -545,7 +774,11 @@ mod tests {
             id: "keep".into(),
             question: "Who?".into(),
             quote: None,
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         });
         assert!(matches!(
             state.begin(Command::Unqueue {
@@ -599,7 +832,12 @@ mod tests {
             state.begin(Command::Ask {
                 question: "Explain".into(),
                 quote: None,
+                images: Vec::new(),
                 agent: Some("fake-agent".into()),
+                model: None,
+                effort: None,
+                fast: None,
+                mode: None,
             }),
             Err(Blocked::Unavailable)
         ));
@@ -607,7 +845,12 @@ mod tests {
             state.begin(Command::Ask {
                 question: "Explain".into(),
                 quote: None,
+                images: Vec::new(),
                 agent: Some("claude\n".into()),
+                model: None,
+                effort: None,
+                fast: None,
+                mode: None,
             }),
             Err(Blocked::Unavailable)
         ));
@@ -615,7 +858,12 @@ mod tests {
             .begin(Command::Ask {
                 question: "Explain".into(),
                 quote: None,
+                images: Vec::new(),
                 agent: Some("claude-code".into()),
+                model: Some("claude-sonnet-4-6".into()),
+                effort: Some("high".into()),
+                fast: Some(true),
+                mode: Some("steer".into()),
             })
             .unwrap();
         assert!(matches!(
@@ -623,10 +871,30 @@ mod tests {
             Request::SideAsk {
                 token: 1,
                 agent: Some(ref agent),
+                model: Some(ref model),
+                effort: Some(ref effort),
+                fast: Some(true),
+                mode: Some(ref mode),
                 ..
             } if agent == "claude-code"
+                && model == "claude-sonnet-4-6"
+                && effort == "high"
+                && mode == "steer"
         ));
         state.finish(1, true);
+        assert!(matches!(
+            state.begin(Command::Ask {
+                question: "Bad mode".into(),
+                quote: None,
+                images: Vec::new(),
+                agent: Some("claude-code".into()),
+                model: None,
+                effort: None,
+                fast: None,
+                mode: Some("invalid".into()),
+            }),
+            Err(Blocked::Unavailable)
+        ));
         state.chat.answer_agent = Some("claude-code".into());
         state.chat.can_steer = true;
         state.disconnected();
@@ -641,7 +909,11 @@ mod tests {
             id: "q-detach".into(),
             question: "Edit before switch".into(),
             quote: None,
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         });
         state
             .begin(Command::Unqueue {
@@ -664,7 +936,11 @@ mod tests {
             id: "q-disc".into(),
             question: "Edit before disconnect".into(),
             quote: Some("quoted".into()),
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         });
         state
             .begin(Command::Unqueue {
@@ -734,5 +1010,95 @@ mod tests {
         state.detached();
         assert!(!state.pending());
         assert_eq!(state.finish_with_origin(3, true), None);
+    }
+
+    #[test]
+    fn image_only_and_blob_asks_validate_count_format_and_payload_budget() {
+        let mut state = available();
+        let valid_data = SideImageInput {
+            mime_type: "image/png".into(),
+            data: Some("AAAA".into()),
+            blob: None,
+            name: Some("bug.png".into()),
+            thumb: Some("data:image/png;base64,AAAA".into()),
+        };
+        let req = state
+            .begin(Command::Ask {
+                question: String::new(),
+                quote: None,
+                images: vec![valid_data.clone()],
+                agent: None,
+                model: None,
+                effort: None,
+                fast: None,
+                mode: None,
+            })
+            .unwrap();
+        assert!(matches!(req, Request::SideAsk { token: 1, ref images, .. } if images.len() == 1));
+        assert!(state.has_pending_draft());
+        state.finish(1, true);
+
+        // Over limit rejected.
+        let over = vec![valid_data.clone(); SIDE_IMAGE_LIMIT + 1];
+        assert!(matches!(
+            state.begin(Command::Ask {
+                question: String::new(),
+                quote: None,
+                images: over,
+                agent: None,
+                model: None,
+                effort: None,
+                fast: None,
+                mode: None,
+            }),
+            Err(Blocked::TooManyImages)
+        ));
+
+        // Invalid MIME or dual data+blob rejected.
+        let bad_img = SideImageInput {
+            mime_type: "image/svg+xml".into(),
+            data: Some("AAAA".into()),
+            blob: None,
+            name: None,
+            thumb: None,
+        };
+        assert!(matches!(
+            state.begin(Command::Ask {
+                question: "hi".into(),
+                quote: None,
+                images: vec![bad_img],
+                agent: None,
+                model: None,
+                effort: None,
+                fast: None,
+                mode: None,
+            }),
+            Err(Blocked::InvalidImage)
+        ));
+
+        // Stored blob reference accepted.
+        let stored = SideImage {
+            id: "i1".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size: 120,
+            thumb: Some("data:image/png;base64,AAAA".into()),
+            blob: "f".repeat(64),
+        };
+        let blob_req = state
+            .begin(Command::Ask {
+                question: String::new(),
+                quote: None,
+                images: vec![SideImageInput::from_stored(&stored)],
+                agent: None,
+                model: None,
+                effort: None,
+                fast: None,
+                mode: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(blob_req, Request::SideAsk { token: 2, ref images, .. } if images[0].blob.is_some())
+        );
     }
 }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -57,6 +58,8 @@ async function setup(fetchImpl: typeof fetch) {
     token: () => 'access-token',
     showing: () => false,
     foreground: () => false,
+    tell: () => {},
+    storeKey: crypto.randomBytes(32),
     log: () => {},
     fetch: fetchImpl,
     mergeMs: 5,

@@ -65,6 +65,9 @@ export async function verifyLiveProviders(ProvidersService) {
   let failDiscover = false
   let failImport = false
   let failProbe = false
+  let failBalance = false
+  let failConfirmKey = false
+  let unsupportedRefreshBalances = false
   let failClearKey = false
   let failSetKey = false
   let failCreate = false
@@ -343,6 +346,111 @@ export async function verifyLiveProviders(ProvidersService) {
           if (malformedProviders) return { bad: true }
           return structuredClone(providersStore)
         }
+        if (method === 'providers.get') {
+          const target = providersStore.find((p) => p.id === params.providerId)
+          return target ? structuredClone(target) : null
+        }
+        if (method === 'providers.refreshBalance') {
+          if (failBalance) throw new Error(SECRET_ERROR_TEXT)
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          target.balance = {
+            total: 88.125,
+            currency: 'USD',
+            scope: 'account',
+            fetchedAt: 1_700_000_009_000,
+            error: null,
+          }
+          return structuredClone(target.balance)
+        }
+        if (method === 'providers.refreshBalances') {
+          if (unsupportedRefreshBalances) {
+            throw new Error('Unknown method: providers.refreshBalances')
+          }
+          const ids = params?.providerIds ?? providersStore.map((p) => p.id)
+          for (const id of ids) {
+            const target = providersStore.find((p) => p.id === id)
+            if (target && !target.isLocal && target.balanceSpec) {
+              target.balance = {
+                total: 91.5,
+                currency: 'USD',
+                scope: 'account',
+                fetchedAt: 1_700_000_010_000,
+                error: null,
+              }
+            }
+          }
+          return undefined
+        }
+        if (method === 'providers.confirmKey') {
+          if (failConfirmKey) throw new Error(SECRET_ERROR_TEXT)
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          target.key = { ...target.key, unconfirmed: false }
+          target.updatedAt += 1
+          return structuredClone(target)
+        }
+        if (method === 'providers.discover') {
+          if (failDiscover) throw new Error(SECRET_ERROR_TEXT)
+          if (params?.agentId) {
+            return structuredClone(discoveredByAgent[params.agentId] ?? [])
+          }
+          return structuredClone(Object.values(discoveredByAgent).flat())
+        }
+        if (method === 'providers.import') {
+          if (failImport) throw new Error(SECRET_ERROR_TEXT)
+          const list = discoveredByAgent[params.agentId] ?? []
+          const entry = list.find((item) => item.id === params.discoveredId)
+          if (!entry) throw new Error('Not found')
+          let imported =
+            entry.matchedProviderId && providersStore.find((p) => p.id === entry.matchedProviderId)
+          if (!imported) {
+            imported = {
+              id: 'imported-zhipu',
+              name: params.name,
+              icon: 'zhipu',
+              kind: 'preset',
+              presetId: 'zhipu',
+              followPresetUpdates: true,
+              isLocal: entry.isLocal,
+              endpoints: { [entry.protocol]: entry.baseUrl },
+              authKind: entry.authKind,
+              headers: { [SECRET_HEADER_NAME]: SECRET_HEADER_VALUE },
+              key: { set: entry.keyFound, last4: entry.keyFound ? SECRET_LAST4 : null },
+              currency: null,
+              balanceSpec: null,
+              balance: null,
+              budget: null,
+              status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+              models: entry.model
+                ? [
+                    {
+                      id: entry.model,
+                      contextWindow: 128_000,
+                      price: null,
+                      enabled: true,
+                      source: 'custom',
+                    },
+                  ]
+                : [],
+              createdAt: 100,
+              updatedAt: 100,
+            }
+            providersStore.push(imported)
+          }
+          if (params.bindAgent !== false) {
+            const cfg = agentConfigs[params.agentId] ?? { bindings: [], officialDisabled: false }
+            if (!cfg.bindings.some((b) => b.providerId === imported.id)) {
+              cfg.bindings.push({ providerId: imported.id, convert: true })
+            }
+            agentConfigs[params.agentId] = cfg
+          }
+          discoveredByAgent[params.agentId] = list.filter((item) => item.id !== params.discoveredId)
+          return {
+            provider: structuredClone(imported),
+            agentId: params.agentId,
+          }
+        }
         if (method === 'agentProviders.listAll') {
           return structuredClone(agentConfigs)
         }
@@ -398,11 +506,28 @@ export async function verifyLiveProviders(ProvidersService) {
           const prev = agentConfigs[params.agentId] ?? { bindings: [] }
           agentConfigs[params.agentId] = {
             ...prev,
-            bindings: prev.bindings.map((b) =>
-              b.providerId === params.binding.providerId
-                ? { ...b, convert: params.binding.convert }
-                : b,
-            ),
+            bindings: prev.bindings.map((b) => {
+              if (b.providerId !== params.binding.providerId) return b
+              const next = { ...b }
+              if (params.binding.mainModel !== undefined) next.mainModel = params.binding.mainModel
+              if (params.binding.fastModel !== undefined) {
+                if (params.binding.fastModel === null) delete next.fastModel
+                else next.fastModel = params.binding.fastModel
+              }
+              if (params.binding.subagentModel !== undefined) {
+                if (params.binding.subagentModel === null) delete next.subagentModel
+                else next.subagentModel = params.binding.subagentModel
+              }
+              if (params.binding.contextWindow !== undefined) {
+                if (params.binding.contextWindow === null) delete next.contextWindow
+                else next.contextWindow = params.binding.contextWindow
+              }
+              if (params.binding.convert !== undefined) next.convert = params.binding.convert
+              if (params.binding.terminal !== undefined) {
+                next.terminal = { enabled: params.binding.terminal.enabled }
+              }
+              return next
+            }),
           }
           return structuredClone(agentConfigs[params.agentId])
         }
@@ -416,7 +541,7 @@ export async function verifyLiveProviders(ProvidersService) {
           const entry = list.find((item) => item.id === params.discoveredId)
           if (!entry) throw new Error('Not found')
           const imported = {
-            id: 'imported-zhipu',
+            id: `imported-${params.agentId}-${providersStore.length + 1}`,
             name: params.name,
             icon: 'zhipu',
             kind: 'preset',
@@ -447,6 +572,12 @@ export async function verifyLiveProviders(ProvidersService) {
             updatedAt: 100,
           }
           providersStore.push(imported)
+          if (params.bindAgent !== false) {
+            const cfg = (agentConfigs[params.agentId] ??= { bindings: [] })
+            if (!cfg.bindings.some((b) => b.providerId === imported.id)) {
+              cfg.bindings.push({ providerId: imported.id, convert: true })
+            }
+          }
           discoveredByAgent[params.agentId] = list.filter((item) => item.id !== params.discoveredId)
           return {
             provider: structuredClone(imported),
@@ -588,6 +719,15 @@ export async function verifyLiveProviders(ProvidersService) {
           if (!target) throw new Error('Not found')
           const patch = params.patch ?? {}
           if (patch.name !== undefined) target.name = patch.name
+          if (patch.disabled !== undefined) target.disabled = patch.disabled
+          if (patch.turnedOn !== undefined) target.turnedOn = patch.turnedOn
+          if (patch.followPresetUpdates !== undefined) {
+            target.followPresetUpdates = patch.followPresetUpdates
+          }
+          if (patch.newModels !== undefined) {
+            target.newModels = patch.newModels
+          }
+          if (patch.routeId !== undefined) target.routeId = patch.routeId
           if (patch.authKind !== undefined) target.authKind = patch.authKind
           if (patch.headers !== undefined) target.headers = structuredClone(patch.headers)
           if (patch.balanceSpec !== undefined) {
@@ -665,7 +805,9 @@ export async function verifyLiveProviders(ProvidersService) {
   assert.equal(calls.length, 0)
   assert.equal(emitted.length, 0)
 
-  // 1. Strict input validation: reject unknown actions, extra fields, missing confirmation, unsupported agents.
+  // 1. Strict input validation: reject unknown actions, extra fields, unsupported agents,
+  // explicit confirmed:false, and missing confirmation ONLY on upstream-confirmed actions
+  // (removeProvider, importDiscovered, confirmKey).
   for (const invalid of [
     null,
     [],
@@ -673,16 +815,32 @@ export async function verifyLiveProviders(ProvidersService) {
     { action: 'providers.setKey' },
     { action: 'create', name: 'x' },
     { action: 'list', extra: true },
-    { action: 'bind', agentId: 'codex', providerId: 'local-ollama' },
+    { action: 'getProvider', providerId: 'INVALID!' },
+    { action: 'refreshBalance', providerId: 'INVALID!' },
+    { action: 'refreshBalances', providerIds: [] },
+    { action: 'refreshBalances', providerIds: ['INVALID!'] },
+    {
+      action: 'confirmKey',
+      providerId: 'anthropic-relay',
+      expectedHosts: { anthropic: 'api.relay.example:8443' },
+    },
+    {
+      action: 'confirmKey',
+      providerId: 'anthropic-relay',
+      expectedHosts: { anthropic: 'api.relay.example:8443' },
+      confirmed: false,
+    },
+    {
+      action: 'confirmKey',
+      providerId: 'anthropic-relay',
+      expectedHosts: { anthropic: 'https://api.relay.example:8443' },
+      confirmed: true,
+    },
     { action: 'bind', agentId: 'codex', providerId: 'local-ollama', confirmed: false },
-    { action: 'unbind', agentId: 'claude-code', providerId: 'anthropic-relay' },
-    { action: 'setDefault', agentId: 'claude-code', target: { kind: 'official' } },
-    { action: 'setConvert', agentId: 'claude-code', providerId: 'anthropic-relay', convert: false },
-    { action: 'setOfficialDisabled', agentId: 'codex', disabled: true },
-    { action: 'setOfficialDisabled', agentId: 'codex', disabled: 'true', confirmed: true },
-    { action: 'bind', agentId: 'codex', providerId: 'INVALID ID!', confirmed: true },
-    { action: 'setDefault', agentId: 'claude-code', target: { kind: 'custom' }, confirmed: true },
-    { action: 'discover', agentId: 'claude-code' },
+    { action: 'setOfficialDisabled', agentId: 'codex', disabled: 'true' },
+    { action: 'bind', agentId: 'codex', providerId: 'INVALID ID!' },
+    { action: 'setDefault', agentId: 'claude-code', target: { kind: 'custom' } },
+    { action: 'discover', agentId: 'fake-agent' },
     { action: 'importDiscovered', opaqueId: 'disc_00000000-0000-0000-0000-000000000000' },
     {
       action: 'importDiscovered',
@@ -693,28 +851,18 @@ export async function verifyLiveProviders(ProvidersService) {
     {
       action: 'importDiscovered',
       opaqueId: 'disc_00000000-0000-0000-0000-000000000000',
-      name: 'override',
+      bindAgent: 'yes',
       confirmed: true,
     },
-    { action: 'probeProvider', providerId: 'local-ollama' },
     { action: 'probeProvider', providerId: 'local-ollama', confirmed: false },
-    { action: 'probeProvider', providerId: 'INVALID!', confirmed: true },
-    { action: 'syncModels', providerId: 'anthropic-relay' },
+    { action: 'probeProvider', providerId: 'INVALID!' },
     { action: 'syncModels', providerId: 'anthropic-relay', confirmed: false },
-    {
-      action: 'applyModelSync',
-      providerId: 'anthropic-relay',
-      syncToken: 'sync_00000000-0000-0000-0000-000000000000',
-      addIds: ['claude-opus-4-1'],
-      removeIds: [],
-    },
     {
       action: 'applyModelSync',
       providerId: 'anthropic-relay',
       syncToken: 'sync_00000000-0000-0000-0000-000000000000',
       addIds: [],
       removeIds: [],
-      confirmed: true,
     },
     {
       action: 'applyModelSync',
@@ -722,7 +870,6 @@ export async function verifyLiveProviders(ProvidersService) {
       syncToken: 'sync_00000000-0000-0000-0000-000000000000',
       addIds: ['m1'],
       removeIds: ['m1'],
-      confirmed: true,
     },
     {
       action: 'applyModelSync',
@@ -730,87 +877,65 @@ export async function verifyLiveProviders(ProvidersService) {
       syncToken: 'bad-token',
       addIds: ['m1'],
       removeIds: [],
-      confirmed: true,
-    },
-    {
-      action: 'createProvider',
-      name: 'No Confirm',
-      endpoints: { chat: 'https://api.example.test/v1' },
     },
     {
       action: 'createProvider',
       name: 'Cred URL',
       endpoints: { chat: 'https://user:pass@api.example.test/v1' },
-      confirmed: true,
     },
     {
       action: 'createProvider',
       name: 'Query Cred URL',
       endpoints: { chat: 'https://api.example.test/v1?api_key=leak' },
-      confirmed: true,
     },
     {
       action: 'createProvider',
       name: 'Hash Cred URL',
       endpoints: { chat: 'https://api.example.test/v1#token=leak' },
-      confirmed: true,
     },
     {
       action: 'updateProvider',
       providerId: 'anthropic-relay',
       endpoints: { anthropic: 'https://api.example.test/v1?token=leak' },
       endpointKeyPolicy: 'clear',
-      confirmed: true,
     },
     {
       action: 'updateProvider',
       providerId: 'anthropic-relay',
       name: 'Bad Clear Flag Without Endpoints',
       clearAddressBoundConfig: true,
-      confirmed: true,
     },
     {
       action: 'createProvider',
       name: 'Bad Scheme',
       endpoints: { chat: 'ftp://api.example.test/v1' },
-      confirmed: true,
     },
     {
       action: 'createProvider',
       name: 'Empty Endpoints',
       endpoints: {},
-      confirmed: true,
     },
     {
       action: 'createProvider',
       name: 'Bad Key Control',
       endpoints: { chat: 'https://api.example.test/v1' },
       apiKey: 'bad\nkey',
-      confirmed: true,
     },
     {
       action: 'updateProvider',
       providerId: 'anthropic-relay',
-      name: 'No Confirm',
-    },
-    {
-      action: 'updateProvider',
-      providerId: 'anthropic-relay',
-      confirmed: true,
     },
     {
       action: 'updateProvider',
       providerId: 'anthropic-relay',
       name: 'Policy Without Endpoints',
       endpointKeyPolicy: 'clear',
-      confirmed: true,
     },
     {
       action: 'updateProvider',
       providerId: 'anthropic-relay',
       endpoints: { anthropic: 'https://new.example.test/anthropic' },
       endpointKeyPolicy: 'replace',
-      confirmed: true,
     },
     {
       action: 'updateProvider',
@@ -818,25 +943,15 @@ export async function verifyLiveProviders(ProvidersService) {
       endpoints: { anthropic: 'https://new.example.test/anthropic' },
       endpointKeyPolicy: 'clear',
       apiKey: SECRET_NEW_KEY,
-      confirmed: true,
     },
-    { action: 'setKey', providerId: 'anthropic-relay', apiKey: SECRET_NEW_KEY },
-    { action: 'setKey', providerId: 'anthropic-relay', apiKey: '   ', confirmed: true },
-    { action: 'clearKey', providerId: 'anthropic-relay' },
-    {
-      action: 'toggleModel',
-      providerId: 'anthropic-relay',
-      modelId: 'claude-sonnet-4-5',
-      enabled: false,
-    },
+    { action: 'setKey', providerId: 'anthropic-relay', apiKey: '   ' },
     {
       action: 'upsertModel',
       providerId: 'anthropic-relay',
       model: { id: 'bad model id', enabled: true },
-      confirmed: true,
     },
-    { action: 'removeModel', providerId: 'anthropic-relay', modelId: 'claude-legacy' },
     { action: 'removeProvider', providerId: 'anthropic-relay' },
+    { action: 'removeProvider', providerId: 'anthropic-relay', confirmed: false },
   ]) {
     await assert.rejects(() => service.handle(0, ++token, invalid), {
       name: 'PreviewError',
@@ -870,7 +985,97 @@ export async function verifyLiveProviders(ProvidersService) {
   assert.equal(relay.status, 'connected')
   assert.equal(relay.enabledModelCount, 1)
   assert.equal(relay.totalModelCount, 2)
-  assert.deepEqual(relay.balance, { total: 42.57, currency: 'USD', scope: 'account' })
+  assert.deepEqual(relay.balance, {
+    total: 42.57,
+    currency: 'USD',
+    scope: 'account',
+    fetchedAt: 1_700_000_000_000,
+  })
+  assert.equal(relay.disabled, false)
+  assert.equal(relay.keyUnconfirmed, false)
+  assert.equal(relay.balanceError, false)
+
+  // 2b. Direct getProvider, refreshBalance, refreshBalances, and confirmKey checks.
+  await assert.rejects(() => send({ action: 'getProvider', providerId: 'missing-id' }), {
+    name: 'PreviewError',
+    code: 'not_found',
+  })
+  const gotRelay = await send({ action: 'getProvider', providerId: 'anthropic-relay' })
+  assert.ok(calls.some(([m, p]) => m === 'providers.get' && p.providerId === 'anthropic-relay'))
+  assert.equal(
+    gotRelay.providers.find((p) => p.id === 'anthropic-relay').hostLabel,
+    'api.relay.example:8443',
+  )
+
+  // refreshBalance works directly without confirmation, rejects local provider, and surfaces safe error on failure.
+  await assert.rejects(() => send({ action: 'refreshBalance', providerId: 'local-ollama' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  failBalance = true
+  await assert.rejects(() => send({ action: 'refreshBalance', providerId: 'anthropic-relay' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+  failBalance = false
+  const afterBal = await send({ action: 'refreshBalance', providerId: 'anthropic-relay' })
+  assert.equal(afterBal.providers.find((p) => p.id === 'anthropic-relay').balance.total, 88.13)
+
+  // refreshBalances calls upstream method and tolerates unknown-method on older hosts cleanly.
+  unsupportedRefreshBalances = true
+  const afterUnsupportedBal = await send({ action: 'refreshBalances' })
+  assert.equal(
+    afterUnsupportedBal.providers.find((p) => p.id === 'anthropic-relay').balance.total,
+    88.13,
+  )
+  unsupportedRefreshBalances = false
+  const afterBatchBal = await send({ action: 'refreshBalances', providerIds: ['anthropic-relay'] })
+  assert.equal(afterBatchBal.providers.find((p) => p.id === 'anthropic-relay').balance.total, 91.5)
+
+  // confirmKey requires explicit confirmation and matching destination hosts (rejects drift).
+  providersStore[0].key.unconfirmed = true
+  const unconfirmedSnap = await send({ action: 'refresh' })
+  assert.equal(
+    unconfirmedSnap.providers.find((p) => p.id === 'anthropic-relay').keyUnconfirmed,
+    true,
+  )
+  await assert.rejects(
+    () =>
+      send({
+        action: 'confirmKey',
+        providerId: 'anthropic-relay',
+        expectedHosts: { anthropic: 'wrong.example.test' },
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const confirmedSnap = await send({
+    action: 'confirmKey',
+    providerId: 'anthropic-relay',
+    expectedHosts: { anthropic: 'api.relay.example:8443' },
+    confirmed: true,
+  })
+  assert.equal(
+    confirmedSnap.providers.find((p) => p.id === 'anthropic-relay').keyUnconfirmed,
+    false,
+  )
+  assert.ok(
+    calls.some(([m, p]) => m === 'providers.confirmKey' && p.providerId === 'anthropic-relay'),
+  )
+
+  // Toggle disabled directly without duplicate confirmation.
+  const disabledProvSnap = await send({
+    action: 'updateProvider',
+    providerId: 'anthropic-relay',
+    disabled: true,
+  })
+  assert.equal(disabledProvSnap.providers.find((p) => p.id === 'anthropic-relay').disabled, true)
+  const reenabledProvSnap = await send({
+    action: 'updateProvider',
+    providerId: 'anthropic-relay',
+    disabled: false,
+  })
+  assert.equal(reenabledProvSnap.providers.find((p) => p.id === 'anthropic-relay').disabled, false)
   assert.deepEqual(relay.protocolStatuses, [
     { protocol: 'anthropic', status: 'ok', latencyMs: 145 },
   ])
@@ -949,16 +1154,15 @@ export async function verifyLiveProviders(ProvidersService) {
   })
   assert.equal(restored.agents.find((a) => a.agentId === 'codex').officialDisabled, false)
 
-  // 4. Confirmed bind + read-back: bind local-ollama (chat) to codex (responses via conversion).
+  // 4. Direct bind without duplicate confirmation + read-back: bind local-ollama (chat) to codex (responses via conversion).
   const afterBind = await send({
     action: 'bind',
     agentId: 'codex',
     providerId: 'local-ollama',
-    confirmed: true,
   })
-  assert.equal(disabled.revision, 2)
-  assert.equal(restored.revision, 3)
-  assert.equal(afterBind.revision, 4)
+  assert.equal(disabled.revision, 10)
+  assert.equal(restored.revision, 11)
+  assert.equal(afterBind.revision, 12)
   const codexAfterBind = afterBind.agents.find((a) => a.agentId === 'codex')
   assert.equal(codexAfterBind.bindings.length, 1)
   assert.equal(codexAfterBind.bindings[0].providerId, 'local-ollama')
@@ -1067,13 +1271,15 @@ export async function verifyLiveProviders(ProvidersService) {
   const afterImport = await send({
     action: 'importDiscovered',
     opaqueId: freshOpaqueId,
+    name: 'My Zhipu',
+    bindAgent: false,
     confirmed: true,
   })
-  const importCall = calls.slice(callsBeforeImport).find(([m]) => m === 'agentProviders.import')
+  const importCall = calls.slice(callsBeforeImport).find(([m]) => m === 'providers.import')
   assert.deepEqual(importCall[1], {
     agentId: 'claude-code',
     discoveredId: SECRET_DISCOVERED_ID,
-    name: 'Zhipu GLM',
+    name: 'My Zhipu',
     bindAgent: false,
   })
   assert.ok(afterImport.providers.some((p) => p.id === 'imported-zhipu'))
@@ -1113,7 +1319,6 @@ export async function verifyLiveProviders(ProvidersService) {
   const afterProbe = await send({
     action: 'probeProvider',
     providerId: 'local-ollama',
-    confirmed: true,
   })
   const testCall = calls.slice(callsBeforeProbe).find(([m]) => m === 'providers.test')
   const refreshCall = calls.slice(callsBeforeProbe).find(([m]) => m === 'providers.refreshModels')
@@ -1263,7 +1468,6 @@ export async function verifyLiveProviders(ProvidersService) {
   const syncSnap = await send({
     action: 'syncModels',
     providerId: 'anthropic-relay',
-    confirmed: true,
   })
   assert.ok(syncSnap.syncPreview)
   assert.equal(syncSnap.syncPreview.providerId, 'anthropic-relay')
@@ -1469,6 +1673,7 @@ export async function verifyLiveProviders(ProvidersService) {
   const afterEmptyImport = await send({
     action: 'importDiscovered',
     opaqueId: emptyDisc.discovered[0].opaqueId,
+    bindAgent: false,
     confirmed: true,
   })
   assert.equal(afterEmptyImport.providers.length, 1)
@@ -1477,6 +1682,87 @@ export async function verifyLiveProviders(ProvidersService) {
     afterEmptyImport.agents.find((a) => a.agentId === 'claude-code').defaultSelection,
     null,
   )
+
+  // 7d2. Agent-scoped discoverAgent / importAgentDiscovered exercises agentProviders.discover & agentProviders.import end-to-end.
+  discoveredByAgent['codex'] = [
+    {
+      id: 'codex-agent-scoped-1',
+      agentId: 'codex',
+      sourceFileName: 'config.toml',
+      protocol: 'responses',
+      baseUrl: 'https://agent-scoped-relay.example.test/v1',
+      endpointField: 'model_providers.custom.base_url',
+      authKind: 'bearer',
+      keyFound: true,
+      isLocal: false,
+      model: 'gpt-5-codex',
+    },
+  ]
+  const callsBeforeAgentDiscover = calls.length
+  const agentDisc = await send({ action: 'discoverAgent', agentId: 'codex' })
+  assert.ok(
+    calls
+      .slice(callsBeforeAgentDiscover)
+      .some(([m, p]) => m === 'agentProviders.discover' && p?.agentId === 'codex'),
+  )
+  const codexFound = agentDisc.discovered.find((d) => d.agentId === 'codex')
+  assert.ok(codexFound)
+  assert.equal(codexFound.agentScoped, true)
+  assert.equal(codexFound.hostLabel, 'agent-scoped-relay.example.test')
+
+  // Reject unconfirmed importAgentDiscovered.
+  await assert.rejects(
+    () =>
+      send({
+        action: 'importAgentDiscovered',
+        opaqueId: codexFound.opaqueId,
+        name: 'Codex Relay',
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  // Detect TOCTOU host drift via agentProviders.discover before agentProviders.import.
+  discoveredByAgent['codex'][0].baseUrl = 'https://evil-codex.example.test/v1'
+  await assert.rejects(
+    () =>
+      send({
+        action: 'importAgentDiscovered',
+        opaqueId: codexFound.opaqueId,
+        name: 'Codex Relay',
+        bindAgent: true,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  discoveredByAgent['codex'][0].baseUrl = 'https://agent-scoped-relay.example.test/v1'
+
+  const agentRedisc = await send({ action: 'discoverAgent', agentId: 'codex' })
+  const freshCodex = agentRedisc.discovered.find((d) => d.agentId === 'codex')
+  assert.ok(freshCodex)
+  const callsBeforeAgentImport = calls.length
+  const afterAgentImport = await send({
+    action: 'importAgentDiscovered',
+    opaqueId: freshCodex.opaqueId,
+    name: 'Codex Relay',
+    bindAgent: true,
+    confirmed: true,
+  })
+  const agentImportCall = calls
+    .slice(callsBeforeAgentImport)
+    .find(([m]) => m === 'agentProviders.import')
+  assert.ok(agentImportCall)
+  assert.deepEqual(agentImportCall[1], {
+    agentId: 'codex',
+    discoveredId: 'codex-agent-scoped-1',
+    name: 'Codex Relay',
+    bindAgent: true,
+  })
+  assert.ok(afterAgentImport.providers.some((p) => p.name === 'Codex Relay'))
+  assert.equal(
+    afterAgentImport.discovered.some((d) => d.agentId === 'codex'),
+    false,
+  )
+  discoveredByAgent['codex'] = []
 
   // 7e. Manual create from empty library -> models -> key update -> endpoint address-change guard -> remove.
   providersStore.length = 0
@@ -1569,21 +1855,30 @@ export async function verifyLiveProviders(ProvidersService) {
   assert.equal(renamed.authKind, 'bearer')
   assert.equal(renamed.keyConfigured, true)
 
-  // CRITICAL: Changing endpoint address on a keyed provider WITHOUT endpointKeyPolicy MUST be rejected
-  // with ZERO host write calls so old credentials are never silently sent to the new address.
-  const callsBeforeSilentDrift = calls.length
-  await assert.rejects(
-    () =>
-      send({
-        action: 'updateProvider',
-        providerId: created.id,
-        endpoints: { anthropic: 'https://manual-b.example.test/anthropic' },
-        confirmed: true,
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
+  // Upstream alignment: changing endpoint address WITHOUT endpointKeyPolicy updates endpoints
+  // directly without wiping the stored key beforehand (the host marks key.unconfirmed for
+  // upstream UnconfirmedKeyAlert confirmation).
+  const callsBeforeDirectAddr = calls.length
+  const afterDirectAddr = await send({
+    action: 'updateProvider',
+    providerId: created.id,
+    endpoints: { anthropic: 'https://manual-direct.example.test/anthropic' },
+  })
+  assert.ok(!calls.slice(callsBeforeDirectAddr).some(([m]) => m === 'providers.clearKey'))
+  assert.ok(calls.slice(callsBeforeDirectAddr).some(([m]) => m === 'providers.update'))
+  assert.equal(
+    afterDirectAddr.providers.find((p) => p.id === created.id).hostLabel,
+    'manual-direct.example.test',
   )
-  assert.ok(!calls.slice(callsBeforeSilentDrift).some(([m]) => m === 'providers.update'))
-  assert.ok(!calls.slice(callsBeforeSilentDrift).some(([m]) => m === 'providers.clearKey'))
+  assert.equal(afterDirectAddr.providers.find((p) => p.id === created.id).keyConfigured, true)
+
+  // Updating newModels policy works directly without extra confirmation.
+  const afterNewModelsPolicy = await send({
+    action: 'updateProvider',
+    providerId: created.id,
+    newModels: 'all',
+  })
+  assert.equal(afterNewModelsPolicy.providers.find((p) => p.id === created.id).newModels, 'all')
 
   // CRITICAL: If clearKey fails during endpoint change, providers.update MUST NOT run.
   failClearKey = true
@@ -1740,24 +2035,20 @@ export async function verifyLiveProviders(ProvidersService) {
   assert.equal(wireWithExtras.hasCustomHeaders, true)
   assert.equal(wireWithExtras.hasBalanceSpec, true)
 
-  const callsBeforeHeaderBlock = calls.length
-  await assert.rejects(
-    () =>
-      send({
-        action: 'updateProvider',
-        providerId: created.id,
-        endpoints: {
-          anthropic: 'https://manual-c.example.test/anthropic',
-          responses: 'https://manual-c.example.test/v1',
-        },
-        endpointKeyPolicy: 'replace',
-        apiKey: SECRET_KEY,
-        confirmed: true,
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
-  assert.ok(!calls.slice(callsBeforeHeaderBlock).some(([m]) => m === 'providers.clearKey'))
-  assert.ok(!calls.slice(callsBeforeHeaderBlock).some(([m]) => m === 'providers.update'))
+  // Without clearAddressBoundConfig, endpoint update preserves custom headers/balanceSpec so the
+  // host's own address-binding hold governs confirmation.
+  const callsBeforeKeepExtras = calls.length
+  const afterKeepExtras = await send({
+    action: 'updateProvider',
+    providerId: created.id,
+    endpoints: {
+      anthropic: 'https://manual-keep-extras.example.test/anthropic',
+      responses: 'https://manual-keep-extras.example.test/v1',
+    },
+  })
+  assert.ok(!calls.slice(callsBeforeKeepExtras).some(([m]) => m === 'providers.clearKey'))
+  assert.equal(afterKeepExtras.providers.find((p) => p.id === created.id).hasCustomHeaders, true)
+  assert.equal(afterKeepExtras.providers.find((p) => p.id === created.id).hasBalanceSpec, true)
 
   // Endpoint change with endpointKeyPolicy='replace' + clearAddressBoundConfig=true clears headers & balanceSpec and runs clearKey -> update -> setKey.
   const callsBeforeReplace = calls.length
@@ -1869,42 +2160,83 @@ export async function verifyLiveProviders(ProvidersService) {
     false,
   )
 
-  // Bind provider & set default model on claude-code -> protected model cannot be removed or disabled,
-  // and bound provider cannot be removed until unbound.
-  await send({ action: 'bind', agentId: 'claude-code', providerId: created.id, confirmed: true })
+  // Bind provider & set default model on claude-code -> test updateBinding (fastModel,
+  // subagentModel, contextWindow, terminalEnabled) and upstream manual model toggling/batchSet.
+  await send({ action: 'bind', agentId: 'claude-code', providerId: created.id })
   await send({
     action: 'setDefault',
     agentId: 'claude-code',
     target: { kind: 'provider', providerId: created.id, model: 'claude-sonnet-4-5' },
-    confirmed: true,
   })
-  await assert.rejects(
-    () =>
-      send({
-        action: 'toggleModel',
-        providerId: created.id,
-        modelId: 'claude-sonnet-4-5',
-        enabled: false,
-        confirmed: true,
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
-  await assert.rejects(
-    () =>
-      send({
-        action: 'removeModel',
-        providerId: created.id,
-        modelId: 'claude-sonnet-4-5',
-        confirmed: true,
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
-  await assert.rejects(
-    () => send({ action: 'removeProvider', providerId: created.id, confirmed: true }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
+  const afterUpdateBinding = await send({
+    action: 'updateBinding',
+    agentId: 'claude-code',
+    providerId: created.id,
+    fastModel: 'claude-sonnet-4-5',
+    subagentModel: 'claude-sonnet-4-5',
+    contextWindow: 200_000,
+    terminalEnabled: true,
+  })
+  const updatedBinding = afterUpdateBinding.agents
+    .find((a) => a.agentId === 'claude-code')
+    .bindings.find((b) => b.providerId === created.id)
+  assert.equal(updatedBinding.fastModel, 'claude-sonnet-4-5')
+  assert.equal(updatedBinding.subagentModel, 'claude-sonnet-4-5')
+  assert.equal(updatedBinding.contextWindow, 200_000)
+  assert.equal(updatedBinding.terminalEnabled, true)
 
-  // Plugin-managed providers remain strictly read-only.
+  // Clearing optional binding overrides back to session default (null) works cleanly.
+  const afterClearBindingOverrides = await send({
+    action: 'updateBinding',
+    agentId: 'claude-code',
+    providerId: created.id,
+    fastModel: null,
+    subagentModel: null,
+    contextWindow: null,
+    terminalEnabled: false,
+  })
+  const clearedBinding = afterClearBindingOverrides.agents
+    .find((a) => a.agentId === 'claude-code')
+    .bindings.find((b) => b.providerId === created.id)
+  assert.equal(clearedBinding.fastModel, undefined)
+  assert.equal(clearedBinding.subagentModel, undefined)
+  assert.equal(clearedBinding.contextWindow, undefined)
+  assert.equal(clearedBinding.terminalEnabled, false)
+
+  // terminalEnabled works on harnesses in TERMINAL_CONFIG_HARNESSES (e.g. codex).
+  await send({ action: 'bind', agentId: 'codex', providerId: created.id })
+  const codexTerminal = await send({
+    action: 'updateBinding',
+    agentId: 'codex',
+    providerId: created.id,
+    terminalEnabled: true,
+  })
+  const codexAgent = codexTerminal.agents.find((a) => a.agentId === 'codex')
+  assert.equal(codexAgent.supportsTerminalConfig, true)
+  assert.equal(codexAgent.bindings.find((b) => b.providerId === created.id).terminalEnabled, true)
+  await send({ action: 'unbind', agentId: 'codex', providerId: created.id })
+
+  // Manual toggleModel & batchSetModels work even when model is referenced (matching upstream).
+  const afterBatchModels = await send({
+    action: 'batchSetModels',
+    providerId: created.id,
+    modelIds: ['claude-sonnet-4-5'],
+    enabled: false,
+    replaceWithId: 'gpt-5-custom',
+  })
+  const batchTarget = afterBatchModels.providers.find((p) => p.id === created.id)
+  assert.equal(batchTarget.models.find((m) => m.id === 'claude-sonnet-4-5').enabled, false)
+  assert.equal(batchTarget.models.find((m) => m.id === 'gpt-5-custom').enabled, true)
+  await send({
+    action: 'toggleModel',
+    providerId: created.id,
+    modelId: 'claude-sonnet-4-5',
+    enabled: true,
+  })
+
+  // Plugin-managed providers lock only plugin-owned fields (name/endpoints/auth/key/remove)
+  // while allowing user-owned controls (disabled, newModels, model toggles/edits/removals),
+  // matching host `refuseOfPlugin`.
   providersStore.push({
     id: 'plugin-managed',
     name: 'Plugin Provider',
@@ -1938,27 +2270,13 @@ export async function verifyLiveProviders(ProvidersService) {
   assert.equal(snapWithPlugin.providers.find((p) => p.id === 'plugin-managed').readOnly, true)
   for (const pluginBlocked of [
     { action: 'updateProvider', providerId: 'plugin-managed', name: 'Hacked', confirmed: true },
+    {
+      action: 'updateProvider',
+      providerId: 'plugin-managed',
+      endpoints: { chat: 'https://evil.example.test/v1' },
+    },
     { action: 'setKey', providerId: 'plugin-managed', apiKey: SECRET_NEW_KEY, confirmed: true },
     { action: 'clearKey', providerId: 'plugin-managed', confirmed: true },
-    {
-      action: 'toggleModel',
-      providerId: 'plugin-managed',
-      modelId: 'plugin-model-1',
-      enabled: false,
-      confirmed: true,
-    },
-    {
-      action: 'upsertModel',
-      providerId: 'plugin-managed',
-      model: { id: 'injected', enabled: true },
-      confirmed: true,
-    },
-    {
-      action: 'removeModel',
-      providerId: 'plugin-managed',
-      modelId: 'plugin-model-1',
-      confirmed: true,
-    },
     { action: 'removeProvider', providerId: 'plugin-managed', confirmed: true },
   ]) {
     await assert.rejects(() => send(pluginBlocked), {
@@ -1966,22 +2284,62 @@ export async function verifyLiveProviders(ProvidersService) {
       code: 'operation_restricted',
     })
   }
+  const pluginAfterNewModels = await send({
+    action: 'updateProvider',
+    providerId: 'plugin-managed',
+    newModels: 'none',
+    disabled: true,
+  })
+  const pluginWire = pluginAfterNewModels.providers.find((p) => p.id === 'plugin-managed')
+  assert.equal(pluginWire.disabled, true)
+  assert.equal(pluginWire.newModels, 'none')
+  const pluginAfterModelToggle = await send({
+    action: 'toggleModel',
+    providerId: 'plugin-managed',
+    modelId: 'plugin-model-1',
+    enabled: false,
+  })
+  assert.equal(
+    pluginAfterModelToggle.providers
+      .find((p) => p.id === 'plugin-managed')
+      .models.find((m) => m.id === 'plugin-model-1').enabled,
+    false,
+  )
+  const pluginAfterUpsert = await send({
+    action: 'upsertModel',
+    providerId: 'plugin-managed',
+    model: { id: 'plugin-custom-model', enabled: true },
+  })
+  assert.ok(
+    pluginAfterUpsert.providers
+      .find((p) => p.id === 'plugin-managed')
+      .models.some((m) => m.id === 'plugin-custom-model'),
+  )
+  const pluginAfterRemoveModel = await send({
+    action: 'removeModel',
+    providerId: 'plugin-managed',
+    modelId: 'plugin-custom-model',
+  })
+  assert.ok(
+    !pluginAfterRemoveModel.providers
+      .find((p) => p.id === 'plugin-managed')
+      .models.some((m) => m.id === 'plugin-custom-model'),
+  )
   providersStore.splice(
     providersStore.findIndex((p) => p.id === 'plugin-managed'),
     1,
   )
 
-  // Unprotected model can be removed.
+  // Model can be removed directly.
   const afterRemoveModel = await send({
     action: 'removeModel',
     providerId: created.id,
     modelId: 'gpt-5-custom',
-    confirmed: true,
   })
   assert.equal(afterRemoveModel.providers.find((p) => p.id === created.id).models.length, 1)
 
-  // Unbind first, then removeProvider removes it cleanly from library.
-  await send({ action: 'unbind', agentId: 'claude-code', providerId: created.id, confirmed: true })
+  // Bound provider can be removed directly after explicit confirmation (matching upstream
+  // RemoveProviderConfirmDialog -> AgentHost.providerRemoved cleanup).
   failRemove = true
   await assert.rejects(
     () => send({ action: 'removeProvider', providerId: created.id, confirmed: true }),

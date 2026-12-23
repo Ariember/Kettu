@@ -1,19 +1,33 @@
-// Kettu's direct web client. A connection is passed in only after the owner
-// has enabled HTTP. The channel uses the same admission limits, pairing and
-// transport as the direct listener. No session directory is served here.
+// What the direct port answers browsers: the web client's files over HTTP, the files of the
+// artifact frames its sessions opened, and its channel as a WebSocket at /channel, each binary
+// message one Noise message. The direct listener hands over each connection that starts with an
+// HTTP request; nothing here listens on its own.
+
 import { createReadStream } from 'node:fs'
-import { lstat, readdir } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { WebSocketServer, type WebSocket } from 'ws'
+import { ARTIFACT_ENTRY, artifactFileType, isHtmlPath } from '@shared/artifact-files'
+import {
+  ARTIFACT_PERMISSIONS_POLICY,
+  SANDBOX_DIRECTIVE,
+  SANDBOX_FRAME_PATHS,
+  SANDBOX_SHELL_HTML,
+  artifactCsp,
+  sandboxFrameCsp,
+} from '@shared/artifact-policy'
+import { VIEWER_PREFIX, viewerBase, viewerPage } from '@shared/artifact-types'
 import { t } from '@shared/hosts-text'
 import { matchLocale, type Locale } from '@shared/locale'
+import { NO_CONNECTIONS } from '@shared/plugin-frame/policy'
 import { MAX_NOISE_MESSAGE } from '@shared/remote/noise'
 import type { Transport } from '@shared/remote/transport'
 import type { LogFn } from '../agent-host/storage'
+import { FRAME_PATH } from './frames'
 import { CLOSE_GRACE_MS, sourceOf, type HandshakeLimits } from './limits'
 import type { RemoteServer } from './server'
 
@@ -80,6 +94,65 @@ const PAGE_HEADERS = {
   'X-Frame-Options': 'DENY',
 }
 
+/** A Host header as a browser sends it: a name or an address, and a port. */
+const HOST = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$/
+
+/**
+ * The policy of an artifact frame's files. The sandbox gives the frame an opaque origin, but
+ * 'self' would still name the web client's whole origin, so the artifact's own sources are its
+ * frame's folder alone, `host` and `folder` as the request named them. A policy cannot name an
+ * IPv6 address, so a page opened on one keeps 'self'. A `strict` one names no CDN.
+ */
+export function frameCsp(host: string, folder: string, strict = false): string {
+  const own = host.startsWith('[') ? "'self'" : `${host}${folder}`
+  return [
+    SANDBOX_DIRECTIVE,
+    "frame-ancestors 'self'",
+    ...artifactCsp(strict)
+      .split('; ')
+      .map((directive) =>
+        directive
+          .split(' ')
+          .map((source) => (source === "'self'" ? own : source))
+          .join(' '),
+      ),
+  ].join('; ')
+}
+
+/**
+ * The frame's opaque origin makes its requests for its own files cross-origin, which `Origin: null`
+ * tells, so those may read the answer, a missing file's included.
+ */
+function frameCors(request: IncomingMessage): Record<string, string> {
+  return request.headers.origin === 'null'
+    ? { 'Access-Control-Allow-Origin': 'null', Vary: 'Origin' }
+    : { Vary: 'Origin' }
+}
+
+function frameHeaders(
+  request: IncomingMessage,
+  host: string,
+  folder: string,
+  strict: boolean,
+): Record<string, string> {
+  return {
+    'Content-Security-Policy': frameCsp(host, folder, strict),
+    'Permissions-Policy': ARTIFACT_PERMISSIONS_POLICY,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
+    ...frameCors(request),
+  }
+}
+
+/** The token and the rest of a frame's path, as escaped in the URL, or null for another path. */
+export function framePath(pathname: string): { token: string; rest: string } | null {
+  if (!pathname.startsWith(FRAME_PATH)) return null
+  const slash = pathname.indexOf('/', FRAME_PATH.length)
+  if (slash < 0) return null
+  return { token: pathname.slice(FRAME_PATH.length, slash), rest: pathname.slice(slash) }
+}
+
 const IMMUTABLE = 'public, max-age=31536000, immutable'
 
 interface WebFile {
@@ -95,7 +168,12 @@ interface HttpConnection {
 export interface WebServerOptions {
   /** The folder of the web client's built files, or null in a build without one. */
   root: string | null
-  server: Pick<RemoteServer, 'accept' | 'refusedOne'>
+  /** The type viewers' built files; by default the folder beside the web client's. */
+  viewers?: string | null
+  /** Optional relative-path filter for files exposed from `root` (defaults to all regular files). */
+  filter?: (relativePath: string) => boolean
+  server: Pick<RemoteServer, 'accept' | 'refusedOne'> &
+    Partial<Pick<RemoteServer, 'frameFile' | 'frameType'>>
   /** The direct port's, which a WebSocket's handshake spends like a TCP connection's. */
   limits: HandshakeLimits
   log: LogFn
@@ -110,6 +188,7 @@ export class WebServer {
   private readonly connections = new Map<Socket, HttpConnection>()
   private readonly connectionsBySource = new Map<string, number>()
   private files: Promise<Map<string, WebFile> | null> | null = null
+  private viewerFiles: Promise<Map<string, WebFile> | null> | null = null
 
   constructor(private readonly options: WebServerOptions) {
     // Any other upgrade, such as curl's h2c, gets an HTTP/1.1 answer, where Node.js has the option.
@@ -184,8 +263,8 @@ export class WebServer {
     const socket = request.socket as Socket
     this.stopWaiting(socket)
     response.once('finish', () => this.wait(socket))
-    this.answer(request, response).catch(() => {
-      this.options.log('warn', 'The web client could not be served')
+    this.answer(request, response).catch((error: unknown) => {
+      this.options.log('warn', `The web client could not be served: ${logText(error)}`)
       if (response.headersSent) response.destroy()
       else plain(response, 500, t('remote.pageUnreadable', { lng: requestLocale(request) }))
     })
@@ -195,15 +274,19 @@ export class WebServer {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return plain(response, 405, 'Only GET and HEAD are allowed.', { Allow: 'GET, HEAD' })
     }
+    const url = URL.parse(request.url ?? '', 'http://host')
+    const frame = url ? framePath(url.pathname) : null
+    if (url && frame) return this.frame(request, response, frame, url.searchParams)
+    if (url?.pathname === SANDBOX_FRAME_PATHS.strict) return sandboxShell(request, response)
     const files = await this.load()
     const index = files?.get('/index.html')
     if (!files || !index) {
-      return plain(response, 503, t('remote.pageUnreadable', { lng: requestLocale(request) }))
+      return plain(response, 503, t('remote.pageNoWebClient', { lng: requestLocale(request) }))
     }
     const pathname = pathOf(request.url)
     if (pathname === null) return plain(response, 400, 'The path is not valid.')
+    if (pathname.startsWith(FRAME_PATH)) return plain(response, 404, notFound(request))
     const file = files.get(pathname)
-    if (pathname.startsWith('/frame/')) return plain(response, 404, notFound(request))
     if (pathname.startsWith('/assets/')) {
       if (!file) return plain(response, 404, notFound(request))
       // It answers the page's media URLs, so it takes the whole site from its folder.
@@ -220,12 +303,90 @@ export class WebServer {
     return send(request, response, file ?? index, { ...PAGE_HEADERS, 'Cache-Control': 'no-cache' })
   }
 
+  /** A file of the artifact a frame's token names, under the frame's own policy. */
+  private async frame(
+    request: IncomingMessage,
+    response: ServerResponse,
+    { token, rest }: { token: string; rest: string },
+    params: URLSearchParams,
+  ): Promise<void> {
+    const host = request.headers.host
+    if (!host || !HOST.test(host)) return plain(response, 400, 'The host is not valid.')
+    const { parseServed, servedHtml } = await import('@shared/artifact-page')
+    const wanted = parseServed(rest, params)
+    if (!wanted) return plain(response, 404, notFound(request), frameCors(request))
+    if (wanted.path === ARTIFACT_ENTRY || wanted.path.startsWith(VIEWER_PREFIX)) {
+      const typed = await this.options.server.frameType?.(token, wanted.version)
+      if (typed) {
+        const headers = frameHeaders(request, host, `${FRAME_PATH}${token}/`, false)
+        if (wanted.path.startsWith(VIEWER_PREFIX)) {
+          const viewers = await this.loadViewers()
+          const file = viewers?.get(`/${wanted.path.slice(VIEWER_PREFIX.length)}`)
+          if (!file) return plain(response, 404, notFound(request), frameCors(request))
+          return send(
+            request,
+            response,
+            { file: file.file, type: artifactFileType(wanted.path) },
+            headers,
+          )
+        }
+        const page = viewerPage(
+          typed.type,
+          typed.version,
+          requestLocale(request),
+          viewerBase(wanted.version),
+        )
+        if (!page) return plain(response, 404, notFound(request), frameCors(request))
+        const html = servedHtml(page, null, {
+          path: ARTIFACT_ENTRY,
+          transport: 'port',
+          version: typed.version,
+        })
+        const body = Buffer.from(html, 'utf8')
+        const type = artifactFileType(ARTIFACT_ENTRY)
+        response.writeHead(200, { ...headers, 'Content-Type': type, 'Content-Length': body.length })
+        return void response.end(request.method === 'HEAD' ? undefined : body)
+      }
+    }
+    const found = await this.options.server.frameFile?.(token, wanted.version, wanted.path)
+    if (!found) return plain(response, 404, notFound(request), frameCors(request))
+    const headers = frameHeaders(request, host, `${FRAME_PATH}${token}/`, found.strict)
+    const type = artifactFileType(wanted.path)
+    if (!isHtmlPath(wanted.path)) {
+      return send(request, response, { file: found.file, type }, headers)
+    }
+    // The page's runtime talks to the client over the port it hands the frame, never to this port.
+    const html = servedHtml(await readFile(found.file, 'utf8'), wanted.page, {
+      path: wanted.path,
+      transport: 'port',
+      ...(wanted.version !== null ? { version: wanted.version } : {}),
+    })
+    const body = Buffer.from(html, 'utf8')
+    response.writeHead(200, { ...headers, 'Content-Type': type, 'Content-Length': body.length })
+    response.end(request.method === 'HEAD' ? undefined : body)
+  }
+
+  /** The type viewers' files, read once, as the web client's are. */
+  private loadViewers(): Promise<Map<string, WebFile> | null> {
+    const { root, log } = this.options
+    // out/viewers lies beside out/web, in the app, the daemon's build and its package alike.
+    const viewers = this.options.viewers ?? (root ? path.join(root, '..', 'viewers') : null)
+    this.viewerFiles ??= viewers
+      ? readRoot(viewers).catch((error: NodeJS.ErrnoException) => {
+          log('warn', `Cannot read the artifact viewers: ${error.message}`)
+          this.viewerFiles = null
+          return null
+        })
+      : Promise.resolve(null)
+    return this.viewerFiles
+  }
+
   /** The root's files, read once; requests never reach the file system by their path. */
   private load(): Promise<Map<string, WebFile> | null> {
-    const { root, log } = this.options
+    const { root, log, filter } = this.options
     this.files ??= root
-      ? readRoot(root).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOENT') log('warn', 'Cannot read the web client')
+      ? readRoot(root, filter).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') log('warn', `Cannot read the web client: ${error.message}`)
           return null
         })
       : Promise.resolve(null)
@@ -273,6 +434,13 @@ function notFound(request: IncomingMessage): string {
   return t('remote.pageNotFound', { lng: requestLocale(request) })
 }
 
+/** An error as a log line says it: in English where it keeps its words that way. */
+function logText(error: unknown): string {
+  const { log, message } = (error ?? {}) as { log?: unknown; message?: unknown }
+  return typeof log === 'string' ? log : String(message ?? error)
+}
+
+/** The interface language the browser asks for, which a type's viewer speaks. */
 function requestLocale(request: IncomingMessage): Locale {
   const header = request.headers['accept-language'] ?? ''
   const tags = header
@@ -294,31 +462,40 @@ function pathOf(url: string | undefined): string | null {
   }
 }
 
-// Only the packaged client files are public. Never serve a manifest,
-// source map or adjacent host files copied by another tool.
-function isClientFile(name: string): boolean {
-  if (['index.html', 'manifest.webmanifest', 'third-party-notices.txt'].includes(name)) return true
-  return (
-    /^(assets|icons)\//.test(name) &&
-    !name.split('/').some((part) => part.startsWith('.')) &&
-    !name.endsWith('.map')
-  )
-}
-
 /** The files under `root` by their URL path, without symbolic links. */
-async function readRoot(root: string): Promise<Map<string, WebFile>> {
-  const folder = await lstat(root)
-  if (!folder.isDirectory() || folder.isSymbolicLink()) return new Map()
+async function readRoot(
+  root: string,
+  filter?: (relativePath: string) => boolean,
+): Promise<Map<string, WebFile>> {
   const files = new Map<string, WebFile>()
   for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue
     const file = path.join(entry.parentPath, entry.name)
+    const relative = path.relative(root, file).split(path.sep).join('/')
+    if (filter && !filter(relative)) continue
     const type = TYPES[path.extname(entry.name).toLowerCase()] ?? 'application/octet-stream'
-    const name = path.relative(root, file).split(path.sep).join('/')
-    if (!isClientFile(name)) continue
-    files.set('/' + name, { file, type })
+    files.set(`/${relative}`, { file, type })
   }
   return files
+}
+
+/**
+ * The empty document a plugin's own page is written into, on an origin of its own and under the
+ * strictest policy a shell has. The browser refuses it every connection, WebRTC's too.
+ */
+function sandboxShell(request: IncomingMessage, response: ServerResponse): void {
+  const body = Buffer.from(SANDBOX_SHELL_HTML)
+  response.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': body.length,
+    'Content-Security-Policy': sandboxFrameCsp('strict'),
+    ...NO_CONNECTIONS,
+    'Permissions-Policy': ARTIFACT_PERMISSIONS_POLICY,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-cache',
+  })
+  response.end(request.method === 'HEAD' ? undefined : body)
 }
 
 async function send(
@@ -327,10 +504,7 @@ async function send(
   { file, type }: WebFile,
   headers: Record<string, string>,
 ): Promise<void> {
-  const info = await lstat(file)
-  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
-    return plain(response, 404, notFound(request))
-  const { size } = info
+  const { size } = await stat(file)
   response.writeHead(200, { ...headers, 'Content-Type': type, 'Content-Length': size })
   if (request.method === 'HEAD') return void response.end()
   // A browser that stops reading ends it early, which is nothing to log.

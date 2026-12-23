@@ -25,7 +25,7 @@ impl SshServer {
     pub(super) fn needs_attention(&self) -> bool {
         matches!(
             self.effective_status(),
-            "signin_failed" | "new_host_key" | "host_key_changed"
+            "signin_failed" | "new_host_key" | "host_key_changed" | "unreachable"
         )
     }
 }
@@ -60,7 +60,7 @@ impl Counts {
     }
 
     pub(super) fn attention(&self) -> usize {
-        self.new_key + self.signin + self.changed
+        self.new_key + self.signin + self.changed + self.unreachable
     }
 
     pub(super) fn subtitle(&self, t: Theme) -> String {
@@ -117,6 +117,14 @@ impl Counts {
             ),
             (self.signin, "sshServers.summary.signin"),
             (self.changed, "sshServers.summary.changed"),
+            (
+                self.unreachable,
+                if self.unreachable == 1 && !t.zh {
+                    "sshServers.attention.unreachable_one"
+                } else {
+                    "sshServers.attention.unreachable_other"
+                },
+            ),
         ]
         .into_iter()
         .filter(|(count, _)| *count != 0)
@@ -195,7 +203,7 @@ mod tests {
         let counts = Counts::new(&servers);
         assert_eq!(
             (counts.ready, counts.attention(), counts.unreachable),
-            (1, 3, 1)
+            (1, 4, 1)
         );
         assert_eq!(
             servers.iter().filter(|s| s.needs_attention()).count(),

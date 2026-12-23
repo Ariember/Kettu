@@ -1,5 +1,6 @@
 // Bot 临时目录（workspace/tmp）体积配额 LRU 淘汰与热文件保护单元测试。
 
+import { spawn } from 'node:child_process'
 import {
   chmod,
   mkdir,
@@ -15,9 +16,11 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { BOT_SPACE_TEMP_KEEP_MS } from '@shared/bots'
+import type { Platform } from '@shared/platform'
 import { BotStorage, DEFAULT_TEMP_HOT_PROTECT_MS, DEFAULT_TEMP_MAX_BYTES } from './storage'
 
 const BOT = 'bot-quota01'
+const PLATFORM = process.platform as Platform
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
 const DAY_MS = 24 * HOUR_MS
@@ -49,6 +52,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
   })
 
   afterEach(async () => {
+    await storage.close()
     await rm(tmpDir, { recursive: true, force: true })
   })
 
@@ -69,7 +73,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     // notes 目录下的旧文件不受影响
     await writeSizedFile(path.join(root, 'notes', 'old.md'), 100, now - 30 * DAY_MS)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 2000,
     })
 
@@ -85,7 +89,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     await writeSizedFile(path.join(tempDir, 'f3-newer.bin'), 1000, now - 2 * HOUR_MS)
     await writeSizedFile(path.join(tempDir, 'f4-newest.bin'), 1000, now - 1 * HOUR_MS)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 2000,
     })
 
@@ -99,7 +103,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     await writeSizedFile(path.join(tempDir, 'cold-old.bin'), 1200, now - 5 * HOUR_MS)
     await writeSizedFile(path.join(tempDir, 'cold-new.bin'), 1200, now - 1 * HOUR_MS)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 1500,
     })
 
@@ -114,7 +118,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     // 1 小时前的冷文件应被正常淘汰
     await writeSizedFile(path.join(tempDir, 'cold-old.log'), 1000, now - 1 * HOUR_MS)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 1500,
     })
 
@@ -122,7 +126,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     expect(await readdir(tempDir)).toEqual(['hot-artifact.apk'])
 
     // 仅剩热文件时再次触发清理，零误删
-    const secondRemoved = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const secondRemoved = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 1500,
     })
     expect(secondRemoved).toBe(0)
@@ -142,7 +146,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     // 另一冷文件虽然比 activeDir 顶层 mtime 新（30 分钟前），但处于冷区应被淘汰
     await writeSizedFile(path.join(tempDir, 'cold.log'), 1500, now - 30 * MINUTE_MS)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 2500,
     })
 
@@ -167,7 +171,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     await setMtime(dirB, now - 1 * HOUR_MS)
 
     // 总计 4500 B > maxBytes(2500 B)，应整目录淘汰有效时间更旧的 dir-b（2500 B），剩 dir-a（2000 B）
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 2500,
     })
 
@@ -193,7 +197,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     await setMtime(nestedDir, now - 2 * HOUR_MS)
 
     // 1. 仅统计本地真实文件 500 B <= maxBytes(1000 B)，不得因外部 20 KB 触发淘汰
-    const notExceeded = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const notExceeded = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 1000,
       hotProtectMs: 0,
     })
@@ -207,7 +211,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     // 2. 增加本地冷文件使真实体积超配额，将最旧的嵌套目录（含软链接）淘汰后外部目录必须完好
     await writeSizedFile(path.join(tempDir, 'newer.bin'), 800, now - 30 * MINUTE_MS)
     const later = now + 1 * HOUR_MS
-    const evicted = await storage.sweepTemp(BOT, later, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const evicted = await storage.sweepTemp(BOT, later, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 900,
     })
 
@@ -218,7 +222,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     // 3. 当顶层软链接与悬空软链接作为冷条目被阶段 2 淘汰时，仅移除链接本身，绝不删外部目标
     await writeSizedFile(path.join(tempDir, 'after-link.bin'), 800, later - 20 * MINUTE_MS)
     await setMtime(path.join(tempDir, 'newer.bin'), later - 30 * MINUTE_MS)
-    const evictedWithLink = await storage.sweepTemp(BOT, later, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const evictedWithLink = await storage.sweepTemp(BOT, later, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 800,
     })
     expect(evictedWithLink).toBe(3)
@@ -229,7 +233,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     // 4. tmp 目录本身被替换为符号链接时，安全跳过不触碰外部目录
     await rm(tempDir, { recursive: true, force: true })
     await symlink(outsideDir, tempDir)
-    const skipped = await storage.sweepTemp(BOT, later, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const skipped = await storage.sweepTemp(BOT, later, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 0,
       hotProtectMs: 0,
     })
@@ -243,7 +247,7 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
     await writeSizedFile(path.join(tempDir, 'sub', 'b.bin'), 400, now - 2 * DAY_MS)
     await setMtime(path.join(tempDir, 'sub'), now - 2 * DAY_MS)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
       maxBytes: 1000,
     })
 
@@ -257,16 +261,33 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
 
     const now = Date.now()
     const lockedDir = path.join(tempDir, 'locked-oldest')
-    await writeSizedFile(path.join(lockedDir, 'stuck.bin'), 1000, now - 4 * HOUR_MS)
+    const lockedFile = path.join(lockedDir, 'stuck.bin')
+    await writeSizedFile(lockedFile, 1000, now - 4 * HOUR_MS)
     await setMtime(lockedDir, now - 4 * HOUR_MS)
 
     await writeSizedFile(path.join(tempDir, 'removable-next.bin'), 1000, now - 2 * HOUR_MS)
     await writeSizedFile(path.join(tempDir, 'keep-newest.bin'), 500, now - 1 * HOUR_MS)
 
-    // 去除目录写权限，使递归删除其内部文件时触发 EACCES
-    await chmod(lockedDir, 0o555)
+    // POSIX 下通过目录只读触发 EACCES；Windows NTFS 不受 chmod(0o555) 删除限制，改用子进程占用目录 cwd 触发 EBUSY。
+    let winLock: ReturnType<typeof spawn> | null = null
+    if (process.platform === 'win32') {
+      winLock = spawn(
+        process.execPath,
+        ['-e', 'process.stdout.write("ok"); setTimeout(()=>{}, 30000)'],
+        {
+          cwd: lockedDir,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      )
+      await new Promise<void>((resolve, reject) => {
+        winLock!.stdout!.once('data', () => resolve())
+        winLock!.once('error', reject)
+      })
+    } else {
+      await chmod(lockedDir, 0o555)
+    }
     try {
-      const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+      const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM, {
         maxBytes: 1500,
       })
 
@@ -274,7 +295,18 @@ describe('BotStorage sweepTemp 体积配额与热保护', () => {
       expect(removed).toBe(1)
       expect((await readdir(tempDir)).sort()).toEqual(['keep-newest.bin', 'locked-oldest'])
     } finally {
-      await chmod(lockedDir, 0o700).catch(() => {})
+      if (winLock) {
+        await new Promise<void>((resolve) => {
+          if (winLock!.exitCode !== null || winLock!.killed) {
+            resolve()
+            return
+          }
+          winLock!.once('exit', () => resolve())
+          winLock!.kill()
+        })
+      } else {
+        await chmod(lockedDir, 0o700).catch(() => {})
+      }
     }
   })
 })

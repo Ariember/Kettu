@@ -24,7 +24,7 @@ impl Stage<'_> {
                     .px(px(6.))
                     .rounded(self.length("radius-sm", 4.))
                     .text_size(px(10.5))
-                    .font_family(self.face("code"))
+                    .font(self.code_font())
                     .bg(self.color("bg-code-inline"))
                     .text_color(self.color("code-inline"))
                     .child("pnpm test:unit"),
@@ -146,7 +146,7 @@ impl Stage<'_> {
                         .rounded(px(6.))
                         .bg(self.color("bg-subtle"))
                         .text_color(self.color("text-tertiary"))
-                        .font_family(self.face("code"))
+                        .font(self.code_font())
                         .text_size(px(10.))
                         .truncate()
                         .child(code),
@@ -177,7 +177,7 @@ impl Stage<'_> {
             .border(self.length("code-block-border-width", 0.5))
             .border_color(self.tinted("code-block-border", "border-subtle"))
             .bg(self.color("bg-code-block"))
-            .font_family(self.face("code"))
+            .font(self.code_font())
             .child(
                 row()
                     .px(px(10.))
@@ -223,7 +223,7 @@ impl Stage<'_> {
             .rounded(self.length("radius-md", 6.))
             .bg(self.color("terminal-background"))
             .text_color(self.color("terminal-foreground"))
-            .font_family(self.face("code"))
+            .font(self.code_font())
             .text_size(px(11.))
             .child(div().truncate().child("$ pnpm test"))
             .child(cursor);

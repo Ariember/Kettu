@@ -10,18 +10,19 @@ use crate::host_paths::{
     resolve_git_path, resolve_path,
 };
 use crate::worktrees::git_exec::{
-    DEFAULT_REMOVE_RETRY_DELAYS_MS, GitExecutor, HostBridge, NativeGitRunner,
-    WORKTREE_ADD_TIMEOUT_MS, WorktreeOpError,
+    DEFAULT_ADD_RETRY_DELAYS_MS, DEFAULT_REMOVE_RETRY_DELAYS_MS, GitExecResult, GitExecutor,
+    HostBridge, NativeGitRunner, WORKTREE_ADD_TIMEOUT_MS, WorktreeOpError,
 };
 use crate::worktrees::layout::{
-    DefaultRepositoriesSetting, MAX_BASE_REF_LENGTH, MAX_SUFFIX, RepoPathMapping,
-    ResolveRequestedResult, SelectRepositoriesResult, TASK_FOLDER_CONCURRENCY,
+    DefaultRepositoriesSetting, MAX_BASE_REF_LENGTH, MAX_LOST_NAMES, MAX_SUFFIX, RANDOM_SUFFIXES,
+    RepoPathMapping, ResolveRequestedResult, SelectRepositoriesResult, TASK_FOLDER_CONCURRENCY,
     WORKTREE_DEFAULT_REPO_LIMIT, base_ref_problem, branch_problem, compute_task_folder_layout,
-    fold_ref, folder_name_for, group_by_nesting_layers, has_nested_child,
-    infer_task_folder_project_root, is_node_absolute, is_worktree_gitdir_pointer,
-    nested_child_rel_paths, normalize_relative_repo_path, resolve_added_repository_path,
-    resolve_requested_repositories, select_worktree_repositories, sha256_hex_prefix8,
-    sort_deepest_first, stderr_mentions_broken_worktree, task_folder_name_for,
+    extract_unreadable_worktree_id, fold_ref, folder_name_for, group_by_nesting_layers,
+    has_nested_child, infer_task_folder_project_root, is_branch_made_meanwhile, is_node_absolute,
+    is_worktree_gitdir_pointer, name_with_suffix, nested_child_rel_paths,
+    normalize_relative_repo_path, resolve_added_repository_path, resolve_requested_repositories,
+    select_worktree_repositories, sha256_hex_prefix8, sort_deepest_first,
+    stderr_mentions_broken_worktree, task_folder_name_for,
 };
 use crate::worktrees::rollback::{
     RollbackWorktreeTarget, capture_worktree_pre_add_state, remove_container_safely_with_retry,
@@ -30,6 +31,7 @@ use crate::worktrees::rollback::{
 use crate::worktrees::task_folder::{
     self, CountExtraFilesInput, SharePlainEntriesInput, SharedRootInput,
 };
+use crate::worktrees::turns::{TurnGuard, acquire_turn};
 use crate::worktrees::verify::{
     self, EnsureRootInput, ProbeExplicitRepoInput, VerifyDotGitOutput, is_commit_oid,
 };
@@ -38,12 +40,15 @@ use napi::bindgen_prelude::{Env, Error, PromiseRaw, Result};
 use napi_derive::napi;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 const HOST_CALL_CHANNEL_CAPACITY: usize = 64;
+const MERGE_CHECK_CACHE_SIZE: usize = 4096;
+const MERGE_CACHE_INSTANCES_MAX: usize = 64;
 
 #[napi(object, object_from_js = false, use_nullable = true)]
 pub struct WorktreeHostCall {
@@ -140,7 +145,11 @@ struct WorktreeOpRequest {
     platform: String,
     home_dir: String,
     #[serde(default)]
+    add_retry_delays_ms: Option<Vec<u64>>,
+    #[serde(default)]
     remove_retry_delays_ms: Option<Vec<u64>>,
+    #[serde(default)]
+    merge_cache_id: Option<String>,
     #[serde(default)]
     exec_mode: Option<String>,
     #[serde(default)]
@@ -151,6 +160,8 @@ struct WorktreeOpRequest {
     host_status: bool,
     #[serde(default)]
     has_taken_by_pr: bool,
+    #[serde(default)]
+    has_still_wanted: bool,
     #[serde(default)]
     has_custom_realpath: bool,
     #[serde(default)]
@@ -181,6 +192,8 @@ enum WorktreeOpPayload {
         base: Option<String>,
         #[serde(rename = "wantedBranch")]
         wanted_branch: String,
+        #[serde(default, rename = "randomSuffixes")]
+        random_suffixes: Vec<String>,
         #[serde(default)]
         repositories: Option<Vec<String>>,
         #[serde(default, rename = "projectRepositories")]
@@ -209,6 +222,10 @@ enum WorktreeOpPayload {
         #[serde(rename = "branchMode")]
         branch_mode: String,
         expected: WorktreeInspectionData,
+        #[serde(default, rename = "onlySettled")]
+        only_settled: bool,
+        #[serde(default, rename = "finishLeftover")]
+        finish_leftover: bool,
     },
     AddRepository {
         #[serde(rename = "projectRoot")]
@@ -271,6 +288,10 @@ pub(crate) struct WorktreeRepositoryInspectionData {
     pub(crate) uncommitted: usize,
     pub(crate) unpushed: usize,
     pub(crate) merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unsaved_head: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unlisted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +303,10 @@ pub(crate) struct WorktreeInspectionData {
     pub(crate) uncommitted: usize,
     pub(crate) unpushed: usize,
     pub(crate) merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unsaved_head: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unlisted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) repositories: Option<Vec<WorktreeRepositoryInspectionData>>,
 }
@@ -345,9 +370,13 @@ pub async fn start_worktree_op(
         .map_err(|_| Error::from_reason("Invalid worktree operation request"))?;
     let platform = PlatformKind::parse(&req.platform)
         .map_err(|_| Error::from_reason("Unsupported worktree platform"))?;
+    let add_retry_delays = req
+        .add_retry_delays_ms
+        .unwrap_or_else(|| DEFAULT_ADD_RETRY_DELAYS_MS.to_vec());
     let retry_delays = req
         .remove_retry_delays_ms
         .unwrap_or_else(|| DEFAULT_REMOVE_RETRY_DELAYS_MS.to_vec());
+    let merge_cache = req.merge_cache_id.as_deref().map(get_merge_cache);
 
     let use_native_git = matches!(req.exec_mode.as_deref(), Some("native"));
     let git_executor = if use_native_git {
@@ -377,6 +406,7 @@ pub async fn start_worktree_op(
     let needs_channel = !use_native_git
         || req.host_status
         || req.has_taken_by_pr
+        || req.has_still_wanted
         || req.has_custom_realpath
         || req.has_custom_read_dot_git_pointer;
     let (call_tx, call_rx) = if needs_channel {
@@ -394,9 +424,11 @@ pub async fn start_worktree_op(
     let bridge = HostBridge::new(
         platform,
         req.home_dir,
+        add_retry_delays,
         retry_delays,
         git_executor,
         req.has_taken_by_pr,
+        req.has_still_wanted,
         req.has_custom_realpath,
         req.has_custom_read_dot_git_pointer,
         call_tx,
@@ -406,7 +438,7 @@ pub async fn start_worktree_op(
 
     let payload = req.payload;
     tokio::spawn(async move {
-        let outcome = match dispatch_op(&bridge, payload).await {
+        let outcome = match dispatch_op(&bridge, merge_cache.as_ref(), payload).await {
             Ok(result) => WorktreeOpOutcome {
                 ok: true,
                 result: Some(result),
@@ -438,6 +470,7 @@ pub async fn start_worktree_op(
 
 async fn dispatch_op(
     bridge: &HostBridge,
+    merge_cache: Option<&Arc<MergeCheckCache>>,
     payload: WorktreeOpPayload,
 ) -> std::result::Result<Value, WorktreeOpError> {
     match payload {
@@ -455,6 +488,7 @@ async fn dispatch_op(
             root,
             base,
             wanted_branch,
+            random_suffixes,
             repositories,
             project_repositories,
             ignore_repositories,
@@ -468,6 +502,7 @@ async fn dispatch_op(
                     root,
                     base,
                     wanted_branch,
+                    random_suffixes,
                     repositories,
                     project_repositories,
                     ignore_repositories,
@@ -490,7 +525,7 @@ async fn dispatch_op(
             project_path,
             record,
         } => {
-            let inspection = inspect_worktree(bridge, &project_path, &record).await?;
+            let inspection = inspect_worktree(bridge, merge_cache, &project_path, &record).await?;
             encode_value(inspection)
         }
         WorktreeOpPayload::Remove {
@@ -498,9 +533,21 @@ async fn dispatch_op(
             record,
             branch_mode,
             expected,
+            only_settled,
+            finish_leftover,
         } => {
             let mode = BranchRemovalMode::parse(&branch_mode)?;
-            let out = remove_worktree(bridge, &project_path, &record, mode, &expected).await?;
+            let out = remove_worktree(
+                bridge,
+                merge_cache,
+                &project_path,
+                &record,
+                mode,
+                &expected,
+                only_settled,
+                finish_leftover,
+            )
+            .await?;
             encode_value(out)
         }
         WorktreeOpPayload::AddRepository {
@@ -1165,6 +1212,370 @@ async fn is_valid_explicit_project_repo(
 }
 
 // ---------------------------------------------------------------------------
+// Per-instance merge-check LRU cache & per-repository turn helpers
+// ---------------------------------------------------------------------------
+
+type MergeCacheKey = (&'static str, String, String, String);
+type MergeCacheValue = watch::Receiver<Option<Option<bool>>>;
+
+struct MergeCheckCache {
+    inner: Mutex<MergeCheckCacheInner>,
+}
+
+struct MergeCheckCacheInner {
+    entries: HashMap<MergeCacheKey, MergeCacheValue>,
+    order: VecDeque<MergeCacheKey>,
+}
+
+impl MergeCheckCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MergeCheckCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn touch(order: &mut VecDeque<MergeCacheKey>, key: &MergeCacheKey) {
+        if let Some(pos) = order.iter().position(|k| k == key) {
+            order.remove(pos);
+        }
+        order.push_back(key.clone());
+    }
+
+    fn begin(
+        &self,
+        key: MergeCacheKey,
+    ) -> (Option<watch::Sender<Option<Option<bool>>>>, MergeCacheValue) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.entries.get(&key).cloned() {
+            Self::touch(&mut guard.order, &key);
+            return (None, existing);
+        }
+        let (tx, rx) = watch::channel(None);
+        guard.entries.insert(key.clone(), rx.clone());
+        guard.order.push_back(key);
+        while guard.entries.len() > MERGE_CHECK_CACHE_SIZE {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        (Some(tx), rx)
+    }
+
+    fn evict_if_same(&self, key: &MergeCacheKey, tx: &watch::Sender<Option<Option<bool>>>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.entries.get(key).is_some_and(|rx| rx.same_channel(&tx.subscribe())) {
+            guard.entries.remove(key);
+            if let Some(pos) = guard.order.iter().position(|k| k == key) {
+                guard.order.remove(pos);
+            }
+        }
+    }
+}
+
+struct MergeCacheRegistry {
+    by_id: HashMap<String, Arc<MergeCheckCache>>,
+    order: VecDeque<String>,
+}
+
+static MERGE_CACHES: LazyLock<Mutex<MergeCacheRegistry>> = LazyLock::new(|| {
+    Mutex::new(MergeCacheRegistry {
+        by_id: HashMap::new(),
+        order: VecDeque::new(),
+    })
+});
+
+fn get_merge_cache(id: &str) -> Arc<MergeCheckCache> {
+    let mut guard = MERGE_CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.by_id.get(id).cloned() {
+        if let Some(pos) = guard.order.iter().position(|k| k == id) {
+            guard.order.remove(pos);
+        }
+        guard.order.push_back(id.to_owned());
+        return existing;
+    }
+    let cache = Arc::new(MergeCheckCache::new());
+    guard.by_id.insert(id.to_owned(), Arc::clone(&cache));
+    guard.order.push_back(id.to_owned());
+    while guard.by_id.len() > MERGE_CACHE_INSTANCES_MAX {
+        if let Some(oldest) = guard.order.pop_front() {
+            guard.by_id.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    cache
+}
+
+struct MergeLeaderGuard<'a> {
+    cache: &'a MergeCheckCache,
+    key: MergeCacheKey,
+    tx: Option<watch::Sender<Option<Option<bool>>>>,
+}
+
+impl Drop for MergeLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.cache.evict_if_same(&self.key, &tx);
+            tx.send_replace(Some(None));
+        }
+    }
+}
+
+async fn remembered_merge_check<F, Fut>(
+    bridge: &HostBridge,
+    cache: Option<&Arc<MergeCheckCache>>,
+    name: &'static str,
+    cwd: &str,
+    target: &str,
+    head: &str,
+    compute: F,
+) -> std::result::Result<bool, WorktreeOpError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Option<bool>, WorktreeOpError>>,
+{
+    let Some(cache) = cache else {
+        return Ok(compute().await?.unwrap_or(false));
+    };
+    let key = (name, cwd.to_owned(), target.to_owned(), head.to_owned());
+    let (leader_tx, mut rx) = cache.begin(key.clone());
+    if let Some(tx) = leader_tx {
+        let mut guard = MergeLeaderGuard {
+            cache,
+            key: key.clone(),
+            tx: Some(tx),
+        };
+        let computed = compute().await;
+        match computed {
+            Ok(Some(answer)) => {
+                if let Some(tx) = guard.tx.take() {
+                    tx.send_replace(Some(Some(answer)));
+                }
+                return Ok(answer);
+            }
+            Ok(None) => {
+                // Drop guard evicts and wakes any waiters with `None`.
+                drop(guard);
+                return Ok(false);
+            }
+            Err(err) => {
+                drop(guard);
+                return Err(err);
+            }
+        }
+    }
+
+    let mut cancel_rx = bridge.cancel_receiver();
+    let result = tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|v| *v) => return Err(WorktreeOpError::Cancelled),
+        waited = rx.wait_for(Option::is_some) => waited.ok().and_then(|v| *v).flatten(),
+    };
+    Ok(result.unwrap_or(false))
+}
+
+async fn in_turn_for_repos(
+    bridge: &HostBridge,
+    repos: &[String],
+) -> std::result::Result<TurnGuard, WorktreeOpError> {
+    let mut keys = Vec::with_capacity(repos.len());
+    for repo in repos {
+        keys.push(bridge.turn_key(repo).await?);
+    }
+    acquire_turn(keys, bridge.cancel_receiver()).await
+}
+
+static FALLBACK_SUFFIX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn branch_candidates(wanted: &str, random_suffixes: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(MAX_SUFFIX + RANDOM_SUFFIXES);
+    out.push(wanted.to_owned());
+    for n in 2..=MAX_SUFFIX {
+        out.push(name_with_suffix(wanted, &n.to_string()));
+    }
+    for i in 0..RANDOM_SUFFIXES {
+        let raw = random_suffixes
+            .get(i)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let suffix = match raw {
+            Some(s) => s.chars().take(6).collect::<String>(),
+            None => {
+                let seq = FALLBACK_SUFFIX_SEQ.fetch_add(1, Ordering::Relaxed);
+                let hash = sha256_hex_prefix8(&format!("{wanted}:{seq}:{i}"));
+                hash.chars().take(6).collect::<String>()
+            }
+        };
+        out.push(name_with_suffix(wanted, &suffix));
+    }
+    out
+}
+
+async fn claim_folder(folder: &str) -> std::result::Result<bool, WorktreeOpError> {
+    match tokio::fs::create_dir(folder).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(WorktreeOpError::errno_from_io(
+            &err,
+            "Could not create worktree directory",
+        )),
+    }
+}
+
+async fn met_unreadable_record(
+    bridge: &HostBridge,
+    repo: &str,
+    target_path: &str,
+    result: &GitExecResult,
+) -> bool {
+    if result.failure.is_some() {
+        return false;
+    }
+    let Some(id) = extract_unreadable_worktree_id(&result.stderr) else {
+        return false;
+    };
+    let Ok(Some(common_dir)) = bridge.common_git_dir(repo).await else {
+        return false;
+    };
+    let is_windows = bridge.is_windows();
+    let record_dir = join_path(
+        &join_path(&common_dir, "worktrees", is_windows),
+        &id,
+        is_windows,
+    );
+    let gitdir_file = join_path(&record_dir, "gitdir", is_windows);
+    let pointer = tokio::fs::read_to_string(&gitdir_file)
+        .await
+        .unwrap_or_default();
+    let trimmed = pointer.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let resolved = resolve_git_path(&record_dir, trimmed, is_windows);
+    let folder = dirname_for_platform(&resolved, is_windows);
+    let (canon_folder, canon_target) = tokio::join!(
+        bridge.canonical_or_resolved(&folder),
+        bridge.canonical_or_resolved(target_path),
+    );
+    !bridge.same_path(&canon_folder, &canon_target)
+}
+
+async fn clear_failed_add(
+    bridge: &HostBridge,
+    target: &RollbackWorktreeTarget,
+    branch: &str,
+) -> bool {
+    let Ok(listed) = bridge.list_worktrees(&target.repo).await else {
+        return false;
+    };
+    let canonical_target = bridge.canonical_or_resolved(&target.path).await;
+    if listed
+        .iter()
+        .any(|entry| bridge.same_path(&entry.path, &canonical_target))
+    {
+        return false;
+    }
+    let target_owned = target.path.clone();
+    let empty_or_missing =
+        tokio::task::spawn_blocking(move || match std::fs::read_dir(&target_owned) {
+            Ok(mut iter) => iter.next().is_none(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        })
+        .await
+        .unwrap_or(false);
+    if !empty_or_missing {
+        return false;
+    }
+
+    let Ok(head) = bridge.branch_head(&target.repo, branch).await else {
+        return false;
+    };
+    let Some(head_oid) = head else {
+        return true;
+    };
+    let folded_branch = fold_ref(branch, bridge.platform);
+    if head_oid != target.base_oid
+        || target.branch_existed_before
+        || listed.iter().any(|entry| {
+            entry
+                .branch
+                .as_deref()
+                .is_some_and(|b| fold_ref(b, bridge.platform) == folded_branch)
+        })
+    {
+        return false;
+    }
+
+    let ref_name = format!("refs/heads/{branch}");
+    let Ok(log) = bridge
+        .git_default(
+            &target.repo,
+            &["log", "-g", "--format=%gs", &ref_name, "--"],
+        )
+        .await
+    else {
+        return false;
+    };
+    if !log.ok() || log.stdout.trim() != format!("branch: Created from {}", target.base_oid) {
+        return false;
+    }
+    bridge
+        .git_default(
+            &target.repo,
+            &["update-ref", "-d", &ref_name, &target.base_oid],
+        )
+        .await
+        .is_ok_and(|res| res.ok())
+}
+
+async fn run_worktree_add(
+    bridge: &HostBridge,
+    repo: &str,
+    target_path: &str,
+    args: &[String],
+    created: Option<(&RollbackWorktreeTarget, &str)>,
+) -> std::result::Result<GitExecResult, WorktreeOpError> {
+    let mut full_args: Vec<String> = bridge
+        .long_paths()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    full_args.extend(args.iter().cloned());
+
+    let mut result = bridge
+        .git(repo, &full_args, WORKTREE_ADD_TIMEOUT_MS)
+        .await?;
+    for &delay in &bridge.add_retry_delays_ms {
+        if result.ok() || !met_unreadable_record(bridge, repo, target_path, &result).await {
+            return Ok(result);
+        }
+        bridge.sleep_cancellable(delay).await?;
+        let cleared = match created {
+            None => true,
+            Some((target, branch)) => clear_failed_add(bridge, target, branch).await,
+        };
+        if cleared {
+            result = bridge
+                .git(repo, &full_args, WORKTREE_ADD_TIMEOUT_MS)
+                .await?;
+        }
+    }
+    if !result.ok()
+        && let Some((target, branch)) = created
+        && met_unreadable_record(bridge, repo, target_path, &result).await
+    {
+        let _ = clear_failed_add(bridge, target, branch).await;
+    }
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
 // create (single-repo + multi-repo task folder)
 // ---------------------------------------------------------------------------
 
@@ -1174,6 +1585,7 @@ struct CreateParams {
     root: Option<String>,
     base: Option<String>,
     wanted_branch: String,
+    random_suffixes: Vec<String>,
     repositories: Option<Vec<String>>,
     project_repositories: Option<Vec<String>>,
     ignore_repositories: Option<Vec<String>>,
@@ -1398,6 +1810,10 @@ async fn create_single(
 ) -> std::result::Result<WorktreeRecordData, WorktreeOpError> {
     let is_windows = bridge.is_windows();
     let project = &params.project_path;
+    // Acquire the repository turn up front so back-to-back calls on the same repository execute
+    // in arrival order without racing on setup queries before entering the queue.
+    let _turn = in_turn_for_repos(bridge, std::slice::from_ref(project)).await?;
+
     let (canonical_project, canonical_repo_root, is_subdir) =
         bridge.resolve_repo_root(project).await;
     let repo_root = if is_subdir {
@@ -1422,13 +1838,10 @@ async fn create_single(
     let wanted = &params.wanted_branch;
     let root = ensure_root_for(bridge, repo_root, params.root.as_deref()).await?;
     let taken = taken_names(bridge, repo_root).await?;
+    let registered = bridge.registered_folders(repo_root).await;
+    let mut lost = 0usize;
 
-    for n in 1..=MAX_SUFFIX {
-        let branch = if n == 1 {
-            wanted.clone()
-        } else {
-            format!("{wanted}-{n}")
-        };
+    for branch in branch_candidates(wanted, &params.random_suffixes) {
         check_branch(&branch)?;
         if taken.is_taken_git(&branch, bridge.platform)
             || bridge.taken_by_pull_request(&branch).await?
@@ -1439,7 +1852,13 @@ async fn create_single(
         if !inside_root(&root, &folder, is_windows) {
             return Err(WorktreeOpError::OutsideRoot);
         }
-        if bridge.path_exists(&folder).await? {
+        if registered
+            .iter()
+            .any(|entry| bridge.same_path(entry, &folder))
+        {
+            continue;
+        }
+        if !claim_folder(&folder).await? {
             continue;
         }
         let pre_add = capture_worktree_pre_add_state(bridge, repo_root, &branch, &folder).await;
@@ -1450,12 +1869,8 @@ async fn create_single(
             pre_add,
             false,
         );
-        let mut add_args: Vec<String> = bridge
-            .long_paths()
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        add_args.extend([
+        attempt.dir_existed_before = false;
+        let add_args = vec![
             "worktree".to_owned(),
             "add".to_owned(),
             "-b".to_owned(),
@@ -1463,14 +1878,32 @@ async fn create_single(
             "--".to_owned(),
             folder.clone(),
             resolved_base.base_oid.clone(),
-        ]);
+        ];
 
-        let result = bridge
-            .git(repo_root, &add_args, WORKTREE_ADD_TIMEOUT_MS)
-            .await;
-        if let Err(err) = check_checkout(result) {
-            rollback_attempted_worktree(bridge, &attempt, &branch, Some(&root)).await;
-            return Err(err);
+        let result = run_worktree_add(
+            bridge,
+            repo_root,
+            &folder,
+            &add_args,
+            Some((&attempt, &branch)),
+        )
+        .await;
+        match result {
+            Ok(res) if res.ok() => {}
+            Ok(res) => {
+                rollback_attempted_worktree(bridge, &attempt, &branch, Some(&root)).await;
+                let _ = tokio::fs::remove_dir(&folder).await;
+                if is_branch_made_meanwhile(&res.stderr) && lost < MAX_LOST_NAMES {
+                    lost += 1;
+                    continue;
+                }
+                return Err(WorktreeOpError::git_error("git worktree add", res));
+            }
+            Err(err) => {
+                rollback_attempted_worktree(bridge, &attempt, &branch, Some(&root)).await;
+                let _ = tokio::fs::remove_dir(&folder).await;
+                return Err(err);
+            }
         }
         attempt.worktree_add_succeeded = true;
 
@@ -1581,313 +2014,356 @@ async fn create_task_folder(
             base: raw_base.clone(),
         });
     }
-    let base_by_key: HashMap<String, RepoBaseResolution> = resolved_bases
-        .into_iter()
-        .map(|entry| (path_key(&entry.repo, is_windows), entry))
-        .collect();
+    let base_by_key = Arc::new(
+        resolved_bases
+            .into_iter()
+            .map(|entry| (path_key(&entry.repo, is_windows), entry))
+            .collect::<HashMap<String, RepoBaseResolution>>(),
+    );
 
     let wanted = &params.wanted_branch;
     let root = ensure_root_for(bridge, owner_root, params.root.as_deref()).await?;
     let project_name = folder_name(owner_root, is_windows);
 
-    let b_clone = bridge.clone();
-    let taken_list = map_limit(selected.clone(), TASK_FOLDER_CONCURRENCY, move |repo| {
-        let b = b_clone.clone();
-        async move { taken_names(&b, &repo).await }
-    })
-    .await?;
+    for lost in 0..=MAX_LOST_NAMES {
+        let b_clone = bridge.clone();
+        let taken_list = map_limit(selected.clone(), TASK_FOLDER_CONCURRENCY, move |repo| {
+            let b = b_clone.clone();
+            async move { taken_names(&b, &repo).await }
+        })
+        .await?;
+        let b_clone = bridge.clone();
+        let registered: Vec<String> =
+            map_limit(selected.clone(), TASK_FOLDER_CONCURRENCY, move |repo| {
+                let b = b_clone.clone();
+                async move { Ok(b.registered_folders(&repo).await) }
+            })
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
 
-    let mut chosen: Option<(String, String)> = None;
-    for n in 1..=MAX_SUFFIX {
-        let branch = if n == 1 {
-            wanted.clone()
-        } else {
-            format!("{wanted}-{n}")
-        };
-        check_branch(&branch)?;
-        let git_taken = taken_list
-            .iter()
-            .any(|t| t.is_taken_git(&branch, bridge.platform));
-        if git_taken || bridge.taken_by_pull_request(&branch).await? {
-            continue;
-        }
-        let candidate = join_path(
-            &root,
-            &task_folder_name_for(&project_name, &branch, is_windows),
-            is_windows,
-        );
-        if !inside_root(&root, &candidate, is_windows) {
-            return Err(WorktreeOpError::OutsideRoot);
-        }
-        if bridge.path_exists(&candidate).await? {
-            continue;
-        }
-        chosen = Some((branch, candidate));
-        break;
-    }
-
-    let Some((chosen_branch, container)) = chosen else {
-        return Err(WorktreeOpError::NamesTaken {
-            first: wanted.clone(),
-            last: format!("{wanted}-{MAX_SUFFIX}"),
-        });
-    };
-
-    // Exclusive creation is required before a rollback can remove this entire tree.
-    bridge.check_cancelled()?;
-    tokio::fs::create_dir(&container).await.map_err(|err| {
-        WorktreeOpError::errno_from_io(&err, "Could not create worktree container")
-    })?;
-    let canonical_container = bridge.canonical(&container).await?;
-    let layout = compute_task_folder_layout(
-        &canonical_container,
-        owner_root,
-        &params.project_path,
-        &selected,
-        bridge.platform,
-    )
-    .map_err(|message| WorktreeOpError::RawGitError { message })?;
-
-    let all_layout_paths: Vec<String> = layout
-        .repositories
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
-    let layers = group_by_nesting_layers(
-        &layout.repositories,
-        |entry| entry.path.as_str(),
-        is_windows,
-    );
-
-    let created: Arc<Mutex<Vec<WorktreeRepositoryRecordData>>> = Arc::new(Mutex::new(Vec::new()));
-    let attempted: Arc<Mutex<Vec<RollbackWorktreeTarget>>> = Arc::new(Mutex::new(Vec::new()));
-    let first_error: Arc<Mutex<Option<WorktreeOpError>>> = Arc::new(Mutex::new(None));
-    let base_by_key = Arc::new(base_by_key);
-    let all_layout_paths = Arc::new(all_layout_paths);
-
-    for layer in layers {
-        if first_error.lock().ok().is_some_and(|g| g.is_some()) {
+        let mut chosen: Option<(String, String)> = None;
+        for branch in branch_candidates(wanted, &params.random_suffixes) {
+            check_branch(&branch)?;
+            let git_taken = taken_list
+                .iter()
+                .any(|t| t.is_taken_git(&branch, bridge.platform));
+            if git_taken || bridge.taken_by_pull_request(&branch).await? {
+                continue;
+            }
+            let candidate = join_path(
+                &root,
+                &task_folder_name_for(&project_name, &branch, is_windows),
+                is_windows,
+            );
+            if !inside_root(&root, &candidate, is_windows) {
+                return Err(WorktreeOpError::OutsideRoot);
+            }
+            if registered.iter().any(|entry| {
+                bridge.same_path(entry, &candidate) || is_inside(entry, &candidate, is_windows)
+            }) {
+                continue;
+            }
+            bridge.check_cancelled()?;
+            if !claim_folder(&candidate).await? {
+                continue;
+            }
+            chosen = Some((branch, candidate));
             break;
         }
-        let semaphore = Arc::new(Semaphore::new(TASK_FOLDER_CONCURRENCY));
-        let mut set = JoinSet::new();
 
-        for entry in layer {
-            let sem = Arc::clone(&semaphore);
-            let b = bridge.clone();
-            let chosen_branch = chosen_branch.clone();
-            let base_map = Arc::clone(&base_by_key);
-            let all_paths = Arc::clone(&all_layout_paths);
-            let created_ref = Arc::clone(&created);
-            let attempted_ref = Arc::clone(&attempted);
-            let err_ref = Arc::clone(&first_error);
+        let Some((chosen_branch, container)) = chosen else {
+            return Err(WorktreeOpError::NamesTaken {
+                first: wanted.clone(),
+                last: format!("{wanted}-{MAX_SUFFIX}"),
+            });
+        };
 
-            set.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return;
-                };
-                if err_ref.lock().ok().is_some_and(|g| g.is_some()) {
-                    return;
-                }
-                let run_entry: std::result::Result<(), WorktreeOpError> = async {
-                    let info = base_map
-                        .get(&path_key(&entry.repo, is_windows))
-                        .ok_or_else(|| WorktreeOpError::RawGitError {
-                            message: "Missing resolved base for repository".to_owned(),
-                        })?;
-                    let parent_dir = dirname_for_platform(&entry.path, is_windows);
-                    if !parent_dir.is_empty() {
-                        b.mkdir_all(&parent_dir).await?;
-                    }
-                    let pre_add = capture_worktree_pre_add_state(
-                        &b,
-                        &entry.repo,
-                        &chosen_branch,
-                        &entry.path,
-                    )
-                    .await;
+        let canonical_container = bridge.canonical(&container).await?;
+        let layout = compute_task_folder_layout(
+            &canonical_container,
+            owner_root,
+            &params.project_path,
+            &selected,
+            bridge.platform,
+        )
+        .map_err(|message| WorktreeOpError::RawGitError { message })?;
+
+        let all_layout_paths = Arc::new(
+            layout
+                .repositories
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<String>>(),
+        );
+        let layers = group_by_nesting_layers(
+            &layout.repositories,
+            |entry| entry.path.as_str(),
+            is_windows,
+        );
+
+        let created: Arc<Mutex<Vec<WorktreeRepositoryRecordData>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let attempted: Arc<Mutex<Vec<RollbackWorktreeTarget>>> = Arc::new(Mutex::new(Vec::new()));
+        let first_error: Arc<Mutex<Option<WorktreeOpError>>> = Arc::new(Mutex::new(None));
+        let made_meanwhile = Arc::new(AtomicBool::new(false));
+
+        for layer in layers {
+            if first_error.lock().ok().is_some_and(|g| g.is_some()) {
+                break;
+            }
+            let semaphore = Arc::new(Semaphore::new(TASK_FOLDER_CONCURRENCY));
+            let mut set = JoinSet::new();
+
+            for entry in layer {
+                let sem = Arc::clone(&semaphore);
+                let b = bridge.clone();
+                let chosen_branch = chosen_branch.clone();
+                let base_map = Arc::clone(&base_by_key);
+                let all_paths = Arc::clone(&all_layout_paths);
+                let created_ref = Arc::clone(&created);
+                let attempted_ref = Arc::clone(&attempted);
+                let err_ref = Arc::clone(&first_error);
+                let made_meanwhile_ref = Arc::clone(&made_meanwhile);
+
+                set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
                     if err_ref.lock().ok().is_some_and(|g| g.is_some()) {
-                        return Ok(());
+                        return;
                     }
-                    let attempt_idx = {
-                        let mut guard = attempted_ref
-                            .lock()
-                            .map_err(|_| WorktreeOpError::Cancelled)?;
-                        let idx = guard.len();
-                        guard.push(RollbackWorktreeTarget::from_pre_add(
+                    let run_entry: std::result::Result<(), WorktreeOpError> = async {
+                        let info = base_map
+                            .get(&path_key(&entry.repo, is_windows))
+                            .ok_or_else(|| WorktreeOpError::RawGitError {
+                                message: "Missing resolved base for repository".to_owned(),
+                            })?;
+                        let parent_dir = dirname_for_platform(&entry.path, is_windows);
+                        if !parent_dir.is_empty() {
+                            b.mkdir_all(&parent_dir).await?;
+                        }
+                        let _turn =
+                            in_turn_for_repos(&b, std::slice::from_ref(&entry.repo)).await?;
+                        if err_ref.lock().ok().is_some_and(|g| g.is_some()) {
+                            return Ok(());
+                        }
+                        let pre_add = capture_worktree_pre_add_state(
+                            &b,
+                            &entry.repo,
+                            &chosen_branch,
+                            &entry.path,
+                        )
+                        .await;
+                        if err_ref.lock().ok().is_some_and(|g| g.is_some()) {
+                            return Ok(());
+                        }
+                        let attempt_target = RollbackWorktreeTarget::from_pre_add(
                             entry.repo.clone(),
                             entry.path.clone(),
                             info.base_oid.clone(),
                             pre_add,
                             false,
-                        ));
-                        idx
-                    };
+                        );
+                        let attempt_idx = {
+                            let mut guard = attempted_ref
+                                .lock()
+                                .map_err(|_| WorktreeOpError::Cancelled)?;
+                            let idx = guard.len();
+                            guard.push(attempt_target.clone());
+                            idx
+                        };
 
-                    let path_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
-                    let mut add_args: Vec<String> =
-                        b.long_paths().iter().map(|s| (*s).to_owned()).collect();
-                    if has_nested_child(&entry.path, &path_refs, is_windows) {
-                        add_args.push("-c".to_owned());
-                        add_args.push("submodule.recurse=false".to_owned());
-                    }
-                    add_args.extend([
-                        "worktree".to_owned(),
-                        "add".to_owned(),
-                        "-b".to_owned(),
-                        chosen_branch.clone(),
-                        "--".to_owned(),
-                        entry.path.clone(),
-                        info.base_oid.clone(),
-                    ]);
-
-                    check_checkout(b.git(&entry.repo, &add_args, WORKTREE_ADD_TIMEOUT_MS).await)?;
-                    if let Ok(mut guard) = attempted_ref.lock()
-                        && let Some(slot) = guard.get_mut(attempt_idx)
-                    {
-                        slot.worktree_add_succeeded = true;
-                    }
-                    let canonical_entry_path = b.canonical(&entry.path).await?;
-                    if let Ok(mut guard) = attempted_ref.lock()
-                        && let Some(slot) = guard.get_mut(attempt_idx)
-                    {
-                        slot.path = canonical_entry_path.clone();
-                    }
-                    match b.verify_dot_git(&canonical_entry_path).await {
-                        VerifyDotGitOutput::Ok { .. } => {}
-                        VerifyDotGitOutput::Err { reason, .. } => {
-                            return Err(WorktreeOpError::RawGitError { message: reason });
+                        let path_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
+                        let mut add_args: Vec<String> = Vec::new();
+                        if has_nested_child(&entry.path, &path_refs, is_windows) {
+                            add_args.push("-c".to_owned());
+                            add_args.push("submodule.recurse=false".to_owned());
                         }
-                    }
-                    if let Ok(mut guard) = created_ref.lock() {
-                        guard.push(WorktreeRepositoryRecordData {
-                            repo: entry.repo.clone(),
-                            path: canonical_entry_path,
-                            base: info.base.clone(),
-                            base_oid: info.base_oid.clone(),
-                        });
-                    }
-                    Ok(())
-                }
-                .await;
+                        add_args.extend([
+                            "worktree".to_owned(),
+                            "add".to_owned(),
+                            "-b".to_owned(),
+                            chosen_branch.clone(),
+                            "--".to_owned(),
+                            entry.path.clone(),
+                            info.base_oid.clone(),
+                        ]);
 
-                if let Err(err) = run_entry
-                    && let Ok(mut guard) = err_ref.lock()
-                    && guard.is_none()
-                {
-                    *guard = Some(err);
-                }
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            if joined.is_err()
-                && let Ok(mut first) = first_error.lock()
-                && first.is_none()
-            {
-                *first = Some(WorktreeOpError::RawGitError {
-                    message: "Worktree checkout task failed".to_owned(),
+                        let res = run_worktree_add(
+                            &b,
+                            &entry.repo,
+                            &entry.path,
+                            &add_args,
+                            Some((&attempt_target, &chosen_branch)),
+                        )
+                        .await?;
+                        if !res.ok() {
+                            if is_branch_made_meanwhile(&res.stderr) {
+                                made_meanwhile_ref.store(true, Ordering::SeqCst);
+                            }
+                            return Err(WorktreeOpError::git_error("git worktree add", res));
+                        }
+                        if let Ok(mut guard) = attempted_ref.lock()
+                            && let Some(slot) = guard.get_mut(attempt_idx)
+                        {
+                            slot.worktree_add_succeeded = true;
+                        }
+                        let canonical_entry_path = b.canonical(&entry.path).await?;
+                        if let Ok(mut guard) = attempted_ref.lock()
+                            && let Some(slot) = guard.get_mut(attempt_idx)
+                        {
+                            slot.path = canonical_entry_path.clone();
+                        }
+                        match b.verify_dot_git(&canonical_entry_path).await {
+                            VerifyDotGitOutput::Ok { .. } => {}
+                            VerifyDotGitOutput::Err { reason, .. } => {
+                                return Err(WorktreeOpError::RawGitError { message: reason });
+                            }
+                        }
+                        if let Ok(mut guard) = created_ref.lock() {
+                            guard.push(WorktreeRepositoryRecordData {
+                                repo: entry.repo.clone(),
+                                path: canonical_entry_path,
+                                base: info.base.clone(),
+                                base_oid: info.base_oid.clone(),
+                            });
+                        }
+                        Ok(())
+                    }
+                    .await;
+
+                    if let Err(err) = run_entry
+                        && let Ok(mut guard) = err_ref.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(err);
+                    }
                 });
+            }
+            while let Some(joined) = set.join_next().await {
+                if joined.is_err()
+                    && let Ok(mut first) = first_error.lock()
+                    && first.is_none()
+                {
+                    *first = Some(WorktreeOpError::RawGitError {
+                        message: "Worktree checkout task failed".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let finalize: std::result::Result<WorktreeRecordData, WorktreeOpError> = async {
+            if let Some(err) = first_error.lock().ok().and_then(|mut g| g.take()) {
+                return Err(err);
+            }
+
+            bridge.check_cancelled()?;
+            let created_list = created
+                .lock()
+                .map_err(|_| WorktreeOpError::Cancelled)?
+                .clone();
+            let created_by_key: HashMap<String, WorktreeRepositoryRecordData> = created_list
+                .into_iter()
+                .map(|item| (path_key(&item.repo, is_windows), item))
+                .collect();
+            let mut ordered_repos = Vec::with_capacity(selected.len());
+            for repo in &selected {
+                let item = created_by_key
+                    .get(&path_key(repo, is_windows))
+                    .cloned()
+                    .ok_or_else(|| WorktreeOpError::RawGitError {
+                        message: "Missing created repository record".to_owned(),
+                    })?;
+                ordered_repos.push(item);
+            }
+
+            let owner_is_repo = all_project_repos.iter().any(|repo| {
+                bridge.same_path(owner_root, repo) || is_inside(owner_root, repo, is_windows)
+            });
+            if !owner_is_repo {
+                let share_req = SharePlainEntriesInput {
+                    source_dir: owner_root.to_owned(),
+                    target_dir: layout.project_root.clone(),
+                    repository_roots: all_project_repos.to_vec(),
+                    platform: bridge.platform.as_str().to_owned(),
+                    share_mode: None,
+                    agent_dir_copy_limits: None,
+                };
+                let share_out = tokio::task::spawn_blocking(move || {
+                    task_folder::share_plain_entries(&share_req, is_windows)
+                })
+                .await
+                .map_err(|_| WorktreeOpError::RawGitError {
+                    message: "Plain entry sharing worker failed".to_owned(),
+                })?
+                .map_err(|message| WorktreeOpError::RawGitError { message })?;
+                bridge.push_warnings(share_out.warnings);
+            }
+
+            bridge.mkdir_all(&layout.cwd).await?;
+            let canonical_cwd = bridge.canonical(&layout.cwd).await?;
+
+            let primary = ordered_repos
+                .iter()
+                .find(|item| {
+                    bridge.same_path(&params.project_path, &item.repo)
+                        || is_inside(&params.project_path, &item.repo, is_windows)
+                })
+                .or_else(|| {
+                    explicit_base.as_ref().and_then(|_| {
+                        ordered_repos.iter().find(|item| {
+                            base_by_key
+                                .get(&path_key(&item.repo, is_windows))
+                                .is_some_and(|info| info.matched_preferred)
+                        })
+                    })
+                })
+                .unwrap_or(&ordered_repos[0]);
+
+            let cwd =
+                (!bridge.same_path(&canonical_cwd, &canonical_container)).then_some(canonical_cwd);
+            bridge.check_cancelled()?;
+            Ok(WorktreeRecordData {
+                path: canonical_container.clone(),
+                cwd,
+                branch: chosen_branch.clone(),
+                base: primary.base.clone(),
+                base_oid: primary.base_oid.clone(),
+                repositories: Some(ordered_repos),
+            })
+        }
+        .await;
+
+        match finalize {
+            Ok(record) => return Ok(record),
+            Err(err) => {
+                let attempted_list = attempted.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let rollback_repos: Vec<String> =
+                    attempted_list.iter().map(|e| e.repo.clone()).collect();
+                let (cleanup, _guard) = bridge.for_rollback();
+                let _rollback_turn = in_turn_for_repos(&cleanup, &rollback_repos).await.ok();
+                rollback_task_folder(
+                    bridge,
+                    &canonical_container,
+                    &chosen_branch,
+                    &attempted_list,
+                    true,
+                )
+                .await;
+                if made_meanwhile.load(Ordering::SeqCst) && lost < MAX_LOST_NAMES {
+                    continue;
+                }
+                return Err(err);
             }
         }
     }
 
-    let finalize: std::result::Result<WorktreeRecordData, WorktreeOpError> = async {
-        if let Some(err) = first_error.lock().ok().and_then(|mut g| g.take()) {
-            return Err(err);
-        }
-
-        bridge.check_cancelled()?;
-        let created_list = created
-            .lock()
-            .map_err(|_| WorktreeOpError::Cancelled)?
-            .clone();
-        let created_by_key: HashMap<String, WorktreeRepositoryRecordData> = created_list
-            .into_iter()
-            .map(|item| (path_key(&item.repo, is_windows), item))
-            .collect();
-        let mut ordered_repos = Vec::with_capacity(selected.len());
-        for repo in &selected {
-            let item = created_by_key
-                .get(&path_key(repo, is_windows))
-                .cloned()
-                .ok_or_else(|| WorktreeOpError::RawGitError {
-                    message: "Missing created repository record".to_owned(),
-                })?;
-            ordered_repos.push(item);
-        }
-
-        let owner_is_repo = all_project_repos.iter().any(|repo| {
-            bridge.same_path(owner_root, repo) || is_inside(owner_root, repo, is_windows)
-        });
-        if !owner_is_repo {
-            let share_req = SharePlainEntriesInput {
-                source_dir: owner_root.to_owned(),
-                target_dir: layout.project_root.clone(),
-                repository_roots: all_project_repos.to_vec(),
-                platform: bridge.platform.as_str().to_owned(),
-                share_mode: None,
-                agent_dir_copy_limits: None,
-            };
-            let share_out = tokio::task::spawn_blocking(move || {
-                task_folder::share_plain_entries(&share_req, is_windows)
-            })
-            .await
-            .map_err(|_| WorktreeOpError::RawGitError {
-                message: "Plain entry sharing worker failed".to_owned(),
-            })?
-            .map_err(|message| WorktreeOpError::RawGitError { message })?;
-            bridge.push_warnings(share_out.warnings);
-        }
-
-        bridge.mkdir_all(&layout.cwd).await?;
-        let canonical_cwd = bridge.canonical(&layout.cwd).await?;
-
-        let primary = ordered_repos
-            .iter()
-            .find(|item| {
-                bridge.same_path(&params.project_path, &item.repo)
-                    || is_inside(&params.project_path, &item.repo, is_windows)
-            })
-            .or_else(|| {
-                explicit_base.as_ref().and_then(|_| {
-                    ordered_repos.iter().find(|item| {
-                        base_by_key
-                            .get(&path_key(&item.repo, is_windows))
-                            .is_some_and(|info| info.matched_preferred)
-                    })
-                })
-            })
-            .unwrap_or(&ordered_repos[0]);
-
-        let cwd =
-            (!bridge.same_path(&canonical_cwd, &canonical_container)).then_some(canonical_cwd);
-        bridge.check_cancelled()?;
-        Ok(WorktreeRecordData {
-            path: canonical_container.clone(),
-            cwd,
-            branch: chosen_branch.clone(),
-            base: primary.base.clone(),
-            base_oid: primary.base_oid.clone(),
-            repositories: Some(ordered_repos),
-        })
-    }
-    .await;
-
-    match finalize {
-        Ok(record) => Ok(record),
-        Err(err) => {
-            let attempted_list = attempted.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            rollback_task_folder(
-                bridge,
-                &canonical_container,
-                &chosen_branch,
-                &attempted_list,
-                true,
-            )
-            .await;
-            Err(err)
-        }
-    }
+    Err(WorktreeOpError::NamesTaken {
+        first: wanted.clone(),
+        last: format!("{wanted}-{MAX_SUFFIX}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2063,45 +2539,53 @@ async fn count_entries(
     })
 }
 
-async fn merges_to_nothing(bridge: &HostBridge, cwd: &str, target: &str, head: &str) -> bool {
-    let Ok(merged) = bridge
+async fn merges_to_nothing(
+    bridge: &HostBridge,
+    cwd: &str,
+    target: &str,
+    head: &str,
+) -> std::result::Result<Option<bool>, WorktreeOpError> {
+    // Needs git 2.38, and an older git cannot tell; exit code 1 is a conflict, so not merged.
+    let merged = bridge
         .git_default(cwd, &["merge-tree", "--write-tree", target, head])
-        .await
-    else {
-        return false;
-    };
+        .await?;
+    if merged.failure.is_none() && merged.code == Some(1) {
+        return Ok(Some(false));
+    }
     if !merged.ok() {
-        return false;
+        return Ok(None);
     }
     let tree_arg = format!("{target}^{{tree}}");
-    let Ok(tree) = bridge
+    let tree = bridge
         .git_default(cwd, &["rev-parse", "--verify", "--quiet", &tree_arg])
-        .await
-    else {
-        return false;
-    };
+        .await?;
     if !tree.ok() {
-        return false;
+        return Ok(None);
     }
-    merged.stdout.split('\n').next().unwrap_or("").trim() == tree.stdout.trim()
+    Ok(Some(
+        merged.stdout.split('\n').next().unwrap_or("").trim() == tree.stdout.trim(),
+    ))
 }
 
-async fn cherry_picked_into(bridge: &HostBridge, cwd: &str, target: &str, head: &str) -> bool {
+async fn cherry_picked_into(
+    bridge: &HostBridge,
+    cwd: &str,
+    target: &str,
+    head: &str,
+) -> std::result::Result<Option<bool>, WorktreeOpError> {
     let range = format!("{target}..{head}");
-    let Ok(merges) = bridge
+    let merges = bridge
         .git_default(cwd, &["rev-list", "--merges", "--max-count=1", &range])
-        .await
-    else {
-        return false;
-    };
-    if !merges.ok() || !merges.stdout.trim().is_empty() {
-        return false;
+        .await?;
+    if !merges.ok() {
+        return Ok(None);
     }
-    let Ok(result) = bridge.git_default(cwd, &["cherry", target, head]).await else {
-        return false;
-    };
+    if !merges.stdout.trim().is_empty() {
+        return Ok(Some(false));
+    }
+    let result = bridge.git_default(cwd, &["cherry", target, head]).await?;
     if !result.ok() {
-        return false;
+        return Ok(None);
     }
     let lines: Vec<&str> = result
         .stdout
@@ -2109,7 +2593,109 @@ async fn cherry_picked_into(bridge: &HostBridge, cwd: &str, target: &str, head: 
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    !lines.is_empty() && lines.iter().all(|line| line.starts_with('-'))
+    Ok(Some(
+        !lines.is_empty() && lines.iter().all(|line| line.starts_with('-')),
+    ))
+}
+
+async fn merged_into(
+    bridge: &HostBridge,
+    merge_cache: Option<&Arc<MergeCheckCache>>,
+    repo_path: &str,
+    head: &str,
+    targets: &[String],
+) -> std::result::Result<bool, WorktreeOpError> {
+    for target in targets {
+        if is_ancestor(bridge, repo_path, head, target).await? {
+            return Ok(true);
+        }
+    }
+    // Seconds each in a large repository, so only when no target has the branch's own commits.
+    for target in targets {
+        if remembered_merge_check(
+            bridge,
+            merge_cache,
+            "merge-tree",
+            repo_path,
+            target,
+            head,
+            || merges_to_nothing(bridge, repo_path, target, head),
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+        if remembered_merge_check(
+            bridge,
+            merge_cache,
+            "cherry",
+            repo_path,
+            target,
+            head,
+            || cherry_picked_into(bridge, repo_path, target, head),
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn head_unsaved(
+    bridge: &HostBridge,
+    merge_cache: Option<&Arc<MergeCheckCache>>,
+    repo_path: &str,
+    worktree_path: &str,
+    branch_oid: &str,
+    known: &[String],
+) -> std::result::Result<bool, WorktreeOpError> {
+    let Some(oid) = bridge.resolve_commit(worktree_path, "HEAD").await? else {
+        return Ok(true);
+    };
+    if oid == branch_oid {
+        return Ok(false);
+    }
+    let mut rev_args = vec![
+        "rev-list".to_owned(),
+        "--count".to_owned(),
+        oid.clone(),
+        "--not".to_owned(),
+        "--remotes".to_owned(),
+    ];
+    rev_args.extend(known.iter().cloned());
+    let count = bridge
+        .git(
+            repo_path,
+            &rev_args,
+            crate::worktrees::git_exec::GIT_TIMEOUT_MS,
+        )
+        .await?;
+    if !count.ok() {
+        return Err(WorktreeOpError::git_error("git rev-list", count));
+    }
+    if count.stdout.trim().parse::<usize>().unwrap_or(0) == 0 {
+        return Ok(false);
+    }
+    // Work moved to another branch may have been merged somewhere else than the recorded base.
+    let (r_dev, r_develop, r_main, r_master) = tokio::join!(
+        bridge.resolve_commit(repo_path, "refs/remotes/origin/dev"),
+        bridge.resolve_commit(repo_path, "refs/remotes/origin/develop"),
+        bridge.resolve_commit(repo_path, "refs/remotes/origin/main"),
+        bridge.resolve_commit(repo_path, "refs/remotes/origin/master"),
+    );
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for target in known.iter().cloned().chain(
+        [r_dev?, r_develop?, r_main?, r_master?]
+            .into_iter()
+            .flatten(),
+    ) {
+        if seen.insert(target.clone()) {
+            targets.push(target);
+        }
+    }
+    Ok(!merged_into(bridge, merge_cache, repo_path, &oid, &targets).await?)
 }
 
 async fn merge_targets(
@@ -2148,6 +2734,7 @@ async fn merge_targets(
 #[allow(clippy::too_many_arguments)]
 async fn inspect_one(
     bridge: &HostBridge,
+    merge_cache: Option<&Arc<MergeCheckCache>>,
     repo_path: &str,
     worktree_path: &str,
     branch: &str,
@@ -2166,6 +2753,8 @@ async fn inspect_one(
                 uncommitted: 0,
                 unpushed: 0,
                 merged: false,
+                unsaved_head: None,
+                unlisted: None,
                 repositories: None,
             });
         }
@@ -2190,6 +2779,7 @@ async fn inspect_one(
             .is_safe_leftover_dir(repo_path, worktree_path, container_root)
             .await;
     let exists_on_disk = there || leftover_there;
+    let unlisted = (folder_there && !there).then_some(true);
     let head = bridge.branch_head(repo_path, branch).await?;
     let uncommitted = if there {
         count_entries(bridge, worktree_path, managed_child_paths).await?
@@ -2204,6 +2794,8 @@ async fn inspect_one(
             uncommitted,
             unpushed: 0,
             merged: false,
+            unsaved_head: None,
+            unlisted,
             repositories: None,
         });
     };
@@ -2223,7 +2815,7 @@ async fn inspect_one(
         "--not".to_owned(),
         "--remotes".to_owned(),
     ];
-    rev_args.extend(known);
+    rev_args.extend(known.iter().cloned());
     let count_res = bridge
         .git(
             repo_path,
@@ -2236,15 +2828,19 @@ async fn inspect_one(
     }
     let unpushed = count_res.stdout.trim().parse::<usize>().unwrap_or(0);
 
-    let mut merged = is_ancestor(bridge, repo_path, &head_oid, base_oid).await?;
-    for target in &targets {
-        if merged {
-            break;
-        }
-        merged = is_ancestor(bridge, repo_path, &head_oid, target).await?
-            || merges_to_nothing(bridge, repo_path, target, &head_oid).await
-            || cherry_picked_into(bridge, repo_path, target, &head_oid).await;
-    }
+    let merged = is_ancestor(bridge, repo_path, &head_oid, base_oid).await?
+        || merged_into(bridge, merge_cache, repo_path, &head_oid, &targets).await?;
+    let unsaved_head = (there
+        && head_unsaved(
+            bridge,
+            merge_cache,
+            repo_path,
+            worktree_path,
+            &head_oid,
+            &known,
+        )
+        .await?)
+        .then_some(true);
 
     Ok(WorktreeInspectionData {
         exists: exists_on_disk,
@@ -2253,18 +2849,22 @@ async fn inspect_one(
         uncommitted,
         unpushed,
         merged,
+        unsaved_head,
+        unlisted,
         repositories: None,
     })
 }
 
 async fn inspect_worktree(
     bridge: &HostBridge,
+    merge_cache: Option<&Arc<MergeCheckCache>>,
     project_path: &str,
     record: &WorktreeRecordData,
 ) -> std::result::Result<WorktreeInspectionData, WorktreeOpError> {
     let Some(repos) = record.repositories.as_deref() else {
         return inspect_one(
             bridge,
+            merge_cache,
             project_path,
             &record.path,
             &record.branch,
@@ -2278,6 +2878,7 @@ async fn inspect_worktree(
     if repos.is_empty() {
         return inspect_one(
             bridge,
+            merge_cache,
             project_path,
             &record.path,
             &record.branch,
@@ -2296,9 +2897,11 @@ async fn inspect_worktree(
     let branch = record.branch.clone();
     let container_path = record.path.clone();
     let b_clone = bridge.clone();
+    let cache_clone = merge_cache.cloned();
 
     let repo_states = map_limit(repos.to_vec(), TASK_FOLDER_CONCURRENCY, move |entry| {
         let b = b_clone.clone();
+        let cache = cache_clone.clone();
         let all_paths = Arc::clone(&all_paths);
         let branch = branch.clone();
         let container_path = container_path.clone();
@@ -2307,6 +2910,7 @@ async fn inspect_worktree(
             let managed = nested_child_rel_paths(&entry.path, &path_refs, is_windows);
             let state = inspect_one(
                 &b,
+                cache.as_ref(),
                 &entry.repo,
                 &entry.path,
                 &branch,
@@ -2325,6 +2929,8 @@ async fn inspect_worktree(
                 uncommitted: state.uncommitted,
                 unpushed: state.unpushed,
                 merged: state.merged,
+                unsaved_head: state.unsaved_head,
+                unlisted: state.unlisted,
             })
         }
     })
@@ -2411,6 +3017,15 @@ async fn inspect_worktree(
         repo_states.iter().filter(|r| r.branch_exists).collect();
     let merged = !with_branch.is_empty() && with_branch.iter().all(|r| r.merged);
 
+    let unsaved_head = repo_states
+        .iter()
+        .any(|r| r.unsaved_head == Some(true))
+        .then_some(true);
+    let unlisted = repo_states
+        .iter()
+        .any(|r| r.unlisted == Some(true))
+        .then_some(true);
+
     Ok(WorktreeInspectionData {
         exists: exists_on_disk,
         branch_exists,
@@ -2418,6 +3033,8 @@ async fn inspect_worktree(
         uncommitted,
         unpushed,
         merged,
+        unsaved_head,
+        unlisted,
         repositories: Some(repo_states),
     })
 }
@@ -2502,19 +3119,56 @@ async fn is_gitlink_in_repo(bridge: &HostBridge, parent_repo_path: &str, child_p
         .is_some_and(|r| r.ok() && r.stdout.starts_with("160000 "))
 }
 
+/// Matches `worktreeUnsettled(state, finishLeftover) !== null` in `src/agent-host/worktrees/api.ts`.
+fn is_worktree_unsettled(state: &WorktreeInspectionData, finish_leftover: bool) -> bool {
+    if state.uncommitted > 0 {
+        return true;
+    }
+    if state.unlisted == Some(true) && !finish_leftover {
+        return true;
+    }
+    if !state.branch_exists {
+        return true;
+    }
+    if state.repositories.as_deref().is_some_and(|repos| {
+        repos
+            .iter()
+            .any(|entry| entry.exists && !entry.branch_exists)
+    }) {
+        return true;
+    }
+    !state.merged || state.unsaved_head == Some(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn remove_worktree(
     bridge: &HostBridge,
+    merge_cache: Option<&Arc<MergeCheckCache>>,
     project_path: &str,
     record: &WorktreeRecordData,
     branch_mode: BranchRemovalMode,
     expected: &WorktreeInspectionData,
+    only_settled: bool,
+    finish_leftover: bool,
 ) -> std::result::Result<RemoveWorktreeOutput, WorktreeOpError> {
-    let state = inspect_worktree(bridge, project_path, record).await?;
+    let turn_repos: Vec<String> = match record.repositories.as_deref() {
+        Some(repos) if !repos.is_empty() => repos.iter().map(|e| e.repo.clone()).collect(),
+        _ => vec![project_path.to_owned()],
+    };
+    let _turn = in_turn_for_repos(bridge, &turn_repos).await?;
+
+    let state = inspect_worktree(bridge, merge_cache, project_path, record).await?;
     if state.exists != expected.exists
         || state.head != expected.head
         || state.uncommitted != expected.uncommitted
         || state.unpushed != expected.unpushed
     {
+        return Err(WorktreeOpError::ChangedSinceInspected);
+    }
+    if only_settled && is_worktree_unsettled(&state, finish_leftover) {
+        return Err(WorktreeOpError::ChangedSinceInspected);
+    }
+    if bridge.has_still_wanted && !bridge.still_wanted().await? {
         return Err(WorktreeOpError::ChangedSinceInspected);
     }
 
@@ -2796,6 +3450,8 @@ async fn add_repository(
         return Err(WorktreeOpError::OutsideRoot);
     }
 
+    let _turn = in_turn_for_repos(bridge, std::slice::from_ref(&repo)).await?;
+
     let target_for_prep = target_path.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         verify::prepare_add_target(&target_for_prep, is_windows)
@@ -2826,12 +3482,7 @@ async fn add_repository(
         had_empty_dir,
     );
 
-    let mut add_args: Vec<String> = bridge
-        .long_paths()
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    add_args.extend([
+    let add_args = vec![
         "worktree".to_owned(),
         "add".to_owned(),
         "-b".to_owned(),
@@ -2839,9 +3490,16 @@ async fn add_repository(
         "--".to_owned(),
         target_path.clone(),
         base_oid.clone(),
-    ]);
+    ];
 
-    let result = bridge.git(&repo, &add_args, WORKTREE_ADD_TIMEOUT_MS).await;
+    let result = run_worktree_add(
+        bridge,
+        &repo,
+        &target_path,
+        &add_args,
+        Some((&attempt, branch)),
+    )
+    .await;
     if let Err(err) = check_checkout(result) {
         rollback_attempted_worktree(bridge, &attempt, branch, Some(&container_root)).await;
         return Err(err);
@@ -3008,6 +3666,7 @@ async fn recreate_worktree(
                 let all_paths = Arc::clone(&all_paths_ref);
                 let attempts = Arc::clone(&layer_attempts);
                 async move {
+                    let _turn = in_turn_for_repos(&b, std::slice::from_ref(&entry.repo)).await?;
                     b.prune_repo(&entry.repo).await?;
                     let Some(oid) = b.branch_head(&entry.repo, &branch).await? else {
                         return Err(WorktreeOpError::BranchGone { branch });
@@ -3028,8 +3687,7 @@ async fn recreate_worktree(
                         b.mkdir_all(&parent).await?;
                     }
                     let path_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
-                    let mut add_args: Vec<String> =
-                        b.long_paths().iter().map(|s| (*s).to_owned()).collect();
+                    let mut add_args: Vec<String> = Vec::new();
                     if has_nested_child(&entry.path, &path_refs, is_windows) {
                         add_args.extend(["-c".to_owned(), "submodule.recurse=false".to_owned()]);
                     }
@@ -3056,7 +3714,9 @@ async fn recreate_worktree(
                             restore_empty_dir,
                             worktree_add_succeeded: false,
                         });
-                    check_checkout(b.git(&entry.repo, &add_args, WORKTREE_ADD_TIMEOUT_MS).await)?;
+                    check_checkout(
+                        run_worktree_add(&b, &entry.repo, &entry.path, &add_args, None).await,
+                    )?;
                     match b.verify_dot_git(&entry.path).await {
                         VerifyDotGitOutput::Ok { .. } => Ok(()),
                         VerifyDotGitOutput::Err { reason, .. } => {
@@ -3088,6 +3748,9 @@ async fn recreate_worktree(
 
     if outcome.is_err() {
         let attempted = attempts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rollback_repos: Vec<String> = attempted.iter().map(|e| e.repo.clone()).collect();
+        let (cleanup, _guard) = bridge.for_rollback();
+        let _rollback_turn = in_turn_for_repos(&cleanup, &rollback_repos).await.ok();
         if multi_repo.is_some() {
             rollback_task_folder(
                 bridge,
@@ -3207,11 +3870,15 @@ async fn prune_worktree(
         let b_clone = bridge.clone();
         map_limit(repos.to_vec(), TASK_FOLDER_CONCURRENCY, move |entry| {
             let b = b_clone.clone();
-            async move { b.prune_repo(&entry.repo).await }
+            async move {
+                let _turn = in_turn_for_repos(&b, std::slice::from_ref(&entry.repo)).await?;
+                b.prune_repo(&entry.repo).await
+            }
         })
         .await?;
         return Ok(());
     }
+    let _turn = in_turn_for_repos(bridge, &[project_path.to_owned()]).await?;
     bridge.prune_repo(project_path).await
 }
 
@@ -3499,12 +4166,14 @@ mod tests {
             platform,
             home.to_string_lossy().into_owned(),
             vec![1, 1],
+            vec![1, 1],
             GitExecutor::Native(Arc::new(NativeGitRunner::new(
                 "git".to_owned(),
                 test_git_env(),
                 3,
                 false,
             ))),
+            false,
             false,
             false,
             false,
@@ -3541,6 +4210,7 @@ mod tests {
                 root: None,
                 base: Some("main".to_owned()),
                 wanted_branch: "kettu/demo".to_owned(),
+                random_suffixes: vec!["abcdef".to_owned()],
                 repositories: None,
                 project_repositories: Some(vec![repo_a.clone(), repo_b.clone()]),
                 ignore_repositories: None,
@@ -3575,7 +4245,7 @@ mod tests {
             .push(added_c.clone());
 
         // Inspect clean, remove keeping branch, then recreate and verify intact.
-        let inspected = inspect_worktree(&bridge, &ws_str, &full_record)
+        let inspected = inspect_worktree(&bridge, None, &ws_str, &full_record)
             .await
             .expect("inspect clean");
         assert!(inspected.exists);
@@ -3584,10 +4254,13 @@ mod tests {
 
         let kept_branch = remove_worktree(
             &bridge,
+            None,
             &ws_str,
             &full_record,
             BranchRemovalMode::Keep,
             &inspected,
+            false,
+            false,
         )
         .await
         .expect("remove keep branch");
@@ -3601,15 +4274,18 @@ mod tests {
         assert!(Path::new(&added_c.path).join("init.txt").exists());
 
         // Final full removal deletes container and all branches.
-        let final_state = inspect_worktree(&bridge, &ws_str, &full_record)
+        let final_state = inspect_worktree(&bridge, None, &ws_str, &full_record)
             .await
             .expect("final inspect");
         let removed = remove_worktree(
             &bridge,
+            None,
             &ws_str,
             &full_record,
             BranchRemovalMode::Delete,
             &final_state,
+            false,
+            false,
         )
         .await
         .expect("final remove");
@@ -3773,6 +4449,7 @@ mod tests {
                 root: Some(tmp.0.join("wt-root").to_string_lossy().into_owned()),
                 base: Some("main".to_owned()),
                 wanted_branch: "kettu/safe-add".to_owned(),
+                random_suffixes: vec!["abcdef".to_owned()],
                 repositories: Some(vec![repo_a.clone()]),
                 project_repositories: Some(vec![repo_a.clone(), repo_b.clone()]),
                 ignore_repositories: None,
@@ -3805,5 +4482,75 @@ mod tests {
             existing_oid_b
         );
         assert!(mountpoint.is_dir());
+    }
+
+    #[tokio::test]
+    async fn inspect_reports_unsaved_head_and_unlisted_and_only_settled_blocks_removal() {
+        let tmp = TempWorkspace::new("unsaved-unlisted");
+        let repo = init_repo(&tmp.0.join("repo"), "main");
+        let home = tmp.0.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let (bridge, _cancel_tx) = native_bridge(&home);
+        let cache = Arc::new(MergeCheckCache::new());
+
+        let record = create_worktree(
+            &bridge,
+            CreateParams {
+                project_path: repo.clone(),
+                project_root: None,
+                root: None,
+                base: Some("main".to_owned()),
+                wanted_branch: "kettu/check-head".to_owned(),
+                random_suffixes: vec!["abcdef".to_owned()],
+                repositories: None,
+                project_repositories: None,
+                ignore_repositories: None,
+                default_repositories: None,
+            },
+        )
+        .await
+        .expect("create single worktree");
+
+        // Detach HEAD onto a new unmerged commit inside the worktree while branch stays merged.
+        git_sync(Path::new(&record.path), &["checkout", "-q", "--detach"]);
+        fs::write(Path::new(&record.path).join("detached.txt"), "work\n").unwrap();
+        git_sync(Path::new(&record.path), &["add", "detached.txt"]);
+        git_sync(
+            Path::new(&record.path),
+            &["commit", "-q", "-m", "detached work"],
+        );
+
+        let inspected = inspect_worktree(&bridge, Some(&cache), &repo, &record)
+            .await
+            .expect("inspect detached unsaved head");
+        assert!(inspected.merged);
+        assert_eq!(inspected.unsaved_head, Some(true));
+        assert_eq!(inspected.unlisted, None);
+
+        // `only_settled` must refuse removing a worktree with an unsaved detached HEAD.
+        let err = remove_worktree(
+            &bridge,
+            Some(&cache),
+            &repo,
+            &record,
+            BranchRemovalMode::Delete,
+            &inspected,
+            true,
+            false,
+        )
+        .await
+        .expect_err("only_settled must reject unsaved head");
+        assert!(matches!(err, WorktreeOpError::ChangedSinceInspected));
+
+        // Reattach to the branch and unregister manually to test `unlisted`.
+        git_sync(Path::new(&record.path), &["checkout", "-q", &record.branch]);
+        let wt_meta = Path::new(&repo).join(".git").join("worktrees");
+        fs::remove_dir_all(&wt_meta).unwrap();
+        let unlisted_state = inspect_worktree(&bridge, Some(&cache), &repo, &record)
+            .await
+            .expect("inspect unlisted dir");
+        assert_eq!(unlisted_state.unlisted, Some(true));
+        assert!(is_worktree_unsettled(&unlisted_state, false));
+        assert!(!is_worktree_unsettled(&unlisted_state, true));
     }
 }

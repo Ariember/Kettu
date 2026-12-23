@@ -11,12 +11,16 @@ import {
   type SqliteDatabase,
   type SqliteRow,
 } from '../native-sqlite'
+import { foldWal, foldWalToClose } from '../wal'
 import type { IndexedMessage } from './messages'
 import { ASCII_SIMPLE_LOWER } from './native-search'
 
 /** Index schema and storage format version; upgrades use a new file name for safe rebuilds. */
-export const INDEX_FORMAT = 4
+export const INDEX_FORMAT = 5
 export const INDEX_FILE = `search-${INDEX_FORMAT}.db`
+
+const asWalDb = (db: SqliteDatabase): Parameters<typeof foldWal>[0] =>
+  db as unknown as Parameters<typeof foldWal>[0]
 
 // Cap per-connection page cache at 16 MB and spill temporary tables to disk.
 const SEARCH_DB_CACHE_PRAGMAS = 'PRAGMA cache_size = -16000; PRAGMA temp_store = FILE;'
@@ -286,6 +290,7 @@ export class SearchIndex {
   private constructor(
     private readonly db: SqliteDatabase,
     private readonly raw: NativeSearchSqliteHandle,
+    private readonly file: string,
     /** Whether the trigram index exists; without it every word is matched by `instr`. */
     readonly hasFts: boolean,
     private readonly readOnly: boolean,
@@ -318,7 +323,7 @@ export class SearchIndex {
       opened = openNativeSqlite(file, { readOnly: true }, assertNativeSearchHandle)
       opened.db.exec(`PRAGMA busy_timeout = 5000; ${SEARCH_DB_CACHE_PRAGMAS}`)
       const { fts } = SearchIndex.readMeta(opened.db)
-      return new SearchIndex(opened.db, opened.raw, fts && runsTrigram(opened.db), true)
+      return new SearchIndex(opened.db, opened.raw, file, fts && runsTrigram(opened.db), true)
     } catch (error) {
       opened?.db.close()
       if (resultCode(error) !== SQLITE_CANTOPEN) {
@@ -376,7 +381,7 @@ export class SearchIndex {
         if (fts && !runsTrigram(db)) {
           throw new WrongIndexError('its trigram index needs an FTS5 this SQLite does not have')
         }
-        return new SearchIndex(db, raw, fts, false)
+        return new SearchIndex(db, raw, file, fts, false)
       }
       // auto_vacuum takes effect only before the first table and page header are written.
       db.exec('PRAGMA auto_vacuum = INCREMENTAL')
@@ -400,7 +405,7 @@ export class SearchIndex {
       put.run('format', String(INDEX_FORMAT))
       put.run('fts', fts ? '1' : '0')
       db.exec('COMMIT')
-      return new SearchIndex(db, raw, fts, false)
+      return new SearchIndex(db, raw, file, fts, false)
     } catch (error) {
       db.close()
       throw error
@@ -518,6 +523,16 @@ export class SearchIndex {
   checkpointPassive(): void {
     if (this.readOnly) return
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)')
+  }
+
+  /** Folds the WAL into the file once it is over `minBytes`; false when a reader is in the way. */
+  foldWal(minBytes?: number): boolean {
+    return this.readOnly || foldWal(asWalDb(this.db), this.file, minBytes)
+  }
+
+  /** Folds the WAL ahead of the last close, waiting only briefly for a reader. */
+  foldWalToClose(): void {
+    if (!this.readOnly) foldWalToClose(asWalDb(this.db))
   }
 
   /** Reads SQLite storage and cache pragmas (auto_vacuum, cache_size, temp_store, page stats). */

@@ -401,7 +401,7 @@ describe('direct.ts streamTransport integration', () => {
       limits: new HandshakeLimits(),
     })
 
-    await direct.apply({ enabled: true, port: 0, addresses: [] })
+    await direct.apply({ enabled: true, port: 0, addresses: [], web: false })
     const status = direct.status
     if (status.state !== 'listening') throw new Error(`Expected listening, got ${status.state}`)
 

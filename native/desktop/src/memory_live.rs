@@ -6,7 +6,7 @@ mod preview;
 use catalog::Catalog;
 pub(crate) use catalog::{MemoryBackend, ProjectItem, Routing};
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{AppContext as _, Context, Entity, Focusable, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -90,6 +90,51 @@ impl MemoryLayerStatus {
 pub(crate) struct MemoryLayers {
     pub(crate) global: MemoryLayerStatus,
     pub(crate) project: MemoryLayerStatus,
+    #[serde(default)]
+    pub(crate) bot: Option<MemoryLayerStatus>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MemoryBackendCounts {
+    #[serde(default)]
+    pub(crate) global: Option<usize>,
+    #[serde(default)]
+    pub(crate) project: Option<usize>,
+    #[serde(default)]
+    pub(crate) bot: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MemoryBackendQuota {
+    #[serde(default)]
+    pub(crate) used: Option<usize>,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MemoryBackendStatus {
+    pub(crate) backend_id: String,
+    pub(crate) state: MemoryLayerState,
+    pub(crate) healthy: bool,
+    #[serde(default)]
+    pub(crate) summary: Option<String>,
+    #[serde(default)]
+    pub(crate) counts: Option<MemoryBackendCounts>,
+    #[serde(default)]
+    pub(crate) quota: Option<MemoryBackendQuota>,
+    #[serde(default)]
+    pub(crate) has_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForgottenNotice {
+    pub(crate) plugin: String,
+    pub(crate) title: String,
+    pub(crate) undos: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -125,11 +170,19 @@ pub(crate) struct MemoryEntry {
     #[serde(default)]
     pub(crate) source_agent_id: Option<String>,
     #[serde(default)]
+    pub(crate) source_kind: Option<String>,
+    #[serde(default)]
     pub(crate) source_session_id: Option<String>,
     #[serde(default)]
     pub(crate) read_only: bool,
     #[serde(default)]
     pub(crate) external_url: Option<String>,
+}
+
+impl MemoryEntry {
+    pub(crate) fn is_plugin_source(&self) -> bool {
+        self.source_kind.as_deref() == Some("plugin")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -285,11 +338,55 @@ struct SetEnabledResponse {
     enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UndoStatus {
+    Undone,
+    Changed,
+    Gone,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UndoResultItem {
+    undo: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UndoResponse {
+    revision: u64,
+    status: UndoStatus,
+    #[serde(default)]
+    undo: Option<String>,
+    #[serde(default)]
+    results: Vec<UndoResultItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendStatusResponse {
+    revision: u64,
+    #[serde(flatten)]
+    status: MemoryBackendStatus,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PushChangedEvent {
     event: String,
     revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushForgottenEvent {
+    event: String,
+    revision: u64,
+    plugin: String,
+    #[serde(default)]
+    title: String,
+    undo: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,6 +437,10 @@ enum NoticeKind {
     MovedToGlobal,
     Enabled,
     Disabled,
+    Forgotten,
+    Undone,
+    UndoChanged,
+    UndoGone,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -394,6 +495,12 @@ pub(crate) struct State {
     pub(crate) mutation_error: Option<String>,
 
     pub(crate) confirm_remove: Option<(MemoryScope, String, String)>,
+
+    pub(crate) forgotten: Vec<ForgottenNotice>,
+    pub(crate) backend_statuses: BTreeMap<String, MemoryBackendStatus>,
+    pub(crate) backend_status_error: Option<String>,
+    backend_status_pending: HashMap<(usize, u32), String>,
+    undo_pending: Option<(usize, u32, Option<String>)>,
 
     pub(crate) inputs: Option<LiveMemoryInputs>,
     syncing_inputs: bool,
@@ -463,7 +570,48 @@ impl State {
     }
 
     pub(crate) fn mutation_busy(&self) -> bool {
-        self.mutation_pending.is_some() || self.catalog.is_mutating()
+        self.mutation_pending.is_some() || self.catalog.is_mutating() || self.undo_pending.is_some()
+    }
+
+    pub(crate) fn backend_status_loading(&self, backend_id: &str) -> bool {
+        self.backend_status_pending
+            .values()
+            .any(|id| id == backend_id)
+    }
+
+    pub(crate) fn any_backend_status_loading(&self) -> bool {
+        !self.backend_status_pending.is_empty()
+    }
+
+    pub(crate) fn is_plugin_undo_busy(&self, plugin: &str) -> bool {
+        match self.undo_pending.as_ref() {
+            Some((_, _, Some(target))) => target == plugin,
+            Some((_, _, None)) => self
+                .forgotten
+                .iter()
+                .any(|n| n.plugin == plugin && n.undos.len() == 1),
+            None => false,
+        }
+    }
+
+    fn record_forgotten(&mut self, plugin: String, title: String, undo: String) {
+        if let Some(existing) = self.forgotten.iter_mut().find(|n| n.plugin == plugin) {
+            if !existing.undos.iter().any(|u| u == &undo) && existing.undos.len() < 32 {
+                existing.undos.push(undo);
+            }
+            if !title.is_empty() {
+                existing.title = title;
+            }
+            return;
+        }
+        if self.forgotten.len() >= 8 {
+            self.forgotten.remove(0);
+        }
+        self.forgotten.push(ForgottenNotice {
+            plugin,
+            title,
+            undos: vec![undo],
+        });
     }
 
     pub(crate) fn selected_project_info(&self) -> Option<&MemoryProject> {
@@ -534,27 +682,165 @@ impl State {
         result: Result<Value, String>,
     ) -> ReceiveEffects {
         if token == 0 {
-            if id != 0 || (!self.overview_loaded && self.overview_pending.is_none()) {
+            if id != 0 {
                 return ReceiveEffects::default();
             }
             let Ok(value) = result else {
                 return ReceiveEffects::default();
             };
-            let Ok(push) = serde_json::from_value::<PushChangedEvent>(value) else {
-                return ReceiveEffects::default();
-            };
-            if push.event != "changed" || push.revision <= self.revision {
+            match value.get("event").and_then(Value::as_str) {
+                Some("forgotten") => {
+                    let Ok(push) = serde_json::from_value::<PushForgottenEvent>(value) else {
+                        return ReceiveEffects::default();
+                    };
+                    if push.event != "forgotten" || push.undo.is_empty() {
+                        return ReceiveEffects::default();
+                    }
+                    if push.revision > self.revision {
+                        self.revision = push.revision;
+                    }
+                    self.record_forgotten(push.plugin, push.title, push.undo);
+                    self.overview_dirty = true;
+                    self.query_dirty = true;
+                    return ReceiveEffects {
+                        changed: true,
+                        reload_overview: self.overview_loaded,
+                        reload_query: self.overview_loaded && matches!(self.view, MemoryView::List),
+                        sync_inputs: false,
+                        notice: Some(NoticeKind::Forgotten),
+                    };
+                }
+                Some("changed") => {
+                    if !self.overview_loaded && self.overview_pending.is_none() {
+                        return ReceiveEffects::default();
+                    }
+                    let Ok(push) = serde_json::from_value::<PushChangedEvent>(value) else {
+                        return ReceiveEffects::default();
+                    };
+                    if push.event != "changed" || push.revision <= self.revision {
+                        return ReceiveEffects::default();
+                    }
+                    self.revision = push.revision;
+                    self.overview_dirty = true;
+                    self.query_dirty = true;
+                    return ReceiveEffects {
+                        changed: true,
+                        reload_overview: true,
+                        reload_query: matches!(self.view, MemoryView::List),
+                        sync_inputs: false,
+                        notice: None,
+                    };
+                }
+                _ => return ReceiveEffects::default(),
+            }
+        }
+
+        if let Some(_backend_id) = self.backend_status_pending.remove(&(id, token)) {
+            if id != active_row {
                 return ReceiveEffects::default();
             }
-            self.revision = push.revision;
-            self.overview_dirty = true;
-            self.query_dirty = true;
-            return ReceiveEffects {
-                changed: true,
-                reload_overview: true,
-                reload_query: matches!(self.view, MemoryView::List),
-                sync_inputs: false,
-                notice: None,
+            return match result {
+                Ok(value) => match serde_json::from_value::<BackendStatusResponse>(value) {
+                    Ok(resp) => {
+                        if resp.revision >= self.revision {
+                            self.revision = resp.revision;
+                        }
+                        self.backend_status_error = None;
+                        self.backend_statuses
+                            .insert(resp.status.backend_id.clone(), resp.status);
+                        ReceiveEffects {
+                            changed: true,
+                            ..Default::default()
+                        }
+                    }
+                    Err(_) => {
+                        self.backend_status_error = Some("invalid_response".to_owned());
+                        ReceiveEffects {
+                            changed: true,
+                            ..Default::default()
+                        }
+                    }
+                },
+                Err(code) => {
+                    self.backend_status_error = Some(code);
+                    ReceiveEffects {
+                        changed: true,
+                        ..Default::default()
+                    }
+                }
+            };
+        }
+
+        if let Some((_, _, plugin)) = self
+            .undo_pending
+            .take_if(|(row, tok, _)| *row == id && *tok == token)
+        {
+            if id != active_row {
+                self.overview_dirty = true;
+                self.query_dirty = true;
+                return ReceiveEffects {
+                    changed: true,
+                    reload_overview: true,
+                    reload_query: false,
+                    sync_inputs: false,
+                    notice: None,
+                };
+            }
+            return match result {
+                Ok(value) => match serde_json::from_value::<UndoResponse>(value) {
+                    Ok(resp) => {
+                        if resp.revision >= self.revision {
+                            self.revision = resp.revision;
+                        }
+                        self.mutation_error = None;
+                        if let Some(plugin) = plugin {
+                            self.forgotten.retain(|n| n.plugin != plugin);
+                        } else {
+                            let mut handled: HashSet<&str> =
+                                resp.results.iter().map(|item| item.undo.as_str()).collect();
+                            if let Some(single) = resp.undo.as_deref() {
+                                handled.insert(single);
+                            }
+                            if !handled.is_empty() {
+                                for item in &mut self.forgotten {
+                                    item.undos.retain(|u| !handled.contains(u.as_str()));
+                                }
+                                self.forgotten.retain(|n| !n.undos.is_empty());
+                            }
+                        }
+                        let undone = resp.status == UndoStatus::Undone;
+                        if undone {
+                            self.overview_dirty = true;
+                            self.query_dirty = true;
+                        }
+                        let notice = match resp.status {
+                            UndoStatus::Undone => NoticeKind::Undone,
+                            UndoStatus::Changed => NoticeKind::UndoChanged,
+                            UndoStatus::Gone => NoticeKind::UndoGone,
+                        };
+                        ReceiveEffects {
+                            changed: true,
+                            reload_overview: undone,
+                            reload_query: undone && matches!(self.view, MemoryView::List),
+                            sync_inputs: false,
+                            notice: Some(notice),
+                        }
+                    }
+                    Err(_) => {
+                        self.mutation_error = Some("invalid_response".to_owned());
+                        ReceiveEffects {
+                            changed: true,
+                            ..Default::default()
+                        }
+                    }
+                },
+                Err(code) => {
+                    self.mutation_error = Some(code);
+                    ReceiveEffects {
+                        changed: true,
+                        ..Default::default()
+                    }
+                }
             };
         }
 
@@ -1016,6 +1302,13 @@ fn notice_label(kind: NoticeKind, t: Theme) -> &'static str {
         NoticeKind::MovedToGlobal => t.setting("memory.entry.move.done"),
         NoticeKind::Enabled => t.tr("Memory enabled.", "已开启记忆。"),
         NoticeKind::Disabled => t.tr("Memory turned off.", "已关闭记忆。"),
+        NoticeKind::Forgotten => t.tr(
+            "A plugin removed a memory entry. Open Settings › Memory to undo.",
+            "有插件移除了记忆条目，可在「设置 › 记忆」中撤销。",
+        ),
+        NoticeKind::Undone => t.tr("Memory change undone.", "已撤销记忆变更。"),
+        NoticeKind::UndoChanged => t.setting("memory.errors.changed"),
+        NoticeKind::UndoGone => t.setting("memory.errors.gone"),
     }
 }
 
@@ -1329,6 +1622,47 @@ impl Workbench {
         self.submit_live_memory_search(String::new(), cx);
     }
 
+    /// Opens a global or project memory entry directly in Settings > Memory (e.g. from an
+    /// in-session memory card link), ensuring Settings, project selection, and overview are ready.
+    pub(crate) fn open_live_memory_entry_by_id(
+        &mut self,
+        scope: MemoryScope,
+        entry_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = Some(Overlay::Settings);
+        self.settings.section = SectionId::Memory;
+        self.settings.host_scope = None;
+        self.settings.open_menu = None;
+        self.settings.scroll_epoch += 1;
+        if let MemoryScope::Project { project } = &scope
+            && !self.live_memory.catalog.all_projects
+        {
+            self.live_memory.selected_project = Some(project.clone());
+        }
+        self.live_memory.confirm_remove = None;
+        self.live_memory.mutation_error = None;
+        self.live_memory.view = MemoryView::Detail {
+            scope: scope.clone(),
+            entry_id: entry_id.clone(),
+            entry: None,
+            loading: true,
+            error: None,
+        };
+        if self.live.is_none() {
+            self.preview_open_memory_by_id(scope, entry_id, cx);
+            return;
+        }
+        if self.services_ready()
+            && self.live_memory.overview.is_none()
+            && self.live_memory.overview_pending.is_none()
+        {
+            self.request_live_memory_overview(false, cx);
+        }
+        self.request_live_memory_get(scope, entry_id, cx);
+        cx.notify();
+    }
+
     pub(crate) fn open_live_memory_detail(
         &mut self,
         scope: MemoryScope,
@@ -1530,7 +1864,6 @@ impl Workbench {
         &mut self,
         scope: MemoryScope,
         entry_id: String,
-        expected_updated_at: i64,
         cx: &mut Context<Self>,
     ) {
         if (self.live.is_some() && !self.services_ready()) || self.live_memory.mutation_busy() {
@@ -1547,7 +1880,6 @@ impl Workbench {
             "scope": scope,
             "id": entry_id,
             "confirmed": true,
-            "expectedUpdatedAt": expected_updated_at,
         });
         if let Some(token) = self.send_service("memory", id, payload, cx) {
             self.live_memory.mutation_pending = Some(PendingMutation {
@@ -1563,7 +1895,6 @@ impl Workbench {
         &mut self,
         project: String,
         entry_id: String,
-        expected_updated_at: i64,
         cx: &mut Context<Self>,
     ) {
         if (self.live.is_some() && !self.services_ready()) || self.live_memory.mutation_busy() {
@@ -1579,8 +1910,6 @@ impl Workbench {
             "action": "moveToGlobal",
             "project": project,
             "id": entry_id,
-            "confirmed": true,
-            "expectedUpdatedAt": expected_updated_at,
         });
         if let Some(token) = self.send_service("memory", id, payload, cx) {
             self.live_memory.mutation_pending = Some(PendingMutation {
@@ -1609,7 +1938,6 @@ impl Workbench {
         let payload = json!({
             "action": "setEnabled",
             "enabled": enabled,
-            "confirmed": true,
         });
         if let Some(token) = self.send_service("memory", id, payload, cx) {
             self.live_memory.mutation_pending = Some(PendingMutation {
@@ -1617,6 +1945,113 @@ impl Workbench {
                 token,
                 kind: MutationKind::SetEnabled,
             });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_memory_backend_status(
+        &mut self,
+        backend_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() {
+            self.preview_backend_status(backend_id, cx);
+            return;
+        }
+        if !self.services_ready() || self.live_memory.backend_status_loading(&backend_id) {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "backendStatus",
+            "backendId": backend_id,
+        });
+        if let Some(token) = self.send_service("memory", id, payload, cx) {
+            self.live_memory.backend_status_error = None;
+            self.live_memory
+                .backend_status_pending
+                .insert((id, token), backend_id);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn probe_active_memory_backends(&mut self, cx: &mut Context<Self>) {
+        let Some(ov) = self.live_memory.overview.clone() else {
+            return;
+        };
+        let mut ids: Vec<String> = Vec::new();
+        let mut push_unique = |id: &str| {
+            if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_owned());
+            }
+        };
+        push_unique(&ov.routing.providers.default_backend);
+        push_unique(&ov.layers.global.backend_id);
+        push_unique(&ov.layers.project.backend_id);
+        if let Some(bot) = &ov.layers.bot {
+            push_unique(&bot.backend_id);
+        }
+        for backend_id in ov.routing.providers.layer_overrides.values() {
+            push_unique(backend_id);
+        }
+        if ids.is_empty() {
+            ids.push("builtin".to_owned());
+        }
+        for backend_id in ids {
+            self.request_memory_backend_status(backend_id, cx);
+        }
+    }
+
+    /// Undoes a single plugin-forgotten memory token via `memory.undo`.
+    pub(crate) fn undo_live_memory(&mut self, undo: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_memory.mutation_busy() {
+            return;
+        }
+        self.live_memory.mutation_error = None;
+        let id = self.active;
+        let payload = json!({
+            "action": "undo",
+            "undo": undo,
+        });
+        if let Some(token) = self.send_service("memory", id, payload, cx) {
+            self.live_memory.undo_pending = Some((id, token, None));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn undo_forgotten_memory_plugin(&mut self, plugin: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_memory.mutation_busy() {
+            return;
+        }
+        let Some(undos) = self
+            .live_memory
+            .forgotten
+            .iter()
+            .find(|notice| notice.plugin == plugin)
+            .map(|notice| notice.undos.clone())
+        else {
+            return;
+        };
+        if undos.is_empty() {
+            return;
+        }
+        self.live_memory.mutation_error = None;
+        let id = self.active;
+        let payload = if undos.len() == 1 {
+            json!({ "action": "undo", "undo": undos[0] })
+        } else {
+            json!({ "action": "undo", "undos": undos })
+        };
+        if let Some(token) = self.send_service("memory", id, payload, cx) {
+            self.live_memory.undo_pending = Some((id, token, Some(plugin)));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_forgotten_memory_plugin(&mut self, plugin: &str, cx: &mut Context<Self>) {
+        let before = self.live_memory.forgotten.len();
+        self.live_memory.forgotten.retain(|n| n.plugin != plugin);
+        if self.live_memory.forgotten.len() != before {
             cx.notify();
         }
     }
@@ -1918,5 +2353,133 @@ mod tests {
         assert_eq!(ok.title, "Use pnpm here");
         assert_eq!(ok.description, "line1 line2");
         assert_eq!(ok.body, "a\nb");
+    }
+
+    #[test]
+    fn forgotten_push_groups_by_plugin_and_undo_clears_notice() {
+        let mut state = State {
+            overview_loaded: true,
+            revision: 3,
+            ..State::default()
+        };
+
+        let first = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "forgotten",
+                "revision": 4,
+                "plugin": "Notes",
+                "title": "First fact",
+                "undo": "abc123456-deadbeef"
+            })),
+        );
+        assert!(first.changed);
+        assert!(first.reload_overview);
+        assert_eq!(state.forgotten.len(), 1);
+        assert_eq!(state.forgotten[0].undos, vec!["abc123456-deadbeef"]);
+
+        let second = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "forgotten",
+                "revision": 5,
+                "plugin": "Notes",
+                "title": "Second fact",
+                "undo": "abc123456-11111111"
+            })),
+        );
+        assert!(second.changed);
+        assert_eq!(state.forgotten.len(), 1);
+        assert_eq!(state.forgotten[0].undos.len(), 2);
+        assert_eq!(state.forgotten[0].title, "Second fact");
+
+        state.undo_pending = Some((0, 77, Some("Notes".into())));
+        let undone = state.apply_response(
+            0,
+            77,
+            0,
+            Ok(json!({
+                "action": "undo",
+                "revision": 6,
+                "status": "undone",
+                "results": [
+                    { "undo": "abc123456-deadbeef", "status": "undone" },
+                    { "undo": "abc123456-11111111", "status": "undone" }
+                ]
+            })),
+        );
+        assert!(undone.changed);
+        assert!(undone.reload_overview);
+        assert_eq!(undone.notice, Some(NoticeKind::Undone));
+        assert!(state.forgotten.is_empty());
+
+        // Single-token undo (`undo_live_memory`) also prunes its forgotten notice cleanly.
+        let pushed = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "forgotten",
+                "revision": 7,
+                "plugin": "SoloPlugin",
+                "title": "Solo fact",
+                "undo": "xyz987654-cafe1234"
+            })),
+        );
+        assert_eq!(pushed.notice, Some(NoticeKind::Forgotten));
+        assert_eq!(state.forgotten.len(), 1);
+        state.undo_pending = Some((0, 78, None));
+        assert!(state.is_plugin_undo_busy("SoloPlugin"));
+        let single_done = state.apply_response(
+            0,
+            78,
+            0,
+            Ok(json!({
+                "action": "undo",
+                "revision": 8,
+                "status": "undone",
+                "undo": "xyz987654-cafe1234",
+                "results": [{ "undo": "xyz987654-cafe1234", "status": "undone" }]
+            })),
+        );
+        assert_eq!(single_done.notice, Some(NoticeKind::Undone));
+        assert!(state.forgotten.is_empty());
+    }
+
+    #[test]
+    fn backend_status_response_stores_counts_and_quota() {
+        let mut state = State::default();
+        state
+            .backend_status_pending
+            .insert((0, 88), "plugin:p0123456789ab:ext".into());
+        let fx = state.apply_response(
+            0,
+            88,
+            0,
+            Ok(json!({
+                "action": "backendStatus",
+                "revision": 9,
+                "backendId": "plugin:p0123456789ab:ext",
+                "state": "ready",
+                "healthy": true,
+                "summary": "Connected",
+                "counts": { "global": 4, "project": 7, "bot": 1 },
+                "quota": { "used": 12, "limit": 500 },
+                "hasError": false
+            })),
+        );
+        assert!(fx.changed);
+        let status = state
+            .backend_statuses
+            .get("plugin:p0123456789ab:ext")
+            .expect("stored backend status");
+        assert!(status.healthy);
+        assert_eq!(status.summary.as_deref(), Some("Connected"));
+        assert_eq!(status.counts.as_ref().and_then(|c| c.project), Some(7));
+        assert_eq!(status.quota.as_ref().and_then(|q| q.used), Some(12));
     }
 }

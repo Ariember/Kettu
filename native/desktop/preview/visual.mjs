@@ -81,6 +81,11 @@ for (const [name, flags] of runs) {
   requireFrames('initial')
   if (isolated) {
     requireFrames(
+      'marketplace',
+      'marketplace-detail',
+      'bots',
+      'bot-chat',
+      'bot-edit',
       'welcome-local',
       'preferences',
       'shortcuts',

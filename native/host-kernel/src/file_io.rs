@@ -398,38 +398,60 @@ pub(crate) fn real_entry(
     Ok(join_path(&parent, name_of(relative), platform.is_windows()))
 }
 
-pub(crate) fn make_folders(
+pub(crate) fn remove_empty_folders(dirs: &[String]) {
+    for dir in dirs.iter().rev() {
+        let _ = fs::remove_dir(Path::new(dir));
+    }
+}
+
+pub(crate) fn make_folders_with_tracking(
     root: &str,
     relative: &str,
     platform: PlatformKind,
-) -> FileIoResult<String> {
+) -> FileIoResult<(String, Vec<String>)> {
     let top = real_root(root, platform)?;
     if relative.is_empty() {
-        return Ok(top);
+        return Ok((top, Vec::new()));
     }
     let is_windows = platform.is_windows();
     let mut real = top.clone();
-    for segment in relative.split('/') {
-        let next = join_path(&real, segment, is_windows);
-        match fs::create_dir(Path::new(&next)) {
-            Ok(()) => {}
-            Err(err) if is_taken_io(&err) => {}
-            Err(err) => return Err(FileIoError::from_os("mkdir", &err)),
+    let mut created: Vec<String> = Vec::new();
+    let res = (|| -> FileIoResult<String> {
+        for segment in relative.split('/') {
+            let next = join_path(&real, segment, is_windows);
+            let made = match fs::create_dir(Path::new(&next)) {
+                Ok(()) => {
+                    created.push(next.clone());
+                    true
+                }
+                Err(err) if is_taken_io(&err) => false,
+                Err(err) => return Err(FileIoError::from_os("mkdir", &err)),
+            };
+            // What was there may be a link: it must lead to a folder in the project.
+            real = canonicalize_strip(&next, platform)
+                .map_err(|err| FileIoError::from_fs("realpath", &err, relative))?;
+            if made && let Some(last) = created.last_mut() {
+                *last = real.clone();
+            }
+            if !within_paths(&top, &real, platform) {
+                return Err(FileIoError::domain("outside_project", relative));
+            }
+            reject_git_alias(&top, &real, relative, platform)?;
+            let info = stat_path(Path::new(&real))
+                .map_err(|err| FileIoError::from_fs("stat", &err, relative))?;
+            if info.kind != EntryKind::Directory {
+                return Err(FileIoError::domain("not_folder", relative));
+            }
         }
-        // What was there may be a link: it must lead to a folder in the project.
-        real = canonicalize_strip(&next, platform)
-            .map_err(|err| FileIoError::from_fs("realpath", &err, relative))?;
-        if !within_paths(&top, &real, platform) {
-            return Err(FileIoError::domain("outside_project", relative));
-        }
-        reject_git_alias(&top, &real, relative, platform)?;
-        let info = stat_path(Path::new(&real))
-            .map_err(|err| FileIoError::from_fs("stat", &err, relative))?;
-        if info.kind != EntryKind::Directory {
-            return Err(FileIoError::domain("not_folder", relative));
+        Ok(real)
+    })();
+    match res {
+        Ok(dir) => Ok((dir, created)),
+        Err(err) => {
+            remove_empty_folders(&created);
+            Err(err)
         }
     }
-    Ok(real)
 }
 
 fn resolve_folder_sync(
@@ -611,6 +633,7 @@ pub struct NativeRenamePlan {
     pub file_id: Option<String>,
     pub real_lock_key: String,
     pub dest_lock_key: String,
+    pub created_parents: Option<Vec<String>>,
 }
 
 #[napi(object, object_from_js = false)]
@@ -1009,11 +1032,114 @@ mod tests {
     }
 
     #[test]
-    fn copy_name_preserves_extensions_and_dotfiles() {
-        assert_eq!(mutate::copy_name("a.ts", 1, false), "a copy.ts");
-        assert_eq!(mutate::copy_name("a.test.ts", 2, false), "a.test copy 2.ts");
-        assert_eq!(mutate::copy_name(".env", 1, false), ".env copy");
-        assert_eq!(mutate::copy_name("v1.2", 1, true), "v1.2 copy");
+    fn copy_name_preserves_extensions_dotfiles_and_clamps_long_stems() {
+        assert_eq!(
+            mutate::copy_name("a.ts", 1, false, PlatformKind::Linux).as_deref(),
+            Some("a copy.ts")
+        );
+        assert_eq!(
+            mutate::copy_name("a.test.ts", 2, false, PlatformKind::Linux).as_deref(),
+            Some("a.test copy 2.ts")
+        );
+        assert_eq!(
+            mutate::copy_name(".env", 1, false, PlatformKind::Linux).as_deref(),
+            Some(".env copy")
+        );
+        assert_eq!(
+            mutate::copy_name("v1.2", 1, true, PlatformKind::Linux).as_deref(),
+            Some("v1.2 copy")
+        );
+
+        let len251 = format!("{}.txt", "a".repeat(247));
+        assert_eq!(
+            mutate::copy_name(&len251, 1, false, PlatformKind::Win32).as_deref(),
+            Some(format!("{} copy.txt", "a".repeat(246)).as_str())
+        );
+        assert_eq!(
+            mutate::copy_name(&len251, 2, false, PlatformKind::Win32).as_deref(),
+            Some(format!("{} copy 2.txt", "a".repeat(244)).as_str())
+        );
+
+        // POSIX counts UTF-8 bytes without splitting multi-byte chars; win32 counts UTF-16 units.
+        let cjk = format!("{}.txt", "\u{4f60}".repeat(83));
+        assert_eq!(
+            mutate::copy_name(&cjk, 1, false, PlatformKind::Linux).as_deref(),
+            Some(format!("{} copy.txt", "\u{4f60}".repeat(82)).as_str())
+        );
+        assert_eq!(
+            mutate::copy_name(&cjk, 1, false, PlatformKind::Win32).as_deref(),
+            Some(format!("{} copy.txt", "\u{4f60}".repeat(83)).as_str())
+        );
+
+        let giant_ext = format!("a.{}", "x".repeat(253));
+        assert_eq!(
+            mutate::copy_name(&giant_ext, 1, false, PlatformKind::Win32),
+            None
+        );
+        assert_eq!(
+            mutate::copy_name(&giant_ext, 1, false, PlatformKind::Linux),
+            None
+        );
+    }
+
+    #[test]
+    fn long_filename_atomic_write_and_parent_rollback_work_cleanly() {
+        let ws = TempWorkspace::new("long-and-rollback");
+        let plat = host_platform();
+
+        // Atomic write on 250-char filename succeeds using fixed-length sibling temp file.
+        let long_name = format!("{}.txt", "f".repeat(246));
+        fs::write(ws.root.join(&long_name), "OLD").unwrap();
+        let real = resolve_inside(ws.root_str(), &long_name, plat).unwrap();
+        let key = lock_key(&real, plat);
+        let written =
+            write_text_sync(ws.root_str(), &long_name, plat, &key, None, 1024, b"NEW").unwrap();
+        assert_eq!(written.status, "written");
+        assert_eq!(fs::read_to_string(ws.root.join(&long_name)).unwrap(), "NEW");
+
+        // Windows case-insensitive self-containment check rejects Folder/new/deep without creating dirs.
+        assert!(mutate::is_directory_rename_into_itself(
+            "folder",
+            "Folder/new/deep",
+            PlatformKind::Win32
+        ));
+        assert!(!mutate::is_directory_rename_into_itself(
+            "folder",
+            "Folder",
+            PlatformKind::Win32
+        ));
+        assert!(!mutate::is_directory_rename_into_itself(
+            "folder",
+            "Folder/new/deep",
+            PlatformKind::Linux
+        ));
+
+        // Rollback removes newly created empty parent directories when commit_rename fails.
+        fs::create_dir_all(ws.root.join("src-dir")).unwrap();
+        fs::write(ws.root.join("src-dir/keep.txt"), "keep").unwrap();
+        let plan = prepare_rename_sync(ws.root_str(), "src-dir", "fresh/nested/moved", plat)
+            .unwrap()
+            .unwrap();
+        assert!(ws.root.join("fresh/nested").exists());
+        // Create collision at destination before commit so commit_rename_sync fails and rolls back.
+        fs::write(ws.root.join("fresh/nested/moved"), "occupied").unwrap();
+        let err = commit_rename_sync(ws.root_str(), &plan, plat);
+        assert!(matches!(
+            err,
+            Err(FileIoError::Domain {
+                kind: "already_exists",
+                ..
+            })
+        ));
+        // Occupied dir cannot be removed, so remove the blocker and verify clean rollback on fresh target.
+        fs::remove_dir_all(ws.root.join("fresh")).unwrap();
+        let plan2 = prepare_rename_sync(ws.root_str(), "src-dir", "fresh2/nested/moved", plat)
+            .unwrap()
+            .unwrap();
+        // Mutate source identity so commit fails while fresh2/nested is empty -> both roll back.
+        fs::rename(ws.root.join("src-dir"), ws.root.join("src-dir-gone")).unwrap();
+        let _ = commit_rename_sync(ws.root_str(), &plan2, plat);
+        assert!(!ws.root.join("fresh2").exists());
     }
 
     #[test]

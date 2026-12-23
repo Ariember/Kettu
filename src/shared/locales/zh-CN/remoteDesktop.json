@@ -28,6 +28,7 @@
     "controlling": "控制中",
     "captureShortcuts": "捕获快捷键",
     "captureShortcutsHint": "将 Cmd/Ctrl+W、Tab、Esc 等系统快捷键转发至远端电脑",
+    "more": "更多",
     "display": "显示器",
     "displayIndex": "显示器 {{index}}",
     "quality": {
@@ -89,6 +90,20 @@
     "uipiBanner": "Windows 远端当前聚焦于管理员权限窗口，受系统 UIPI 保护限制，键鼠输入暂时无法注入。",
     "jpegFallbackBanner": "当前处于非安全 HTTP 环境，浏览器无法启用 WebCodecs 硬件解码，已自动降级为 JPEG 帧流。",
     "permissionLostBanner": "宿主机上的屏幕录制或辅助功能权限已被撤销。",
+    "noActiveDisplay": {
+      "title": "没有可用的显示器",
+      "summary": "宿主机当前没有活跃的显示器，因此没有画面可显示。接上显示器后，画面会自动出现。"
+    },
+    "displayAsleep": {
+      "title": "对方电脑的显示器已休眠",
+      "wakeHint": "移动鼠标或按任意键可以唤醒。"
+    },
+    "screenSaver": {
+      "title": "对方电脑正在运行屏幕保护程序",
+      "viewOnly": "当前连接为只读，因此 Kettu 不会关闭它。关闭上方的“只读”即可让它退出，也可以等它结束，画面会自动出现。",
+      "protected": "退出它需要在那台电脑上登录，因此 Kettu 无法关闭它。有人在那边登录后，画面会自动出现。",
+      "active": "Kettu 未能关闭它。它结束后，画面会自动出现。"
+    },
     "closed": {
       "host_disconnected": "宿主机已断开远程桌面连接。",
       "kicked_by_owner": "宿主机所有者已终止本次连接。",

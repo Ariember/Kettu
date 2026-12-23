@@ -1,4 +1,4 @@
-use super::{Group, Item, Request, filter};
+use super::{ArchivedTask, Group, Item, Request, TaskArchiveRequest, filter};
 use crate::{
     Workbench,
     admin_live::{
@@ -895,6 +895,177 @@ fn grouped(this: &Workbench, busy: bool, cx: &mut Context<Workbench>) -> Div {
     groups
 }
 
+fn render_archived_task_row(
+    task: &ArchivedTask,
+    idx: usize,
+    today: Date,
+    restoring: bool,
+    busy: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    let tid_open = task.id.clone();
+    let tid_restore = task.id.clone();
+    let dot_color = match task.status.as_str() {
+        "done" => t.c("success"),
+        "running" => t.c("info"),
+        "dropped" => t.c("danger"),
+        _ => t.c("shell-muted"),
+    };
+    let proj_label = project_name(t, &task.project_name).to_owned();
+    let time_label = when(t, task.archived_at, today, Group::Project);
+    let step_meta = if task.step_total > 0 {
+        format!(
+            "{} · {}/{}",
+            task.workflow_name, task.step_done, task.step_total
+        )
+    } else {
+        task.workflow_name.clone()
+    };
+
+    row()
+        .id(("archive-task-row", idx))
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .hover(|s| s.bg(t.c("shell-hover")))
+        .child(
+            row()
+                .id(("archive-task-open", idx))
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_archived_task_from_settings(tid_open.clone(), window, cx);
+                }))
+                .child(div().size(px(8.)).rounded_full().bg(dot_color).flex_none())
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(t.ui))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("shell-ink"))
+                                .child(task.title.clone()),
+                        )
+                        .when(!step_meta.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(t.ui - 1.5))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(step_meta),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            row()
+                .flex_none()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(proj_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(time_label),
+                )
+                .child(secondary_btn(
+                    t,
+                    SharedString::from(format!("archive-task-restore-{}", task.id)),
+                    if restoring {
+                        t.tr("Restoring…", "正在恢复…")
+                    } else {
+                        t.setting("archived.restore")
+                    },
+                    Some("Undo02Icon"),
+                    busy || restoring,
+                    cx,
+                    move |this, _, cx| {
+                        this.restore_settings_archived_task(tid_restore.clone(), cx);
+                    },
+                )),
+        )
+}
+
+fn render_archived_tasks_section(this: &Workbench, cx: &mut Context<Workbench>) -> Option<Div> {
+    let t = this.theme;
+    let lib = &this.live_admin.library;
+    let loading = matches!(&lib.tasks_pending, Some((_, _, TaskArchiveRequest::List)));
+    let restoring_id = match &lib.tasks_pending {
+        Some((_, _, TaskArchiveRequest::Restore(id))) => Some(id.as_str()),
+        _ => None,
+    };
+    let tasks_busy = lib.tasks_pending.is_some();
+
+    if lib.archived_tasks.is_empty() && !lib.archived_tasks_failed && !loading {
+        return None;
+    }
+
+    let today = OffsetDateTime::now_utc().date();
+    let mut section = col().gap(px(8.)).child(group_head(
+        t,
+        true,
+        t.tr("Archived tasks", "已归档任务"),
+        Some(lib.archived_tasks.len()),
+        None,
+    ));
+
+    if lib.archived_tasks_failed {
+        section = section.child(banner(
+            t,
+            this.settings.narrow_page,
+            true,
+            t.tr("Could not load archived tasks", "未能加载已归档任务"),
+            None,
+            row().child(secondary_btn(
+                t,
+                "archive-tasks-retry",
+                t.tr("Retry", "重试"),
+                Some("RefreshIcon"),
+                tasks_busy,
+                cx,
+                |this, _, cx| this.load_settings_archived_tasks(cx),
+            )),
+        ));
+    }
+
+    if !lib.archived_tasks.is_empty() {
+        let mut list = card(t, false).p(px(4.));
+        for (idx, task) in lib.archived_tasks.iter().enumerate() {
+            let restoring = restoring_id == Some(task.id.as_str());
+            list = list.child(render_archived_task_row(
+                task, idx, today, restoring, tasks_busy, t, cx,
+            ));
+        }
+        section = section.child(list);
+    } else if loading {
+        section = section.child(state_card(
+            t,
+            "Archive01Icon",
+            t.tr("Loading archived tasks…", "正在载入已归档任务…"),
+            "",
+            None,
+        ));
+    }
+
+    Some(section)
+}
+
 pub(in crate::admin_live) fn render(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let lib = &this.live_admin.library;
@@ -905,13 +1076,18 @@ pub(in crate::admin_live) fn render(this: &Workbench, cx: &mut Context<Workbench
         return transcript_view(this, item, transcript, busy, cx);
     }
     let has_projects = !this.sidebar.projects.meta.archived_projects.is_empty();
+    let tasks_section = render_archived_tasks_section(this, cx);
+    let has_tasks = tasks_section.is_some();
     let show = lib.catalog.total_archived > 0 || filtered(this, cx) || busy || lib.failed;
-    if !show && has_projects {
+    if !show && has_projects && !has_tasks {
         return this.archive_preferences(div(), cx);
     }
     let mut body = col().gap(px(12.)).mt(px(20.));
+    if let Some(section) = tasks_section {
+        body = body.child(section);
+    }
     if show {
-        if has_projects {
+        if has_projects || has_tasks {
             body = body.child(group_head(
                 t,
                 true,
@@ -944,7 +1120,7 @@ pub(in crate::admin_live) fn render(this: &Workbench, cx: &mut Context<Workbench
         ));
     }
     if lib.catalog.items.is_empty() {
-        if !lib.failed {
+        if !lib.failed && (show || !has_tasks) {
             body = body.child(if busy {
                 state_card(
                     t,

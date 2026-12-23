@@ -1,6 +1,7 @@
 //! Session-scoped hosting and mobile pairing. The full invitation only crosses
 //! the private channel for QR rendering or an explicit clipboard copy.
 mod data;
+pub(crate) use data::client_tunnels::ClientTunnelsState;
 mod device;
 mod direct;
 pub(super) use direct::direct_address;
@@ -15,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{AppContext as _, ClipboardItem, Context, Entity, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::validate_pairing_link;
@@ -34,7 +35,77 @@ pub(crate) enum HostState {
 pub(crate) enum FailReason {
     PortInUse,
     NotPermitted,
+    AddressMissing,
     Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ListenTarget {
+    Interface {
+        interface: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        family: Option<String>,
+    },
+    Address {
+        address: String,
+    },
+}
+
+impl ListenTarget {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Interface {
+                interface,
+                family: Some(family),
+            } => format!("{interface}/{family}"),
+            Self::Interface {
+                interface,
+                family: None,
+            } => interface.clone(),
+            Self::Address { address } => address.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct DirectUnavailable {
+    pub(crate) target: ListenTarget,
+    pub(crate) reason: FailReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct ListenChoice {
+    pub(crate) name: String,
+    pub(crate) addresses: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct SessionPath {
+    pub(crate) via: String,
+    #[serde(default)]
+    pub(crate) relay: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeviceSession {
+    pub(crate) device: String,
+    pub(crate) via: String,
+    #[serde(default)]
+    pub(crate) relay: Option<String>,
+    #[serde(default)]
+    pub(crate) address: Option<String>,
+    #[serde(default)]
+    pub(crate) rtt: Option<u32>,
+    #[serde(default)]
+    pub(crate) since: i64,
+    #[serde(default)]
+    pub(crate) bytes_in: u64,
+    #[serde(default)]
+    pub(crate) bytes_out: u64,
+    #[serde(default)]
+    pub(crate) standby: Option<SessionPath>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -46,10 +117,37 @@ pub(crate) struct PairedDevice {
     #[serde(default)]
     pub(crate) online: bool,
     #[serde(default)]
+    pub(crate) other_account: bool,
+    #[serde(default)]
     pub(crate) kind: String,
     pub(crate) model: Option<String>,
     pub(crate) last_connected_at: Option<i64>,
     pub(crate) added_at: Option<i64>,
+}
+
+const UNSEEN_DAYS: i64 = 90;
+const UNSEEN_NOTICE_DAYS: i64 = 7;
+const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Whole days until an unseen paired device is automatically removed, within the 7-day notice window.
+pub(super) fn days_to_removal(device: &PairedDevice, now_ms: i64) -> Option<i64> {
+    let seen = device.last_connected_at.or(device.added_at)?;
+    let left = seen
+        .saturating_add(UNSEEN_DAYS * DAY_MS)
+        .saturating_sub(now_ms);
+    if left > UNSEEN_NOTICE_DAYS * DAY_MS {
+        return None;
+    }
+    if left <= 0 {
+        return Some(1);
+    }
+    Some(((left - 1) / DAY_MS + 1).max(1))
+}
+
+/// Whole days since a paired device last connected, or since it joined if never seen.
+pub(super) fn days_unseen(device: &PairedDevice, now_ms: i64) -> Option<i64> {
+    let seen = device.last_connected_at.or(device.added_at)?;
+    Some((now_ms.saturating_sub(seen) / DAY_MS).max(0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -114,6 +212,10 @@ pub(crate) struct RelayPool {
     pub alias: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub web: bool,
+    #[serde(default)]
+    pub webhooks: Option<bool>,
     pub name: Option<String>,
     pub enabled: bool,
     pub state: String,
@@ -127,6 +229,8 @@ pub(crate) struct Relay {
     #[serde(default)]
     pub mode: pools::RoutingMode,
     pub pools: Vec<RelayPool>,
+    #[serde(default, rename = "webhookRelayId")]
+    pub webhook_relay_id: Option<String>,
     pub issue: Option<String>,
     pub discoverable: bool,
     pub listed: bool,
@@ -152,6 +256,8 @@ pub(crate) struct Snapshot {
     pub web_available: bool,
     #[serde(default)]
     pub web_error: bool,
+    #[serde(default)]
+    pub web_push_ready: bool,
     #[serde(default)]
     pub allow_user_forwards: bool,
     #[serde(default)]
@@ -182,6 +288,14 @@ pub(crate) struct Snapshot {
     #[serde(default)]
     pub(crate) own_addresses: Vec<String>,
     #[serde(default)]
+    pub(crate) listen: Option<Vec<ListenTarget>>,
+    #[serde(default)]
+    pub(crate) listen_on: Vec<String>,
+    #[serde(default)]
+    pub(crate) unavailable: Vec<DirectUnavailable>,
+    #[serde(default)]
+    pub(crate) sessions: Vec<DeviceSession>,
+    #[serde(default)]
     pub(crate) devices: Vec<PairedDevice>,
     #[serde(default)]
     pub(crate) pairing: Option<IncomingPairing>,
@@ -190,8 +304,9 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     pub(crate) fn has_setting_row(&self, id: &str) -> bool {
         match id {
-            "remote-devices" => self.enabled || !self.devices.is_empty(),
+            "remote-devices" | "remote-topology" => self.enabled || !self.devices.is_empty(),
             _ if !self.enabled => false,
+            "remote-direct-listen" => self.direct_enabled,
             "remote-inbox-recent" => self
                 .data
                 .as_ref()
@@ -245,6 +360,15 @@ impl Snapshot {
     pub(crate) fn device(&self, device_id: &str) -> Option<&PairedDevice> {
         self.devices.iter().find(|d| d.id == device_id)
     }
+
+    pub(crate) fn session(&self, device_id: &str) -> Option<&DeviceSession> {
+        self.sessions.iter().find(|s| s.device == device_id)
+    }
+}
+
+#[derive(Deserialize)]
+struct ListenChoicesReply {
+    choices: Vec<ListenChoice>,
 }
 
 #[derive(Deserialize)]
@@ -289,11 +413,13 @@ impl PendingRevoke {
 pub(crate) enum ActionNotice {
     InviteCopied,
     DeviceRevoked(String),
+    DeviceDisconnected(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PendingKind {
+pub(in crate::hosts_live) enum PendingKind {
     Load,
+    ListenChoices,
     Mutation(Option<ActionNotice>),
     SaveName(String),
     SavePort(String),
@@ -329,6 +455,10 @@ pub(crate) struct State {
     invite_after_start: bool,
     pub(crate) port_error: bool,
     ports_requested: bool,
+    listen_choices: Option<Vec<ListenChoice>>,
+    listen_choices_failed: bool,
+    picking_listen: bool,
+    listen_note: Option<&'static str>,
     address_input: Option<Entity<InputState>>,
     address_error: Option<&'static str>,
     pub(crate) port_input: Option<Entity<InputState>>,
@@ -345,6 +475,7 @@ pub(crate) struct State {
     pair: pair::Panel,
     inputs_locale_zh: Option<bool>,
     subscriptions: Vec<Subscription>,
+    pub(crate) tunnels: ClientTunnelsState,
 }
 
 impl State {
@@ -377,6 +508,21 @@ impl State {
 
         if let Some(PendingKind::Activity(id)) = pending_kind {
             self.accept_activity(&id, result);
+            return ReceiveOutcome::Updated;
+        }
+        if matches!(pending_kind, Some(PendingKind::ListenChoices)) {
+            match result
+                .ok()
+                .and_then(|v| serde_json::from_value::<ListenChoicesReply>(v).ok())
+            {
+                Some(reply) => {
+                    self.listen_choices = Some(reply.choices);
+                    self.listen_choices_failed = false;
+                }
+                None => {
+                    self.listen_choices_failed = true;
+                }
+            }
             return ReceiveOutcome::Updated;
         }
         if let Some(PendingKind::Display { code_id } | PendingKind::Copy { code_id }) = pending_kind
@@ -473,7 +619,13 @@ impl State {
         {
             self.ports_requested = false;
         }
+        if snapshot.listen.is_some() {
+            self.picking_listen = false;
+        }
         if let Some(old) = &self.snapshot {
+            if old.listen != snapshot.listen {
+                self.listen_note = None;
+            }
             if old.pairing.as_ref().map(|p| p.link_revision)
                 != snapshot.pairing.as_ref().map(|p| p.link_revision)
             {
@@ -526,8 +678,63 @@ pub(crate) fn start_payload(port: Option<u16>) -> Value {
     }
 }
 
+pub(crate) fn direct_failure_message(t: Theme, s: &Snapshot) -> String {
+    let reason = s.reason.unwrap_or(FailReason::Other);
+    if reason == FailReason::AddressMissing {
+        if s.listen.as_ref().is_some_and(Vec::is_empty) {
+            return t
+                .setting("remote.status.cannotListenHint.nothing_picked")
+                .to_owned();
+        }
+        if !s.unavailable.is_empty() {
+            let targets = s
+                .unavailable
+                .iter()
+                .map(|entry| entry.target.label())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return t
+                .setting("remote.status.cannotListenHint.address_missing")
+                .replace("{{targets}}", &targets);
+        }
+    }
+    fail_reason_message(t, reason, s.port)
+}
+
+pub(crate) fn session_via_label(t: Theme, via: &str) -> &'static str {
+    match via {
+        "lan-direct" => t.setting("remote.topology.path.lan"),
+        "direct" => t.setting("remote.topology.path.direct"),
+        "p2p" => t.setting("remote.topology.path.p2p"),
+        "ssh" => t.setting("remote.topology.path.ssh"),
+        "own-relay" => t.setting("remote.topology.path.own"),
+        "official-relay" => t.setting("remote.topology.path.official"),
+        "community-relay" => t.setting("remote.topology.path.community"),
+        "main-relay" => t.setting("remote.topology.path.main"),
+        _ => t.setting("remote.topology.path.direct"),
+    }
+}
+
+pub(crate) fn session_via_short(t: Theme, via: &str) -> &'static str {
+    match via {
+        "lan-direct" => t.setting("remote.topology.short.lan"),
+        "direct" => t.setting("remote.topology.short.direct"),
+        "p2p" => t.setting("remote.topology.short.p2p"),
+        "ssh" => t.setting("remote.topology.short.ssh"),
+        "own-relay" => t.setting("remote.topology.short.own"),
+        "official-relay" => t.setting("remote.topology.short.official"),
+        "community-relay" => t.setting("remote.topology.short.community"),
+        "main-relay" => t.setting("remote.topology.short.main"),
+        _ => t.setting("remote.topology.short.direct"),
+    }
+}
+
 pub(crate) fn fail_reason_message(t: Theme, reason: FailReason, port: Option<u16>) -> String {
     match reason {
+        FailReason::AddressMissing => t.tr(
+            "The selected listen address is no longer available. Choose another address and retry.",
+            "所选监听地址已不可用，请选择其他地址后重试。",
+        ).to_owned(),
         FailReason::PortInUse => {
             if let Some(p) = port {
                 if t.zh {
@@ -686,6 +893,37 @@ impl Workbench {
         self.request_hosting(json!({ "action": "status" }), PendingKind::Load, cx);
     }
 
+    pub(super) fn load_listen_choices(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || self.live_hosts.incoming.is_busy() {
+            return;
+        }
+        self.live_hosts.incoming.listen_choices_failed = false;
+        self.request_hosting(
+            json!({ "action": "listenChoices" }),
+            PendingKind::ListenChoices,
+            cx,
+        );
+    }
+
+    pub(super) fn ensure_listen_choices(&mut self, cx: &mut Context<Self>) {
+        let state = &self.live_hosts.incoming;
+        if self.live.is_none()
+            || state.is_busy()
+            || state.listen_choices.is_some()
+            || state.listen_choices_failed
+        {
+            return;
+        }
+        let needs = state.picking_listen
+            || state
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.enabled && s.direct_enabled && s.listen.is_some());
+        if needs {
+            self.load_listen_choices(cx);
+        }
+    }
+
     fn sync_hosting_inputs(
         &mut self,
         window: &mut Window,
@@ -782,7 +1020,7 @@ impl Workbench {
         }
     }
 
-    fn configure_hosting(
+    pub(crate) fn configure_hosting(
         &mut self,
         field: &str,
         value: Value,
@@ -992,6 +1230,62 @@ impl Workbench {
         );
     }
 
+    pub(crate) fn stage_disconnect_hosting_device(
+        &mut self,
+        device_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || self.live_hosts.incoming.is_busy() {
+            return;
+        }
+        let Some(snapshot) = self.live_hosts.incoming.snapshot.as_ref() else {
+            return;
+        };
+        if !snapshot.enabled {
+            return;
+        }
+        let Some(device) = snapshot.device(&device_id) else {
+            return;
+        };
+        let name = device.name.clone();
+        let revision = snapshot.revision;
+        let t = self.theme;
+        self.settings.request_confirmation(
+            t.setting("remote.topology.disconnect.deviceTitle")
+                .replace("{{name}}", &name),
+            t.setting("remote.topology.disconnect.deviceBody"),
+            t.setting("remote.topology.disconnect.confirm"),
+            window,
+            cx,
+            move |this, _, cx| {
+                let state = &mut this.live_hosts.incoming;
+                if state.is_busy()
+                    || !state.snapshot.as_ref().is_some_and(|s| {
+                        s.enabled && s.revision == revision && s.device(&device_id).is_some()
+                    })
+                {
+                    state.record_error("conflict".into());
+                    cx.notify();
+                    return;
+                }
+                this.request_hosting(
+                    json!({
+                        "action": "disconnectDevice",
+                        "deviceId": device_id,
+                        "confirmed": true,
+                        "revision": revision,
+                    }),
+                    PendingKind::Mutation(Some(ActionNotice::DeviceDisconnected(name.clone()))),
+                    cx,
+                );
+            },
+        );
+        self.live_hosts.incoming.last_error = None;
+        self.live_hosts.incoming.last_notice = None;
+        cx.notify();
+    }
+
     pub(crate) fn stage_revoke_hosting_device(
         &mut self,
         device_id: String,
@@ -1054,7 +1348,12 @@ impl Workbench {
         }
     }
 
-    fn request_hosting(&mut self, data: Value, kind: PendingKind, cx: &mut Context<Self>) {
+    pub(in crate::hosts_live) fn request_hosting(
+        &mut self,
+        data: Value,
+        kind: PendingKind,
+        cx: &mut Context<Self>,
+    ) {
         if self.live.is_none() {
             return self.hosting_needs_service(cx);
         }
@@ -1142,6 +1441,7 @@ impl Workbench {
         self.sync_hosting_power(cx);
         self.sync_hosting_panel(window, cx);
         self.notify_hosting_changes(window, cx);
+        self.sync_topology_toast();
     }
 }
 
@@ -1349,5 +1649,104 @@ mod tests {
             ReceiveOutcome::Updated
         ));
         assert!(!pending.still_valid_for(state.snapshot.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn listen_choices_sessions_and_address_missing_messages_deserialize_cleanly() {
+        let mut data = sample_snapshot(5, "failed");
+        data["enabled"] = json!(true);
+        data["directEnabled"] = json!(true);
+        data["reason"] = json!("address_missing");
+        data["listen"] = json!([{ "interface": "tailscale0" }, { "address": "100.64.0.9" }]);
+        data["unavailable"] = json!([
+            { "target": { "interface": "tailscale0" }, "reason": "address_missing" }
+        ]);
+        data["sessions"] = json!([
+            {
+                "device": "dev-1",
+                "via": "lan-direct",
+                "address": "192.168.1.55",
+                "rtt": 4,
+                "since": 1000,
+                "bytesIn": 120,
+                "bytesOut": 340,
+                "standby": { "via": "official-relay", "relay": "https://relay.example.com" }
+            }
+        ]);
+        let snap: Snapshot = serde_json::from_value(data).unwrap();
+        assert_eq!(snap.listen.as_ref().unwrap().len(), 2);
+        assert_eq!(snap.session("dev-1").and_then(|s| s.rtt), Some(4));
+        let t = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        assert!(direct_failure_message(t, &snap).contains("tailscale0"));
+        let mut empty_pick = snap.clone();
+        empty_pick.listen = Some(Vec::new());
+        assert_eq!(
+            direct_failure_message(t, &empty_pick),
+            t.setting("remote.status.cannotListenHint.nothing_picked")
+        );
+
+        let mut state = State {
+            pending: Some(Pending {
+                id: 0,
+                token: 9,
+                kind: PendingKind::ListenChoices,
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            state.receive(
+                0,
+                9,
+                1_000,
+                Ok(json!({ "choices": [{ "name": "en0", "addresses": ["192.168.1.10"] }] }))
+            ),
+            ReceiveOutcome::Updated
+        ));
+        assert_eq!(state.listen_choices.as_ref().unwrap()[0].name, "en0");
+    }
+
+    #[test]
+    fn paired_device_other_account_and_unseen_removal_window_match_upstream() {
+        let day = DAY_MS;
+        let now = 1_800_000_000_000i64;
+        let fresh: PairedDevice = serde_json::from_value(json!({
+            "id": "dev-fresh",
+            "name": "Fresh Phone",
+            "platform": "iOS 18",
+            "online": false,
+            "otherAccount": true,
+            "addedAt": now - 10 * day,
+            "lastConnectedAt": now - 2 * day
+        }))
+        .unwrap();
+        assert!(fresh.other_account);
+        assert_eq!(days_to_removal(&fresh, now), None);
+        assert_eq!(days_unseen(&fresh, now), Some(2));
+
+        let stale: PairedDevice = serde_json::from_value(json!({
+            "id": "dev-stale",
+            "name": "Old Tablet",
+            "platform": "Android 15",
+            "online": false,
+            "addedAt": now - 100 * day,
+            "lastConnectedAt": now - 86 * day
+        }))
+        .unwrap();
+        assert!(!stale.other_account);
+        assert_eq!(days_to_removal(&stale, now), Some(4));
+        assert_eq!(days_unseen(&stale, now), Some(86));
+
+        let overdue = PairedDevice {
+            last_connected_at: Some(now - 95 * day),
+            ..stale
+        };
+        assert_eq!(days_to_removal(&overdue, now), Some(1));
     }
 }

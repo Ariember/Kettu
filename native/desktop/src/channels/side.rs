@@ -1,24 +1,31 @@
+mod images;
+
 use super::{
     Channels, SideSessionState, card_ring_shadow, clean_quote_excerpt, context_tool_button,
     route_note,
 };
 use crate::{
     Page, Pane, Workbench,
-    host::live,
-    session::{FAKE_AGENT, Message},
-    sideagents_live::{self, LoadStatus, RowState as SideAgentsRow},
+    host::live::{
+        self,
+        options::{Kind as OptionKind, Phase as OptionPhase},
+    },
+    session::{FAKE_AGENT, Message, Session},
+    sideagents_live::{self, LoadStatus, RowState as SideAgentsRow, SideOverrides},
     sidechat::{self, Command, Entry, Interrupted, Queued, Route, Status},
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, EntityInputHandler as _, FontWeight,
-    ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, EntityInputHandler as _, ExternalPaths,
+    FontWeight, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Sizable as _,
     input::{Enter, Escape, Textarea, TextareaState},
     tooltip::Tooltip,
 };
+
+pub(super) use images::{render_attach_image_button, render_draft_images_tray};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Restored {
@@ -48,7 +55,11 @@ pub(super) struct Live {
     editing: Option<Queued>,
     restored: Option<Restored>,
     scroll: ScrollHandle,
-    tail: Option<(String, usize, Status)>,
+    tail: Option<(String, usize, usize, Status)>,
+    effort_picker_open: bool,
+    model_picker_open: bool,
+    local_overrides: SideOverrides,
+    pub(super) images: images::SideImageStore,
 }
 
 impl Live {
@@ -61,7 +72,8 @@ impl Live {
     }
 
     fn has_pending_draft(&self) -> bool {
-        self.editing.as_ref().is_some_and(queued_has_content)
+        self.images.has_images()
+            || self.editing.as_ref().is_some_and(queued_has_content)
             || self
                 .restored
                 .as_ref()
@@ -73,6 +85,10 @@ impl Live {
         let interrupted = state.take_interrupted_unqueue();
         if !state.pending() && self.submitted {
             self.submitted = false;
+            changed = true;
+        }
+        if !state.pending() && !self.images.submitted_keys.is_empty() {
+            self.images.submitted_keys.clear();
             changed = true;
         }
         if let Some(editing) = self.editing.as_ref()
@@ -107,6 +123,7 @@ impl Live {
 
 fn queued_has_content(item: &Queued) -> bool {
     !item.question.trim().is_empty()
+        || !item.images.is_empty()
         || item
             .quote
             .as_deref()
@@ -140,6 +157,7 @@ pub(super) fn input(
 ) -> Div {
     let editor = input.clone();
     let escape = input.clone();
+    let weak_paste = cx.entity().downgrade();
     test_target(div(), "side-input")
         .w_full()
         .min_w_0()
@@ -173,7 +191,12 @@ pub(super) fn input(
                 .max_h(px((height * 0.25).clamp(30., 160.)))
                 .text_size(px(t.ui))
                 .line_height(px(t.ui * 1.5))
-                .text_color(t.c("text-primary")),
+                .text_color(t.c("text-primary"))
+                .on_paste(move |item, _, cx| {
+                    weak_paste
+                        .update(cx, |this, cx| this.paste_side_clipboard(id, item, cx))
+                        .unwrap_or(false)
+                }),
         )
 }
 
@@ -273,6 +296,170 @@ fn side_agent_label(agent_id: &str, sideagents: Option<&SideAgentsRow>) -> Strin
         .and_then(|row| row.agent_name(agent_id))
         .unwrap_or(agent_id)
         .to_owned()
+}
+
+fn canonical_effort_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "extra high" | "extra-high" | "extra_high" | "xhigh" | "very high" => "xhigh".into(),
+        "max" | "maximum" => "max".into(),
+        "high" => "high".into(),
+        "medium" | "med" | "normal" | "balanced" => "medium".into(),
+        "low" => "low".into(),
+        "minimal" | "min" => "minimal".into(),
+        "none" | "off" => "none".into(),
+        _ => match trimmed {
+            "极高" => "xhigh".into(),
+            "最大" => "max".into(),
+            "高" => "high".into(),
+            "中" | "中等" => "medium".into(),
+            "低" => "low".into(),
+            "极低" => "minimal".into(),
+            "关闭" | "无" => "none".into(),
+            _ => trimmed.to_ascii_lowercase(),
+        },
+    }
+}
+
+fn effort_display_label(value: &str, t: Theme) -> String {
+    match canonical_effort_value(value).as_str() {
+        "minimal" => t.tr("Minimal", "极低").to_owned(),
+        "low" => t.tr("Low", "低").to_owned(),
+        "medium" => t.tr("Medium", "中").to_owned(),
+        "high" => t.tr("High", "高").to_owned(),
+        "xhigh" => t.tr("Extra high", "极高").to_owned(),
+        "max" => t.tr("Max", "最大").to_owned(),
+        "none" => t.tr("Off", "关闭").to_owned(),
+        _ => value.trim().to_owned(),
+    }
+}
+
+fn side_model_display_label(
+    model_id: &str,
+    models: &[(String, String)],
+    fallback_model: Option<&str>,
+) -> String {
+    if let Some((_, name)) = models
+        .iter()
+        .find(|(id, name)| id == model_id || name.eq_ignore_ascii_case(model_id))
+    {
+        return name.clone();
+    }
+    if let Some(rest) = model_id.strip_prefix("kettu:provider:")
+        && let Some((_, short)) = rest.split_once(':')
+        && !short.trim().is_empty()
+    {
+        return short.trim().to_owned();
+    }
+    if let Some(fallback) = fallback_model
+        && !fallback.trim().is_empty()
+        && fallback.eq_ignore_ascii_case(model_id)
+    {
+        return fallback.to_owned();
+    }
+    model_id.to_owned()
+}
+
+fn side_effort_choices_for(
+    session: &Session,
+    effective_agent_id: Option<&str>,
+    own_agent: bool,
+    t: Theme,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let push_unique = |out: &mut Vec<(String, String)>, val: String, label: String| {
+        if !val.is_empty() && !out.iter().any(|(existing, _)| existing == &val) {
+            out.push((val, label));
+        }
+    };
+    if own_agent
+        && let Some(OptionPhase::Ready(menu)) = session.option_state().map(|s| &s.phase)
+        && let Some(group) = menu.groups.iter().find(|g| g.kind == OptionKind::Effort)
+    {
+        for choice in &group.choices {
+            let val = canonical_effort_value(&choice.name);
+            push_unique(&mut out, val, choice.name.clone());
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    let agent_lower = effective_agent_id.unwrap_or("").to_ascii_lowercase();
+    let is_claude = agent_lower.starts_with("claude");
+    let is_codex = agent_lower.starts_with("codex");
+    let has_session_effort = session
+        .host_info
+        .effort
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let supports_defaults = is_claude
+        || is_codex
+        || agent_lower.starts_with("agy")
+        || agent_lower.starts_with("antigravity")
+        || agent_lower.starts_with("gemini")
+        || agent_lower.starts_with("opencode")
+        || agent_lower.starts_with("pi")
+        || has_session_effort
+        || session.agent == FAKE_AGENT;
+    if supports_defaults {
+        for level in ["low", "medium", "high", "xhigh"] {
+            push_unique(&mut out, level.into(), effort_display_label(level, t));
+        }
+        if is_claude {
+            push_unique(&mut out, "max".into(), effort_display_label("max", t));
+        }
+    }
+    if let Some(current) = session
+        .host_info
+        .effort
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let val = canonical_effort_value(current);
+        push_unique(&mut out, val.clone(), effort_display_label(&val, t));
+    }
+    out
+}
+
+fn resolve_side_fast_info(
+    session: &Session,
+    effective_agent_id: Option<&str>,
+    model_override: Option<&str>,
+    own_agent: bool,
+) -> (bool, bool) {
+    if model_override.is_some_and(|m| m.starts_with("kettu:provider:")) {
+        return (false, false);
+    }
+    if own_agent
+        && let Some(OptionPhase::Ready(menu)) = session.option_state().map(|s| &s.phase)
+        && let Some(group) = menu.groups.iter().find(|g| g.kind == OptionKind::Speed)
+    {
+        return (true, group.toggle.unwrap_or(false));
+    }
+    let agent_lower = effective_agent_id.unwrap_or("").to_ascii_lowercase();
+    let supported = agent_lower.starts_with("codex")
+        || agent_lower.starts_with("claude")
+        || session.agent == FAKE_AGENT;
+    (supported, false)
+}
+
+fn side_override_badges(
+    model: Option<&str>,
+    effort: Option<&str>,
+    fast: Option<bool>,
+    t: Theme,
+) -> Vec<String> {
+    let mut badges = Vec::new();
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        badges.push(side_model_display_label(m, &[], None));
+    }
+    if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
+        badges.push(effort_display_label(e, t));
+    }
+    if fast == Some(true) {
+        badges.push(t.tr("Fast", "快速").to_owned());
+    }
+    badges
 }
 
 fn empty(agent: &'static str, route: Route, unavailable: Option<&'static str>, t: Theme) -> Div {
@@ -399,7 +586,7 @@ fn pick_agent_empty(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.c("text-primary"))
                 .child(icon(own_agent, 16., t.c("text-primary")))
-                .child(t.tr("Choose a local agent for side chat", "选择侧聊本机智能体")),
+                .child(t.tr("Choose an agent for side chat", "选择侧聊智能体")),
         )
         .child(
             div()
@@ -407,8 +594,8 @@ fn pick_agent_empty(
                 .line_height(px(18.))
                 .text_color(t.c("text-secondary"))
                 .child(t.tr(
-                    "This session’s agent cannot answer side questions directly. Pick another local agent to answer in a temporary session.",
-                    "当前会话的智能体无法直接回答侧聊，请选择另一个本机智能体在临时会话中回答。",
+                    "This session’s agent cannot answer side questions directly. Pick another agent to answer in a temporary session.",
+                    "当前会话的智能体无法直接回答侧聊，请选择另一个智能体在临时会话中回答。",
                 )),
         );
     if !ready {
@@ -428,7 +615,7 @@ fn pick_agent_empty(
                     .text_size(px(12.))
                     .text_color(t.c("text-tertiary"))
                     .child(icon("Loading03Icon", 13., t.c("text-tertiary")))
-                    .child(t.tr("Loading available local agents…", "正在加载可用本机智能体…")),
+                    .child(t.tr("Loading available agents…", "正在加载可用智能体…")),
             );
         }
         LoadStatus::Failed => {
@@ -479,8 +666,8 @@ fn pick_agent_empty(
                                 .line_height(px(17.))
                                 .text_color(t.c("text-tertiary"))
                                 .child(t.tr(
-                                    "No other local agents are available to answer side questions.",
-                                    "暂无其他可用的本机智能体可回答侧聊。",
+                                    "No other agents are available to answer side questions.",
+                                    "暂无其他可用的智能体可回答侧聊。",
                                 )),
                         )
                         .child(
@@ -551,26 +738,34 @@ fn pick_agent_empty(
 fn agent_picker_card(
     id: usize,
     route: Route,
+    live_mode: bool,
     own_agent: &'static str,
     own_model: String,
+    models: &[(String, String)],
+    overrides: &SideOverrides,
     sideagents: Option<&SideAgentsRow>,
-    selected_agent: Option<&str>,
     ready: bool,
     height: f32,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let selected_agent = overrides.agent_id.as_deref();
+    let selected_model = overrides.model.as_deref();
+    let has_any_override = overrides.agent_id.is_some()
+        || overrides.model.is_some()
+        || overrides.effort.is_some()
+        || overrides.fast.is_some();
     let status = sideagents.map_or(LoadStatus::Idle, |row| row.status);
     let loading = status == LoadStatus::Loading;
     let mut list = col()
         .id(("side-agent-picker-scroll", id))
         .w_full()
         .gap(px(2.))
-        .max_h(px((height * 0.32).clamp(96., 210.)))
+        .max_h(px((height * 0.36).clamp(112., 250.)))
         .overflow_y_scroll();
 
     if route != Route::None {
-        let is_own = selected_agent.is_none();
+        let is_following = selected_agent.is_none() && selected_model.is_none();
         let follow_label = t.tr("Follow session", "跟随当前会话");
         list = list.child(
             test_target(row(), "side-agent-follow")
@@ -586,13 +781,13 @@ fn agent_picker_card(
                 .px(px(6.))
                 .gap(px(6.))
                 .rounded(px(6.))
-                .when(is_own, |d| d.bg(t.c("bg-selected")))
+                .when(is_following, |d| d.bg(t.c("bg-selected")))
                 .hover(|s| s.bg(t.c("bg-hover")))
                 .focus_visible(|s| s.bg(t.c("control-on-tint")))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_side_agent(id, None, cx);
+                    this.follow_side_session_model(id, cx);
                 }))
-                .child(div().w(px(14.)).flex_none().when(is_own, |d| {
+                .child(div().w(px(14.)).flex_none().when(is_following, |d| {
                     d.child(icon("Tick02Icon", 13., t.c("control-on")))
                 }))
                 .child(icon(own_agent, 14., t.c("text-secondary")))
@@ -616,133 +811,199 @@ fn agent_picker_card(
                         .child(own_model),
                 ),
         );
-        list = list.child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
     }
 
-    list = list.child(
-        div()
-            .px(px(6.))
-            .py(px(2.))
-            .text_size(px(11.))
-            .text_color(t.c("text-tertiary"))
-            .child(t.tr("Other local agents", "其他本机智能体")),
-    );
-
-    if !ready {
+    if !models.is_empty() {
+        if route != Route::None {
+            list = list.child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
+        }
+        let heading = if let Some(agent_id) = selected_agent {
+            let name = side_agent_label(agent_id, sideagents);
+            if t.zh {
+                format!("{name} 模型")
+            } else {
+                format!("{name} models")
+            }
+        } else {
+            t.tr("Models", "模型").to_owned()
+        };
         list = list.child(
             div()
                 .px(px(6.))
-                .py(px(4.))
-                .text_size(px(11.5))
-                .text_color(t.c("danger"))
-                .child(sideagents_live::error_label("disconnected", t)),
+                .py(px(2.))
+                .text_size(px(11.))
+                .text_color(t.c("text-tertiary"))
+                .child(heading),
         );
-    } else {
-        match status {
-            LoadStatus::Idle | LoadStatus::Loading => {
-                list = list.child(
-                    row()
-                        .px(px(6.))
-                        .py(px(6.))
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .text_color(t.c("text-tertiary"))
-                        .child(icon("Loading03Icon", 13., t.c("text-tertiary")))
-                        .child(t.tr("Loading available agents…", "正在加载可用智能体…")),
-                );
-            }
-            LoadStatus::Failed => {
-                let code = sideagents
-                    .and_then(|row| row.list_error.as_deref())
-                    .unwrap_or("request_failed");
-                list = list.child(
-                    row()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(6.))
-                        .py(px(4.))
-                        .gap(px(6.))
-                        .child(icon("AlertCircleIcon", 13., t.c("danger")))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .text_color(t.c("danger"))
-                                .child(sideagents_live::error_label(code, t)),
-                        )
-                        .child(
-                            action(
-                                "side-picker-retry",
-                                "RefreshIcon",
-                                t.tr("Retry", "重试"),
-                                true,
-                                true,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.refresh_sideagents(id, cx);
-                                },
-                            )),
-                        ),
-                );
-            }
-            LoadStatus::Loaded => {
-                let agents = sideagents.map_or(&[][..], |row| row.agents.as_slice());
-                if agents.is_empty() {
-                    list = list.child(
+        for (idx, (choice_id, choice_name)) in models.iter().enumerate() {
+            let chosen = selected_model == Some(choice_id.as_str());
+            let target_model = choice_id.clone();
+            let label = choice_name.clone();
+            list = list.child(
+                test_target(row(), &format!("side-model-option-{idx}"))
+                    .id(("side-model-option", idx))
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .when(chosen, |d| d.bg(t.c("bg-selected")))
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_side_model_override(id, target_model.clone(), cx);
+                    }))
+                    .child(div().w(px(14.)).flex_none().when(chosen, |d| {
+                        d.child(icon("Tick02Icon", 13., t.c("control-on")))
+                    }))
+                    .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(if chosen {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(t.c("text-primary"))
+                            .child(label),
+                    ),
+            );
+        }
+    }
+
+    if live_mode {
+        list = list.child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
+        list = list.child(
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .text_size(px(11.))
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr("Other agents", "其他智能体")),
+        );
+
+        if !ready {
+            list = list.child(
+                div()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .text_size(px(11.5))
+                    .text_color(t.c("danger"))
+                    .child(sideagents_live::error_label("disconnected", t)),
+            );
+        } else {
+            match status {
+                LoadStatus::Idle | LoadStatus::Loading => {
+                    list = list.child(
+                        row()
                             .px(px(6.))
                             .py(px(6.))
-                            .text_size(px(11.5))
+                            .gap(px(6.))
+                            .text_size(px(12.))
                             .text_color(t.c("text-tertiary"))
-                            .child(t.tr(
-                                "No other local agents available.",
-                                "暂无其他可用本机智能体。",
-                            )),
+                            .child(icon("Loading03Icon", 13., t.c("text-tertiary")))
+                            .child(t.tr("Loading available agents…", "正在加载可用智能体…")),
                     );
-                } else {
-                    for (index, agent) in agents.iter().enumerate() {
-                        let chosen = selected_agent == Some(agent.agent_id.as_str());
-                        let target_id = agent.agent_id.clone();
-                        let label = agent.name.clone();
-                        let mark = live::mark(&agent.agent_id);
+                }
+                LoadStatus::Failed => {
+                    let code = sideagents
+                        .and_then(|row| row.list_error.as_deref())
+                        .unwrap_or("request_failed");
+                    list = list.child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .gap(px(6.))
+                            .child(icon("AlertCircleIcon", 13., t.c("danger")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("danger"))
+                                    .child(sideagents_live::error_label(code, t)),
+                            )
+                            .child(
+                                action(
+                                    "side-picker-retry",
+                                    "RefreshIcon",
+                                    t.tr("Retry", "重试"),
+                                    true,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.refresh_sideagents(id, cx);
+                                    },
+                                )),
+                            ),
+                    );
+                }
+                LoadStatus::Loaded => {
+                    let agents = sideagents.map_or(&[][..], |row| row.agents.as_slice());
+                    if agents.is_empty() {
                         list = list.child(
-                            test_target(row(), &format!("side-agent-option-{index}"))
-                                .id(("side-agent-option", index))
-                                .role(gpui::Role::Button)
-                                .aria_label(label.clone())
-                                .focusable()
-                                .tab_stop(true)
-                                .cursor_pointer()
-                                .w_full()
-                                .min_w_0()
-                                .h(px(30.))
+                            div()
                                 .px(px(6.))
-                                .gap(px(6.))
-                                .rounded(px(6.))
-                                .when(chosen, |d| d.bg(t.c("bg-selected")))
-                                .hover(|s| s.bg(t.c("bg-hover")))
-                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_side_agent(id, Some(target_id.clone()), cx);
-                                }))
-                                .child(div().w(px(14.)).flex_none().when(chosen, |d| {
-                                    d.child(icon("Tick02Icon", 13., t.c("control-on")))
-                                }))
-                                .child(icon(mark, 14., t.c("text-secondary")))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.c("text-primary"))
-                                        .child(label),
-                                ),
+                                .py(px(6.))
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(t.tr("No other agents available.", "暂无其他可用智能体。")),
                         );
+                    } else {
+                        for (index, agent) in agents.iter().enumerate() {
+                            let chosen = selected_agent == Some(agent.agent_id.as_str());
+                            let target_id = agent.agent_id.clone();
+                            let label = agent.name.clone();
+                            let mark = live::mark(&agent.agent_id);
+                            list = list.child(
+                                test_target(row(), &format!("side-agent-option-{index}"))
+                                    .id(("side-agent-option", index))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(label.clone())
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(30.))
+                                    .px(px(6.))
+                                    .gap(px(6.))
+                                    .rounded(px(6.))
+                                    .when(chosen, |d| d.bg(t.c("bg-selected")))
+                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_side_agent(id, Some(target_id.clone()), cx);
+                                    }))
+                                    .child(div().w(px(14.)).flex_none().when(chosen, |d| {
+                                        d.child(icon("Tick02Icon", 13., t.c("control-on")))
+                                    }))
+                                    .child(icon(mark, 14., t.c("text-secondary")))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .child(label),
+                                    ),
+                            );
+                        }
                     }
                 }
             }
@@ -771,23 +1032,40 @@ fn agent_picker_card(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.c("text-secondary"))
-                        .child(t.tr("Side chat agent", "侧聊目标智能体")),
+                        .child(t.tr("Side chat model & agent", "侧聊模型与智能体")),
                 )
-                .child(
-                    action(
-                        "side-picker-refresh",
-                        "RefreshIcon",
-                        t.tr("Refresh agents", "刷新智能体列表"),
-                        ready && !loading,
-                        false,
-                        t,
+                .when(has_any_override && route != Route::None, |r| {
+                    r.child(
+                        action(
+                            "side-picker-reset",
+                            "Undo02Icon",
+                            t.tr("Reset", "恢复默认"),
+                            true,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.clear_side_overrides(id, cx);
+                        })),
                     )
-                    .when(ready && !loading, |b| {
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.refresh_sideagents(id, cx);
-                        }))
-                    }),
-                )
+                })
+                .when(live_mode, |r| {
+                    r.child(
+                        action(
+                            "side-picker-refresh",
+                            "RefreshIcon",
+                            t.tr("Refresh agents", "刷新智能体列表"),
+                            ready && !loading,
+                            false,
+                            t,
+                        )
+                        .when(ready && !loading, |b| {
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_sideagents(id, cx);
+                            }))
+                        }),
+                    )
+                })
                 .child(
                     action(
                         "side-picker-close",
@@ -798,7 +1076,158 @@ fn agent_picker_card(
                         t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.close_side_agent_picker(id, cx);
+                        this.close_side_pickers(id, cx);
+                    })),
+                ),
+        )
+        .child(list)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effort_picker_card(
+    id: usize,
+    inherited_effort: Option<&str>,
+    selected_effort: Option<&str>,
+    choices: &[(String, String)],
+    height: f32,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let mut list = col()
+        .id(("side-effort-picker-scroll", id))
+        .w_full()
+        .gap(px(2.))
+        .max_h(px((height * 0.28).clamp(88., 190.)))
+        .overflow_y_scroll();
+
+    let is_following = selected_effort.is_none();
+    let follow_label = t.tr("Follow session", "跟随当前会话");
+    let inherited_text = inherited_effort
+        .map(|e| effort_display_label(e, t))
+        .unwrap_or_else(|| t.tr("Default", "默认").to_owned());
+    list = list.child(
+        test_target(row(), "side-effort-follow")
+            .id("side-effort-follow")
+            .role(gpui::Role::Button)
+            .aria_label(follow_label)
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .w_full()
+            .min_w_0()
+            .h(px(28.))
+            .px(px(6.))
+            .gap(px(6.))
+            .rounded(px(6.))
+            .when(is_following, |d| d.bg(t.c("bg-selected")))
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pick_side_effort_override(id, None, cx);
+            }))
+            .child(div().w(px(14.)).flex_none().when(is_following, |d| {
+                d.child(icon("Tick02Icon", 13., t.c("control-on")))
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-primary"))
+                    .child(follow_label),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(inherited_text),
+            ),
+    );
+
+    if !choices.is_empty() {
+        list = list.child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
+        for (idx, (val, label)) in choices.iter().enumerate() {
+            let chosen = selected_effort.is_some_and(|cur| cur.eq_ignore_ascii_case(val));
+            let target_val = val.clone();
+            let display = label.clone();
+            list = list.child(
+                test_target(row(), &format!("side-effort-option-{idx}"))
+                    .id(("side-effort-option", idx))
+                    .role(gpui::Role::Button)
+                    .aria_label(display.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .when(chosen, |d| d.bg(t.c("bg-selected")))
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_side_effort_override(id, Some(target_val.clone()), cx);
+                    }))
+                    .child(div().w(px(14.)).flex_none().when(chosen, |d| {
+                        d.child(icon("Tick02Icon", 13., t.c("control-on")))
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(if chosen {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(t.c("text-primary"))
+                            .child(display),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .w_full()
+        .flex_none()
+        .gap(px(4.))
+        .p(px(6.))
+        .rounded(px(10.))
+        .bg(t.c("thread-card"))
+        .shadow(card_ring_shadow(t))
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(4.))
+                .px(px(4.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr("Reasoning effort", "推理强度")),
+                )
+                .child(
+                    action(
+                        "side-effort-close",
+                        "Cancel01Icon",
+                        t.tr("Close", "关闭"),
+                        true,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_side_pickers(id, cx);
                     })),
                 ),
         )
@@ -812,35 +1241,75 @@ fn composer(
     width: f32,
     height: f32,
     agent: &'static str,
-    model: String,
-    effort: Option<String>,
+    model_label: String,
+    effort_label: Option<String>,
+    effort_choices_available: bool,
+    fast_supported: bool,
+    inherited_fast: bool,
+    overrides: &SideOverrides,
     route: Route,
-    live_mode: bool,
-    selected_agent: Option<&str>,
+    can_pick_model: bool,
     selected_name: Option<&str>,
     picker_open: bool,
+    effort_picker_open: bool,
     can_ask: bool,
     answering: bool,
+    can_steer: bool,
     pending: bool,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let input_state = side.input.read(cx);
-    let can_send = can_ask && !input_state.is_composing() && !input_state.value().trim().is_empty();
+    let draft_text = input_state.value();
+    let images_store = &side.live.images;
+    let has_text = !draft_text.trim().is_empty();
+    let has_images = images_store.has_images();
+    let adding_images = images_store.is_adding();
+    let image_blocked = images_store.has_failed()
+        || images_store.exceeds_wire_limit(&draft_text, side.quote.as_deref());
+    let can_send = can_ask
+        && !input_state.is_composing()
+        && (has_text || has_images)
+        && !adding_images
+        && !image_blocked;
     let label = if pending {
         t.tr("Waiting for the host", "等待主机确认")
+    } else if adding_images {
+        t.tr("Preparing images…", "正在处理图片…")
     } else if answering {
         t.tr("Queue follow-up", "排队追问")
     } else {
         t.tr("Ask", "问")
     };
-    let glyph = if pending {
+    let glyph = if pending || adding_images {
         "Loading03Icon"
     } else if answering && can_send {
         "LeftToRightListNumberIcon"
     } else {
         "ArrowUp02Icon"
     };
+    let steer_btn = (answering && can_steer && can_send).then(|| {
+        let steer_lbl = t.tr("Steer into active answer", "立即插队发送至当前回答");
+        test_target(row(), "side-send-steer")
+            .id("side-send-steer")
+            .role(gpui::Role::Button)
+            .aria_label(steer_lbl)
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .size(px(28.))
+            .rounded_full()
+            .justify_center()
+            .cursor_pointer()
+            .bg(t.c("control-on-tint"))
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .focus_visible(|s| s.border_1().border_color(t.c("focus")))
+            .tooltip(move |window, cx| Tooltip::new(steer_lbl).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.submit_host_side_with_mode(id, Some("steer"), cx);
+            }))
+            .child(icon("FlashIcon", 14., t.c("control-on")))
+    });
     let send =
         test_target(row(), "side-send")
             .id("side-send")
@@ -875,33 +1344,35 @@ fn composer(
                     t.c("text-tertiary").opacity(0.52)
                 },
             ));
-    let tip = t.tr(
-        "Side chat follows the main conversation’s settings.",
-        "侧聊沿用主会话设置。",
-    );
-    let show_effort = selected_agent.is_none() && route != Route::None;
-    let model_control = if live_mode {
-        let trigger_mark = selected_agent.map(live::mark).unwrap_or(agent);
-        let trigger_label = if let Some(name) = selected_name {
-            name.to_owned()
-        } else if route == Route::None {
-            t.tr("Choose agent", "选择智能体").to_owned()
+    let selected_agent = overrides.agent_id.as_deref();
+    let model_overridden = selected_agent.is_some() || overrides.model.is_some();
+    let trigger_mark = selected_agent.map(live::mark).unwrap_or(agent);
+    let trigger_label = if overrides.model.is_some() {
+        model_label.clone()
+    } else if let Some(name) = selected_name {
+        name.to_owned()
+    } else if route == Route::None {
+        t.tr("Choose agent", "选择智能体").to_owned()
+    } else {
+        model_label.clone()
+    };
+    let trigger_tip = if let Some(name) = selected_name {
+        if t.zh {
+            format!("侧聊由 {name} 回答（点击切换模型或智能体）")
         } else {
-            model
-        };
-        let trigger_tip = if let Some(name) = selected_name {
-            if t.zh {
-                format!("侧聊由 {name} 回答（点击切换）")
-            } else {
-                format!("Answered by {name} (click to switch)")
-            }
+            format!("Answered by {name} (click to switch model or agent)")
+        }
+    } else if overrides.model.is_some() {
+        if t.zh {
+            format!("侧聊覆盖模型：{model_label}（点击切换）")
         } else {
-            t.tr(
-                "Choose which local agent answers side questions.",
-                "选择回答侧聊的本机智能体。",
-            )
+            format!("Side chat model override: {model_label} (click to change)")
+        }
+    } else {
+        t.tr("Choose side chat model or agent.", "选择侧聊模型或智能体。")
             .to_owned()
-        };
+    };
+    let model_control = if can_pick_model {
         test_target(row(), "side-agent-picker")
             .id("side-agent-picker")
             .role(gpui::Role::Button)
@@ -914,22 +1385,20 @@ fn composer(
             .px(px(6.))
             .rounded(px(6.))
             .min_w_0()
-            .when(picker_open || selected_agent.is_some(), |d| {
-                d.bg(t.c("bg-subtle"))
-            })
+            .when(picker_open || model_overridden, |d| d.bg(t.c("bg-subtle")))
             .hover(|s| s.bg(t.c("bg-hover")))
             .active(|s| s.bg(t.c("bg-selected")))
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
             .tooltip(move |window, cx| Tooltip::new(trigger_tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_side_agent_picker(id, cx);
+                this.toggle_side_model_picker(id, cx);
             }))
             .child(icon(trigger_mark, 14., t.c("text-secondary")))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(if selected_agent.is_some() {
+                    .text_color(if model_overridden {
                         t.c("text-primary")
                     } else {
                         t.c("text-secondary")
@@ -941,6 +1410,10 @@ fn composer(
             .child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
             .into_any_element()
     } else {
+        let tip = t.tr(
+            "Side chat follows the main conversation’s settings.",
+            "侧聊沿用主会话设置。",
+        );
         row()
             .id("side-model-fixed")
             .gap(px(5.))
@@ -956,76 +1429,147 @@ fn composer(
                     .text_color(t.c("text-secondary"))
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(model),
+                    .child(model_label),
             )
-            .when(agent == FAKE_AGENT, |el| {
-                el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
-            })
             .into_any_element()
     };
+
+    let effort_overridden = overrides.effort.is_some();
+    let effort_btn = (effort_choices_available && width >= 256.).then(|| {
+        let lbl = effort_label
+            .clone()
+            .unwrap_or_else(|| t.tr("Effort", "推理").to_owned());
+        let tip = if effort_overridden {
+            if t.zh {
+                format!("侧聊推理强度：{lbl}（点击切换）")
+            } else {
+                format!("Side chat reasoning effort: {lbl} (click to change)")
+            }
+        } else if t.zh {
+            format!("推理强度：{lbl}（跟随会话，点击覆盖）")
+        } else {
+            format!("Reasoning effort: {lbl} (following session, click to override)")
+        };
+        test_target(row(), "side-effort-picker")
+            .id("side-effort-picker")
+            .role(gpui::Role::Button)
+            .aria_label(lbl.clone())
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .h(px(24.))
+            .min_w_0()
+            .px(px(6.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .when(effort_picker_open || effort_overridden, |d| {
+                d.bg(t.c("bg-subtle"))
+            })
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .active(|s| s.bg(t.c("bg-selected")))
+            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_side_effort_picker(id, cx);
+            }))
+            .child(icon(
+                "AiBrain01Icon",
+                13.,
+                if effort_overridden {
+                    t.c("control-on")
+                } else {
+                    t.c("text-secondary")
+                },
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if effort_overridden {
+                        t.c("text-primary")
+                    } else {
+                        t.c("text-secondary")
+                    })
+                    .child(lbl),
+            )
+            .child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
+    });
+
+    let effective_fast = overrides.fast.unwrap_or(inherited_fast);
+    let fast_btn = fast_supported.then(|| {
+        let fast_tip = if effective_fast {
+            t.tr(
+                "Fast mode on for side chat (click to toggle)",
+                "侧聊极速模式已开启（点击切换）",
+            )
+        } else {
+            t.tr(
+                "Fast mode off for side chat (click to enable)",
+                "侧聊极速模式已关闭（点击开启）",
+            )
+        };
+        test_target(row(), "side-fast-toggle")
+            .id("side-fast-toggle")
+            .role(gpui::Role::Button)
+            .aria_label(t.tr("Fast mode", "快速模式"))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .flex_none()
+            .h(px(24.))
+            .gap(px(4.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .when(effective_fast, |d| d.bg(t.c("control-on-tint")))
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .active(|s| s.bg(t.c("bg-selected")))
+            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+            .tooltip(move |window, cx| Tooltip::new(fast_tip).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_side_fast_override(id, inherited_fast, cx);
+            }))
+            .child(icon(
+                "FlashIcon",
+                13.,
+                if effective_fast {
+                    t.c("control-on")
+                } else {
+                    t.c("text-secondary")
+                },
+            ))
+            .when(width >= 340., |r| {
+                r.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(if effective_fast {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if effective_fast {
+                            t.c("control-on")
+                        } else {
+                            t.c("text-secondary")
+                        })
+                        .child(t.tr("Fast", "快速")),
+                )
+            })
+    });
+
+    let attach_btn =
+        images::render_attach_image_button(id, images_store.at_limit(), pending || !can_ask, t, cx);
     let controls = row()
         .w_full()
         .min_w_0()
         .gap(px(4.))
-        .when(agent == FAKE_AGENT, |d| {
-            d.child(context_tool_button(
-                "side-images",
-                "Image01Icon",
-                t.tr(
-                    "Images are unavailable in this preview.",
-                    "此预览暂不支持图片。",
-                ),
-                true,
-                t,
-            ))
-        })
+        .child(attach_btn)
         .child(model_control)
-        .when_some(
-            effort.filter(|_| show_effort && width >= 318.),
-            |d, label| {
-                d.child(
-                    row()
-                        .id("side-effort-fixed")
-                        .min_w_0()
-                        .px(px(6.))
-                        .gap(px(5.))
-                        .opacity(0.76)
-                        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                        .child(icon("AiBrain01Icon", 13., t.c("text-secondary")))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-secondary"))
-                                .child(label),
-                        )
-                        .when(agent == FAKE_AGENT, |el| {
-                            el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
-                        }),
-                )
-            },
-        )
-        .when(agent == FAKE_AGENT && width >= 400., |d| {
-            d.child(
-                row()
-                    .id("side-fast-fixed")
-                    .flex_none()
-                    .gap(px(4.))
-                    .px(px(6.))
-                    .opacity(0.65)
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(icon("FlashIcon", 13., t.c("text-secondary")))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(t.tr("Fast", "快速")),
-                    ),
-            )
-        })
+        .when_some(effort_btn, |d, btn| d.child(btn))
+        .when_some(fast_btn, |d, btn| d.child(btn))
         .child(div().flex_1())
+        .when_some(steer_btn, |d, btn| d.child(btn))
         .child(send);
     let mut card = col()
         .flex_none()
@@ -1064,6 +1608,17 @@ fn composer(
                 ),
         );
     }
+    if let Some(tray) = images::render_draft_images_tray(id, &images_store.drafts, t, cx) {
+        card = card.child(tray);
+    }
+    if let Some(notice) = images::render_draft_images_block_notice(
+        images_store,
+        &draft_text,
+        side.quote.as_deref(),
+        t,
+    ) {
+        card = card.child(notice);
+    }
     card.child(input(id, &side.input, height, t, cx))
         .child(controls)
 }
@@ -1072,6 +1627,7 @@ fn composer(
 fn queue(
     id: usize,
     items: &[Queued],
+    image_store: &mut images::SideImageStore,
     enabled: bool,
     can_edit: bool,
     live_mode: bool,
@@ -1097,14 +1653,31 @@ fn queue(
         .max_h(px((height * 0.2).clamp(30., 152.)))
         .overflow_y_scroll();
     for (index, item) in items.iter().enumerate() {
-        let mut tip = match &item.quote {
-            Some(quote) => format!("> {quote}\n\n{}", item.question),
-            None => item.question.clone(),
+        let display_label = if !item.question.trim().is_empty() {
+            item.question.clone()
+        } else if !item.images.is_empty() {
+            images::image_count_label(item.images.len(), t)
+        } else {
+            String::new()
         };
+        let mut tip = match &item.quote {
+            Some(quote) => format!("> {quote}\n\n{display_label}"),
+            None => display_label.clone(),
+        };
+        let mut meta_parts = Vec::new();
         if let Some(agent_id) = item.agent_id.as_deref() {
-            let name = side_agent_label(agent_id, sideagents);
-            tip = format!("[{name}]\n{tip}");
+            meta_parts.push(side_agent_label(agent_id, sideagents));
         }
+        meta_parts.extend(side_override_badges(
+            item.model.as_deref(),
+            item.effort.as_deref(),
+            item.fast,
+            t,
+        ));
+        if !meta_parts.is_empty() {
+            tip = format!("[{}]\n{tip}", meta_parts.join(" · "));
+        }
+        let mini_thumbs = images::render_queued_mini_thumbs(&item.images, image_store, t);
         let mut line = row()
             .w_full()
             .flex_none()
@@ -1126,6 +1699,7 @@ fn queue(
             .when_some(item.agent_id.as_deref(), |d, agent_id| {
                 d.child(icon(live::mark(agent_id), 12., t.c("text-tertiary")))
             })
+            .when_some(mini_thumbs, |d, thumbs| d.child(thumbs))
             .child(
                 div()
                     .id(("side-queued", index))
@@ -1134,7 +1708,7 @@ fn queue(
                     .truncate()
                     .text_size(px(12.))
                     .text_color(t.c("text-secondary"))
-                    .child(item.question.clone())
+                    .child(display_label)
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
             );
         if live_mode && answering && (can_steer || index > 0) {
@@ -1260,6 +1834,8 @@ fn queue(
 fn restore_card(id: usize, restored: &Restored, t: Theme, cx: &mut Context<Workbench>) -> Div {
     let preview = if !restored.item.question.trim().is_empty() {
         restored.item.question.clone()
+    } else if !restored.item.images.is_empty() {
+        images::image_count_label(restored.item.images.len(), t)
     } else {
         restored.item.quote.clone().unwrap_or_default()
     };
@@ -1377,6 +1953,7 @@ fn entry_row(
     id: usize,
     index: usize,
     entry: &Entry,
+    image_store: &mut images::SideImageStore,
     sideagents: Option<&SideAgentsRow>,
     enabled: bool,
     answering: bool,
@@ -1386,7 +1963,7 @@ fn entry_row(
     let mut bubble = col()
         .max_w(gpui::relative(0.88))
         .min_w_0()
-        .gap(px(4.))
+        .gap(px(5.))
         .py(px(7.))
         .px(px(12.))
         .rounded(px(10.))
@@ -1397,40 +1974,60 @@ fn entry_row(
     if let Some(quote) = &entry.quote {
         bubble = bubble.child(quote_block(quote, t));
     }
+    if let Some(thumbs) =
+        images::render_sent_images(&entry.images, image_store, "side-entry-img", index, t, cx)
+    {
+        bubble = bubble.child(thumbs);
+    }
+    if !entry.question.is_empty() {
+        bubble = bubble.child(entry.question.clone());
+    }
     let mut block = test_target(col(), &format!("side-entry-{index}"))
         .w_full()
         .min_w_0()
         .flex_none()
         .gap(px(8.))
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .child(bubble.child(entry.question.clone())),
-        );
-    if let Some(agent_id) = entry.agent_id.as_deref() {
-        let name = side_agent_label(agent_id, sideagents);
-        let label = if t.zh {
-            format!("由 {name} 回答")
-        } else {
-            format!("Answered by {name}")
-        };
-        block = block.child(
-            row()
-                .gap(px(6.))
-                .min_w_0()
+        .child(row().w_full().justify_end().child(bubble));
+    let override_badges = side_override_badges(
+        entry.model.as_deref(),
+        entry.effort.as_deref(),
+        entry.fast,
+        t,
+    );
+    if entry.agent_id.is_some() || !override_badges.is_empty() {
+        let mut meta = row().gap(px(6.)).min_w_0().flex_wrap().items_center();
+        if let Some(agent_id) = entry.agent_id.as_deref() {
+            let name = side_agent_label(agent_id, sideagents);
+            let label = if t.zh {
+                format!("由 {name} 回答")
+            } else {
+                format!("Answered by {name}")
+            };
+            meta = meta
                 .child(icon(live::mark(agent_id), 12., t.c("text-tertiary")))
                 .child(
                     div()
                         .min_w_0()
-                        .flex_1()
                         .truncate()
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(t.c("text-tertiary"))
                         .child(label),
-                ),
-        );
+                );
+        }
+        for badge in override_badges {
+            meta = meta.child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(t.c("bg-subtle"))
+                    .text_size(px(10.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(badge),
+            );
+        }
+        block = block.child(meta);
     }
     if entry.saw_fork && entry.status != Status::Failed {
         block = block.child(
@@ -1451,6 +2048,49 @@ fn entry_row(
                         )),
                 ),
         );
+    }
+    if !entry.steers.is_empty() {
+        let mut steers_col = col().w_full().gap(px(6.));
+        for (steer_idx, steer) in entry.steers.iter().enumerate() {
+            let mut sb = col()
+                .max_w(gpui::relative(0.88))
+                .min_w_0()
+                .gap(px(5.))
+                .py(px(6.))
+                .px(px(10.))
+                .rounded(px(10.))
+                .bg(t.c("thread-chip"))
+                .text_size(px(t.ui))
+                .line_height(px(t.ui * 1.5))
+                .text_color(t.c("thread-ink"));
+            if let Some(q) = &steer.quote {
+                sb = sb.child(quote_block(q, t));
+            }
+            if let Some(thumbs) = images::render_sent_images(
+                &steer.images,
+                image_store,
+                "side-steer-img",
+                index * 32 + steer_idx,
+                t,
+                cx,
+            ) {
+                sb = sb.child(thumbs);
+            }
+            if !steer.question.is_empty() {
+                sb = sb.child(steer.question.clone());
+            }
+            steers_col = steers_col.child(
+                col().w_full().items_end().gap(px(2.)).child(sb).child(
+                    row()
+                        .gap(px(4.))
+                        .text_size(px(11.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(icon("ArrowTurnDownIcon", 11., t.c("text-tertiary")))
+                        .child(t.tr("Steered", "已插队引导")),
+                ),
+            );
+        }
+        block = block.child(steers_col);
     }
     if !entry.answer.is_empty() {
         block = block.child(
@@ -1573,6 +2213,196 @@ fn entry_row(
 }
 
 impl Workbench {
+    fn current_side_overrides(&self, id: usize) -> SideOverrides {
+        if self.live_side_session_key(id).is_some() {
+            self.effective_side_overrides(id)
+        } else {
+            self.channels
+                .side_sessions
+                .get(&id)
+                .map(|side| side.live.local_overrides.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    fn update_side_overrides(
+        &mut self,
+        id: usize,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+        fast: Option<Option<bool>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_side_session_key(id).is_some() {
+            self.set_side_overrides(id, model, effort, fast, cx);
+            return;
+        }
+        let Some(side) = self.channels.side_sessions.get_mut(&id) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(next_model) = model {
+            let normalized = next_model.and_then(|v| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+            if side.live.local_overrides.model != normalized {
+                side.live.local_overrides.model = normalized;
+                changed = true;
+            }
+        }
+        if let Some(next_effort) = effort {
+            let normalized = next_effort.and_then(|v| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+            if side.live.local_overrides.effort != normalized {
+                side.live.local_overrides.effort = normalized;
+                changed = true;
+            }
+        }
+        if let Some(next_fast) = fast
+            && side.live.local_overrides.fast != next_fast
+        {
+            side.live.local_overrides.fast = next_fast;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn close_side_pickers(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.close_side_agent_picker(id, cx);
+        if let Some(side) = self.channels.side_sessions.get_mut(&id)
+            && (side.live.effort_picker_open || side.live.model_picker_open)
+        {
+            side.live.effort_picker_open = false;
+            side.live.model_picker_open = false;
+            cx.notify();
+        }
+    }
+
+    fn toggle_side_model_picker(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(side) = self.channels.side_sessions.get_mut(&id) {
+            side.live.effort_picker_open = false;
+        }
+        if self.live_side_session_key(id).is_some() {
+            if self
+                .sessions
+                .get(id)
+                .is_some_and(|s| s.option_state().is_none())
+            {
+                self.load_options(cx);
+            }
+            self.toggle_side_agent_picker(id, cx);
+        } else if let Some(side) = self.channels.side_sessions.get_mut(&id) {
+            side.live.model_picker_open = !side.live.model_picker_open;
+            cx.notify();
+        }
+    }
+
+    fn toggle_side_effort_picker(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.close_side_agent_picker(id, cx);
+        if self.live.is_some()
+            && self
+                .sessions
+                .get(id)
+                .is_some_and(|s| s.option_state().is_none())
+        {
+            self.load_options(cx);
+        }
+        if let Some(side) = self.channels.side_sessions.get_mut(&id) {
+            side.live.model_picker_open = false;
+            side.live.effort_picker_open = !side.live.effort_picker_open;
+            cx.notify();
+        }
+    }
+
+    fn follow_side_session_model(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.live_side_session_key(id).is_some() {
+            self.select_side_agent(id, None, cx);
+        }
+        self.update_side_overrides(id, Some(None), None, None, cx);
+        self.close_side_pickers(id, cx);
+    }
+
+    fn pick_side_model_override(&mut self, id: usize, model: String, cx: &mut Context<Self>) {
+        self.update_side_overrides(id, Some(Some(model)), None, None, cx);
+        self.close_side_pickers(id, cx);
+    }
+
+    fn pick_side_effort_override(
+        &mut self,
+        id: usize,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_side_overrides(id, None, Some(effort), None, cx);
+        self.close_side_pickers(id, cx);
+    }
+
+    fn toggle_side_fast_override(
+        &mut self,
+        id: usize,
+        inherited_fast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.current_side_overrides(id).fast;
+        let next = match current {
+            None => Some(!inherited_fast),
+            Some(v) if v != inherited_fast => None,
+            Some(_) => Some(!inherited_fast),
+        };
+        self.update_side_overrides(id, None, None, Some(next), cx);
+    }
+
+    fn clear_side_overrides(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.live_side_session_key(id).is_some() {
+            self.select_side_agent(id, None, cx);
+            self.reset_side_overrides(id, cx);
+        } else if let Some(side) = self.channels.side_sessions.get_mut(&id) {
+            side.live.local_overrides = SideOverrides::default();
+        }
+        self.close_side_pickers(id, cx);
+        cx.notify();
+    }
+
+    fn side_model_choices_for(
+        &self,
+        session: &Session,
+        effective_agent_id: Option<&str>,
+        own_agent: bool,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(live) = self.live.as_ref()
+            && let Some(target_id) = effective_agent_id
+            && let Some(agent) = live.agents().iter().find(|a| a.id == target_id)
+        {
+            for choice in &agent.models {
+                if !choice.id.trim().is_empty()
+                    && !out.iter().any(|(existing, _)| existing == &choice.id)
+                {
+                    out.push((choice.id.clone(), choice.name.clone()));
+                }
+            }
+        }
+        if out.is_empty()
+            && own_agent
+            && let Some(OptionPhase::Ready(menu)) = session.option_state().map(|s| &s.phase)
+            && let Some(group) = menu.groups.iter().find(|g| g.kind == OptionKind::Model)
+        {
+            for choice in &group.choices {
+                if !choice.name.trim().is_empty()
+                    && !out.iter().any(|(existing, _)| existing == &choice.name)
+                {
+                    out.push((choice.name.clone(), choice.name.clone()));
+                }
+            }
+        }
+        out
+    }
+
     fn retry_side_answer(&mut self, id: usize, entry: &str, cx: &mut Context<Self>) {
         if !self.can_use_side(id) {
             return;
@@ -1589,7 +2419,12 @@ impl Workbench {
         };
         let question = row.question.clone();
         let quote = row.quote.clone();
+        let retry_images = images::stored_image_inputs(&row.images);
         let entry_agent = row.agent_id.clone();
+        let entry_model = row.model.clone();
+        let entry_effort = row.effort.clone();
+        let entry_fast = row.fast;
+        let current = self.current_side_overrides(id);
         let agent = self.resolve_retry_side_agent(id, entry_agent.as_deref());
         if self.sessions[id].side_chat.chat.route == Route::None && agent.is_none() {
             return;
@@ -1597,7 +2432,12 @@ impl Workbench {
         let command = Command::Ask {
             question,
             quote,
+            images: retry_images,
             agent,
+            model: entry_model.or(current.model),
+            effort: entry_effort.or(current.effort),
+            fast: entry_fast.or(current.fast),
+            mode: None,
         };
         if let Some(side) = self.channels.side_sessions.get_mut(&id) {
             side.live.edited();
@@ -1789,7 +2629,10 @@ impl Workbench {
             );
             return false;
         }
-        let agent = self.effective_side_ask_agent(id);
+        let overrides = self.current_side_overrides(id);
+        let agent = overrides
+            .agent_id
+            .or_else(|| self.effective_side_ask_agent(id));
         if self.sessions[id].side_chat.chat.route == Route::None && agent.is_none() {
             self.show_pane(Some(Pane::SideChat), cx);
             self.notice(
@@ -1804,13 +2647,18 @@ impl Workbench {
         let command = Command::Ask {
             question: question.to_owned(),
             quote: None,
+            images: Vec::new(),
             agent,
+            model: overrides.model,
+            effort: overrides.effort,
+            fast: overrides.fast,
+            mode: None,
         };
         let origin = sidechat::AskOrigin::ComposerBtw {
             raw_draft: raw_draft.to_owned(),
             session_key,
         };
-        self.close_side_agent_picker(id, cx);
+        self.close_side_pickers(id, cx);
         if self.send_side_with_origin(id, command, origin, cx) {
             self.show_pane(Some(Pane::SideChat), cx);
             self.notice(t.tr("Sending to side chat…", "正在发送至侧聊…"), cx);
@@ -1827,7 +2675,8 @@ impl Workbench {
         let Some(session) = self.sessions.get(id) else {
             return false;
         };
-        if session.messages.is_empty() || session.side_chat.pending() {
+        let live_ready = self.live.is_some() && session.live.current() && !session.is_draft();
+        if (!live_ready && session.messages.is_empty()) || session.side_chat.pending() {
             return false;
         }
         if session.side_chat.chat.route != Route::None {
@@ -1849,26 +2698,64 @@ impl Workbench {
     }
 
     pub(super) fn submit_host_side(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.submit_host_side_with_mode(id, None, cx);
+    }
+
+    fn submit_host_side_with_mode(
+        &mut self,
+        id: usize,
+        mode: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_ask_side(id) {
             return;
         }
-        let agent = self.effective_side_ask_agent(id);
+        let overrides = self.current_side_overrides(id);
+        let agent = overrides
+            .agent_id
+            .or_else(|| self.effective_side_ask_agent(id));
         let Some(side) = self.channels.side_sessions.get(&id) else {
             return;
         };
         let input = side.input.read(cx);
-        if input.is_composing() || input.value().trim().is_empty() {
+        let question = input.value().to_string();
+        let quote = side.quote.clone();
+        let has_text = !question.trim().is_empty();
+        let has_images = side.live.images.has_images();
+        if input.is_composing()
+            || (!has_text && !has_images)
+            || side.live.images.is_adding()
+            || side.live.images.has_failed()
+            || side
+                .live
+                .images
+                .exceeds_wire_limit(&question, quote.as_deref())
+        {
+            return;
+        }
+        let (images, submitted_image_keys) = side.live.images.capture_inputs();
+        if !has_text && images.is_empty() {
             return;
         }
         let command = Command::Ask {
-            question: input.value().to_string(),
-            quote: side.quote.clone(),
+            question,
+            quote,
+            images,
             agent,
+            model: overrides.model,
+            effort: overrides.effort,
+            fast: overrides.fast,
+            mode: mode.map(str::to_owned),
         };
-        self.close_side_agent_picker(id, cx);
+        self.close_side_pickers(id, cx);
         let submitted = self.send_side(id, command, cx);
         if let Some(side) = self.channels.side_sessions.get_mut(&id) {
             side.live.submitted = submitted;
+            side.live.images.submitted_keys = if submitted {
+                submitted_image_keys
+            } else {
+                Vec::new()
+            };
         }
     }
 
@@ -1884,6 +2771,7 @@ impl Workbench {
             return;
         };
         let submitted = std::mem::take(&mut side.live.submitted);
+        let cleared_images = side.live.images.clear_submitted();
         let input = side.input.read(cx);
         if !input.is_composing()
             && can_clear_draft(
@@ -1897,6 +2785,8 @@ impl Workbench {
             side.quote = None;
             side.input
                 .update(cx, |state, cx| state.set_value("", window, cx));
+            cx.notify();
+        } else if cleared_images {
             cx.notify();
         }
     }
@@ -1982,6 +2872,7 @@ impl Workbench {
         };
         let (text, quote) = restore_question(&restored.item, &input.value(), side.quote.as_deref());
         side.quote = quote;
+        let (_, dropped_images) = side.live.images.restore_from_queued(&restored.item.images);
         side.live.edited();
         let focus = id == self.active
             && self.page == Page::Chat
@@ -1993,6 +2884,20 @@ impl Workbench {
                 state.focus(window, cx);
             }
         });
+        if dropped_images > 0 {
+            let msg = if self.theme.zh {
+                format!(
+                    "已按上限（{} 张）恢复部分图片。",
+                    sidechat::SIDE_IMAGE_LIMIT
+                )
+            } else {
+                format!(
+                    "Restored images up to the {}-image limit.",
+                    sidechat::SIDE_IMAGE_LIMIT
+                )
+            };
+            self.notice(msg, cx);
+        }
         cx.notify();
     }
 
@@ -2022,23 +2927,31 @@ impl Workbench {
         let session = &self.sessions[id];
         let state = &session.side_chat;
         let chat = &state.chat;
-        let selected_agent = if live_mode {
-            sideagents.as_ref().and_then(|row| {
-                row.effective_selected_agent(chat.route, chat.answer_agent.as_deref())
-            })
-        } else {
-            None
-        };
+        let overrides = self.current_side_overrides(id);
+        let selected_agent = overrides.agent_id.clone();
         let selected_name = selected_agent
             .as_deref()
             .map(|agent_id| side_agent_label(agent_id, sideagents.as_ref()));
+        let own_agent_id =
+            (!session.live.agent_id.trim().is_empty()).then_some(session.live.agent_id.as_str());
+        let effective_agent_id = selected_agent.as_deref().or(own_agent_id);
+        let is_own_agent = selected_agent.is_none() && chat.route != Route::None;
+        let model_choices = self.side_model_choices_for(session, effective_agent_id, is_own_agent);
+        let effort_choices = side_effort_choices_for(session, effective_agent_id, is_own_agent, t);
+        let (fast_supported, inherited_fast) = resolve_side_fast_info(
+            session,
+            effective_agent_id,
+            overrides.model.as_deref(),
+            is_own_agent,
+        );
         let needs_agent_pick = live_mode
             && !session.messages.is_empty()
             && self.host.is_some()
             && chat.route == Route::None
             && selected_agent.is_none();
         let answering = chat.entries.iter().any(|e| e.status == Status::Answering);
-        let unavailable = if session.messages.is_empty() {
+        let live_ready = self.live.is_some() && session.live.current() && !session.is_draft();
+        let unavailable = if !live_ready && session.messages.is_empty() {
             Some(t.tr(
                 "Send a message in the main conversation first.",
                 "请先在主会话发送一条消息。",
@@ -2076,11 +2989,11 @@ impl Workbench {
                 state.set_placeholder(placeholder, window, cx)
             });
         }
-        let scroll = &side.live.scroll;
+        let scroll = side.live.scroll.clone();
         let tail = chat
             .entries
             .last()
-            .map(|e| (e.id.clone(), e.answer.len(), e.status));
+            .map(|e| (e.id.clone(), e.answer.len(), e.steers.len(), e.status));
         if tail != side.live.tail {
             let added = tail.as_ref().map(|e| &e.0) != side.live.tail.as_ref().map(|e| &e.0);
             if added || scroll.max_offset().y + scroll.offset().y < px(80.) {
@@ -2097,7 +3010,7 @@ impl Workbench {
             .pt(px(4.))
             .pb(px(16.))
             .overflow_y_scroll()
-            .track_scroll(scroll);
+            .track_scroll(&scroll);
         if chat.entries.is_empty() {
             if needs_agent_pick {
                 body = body.child(pick_agent_empty(
@@ -2140,6 +3053,7 @@ impl Workbench {
                     id,
                     index,
                     entry,
+                    &mut side.live.images,
                     sideagents.as_ref(),
                     enabled,
                     answering,
@@ -2162,11 +3076,8 @@ impl Workbench {
                 format!("Answered by {name} · temporary session")
             }
         } else if needs_agent_pick {
-            t.tr(
-                "Choose a local agent for side chat",
-                "选择用于侧聊的本机智能体",
-            )
-            .to_owned()
+            t.tr("Choose an agent for side chat", "选择用于侧聊的智能体")
+                .to_owned()
         } else {
             route_note(chat.route, t).to_owned()
         };
@@ -2264,11 +3175,13 @@ impl Workbench {
             .as_ref()
             .and_then(|row| row.steer_error.as_deref());
         if !chat.queue.is_empty() {
+            let can_edit = side.live.can_edit_queue();
             foot = foot.child(queue(
                 id,
                 &chat.queue,
+                &mut side.live.images,
                 enabled,
-                side.live.can_edit_queue(),
+                can_edit,
                 live_mode,
                 chat.can_steer,
                 answering,
@@ -2283,22 +3196,63 @@ impl Workbench {
         if let Some(restored) = side.live.restored.as_ref() {
             foot = foot.child(restore_card(id, restored, t, cx));
         }
-        let model = session
+        let own_model = session
             .host_info
             .model
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| t.tr("Follow session", "跟随会话").to_owned());
-        let picker_open = live_mode && sideagents.as_ref().is_some_and(|row| row.picker_open);
+        let effective_model_label = overrides
+            .model
+            .as_deref()
+            .map(|m| side_model_display_label(m, &model_choices, Some(&own_model)))
+            .unwrap_or_else(|| own_model.clone());
+        let inherited_effort = session
+            .host_info
+            .effort
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let effective_effort_label = overrides
+            .effort
+            .as_deref()
+            .map(|e| effort_display_label(e, t))
+            .or_else(|| {
+                is_own_agent
+                    .then(|| {
+                        inherited_effort
+                            .as_deref()
+                            .map(|e| effort_display_label(e, t))
+                    })
+                    .flatten()
+            });
+        let can_pick_model = live_mode || !model_choices.is_empty();
+        let picker_open = if live_mode {
+            sideagents.as_ref().is_some_and(|row| row.picker_open)
+        } else {
+            side.live.model_picker_open && can_pick_model
+        };
+        let effort_picker_open = side.live.effort_picker_open && !effort_choices.is_empty();
         if picker_open {
             foot = foot.child(agent_picker_card(
                 id,
                 chat.route,
+                live_mode,
                 session.agent,
-                model.clone(),
+                own_model,
+                &model_choices,
+                &overrides,
                 sideagents.as_ref(),
-                selected_agent.as_deref(),
                 services_ready,
+                height,
+                t,
+                cx,
+            ));
+        } else if effort_picker_open {
+            foot = foot.child(effort_picker_card(
+                id,
+                inherited_effort.as_deref(),
+                overrides.effort.as_deref(),
+                &effort_choices,
                 height,
                 t,
                 cx,
@@ -2310,19 +3264,20 @@ impl Workbench {
             width,
             height,
             session.agent,
-            model,
-            session
-                .host_info
-                .effort
-                .clone()
-                .filter(|s| !s.trim().is_empty()),
+            effective_model_label,
+            effective_effort_label,
+            !effort_choices.is_empty(),
+            fast_supported,
+            inherited_fast,
+            &overrides,
             chat.route,
-            live_mode,
-            selected_agent.as_deref(),
+            can_pick_model,
             selected_name.as_deref(),
             picker_open,
+            effort_picker_open,
             can_ask,
             answering,
+            chat.can_steer,
             state.pending(),
             t,
             cx,
@@ -2346,8 +3301,8 @@ impl Workbench {
         } else if needs_agent_pick {
             Some(
                 t.tr(
-                    "Pick a local agent above to ask a side question.",
-                    "请先在上方选择一个本机智能体再提问。",
+                    "Pick an agent above to ask a side question.",
+                    "请先在上方选择一个智能体再提问。",
                 )
                 .to_owned(),
             )
@@ -2397,6 +3352,9 @@ impl Workbench {
             .min_h_0()
             .overflow_hidden()
             .bg(t.c("bg-app"))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.attach_side_image_paths(id, paths.paths().to_vec(), cx);
+            }))
             .child(header)
             .child(body)
             .child(footer)
@@ -2433,7 +3391,11 @@ mod tests {
             id: "item".into(),
             question: "What changed?".into(),
             quote: Some("first\nsecond".into()),
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         };
         assert_eq!(
             restore_question(&queued, "", None),
@@ -2485,7 +3447,11 @@ mod tests {
             id: "q0".into(),
             question: "  ".into(),
             quote: Some("\n".into()),
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         };
         live.editing = Some(blank.clone());
         live.restored = Some(Restored::confirmed(blank));
@@ -2495,7 +3461,11 @@ mod tests {
             id: "q1".into(),
             question: "re-edit".into(),
             quote: None,
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         });
         live.restored = None;
         assert!(side_draft_has_content("", None, &live));
@@ -2505,7 +3475,11 @@ mod tests {
             id: "q2".into(),
             question: " ".into(),
             quote: Some("kept quote".into()),
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         }));
         assert!(side_draft_has_content("", None, &live));
     }
@@ -2518,7 +3492,11 @@ mod tests {
             id: "q-1".into(),
             question: "Keep my edit".into(),
             quote: Some("context".into()),
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         };
         state.chat.queue.push(item.clone());
         state.begin_for_test_unqueue("q-1");
@@ -2569,7 +3547,11 @@ mod tests {
             id: "q-disc".into(),
             question: "Disconnected edit".into(),
             quote: None,
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         };
         state.chat.queue.push(item.clone());
         state.begin_for_test_unqueue("q-disc");
@@ -2596,7 +3578,11 @@ mod tests {
             id: "q-other".into(),
             question: "Other".into(),
             quote: None,
+            images: Vec::new(),
             agent_id: None,
+            model: None,
+            effort: None,
+            fast: None,
         };
         live.editing = Some(newer);
         assert!(live.reconcile(&mut state, false));
@@ -2604,6 +3590,41 @@ mod tests {
         assert_eq!(
             live.restored,
             Some(Restored::interrupted(item, Interrupted::Disconnected))
+        );
+    }
+
+    #[test]
+    fn side_override_helpers_normalize_effort_and_format_badges() {
+        assert_eq!(canonical_effort_value("Extra high"), "xhigh");
+        assert_eq!(canonical_effort_value("极高"), "xhigh");
+        assert_eq!(canonical_effort_value("MAX"), "max");
+        assert_eq!(canonical_effort_value("Medium"), "medium");
+        assert_eq!(canonical_effort_value("关闭"), "none");
+
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        assert_eq!(effort_display_label("xhigh", en), "Extra high");
+        assert_eq!(effort_display_label("xhigh", zh), "极高");
+
+        assert_eq!(
+            side_override_badges(
+                Some("kettu:provider:p1:deepseek-reasoner"),
+                Some("high"),
+                Some(true),
+                en
+            ),
+            vec!["deepseek-reasoner", "High", "Fast"]
+        );
+        assert_eq!(
+            side_override_badges(None, None, Some(false), zh),
+            Vec::<String>::new()
         );
     }
 }

@@ -17,8 +17,11 @@ import { pathKey } from './paths'
 
 export interface FilesWatchesOptions {
   platform: Platform
-  /** Tells a port that the project it named `projectPath` changed on disk. */
-  changed(portId: string, projectPath: string): void
+  /**
+   * Tells a port that the project it named `projectPath` changed on disk; `names` are the entries
+   * that did, by their paths from the project's root, or null when not all of them are known.
+   */
+  changed(portId: string, projectPath: string, names: readonly string[] | null): void
   log(level: 'warn', message: string): void
   /** One recursive watcher for the whole folder, else one per listed folder; by platform. */
   recursive?: boolean
@@ -28,6 +31,8 @@ export interface FilesWatchesOptions {
   intervalMs?: number
   /** Folders watched one by one, where each needs a watcher of its own. */
   folderLimit?: number
+  /** Emit a reconciliation change once the async native watcher opens; defaults to true. */
+  reconcileOnOpen?: boolean
   /** Optional native watch kernel override for tests; defaults to hostKernel(). */
   nativeWatch?: NativeWatchKernel
 }
@@ -36,6 +41,8 @@ const DEBOUNCE_MS = 150
 const INTERVAL_MS = 1000
 // Shallow first, well inside Linux's default inotify watch limit.
 const FOLDER_LIMIT = 2000
+// A change of more entries than this, as a checkout of another branch makes, names none.
+const CHANGED_NAMES = 1000
 const NATIVE_COALESCE_MS = 25
 
 interface Watched {
@@ -96,7 +103,13 @@ export class FilesWatches {
   notify(root: string): void {
     const project = this.projects.get(pathKey(root, this.options.platform))
     if (!project) return
-    for (const [portId, named] of project.ports) this.options.changed(portId, named)
+    for (const [portId, named] of project.ports) this.options.changed(portId, named, null)
+  }
+
+  /** Waits until the native watcher for `root` has finished opening (or settled on failure). */
+  async ready(root: string): Promise<void> {
+    const project = this.projects.get(pathKey(root, this.options.platform))
+    if (project) await project.watch.ready
   }
 
   stop(): void {
@@ -108,15 +121,17 @@ export class FilesWatches {
     const { platform } = this.options
     const watch = new FolderWatch({
       root,
+      platform,
       recursive: this.options.recursive ?? (platform === 'darwin' || platform === 'win32'),
       debounceMs: this.options.debounceMs ?? DEBOUNCE_MS,
       intervalMs: this.options.intervalMs ?? INTERVAL_MS,
       folderLimit: this.options.folderLimit ?? FOLDER_LIMIT,
+      reconcileOnOpen: this.options.reconcileOnOpen ?? true,
       native: resolveNativeWatchKernel(this.options.nativeWatch),
-      onChange: () => {
+      onChange: (names) => {
         const project = this.projects.get(key)
         if (!project) return
-        for (const [portId, named] of project.ports) this.options.changed(portId, named)
+        for (const [portId, named] of project.ports) this.options.changed(portId, named, names)
       },
       onError: (error) =>
         this.options.log('warn', `Watching the files of ${root} failed: ${error.message}`),
@@ -128,12 +143,14 @@ export class FilesWatches {
 
 interface FolderWatchOptions {
   root: string
+  platform: Platform
   recursive: boolean
   debounceMs: number
   intervalMs: number
   folderLimit: number
+  reconcileOnOpen: boolean
   native: NativeWatchKernel
-  onChange(): void
+  onChange(names: readonly string[] | null): void
   onError(error: Error): void
 }
 
@@ -154,14 +171,21 @@ class FolderWatch {
   private listedFolders: Set<string> | null = null
   /** Folders read on their own, whose direct entries count wherever they are. */
   private readonly readFolders = new Set<string>()
+  /** What changed since the last report; null once an entry is not known or there are too many. */
+  private names: Set<string> | null = new Set()
+  private readonly startup: Promise<void>
 
   constructor(private readonly options: FolderWatchOptions) {
     this.recursive = options.recursive
-    this.startNative(options.native)
+    this.startup = this.startNative(options.native)
   }
 
   get alive(): boolean {
     return !this.dead && !this.closed
+  }
+
+  get ready(): Promise<void> {
+    return this.startup
   }
 
   /** Takes over what a watch that failed knew of the folder. */
@@ -190,6 +214,7 @@ class FolderWatch {
     for (const file of list.paths) addParents(file)
     for (const file of list.ignored ?? []) addParents(file)
     for (const folder of list.ignoredFolders ?? []) addParents(folder)
+    for (const folder of list.partialFolders ?? []) addParents(folder)
     for (const folder of list.folders) {
       folders.add(folder)
       addParents(folder)
@@ -248,7 +273,7 @@ class FolderWatch {
     }))
   }
 
-  private startNative(kernel: NativeWatchKernel): void {
+  private async startNative(kernel: NativeWatchKernel): Promise<void> {
     const initialFolders = this.recursive ? [] : this.wanted()
     this.lastNativeFolders = this.recursive ? null : initialFolders
     this.lastReadsNodeModules = this.readsNodeModules()
@@ -266,27 +291,30 @@ class FolderWatch {
       },
     })
     this.nativeSession = session
-    void session.ready.then(
-      () => {
-        // Reconcile once after async open so disk edits made while starting are not missed.
-        if (!this.closed && !this.dead && this.nativeSession === session) {
-          this.trigger()
-        }
-      },
-      (error: unknown) => {
-        if (this.closed || this.dead || this.nativeSession !== session) return
-        if (this.recursive) {
-          // Report the recursive failure explicitly and degrade once to per-folder native targets.
-          this.options.onError(error instanceof Error ? error : new Error(String(error)))
-          session.close()
-          this.nativeSession = null
-          this.recursive = false
-          this.startNative(kernel)
-          return
-        }
-        this.fail(error)
-      },
-    )
+    try {
+      await session.ready
+      // Reconcile once after async open so disk edits made while starting are not missed.
+      if (
+        this.options.reconcileOnOpen &&
+        !this.closed &&
+        !this.dead &&
+        this.nativeSession === session
+      ) {
+        this.trigger()
+      }
+    } catch (error) {
+      if (this.closed || this.dead || this.nativeSession !== session) return
+      if (this.recursive) {
+        // Report the recursive failure explicitly and degrade once to per-folder native targets.
+        this.options.onError(error instanceof Error ? error : new Error(String(error)))
+        session.close()
+        this.nativeSession = null
+        this.recursive = false
+        await this.startNative(kernel)
+        return
+      }
+      this.fail(error)
+    }
   }
 
   private handleNativeEvent(event: NativeWatchEvent): void {
@@ -313,8 +341,7 @@ class FolderWatch {
       }
       const relative = entry.targetId === '' ? entry.path : `${entry.targetId}/${entry.path}`
       if (this.counts(relative)) {
-        this.trigger()
-        return
+        this.trigger(relative)
       }
     }
     if (event.truncated) this.trigger()
@@ -376,8 +403,13 @@ class FolderWatch {
     this.trigger()
   }
 
-  private trigger(): void {
+  private trigger(changed?: string): void {
     if (this.closed) return
+    if (changed === undefined) this.names = null
+    else {
+      this.names?.add(this.options.platform === 'win32' ? changed.replaceAll('\\', '/') : changed)
+    }
+    if (this.names && this.names.size > CHANGED_NAMES) this.names = null
     const now = Date.now()
     if (this.timer === null) this.burstStart = now
     else clearTimeout(this.timer)
@@ -394,6 +426,8 @@ class FolderWatch {
     this.timer = null
     if (this.closed) return
     this.lastFired = Date.now()
-    this.options.onChange()
+    const { names } = this
+    this.names = new Set()
+    this.options.onChange(names && [...names])
   }
 }

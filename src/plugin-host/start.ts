@@ -1,7 +1,7 @@
 // The plugin host receives control messages from its parent and a port to the agent host.
 
 import { readFile } from 'node:fs/promises'
-import { writeLog } from '@shared/log/process-log'
+import { addLogSecret, writeLog } from '@shared/log/process-log'
 import {
   isPluginId,
   isPluginScript,
@@ -27,6 +27,7 @@ export interface StartedPluginHost {
 }
 
 interface Forwarded {
+  name: string
   resolve(value: unknown): void
   reject(error: Error): void
   timer: NodeJS.Timeout
@@ -35,6 +36,17 @@ interface Forwarded {
 function asError(error: unknown): PluginError {
   if (error instanceof PluginRequestError) return { code: error.code, message: error.message }
   return { code: 'failed', message: error instanceof Error ? error.message : String(error) }
+}
+
+/**
+ * The secret in what a host function answered, which this process's log has to know before the
+ * script can log it.
+ */
+function secretIn(name: string, result: unknown): string {
+  if (name === 'settings.secret') return typeof result === 'string' ? result : ''
+  if (name !== 'network.listen') return ''
+  const url = (result as { url?: unknown } | null)?.url
+  return typeof url === 'string' ? url.slice(url.lastIndexOf('/') + 1) : ''
 }
 
 /** Serves the agent host's requests on `port` from `manager`. */
@@ -190,7 +202,7 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
           emitLog(pluginId, 'error', msg, 'host')
           reject(new Error(`"${name}" did not answer`))
         }, timeoutMs)
-        forwarded.set(callId, { resolve, reject, timer })
+        forwarded.set(callId, { name, resolve, reject, timer })
         to.send({ type: 'function-call', callId, pluginId, name, args })
       })
     },
@@ -219,7 +231,10 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
         forwarded.delete(callId)
         clearTimeout(call.timer)
         if ('error' in answer) call.reject(new Error(answer.error.message))
-        else call.resolve(answer.result)
+        else {
+          addLogSecret(secretIn(call.name, answer.result))
+          call.resolve(answer.result)
+        }
       })
     },
     stop: () => {

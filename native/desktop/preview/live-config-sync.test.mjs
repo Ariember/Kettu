@@ -1019,7 +1019,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(failedApply.state, 'error')
     assert.equal(failedApply.hasKey, true)
     assert.equal(failedApply.problem, 'storage')
-    assert.notEqual(settings.snapshot().appearance.textSize, 'large')
+    assert.notEqual(settings.snapshot().appearance.textSize, 16)
 
     // Retry succeeds and imports the previously failed remote update!
     const retriedApply = verifyWireSnapshot(
@@ -1028,7 +1028,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     )
     assert.equal(retriedApply.state, 'ready')
     assert.equal(retriedApply.hasKey, true)
-    assert.equal(settings.snapshot().appearance.textSize, 'large')
+    assert.equal(settings.snapshot().appearance.textSize, 16)
     assert.ok(retriedApply.backupCount >= 2)
 
     // Rollback is local-only. An expired confirmation, an unlisted index or a failed
@@ -1054,10 +1054,10 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     )
     assert.equal(failedRollback.problem, 'storage')
     assert.equal(failedRollback.rolledBack, undefined)
-    assert.equal(settings.snapshot().appearance.textSize, 'large')
+    assert.equal(settings.snapshot().appearance.textSize, 16)
     const rolledBack = verifyWireSnapshot(await rollback(failedRollback.revision), forbiddenTokens)
     assert.equal(rolledBack.rolledBack, true)
-    assert.notEqual(settings.snapshot().appearance.textSize, 'large')
+    assert.notEqual(settings.snapshot().appearance.textSize, 16)
     assert.equal(settings.snapshot().general.strictPermissions, true)
     assert.equal(settings.snapshot().general.sessionTitleConstraints, 'local-only-note')
     assert.equal(vaultB.statusCalls, statusCalls)
@@ -1067,7 +1067,9 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     // settings, then change them and run the default sync with no new consent.
     settings.set((cur) => {
       cur.appearance.appIcon = 'ink'
+      cur.appearance.sidebarArrangement = 'groups'
       cur.usage.limits = 'left'
+      cur.usage.indicators = ['context']
       cur.usage.fromComputer = true
       cur.terminal.fontSize = 14
       cur.terminal.ctrlCopyPaste = true
@@ -1093,7 +1095,9 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
         ciphertext: vaultB.getEntry('settings', itemId).ciphertext,
       }).fields
     assert.equal(readGroup('appearance')['appearance.appIcon'].value, 'ink')
+    assert.equal(readGroup('appearance')['appearance.sidebarArrangement'].value, 'groups')
     assert.equal(readGroup('usage')['usage.limits'].value, 'left')
+    assert.deepEqual(readGroup('usage')['usage.indicators'].value, ['context'])
     assert.equal(readGroup('usage')['usage.fromComputer'], undefined)
     assert.equal(readGroup('terminal')['terminal.fontSize'].value, 14)
     assert.equal(readGroup('terminal')['terminal.ctrlCopyPaste'], undefined)
@@ -1117,6 +1121,35 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(settings.snapshot().appearance.appIcon, 'paper')
     assert.equal(settings.snapshot().usage.limits, 'used')
     assert.equal(readGroup('terminal')['terminal.fontSize'].value, 14)
+
+    // Inbound split setting (`usage.indicators.cacheHit`) merges into `usage.indicators` (#9593).
+    seedSettingsGroup('usage', {
+      ...readGroup('usage'),
+      'usage.indicators': {
+        value: ['context'],
+        lamport: 90,
+        updatedAt: 1_750_000_900_000,
+        deviceId: 'electron-peer',
+      },
+      'usage.indicators.cacheHit': {
+        value: true,
+        lamport: 91,
+        updatedAt: 1_750_000_900_100,
+        deviceId: 'electron-peer',
+      },
+    })
+    const splitApplied = verifyWireSnapshot(
+      await sync.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: defaultAgain.revision,
+        extras: ['usage'],
+      }),
+      forbiddenTokens,
+    )
+    assert.equal(splitApplied.state, 'ready')
+    assert.deepEqual(settings.snapshot().usage.indicators.toSorted(), ['cacheHit', 'context'])
+    assert.equal(readGroup('usage')['usage.indicators.cacheHit'].value, true)
 
     // Cross-client preferences are a separate, encrypted collection item.
     // A cursor advanced while off must not hide an existing cloud object.
@@ -1170,7 +1203,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
       'general.language': otherLang,
       'appearance.colorTheme': 'mobile-custom',
     })
-    const off = await doSync(defaultAgain)
+    const off = await doSync(splitApplied)
     assert.equal(off.state, 'ready')
     assert.equal(settings.snapshot().general.language, localLang)
     assert.equal(readMobile()['general.language'], otherLang)
@@ -1332,7 +1365,54 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(genRes.hasKey, true)
     assert.equal(genRes.problem, 'generation')
     assert.equal(vaultB.resetCalls, 0)
-    vaultB.vaultGeneration = 1
+
+    // Recover from generation_mismatch using verified syncRestore with the new generation's key.
+    const gen2KeyB = new Uint8Array(32).fill(0x6b)
+    const gen2CodeB = encodeRecoveryCode(gen2KeyB)
+    vaultB.items.clear()
+    vaultB.cursor = 0
+    const encryptedGen2B = encryptSyncJson({
+      masterKey: gen2KeyB,
+      accountId: accountB,
+      domain: 'settings',
+      schemaVersion: 1,
+      vaultGeneration: 2,
+      itemId: 'general',
+      payload: {
+        kind: 'settings_group',
+        fields: {
+          'general.sendKey': {
+            value: 'enter',
+            lamport: 12,
+            updatedAt: 1_750_002_000_000,
+            deviceId: 'peer-gen2',
+          },
+        },
+      },
+    })
+    vaultB.seed('settings', 'general', encryptedGen2B.ciphertext)
+    const restoredGen2B = verifyWireSnapshot(
+      await sync.handle({
+        action: 'syncRestore',
+        confirmed: true,
+        revision: genRes.revision,
+        recoveryCode: gen2CodeB,
+      }),
+      [...forbiddenTokens, gen2CodeB],
+    )
+    assert.equal(restoredGen2B.state, 'ready')
+    assert.equal(restoredGen2B.hasKey, true)
+    const syncedGen2B = verifyWireSnapshot(
+      await sync.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: restoredGen2B.revision,
+      }),
+      [...forbiddenTokens, gen2CodeB],
+    )
+    assert.equal(syncedGen2B.state, 'ready')
+    assert.equal(syncedGen2B.hasKey, true)
+    assert.equal(settings.snapshot().general.sendKey, 'enter')
 
     // 11. In-flight cancellation on invalidate() / account switch prevents cross-account pollution.
     const gate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
@@ -1340,13 +1420,13 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     const inflightB = sync.handle({
       action: 'syncNow',
       confirmed: true,
-      revision: genRes.revision,
+      revision: syncedGen2B.revision,
     })
     await gate.entered.promise
 
     // Concurrent mutation while busy fails with session_busy.
     await assert.rejects(
-      () => sync.handle({ action: 'syncCopy', confirmed: true, revision: genRes.revision }),
+      () => sync.handle({ action: 'syncCopy', confirmed: true, revision: syncedGen2B.revision }),
       { name: 'PreviewError', code: 'session_busy' },
     )
 
@@ -1371,6 +1451,54 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(statusA.hasKey, true)
     assert.equal(statusA.lastSyncAt, undefined)
     assert.equal(statusA.backupCount, 0)
+
+    // Key mismatch on an existing key exposes replacement via verified syncRestore.
+    const replacementKeyA = new Uint8Array(32).fill(0x5a)
+    const replacementCodeA = encodeRecoveryCode(replacementKeyA)
+    const encryptedWithNewKey = encryptSyncJson({
+      masterKey: replacementKeyA,
+      accountId: accountA,
+      domain: 'settings',
+      schemaVersion: 1,
+      vaultGeneration: 1,
+      itemId: 'general',
+      payload: {
+        kind: 'settings_group',
+        fields: {
+          'general.sendKey': {
+            value: 'mod-enter',
+            lamport: 10,
+            updatedAt: 1_750_001_000_000,
+            deviceId: 'peer-new-key',
+          },
+        },
+      },
+    })
+    vaultA.seed('settings', 'general', encryptedWithNewKey.ciphertext)
+    const mismatchA = verifyWireSnapshot(
+      await sync.handle({ action: 'syncNow', confirmed: true, revision: statusA.revision }),
+      [...forbiddenTokens, replacementCodeA],
+    )
+    assert.equal(mismatchA.state, 'error')
+    assert.equal(mismatchA.hasKey, true)
+    assert.equal(mismatchA.problem, 'key')
+    const replacedA = verifyWireSnapshot(
+      await sync.handle({
+        action: 'syncRestore',
+        confirmed: true,
+        revision: mismatchA.revision,
+        recoveryCode: replacementCodeA,
+      }),
+      [...forbiddenTokens, replacementCodeA],
+    )
+    assert.equal(replacedA.state, 'ready')
+    assert.equal(replacedA.hasKey, true)
+    const syncedAfterReplace = verifyWireSnapshot(
+      await sync.handle({ action: 'syncNow', confirmed: true, revision: replacedA.revision }),
+      [...forbiddenTokens, replacementCodeA],
+    )
+    assert.equal(syncedAfterReplace.state, 'ready')
+    assert.equal(settings.snapshot().general.sendKey, 'mod-enter')
 
     // 12. Non-destructive status on corrupted key, plaintext key, and corrupted state.json.
     const accountC = 'acct-corrupt-test-003'
@@ -1660,6 +1788,299 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(symlinkStatus.hasKey, false)
     assert.equal(symlinkStatus.problem, 'storage')
     await redirectedSync.close()
+
+    await verifySyncParityAndAutoSync(LiveConfigSync, helpers)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+export async function verifySyncParityAndAutoSync(LiveConfigSync, helpers) {
+  const { DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch } = helpers
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-config-sync-parity-'))
+  const mockCipher = createMockCipher()
+  try {
+    // 16. Collections sync & snapshot rollback complete in one step without extra
+    //     reviewCollections confirmation, while S6 executable gate and conflicts stay active.
+    const parityRoot = path.join(root, 'parity-workspace')
+    const parityA = path.join(parityRoot, 'a')
+    const parityB = path.join(parityRoot, 'b')
+    await mkdir(parityA, { recursive: true })
+    await mkdir(parityB, { recursive: true })
+    const parityVault = new FakeVault()
+    const makeWorkspace = () => {
+      const files = {
+        commands: new Map(),
+        workflows: new Map(),
+      }
+      return {
+        files,
+        workspace: {
+          supported: ['commandsRoles', 'workflows'],
+          create: () => ({
+            readLocalInput: async () => ({
+              commandsRoles: [...files.commands.entries()].map(([name, content]) => ({
+                id: `command:${name}`,
+                kind: 'command',
+                name,
+                content,
+              })),
+              workflows: [...files.workflows.entries()].map(([id, content]) => ({
+                id,
+                name: id,
+                description: '',
+                format: 1,
+                content,
+              })),
+            }),
+            applyRemoteChanges: async (batch) => {
+              const upserts = []
+              const deletes = []
+              for (const u of batch.upserts) {
+                if (u.domain === 'commands-roles' && u.value?.kind === 'command') {
+                  files.commands.set(u.value.name, u.value.content)
+                  upserts.push({ domain: u.domain, itemId: u.itemId, status: 'applied' })
+                } else if (u.domain === 'workflows' && typeof u.value?.content === 'string') {
+                  files.workflows.set(u.value.id ?? u.itemId, u.value.content)
+                  upserts.push({ domain: u.domain, itemId: u.itemId, status: 'applied' })
+                }
+              }
+              for (const d of batch.deletes) {
+                if (d.domain === 'commands-roles' && d.itemId.startsWith('command:')) {
+                  files.commands.delete(d.itemId.slice('command:'.length))
+                  deletes.push({ domain: d.domain, itemId: d.itemId, status: 'applied' })
+                } else if (d.domain === 'workflows') {
+                  files.workflows.delete(d.itemId)
+                  deletes.push({ domain: d.domain, itemId: d.itemId, status: 'applied' })
+                }
+              }
+              return { upserts, deletes }
+            },
+          }),
+        },
+      }
+    }
+    const wsA = makeWorkspace()
+    const wsB = makeWorkspace()
+    wsA.files.commands.set('note', 'initial note\n')
+    wsA.files.workflows.set('deploy', 'name: Deploy\nsteps:\n  - id: s1\n    run: echo hi\n')
+    let parityCode = ''
+    const syncParityA = new LiveConfigSync({
+      profile: parityA,
+      cloud: () => true,
+      accountId: () => 'parity-acct',
+      deviceId: async () => 'dev-parity-a',
+      settings: createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
+      workspace: wsA.workspace,
+      ready: async () => {},
+      publish: () => {},
+      backend: (_devId, _acctId, signal) => parityVault.createBackend(signal),
+      copyRecoveryCode: async (code) => {
+        parityCode = code
+      },
+      cipher: mockCipher.cipher,
+    })
+    const syncParityB = new LiveConfigSync({
+      profile: parityB,
+      cloud: () => true,
+      accountId: () => 'parity-acct',
+      deviceId: async () => 'dev-parity-b',
+      settings: createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
+      workspace: wsB.workspace,
+      ready: async () => {},
+      publish: () => {},
+      backend: (_devId, _acctId, signal) => parityVault.createBackend(signal),
+      copyRecoveryCode: async () => {},
+      cipher: mockCipher.cipher,
+    })
+    const parityPrefs = {
+      enabled: true,
+      relayPush: false,
+      executableGate: true,
+      settings: false,
+      clientPrefs: false,
+      layout: false,
+      usage: false,
+      terminal: false,
+      collections: { commandsRoles: true, workflows: true },
+    }
+    try {
+      let stA = await syncParityA.handle({ action: 'syncStatus' })
+      stA = await syncParityA.handle({
+        action: 'syncCreate',
+        confirmed: true,
+        revision: stA.revision,
+      })
+      // Enabling collections sync uploads directly in one step (no reviewCollections pause!).
+      stA = await syncParityA.handle({
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: stA.revision,
+        preferences: parityPrefs,
+      })
+      assert.equal(stA.state, 'ready')
+      assert.equal(stA.problem, undefined)
+      assert.equal(stA.workspace?.changes, undefined)
+      assert.equal(parityVault.putCalls, 2)
+      stA = await syncParityA.handle({
+        action: 'syncCopy',
+        confirmed: true,
+        revision: stA.revision,
+      })
+      assert.ok(parityCode)
+
+      let stB = await syncParityB.handle({ action: 'syncStatus' })
+      stB = await syncParityB.handle({
+        action: 'syncRestore',
+        confirmed: true,
+        revision: stB.revision,
+        recoveryCode: parityCode,
+      })
+      // Device B receives safe commands directly without reviewCollections confirmation,
+      // while executable workflow is still gated by S6 executableGate!
+      stB = await syncParityB.handle({
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: stB.revision,
+        preferences: parityPrefs,
+      })
+      assert.equal(wsB.files.commands.get('note'), 'initial note\n')
+      assert.equal(wsB.files.workflows.get('deploy'), undefined)
+      assert.equal(stB.problem, 'review')
+      assert.equal(stB.workspace?.changes, undefined)
+      assert.deepEqual(
+        stB.workspace?.approvals?.map((a) => a.collection),
+        ['workflows'],
+      )
+      // Approving the S6 gated workflow applies it immediately.
+      stB = await syncParityB.handle({
+        action: 'syncReview',
+        confirmed: true,
+        revision: stB.revision,
+        choice: 'approve',
+        index: 0,
+      })
+      assert.equal(stB.state, 'ready')
+      assert.equal(wsB.files.workflows.get('deploy'), wsA.files.workflows.get('deploy'))
+
+      // Local snapshot rollback also completes in one step (no second "Review snapshot changes").
+      assert.ok(stB.backupCount >= 1)
+      const beforeRollbackLists = parityVault.listCalls
+      stB = await syncParityB.handle({
+        action: 'syncRollback',
+        confirmed: true,
+        revision: stB.revision,
+        backup: 0,
+        extras: ['collections', 'collectionsOnly'],
+      })
+      assert.equal(stB.state, 'ready')
+      assert.equal(stB.rolledBack, true)
+      assert.equal(stB.workspace?.changes, undefined)
+      assert.equal(parityVault.listCalls, beforeRollbackLists)
+      assert.equal(wsB.files.workflows.get('deploy'), undefined)
+
+      // Concurrent edits on both devices still produce a conflict and resolve cleanly.
+      wsA.files.commands.set('note', 'from device A\n')
+      wsB.files.commands.set('note', 'from device B\n')
+      stA = await syncParityA.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: stA.revision,
+        extras: ['collections', 'collectionsOnly'],
+      })
+      assert.equal(stA.state, 'ready')
+      stB = await syncParityB.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: stB.revision,
+        extras: ['collections', 'collectionsOnly'],
+      })
+      assert.equal(stB.problem, 'conflict')
+      assert.deepEqual(
+        stB.workspace?.conflicts?.map((c) => c.collection),
+        ['commandsRoles'],
+      )
+      stB = await syncParityB.handle({
+        action: 'syncReview',
+        confirmed: true,
+        revision: stB.revision,
+        choice: 'local',
+        index: 0,
+      })
+      assert.equal(stB.state, 'ready')
+      assert.equal(wsB.files.commands.get('note'), 'from device B\n')
+    } finally {
+      await syncParityA.close()
+      await syncParityB.close()
+    }
+
+    // 17. AutoSync background local-change detection & flush (fully isolated offline FakeVault).
+    const autoProfile = path.join(root, 'auto-sync-profile')
+    await mkdir(autoProfile, { recursive: true })
+    const autoVault = new FakeVault()
+    const autoSettings = createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch)
+    const published = []
+    const autoWarnings = []
+    const autoSyncInst = new LiveConfigSync({
+      profile: autoProfile,
+      cloud: () => true,
+      accountId: () => 'auto-acct',
+      deviceId: async () => 'dev-auto',
+      settings: autoSettings,
+      ready: async () => {},
+      publish: (snap) => published.push(snap),
+      warn: (msg) => autoWarnings.push(msg),
+      backend: (_devId, _acctId, signal) => autoVault.createBackend(signal),
+      copyRecoveryCode: async () => {},
+      autoSync: {
+        hostReady: () => true,
+        online: () => true,
+        folders: [],
+      },
+      cipher: mockCipher.cipher,
+    })
+    try {
+      let autoSt = await autoSyncInst.handle({ action: 'syncStatus' })
+      autoSt = await autoSyncInst.handle({
+        action: 'syncCreate',
+        confirmed: true,
+        revision: autoSt.revision,
+      })
+      autoSt = await autoSyncInst.handle({
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: autoSt.revision,
+        preferences: {
+          enabled: true,
+          relayPush: false,
+          settings: true,
+          clientPrefs: false,
+          layout: false,
+          usage: false,
+          terminal: false,
+        },
+      })
+      assert.equal(autoSt.state, 'ready')
+      const putsAfterInitial = autoVault.putCalls
+      // Mutate a synced setting locally and notify AutoSync, then flush on exit.
+      autoSettings.set((cur) => {
+        cur.appearance.zoom = 125
+        return cur
+      })
+      autoSyncInst.localChanged()
+      await autoSyncInst.flushAutomatic(3000)
+      assert.ok(
+        autoVault.putCalls > putsAfterInitial,
+        'AutoSync flush must upload pending local changes',
+      )
+      assert.ok(
+        published.some((s) => s.state === 'ready' && (s.pushed ?? 0) >= 1),
+        'AutoSync upload must publish the updated ready snapshot',
+      )
+      assert.deepEqual(autoWarnings, [])
+    } finally {
+      await autoSyncInst.close()
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }

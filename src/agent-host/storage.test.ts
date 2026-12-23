@@ -590,6 +590,15 @@ describe('the host files', () => {
         sessions: [sourced],
       })
     }
+    const constrained = {
+      ...session,
+      titleSource: 'agent' as const,
+      titleConstrained: true as const,
+    }
+    expect(parseSessionsFile({ sessions: [constrained] })).toEqual({
+      version: 1,
+      sessions: [constrained],
+    })
     expect(parseSessionsFile({ sessions: [{ ...session, titleSource: 'other' }] })).toEqual({
       version: 1,
       sessions: [session],
@@ -620,6 +629,82 @@ describe('the host files', () => {
     expect(parseSessionsFile({ sessions: [dropped] })).toEqual({
       version: 1,
       sessions: [{ ...session, lastTurn }],
+    })
+
+    const coldPaused = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: null,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: 342_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [coldPaused] })).toEqual({
+      version: 1,
+      sessions: [coldPaused],
+    })
+
+    const coldPausedNoTokens = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: null,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: -10 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [coldPausedNoTokens] })).toEqual({
+      version: 1,
+      sessions: [
+        {
+          ...session,
+          lastTurn: {
+            ...lastTurn,
+            continuesAt: null,
+            continuePaused: { reason: 'cold_cache' },
+          },
+        },
+      ],
+    })
+
+    const invalidPauseReason = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: null,
+        continuePaused: { reason: 'unknown_reason', contextTokens: 200_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [invalidPauseReason] })).toEqual({
+      version: 1,
+      sessions: [cancelled],
+    })
+
+    // A scheduled numeric continuesAt contradicts continuePaused, so continuePaused is dropped.
+    const conflicting = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: 20,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: 200_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [conflicting] })).toEqual({
+      version: 1,
+      sessions: [planned],
+    })
+
+    // Non-limit turns never keep continuePaused.
+    const nonLimit = {
+      ...session,
+      lastTurn: {
+        reason: 'failed' as const,
+        endedAt: 10,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: 200_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [nonLimit] })).toEqual({
+      version: 1,
+      sessions: [{ ...session, lastTurn: { reason: 'failed', endedAt: 10 } }],
     })
   })
 
@@ -2167,86 +2252,95 @@ describe('the host files', () => {
     }
     const validDataUrl = `data:image/png;base64,${makePng(48, 48).toString('base64')}`
     const oversizedDataUrl = `data:image/png;base64,${makePng(128, 128).toString('base64')}`
-    const existingDirs = new Set(['/work/alpha', '/work/beta'])
-    const makeRegistry = () =>
-      new Projects({
+    const alphaDir = path.join(dir, 'work', 'alpha')
+    const betaDir = path.join(dir, 'work', 'beta')
+    await mkdir(alphaDir, { recursive: true })
+    await mkdir(betaDir, { recursive: true })
+    const alpha = await fsRealpath(alphaDir)
+    const beta = await fsRealpath(betaDir)
+    const opened: Projects[] = []
+    const makeRegistry = () => {
+      const registry = new Projects({
         file: projectsFile(dir, log),
         platform: process.platform,
         now: () => 10,
-        realpath: async (value) => {
-          if (existingDirs.has(value)) return value
-          return fsRealpath(value)
-        },
-        isDirectory: async (value) => existingDirs.has(value),
+      })
+      opened.push(registry)
+      return registry
+    }
+
+    let cachedFile: string
+    try {
+      const first = makeRegistry()
+      await first.load()
+      await first.add(alpha)
+      await first.add(beta)
+
+      // Reject oversized >64px image icons without mutating the project.
+      await expect(
+        first.update(first.matchPrimary(alpha), {
+          icon: { kind: 'image', value: '', dataUrl: oversizedDataUrl },
+        }),
+      ).rejects.toThrow(/64px/)
+
+      // Save a valid lightweight image icon: hydrated dataUrl returned, only filename persisted.
+      const updated = await first.update(first.matchPrimary(alpha), {
+        icon: { kind: 'image', value: '', dataUrl: validDataUrl },
+      })
+      expect(updated.icon?.kind).toBe('image')
+      if (updated.icon?.kind !== 'image') return
+      cachedFile = updated.icon.value
+      expect(cachedFile).toMatch(/^[0-9a-f]{16}\.png$/)
+      expect(updated.icon.dataUrl).toBe(validDataUrl)
+
+      // Share the same icon on a second project so content-addressed cleanup stays safe.
+      await first.update(first.matchPrimary(beta), {
+        icon: { kind: 'image', value: '', dataUrl: validDataUrl },
+      })
+      await first.flush()
+
+      // Verify raw projects.json never embeds data URLs or image bytes.
+      const rawJson = await readFile(path.join(dir, 'state', 'projects.json'), 'utf8')
+      expect(rawJson).toContain(cachedFile)
+      expect(rawJson).not.toContain('data:image/')
+      expect(rawJson).not.toContain(makePng(48, 48).toString('base64'))
+
+      // Reloading hydrates icon.dataUrl from state/project-icons/.
+      const second = makeRegistry()
+      await second.load()
+      expect(second.list().find((p) => p.path === alpha)?.icon).toEqual({
+        kind: 'image',
+        value: cachedFile,
+        dataUrl: validDataUrl,
       })
 
-    const first = makeRegistry()
-    await first.load()
-    await first.add('/work/alpha')
-    await first.add('/work/beta')
+      // Removing alpha keeps the shared cache file because beta still references it.
+      second.remove(second.matchPrimary(alpha))
+      await second.flush()
+      const cachedPath = path.join(dir, 'state', 'project-icons', cachedFile)
+      expect(await readFile(cachedPath)).toEqual(makePng(48, 48))
 
-    // Reject oversized >64px image icons without mutating the project.
-    await expect(
-      first.update(first.matchPrimary('/work/alpha'), {
-        icon: { kind: 'image', value: '', dataUrl: oversizedDataUrl },
-      }),
-    ).rejects.toThrow(/64px/)
+      // Resetting beta's icon to null removes the now-unreferenced cache file on disk.
+      await second.update(second.matchPrimary(beta), { icon: null })
+      await second.flush()
+      await expect(readFile(cachedPath)).rejects.toThrow()
+      // Re-attach the icon to beta so we can verify graceful fallback when the cache file disappears.
+      await second.update(second.matchPrimary(beta), {
+        icon: { kind: 'image', value: '', dataUrl: validDataUrl },
+      })
+      await second.flush()
 
-    // Save a valid lightweight image icon: hydrated dataUrl returned, only filename persisted.
-    const updated = await first.update(first.matchPrimary('/work/alpha'), {
-      icon: { kind: 'image', value: '', dataUrl: validDataUrl },
-    })
-    expect(updated.icon?.kind).toBe('image')
-    if (updated.icon?.kind !== 'image') return
-    const cachedFile = updated.icon.value
-    expect(cachedFile).toMatch(/^[0-9a-f]{16}\.png$/)
-    expect(updated.icon.dataUrl).toBe(validDataUrl)
-
-    // Share the same icon on a second project so content-addressed cleanup stays safe.
-    await first.update(first.matchPrimary('/work/beta'), {
-      icon: { kind: 'image', value: '', dataUrl: validDataUrl },
-    })
-    await first.flush()
-
-    // Verify raw projects.json never embeds data URLs or image bytes.
-    const rawJson = await readFile(path.join(dir, 'state', 'projects.json'), 'utf8')
-    expect(rawJson).toContain(cachedFile)
-    expect(rawJson).not.toContain('data:image/')
-    expect(rawJson).not.toContain(makePng(48, 48).toString('base64'))
-
-    // Reloading hydrates icon.dataUrl from state/project-icons/.
-    const second = makeRegistry()
-    await second.load()
-    expect(second.list().find((p) => p.path === '/work/alpha')?.icon).toEqual({
-      kind: 'image',
-      value: cachedFile,
-      dataUrl: validDataUrl,
-    })
-
-    // Removing alpha keeps the shared cache file because beta still references it.
-    second.remove(second.matchPrimary('/work/alpha'))
-    await second.flush()
-    const cachedPath = path.join(dir, 'state', 'project-icons', cachedFile)
-    expect(await readFile(cachedPath)).toEqual(makePng(48, 48))
-
-    // Resetting beta's icon to null removes the now-unreferenced cache file on disk.
-    await second.update(second.matchPrimary('/work/beta'), { icon: null })
-    await second.flush()
-    await expect(readFile(cachedPath)).rejects.toThrow()
-    // Re-attach the icon to beta so we can verify graceful fallback when the cache file disappears.
-    await second.update(second.matchPrimary('/work/beta'), {
-      icon: { kind: 'image', value: '', dataUrl: validDataUrl },
-    })
-    await second.flush()
-
-    // Deleting the cache file on disk degrades gracefully on reload (dataUrl absent -> UI fallback).
-    await rm(cachedPath, { force: true })
-    const third = makeRegistry()
-    await third.load()
-    expect(third.list().find((p) => p.path === '/work/beta')?.icon).toEqual({
-      kind: 'image',
-      value: cachedFile,
-    })
+      // Deleting the cache file on disk degrades gracefully on reload (dataUrl absent -> UI fallback).
+      await rm(cachedPath, { force: true })
+      const third = makeRegistry()
+      await third.load()
+      expect(third.list().find((p) => p.path === beta)?.icon).toEqual({
+        kind: 'image',
+        value: cachedFile,
+      })
+    } finally {
+      for (const registry of opened) registry.dispose()
+    }
 
     // Malformed image icons in projects.json (traversal or inline blobs) are dropped safely.
     expect(
@@ -2457,6 +2551,18 @@ describe('the host files', () => {
     ).toEqual({
       version: 1,
       agents: { 'claude-code': { account: { ...account, tier: '5x' }, limits: [] } },
+    })
+    // The account accepted for a shared sign-in outlives a sign-out; only an email is taken.
+    expect(
+      parseAgentsFile({
+        agents: {
+          antigravity: { account: null, limits: [], acceptedEmail: 'a@example.com' },
+          codex: { account: null, limits: [], acceptedEmail: 'not an email' },
+        },
+      }),
+    ).toEqual({
+      version: 1,
+      agents: { antigravity: { account: null, limits: [], acceptedEmail: 'a@example.com' } },
     })
     // Legacy signInEnds fields from older state files are dropped on read.
     const ends = Date.parse('2026-12-02T13:46:01.033Z')
@@ -2879,6 +2985,57 @@ describe('the host files', () => {
     }
   })
 
+  it('changes only the worktree settings a client names, on top of the latest (#9377)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-wt-changes-'))
+    const log = () => {}
+    const makeRegistry = () =>
+      new Projects({
+        file: projectsFile(dir, log),
+        platform: 'linux',
+        now: () => 10,
+        realpath: async (value) => value,
+        isDirectory: async () => true,
+      })
+
+    try {
+      const projects = makeRegistry()
+      await projects.load()
+      await projects.add('/work/app')
+      const saved = {
+        branchTemplate: 'kettu/{slug}',
+        copy: ['.env'],
+        setup: 'make',
+        waitForSetup: false,
+        repositories: ['/work/app/api'],
+        defaultWorkspace: 'worktree' as const,
+        botsOnCurrentBranch: true,
+      }
+      projects.setWorktreeSettings('/work/app', saved)
+
+      // Another client still shows the defaults when it changes only the prefix.
+      expect(
+        projects.updateWorktreeSettings('/work/app', { branchTemplate: 'alpha/{slug}' }),
+      ).toEqual({ ...saved, branchTemplate: 'alpha/{slug}' })
+      projects.updateWorktreeSettings('/work/app', { copy: [] })
+      projects.updateWorktreeSettings('/work/app', { defaultWorkspace: 'inherit' })
+      await projects.flush()
+
+      const reloaded = makeRegistry()
+      await reloaded.load()
+      expect(reloaded.worktreeSettings('/work/app')).toEqual({
+        branchTemplate: 'alpha/{slug}',
+        copy: [],
+        setup: 'make',
+        waitForSetup: false,
+        repositories: ['/work/app/api'],
+        botsOnCurrentBranch: true,
+      })
+      expect(() => reloaded.updateWorktreeSettings('/work/other', { copy: [] })).toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('exposes project worktree default repositories on Project as worktreeRepositories (#7726)', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'kettu-wt-repos-'))
     const log = () => {}
@@ -2987,6 +3144,21 @@ describe('the host files', () => {
       const legacyLoaded = await agentProvidersFile(dir, log).load()
       expect(legacyLoaded.agents.gemini).toEqual({ bindings: [{ providerId: 'my-gemini' }] })
       expect(legacyLoaded.agents.gemini?.officialDisabled).toBeUndefined()
+      // Its absence tells an update that nothing was given to the agents by default yet.
+      expect(legacyLoaded.decided).toBeUndefined()
+
+      const given = agentProvidersFile(dir, log)
+      given.save({
+        ...legacyLoaded,
+        agents: { gemini: { bindings: [{ providerId: 'my-gemini', auto: true }] } },
+        decided: { gemini: ['my-gemini', 'glm'] },
+      })
+      await given.flush()
+      const reloadedGiven = await agentProvidersFile(dir, log).load()
+      expect(reloadedGiven.agents.gemini?.bindings).toEqual([
+        { providerId: 'my-gemini', auto: true },
+      ])
+      expect(reloadedGiven.decided).toEqual({ gemini: ['my-gemini', 'glm'] })
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -3066,5 +3238,131 @@ describe('the host files', () => {
         { pid: 103, startedAt: 1_300 },
       ],
     })
+  })
+
+  it('preserves codexStuckCompactionModel across sessions.json persistence (#7200)', () => {
+    const parsed = parseSessionsFile({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-codex-stuck',
+          agentId: 'codex',
+          acpSessionId: 'thread-stuck',
+          projectPath: '/tmp/project',
+          title: 'Stuck compaction',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          codexStuckCompactionModel: '  gpt-6.3-astra  ',
+        },
+        {
+          id: 'sess-codex-blank',
+          agentId: 'codex',
+          acpSessionId: 'thread-blank',
+          projectPath: '/tmp/project',
+          title: 'Blank field dropped',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          codexStuckCompactionModel: '   ',
+        },
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.sessions[0]?.codexStuckCompactionModel).toBe('gpt-6.3-astra')
+      expect(parsed.sessions[1]?.codexStuckCompactionModel).toBeUndefined()
+    }
+  })
+
+  it('preserves externalWorktree and Session Import 2.0 importInfo across sessions.json persistence', () => {
+    const parsed = parseSessionsFile({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-ext-wt',
+          agentId: 'claude-code',
+          acpSessionId: 'claude-ext-1',
+          projectPath: '/repo/main',
+          title: 'External worktree session',
+          createdAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'feat/wt',
+          externalWorktree: true,
+          worktree: {
+            path: '/repo-wt/feat',
+            branch: 'feat/wt',
+            base: '',
+            baseOid: '',
+            externalWorktree: true,
+          },
+          importInfo: {
+            tier: 'native',
+            sourceHarness: 'claude-code',
+            sourceSessionId: 'claude-ext-1',
+            forked: true,
+            sourceConfigDir: '/Users/dev/.claude',
+            externalWorktree: true,
+          },
+        },
+        {
+          id: 'sess-zcode-b',
+          agentId: 'zcode',
+          acpSessionId: 'zcode-sid-7',
+          projectPath: '/repo/main',
+          title: 'ZCode resumable',
+          createdAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          importInfo: {
+            tier: 'resumable',
+            sourceHarness: 'zcode',
+            sourceSessionId: 'z-local-7',
+            historyInOriginalTool: true,
+          },
+        },
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.sessions[0]?.externalWorktree).toBe(true)
+      expect(parsed.sessions[0]?.worktree).toEqual({
+        path: '/repo-wt/feat',
+        branch: 'feat/wt',
+        base: '',
+        baseOid: '',
+        externalWorktree: true,
+      })
+      expect(parsed.sessions[0]?.importInfo).toEqual({
+        tier: 'native',
+        sourceHarness: 'claude-code',
+        sourceSessionId: 'claude-ext-1',
+        forked: true,
+        sourceConfigDir: '/Users/dev/.claude',
+        externalWorktree: true,
+      })
+      expect(parsed.sessions[1]?.importInfo).toEqual({
+        tier: 'resumable',
+        sourceHarness: 'zcode',
+        sourceSessionId: 'z-local-7',
+        historyInOriginalTool: true,
+      })
+    }
   })
 })

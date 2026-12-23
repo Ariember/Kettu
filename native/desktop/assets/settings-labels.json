@@ -1,0 +1,558 @@
+{
+  "appearance.effortStyle.previewFastMode": {
+    "en": "Fast mode",
+    "zh-CN": "快速模式"
+  },
+  "agents.signInCopied": {
+    "en": "No project is open, so the sign-in command was copied.",
+    "zh-CN": "当前没有打开项目，已复制登录命令。"
+  },
+  "agents.signInCopyFailed": {
+    "en": "No project is open and the sign-in command could not be copied.",
+    "zh-CN": "当前没有打开项目，也无法复制登录命令。"
+  },
+  "sshServers.groups.none": {
+    "en": "None",
+    "zh-CN": "无"
+  },
+  "sshServers.groups.newGroup": {
+    "en": "New group…",
+    "zh-CN": "新建分组…"
+  },
+  "sshServers.devtools.serversName": {
+    "en": "Servers",
+    "zh-CN": "服务器"
+  },
+  "sshServers.devtools.serversDesc": {
+    "en": "Reached the way <code>ssh</code> does, with your keys and config",
+    "zh-CN": "照 <code>ssh</code> 的方式连接，沿用你的密钥和配置"
+  },
+  "sshServers.devtools.readyCount": {
+    "en": "{{count}} ready",
+    "zh-CN": "{{count}} 台可用"
+  },
+  "sshServers.devtools.serverCount_one": {
+    "en": "{{count}} server"
+  },
+  "sshServers.devtools.serverCount_other": {
+    "en": "{{count}} servers",
+    "zh-CN": "{{count}} 台服务器"
+  },
+  "sshServers.devtools.credentialsName": {
+    "en": "Credentials",
+    "zh-CN": "凭据"
+  },
+  "sshServers.devtools.credentialsDesc": {
+    "en": "Passwords and keys for servers your SSH setup cannot sign in to",
+    "zh-CN": "给 SSH 配置无法自动登录的服务器存密码和密钥"
+  },
+  "sshServers.devtools.auditName": {
+    "en": "Audit log",
+    "zh-CN": "审计日志"
+  },
+  "sshServers.devtools.auditDesc": {
+    "en": "What agents ran on each server",
+    "zh-CN": "智能体在各台服务器上执行了什么"
+  },
+  "sshServers.devtools.auditToday": {
+    "en": "{{count}} today",
+    "zh-CN": "今日 {{count}} 条"
+  },
+  "sshServers.page.emptySub": {
+    "en": "No servers yet",
+    "zh-CN": "还没有服务器"
+  },
+  "sshServers.page.emptyTitle": {
+    "en": "No servers yet",
+    "zh-CN": "还没有服务器"
+  },
+  "sshServers.page.emptyHint": {
+    "en": "Add them from your SSH config, or enter one by hand.",
+    "zh-CN": "从 SSH 配置导入，或者手动添加一台。"
+  },
+  "sshServers.page.totalOnly_one": {
+    "en": "{{count}} server"
+  },
+  "sshServers.page.totalOnly_other": {
+    "en": "{{count}} servers",
+    "zh-CN": "{{count}} 台服务器"
+  },
+  "sshServers.page.allReady_one": {
+    "en": "{{count}} server · all ready"
+  },
+  "sshServers.page.allReady_other": {
+    "en": "{{count}} servers · all ready",
+    "zh-CN": "{{count}} 台服务器 · 全部可用"
+  },
+  "sshServers.page.readyPart": {
+    "en": "{{count}} ready",
+    "zh-CN": "{{count}} 台可用"
+  },
+  "sshServers.page.needYouPart": {
+    "en": "{{count}} need you",
+    "zh-CN": "{{count}} 台需要你处理"
+  },
+  "sshServers.page.unreachablePart": {
+    "en": "{{count}} unreachable",
+    "zh-CN": "{{count}} 台连不上"
+  },
+  "sshServers.summary.title_one": {
+    "en": "{{count}} server needs you"
+  },
+  "sshServers.summary.title_other": {
+    "en": "{{count}} servers need you",
+    "zh-CN": "{{count}} 台服务器需要你处理"
+  },
+  "sshServers.summary.newKey_one": {
+    "en": "{{count}} new host key"
+  },
+  "sshServers.summary.newKey_other": {
+    "en": "{{count}} new host keys",
+    "zh-CN": "{{count}} 台有新的主机密钥"
+  },
+  "sshServers.summary.signin": {
+    "en": "{{count}} sign-in failed",
+    "zh-CN": "{{count}} 台登录失败"
+  },
+  "sshServers.summary.changed": {
+    "en": "{{count}} host key changed",
+    "zh-CN": "{{count}} 台主机密钥已变"
+  },
+  "sshServers.summary.sep": {
+    "en": ", ",
+    "zh-CN": "，"
+  },
+  "sshServers.summary.join": {
+    "en": "{{list}}.",
+    "zh-CN": "{{list}}。"
+  },
+  "sshServers.summary.showOnlyThese": {
+    "en": "Show only these",
+    "zh-CN": "只看这些"
+  },
+  "sshServers.summary.showAll": {
+    "en": "Show all",
+    "zh-CN": "查看全部"
+  },
+  "sshServers.signIn.shortPassword": {
+    "en": "Password",
+    "zh-CN": "密码"
+  },
+  "sshServers.signIn.shortKey": {
+    "en": "Key",
+    "zh-CN": "密钥"
+  },
+  "sshServers.signIn.shortAgent": {
+    "en": "SSH agent",
+    "zh-CN": "SSH Agent"
+  },
+  "sshServers.edit.title": {
+    "en": "Edit {{alias}}",
+    "zh-CN": "编辑 {{alias}}"
+  },
+  "sshServers.edit.checkedAgo": {
+    "en": "checked {{ago}}",
+    "zh-CN": "{{ago}}检测"
+  },
+  "sshServers.edit.signInConfigHint": {
+    "en": "Your SSH config picks the key, agent and jump host, as in Terminal.",
+    "zh-CN": "由你的 SSH 配置决定密钥、Agent 和跳板机，与终端一致。"
+  },
+  "sshServers.edit.signInOverrideHint": {
+    "en": "Kettu signs in with this saved credential instead of your SSH config.",
+    "zh-CN": "Kettu 会用这份已保存的凭据登录，不再走 SSH 配置。"
+  },
+  "sshServers.edit.signInCredentialHint": {
+    "en": "Kettu signs in with this saved credential.",
+    "zh-CN": "Kettu 会用这份已保存的凭据登录。"
+  },
+  "sshServers.edit.signInUnboundHint": {
+    "en": "Choose a saved credential, or add a new password or key.",
+    "zh-CN": "选择已保存的凭据，或直接新建密码或密钥。"
+  },
+  "sshServers.edit.address": {
+    "en": "Address",
+    "zh-CN": "地址"
+  },
+  "sshServers.edit.openConfig": {
+    "en": "Open config",
+    "zh-CN": "打开配置"
+  },
+  "sshServers.edit.addressConfigHint": {
+    "en": "Comes from your SSH config; change it there.",
+    "zh-CN": "来自你的 SSH 配置，要改请直接在配置里改。"
+  },
+  "sshServers.edit.productionHint": {
+    "en": "Agents ask before every command, even read-only ones.",
+    "zh-CN": "智能体每条命令都要先问你，只读命令也不例外。"
+  },
+  "sshServers.edit.hostKey": {
+    "en": "Host key",
+    "zh-CN": "主机密钥"
+  },
+  "sshServers.add.title": {
+    "en": "Add servers",
+    "zh-CN": "添加服务器"
+  },
+  "sshServers.add.descConfig": {
+    "en": "Kettu signs in to these the way <code>ssh</code> does in Terminal with nothing to set up; each server is checked after it is added.",
+    "zh-CN": "Kettu 会像终端里的 <code>ssh</code> 一样登录这些服务器，无需额外配置；添加后每台都会检测。"
+  },
+  "sshServers.add.tabs.sshConfig": {
+    "en": "SSH config",
+    "zh-CN": "SSH 配置"
+  },
+  "sshServers.add.tabs.manual": {
+    "en": "Enter manually",
+    "zh-CN": "手动填写"
+  },
+  "sshServers.add.tabs.csv": {
+    "en": "Paste a list",
+    "zh-CN": "粘贴列表"
+  },
+  "sshServers.add.submitNone": {
+    "en": "Add servers",
+    "zh-CN": "添加服务器"
+  },
+  "sshServers.credentials.title": {
+    "en": "Credentials",
+    "zh-CN": "凭据"
+  },
+  "sshServers.credentials.subtitle": {
+    "en": "Passwords and keys for servers your SSH setup cannot sign in to. Kept in the OS keychain (or a 0600 local file on headless daemons).",
+    "zh-CN": "给 SSH 配置无法自动登录的服务器存密码和密钥。通过系统钥匙串加密保存（无头守护进程写入 0600 权限文件）。"
+  },
+  "sshServers.credentials.add": {
+    "en": "Add credential",
+    "zh-CN": "新建凭据"
+  },
+  "sshServers.credentials.addTitle": {
+    "en": "Add SSH credential",
+    "zh-CN": "新建 SSH 凭据"
+  },
+  "sshServers.credentials.editTitle": {
+    "en": "Rotate or edit credential",
+    "zh-CN": "轮换或编辑凭据"
+  },
+  "sshServers.credentials.dialogDesc": {
+    "en": "Managed secrets are write-only and stored outside ~/.ssh. SSH agent credentials delegate signing to the local agent without copying private keys.",
+    "zh-CN": "托管密钥与密码仅支持写入更新并存放在 ~/.ssh 之外；SSH Agent 凭据仅请求本地代理签名，不复制私钥。"
+  },
+  "sshServers.credentials.nameLabel": {
+    "en": "Name",
+    "zh-CN": "凭据名称"
+  },
+  "sshServers.credentials.types.managed_key": {
+    "en": "Private key",
+    "zh-CN": "私钥"
+  },
+  "sshServers.credentials.types.managed_password": {
+    "en": "Password",
+    "zh-CN": "密码"
+  },
+  "sshServers.credentials.types.key_file": {
+    "en": "Key file",
+    "zh-CN": "密钥文件"
+  },
+  "sshServers.credentials.types.ssh_agent": {
+    "en": "SSH agent",
+    "zh-CN": "SSH Agent"
+  },
+  "sshServers.credentials.agentProviderLabel": {
+    "en": "Agent source",
+    "zh-CN": "代理来源"
+  },
+  "sshServers.credentials.agentProviders.1password": {
+    "en": "1Password",
+    "zh-CN": "1Password"
+  },
+  "sshServers.credentials.agentProviders.system": {
+    "en": "System agent",
+    "zh-CN": "系统 Agent"
+  },
+  "sshServers.credentials.agentProviders.custom": {
+    "en": "Custom path",
+    "zh-CN": "自定义路径"
+  },
+  "sshServers.credentials.agentDefaultEndpoint": {
+    "en": "Default 1Password endpoint",
+    "zh-CN": "1Password 默认地址"
+  },
+  "sshServers.credentials.agentHint1Password": {
+    "en": "Enable the SSH agent in 1Password on the host that connects to your servers. Kettu uses the platform default endpoint automatically (macOS, Linux, or Windows).",
+    "zh-CN": "在负责连接服务器的主机上启用 1Password 的 SSH Agent 即可，Kettu 会自动使用当前系统（macOS / Linux / Windows）的默认地址。"
+  },
+  "sshServers.credentials.agentHintSystem": {
+    "en": "Uses the SSH_AUTH_SOCK environment variable on the host making the connection (or \\\\.\\pipe\\openssh-ssh-agent on Windows).",
+    "zh-CN": "使用负责连接服务器的主机环境变量 SSH_AUTH_SOCK（Windows 下使用 \\\\.\\pipe\\openssh-ssh-agent）。"
+  },
+  "sshServers.credentials.agentSocketPathLabel": {
+    "en": "SSH agent socket path",
+    "zh-CN": "SSH Agent 套接字路径"
+  },
+  "sshServers.credentials.agentSocketPathPlaceholder": {
+    "en": "~/.1password/agent.sock",
+    "zh-CN": "~/.1password/agent.sock"
+  },
+  "sshServers.credentials.agentHintCustom": {
+    "en": "Enter an absolute socket path, a ~/ path, or a Windows named pipe (for example from IdentityAgent in ~/.ssh/config).",
+    "zh-CN": "支持绝对路径、~/ 开头路径或 Windows 命名管道（可直接粘贴 ~/.ssh/config 中的 IdentityAgent 路径）。"
+  },
+  "sshServers.credentials.agentPublicKeyLabel": {
+    "en": "Pin public key or fingerprint (Optional)",
+    "zh-CN": "限定公钥或指纹（选填）"
+  },
+  "sshServers.credentials.agentPublicKeyPlaceholder": {
+    "en": "ssh-ed25519 AAAA… or SHA256:…",
+    "zh-CN": "ssh-ed25519 AAAA… 或 SHA256:…"
+  },
+  "sshServers.credentials.agentPublicKeyHint": {
+    "en": "Leave blank to try keys offered by the agent in order. Paste a public key or SHA256 fingerprint if your agent holds more than 6 keys to avoid MaxAuthTries failures.",
+    "zh-CN": "留空将按顺序尝试 Agent 提供的全部密钥。若 Agent 内密钥超过 6 把，建议粘贴对应公钥或 SHA256 指纹以避开服务器认证次数上限。"
+  },
+  "sshServers.credentials.importFile": {
+    "en": "Load from file",
+    "zh-CN": "从文件读取"
+  },
+  "sshServers.credentials.passphraseLabel": {
+    "en": "Passphrase",
+    "zh-CN": "私钥口令（Passphrase）"
+  },
+  "sshServers.credentials.passwordLabel": {
+    "en": "Password",
+    "zh-CN": "登录密码"
+  },
+  "sshServers.credentials.keyFilePathLabel": {
+    "en": "Local key file path",
+    "zh-CN": "本地私钥文件路径"
+  },
+  "sshServers.credentials.optional": {
+    "en": "Optional",
+    "zh-CN": "选填"
+  },
+  "sshServers.credentials.keepExistingPlaceholder": {
+    "en": "Leave blank to keep existing secret",
+    "zh-CN": "留空则保留现有密钥/密码"
+  },
+  "sshServers.credentials.localFileWarning": {
+    "en": "Local key files remain readable on disk by processes running as your user. Import the key into Kettu for full isolation.",
+    "zh-CN": "本地密钥文件仍保留在磁盘上，同用户进程可能直接读取。建议导入为托管私钥以实现完全隔离。"
+  },
+  "sshServers.credentials.emptyTitle": {
+    "en": "No shared credentials yet",
+    "zh-CN": "还没有凭据"
+  },
+  "sshServers.credentials.emptyHint": {
+    "en": "Add a private key, password, or SSH agent credential once, then assign it to any of your managed servers.",
+    "zh-CN": "添加私钥、密码或 SSH Agent 凭据后，即可绑定到任意服务器。"
+  },
+  "sshServers.credentials.badgeKeychain": {
+    "en": "Keychain isolated",
+    "zh-CN": "钥匙串隔离"
+  },
+  "sshServers.credentials.badgeLocalFile": {
+    "en": "Local file",
+    "zh-CN": "本地文件"
+  },
+  "sshServers.credentials.badgeAgent1Password": {
+    "en": "1Password",
+    "zh-CN": "1Password"
+  },
+  "sshServers.credentials.badgeAgentSystem": {
+    "en": "System agent",
+    "zh-CN": "系统 Agent"
+  },
+  "sshServers.credentials.badgeAgentCustom": {
+    "en": "SSH agent",
+    "zh-CN": "SSH Agent"
+  },
+  "sshServers.credentials.usedBy_one": {
+    "en": "Used by {{count}} server"
+  },
+  "sshServers.credentials.usedBy_other": {
+    "en": "Used by {{count}} servers",
+    "zh-CN": "已用于 {{count}} 台服务器"
+  },
+  "sshServers.credentials.passwordMasked": {
+    "en": "Password · ••••••••",
+    "zh-CN": "密码 · ••••••••"
+  },
+  "sshServers.credentials.rotate": {
+    "en": "Rotate",
+    "zh-CN": "轮换"
+  },
+  "sshServers.actions.addServers": {
+    "en": "Add servers",
+    "zh-CN": "添加服务器"
+  },
+  "sshServers.actions.close": {
+    "en": "Close",
+    "zh-CN": "关闭"
+  },
+  "sshServers.actions.import": {
+    "en": "Import",
+    "zh-CN": "导入"
+  },
+  "sshServers.filter.searchShort": {
+    "en": "Search servers",
+    "zh-CN": "搜索服务器"
+  },
+  "sshServers.filter.allGroups": {
+    "en": "All groups",
+    "zh-CN": "全部分组"
+  },
+  "sshServers.filter.noMatches": {
+    "en": "No servers match the current filters.",
+    "zh-CN": "没有符合当前筛选条件的服务器。"
+  },
+  "sshServers.fields.alias": {
+    "en": "Alias",
+    "zh-CN": "别名"
+  },
+  "sshServers.fields.host": {
+    "en": "Host / IP",
+    "zh-CN": "主机 / IP"
+  },
+  "sshServers.fields.port": {
+    "en": "Port",
+    "zh-CN": "端口"
+  },
+  "sshServers.fields.username": {
+    "en": "Username",
+    "zh-CN": "用户名"
+  },
+  "sshServers.fields.group": {
+    "en": "Group",
+    "zh-CN": "分组"
+  },
+  "sshServers.fields.jumpHost": {
+    "en": "Jump host (optional)",
+    "zh-CN": "跳板机（选填）"
+  },
+  "sshServers.fields.noJumpHost": {
+    "en": "Direct connection",
+    "zh-CN": "直连"
+  },
+  "sshServers.fields.unboundCredential": {
+    "en": "None (bind later)",
+    "zh-CN": "暂不绑定"
+  },
+  "sshServers.fields.note": {
+    "en": "Purpose note",
+    "zh-CN": "备注"
+  },
+  "sshServers.fields.notePlaceholder": {
+    "en": "e.g. nginx + node, deploys from CI",
+    "zh-CN": "例如：Nginx 反向代理"
+  },
+  "sshServers.validation.invalidHost": {
+    "en": "Enter a valid hostname or IP address (no spaces, slashes, or leading “-”).",
+    "zh-CN": "请输入有效的主机名或 IP 地址（不能包含空格、斜杠或以“-”开头）。"
+  },
+  "sshServers.validation.invalidUsername": {
+    "en": "Enter a valid SSH username (no spaces, “@”, or leading “-”).",
+    "zh-CN": "请输入有效的 SSH 用户名（不能包含空格、“@”或以“-”开头）。"
+  },
+  "sshServers.validation.invalidPort": {
+    "en": "Port must be a whole number between 1 and 65535.",
+    "zh-CN": "端口必须为 1 到 65535 之间的整数。"
+  },
+  "sshServers.dialog.discovering": {
+    "en": "Reading ~/.ssh/config…",
+    "zh-CN": "正在读取 ~/.ssh/config…"
+  },
+  "sshServers.dialog.discoverEmpty": {
+    "en": "No hosts found in ~/.ssh/config. Switch to Enter manually or Paste a list to add servers.",
+    "zh-CN": "未在 ~/.ssh/config 中发现可用主机，请切换到手动填写或粘贴列表。"
+  },
+  "sshServers.dialog.alreadyAdded": {
+    "en": "Already added",
+    "zh-CN": "已添加"
+  },
+  "sshServers.dialog.csvHelp": {
+    "en": "One server per line: alias, user@host:port, group, tier (standard|production) — or just user@host:port",
+    "zh-CN": "每行一台：别名, user@host:port, 分组, 分级（standard|production），或直接写 user@host:port"
+  },
+  "sshServers.dialog.csvBindCredential": {
+    "en": "Bind shared credential to imported rows",
+    "zh-CN": "为导入的服务器统一绑定凭据"
+  },
+  "sshServers.fingerprint.title": {
+    "en": "Verify SSH host fingerprints",
+    "zh-CN": "校验 SSH 主机指纹"
+  },
+  "sshServers.fingerprint.description": {
+    "en": "Kettu pins each server’s host public key locally so agents cannot connect to unknown or spoofed hosts.",
+    "zh-CN": "Kettu 会将服务器公钥指纹固定在本机，阻止智能体连接到未知或被劫持的主机。"
+  },
+  "sshServers.fingerprint.mismatchHint": {
+    "en": "Changed keys are never selected automatically. Only replace if you intentionally reinstalled or rotated the host.",
+    "zh-CN": "变更指纹不会默认勾选。请务必确认是否为主动重装系统或轮换密钥后再手动替换。"
+  },
+  "providers.list.colStatus": {
+    "en": "Status",
+    "zh-CN": "状态"
+  },
+  "providers.list.colModels": {
+    "en": "Models",
+    "zh-CN": "模型"
+  },
+  "providers.list.statusAuthError": {
+    "en": "Invalid key",
+    "zh-CN": "key 异常"
+  },
+  "providers.list.statusLocalDown": {
+    "en": "Not running",
+    "zh-CN": "未运行"
+  },
+  "providers.list.statusUnreachable": {
+    "en": "Unreachable",
+    "zh-CN": "不可达"
+  },
+  "providers.list.statusError": {
+    "en": "Error",
+    "zh-CN": "异常"
+  },
+  "providers.list.statusUntested": {
+    "en": "Not tested",
+    "zh-CN": "未测试"
+  },
+  "providers.list.actionRetry": {
+    "en": "Retry",
+    "zh-CN": "重试"
+  },
+  "providers.catalog.emptyCommonHint": {
+    "en": "Pick a provider to add, or enter a custom address:",
+    "zh-CN": "选一个常用的直接添加，或填写自定义地址："
+  },
+  "providers.add.catalogDesc": {
+    "en": "Official providers, coding plans, cloud platforms, and local servers.",
+    "zh-CN": "厂商官方平台、编程套餐、云平台和本机服务。"
+  },
+  "providers.add.localKeyOptionalHint": {
+    "en": "Optional — fill in only if your local proxy or server requires a token",
+    "zh-CN": "可选 — 只有本机反代校验令牌时才需要填"
+  },
+  "providers.add.nextFromSettings": {
+    "en": "After adding, turn it on inside any agent’s settings page to show its models in the menu.",
+    "zh-CN": "添加后，在智能体设置页打开就能在模型菜单里选用。"
+  },
+  "sync.free.relaySyncName": {
+    "en": "Live encrypted sync over relay while online",
+    "zh-CN": "在线电脑间经中继实时同步"
+  },
+  "sync.free.relaySyncDesc": {
+    "en": "Sync config changes end-to-end over the relay whenever two paired computers are online at the same time.",
+    "zh-CN": "当你的两台已配对电脑同时在线时，经中继端到端加密同步配置变更。"
+  },
+  "roles.actions.deleteAria": {
+    "en": "Delete role {{title}}",
+    "zh-CN": "删除角色 {{title}}"
+  },
+  "advanced.removeSessions.confirm_one": {
+    "zh-CN": "移除 {{count}} 个会话"
+  },
+  "agents.commandsAndRoles.commandsCount_one": {
+    "zh-CN": "{{count}} 条命令"
+  }
+}

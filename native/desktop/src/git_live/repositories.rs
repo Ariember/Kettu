@@ -1,9 +1,13 @@
-//! Multi-repository discovery and strictly read-only sub-repository inspection
-//! state for the live Git pane. Root workspace status stays isolated in `State::status`.
+//! Multi-repository discovery and full read/write sub-repository state for the
+//! live Git pane. Root workspace status stays isolated in `State::status`.
 
-use super::{Commit, Details, Diff, File, Upstream};
+use super::{
+    Branches, Change, Commit, Details, Diff, File, GitHubRepoRef, GraphState, MergeState, Page,
+    PullRequestView, PushTarget, RemoteInfo, Stashes, Upstream,
+};
 use gpui::{ListAlignment, ListState, px};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +37,8 @@ pub(crate) struct RepoEntry {
     pub unborn: bool,
     #[serde(default)]
     pub failed: bool,
+    #[serde(default)]
+    pub github: Option<GitHubRepoRef>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -57,6 +63,36 @@ impl RepositoriesList {
     }
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeepScanProgress {
+    pub scan_id: String,
+    pub scanned_dirs: usize,
+    pub max_dirs: usize,
+    pub found_count: usize,
+    pub current_depth: usize,
+    pub max_depth: usize,
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeepScanResult {
+    pub scanned_dirs: usize,
+    pub found_count: usize,
+    pub added_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub repositories: Option<RepositoriesList>,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SubRepo {
@@ -64,16 +100,129 @@ pub(crate) struct SubRepo {
     #[serde(default)]
     pub location: Option<String>,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
     pub oid: Option<String>,
     pub detached: bool,
     pub upstream: Option<Upstream>,
+    #[serde(default)]
+    pub base: Option<Upstream>,
+    #[serde(default)]
+    pub remote: Option<RemoteInfo>,
+    #[serde(default)]
+    pub push: Option<PushTarget>,
+    #[serde(default)]
+    pub last_fetched_at: Option<u64>,
     pub operation: Option<String>,
     pub conflicts: usize,
+    #[serde(default)]
+    pub tracked: usize,
+    #[serde(default)]
+    pub untracked: usize,
     pub insertions: usize,
     pub deletions: usize,
     pub files: Vec<File>,
     pub omitted: usize,
     pub commits: Vec<Commit>,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+impl SubRepo {
+    pub fn blocked(&self) -> bool {
+        self.operation.is_some() || self.conflicts != 0
+    }
+
+    pub fn selectable(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .filter(|f| f.status != Change::Conflicted)
+            .map(|f| f.path.as_str())
+    }
+
+    pub fn fetch_remote(&self) -> Option<String> {
+        if let Some(remote) = &self.remote
+            && !remote.name.is_empty()
+        {
+            return Some(remote.name.clone());
+        }
+        if let Some(PushTarget::Remote { remote, .. }) = &self.push
+            && !remote.is_empty()
+        {
+            return Some(remote.clone());
+        }
+        if let Some(upstream) = &self.upstream
+            && let Some((name, _)) = upstream.name.split_once('/')
+            && !name.is_empty()
+        {
+            return Some(name.to_owned());
+        }
+        None
+    }
+
+    pub fn can_pull(&self) -> Option<(&str, usize)> {
+        if self.blocked() || self.detached || self.branch.is_none() || self.oid.is_none() {
+            return None;
+        }
+        let upstream = self.upstream.as_ref()?;
+        if upstream.ahead > 0 && upstream.behind > 0 {
+            return None;
+        }
+        Some((upstream.name.as_str(), upstream.behind))
+    }
+
+    pub fn can_push(&self) -> Option<(&str, &str, bool)> {
+        if self.blocked() || self.detached || self.branch.is_none() || self.oid.is_none() {
+            return None;
+        }
+        let PushTarget::Remote {
+            remote,
+            branch,
+            set_upstream,
+            allowed,
+        } = self.push.as_ref()?
+        else {
+            return None;
+        };
+        if !*allowed {
+            return None;
+        }
+        if let Some(upstream) = &self.upstream
+            && upstream.name == format!("{remote}/{branch}")
+            && upstream.behind > 0
+        {
+            return None;
+        }
+        Some((remote.as_str(), branch.as_str(), *set_upstream))
+    }
+
+    pub fn pushes_to_default(&self, branch: &str) -> bool {
+        self.default_branch.as_deref() == Some(branch)
+    }
+
+    pub fn tracked_and_untracked(&self) -> (usize, usize) {
+        if self.tracked > 0 || self.untracked > 0 {
+            return (self.tracked, self.untracked);
+        }
+        let tracked = self
+            .files
+            .iter()
+            .filter(|f| f.status != Change::Untracked && f.status != Change::Conflicted)
+            .count();
+        let untracked = self
+            .files
+            .iter()
+            .filter(|f| f.status == Change::Untracked)
+            .count();
+        (tracked, untracked)
+    }
+
+    pub fn has_stashable_changes(&self, include_untracked: bool) -> bool {
+        if self.blocked() || self.oid.is_none() {
+            return false;
+        }
+        let (tracked, untracked) = self.tracked_and_untracked();
+        tracked > 0 || (include_untracked && untracked > 0)
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,28 +233,29 @@ pub(crate) enum SubRepoSnapshot {
     Repo(Box<SubRepo>),
 }
 
-#[derive(Default, Debug, PartialEq, Eq, Clone)]
-pub(crate) enum SubRepoPage {
-    #[default]
-    Changes,
-    Commits,
-    Commit {
-        oid: String,
-    },
-}
-
+#[allow(dead_code)] // Exposed for UI pane wiring.
 pub(crate) struct SubRepoState {
     pub handle: String,
     pub name: String,
     pub location: Option<String>,
     pub status: Option<SubRepoSnapshot>,
-    pub page: SubRepoPage,
+    pub view_page: Page,
+    pub branches: Option<Branches>,
+    pub graph: Option<GraphState>,
+    pub stashes: Option<Stashes>,
+    pub pr: Option<PullRequestView>,
+    pub merge: MergeState,
     pub details: Option<Details>,
     pub expanded: Option<usize>,
+    pub reopen: Option<String>,
     pub diff: Option<Diff>,
+    pub diff_encoding: Option<super::DiffEncoding>,
     pub list: Option<ListState>,
+    pub selected: BTreeSet<String>,
+    pub selection_initialized: bool,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 impl SubRepoState {
     pub fn new(handle: String, name: String, location: Option<String>) -> Self {
         Self {
@@ -113,11 +263,20 @@ impl SubRepoState {
             name,
             location,
             status: None,
-            page: SubRepoPage::Changes,
+            view_page: Page::Changes,
+            branches: None,
+            graph: None,
+            stashes: None,
+            pr: None,
+            merge: MergeState::default(),
             details: None,
             expanded: None,
+            reopen: None,
             diff: None,
+            diff_encoding: None,
             list: None,
+            selected: BTreeSet::new(),
+            selection_initialized: false,
         }
     }
 
@@ -129,12 +288,43 @@ impl SubRepoState {
     }
 
     pub fn files(&self) -> &[File] {
-        match self.page {
-            SubRepoPage::Commit { .. } => self.details.as_ref().map(|d| d.files.as_slice()),
-            SubRepoPage::Changes => self.repo().map(|r| r.files.as_slice()),
-            SubRepoPage::Commits => None,
+        match &self.view_page {
+            Page::Commit { .. } => self.details.as_ref().map(|d| d.files.as_slice()),
+            Page::Changes => self.repo().map(|r| r.files.as_slice()),
+            _ => None,
         }
         .unwrap_or_default()
+    }
+
+    pub fn sync_selection(&mut self) {
+        let Some(SubRepoSnapshot::Repo(repo)) = &self.status else {
+            return;
+        };
+        let prev_init = self.selection_initialized;
+        self.selected = repo
+            .selectable()
+            .filter(|p| !prev_init || self.selected.contains(*p))
+            .map(str::to_owned)
+            .collect();
+        self.selection_initialized = true;
+    }
+
+    pub fn select(&mut self, index: Option<usize>) {
+        let Some(SubRepoSnapshot::Repo(repo)) = &self.status else {
+            return;
+        };
+        if let Some(index) = index {
+            if let Some(file) = repo.files.get(index)
+                && file.status != Change::Conflicted
+                && !self.selected.remove(&file.path)
+            {
+                self.selected.insert(file.path.clone());
+            }
+        } else if self.selected.len() == repo.selectable().count() {
+            self.selected.clear();
+        } else {
+            self.selected = repo.selectable().map(str::to_owned).collect();
+        }
     }
 
     pub fn reset_list(&mut self) {
@@ -149,22 +339,36 @@ impl SubRepoState {
 
     pub fn refresh(&mut self) {
         self.status = None;
+        self.branches = None;
+        self.graph = None;
+        self.stashes = None;
+        self.pr = None;
+        self.merge = MergeState::default();
         self.details = None;
         self.expanded = None;
         self.diff = None;
-        if matches!(self.page, SubRepoPage::Commit { .. }) {
-            self.page = SubRepoPage::Commits;
+        self.diff_encoding = None;
+        if let Page::Commit { from_graph, .. } = self.view_page {
+            self.view_page = if from_graph {
+                Page::Graph
+            } else {
+                Page::Commits
+            };
         }
     }
 
-    pub fn navigate(&mut self, page: SubRepoPage) {
-        if self.page != page {
+    pub fn navigate_full(&mut self, page: Page) {
+        if self.view_page != page {
             self.list = None;
         }
-        self.page = page;
+        self.view_page = page;
         self.details = None;
         self.expanded = None;
         self.diff = None;
+        self.diff_encoding = None;
+        if let Some(graph) = &mut self.graph {
+            graph.loading_more = false;
+        }
         self.reset_list();
     }
 
@@ -175,6 +379,7 @@ impl SubRepoState {
         let previous = self.expanded;
         self.expanded = (previous != Some(index)).then_some(index);
         self.diff = None;
+        self.diff_encoding = None;
         if let Some(list) = &self.list {
             if let Some(old) = previous {
                 list.remeasure_items(old..old + 1);
@@ -265,7 +470,7 @@ mod tests {
         assert_eq!(sub.files().len(), 1);
         assert!(sub.toggle_diff(0));
         assert_eq!(sub.expanded, Some(0));
-        sub.navigate(SubRepoPage::Commits);
+        sub.navigate_full(Page::Commits);
         assert!(sub.expanded.is_none());
         assert!(sub.files().is_empty());
     }

@@ -1,572 +1,443 @@
-import { describe, expect, it } from 'vitest'
-import type { PullRequestExpectedTarget } from '@shared/agent-host'
-import type { GitStatus } from '@shared/git'
-import { HostError } from '../errors'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeKernel } from '../testing/native-watch'
-import { createValidators } from '../validate'
+import type { GitServiceApi } from './api'
 import type { Exec, ExecResult } from './exec'
-import { assertPullRequestTarget, parsePullRequestExpectedTarget } from './pull-request-target'
+import { viewCurrentMergeRequest } from './glab'
+import { parseGitlabRemote, resolvePushTarget } from './parse'
+import { mergeRequestLookup } from './pull-request-target'
 import { createGitService } from './service'
+import { emptyStatus } from './status'
 
-const OID_1 = '1'.repeat(40)
-const OID_2 = '2'.repeat(40)
-const OID_SHA256 = 'a'.repeat(64)
-const REPO = '/mock/repo'
-const GIT_DIR = '/mock/repo/.git'
-const PR_URL = 'https://github.com/KettuAI/Kettu/pull/9100'
+const ROOT = '/fake-pull-request-repo'
+const OID = 'a'.repeat(40)
 
-function ok(stdout = ''): ExecResult {
-  return { code: 0, stdout, stderr: '', failure: null, message: '' }
+interface FakePullRequest {
+  repository: string // owner/repo on github.com
+  number: number
+  headOwner: string
+  head: string
+  base?: string
+  state?: string
 }
 
-function fail(stderr = 'git failed'): ExecResult {
-  return { code: 1, stdout: '', stderr, failure: null, message: '' }
+function result(code: number, stdout: string, stderr = ''): ExecResult {
+  return { code, stdout, stderr, failure: null, message: stderr }
 }
 
-function makeStatus(overrides: Partial<GitStatus> = {}): GitStatus {
+function payload(pr: FakePullRequest): Record<string, unknown> {
   return {
-    projectPath: REPO,
-    repo: { root: REPO, gitDir: GIT_DIR },
-    head: { branch: 'feat/pr-guard', oid: OID_1, detached: false },
-    upstream: { name: 'origin/feat/pr-guard', ahead: 0, behind: 0 },
-    base: { name: 'origin/main', ahead: 1, behind: 0 },
-    changes: {
-      staged: 0,
-      unstaged: 0,
-      untracked: 0,
-      conflicted: 0,
-      insertions: 0,
-      deletions: 0,
-    },
-    operation: null,
-    commits: [],
-    remote: {
-      name: 'origin',
-      url: 'git@github.com:KettuAI/Kettu.git',
-      github: { owner: 'KettuAI', repo: 'Kettu' },
-      gitlab: null,
-    },
-    defaultBranch: 'main',
-    push: {
-      kind: 'remote',
-      remote: 'origin',
-      github: { owner: 'KettuAI', repo: 'Kettu' },
-      gitlab: null,
-      branch: 'feat/pr-guard',
-      setUpstream: false,
-    },
-    lastFetchedAt: null,
-    updatedAt: 1_700_000_000_000,
-    stale: false,
-    ...overrides,
+    number: pr.number,
+    title: `Pull request ${pr.number}`,
+    state: pr.state ?? 'OPEN',
+    isDraft: false,
+    isCrossRepository: pr.headOwner !== pr.repository.split('/')[0],
+    url: `https://github.com/${pr.repository}/pull/${pr.number}`,
+    headRefName: pr.head,
+    headRepositoryOwner: { login: pr.headOwner },
+    baseRefName: pr.base ?? 'main',
+    headRefOid: OID,
+    reviewDecision: null,
+    mergeStateStatus: 'CLEAN',
+    statusCheckRollup: [],
+    updatedAt: '2026-12-20T01:00:00Z',
+    author: null,
+    createdAt: '2026-12-20T01:00:00Z',
+    mergedAt: null,
+    closedAt: null,
+    additions: 1,
+    deletions: 0,
+    changedFiles: 1,
   }
 }
 
-function makeExpected(
-  overrides: Partial<PullRequestExpectedTarget> = {},
-): PullRequestExpectedTarget {
-  return {
-    headBranch: 'feat/pr-guard',
-    headOid: OID_1,
-    baseRepo: 'KettuAI/Kettu',
-    headRepo: 'KettuAI/Kettu',
-    headRef: 'feat/pr-guard',
-    ...overrides,
-  }
-}
-
-function createMockPullRequestHarness(options?: {
-  branch?: string
-  oid?: string
-  ahead?: number
-  behind?: number
-  unpublished?: boolean
-  operation?: boolean
-  config?: string
-  failRefreshAfterInitial?: boolean
+/** A repository with `config` and `branch` checked out, and a gh that knows `pullRequests`. */
+function fake(options: {
+  branch: string
+  config: Record<string, string>
+  upstream?: string
+  pullRequests?: FakePullRequest[]
+  create?: () => ExecResult
 }) {
-  const ghCalls: string[][] = []
-  const logs: Array<{ level: string; message: string }> = []
-  let branch = options?.branch ?? 'feat/pr-guard'
-  let headOid = options?.oid ?? OID_1
-  let ahead = options?.ahead ?? 0
-  let behind = options?.behind ?? 0
-  let unpublished = options?.unpublished ?? false
-  const operation = options?.operation ?? false
-  let config =
-    options?.config ??
-    [
-      'remote.origin.url\ngit@github.com:KettuAI/Kettu.git',
-      `branch.${branch}.remote\norigin`,
-      `branch.${branch}.merge\nrefs/heads/${branch}`,
-    ].join('\0') + '\0'
-  let statusCalls = 0
-  let failRefresh = false
+  const pullRequests = options.pullRequests ?? []
+  const calls: { args: readonly string[]; env?: NodeJS.ProcessEnv }[] = []
+  const hidden = { value: false }
+  const flag = (args: readonly string[], name: string): string | undefined =>
+    args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3)
 
-  const exec: Exec = async (file, args) => {
-    if (file === 'gh') {
-      ghCalls.push([...args])
-      if (args[0] === '--version') return ok('gh version 2.60.0 (2025-01-01)\n')
-      if (args[0] === 'auth' && args[1] === 'status') return ok('Logged in to github.com\n')
-      if (args[0] === 'pr' && args[1] === 'create') return ok(`${PR_URL}\n`)
-      if (args[0] === 'pr' && args[1] === 'view') {
-        return ok(
-          JSON.stringify({
-            url: PR_URL,
-            number: 9100,
-            title: 'Confirm PR target',
-            state: 'OPEN',
-            isDraft: false,
-            headRefName: branch,
-            baseRefName: 'main',
-            headRefOid: headOid,
-            isCrossRepository: false,
-            statusCheckRollup: [],
-            reviewDecision: null,
-            mergeable: 'MERGEABLE',
-            updatedAt: '2026-01-01T00:00:00Z',
-            author: { login: 'octocat' },
-            createdAt: '2026-01-01T00:00:00Z',
-            mergedAt: null,
-            closedAt: null,
-            additions: 1,
-            deletions: 0,
-            changedFiles: 1,
-          }),
-        )
-      }
-      return ok('')
+  const gh = (args: readonly string[], env?: NodeJS.ProcessEnv): ExecResult => {
+    if (args[0] === '--version') return result(0, 'gh version 2.107.0\n')
+    if (args[0] === 'auth') {
+      const hosts = { 'github.com': [{ active: true, state: 'success', login: 'me' }] }
+      return result(0, JSON.stringify({ hosts }))
     }
-
-    if (file !== 'git') return ok('')
-    const cmd = args[0]
-    if (cmd === '--version') return ok('git version 2.47.0\n')
-    if (cmd === 'rev-parse') {
-      if (args.includes('--show-toplevel')) {
-        if (failRefresh) return fail('simulated refresh failure')
-        return ok(`${REPO}\n${GIT_DIR}\n${GIT_DIR}\n`)
-      }
-      return ok(`${headOid}\n`)
+    calls.push({ args, env })
+    const repository = (flag(args, 'repo') ?? env?.GH_REPO)?.replace(/^github\.com\//, '')
+    const inRepository = pullRequests.filter(
+      (pr) => pr.repository.toLowerCase() === repository?.toLowerCase(),
+    )
+    if (args[1] === 'create') return options.create?.() ?? result(1, '', 'no create')
+    if (args[1] === 'list') return result(0, JSON.stringify(inRepository.map(payload)))
+    const last = args.at(-1)!
+    if (args.includes('--') || env?.GH_REPO) {
+      const selector = args.includes('--') ? last : options.branch
+      const found = inRepository.find((pr) => {
+        if (args.includes('--') && /^\d+$/.test(selector)) return pr.number === Number(selector)
+        const own = pr.headOwner.toLowerCase() === pr.repository.split('/')[0]!.toLowerCase()
+        return selector === (own ? pr.head : `${pr.headOwner}:${pr.head}`)
+      })
+      return found && !hidden.value
+        ? result(0, JSON.stringify(payload(found)))
+        : result(1, '', `no pull requests found for branch "${selector}"`)
     }
-    if (cmd === 'status') {
-      statusCalls += 1
-      if (options?.failRefreshAfterInitial && statusCalls > 1) {
-        return fail('simulated refresh failure')
-      }
-      if (failRefresh) return fail('simulated refresh failure')
-      const upstreamLines = unpublished
-        ? []
-        : [`# branch.upstream origin/${branch}`, `# branch.ab +${ahead} -${behind}`]
-      const unmerged = operation ? ['u UU N... 100644 100644 100644 100644 1 1 1 conflict.ts'] : []
-      return ok(
-        [`# branch.oid ${headOid}`, `# branch.head ${branch}`, ...upstreamLines, ...unmerged].join(
-          '\0',
-        ) + '\0',
-      )
-    }
-    if (cmd === 'config') return ok(config)
-    if (cmd === 'for-each-ref') {
-      return ok(
-        'refs/remotes/origin/HEAD\x00refs/remotes/origin/main\nrefs/remotes/origin/main\x00\n',
-      )
-    }
-    if (cmd === 'rev-list') {
-      if (args.includes('--left-right')) return ok('0\t1\n')
-      return ok(`${headOid}\n`)
-    }
-    if (cmd === 'log') return ok(`${headOid}\x00feat: guard PR target\x001700000000\n`)
-    return ok('')
+    const byUrl = pullRequests.find((pr) => args.includes(String(payload(pr).url)))
+    return byUrl
+      ? result(0, JSON.stringify(payload(byUrl)))
+      : result(1, '', 'no pull requests found')
   }
 
-  const service = createGitService(
-    {
-      env: {},
-      log(level, message) {
-        logs.push({ level, message })
-      },
-    },
-    {
-      exec,
-      nativeWatch: createFakeNativeKernel().kernel,
-    },
-  )
-
-  return {
-    service,
-    ghCalls,
-    logs,
-    setBranch(next: string) {
-      branch = next
-      config =
-        [
-          'remote.origin.url\ngit@github.com:KettuAI/Kettu.git',
-          `branch.${branch}.remote\norigin`,
-          `branch.${branch}.merge\nrefs/heads/${branch}`,
-        ].join('\0') + '\0'
-    },
-    setOid(next: string) {
-      headOid = next
-    },
-    setAhead(next: number) {
-      ahead = next
-    },
-    setBehind(next: number) {
-      behind = next
-    },
-    setUnpublished(next: boolean) {
-      unpublished = next
-    },
-    setConfig(next: string) {
-      config = next
-    },
-    setFailRefresh(next: boolean) {
-      failRefresh = next
-    },
+  const exec: Exec = async (file, args, opts) => {
+    if (file === 'gh') return gh(args, opts.env)
+    if (file !== 'git') return { ...result(1, ''), code: null, failure: 'not-found' }
+    if (args[0] === '--version') return result(0, 'git version 2.47.0\n')
+    if (args[0] === 'rev-parse') return result(0, `${ROOT}\n${ROOT}/.git\n${ROOT}/.git\n`)
+    if (args[0] === 'status') {
+      const upstream = options.upstream
+        ? [`# branch.upstream ${options.upstream}`, '# branch.ab +0 -0']
+        : []
+      return result(
+        0,
+        [`# branch.oid ${OID}`, `# branch.head ${options.branch}`, ...upstream, ''].join('\0'),
+      )
+    }
+    if (args[0] === 'config') {
+      const entries = Object.entries(options.config).map(([key, value]) => `${key}\n${value}\0`)
+      return result(0, entries.join(''))
+    }
+    if (args[0] === 'rev-list') return result(0, '0\t1\n')
+    return result(0, '')
   }
+  return { exec, calls, hidden, pullRequests }
 }
 
-describe('parsePullRequestExpectedTarget & RPC validation', () => {
-  const validateCreatePr = createValidators('linux')['git.createPullRequest']
-
-  it('keeps legacy git.createPullRequest params without expected intact', () => {
-    const parsed = validateCreatePr({
-      projectPath: REPO,
-      title: 'Add PR guard',
-      body: '',
-      base: 'main',
-      draft: false,
-    })
-    expect(parsed).toEqual({
-      projectPath: REPO,
-      title: 'Add PR guard',
-      body: '',
-      base: 'main',
-      draft: false,
-    })
-    expect('expected' in parsed).toBe(false)
+describe('the repository pull requests are looked for and created in', () => {
+  const services: GitServiceApi[] = []
+  afterEach(async () => {
+    await Promise.all(services.splice(0).map((service) => service.dispose()))
   })
 
-  it('validates expected target fields and normalizes full OIDs to lowercase', () => {
-    const parsed = validateCreatePr({
-      projectPath: REPO,
-      title: 'Add PR guard',
-      body: 'Details',
-      base: 'main',
-      draft: true,
-      expected: makeExpected({ headOid: 'A'.repeat(40) }),
-    })
-    expect(parsed.expected).toEqual(makeExpected({ headOid: 'a'.repeat(40) }))
-    expect(
-      parsePullRequestExpectedTarget(makeExpected({ headOid: OID_SHA256.toUpperCase() })).headOid,
-    ).toBe(OID_SHA256)
-  })
-
-  it('rejects malformed expected targets with invalid_params without echoing input', () => {
-    const secret = 'canary-branch-secret-9981'
-    const badInputs: unknown[] = [
-      null,
-      'invalid',
-      [],
-      { ...makeExpected(), extra: secret },
-      makeExpected({ headBranch: `-${secret}` }),
-      makeExpected({ headBranch: `bad ${secret}` }),
-      makeExpected({ headOid: '1234567' }),
-      makeExpected({ baseRepo: `${secret}` }),
-      makeExpected({ headRepo: `a/b/${secret}` }),
-      makeExpected({ headRef: `--${secret}` }),
-    ]
-
-    for (const bad of badInputs) {
-      let caught: unknown
-      try {
-        validateCreatePr({
-          projectPath: REPO,
-          title: 'Add PR guard',
-          body: '',
-          base: 'main',
-          draft: false,
-          expected: bad,
-        })
-      } catch (error) {
-        caught = error
-      }
-      expect(caught).toBeInstanceOf(HostError)
-      const err = caught as HostError
-      expect(err.code).toBe('invalid_params')
-      expect(err.message).not.toContain(secret)
-      expect(err.message).not.toContain(';')
-    }
-  })
-})
-
-describe('assertPullRequestTarget', () => {
-  it('accepts matching same-repo and fork targets', () => {
-    const same = assertPullRequestTarget(makeStatus(), makeExpected())
-    expect(same.base).toEqual({ owner: 'KettuAI', repo: 'Kettu' })
-    expect(same.to.branch).toBe('feat/pr-guard')
-
-    const forkStatus = makeStatus({
-      upstream: { name: 'fork/feat-fork', ahead: 0, behind: 0 },
-      push: {
-        kind: 'remote',
-        remote: 'fork',
-        github: { owner: 'UserFork', repo: 'Kettu' },
-        gitlab: null,
-        branch: 'feat-fork',
-        setUpstream: false,
-      },
-    })
-    const fork = assertPullRequestTarget(
-      forkStatus,
-      makeExpected({
-        headRepo: 'userfork/kettu',
-        baseRepo: 'kettuai/kettu',
-        headRef: 'feat-fork',
-        headOid: OID_1.toUpperCase(),
-      }),
+  const start = (exec: Exec): GitServiceApi => {
+    const service = createGitService(
+      { env: {}, log: () => {} },
+      { exec, nativeWatch: createFakeNativeKernel().kernel },
     )
-    expect(fork.to.github).toEqual({ owner: 'UserFork', repo: 'Kettu' })
-  })
+    services.push(service)
+    return service
+  }
 
-  it('rejects stale status, active git operations, and detached or unborn HEAD', () => {
-    for (const status of [
-      makeStatus({ stale: true }),
-      makeStatus({ operation: { kind: 'rebase', step: [1, 2] } }),
-      makeStatus({ head: { branch: null, oid: OID_1, detached: true } }),
-      makeStatus({ head: { branch: 'feat/pr-guard', oid: null, detached: false } }),
-    ]) {
-      expect(() => assertPullRequestTarget(status, makeExpected())).toThrowError(HostError)
-      try {
-        assertPullRequestTarget(status, makeExpected())
-      } catch (error) {
-        expect((error as HostError).code).toBe('conflict')
-        expect((error as HostError).message).not.toContain(';')
-      }
+  const mine = 'https://github.com/me/app.git'
+  const upstream = 'https://github.com/acme/app.git'
+  const tracks = (branch: string, remote: string, name = branch): Record<string, string> => ({
+    [`branch.${branch}.remote`]: remote,
+    [`branch.${branch}.merge`]: `refs/heads/${name}`,
+  })
+  const own: FakePullRequest = { repository: 'me/app', number: 39, headOwner: 'me', head: 'work' }
+  const toUpstream: FakePullRequest = { ...own, repository: 'acme/app', number: 7 }
+  const sameName: FakePullRequest = { ...toUpstream, number: 8, headOwner: 'acme' }
+
+  const cases: {
+    name: string
+    branch?: string
+    config: Record<string, string>
+    upstream?: string
+    pullRequests: FakePullRequest[]
+    expected: string | null
+  }[] = [
+    {
+      name: 'only origin',
+      config: { 'remote.origin.url': mine, ...tracks('work', 'origin') },
+      upstream: 'origin/work',
+      pullRequests: [own],
+      expected: 'me/app/pull/39',
+    },
+    {
+      name: 'origin is the upstream and the branch is pushed to a remote of its own',
+      config: {
+        'remote.origin.url': upstream,
+        'remote.mine.url': mine,
+        ...tracks('work', 'mine'),
+      },
+      upstream: 'mine/work',
+      pullRequests: [own],
+      expected: 'me/app/pull/39',
+    },
+    {
+      name: 'both repositories have a pull request from a branch of this name',
+      config: {
+        'remote.origin.url': upstream,
+        'remote.mine.url': mine,
+        ...tracks('work', 'mine'),
+      },
+      upstream: 'mine/work',
+      pullRequests: [sameName, toUpstream, own],
+      expected: 'me/app/pull/39',
+    },
+    {
+      name: 'a fork whose pull request goes upstream',
+      config: {
+        'remote.origin.url': mine,
+        'remote.upstream.url': upstream,
+        'remote.upstream.gh-resolved': 'base',
+        ...tracks('work', 'origin'),
+      },
+      upstream: 'origin/work',
+      pullRequests: [sameName, toUpstream],
+      expected: 'acme/app/pull/7',
+    },
+    {
+      name: 'a branch that tracks upstream and is pushed to the fork',
+      config: {
+        'remote.origin.url': upstream,
+        'remote.fork.url': mine,
+        'remote.pushdefault': 'fork',
+        ...tracks('work', 'origin'),
+      },
+      upstream: 'origin/work',
+      pullRequests: [sameName, toUpstream],
+      expected: 'acme/app/pull/7',
+    },
+    {
+      name: 'someone else upstream has a branch of the same name',
+      config: {
+        'remote.origin.url': mine,
+        'remote.upstream.url': upstream,
+        ...tracks('work', 'origin'),
+      },
+      upstream: 'origin/work',
+      pullRequests: [sameName],
+      expected: null,
+    },
+    {
+      name: 'a branch without an upstream',
+      config: { 'remote.origin.url': mine },
+      pullRequests: [own],
+      expected: 'me/app/pull/39',
+    },
+    {
+      name: 'SSH and HTTPS addresses of one repository in different case',
+      config: {
+        'remote.origin.url': 'https://github.com/Me/App.git',
+        'remote.push.url': 'git@github.com:me/app.git',
+        'remote.pushdefault': 'push',
+        ...tracks('work', 'origin'),
+      },
+      upstream: 'origin/work',
+      pullRequests: [own],
+      expected: 'me/app/pull/39',
+    },
+    {
+      name: 'an SSH fork beside an HTTPS upstream',
+      config: {
+        'remote.origin.url': 'ssh://git@github.com/me/app.git',
+        'remote.upstream.url': upstream,
+        ...tracks('work', 'origin'),
+      },
+      upstream: 'origin/work',
+      pullRequests: [toUpstream],
+      expected: 'acme/app/pull/7',
+    },
+    {
+      name: 'a GitHub Enterprise remote beside one on github.com',
+      config: {
+        'remote.origin.url': 'https://github.acme-corp.com/acme/app.git',
+        'remote.mine.url': mine,
+        ...tracks('work', 'mine'),
+      },
+      upstream: 'mine/work',
+      pullRequests: [toUpstream, own],
+      expected: 'me/app/pull/39',
+    },
+    {
+      name: 'a branch named after an issue number',
+      branch: '39',
+      config: { 'remote.origin.url': mine, ...tracks('39', 'origin') },
+      upstream: 'origin/39',
+      pullRequests: [own, { ...own, number: 41, head: '39' }],
+      expected: 'me/app/pull/41',
+    },
+    {
+      name: 'a pull request checked out by its own ref',
+      branch: 'their-work',
+      config: {
+        'remote.origin.url': mine,
+        'branch.their-work.remote': 'origin',
+        'branch.their-work.merge': 'refs/pull/12/head',
+      },
+      pullRequests: [{ ...own, number: 12, headOwner: 'someone', head: 'their-work' }],
+      expected: 'me/app/pull/12',
+    },
+  ]
+
+  it.each(cases)('finds the pull request: $name', async (scenario) => {
+    const { exec, calls } = fake({ branch: 'work', ...scenario })
+    const found = await start(exec).currentPullRequest(ROOT)
+    expect(found?.url ?? null).toBe(scenario.expected && `https://github.com/${scenario.expected}`)
+    expect(calls.length).toBeGreaterThan(0)
+    for (const { args, env } of calls) {
+      expect(args.find((arg) => arg.startsWith('--repo='))?.slice(7) ?? env?.GH_REPO).toMatch(
+        /^github\.com\/(?:me|acme)\/app$/i,
+      )
     }
   })
 
-  it('rejects non-GitHub remotes with existing git.notOnGithub error', () => {
-    const gitlabStatus = makeStatus({
-      remote: {
-        name: 'origin',
-        url: 'git@gitlab.com:KettuAI/Kettu.git',
-        github: null,
-        gitlab: {
-          host: 'gitlab.com',
-          webOrigin: 'https://gitlab.com',
-          glabHost: 'gitlab.com',
-          namespace: 'KettuAI',
-          repo: 'Kettu',
-          projectPath: 'KettuAI/Kettu',
-        },
+  it('never asks github.com about a repository that is only on GitHub Enterprise', async () => {
+    const { exec, calls } = fake({
+      branch: 'work',
+      config: {
+        'remote.origin.url': 'git@github.acme-corp.com:acme/app.git',
+        ...tracks('work', 'origin'),
       },
-      push: {
-        kind: 'remote',
-        remote: 'origin',
-        github: null,
-        gitlab: {
-          host: 'gitlab.com',
-          webOrigin: 'https://gitlab.com',
-          glabHost: 'gitlab.com',
-          namespace: 'KettuAI',
-          repo: 'Kettu',
-          projectPath: 'KettuAI/Kettu',
-        },
-        branch: 'feat/pr-guard',
-        setUpstream: false,
+      upstream: 'origin/work',
+      pullRequests: [sameName],
+    })
+    expect(await start(exec).currentPullRequest(ROOT)).toBeNull()
+    expect(calls).toEqual([])
+  })
+
+  it('matches branches with the push repository first and only own branches upstream', async () => {
+    const { exec } = fake({
+      branch: 'work',
+      config: {
+        'remote.origin.url': mine,
+        'remote.upstream.url': upstream,
+        ...tracks('work', 'origin'),
+      },
+      upstream: 'origin/work',
+      pullRequests: [
+        own,
+        toUpstream,
+        { ...toUpstream, number: 9, head: 'other' },
+        { ...sameName, number: 10, head: 'theirs' },
+      ],
+    })
+    const service = start(exec)
+    await service.currentPullRequest(ROOT)
+    const numbers = [...service.branchPullRequests(ROOT)].map(([name, pr]) => [name, pr.number])
+    expect(numbers).toEqual([
+      ['work', 39],
+      ['other', 9],
+    ])
+  })
+
+  const draft = { title: 'Work', body: '', base: 'main', draft: false }
+  const twoRemotes = {
+    branch: 'work',
+    config: { 'remote.origin.url': upstream, 'remote.mine.url': mine, ...tracks('work', 'mine') },
+    upstream: 'mine/work',
+  }
+
+  it('creates in the repository it looks in, and keeps the result when a poll misses it', async () => {
+    const pullRequests: FakePullRequest[] = []
+    const { exec, calls, hidden } = fake({
+      ...twoRemotes,
+      pullRequests,
+      create: () => {
+        pullRequests.push(own)
+        return result(0, 'https://github.com/me/app/pull/39\n')
       },
     })
-    expect(() => assertPullRequestTarget(gitlabStatus, makeExpected())).toThrow(
-      'Push the branch to a GitHub remote first',
+    const service = start(exec)
+    expect(await service.currentPullRequest(ROOT)).toBeNull()
+    hidden.value = true
+    const created = await service.createPullRequest(ROOT, draft)
+    expect(created).toMatchObject({ number: 39 })
+    expect(created.existing).toBeUndefined()
+    const create = calls.find(({ args }) => args[1] === 'create')!
+    expect(create.args).toContain('--repo=github.com/me/app')
+    expect(create.args).toContain('--head=work')
+
+    service.retain(ROOT, 'test')
+    const views = (): number => calls.filter(({ args }) => args.includes('--')).length
+    const before = views()
+    await service.reloadTools()
+    await vi.waitFor(() => expect(views()).toBeGreaterThan(before))
+    // Asked after the poll's own answer has been applied.
+    await vi.waitFor(() =>
+      expect(calls.at(-1)!.args).toContain('https://github.com/me/app/pull/39'),
     )
+    expect(await service.currentPullRequest(ROOT)).toMatchObject({ number: 39 })
   })
 
-  it('rejects unpublished or unsynced upstream states', () => {
-    const cases: GitStatus[] = [
-      makeStatus({
-        upstream: null,
-        push: {
-          kind: 'remote',
-          remote: 'origin',
-          github: { owner: 'KettuAI', repo: 'Kettu' },
-          gitlab: null,
-          branch: 'feat/pr-guard',
-          setUpstream: true,
-        },
-      }),
-      makeStatus({ upstream: null }),
-      makeStatus({ upstream: { name: 'origin/main', ahead: 0, behind: 0 } }),
-      makeStatus({ upstream: { name: 'origin/feat/pr-guard', ahead: 1, behind: 0 } }),
-      makeStatus({ upstream: { name: 'origin/feat/pr-guard', ahead: 0, behind: 2 } }),
-      makeStatus({ upstream: { name: 'origin/feat/pr-guard', ahead: 1, behind: 1 } }),
-    ]
-    for (const status of cases) {
-      let caught: unknown
-      try {
-        assertPullRequestTarget(status, makeExpected())
-      } catch (error) {
-        caught = error
-      }
-      expect(caught).toBeInstanceOf(HostError)
-      expect((caught as HostError).code).toBe('conflict')
-    }
-  })
-
-  it('rejects drift on every expected field without echoing expected values', () => {
-    const driftCases: PullRequestExpectedTarget[] = [
-      makeExpected({ headBranch: 'feat/other-canary' }),
-      makeExpected({ headOid: OID_2 }),
-      makeExpected({ baseRepo: 'OtherOrg/CanaryRepo' }),
-      makeExpected({ headRepo: 'OtherFork/CanaryFork' }),
-      makeExpected({ headRef: 'remote/other-canary' }),
-    ]
-    for (const expected of driftCases) {
-      let caught: unknown
-      try {
-        assertPullRequestTarget(makeStatus(), expected)
-      } catch (error) {
-        caught = error
-      }
-      expect(caught).toBeInstanceOf(HostError)
-      const err = caught as HostError
-      expect(err.code).toBe('conflict')
-      expect(err.message).not.toContain(';')
-      for (const value of Object.values(expected)) {
-        expect(err.message).not.toContain(value)
-      }
-    }
-  })
-})
-
-describe('createGitService.createPullRequest with mocked exec', () => {
-  it('creates PR when refreshed status matches expected and never passes expected to gh', async () => {
-    const harness = createMockPullRequestHarness()
-    try {
-      const pr = await harness.service.createPullRequest(REPO, {
-        title: 'Confirm PR target',
-        body: 'Checked before create',
-        base: 'main',
-        draft: false,
-        expected: makeExpected(),
-      })
-      expect(pr.url).toBe(PR_URL)
-      const createCall = harness.ghCalls.find((args) => args[0] === 'pr' && args[1] === 'create')
-      expect(createCall).toEqual([
-        'pr',
-        'create',
-        '--repo=KettuAI/Kettu',
-        '--head=feat/pr-guard',
-        '--base=main',
-        '--title=Confirm PR target',
-        '--body=Checked before create',
-      ])
-      expect(JSON.stringify(harness.ghCalls)).not.toContain(OID_1)
-      expect(JSON.stringify(harness.logs)).not.toContain(OID_1)
-    } finally {
-      harness.service.dispose()
-    }
-  })
-
-  it('rejects drifted, stale, or unsynced targets before calling gh', async () => {
-    const harness = createMockPullRequestHarness()
-    try {
-      await harness.service.status(REPO)
-
-      // Commit drift after user opened confirmation dialog.
-      harness.setOid(OID_2)
-      await expect(
-        harness.service.createPullRequest(REPO, {
-          title: 'Confirm PR target',
-          body: '',
-          base: 'main',
-          draft: false,
-          expected: makeExpected({ headOid: OID_1 }),
-        }),
-      ).rejects.toMatchObject({ code: 'conflict' })
-      expect(harness.ghCalls).toHaveLength(0)
-
-      // Unpushed commit on matching OID still rejects before gh.
-      harness.setOid(OID_1)
-      harness.setAhead(1)
-      await expect(
-        harness.service.createPullRequest(REPO, {
-          title: 'Confirm PR target',
-          body: '',
-          base: 'main',
-          draft: false,
-          expected: makeExpected({ headOid: OID_1 }),
-        }),
-      ).rejects.toMatchObject({ code: 'conflict' })
-      expect(harness.ghCalls).toHaveLength(0)
-
-      // Refresh failure produces stale status and rejects before gh.
-      harness.setAhead(0)
-      harness.setFailRefresh(true)
-      await expect(
-        harness.service.createPullRequest(REPO, {
-          title: 'Confirm PR target',
-          body: '',
-          base: 'main',
-          draft: false,
-          expected: makeExpected({ headOid: OID_1 }),
-        }),
-      ).rejects.toMatchObject({ code: 'conflict' })
-      expect(harness.ghCalls).toHaveLength(0)
-    } finally {
-      harness.service.dispose()
-    }
-  })
-
-  it('rejects non-GitHub remotes without calling gh', async () => {
-    const harness = createMockPullRequestHarness({
-      config:
-        [
-          'remote.origin.url\ngit@gitlab.com:KettuAI/Kettu.git',
-          'branch.feat/pr-guard.remote\norigin',
-          'branch.feat/pr-guard.merge\nrefs/heads/feat/pr-guard',
-        ].join('\0') + '\0',
+  it.each([
+    [
+      'with its link',
+      'a pull request for branch "work" into branch "main" already exists:\nhttps://github.com/me/app/pull/39',
+    ],
+    ['in words of another language', 'Fehler: Pull-Request existiert schon'],
+  ])('takes the open pull request gh refuses to repeat, %s', async (_name, stderr) => {
+    const pullRequests: FakePullRequest[] = []
+    const { exec } = fake({
+      ...twoRemotes,
+      pullRequests,
+      create: () => {
+        pullRequests.push(own)
+        return result(1, '', stderr)
+      },
     })
-    try {
-      await expect(
-        harness.service.createPullRequest(REPO, {
-          title: 'Confirm PR target',
-          body: '',
-          base: 'main',
-          draft: false,
-          expected: makeExpected(),
-        }),
-      ).rejects.toThrow('Push the branch to a GitHub remote first')
-      expect(harness.ghCalls).toHaveLength(0)
-    } finally {
-      harness.service.dispose()
-    }
+    const service = start(exec)
+    expect(await service.currentPullRequest(ROOT)).toBeNull()
+    const found = await service.createPullRequest(ROOT, draft)
+    expect(found).toMatchObject({ number: 39, existing: true })
+    expect(await service.currentPullRequest(ROOT)).toMatchObject({ number: 39 })
   })
 
-  it('preserves legacy behavior when expected is omitted, including exact case-sensitive sameRepo', async () => {
-    const harness = createMockPullRequestHarness({
-      ahead: 2,
-      config:
-        [
-          'remote.origin.url\ngit@github.com:KettuAI/Kettu.git',
-          'remote.fork.url\ngit@github.com:kettuai/Kettu.git',
-          'branch.feat/pr-guard.remote\norigin',
-          'branch.feat/pr-guard.merge\nrefs/heads/feat/pr-guard',
-          'branch.feat/pr-guard.pushremote\nfork',
-        ].join('\0') + '\0',
+  it('reports any other failure with all of its output', async () => {
+    const output = 'pull request create failed: No commits between main and work\nmore detail'
+    const { exec } = fake({
+      ...twoRemotes,
+      // Open into another base, so it is not what stands in the way.
+      pullRequests: [{ ...own, base: 'release' }],
+      create: () => result(1, '', output),
     })
-    try {
-      const pr = await harness.service.createPullRequest(REPO, {
-        title: 'Legacy PR call',
-        body: '',
-        base: 'main',
-        draft: false,
-      })
-      expect(pr.url).toBe(PR_URL)
-      const createCall = harness.ghCalls.find((args) => args[0] === 'pr' && args[1] === 'create')
-      // Legacy exact comparison treats KettuAI/Kettu vs kettuai/Kettu as distinct owner strings.
-      expect(createCall).toContain('--head=kettuai:feat/pr-guard')
-    } finally {
-      harness.service.dispose()
-    }
+    await expect(start(exec).createPullRequest(ROOT, draft)).rejects.toThrow(output)
+  })
+
+  it("looks for a fork's merge request by the branch it is pushed as", async () => {
+    const entries: [string, string][] = [
+      ['remote.origin.url', 'https://gitlab.com/acme/app.git'],
+      ['remote.fork.url', 'git@gitlab.com:me/app.git'],
+      ['remote.pushdefault', 'fork'],
+      ['branch.work.remote', 'origin'],
+      ['branch.work.merge', 'refs/heads/main'],
+    ]
+    const project = parseGitlabRemote(entries[0]![1])!
+    const lookup = mergeRequestLookup(
+      {
+        ...emptyStatus(ROOT, 0),
+        head: { branch: 'work', oid: OID, detached: false },
+        remote: { name: 'origin', url: entries[0]![1], github: null, gitlab: project },
+        push: resolvePushTarget(entries, 'work'),
+      },
+      entries,
+    )
+    expect(lookup).toEqual({ project, branch: 'work', crossProject: true })
+
+    const request = (iid: number, source: number): Record<string, unknown> => ({
+      iid,
+      title: `Merge request ${iid}`,
+      state: 'opened',
+      web_url: `https://gitlab.com/acme/app/-/merge_requests/${iid}`,
+      source_branch: 'work',
+      target_branch: 'main',
+      source_project_id: source,
+      target_project_id: 1,
+    })
+    const exec: Exec = async (_file, args) =>
+      args[1] === 'list'
+        ? result(0, JSON.stringify([request(9, 1), request(5, 2)]))
+        : result(1, '', 'unavailable')
+    const view = (crossProject: boolean) =>
+      viewCurrentMergeRequest(exec, ROOT, project, 'work', {}, crossProject)
+    expect(await view(true)).toMatchObject({ ok: true, value: { number: 5 } })
+    expect(await view(false)).toMatchObject({ ok: true, value: { number: 9 } })
   })
 })

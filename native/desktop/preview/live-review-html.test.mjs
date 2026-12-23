@@ -125,11 +125,11 @@ export function verifyLiveReviewHtml(
         anchor: HEX_A,
         digest: HEX_B,
         handle: 'NOT-HEX',
-        confirmed: true,
         result: { kind: 'dismiss' },
       }),
     { name: 'PreviewError', code: 'invalid_request' },
   )
+  // Obsolete secondary-confirmation `confirmed` field is rejected as unexpected_field.
   assert.throws(
     () =>
       parseHtmlReviewRequest({
@@ -137,10 +137,10 @@ export function verifyLiveReviewHtml(
         anchor: HEX_A,
         digest: HEX_B,
         handle: HEX_C,
-        confirmed: 'yes',
+        confirmed: true,
         result: { kind: 'dismiss' },
       }),
-    { name: 'PreviewError', code: 'invalid_request' },
+    { name: 'PreviewError', code: 'unexpected_field' },
   )
   assert.throws(
     () =>
@@ -229,29 +229,6 @@ export function verifyLiveReviewHtml(
   assert.notEqual(opened1.handle, opened1.bridgeToken)
   assert.equal(mgr.activeHandleCount(), 1)
 
-  // Unconfirmed answerHtml fails without consuming the handle.
-  assert.throws(
-    () =>
-      mgr.consumeForAnswer({
-        rowId: 0,
-        sessionId: 'sess-1',
-        anchor: anchor1,
-        entryId: entry1.id,
-        entry: entry1,
-        projected: proj1,
-        req: parseHtmlReviewRequest({
-          action: 'answerHtml',
-          anchor: anchor1,
-          digest: proj1.digest,
-          handle: opened1.handle,
-          confirmed: false,
-          result: { kind: 'save', state: { x: 2 } },
-        }),
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
-  assert.equal(mgr.activeHandleCount(), 1)
-
   // Cancel result is rejected by answerHtml without consuming the handle.
   assert.throws(
     () =>
@@ -267,7 +244,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: opened1.handle,
-          confirmed: true,
           result: { kind: 'cancel' },
         }),
       }),
@@ -290,7 +266,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: opened1.handle,
-          confirmed: true,
           result: { kind: 'submit', action: '__proto__', state: { x: 2 } },
         }),
       }),
@@ -310,7 +285,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: opened1.handle,
-          confirmed: true,
           result: { kind: 'submit', action: 'apply', label: '', state: { x: 2 } },
         }),
       }),
@@ -330,7 +304,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: opened1.handle,
-          confirmed: true,
           result: {
             kind: 'save',
             state: JSON.parse('{"__proto__":{"polluted":true}}'),
@@ -356,7 +329,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: opened1.handle,
-          confirmed: true,
           result: { kind: 'save', state: { x: 2 } },
         }),
       }),
@@ -376,7 +348,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: opened1.handle,
-          confirmed: true,
           result: { kind: 'save', state: { x: 2 } },
         }),
       }),
@@ -384,7 +355,7 @@ export function verifyLiveReviewHtml(
   )
   assert.equal(mgr.activeHandleCount(), 1)
 
-  // Confirmed save consumes handle once; replay immediately fails with conflict.
+  // Direct save without secondary confirmed flag consumes handle once; replay immediately fails with conflict.
   const verifiedSave = mgr.consumeForAnswer({
     rowId: 0,
     sessionId: 'sess-1',
@@ -397,7 +368,6 @@ export function verifyLiveReviewHtml(
       anchor: anchor1,
       digest: proj1.digest,
       handle: opened1.handle,
-      confirmed: true,
       result: { kind: 'save', state: { x: 7 } },
     }),
   })
@@ -417,7 +387,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: opened1.handle,
-          confirmed: true,
           result: { kind: 'save', state: { x: 7 } },
         }),
       }),
@@ -471,7 +440,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: reopenA.handle,
-          confirmed: true,
           result: { kind: 'dismiss' },
         }),
       }),
@@ -569,7 +537,6 @@ export function verifyLiveReviewHtml(
           anchor: anchor1,
           digest: proj1.digest,
           handle: reopenB.handle,
-          confirmed: true,
           result: { kind: 'dismiss' },
         }),
       }),
@@ -601,21 +568,71 @@ export function verifyLiveReviewHtml(
     { name: 'PreviewError', code: 'operation_restricted' },
   )
 
+  // Settled (submitted/dismissed) HTML cards open read-only and refuse answerHtml; error cards stay blocked.
   const settledEntry = makeHtmlEntry('entry-html-done', { status: 'submitted' })
   const settledProj = projectReviewEntry(settledEntry).review
+  const settledAnchor = anchorOf('sess-1', settledEntry.id)
+  const openedSettled = mgr.open({
+    rowId: 0,
+    sessionId: 'sess-1',
+    anchor: settledAnchor,
+    entryId: settledEntry.id,
+    entry: settledEntry,
+    projected: settledProj,
+    req: parseHtmlReviewRequest({
+      action: 'openHtml',
+      anchor: settledAnchor,
+      digest: settledProj.digest,
+      theme: 'dark',
+      locale: 'en',
+    }),
+  })
+  assert.equal(openedSettled.ok, true)
+  assert.equal(openedSettled.readOnly, true)
+  assert.throws(
+    () =>
+      mgr.consumeForAnswer({
+        rowId: 0,
+        sessionId: 'sess-1',
+        anchor: settledAnchor,
+        entryId: settledEntry.id,
+        entry: settledEntry,
+        projected: settledProj,
+        req: parseHtmlReviewRequest({
+          action: 'answerHtml',
+          anchor: settledAnchor,
+          digest: settledProj.digest,
+          handle: openedSettled.handle,
+          result: { kind: 'dismiss' },
+        }),
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  mgr.cancel({
+    rowId: 0,
+    req: parseHtmlReviewRequest({
+      action: 'cancelHtml',
+      anchor: settledAnchor,
+      digest: settledProj.digest,
+      handle: openedSettled.handle,
+    }),
+  })
+
+  const errorEntry = makeHtmlEntry('entry-html-err', { status: 'error' })
+  const errorProj = projectReviewEntry(errorEntry).review
   assert.throws(
     () =>
       mgr.open({
         rowId: 0,
         sessionId: 'sess-1',
-        anchor: anchorOf('sess-1', settledEntry.id),
-        entryId: settledEntry.id,
-        entry: settledEntry,
-        projected: settledProj,
+        anchor: anchorOf('sess-1', errorEntry.id),
+        entryId: errorEntry.id,
+        entry: errorEntry,
+        projected: errorProj,
         req: parseHtmlReviewRequest({
           action: 'openHtml',
-          anchor: anchorOf('sess-1', settledEntry.id),
-          digest: settledProj.digest,
+          anchor: anchorOf('sess-1', errorEntry.id),
+          digest: errorProj.digest,
           theme: 'dark',
           locale: 'en',
         }),

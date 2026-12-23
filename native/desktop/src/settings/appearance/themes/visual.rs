@@ -214,7 +214,7 @@ impl Demo {
         }
         app.settings.color_theme = package.manifest.chosen.clone();
         app.settings.theme_mix = fixtures()[name]["manifest"]["mix"].clone();
-        app.advance_theme(package, false, window, cx);
+        app.advance_theme(package, PreviewTarget::Active, window, cx);
         let settings = &app.settings;
         match name {
             "glass" => {

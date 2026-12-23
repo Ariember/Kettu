@@ -18,12 +18,13 @@ const MAX_TRACKED: usize = 10;
 struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
+    quotes: Vec<super::draft_quotes::DraftQuote>,
     manual: bool,
 }
 
 impl Prompt {
     fn empty(&self) -> bool {
-        self.text.trim().is_empty() && self.attachments.is_empty()
+        self.text.trim().is_empty() && self.attachments.is_empty() && self.quotes.is_empty()
     }
 
     fn bytes(&self) -> usize {
@@ -37,6 +38,15 @@ impl Prompt {
                         _ => 0,
                     };
                     item.name.len() + item.detail.len() + body
+                })
+                .sum::<usize>()
+            + self
+                .quotes
+                .iter()
+                .map(|quote| {
+                    quote.id.len()
+                        + quote.text.len()
+                        + quote.entry_id.as_deref().map_or(0, str::len)
                 })
                 .sum::<usize>()
     }
@@ -134,7 +144,10 @@ impl Stash {
         self.items
             .iter()
             .filter(|prompt| {
-                prompt.manual && prompt.attachments.is_empty() && !prompt.text.trim().is_empty()
+                prompt.manual
+                    && prompt.attachments.is_empty()
+                    && prompt.quotes.is_empty()
+                    && !prompt.text.trim().is_empty()
             })
             .take(crate::drafts_live::MAX_STASH_ITEMS)
             .map(|prompt| prompt.text.clone())
@@ -147,16 +160,65 @@ impl Stash {
             if text.trim().is_empty() {
                 continue;
             }
-            let already_present = self
-                .items
-                .iter()
-                .any(|item| item.manual && item.attachments.is_empty() && item.text == text);
+            let already_present = self.items.iter().any(|item| {
+                item.manual
+                    && item.attachments.is_empty()
+                    && item.quotes.is_empty()
+                    && item.text == text
+            });
             if already_present {
                 continue;
             }
             let prompt = Prompt {
                 text,
                 attachments: Vec::new(),
+                quotes: Vec::new(),
+                manual: true,
+            };
+            if !self.accepts(&prompt, None) {
+                break;
+            }
+            self.items.push(prompt);
+            added += 1;
+        }
+        added
+    }
+
+    pub(crate) fn manual_quoted_entries(
+        &self,
+    ) -> Vec<(String, Vec<super::draft_quotes::DraftQuote>)> {
+        self.items
+            .iter()
+            .filter(|prompt| {
+                prompt.manual && prompt.attachments.is_empty() && !prompt.quotes.is_empty()
+            })
+            .take(crate::drafts_live::MAX_STASH_ITEMS)
+            .map(|prompt| (prompt.text.clone(), prompt.quotes.clone()))
+            .collect()
+    }
+
+    pub(crate) fn restore_persisted_quoted(
+        &mut self,
+        entries: Vec<(String, Vec<super::draft_quotes::DraftQuote>)>,
+    ) -> usize {
+        let mut added = 0;
+        for (text, quotes) in entries {
+            if quotes.is_empty() {
+                continue;
+            }
+            let already_present = self.items.iter().any(|item| {
+                item.manual
+                    && item.attachments.is_empty()
+                    && item.text == text
+                    && item.quotes == quotes
+            });
+            if already_present {
+                continue;
+            }
+            let prompt = Prompt {
+                text,
+                attachments: Vec::new(),
+                quotes,
                 manual: true,
             };
             if !self.accepts(&prompt, None) {
@@ -191,12 +253,15 @@ impl Composer {
         Prompt {
             text: self.value(cx),
             attachments: self.drafts.current.attachments.clone(),
+            quotes: self.drafts.current.quotes.items().to_vec(),
             manual: false,
         }
     }
 
     fn put(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Workbench>) {
         self.drafts.current.attachments = prompt.attachments;
+        self.drafts.current.quotes.clear();
+        self.drafts.current.quotes.restore(prompt.quotes);
         self.set_value(prompt.text, window, cx);
     }
 
@@ -215,11 +280,21 @@ impl Workbench {
     }
 
     pub(crate) fn track_composed_text(&mut self, wire: String, text: String) {
+        self.track_composed_text_with_quotes(wire, text, Vec::new());
+    }
+
+    pub(crate) fn track_composed_text_with_quotes(
+        &mut self,
+        wire: String,
+        text: String,
+        quotes: Vec<super::draft_quotes::DraftQuote>,
+    ) {
         self.sessions[self.active].stash.remember(
             wire,
             Prompt {
                 text,
                 attachments: self.composer.drafts.current.attachments.clone(),
+                quotes,
                 manual: false,
             },
         );
@@ -262,20 +337,26 @@ impl Workbench {
             && self.composer.snapshot(cx).empty()
             && !self.composer.is_composing(cx)
         {
+            let restored_text = payload.text.clone();
             self.with_suppressed_draft_change(|this| {
                 this.composer.put(payload, window, cx);
             });
+            self.sessions[id].draft = restored_text;
+            self.note_live_draft_recovered(id, cx);
         } else if id != self.active
             && self.sessions[id].draft.trim().is_empty()
             && self
                 .composer
                 .drafts
-                .get_mut(self.active, id)
-                .attachments
-                .is_empty()
+                .get(self.active, id)
+                .is_none_or(|state| state.attachments.is_empty() && state.quotes.is_empty())
         {
             self.sessions[id].draft = payload.text;
-            self.composer.drafts.get_mut(self.active, id).attachments = payload.attachments;
+            let state = self.composer.drafts.get_mut(self.active, id);
+            state.attachments = payload.attachments;
+            state.quotes.clear();
+            state.quotes.restore(payload.quotes);
+            self.note_live_draft_recovered(id, cx);
         } else if self.sessions[id].stash.accepts(&payload, None) {
             self.sessions[id].stash.items.insert(0, payload);
             self.notice(
@@ -503,12 +584,7 @@ impl Workbench {
                 .take(if stash.expanded { count } else { 1 })
                 .enumerate()
             {
-                let title = if item.text.trim().is_empty() {
-                    item.attachments
-                        .first()
-                        .map(|a| a.name.clone())
-                        .unwrap_or_default()
-                } else {
+                let title = if !item.text.trim().is_empty() {
                     item.text
                         .trim_start()
                         .lines()
@@ -517,6 +593,16 @@ impl Workbench {
                         .chars()
                         .take(140)
                         .collect()
+                } else if let Some(first_quote) = item.quotes.first() {
+                    super::draft_quotes::quote_summary(&first_quote.text)
+                        .chars()
+                        .take(140)
+                        .collect()
+                } else {
+                    item.attachments
+                        .first()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_default()
                 };
                 let restore = if empty {
                     t.tr("Restore", "恢复")
@@ -540,6 +626,10 @@ impl Workbench {
                             .text_color(t.c("composer-ink"))
                             .child(title),
                     )
+                    .when(!item.quotes.is_empty(), |r| {
+                        r.child(icon("QuoteDownIcon", 12., t.c("composer-muted")))
+                            .child(item.quotes.len().to_string())
+                    })
                     .when(!item.attachments.is_empty(), |r| {
                         r.child(icon("Attachment01Icon", 13., t.c("composer-muted")))
                             .child(item.attachments.len().to_string())
@@ -572,7 +662,7 @@ impl Workbench {
                     (true, "Copy01Icon", t.tr("Copy", "复制")),
                     (false, "Delete02Icon", t.tr("Delete", "删除")),
                 ] {
-                    if copy && item.text.is_empty() {
+                    if copy && item.text.is_empty() && item.quotes.is_empty() {
                         continue;
                     }
                     line = line.child(
@@ -595,12 +685,23 @@ impl Workbench {
                             .when(focused, |d| {
                                 d.on_click(cx.listener(move |this, _, _, cx| {
                                     if copy {
-                                        if let Some(prompt) =
-                                            this.sessions[this.active].stash.items.get(i)
-                                        {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                prompt.text.clone(),
-                                            ));
+                                        let copied = this.sessions[this.active]
+                                            .stash
+                                            .items
+                                            .get(i)
+                                            .cloned()
+                                            .and_then(|prompt| {
+                                                if prompt.quotes.is_empty() {
+                                                    Some(prompt.text)
+                                                } else {
+                                                    this.composer.quote_clipboard.copy_all_quotes(
+                                                        &prompt.quotes,
+                                                        &prompt.text,
+                                                    )
+                                                }
+                                            });
+                                        if let Some(plain) = copied {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(plain));
                                             this.notice(t.tr("Copied", "已复制"), cx);
                                         }
                                     } else {
@@ -746,6 +847,7 @@ mod tests {
             Prompt {
                 text: "interrupted msg".into(),
                 attachments: Vec::new(),
+                quotes: Vec::new(),
                 manual: false,
             },
         );
@@ -762,12 +864,29 @@ mod tests {
                 kind: AttachmentKind::Image,
                 preview: None,
             }],
+            quotes: Vec::new(),
             manual: true,
         };
         s.items.push(manual_with_file.clone());
         manual_with_file.attachments.clear();
         manual_with_file.text = "manual plain".into();
         s.items.push(manual_with_file);
+
+        let manual_with_quote = Prompt {
+            text: String::new(),
+            attachments: Vec::new(),
+            quotes: vec![super::super::draft_quotes::DraftQuote {
+                id: "q1".into(),
+                text: "stashed quote".into(),
+                entry_id: None,
+                start: None,
+                end: None,
+                turn_number: Some(1),
+            }],
+            manual: true,
+        };
+        assert!(!manual_with_quote.empty());
+        s.items.push(manual_with_quote);
 
         assert_eq!(s.manual_plain_texts(), vec!["manual plain".to_owned()]);
 
@@ -780,6 +899,62 @@ mod tests {
         assert_eq!(
             s.manual_plain_texts(),
             vec!["manual plain".to_owned(), "restored item".to_owned()]
+        );
+    }
+
+    #[test]
+    fn stashing_swapping_and_cancelling_preserve_draft_quotes() {
+        let quote = super::super::draft_quotes::DraftQuote {
+            id: "q9".into(),
+            text: "quoted line 1\nquoted line 2".into(),
+            entry_id: None,
+            start: Some(0),
+            end: Some(12),
+            turn_number: Some(3),
+        };
+        let mut s = Stash::default();
+        let quote_only = Prompt {
+            text: String::new(),
+            attachments: Vec::new(),
+            quotes: vec![quote.clone()],
+            manual: true,
+        };
+        assert!(!quote_only.empty());
+        assert!(quote_only.bytes() > 0);
+        s.items.push(quote_only.clone());
+        assert!(s.has_unsent_draft());
+
+        // Swap stashed quote-only draft with a plain draft and swap back.
+        let restored = s.take_or_swap(0, draft("active draft")).unwrap();
+        assert_eq!(restored.quotes, vec![quote.clone()]);
+        assert_eq!(s.items[0].text, "active draft");
+        let back = s.take_or_swap(0, restored).unwrap();
+        assert_eq!(back.text, "active draft");
+        assert_eq!(s.items[0].quotes, vec![quote.clone()]);
+
+        // Interrupted turn recovery keeps quotes even when attachment restoration is off.
+        s.remember(
+            "> quoted line 1\n> quoted line 2\n\nask".into(),
+            Prompt {
+                text: "ask".into(),
+                attachments: Vec::new(),
+                quotes: vec![quote.clone()],
+                manual: false,
+            },
+        );
+        let recovered = s.snapshot("> quoted line 1\n> quoted line 2\n\nask", false);
+        assert_eq!(recovered.text, "ask");
+        assert_eq!(recovered.quotes, vec![quote.clone()]);
+
+        // Persisted quoted manual stash round-trips cleanly without duplicating.
+        let exported = s.manual_quoted_entries();
+        assert_eq!(exported, vec![(String::new(), vec![quote.clone()])]);
+        assert_eq!(s.restore_persisted_quoted(exported.clone()), 0);
+        let mut fresh = Stash::default();
+        assert_eq!(fresh.restore_persisted_quoted(exported), 1);
+        assert_eq!(
+            fresh.manual_quoted_entries(),
+            vec![(String::new(), vec![quote])]
         );
     }
 }

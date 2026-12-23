@@ -1,20 +1,12 @@
 // Only local user gestures reach this bridge. Each skill operation references
 // one server-side row; a client cannot supply a repository, path or command.
 import { randomBytes } from 'node:crypto'
-import {
-  applyBuiltinPreset,
-  isKettuBuiltinGroup,
-  toggleBuiltinGroup,
-  toggleBuiltinTool,
-  type KettuBuiltinGroup,
-} from '@shared/kettu-builtin'
 import { redactLogText } from '@shared/log/process-log'
 import { listingIdOf } from '@shared/market-community'
 import {
   catalogSkillId,
   displayTitle,
   githubSkillUpdateUrl,
-  SKILL_NAME,
   type MarketSkill,
   type SkillSource,
 } from '@shared/marketplace'
@@ -23,8 +15,9 @@ import {
   type MarketplaceUpdateSummaryInput,
 } from '@shared/marketplace-updates'
 import { pluginItem } from '@shared/plugins'
-import type { SettingsFile } from '@shared/settings'
+import { marketplaceCatalogEnabled, type SettingsFile } from '@shared/settings'
 import { mergeSettings, validateSettingsPatch } from '../../../src/host-services/settings-schema'
+import { applyBuiltinEdit } from './live-builtin-edits'
 import { InstalledWorkflows } from './live-installed-workflows'
 import type { ServiceContext } from './live-services'
 import type { LiveSettings } from './live-settings'
@@ -109,6 +102,7 @@ export class InstalledItems {
         next && version(next) && next !== item.version && skillSource(item) ? next : undefined
       targets.set(key, { item, next: offered, expires: performance.now() + 5 * 60_000 })
       return {
+        id: item.id,
         key,
         title: displayTitle(item.name),
         source: item.source,
@@ -130,7 +124,7 @@ export class InstalledItems {
   }
 
   async handle(data: Record<string, unknown>) {
-    const { operation, enabled, name } = data
+    const { operation, enabled } = data
     const exact = (...keys: string[]) => {
       if (Object.keys(data).some((k) => !['action', 'operation', ...keys].includes(k)))
         throw new PreviewError('unexpected_field')
@@ -157,7 +151,7 @@ export class InstalledItems {
         this.rows.delete(data.key)
         await this.settings.changeInstalledSkill(async (current) => {
           const prior = sameSkill(current, item)
-          if (source.kind === 'kettu' && !current.cloud.enabled)
+          if (source.kind === 'kettu' && !marketplaceCatalogEnabled(current.cloud))
             throw new PreviewError('operation_restricted')
           if (source.kind === 'catalog') {
             const repo = catalogSkillId(source.id)
@@ -180,78 +174,6 @@ export class InstalledItems {
       this.rows.delete(data.key)
       return { changed: true }
     }
-    const reviewed = await this.settings.readTrustedSnapshot()
-    if (operation === 'builtin') {
-      exact('name', 'enabled')
-      if (typeof name !== 'string' || !SKILL_NAME.test(name) || typeof enabled !== 'boolean')
-        throw new PreviewError('invalid_request')
-      const { skills } = await this.ctx.port.request('market.builtinSkills', undefined)
-      const skill = skills.find((s) => s.name === name)
-      if (!skill || skill.disabledByGroup) throw new PreviewError('operation_restricted')
-      await this.settings.mutate((current) => {
-        if (current.marketplace !== reviewed.marketplace || current.mcp !== reviewed.mcp)
-          throw new PreviewError('conflict')
-        if (skill.group && current.mcp.kettu.disabledGroups?.includes(skill.group))
-          throw new PreviewError('operation_restricted')
-        const off = new Set(current.marketplace.disabledBuiltinSkills ?? [])
-        if (enabled) off.delete(name)
-        else off.add(name)
-        return mergeSettings(
-          current,
-          validateSettingsPatch({ marketplace: { disabledBuiltinSkills: [...off] } }),
-        )
-      })
-      return { changed: true }
-    }
-    if (operation !== 'tool' && operation !== 'group' && operation !== 'preset')
-      throw new PreviewError('invalid_request')
-    exact(
-      ...(operation === 'tool'
-        ? ['group', 'name', 'enabled']
-        : operation === 'group'
-          ? ['group', 'enabled']
-          : ['preset', 'confirmed']),
-    )
-    const { servers } = await this.ctx.port.request('mcp.status', undefined)
-    const server = servers.find((s) => s.builtIn && s.name === 'kettu')
-    if (!server) throw new PreviewError('operation_restricted')
-    const groups = new Map<KettuBuiltinGroup, string[]>()
-    for (const tool of server.tools) {
-      if (tool.locked || !isKettuBuiltinGroup(tool.group)) continue
-      const group = groups.get(tool.group) ?? []
-      group.push(tool.name)
-      groups.set(tool.group, group)
-    }
-    const { group, preset } = data
-    await this.settings.mutate((current) => {
-      if (current.mcp !== reviewed.mcp || !groups.size) throw new PreviewError('conflict')
-      const filter = current.mcp.kettu
-      let patch
-      if (operation === 'preset') {
-        if (
-          data.confirmed !== true ||
-          (preset !== 'full' && preset !== 'coding' && preset !== 'minimal')
-        )
-          throw new PreviewError('operation_restricted')
-        patch = applyBuiltinPreset(preset, new Set(groups.keys()))
-        // Hosts may have a different set of capabilities. A local preset
-        // cannot change any unavailable or protected entries.
-        const names = new Set([...groups.values()].flat())
-        patch.disabledGroups.push(...(filter.disabledGroups ?? []).filter((g) => !groups.has(g)))
-        patch.disabledTools.push(...(filter.disabledTools ?? []).filter((n) => !names.has(n)))
-      } else {
-        if (!isKettuBuiltinGroup(group) || typeof enabled !== 'boolean')
-          throw new PreviewError('invalid_request')
-        const names = groups.get(group)
-        if (!names) throw new PreviewError('operation_restricted')
-        if (operation === 'tool') {
-          if (typeof name !== 'string' || !names.includes(name))
-            throw new PreviewError('operation_restricted')
-          patch = toggleBuiltinTool(filter, group, names, name, enabled)
-        } else patch = toggleBuiltinGroup(filter, group, names, enabled)
-      }
-      return mergeSettings(current, validateSettingsPatch({ mcp: { kettu: patch } }))
-    })
-    return { changed: true }
+    return applyBuiltinEdit(this.ctx.port, { kind: 'local', settings: this.settings }, data)
   }
 }

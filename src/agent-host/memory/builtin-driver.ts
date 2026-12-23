@@ -4,9 +4,10 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { SYNC_TOMBSTONE_TTL_MS } from '@shared/config-sync'
 import {
   MEMORY_ENTRIES_PER_LAYER,
-  MEMORY_ID,
   type MemoryDraft,
   type MemoryEntry,
   type MemorySource,
@@ -28,11 +29,19 @@ import {
   type MemoryListPage,
   type MemorySessionContext,
 } from './driver'
-import { formatEntry, newId, oneLine, parseEntry } from './entry-file'
+import {
+  formatEntry,
+  isMemoryIndexFile,
+  isValidBuiltinMemoryId,
+  MEMORY_INDEX_FILE,
+  MEMORY_INDEX_NOTE,
+  newId,
+  oneLine,
+  parseEntry,
+  RESERVED_MEMORY_IDS,
+} from './entry-file'
 import { MemoryError } from './errors'
 
-const INDEX_FILE = 'MEMORY.md'
-const INDEX_ID = INDEX_FILE.slice(0, -3).toLowerCase()
 const MAX_CREATE_ATTEMPTS = 64
 const PLATFORM = process.platform as Platform
 
@@ -114,6 +123,17 @@ export interface BuiltinMarkdownDriverDeps {
   writeNewFile?(file: string, contents: string): Promise<void>
 }
 
+/** In each layer's folder, so it goes wherever the folder goes. */
+const DELETIONS_FILE = 'deleted.json'
+
+type Deletions = Record<string, { at: number; content: string }>
+
+/** An entry deleted here, with a checksum of its title and text. */
+export interface DeletedEntry {
+  id: string
+  content: string
+}
+
 export class BuiltinMarkdownDriver implements MemoryBackendDriver {
   readonly id = BUILTIN_MEMORY_BACKEND_ID
   readonly isBuiltin = true
@@ -168,9 +188,9 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
     }
     const ids: string[] = []
     for (const name of names) {
-      if (name === INDEX_FILE || !name.endsWith('.md')) continue
+      if (isMemoryIndexFile(name) || !name.endsWith('.md')) continue
       const id = name.slice(0, -3)
-      if (MEMORY_ID.test(id)) ids.push(id)
+      if (isValidBuiltinMemoryId(id)) ids.push(id)
       else this.warnOnce(path.join(layer.dir, name), 'its name is no memory id')
     }
     return ids
@@ -183,7 +203,7 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
    * its contents are currently readable.
    */
   async occupiedIds(layer: BuiltinLayer): Promise<Set<string>> {
-    const taken = new Set<string>([INDEX_ID])
+    const taken = new Set<string>(RESERVED_MEMORY_IDS)
     let names: string[]
     try {
       names = await readdir(layer.dir)
@@ -210,7 +230,7 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
     layer: BuiltinLayer,
     id: string,
   ): Promise<{ entry: MemoryEntry; raw: string } | null> {
-    if (!MEMORY_ID.test(id)) return null
+    if (!isValidBuiltinMemoryId(id)) return null
     const file = path.join(layer.dir, `${id}.md`)
     const text = await readText(file)
     if (text === null) return null
@@ -246,14 +266,66 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
     const lines = [
       `# ${layer.heading}`,
       '',
-      'Kettu writes this list from the entry files beside it; change those, not this file.',
+      MEMORY_INDEX_NOTE,
       '',
       ...[...entries].sort(newestFirst).map((entry) => {
         const text = entry.description === '' ? entry.title : `${entry.title}: ${entry.description}`
         return `- [${oneLine(text)}](${entry.id}.md)`
       }),
     ]
-    await writeFileAtomic(path.join(layer.dir, INDEX_FILE), `${lines.join('\n')}\n`)
+    await writeFileAtomic(path.join(layer.dir, MEMORY_INDEX_FILE), `${lines.join('\n')}\n`)
+    await this.noteDeletions(layer, (noted) => {
+      for (const { id } of entries) delete noted[id]
+    })
+  }
+
+  /**
+   * The entries that were deleted here through Kettu. One that is missing for any other reason,
+   * such as a folder that is gone or a file that was moved, is not among them.
+   */
+  async deletions(layer: BuiltinLayer): Promise<DeletedEntry[]> {
+    const present = new Set(await this.ids(layer))
+    return Object.entries(await this.readDeletions(layer)).flatMap(([id, { content }]) =>
+      present.has(id) ? [] : [{ id, content }],
+    )
+  }
+
+  private async readDeletions(layer: BuiltinLayer): Promise<Deletions> {
+    const text = await readText(path.join(layer.dir, DELETIONS_FILE))
+    if (text === null) return {}
+    try {
+      const { deleted } = JSON.parse(text) as { deleted?: Record<string, unknown> }
+      return Object.fromEntries(
+        Object.entries(deleted ?? {}).filter((item): item is [string, Deletions[string]] => {
+          const { at, content } = (item[1] ?? {}) as Partial<Deletions[string]>
+          return (
+            isValidBuiltinMemoryId(item[0]) && typeof at === 'number' && typeof content === 'string'
+          )
+        }),
+      )
+    } catch {
+      return {}
+    }
+  }
+
+  /** Changes the list of deleted entries. Failing only means that other computers keep them. */
+  private async noteDeletions(
+    layer: BuiltinLayer,
+    change: (noted: Deletions) => void,
+  ): Promise<void> {
+    try {
+      const before = await this.readDeletions(layer)
+      const since = this.deps.now() - SYNC_TOMBSTONE_TTL_MS
+      const noted = Object.fromEntries(Object.entries(before).filter(([, { at }]) => at > since))
+      change(noted)
+      if (isDeepStrictEqual(noted, before)) return
+      await writeFileAtomic(
+        path.join(layer.dir, DELETIONS_FILE),
+        `${JSON.stringify({ version: 1, deleted: noted }, null, 2)}\n`,
+      )
+    } catch (error) {
+      this.deps.log('warn', `Could not note deleted memories: ${(error as Error).message}`)
+    }
   }
 
   async prepare(layer: BuiltinLayer): Promise<void> {
@@ -293,20 +365,20 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
       prepared?: boolean
     },
   ): Promise<{ entry: MemoryEntry; text: string }> {
-    taken.add(INDEX_ID)
+    const occupied = new Set<string>(RESERVED_MEMORY_IDS)
+    for (const id of taken) occupied.add(id.toLowerCase())
     const now = this.deps.now()
     const createdAt = options?.createdAt ?? now
     const updatedAt = options?.updatedAt ?? now
     if (!options?.prepared) {
       await this.prepare(layer)
     }
+    const preferred = options?.preferredId
     let tryPreferred = Boolean(
-      options?.preferredId &&
-      MEMORY_ID.test(options.preferredId) &&
-      !taken.has(options.preferredId),
+      preferred && isValidBuiltinMemoryId(preferred) && !occupied.has(preferred.toLowerCase()),
     )
     for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt++) {
-      const id = tryPreferred ? options!.preferredId! : newId(draft.title, taken)
+      const id = tryPreferred ? preferred! : newId(draft.title, occupied)
       tryPreferred = false
       const entry: MemoryEntry = {
         id,
@@ -320,11 +392,13 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
       try {
         await this.writeNewEntry(file, text)
         taken.add(entry.id)
+        occupied.add(entry.id.toLowerCase())
         return { entry, text }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
         if (code === 'EEXIST' || code === 'EISDIR') {
           taken.add(entry.id)
+          occupied.add(entry.id.toLowerCase())
           continue
         }
         throw error
@@ -408,7 +482,7 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
    * file intact. If unlinking fails afterwards, restores `MEMORY.md` to include the entry again.
    */
   async removeEntry(layer: BuiltinLayer, id: string): Promise<void> {
-    if (!MEMORY_ID.test(id)) {
+    if (!isValidBuiltinMemoryId(id)) {
       throw new MemoryError('not_found', `No memory entry has the id ${id}.`)
     }
     const file = path.join(layer.dir, `${id}.md`)
@@ -426,6 +500,11 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
       })
       throw error
     }
+    const gone = entries.find((entry) => entry.id === id)
+    if (!gone) return
+    await this.noteDeletions(layer, (noted) => {
+      noted[id] = { at: this.deps.now(), content: sha256(contentKey(gone)) }
+    })
   }
 
   /** Removes an entry and returns its raw pre-delete Markdown text for v1 undo. */

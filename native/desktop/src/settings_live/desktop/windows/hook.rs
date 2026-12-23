@@ -1,5 +1,6 @@
 //! The callback never holds a borrow across TrackPopupMenu's nested Windows
 //! message loop. The channel routes commands back through the owning GPUI view.
+use super::super::tray_state::{TrayAction, TraySummary};
 use async_channel::{Receiver, Sender};
 use std::{cell::RefCell, collections::HashMap, ptr};
 use windows_sys::{
@@ -11,10 +12,11 @@ use windows_sys::{
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_SEPARATOR,
-                MF_STRING, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY,
-                TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU,
-                WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_DISABLED,
+                MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW,
+                SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+                WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+                WM_RBUTTONUP,
             },
         },
     },
@@ -25,25 +27,10 @@ pub(super) const CALLBACK: u32 = WM_APP + 0x4b7;
 pub(super) const ICON_ID: u32 = 1;
 const SUBCLASS: usize = 0x4b455454;
 
-#[derive(Clone, Copy)]
-pub(super) enum Action {
-    Show,
-    NewSession,
-    Sound,
-    Settings,
-    Usage,
-    Routines,
-    Artifacts,
-    Marketplace,
-    Quit,
-    Recreate,
-}
-
 #[derive(Clone)]
 struct Route {
-    send: Sender<Action>,
-    zh: bool,
-    sound: bool,
+    send: Sender<TrayAction>,
+    summary: TraySummary,
     taskbar_created: u32,
 }
 
@@ -56,7 +43,7 @@ pub(super) struct Hook {
 }
 
 impl Hook {
-    pub(super) fn attach(hwnd: HWND) -> Option<(Self, Receiver<Action>)> {
+    pub(super) fn attach(hwnd: HWND) -> Option<(Self, Receiver<TrayAction>)> {
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         if taskbar_created == 0
             || unsafe { SetWindowSubclass(hwnd, Some(callback), SUBCLASS, 0) == 0 }
@@ -69,8 +56,7 @@ impl Hook {
                 hwnd,
                 Route {
                     send,
-                    zh: false,
-                    sound: false,
+                    summary: TraySummary::default(),
                     taskbar_created,
                 },
             );
@@ -78,11 +64,12 @@ impl Hook {
         Some((Self { hwnd }, receive))
     }
 
-    pub(super) fn update(&self, zh: bool, sound: bool) {
+    pub(super) fn update(&self, summary: &TraySummary) {
         ROUTES.with_borrow_mut(|routes| {
-            if let Some(route) = routes.get_mut(&self.hwnd) {
-                route.zh = zh;
-                route.sound = sound;
+            if let Some(route) = routes.get_mut(&self.hwnd)
+                && route.summary != *summary
+            {
+                route.summary = summary.clone();
             }
         });
     }
@@ -120,10 +107,10 @@ unsafe extern "system" fn callback(
         && let Some(route) = ROUTES.with_borrow(|routes| routes.get(&hwnd).cloned())
     {
         if message == route.taskbar_created {
-            let _ = route.send.try_send(Action::Recreate);
+            let _ = route.send.try_send(TrayAction::Recreate);
         } else if message == CALLBACK && wparam == ICON_ID as usize {
             let action = match lparam as u32 {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(Action::Show),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(TrayAction::Show),
                 WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd, &route),
                 _ => None,
             };
@@ -136,18 +123,30 @@ unsafe extern "system" fn callback(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-fn menu(hwnd: HWND, route: &Route) -> Option<Action> {
-    let items = [
-        (Action::Show, "Open Kettu", "打开 Kettu"),
-        (Action::NewSession, "New session", "新建会话"),
-        (Action::Sound, "Sound", "提示音"),
-        (Action::Usage, "Usage", "用量"),
-        (Action::Routines, "Routines", "定时任务"),
-        (Action::Artifacts, "Artifacts", "产物"),
-        (Action::Marketplace, "Marketplace", "市场"),
-        (Action::Settings, "Settings", "设置"),
-        (Action::Quit, "Quit Kettu", "退出 Kettu"),
-    ];
+fn menu_items(summary: &TraySummary) -> Vec<(TrayAction, &'static str, &'static str)> {
+    let panel_labels = if summary.panel_open {
+        ("Hide tray panel", "收起快捷面板")
+    } else {
+        ("Tray panel", "快捷面板")
+    };
+    vec![
+        (TrayAction::Show, "Open Kettu", "打开 Kettu"),
+        (TrayAction::TogglePanel, panel_labels.0, panel_labels.1),
+        (TrayAction::NewSession, "New session", "新建会话"),
+        (TrayAction::Sound, "Sound", "提示音"),
+        (TrayAction::Usage, "Usage", "用量"),
+        (TrayAction::Routines, "Routines", "定时任务"),
+        (TrayAction::Artifacts, "Artifacts", "产物"),
+        (TrayAction::Marketplace, "Marketplace", "市场"),
+        (TrayAction::CheckUpdates, "Check for updates", "检查更新"),
+        (TrayAction::Settings, "Settings", "设置"),
+        (TrayAction::Quit, "Quit Kettu", "退出 Kettu"),
+    ]
+}
+
+fn menu(hwnd: HWND, route: &Route) -> Option<TrayAction> {
+    let summary = &route.summary;
+    let items = menu_items(summary);
     unsafe {
         let mut point = POINT::default();
         if GetCursorPos(&mut point) == 0 {
@@ -155,17 +154,30 @@ fn menu(hwnd: HWND, route: &Route) -> Option<Action> {
         }
         let menu = CreatePopupMenu();
         if menu.is_null() {
-            return Some(Action::Show);
+            return Some(TrayAction::Show);
         }
+        let append_status = |text: &str| {
+            let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, label.as_ptr());
+        };
+        append_status(&summary.state_line());
+        if let Some(remote) = &summary.remote_line {
+            append_status(remote);
+        }
+        if let Some(relay) = &summary.relay_line {
+            append_status(relay);
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
         for (i, (action, en, zh)) in items.iter().copied().enumerate() {
-            if matches!(i, 2 | 3 | 7 | 8) {
+            if matches!(i, 3 | 4 | 8 | 10) {
                 AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             }
-            let label: Vec<u16> = (if route.zh { zh } else { en })
+            let label: Vec<u16> = (if summary.zh { zh } else { en })
                 .encode_utf16()
                 .chain([0])
                 .collect();
-            let flags = if matches!(action, Action::Sound) && route.sound {
+            let flags = if matches!(action, TrayAction::Sound) && summary.sound {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING
@@ -187,5 +199,28 @@ fn menu(hwnd: HWND, route: &Route) -> Option<Action> {
         items
             .get(index.checked_sub(1)? as usize)
             .map(|entry| entry.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_tray_menu_preserves_existing_items_and_adds_panel_and_updates() {
+        let summary = TraySummary::default();
+        let items = menu_items(&summary);
+        let actions: Vec<TrayAction> = items.iter().map(|(action, _, _)| *action).collect();
+        assert!(actions.contains(&TrayAction::Show));
+        assert!(actions.contains(&TrayAction::TogglePanel));
+        assert!(actions.contains(&TrayAction::NewSession));
+        assert!(actions.contains(&TrayAction::Sound));
+        assert!(actions.contains(&TrayAction::Usage));
+        assert!(actions.contains(&TrayAction::Routines));
+        assert!(actions.contains(&TrayAction::Artifacts));
+        assert!(actions.contains(&TrayAction::Marketplace));
+        assert!(actions.contains(&TrayAction::CheckUpdates));
+        assert!(actions.contains(&TrayAction::Settings));
+        assert!(actions.contains(&TrayAction::Quit));
     }
 }

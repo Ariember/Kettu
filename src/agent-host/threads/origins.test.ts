@@ -81,6 +81,11 @@ describe('origins of a rebuilt thread', () => {
     expect(originOf(say('u0', 'mine'))).toBeNull()
     expect(originOf({ ...say('u1', 'x'), kettu: true, steered: true })).toEqual({ kettu: true })
     expect(originOf(reply('a0'))).toBeNull()
+    const rewritten = {
+      original: 'raw prompt',
+      by: [{ pluginId: 'p1', plugin: 'Rewriter' }],
+    }
+    expect(originOf({ ...say('u2', 'rewritten prompt'), rewritten })).toEqual({ rewritten })
   })
 
   it('keeps round metadata on report origins and sanitizes legacy or malformed report fields', () => {

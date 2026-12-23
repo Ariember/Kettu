@@ -1,7 +1,7 @@
-// Isolated local-Windows Tier-2 GenUI HTML window lifecycle and validation for ReviewService.
+// Isolated local desktop Tier-2 GenUI HTML window lifecycle and validation for ReviewService.
 // Issues one-time random handles bound to (rowId, sessionId, anchor, entryId, digest) with strict
 // TTL and capacity limits, emits the sandboxed parent-shell document only once on explicit local
-// authorization, and double-validates every confirmed window result before host RPC dispatch.
+// open, and strictly validates every returned window result before host RPC dispatch.
 import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
 import {
@@ -50,7 +50,6 @@ export interface ParsedAnswerHtmlRequest {
   anchor: string
   digest: string
   handle: string
-  confirmed: boolean
   result: Record<string, unknown>
 }
 
@@ -72,6 +71,7 @@ export interface WireGenUiHtmlOpenResult {
   handle: string
   document: string
   bridgeToken: string
+  readOnly?: true
 }
 
 export interface WireGenUiHtmlAnswerResult {
@@ -107,11 +107,12 @@ interface HtmlWindowHandle {
   anchor: string
   entryId: string
   digest: string
+  readOnly: boolean
   expiresAt: number
 }
 
 const OPEN_HTML_KEYS = new Set(['action', 'anchor', 'digest', 'theme', 'locale'])
-const ANSWER_HTML_KEYS = new Set(['action', 'anchor', 'digest', 'handle', 'confirmed', 'result'])
+const ANSWER_HTML_KEYS = new Set(['action', 'anchor', 'digest', 'handle', 'result'])
 const CANCEL_HTML_KEYS = new Set(['action', 'anchor', 'digest', 'handle'])
 const HEX_64_RE = /^[a-f0-9]{64}$/
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
@@ -164,9 +165,6 @@ export function parseHtmlReviewRequest(
     const anchor = parseHex64(data.anchor)
     const digest = parseHex64(data.digest)
     const handle = parseHex64(data.handle)
-    if (data.confirmed !== undefined && typeof data.confirmed !== 'boolean') {
-      throw new PreviewError('invalid_request')
-    }
     if (!isRecord(data.result)) {
       throw new PreviewError('invalid_request')
     }
@@ -175,7 +173,6 @@ export function parseHtmlReviewRequest(
       anchor,
       digest,
       handle,
-      confirmed: data.confirmed === true,
       result: data.result,
     }
   }
@@ -326,7 +323,9 @@ export class LiveReviewHtmlManager {
     if (entry.kind !== 'genui' || entry.mode !== 'html') {
       throw new PreviewError('operation_restricted')
     }
-    if (entry.status !== 'waiting' && entry.status !== 'active') {
+    const isInteractive = entry.status === 'waiting' || entry.status === 'active'
+    const isSettledReadOnly = entry.status === 'submitted' || entry.status === 'dismissed'
+    if (!isInteractive && !isSettledReadOnly) {
       throw new PreviewError('operation_restricted')
     }
 
@@ -353,6 +352,7 @@ export class LiveReviewHtmlManager {
         state: stateCheck.value,
         theme: req.theme,
         locale: req.locale,
+        ...(isSettledReadOnly ? { readOnly: true } : {}),
       })
     } catch (error: unknown) {
       if (error instanceof PreviewError) throw error
@@ -382,6 +382,7 @@ export class LiveReviewHtmlManager {
       anchor,
       entryId,
       digest: req.digest,
+      readOnly: isSettledReadOnly,
       expiresAt: this.now() + this.ttlMs,
     })
 
@@ -393,6 +394,7 @@ export class LiveReviewHtmlManager {
       handle,
       document: built.document,
       bridgeToken: built.bridgeToken,
+      ...(isSettledReadOnly ? { readOnly: true } : {}),
     }
   }
 
@@ -409,9 +411,6 @@ export class LiveReviewHtmlManager {
     if (!this.allowLocalHtmlWindow) throw new PreviewError('operation_restricted')
 
     const { rowId, sessionId, anchor, entryId, entry, projected, req } = args
-    if (!req.confirmed) {
-      throw new PreviewError('operation_restricted')
-    }
 
     let parsed: GenUiWindowResult | null
     try {
@@ -433,6 +432,9 @@ export class LiveReviewHtmlManager {
 
     this.pruneExpired()
     const record = this.handles.get(req.handle)
+    if (record?.readOnly) {
+      throw new PreviewError('operation_restricted')
+    }
     if (
       !record ||
       record.rowId !== rowId ||

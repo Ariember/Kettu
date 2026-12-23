@@ -21,6 +21,8 @@ struct FileList {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     ignored_folders: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    partial_folders: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     external_symlinks: Option<Vec<String>>,
     truncated: bool,
 }
@@ -78,6 +80,9 @@ enum PrepareGitResponse {
         empty_candidates: Vec<String>,
         own: FolderList,
         paths_truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        partial_folders: Option<Vec<String>>,
+        root_truncated: bool,
     },
     #[serde(rename_all = "camelCase")]
     Ready {
@@ -85,6 +90,9 @@ enum PrepareGitResponse {
         empty_candidates: Vec<String>,
         ignored: Vec<String>,
         ignored_folders: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        partial_folders: Option<Vec<String>>,
+        root_truncated: bool,
         truncated: bool,
     },
     #[serde(rename_all = "camelCase")]
@@ -98,11 +106,13 @@ enum PrepareGitResponse {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NestedRepoResult {
     prefix: String,
     sub: FileList,
+    #[serde(default)]
+    root_truncated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,6 +125,15 @@ struct FinalizeGitInput {
     own_ignored_tagged: Vec<String>,
     own_ignored_over_limit: bool,
     nested: Vec<NestedRepoResult>,
+    #[serde(default)]
+    include_root_truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FinalizeListResult {
+    list: FileList,
+    root_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +150,8 @@ struct WalkCursor {
     folder_count: usize,
     external_symlink_count: usize,
     truncated: bool,
+    #[serde(default)]
+    walk_root_truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -139,6 +160,8 @@ struct WalkDelta {
     dir_groups: Vec<(String, Vec<String>)>,
     folders: Vec<String>,
     external_symlinks: Vec<String>,
+    #[serde(default)]
+    partial_folders: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -170,8 +193,10 @@ enum WalkStepResponse {
     RootError {
         error: FsErrorPayload,
     },
+    #[serde(rename_all = "camelCase")]
     Done {
         list: FileList,
+        root_truncated: bool,
     },
     #[serde(rename_all = "camelCase")]
     Nested {
@@ -184,6 +209,7 @@ enum WalkStepResponse {
     Finished {
         delta: WalkDelta,
         truncated: bool,
+        walk_root_truncated: bool,
     },
 }
 
@@ -195,6 +221,10 @@ struct FinalizeWalkInput {
     deltas: Vec<WalkDelta>,
     truncated: bool,
     nested: Vec<NestedRepoResult>,
+    #[serde(default)]
+    walk_root_truncated: bool,
+    #[serde(default)]
+    include_root_truncated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,9 +257,14 @@ pub fn run(method: &str, input: Value) -> Result<Value, String> {
         "fileList.finalizeGit" => {
             let req: FinalizeGitInput = serde_json::from_value(input)
                 .map_err(|err| format!("invalid {method} input: {err}"))?;
+            let include_root = req.include_root_truncated;
             let res = finalize_git(req);
-            serde_json::to_value(res)
-                .map_err(|err| format!("failed to serialize {method} output: {err}"))
+            if include_root {
+                serde_json::to_value(res)
+            } else {
+                serde_json::to_value(res.list)
+            }
+            .map_err(|err| format!("failed to serialize {method} output: {err}"))
         }
         "fileList.walkStep" => {
             let req: WalkStepInput = serde_json::from_value(input)
@@ -241,9 +276,14 @@ pub fn run(method: &str, input: Value) -> Result<Value, String> {
         "fileList.finalizeWalk" => {
             let req: FinalizeWalkInput = serde_json::from_value(input)
                 .map_err(|err| format!("invalid {method} input: {err}"))?;
+            let include_root = req.include_root_truncated;
             let res = finalize_walk(req);
-            serde_json::to_value(res)
-                .map_err(|err| format!("failed to serialize {method} output: {err}"))
+            if include_root {
+                serde_json::to_value(res)
+            } else {
+                serde_json::to_value(res.list)
+            }
+            .map_err(|err| format!("failed to serialize {method} output: {err}"))
         }
         "fileList.listFolder" => {
             let req: ListFolderInput = serde_json::from_value(input)
@@ -317,12 +357,13 @@ fn current_cap(limit: usize, overflow_count: usize) -> usize {
 
 struct FairSelection {
     paths: Vec<String>,
+    dropped: Vec<String>,
     truncated: bool,
 }
 
 /// Picks up to `limit` paths across groups with water-filling fairness: smaller groups keep all
 /// paths while oversized groups share the remaining budget equally, keeping shallowest paths first
-/// inside each group. Returns paths sorted by JS UTF-16 code units.
+/// inside each group. Returns paths sorted by JS UTF-16 code units alongside any dropped paths.
 fn select_fair_paths(groups: Vec<Vec<String>>, limit: usize) -> FairSelection {
     let mut non_empty: Vec<Vec<String>> = Vec::new();
     let mut raw_total = 0usize;
@@ -337,6 +378,7 @@ fn select_fair_paths(groups: Vec<Vec<String>>, limit: usize) -> FairSelection {
     if raw_total == 0 {
         return FairSelection {
             paths: Vec::new(),
+            dropped: Vec::new(),
             truncated: false,
         };
     }
@@ -347,12 +389,18 @@ fn select_fair_paths(groups: Vec<Vec<String>>, limit: usize) -> FairSelection {
         }
         return FairSelection {
             paths: sorted_unique(merged),
+            dropped: Vec::new(),
             truncated: false,
         };
     }
     if limit == 0 {
+        let mut merged = Vec::with_capacity(raw_total);
+        for group in non_empty {
+            merged.extend(group);
+        }
         return FairSelection {
             paths: Vec::new(),
+            dropped: sorted_unique(merged),
             truncated: true,
         };
     }
@@ -379,6 +427,7 @@ fn select_fair_paths(groups: Vec<Vec<String>>, limit: usize) -> FairSelection {
         }
         return FairSelection {
             paths: sorted_unique(merged),
+            dropped: Vec::new(),
             truncated: false,
         };
     }
@@ -407,21 +456,170 @@ fn select_fair_paths(groups: Vec<Vec<String>>, limit: usize) -> FairSelection {
     }
 
     let mut picked = Vec::with_capacity(limit);
+    let mut dropped = Vec::with_capacity(unique_total.saturating_sub(limit));
     for (mut group, quota) in deduped.into_iter().zip(quotas) {
         if quota == 0 {
+            dropped.extend(group);
             continue;
         }
         if quota >= group.len() {
             picked.extend(group);
         } else {
             group.select_nth_unstable_by(quota, |a, b| by_depth_then_utf16(a, b));
-            group.truncate(quota);
+            let rest = group.split_off(quota);
             picked.extend(group);
+            dropped.extend(rest);
         }
     }
     FairSelection {
         paths: sorted_unique(picked),
+        dropped,
         truncated: true,
+    }
+}
+
+fn folder_of(relative: &str) -> &str {
+    relative.rfind('/').map_or("", |slash| &relative[..slash])
+}
+
+fn has_ancestor_folder(folder: &str, set: &HashSet<String>) -> bool {
+    let mut cur = folder_of(folder);
+    while !cur.is_empty() {
+        if set.contains(cur) {
+            return true;
+        }
+        cur = folder_of(cur);
+    }
+    false
+}
+
+fn first_missing_folder_prefix<'a>(folder: &'a str, known_folders: &HashSet<String>) -> &'a str {
+    for (idx, b) in folder.bytes().enumerate() {
+        if b == b'/' && idx > 0 {
+            let prefix = &folder[..idx];
+            if !known_folders.contains(prefix) {
+                return prefix;
+            }
+        }
+    }
+    folder
+}
+
+fn outermost_folders(candidates: HashSet<String>) -> HashSet<String> {
+    let mut ordered: Vec<String> = candidates.into_iter().collect();
+    ordered.sort_by(|a, b| by_depth_then_utf16(a, b));
+    let mut minimal = HashSet::with_capacity(ordered.len());
+    for folder in ordered {
+        if !has_ancestor_folder(&folder, &minimal) {
+            minimal.insert(folder);
+        }
+    }
+    minimal
+}
+
+struct PartialFoldersResult {
+    partial_folders: Vec<String>,
+    root_truncated: bool,
+}
+
+/// Resolves the outermost folders whose contents were dropped or left unread during a truncated
+/// listing, bounded to `limit` by collapsing deepest folders into their parent when needed.
+fn collect_partial_folders(
+    kept_paths: &[String],
+    kept_folders: &[String],
+    dropped_paths: &[String],
+    extra_partial: &[String],
+    limit: usize,
+) -> PartialFoldersResult {
+    if dropped_paths.is_empty() && extra_partial.is_empty() {
+        return PartialFoldersResult {
+            partial_folders: Vec::new(),
+            root_truncated: false,
+        };
+    }
+
+    let mut kept_known_folders = HashSet::new();
+    let mut add_ancestors = |folder: &str| {
+        let mut cur = folder;
+        while !cur.is_empty() && kept_known_folders.insert(cur.to_string()) {
+            cur = folder_of(cur);
+        }
+    };
+    for file in kept_paths {
+        add_ancestors(folder_of(file));
+    }
+    for folder in kept_folders {
+        add_ancestors(folder);
+    }
+
+    let mut candidates = HashSet::new();
+    let mut root_truncated = false;
+    for file in dropped_paths {
+        let parent = folder_of(file);
+        if parent.is_empty() {
+            root_truncated = true;
+            continue;
+        }
+        candidates.insert(first_missing_folder_prefix(parent, &kept_known_folders).to_string());
+    }
+    for folder in extra_partial {
+        if folder.is_empty() {
+            root_truncated = true;
+            continue;
+        }
+        candidates.insert(first_missing_folder_prefix(folder, &kept_known_folders).to_string());
+    }
+    if candidates.is_empty() {
+        return PartialFoldersResult {
+            partial_folders: Vec::new(),
+            root_truncated,
+        };
+    }
+    if limit == 0 {
+        return PartialFoldersResult {
+            partial_folders: Vec::new(),
+            root_truncated: true,
+        };
+    }
+
+    let mut minimal = outermost_folders(candidates);
+    while minimal.len() > limit {
+        let max_depth = minimal
+            .iter()
+            .map(String::as_str)
+            .map(path_depth)
+            .max()
+            .unwrap_or(0);
+        if max_depth == 0 {
+            root_truncated = true;
+            let mut sorted: Vec<String> = minimal.into_iter().collect();
+            sorted.sort_by(|a, b| cmp_utf16(a, b));
+            sorted.truncate(limit);
+            return PartialFoldersResult {
+                partial_folders: sorted,
+                root_truncated,
+            };
+        }
+        let mut next = HashSet::with_capacity(minimal.len());
+        for folder in minimal {
+            if path_depth(&folder) == max_depth {
+                let parent = folder_of(&folder);
+                if !parent.is_empty() {
+                    next.insert(parent.to_string());
+                } else {
+                    root_truncated = true;
+                }
+            } else {
+                next.insert(folder);
+            }
+        }
+        minimal = outermost_folders(next);
+    }
+    let mut sorted: Vec<String> = minimal.into_iter().collect();
+    sorted.sort_by(|a, b| cmp_utf16(a, b));
+    PartialFoldersResult {
+        partial_folders: sorted,
+        root_truncated,
     }
 }
 
@@ -690,7 +888,7 @@ fn scan_empty_folders(
         }
 
         fn scan(&mut self, dir_path: &Path, folder: &str, depth: usize) {
-            let Ok(snapshot) = read_dir_snapshot(dir_path) else {
+            let Ok(mut snapshot) = read_dir_snapshot(dir_path) else {
                 return;
             };
             self.budget -= snapshot.total_entries as i64;
@@ -701,6 +899,7 @@ fn scan_empty_folders(
             if (depth as i64) >= self.max_depth || snapshot.has_git {
                 return;
             }
+            snapshot.entries.sort_by(|(a, _), (b, _)| cmp_utf16(a, b));
             for (name, ft) in snapshot.entries {
                 if self.full() {
                     return;
@@ -720,15 +919,20 @@ fn scan_empty_folders(
         max_depth,
         folder_limit,
     };
-    for &candidate in candidates {
+    let ordered_candidates = sorted_unique(
+        candidates
+            .iter()
+            .filter_map(|candidate| {
+                candidate
+                    .strip_suffix('/')
+                    .filter(|folder| !folder.is_empty())
+                    .map(str::to_string)
+            })
+            .collect(),
+    );
+    for folder in &ordered_candidates {
         if state.full() {
             break;
-        }
-        let Some(folder) = candidate.strip_suffix('/') else {
-            continue;
-        };
-        if folder.is_empty() {
-            continue;
         }
         let Some(dir_path) = git_directory(root, folder) else {
             continue;
@@ -901,10 +1105,10 @@ fn prepare_git(req: &PrepareGitInput) -> Result<PrepareGitResponse, String> {
 
     if req.depth == 0 && ignored.split('\0').any(|entry| entry == "./") {
         let paths_truncated = own_paths.len() > limit;
-        let kept = if paths_truncated {
-            own_paths[..limit].to_vec()
+        let (kept, dropped) = if paths_truncated {
+            (own_paths[..limit].to_vec(), own_paths[limit..].to_vec())
         } else {
-            own_paths
+            (own_paths, Vec::new())
         };
         let top = match fs::canonicalize(&req.root) {
             Ok(path) => path,
@@ -919,25 +1123,40 @@ fn prepare_git(req: &PrepareGitInput) -> Result<PrepareGitResponse, String> {
             Ok(list) => list,
             Err(error) => return Ok(PrepareGitResponse::RootError { error }),
         };
+        let partial =
+            collect_partial_folders(&kept, &empty_candidates, &dropped, &[], folder_limit);
+        let root_truncated = partial.root_truncated || own.truncated;
         return Ok(PrepareGitResponse::IgnoredAll {
             paths: kept,
             empty_candidates,
             own,
             paths_truncated,
+            partial_folders: (!partial.partial_folders.is_empty())
+                .then_some(partial.partial_folders),
+            root_truncated,
         });
     }
 
     if nested.is_empty() || req.depth >= req.max_nested_depth {
         let own_over_limit = own_paths.len() > limit;
         let nested_truncated = !nested.is_empty() && own_over_limit;
+        let extra_partial = if nested_truncated { nested } else { Vec::new() };
         let selected = if own_over_limit {
             select_fair_paths(group_by_top_segment(&own_paths), limit)
         } else {
             FairSelection {
                 paths: own_paths,
+                dropped: Vec::new(),
                 truncated: false,
             }
         };
+        let partial = collect_partial_folders(
+            &selected.paths,
+            &empty_candidates,
+            &selected.dropped,
+            &extra_partial,
+            folder_limit,
+        );
         let ignored_budget = limit.saturating_sub(selected.paths.len());
         let own_ignored = ignored_entries(ignored, ignored_budget);
         return Ok(PrepareGitResponse::Ready {
@@ -945,6 +1164,9 @@ fn prepare_git(req: &PrepareGitInput) -> Result<PrepareGitResponse, String> {
             empty_candidates,
             ignored: own_ignored.files,
             ignored_folders: own_ignored.folders,
+            partial_folders: (!partial.partial_folders.is_empty())
+                .then_some(partial.partial_folders),
+            root_truncated: partial.root_truncated,
             truncated: selected.truncated || nested_truncated || own_ignored.truncated,
         });
     }
@@ -975,7 +1197,7 @@ fn prepare_git(req: &PrepareGitInput) -> Result<PrepareGitResponse, String> {
     })
 }
 
-fn finalize_git(req: FinalizeGitInput) -> FileList {
+fn finalize_git(req: FinalizeGitInput) -> FinalizeListResult {
     let limit = clamp_non_negative_usize(req.limit);
     let folder_limit = clamp_non_negative_usize(req.folder_limit);
 
@@ -983,16 +1205,19 @@ fn finalize_git(req: FinalizeGitInput) -> FileList {
     let mut nested_folders: Vec<String> = Vec::new();
     let mut nested_ignored_files: Vec<String> = Vec::new();
     let mut nested_ignored_folders: Vec<String> = Vec::new();
+    let mut nested_partial_folders: Vec<String> = Vec::new();
     let mut nested_external_symlinks: Vec<String> = Vec::new();
     let mut nested_truncated = false;
 
     for item in req.nested {
         let prefix = item.prefix;
         let sub = item.sub;
+        let sub_root_truncated = item.root_truncated;
         let has_paths = !sub.paths.is_empty();
         let has_folders = !sub.folders.is_empty();
         let has_ignored = sub.ignored.as_ref().is_some_and(|v| !v.is_empty());
         let has_ignored_folders = sub.ignored_folders.as_ref().is_some_and(|v| !v.is_empty());
+        let has_partial_folders = sub.partial_folders.as_ref().is_some_and(|v| !v.is_empty());
         let has_ext_symlinks = sub
             .external_symlinks
             .as_ref()
@@ -1019,12 +1244,26 @@ fn finalize_git(req: FinalizeGitInput) -> FileList {
                 nested_ignored_folders.push(format!("{prefix}/{f}"));
             }
         }
+        if sub_root_truncated {
+            nested_partial_folders.push(prefix.clone());
+        } else if let Some(partial) = sub.partial_folders {
+            for f in partial {
+                nested_partial_folders.push(format!("{prefix}/{f}"));
+            }
+        }
         if let Some(links) = sub.external_symlinks {
             for link in links {
                 nested_external_symlinks.push(format!("{prefix}/{link}"));
             }
         }
-        if !has_paths && !has_folders && !has_ignored && !has_ignored_folders && !has_ext_symlinks {
+        if !has_paths
+            && !has_folders
+            && !has_ignored
+            && !has_ignored_folders
+            && !has_partial_folders
+            && !has_ext_symlinks
+            && !sub_root_truncated
+        {
             nested_folders.push(prefix);
         }
         if sub.truncated {
@@ -1045,6 +1284,15 @@ fn finalize_git(req: FinalizeGitInput) -> FileList {
     } else {
         req.own_empty_folders
     };
+
+    let partial = collect_partial_folders(
+        &kept,
+        &all_folders,
+        &selected.dropped,
+        &nested_partial_folders,
+        folder_limit,
+    );
+    let partial_folders = (!partial.partial_folders.is_empty()).then_some(partial.partial_folders);
 
     let all_external_symlinks = if !nested_external_symlinks.is_empty() {
         let mut sorted = sorted_unique(nested_external_symlinks);
@@ -1069,13 +1317,17 @@ fn finalize_git(req: FinalizeGitInput) -> FileList {
     }
 
     if nested_ignored_files.is_empty() && nested_ignored_folders.is_empty() {
-        return FileList {
-            paths: kept,
-            folders: all_folders,
-            ignored: Some(own_ignored_files),
-            ignored_folders: Some(own_ignored_folders),
-            external_symlinks: all_external_symlinks,
-            truncated: truncated_paths || own_ignored_truncated,
+        return FinalizeListResult {
+            list: FileList {
+                paths: kept,
+                folders: all_folders,
+                ignored: Some(own_ignored_files),
+                ignored_folders: Some(own_ignored_folders),
+                partial_folders,
+                external_symlinks: all_external_symlinks,
+                truncated: truncated_paths || own_ignored_truncated,
+            },
+            root_truncated: partial.root_truncated,
         };
     }
 
@@ -1086,13 +1338,17 @@ fn finalize_git(req: FinalizeGitInput) -> FileList {
         &nested_ignored_folders,
         ignored_budget,
     );
-    FileList {
-        paths: kept,
-        folders: all_folders,
-        ignored: Some(merged_ignored.files),
-        ignored_folders: Some(merged_ignored.folders),
-        external_symlinks: all_external_symlinks,
-        truncated: truncated_paths || own_ignored_truncated || merged_ignored.truncated,
+    FinalizeListResult {
+        list: FileList {
+            paths: kept,
+            folders: all_folders,
+            ignored: Some(merged_ignored.files),
+            ignored_folders: Some(merged_ignored.folders),
+            partial_folders,
+            external_symlinks: all_external_symlinks,
+            truncated: truncated_paths || own_ignored_truncated || merged_ignored.truncated,
+        },
+        root_truncated: partial.root_truncated,
     }
 }
 
@@ -1108,6 +1364,7 @@ struct WalkState {
     folder_count: usize,
     external_symlink_count: usize,
     truncated: bool,
+    walk_root_truncated: bool,
 }
 
 impl WalkState {
@@ -1128,6 +1385,7 @@ fn into_walk_delta(
     mut map: HashMap<String, Vec<String>>,
     folders: Vec<String>,
     external_symlinks: Vec<String>,
+    partial_folders: Vec<String>,
 ) -> WalkDelta {
     let mut dir_groups = Vec::with_capacity(order.len());
     for key in order {
@@ -1139,6 +1397,7 @@ fn into_walk_delta(
         dir_groups,
         folders,
         external_symlinks,
+        partial_folders,
     }
 }
 
@@ -1169,12 +1428,15 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
         }
 
         if cursor.completed_depth >= 1 && act_count > limit {
+            let mut delta = WalkDelta::default();
             if !cursor.next_level.is_empty() {
                 trunc = true;
+                delta.partial_folders = cursor.next_level;
             }
             return WalkStepResponse::Finished {
-                delta: WalkDelta::default(),
+                delta,
                 truncated: trunc,
+                walk_root_truncated: cursor.walk_root_truncated,
             };
         }
 
@@ -1191,6 +1453,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
             folder_count: cursor.folder_count,
             external_symlink_count: cursor.external_symlink_count,
             truncated: trunc,
+            walk_root_truncated: cursor.walk_root_truncated,
         }
     } else {
         let top_path = match fs::canonicalize(&req.root) {
@@ -1214,6 +1477,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
             folder_count: 0,
             external_symlink_count: 0,
             truncated: false,
+            walk_root_truncated: false,
         }
     };
 
@@ -1222,6 +1486,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
     let mut delta_dir_groups: HashMap<String, Vec<String>> = HashMap::new();
     let mut delta_folders: Vec<String> = Vec::new();
     let mut delta_external_symlinks: Vec<String> = Vec::new();
+    let mut delta_partial_folders: Vec<String> = Vec::new();
 
     while !state.level.is_empty() && (state.depth as i64) <= req.max_depth {
         state.level.sort_by(|a, b| cmp_utf16(a, b));
@@ -1233,11 +1498,13 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
             let group_key = directory_group_key(directory);
             if !directory.is_empty() {
                 if state.overflow_dir_groups.contains(group_key) {
+                    delta_partial_folders.push(directory.clone());
                     continue;
                 }
                 let existing = state.dir_group_counts.get(group_key).copied().unwrap_or(0);
                 if existing >= current_cap(limit, state.overflow_count) {
                     state.mark_dir_overflow(group_key);
+                    delta_partial_folders.push(directory.clone());
                     continue;
                 }
             }
@@ -1282,6 +1549,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
 
                 if is_symlink_entry(&ft) {
                     if !directory.is_empty() && state.overflow_dir_groups.contains(group_key) {
+                        delta_partial_folders.push(directory.clone());
                         break;
                     }
                     // Never recurse into symlinked folders; record external ones for the UI.
@@ -1309,6 +1577,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
                         if directory.is_empty() {
                             continue;
                         }
+                        delta_partial_folders.push(directory.clone());
                         break;
                     }
                     if !ft.is_file() {
@@ -1320,8 +1589,10 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
                 if existing_count >= cap {
                     state.mark_dir_overflow(group_key);
                     if directory.is_empty() {
+                        state.walk_root_truncated = true;
                         continue;
                     }
+                    delta_partial_folders.push(directory.clone());
                     break;
                 }
 
@@ -1355,6 +1626,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
                 folder_count: state.folder_count,
                 external_symlink_count: state.external_symlink_count,
                 truncated: state.truncated,
+                walk_root_truncated: state.walk_root_truncated,
             };
             return WalkStepResponse::Nested {
                 cursor,
@@ -1365,6 +1637,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
                     delta_dir_groups,
                     delta_folders,
                     delta_external_symlinks,
+                    delta_partial_folders,
                 ),
             };
         }
@@ -1372,6 +1645,7 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
         if state.depth >= 1 && state.active_count > limit {
             if !next.is_empty() {
                 state.truncated = true;
+                delta_partial_folders.extend(next);
             }
             break;
         }
@@ -1386,8 +1660,10 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
                 delta_dir_groups,
                 delta_folders,
                 delta_external_symlinks,
+                delta_partial_folders,
             ),
             truncated: state.truncated,
+            walk_root_truncated: state.walk_root_truncated,
         };
     }
 
@@ -1399,6 +1675,14 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
     }
     let own_folders = sorted_unique(delta_folders);
     let selected = select_fair_paths(groups, limit);
+    let partial = collect_partial_folders(
+        &selected.paths,
+        &own_folders,
+        &selected.dropped,
+        &delta_partial_folders,
+        folder_limit,
+    );
+    let partial_folders = (!partial.partial_folders.is_empty()).then_some(partial.partial_folders);
     let external_symlinks = if !delta_external_symlinks.is_empty() {
         let mut sorted = sorted_unique(delta_external_symlinks);
         sorted.truncate(folder_limit);
@@ -1413,13 +1697,15 @@ fn walk_step(req: WalkStepInput) -> WalkStepResponse {
             folders: own_folders,
             ignored: None,
             ignored_folders: None,
+            partial_folders,
             external_symlinks,
             truncated: state.truncated || selected.truncated,
         },
+        root_truncated: state.walk_root_truncated || partial.root_truncated,
     }
 }
 
-fn finalize_walk(req: FinalizeWalkInput) -> FileList {
+fn finalize_walk(req: FinalizeWalkInput) -> FinalizeListResult {
     let limit = clamp_non_negative_usize(req.limit);
     let folder_limit = clamp_non_negative_usize(req.folder_limit);
 
@@ -1427,6 +1713,7 @@ fn finalize_walk(req: FinalizeWalkInput) -> FileList {
     let mut dir_groups_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut own_folders: Vec<String> = Vec::new();
     let mut own_external_symlinks: Vec<String> = Vec::new();
+    let mut walk_partial: Vec<String> = Vec::new();
 
     for delta in req.deltas {
         for (key, paths) in delta.dir_groups {
@@ -1439,6 +1726,7 @@ fn finalize_walk(req: FinalizeWalkInput) -> FileList {
         }
         own_folders.extend(delta.folders);
         own_external_symlinks.extend(delta.external_symlinks);
+        walk_partial.extend(delta.partial_folders);
     }
 
     let mut all_groups = Vec::with_capacity(dir_groups_order.len() + req.nested.len());
@@ -1451,16 +1739,19 @@ fn finalize_walk(req: FinalizeWalkInput) -> FileList {
     let mut nested_folders: Vec<String> = Vec::new();
     let mut nested_ignored_files: Vec<String> = Vec::new();
     let mut nested_ignored_folders: Vec<String> = Vec::new();
+    let mut nested_partial_folders: Vec<String> = Vec::new();
     let mut nested_external_symlinks: Vec<String> = Vec::new();
     let mut nested_truncated = false;
 
     for item in req.nested {
         let prefix = item.prefix;
         let sub = item.sub;
+        let sub_root_truncated = item.root_truncated;
         let has_paths = !sub.paths.is_empty();
         let has_folders = !sub.folders.is_empty();
         let has_ignored = sub.ignored.as_ref().is_some_and(|v| !v.is_empty());
         let has_ignored_folders = sub.ignored_folders.as_ref().is_some_and(|v| !v.is_empty());
+        let has_partial_folders = sub.partial_folders.as_ref().is_some_and(|v| !v.is_empty());
         let has_ext_symlinks = sub
             .external_symlinks
             .as_ref()
@@ -1487,12 +1778,26 @@ fn finalize_walk(req: FinalizeWalkInput) -> FileList {
                 nested_ignored_folders.push(format!("{prefix}/{f}"));
             }
         }
+        if sub_root_truncated {
+            nested_partial_folders.push(prefix.clone());
+        } else if let Some(partial) = sub.partial_folders {
+            for f in partial {
+                nested_partial_folders.push(format!("{prefix}/{f}"));
+            }
+        }
         if let Some(links) = sub.external_symlinks {
             for link in links {
                 nested_external_symlinks.push(format!("{prefix}/{link}"));
             }
         }
-        if !has_paths && !has_folders && !has_ignored && !has_ignored_folders && !has_ext_symlinks {
+        if !has_paths
+            && !has_folders
+            && !has_ignored
+            && !has_ignored_folders
+            && !has_partial_folders
+            && !has_ext_symlinks
+            && !sub_root_truncated
+        {
             nested_folders.push(prefix);
         }
         if sub.truncated {
@@ -1515,6 +1820,17 @@ fn finalize_walk(req: FinalizeWalkInput) -> FileList {
         own_folders
     };
 
+    walk_partial.extend(nested_partial_folders);
+    let partial = collect_partial_folders(
+        &kept,
+        &all_folders,
+        &selected.dropped,
+        &walk_partial,
+        folder_limit,
+    );
+    let partial_folders = (!partial.partial_folders.is_empty()).then_some(partial.partial_folders);
+    let root_truncated = req.walk_root_truncated || partial.root_truncated;
+
     let all_external_symlinks =
         if !own_external_symlinks.is_empty() || !nested_external_symlinks.is_empty() {
             let mut merged = own_external_symlinks;
@@ -1527,13 +1843,17 @@ fn finalize_walk(req: FinalizeWalkInput) -> FileList {
         };
 
     if nested_ignored_files.is_empty() && nested_ignored_folders.is_empty() {
-        return FileList {
-            paths: kept,
-            folders: all_folders,
-            ignored: None,
-            ignored_folders: None,
-            external_symlinks: all_external_symlinks,
-            truncated: truncated_paths,
+        return FinalizeListResult {
+            list: FileList {
+                paths: kept,
+                folders: all_folders,
+                ignored: None,
+                ignored_folders: None,
+                partial_folders,
+                external_symlinks: all_external_symlinks,
+                truncated: truncated_paths,
+            },
+            root_truncated,
         };
     }
 
@@ -1545,13 +1865,17 @@ fn finalize_walk(req: FinalizeWalkInput) -> FileList {
         &nested_ignored_folders,
         ignored_budget,
     );
-    FileList {
-        paths: kept,
-        folders: all_folders,
-        ignored: Some(merged_ignored.files),
-        ignored_folders: Some(merged_ignored.folders),
-        external_symlinks: all_external_symlinks,
-        truncated: truncated_paths || merged_ignored.truncated,
+    FinalizeListResult {
+        list: FileList {
+            paths: kept,
+            folders: all_folders,
+            ignored: Some(merged_ignored.files),
+            ignored_folders: Some(merged_ignored.folders),
+            partial_folders,
+            external_symlinks: all_external_symlinks,
+            truncated: truncated_paths || merged_ignored.truncated,
+        },
+        root_truncated,
     }
 }
 
@@ -1774,6 +2098,86 @@ mod tests {
         // `logs/` had child `logs/a.log` so only `dist/` and `logs/a.log` survive.
         assert_eq!(res["ownIgnoredTagged"], json!(["dist/", "logs/a.log"]));
         assert_eq!(res["ownIgnoredOverLimit"], false);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_partial_folders_bounds_and_collapses_deepest_branches() {
+        let kept = vec!["keep/ok.ts".to_string()];
+        let mut dropped = Vec::new();
+        for i in 0..6 {
+            dropped.push(format!("bulk/d{i}/a.txt"));
+            dropped.push(format!("bulk/d{i}/b.txt"));
+        }
+        let res = collect_partial_folders(&kept, &[], &dropped, &[], 3);
+        assert_eq!(res.partial_folders, vec!["bulk"]);
+        assert!(!res.root_truncated);
+
+        // Root-level dropped files set root_truncated without emitting "".
+        let root_drop = collect_partial_folders(
+            &["a.txt".to_string()],
+            &[],
+            &["b.txt".to_string()],
+            &["child-repo".to_string()],
+            10,
+        );
+        assert_eq!(root_drop.partial_folders, vec!["child-repo"]);
+        assert!(root_drop.root_truncated);
+    }
+
+    #[test]
+    fn scan_empty_folders_orders_candidates_and_entries_deterministically() {
+        let base = make_temp_dir("empty-order");
+        for root_name in ["z-root", "m-root", "a-root"] {
+            for child in ["d-z", "d-m", "d-a"] {
+                fs::create_dir_all(base.join(root_name).join(child)).unwrap();
+            }
+        }
+        let found = scan_empty_folders(&base, &["z-root/", "m-root/", "a-root/"], 20, 50, 7);
+        assert_eq!(
+            found,
+            vec![
+                "a-root/d-a",
+                "a-root/d-m",
+                "a-root/d-z",
+                "m-root/d-a",
+                "m-root/d-m",
+                "m-root/d-z",
+            ]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn walk_step_records_partial_folders_for_overflow_and_unvisited_bfs_levels() {
+        let base = make_temp_dir("walk-partial");
+        for branch in ["a", "b", "c"] {
+            fs::create_dir_all(base.join(branch)).unwrap();
+            for i in 0..4 {
+                fs::write(base.join(branch).join(format!("f{i}.txt")), "").unwrap();
+            }
+        }
+        fs::create_dir_all(base.join("d/sub")).unwrap();
+        fs::write(base.join("d/sub/deep.txt"), "").unwrap();
+
+        let platform = if cfg!(windows) { "win32" } else { "darwin" };
+        let res = run(
+            "fileList.walkStep",
+            json!({
+                "root": base.to_string_lossy(),
+                "platform": platform,
+                "limit": 8,
+                "nestedDepth": 0,
+                "maxNestedDepth": 4,
+                "maxDepth": 20,
+                "folderLimit": 50
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["kind"], "done");
+        assert_eq!(res["list"]["truncated"], true);
+        assert_eq!(res["list"]["partialFolders"], json!(["a", "b", "c", "d"]));
 
         let _ = fs::remove_dir_all(&base);
     }

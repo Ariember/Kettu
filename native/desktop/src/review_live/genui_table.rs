@@ -111,6 +111,7 @@ pub(crate) fn toggle_all_visible_rows(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn format_table_answer(
     table: &GenUiTable,
     draft: Option<&GenUiDraft>,

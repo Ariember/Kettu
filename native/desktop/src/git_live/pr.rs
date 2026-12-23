@@ -1,11 +1,133 @@
 //! Live Git pull request models, form draft persistence, and validation helpers.
 use gpui::{Entity, Subscription};
 use gpui_component::input::{InputState, TextareaState};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) const MAX_PR_TITLE_CHARS: usize = 256;
 pub(crate) const MAX_PR_BODY_CHARS: usize = 65_536;
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MergeMethod {
+    Squash,
+    Merge,
+    Rebase,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+impl MergeMethod {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Squash => "squash",
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MergeBlocker {
+    NotOpen,
+    Draft,
+    Conflicts,
+    ChecksFailed,
+    ChecksPending,
+    ChecksUnknown,
+    ChangesRequested,
+    ReviewRequired,
+    Discussions,
+    Behind,
+    Permission,
+    Queued,
+    Queue,
+    Methods,
+    Blocked,
+    Unknown,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MergeFailureReason {
+    Stale,
+    Blocked,
+    Method,
+    Permission,
+    Rejected,
+    Unconfirmed,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MergeOptions {
+    #[serde(default)]
+    pub head_oid: Option<String>,
+    pub base: String,
+    #[serde(default)]
+    pub methods: Vec<MergeMethod>,
+    #[serde(default)]
+    pub default_method: Option<MergeMethod>,
+    #[serde(default)]
+    pub blocker: Option<MergeBlocker>,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum MergeOptionsResponse {
+    Unsupported,
+    #[serde(rename_all = "camelCase")]
+    Options {
+        #[serde(default)]
+        head_oid: Option<String>,
+        base: String,
+        #[serde(default)]
+        methods: Vec<MergeMethod>,
+        #[serde(default)]
+        default_method: Option<MergeMethod>,
+        #[serde(default)]
+        blocker: Option<MergeBlocker>,
+    },
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct MergeState {
+    pub options: Option<MergeOptions>,
+    pub unsupported: bool,
+    pub failed: bool,
+    pub selected_method: Option<MergeMethod>,
+    pub last_failure: Option<(MergeFailureReason, Option<MergeBlocker>)>,
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+impl MergeState {
+    pub(crate) fn resolved_method(&self) -> Option<MergeMethod> {
+        let options = self.options.as_ref()?;
+        if let Some(chosen) = self.selected_method
+            && options.methods.contains(&chosen)
+        {
+            return Some(chosen);
+        }
+        if let Some(default) = options.default_method
+            && options.methods.contains(&default)
+        {
+            return Some(default);
+        }
+        options.methods.first().copied()
+    }
+
+    pub(crate) fn can_merge(&self) -> bool {
+        self.options.as_ref().is_some_and(|opts| {
+            opts.blocker.is_none() && opts.head_oid.is_some() && self.resolved_method().is_some()
+        })
+    }
+}
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +177,7 @@ impl PrExpected {
     }
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PrNone {
@@ -73,6 +196,22 @@ pub(crate) struct PrNone {
     pub confirm_token: Option<String>,
     #[serde(default)]
     pub uncommitted_count: usize,
+    #[serde(default)]
+    pub committable_count: usize,
+    #[serde(default)]
+    pub ahead_count: usize,
+    #[serde(default)]
+    pub pushes_first: bool,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    #[serde(default)]
+    pub is_default_branch: bool,
+    #[serde(default)]
+    pub can_guide_default: bool,
+    #[serde(default)]
+    pub suggested_branch: Option<String>,
+    #[serde(default)]
+    pub remote_web_url: Option<String>,
 }
 
 impl PrNone {
@@ -105,10 +244,18 @@ pub(crate) enum CheckOutcome {
     Pending,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PrCheckRun {
     pub name: String,
     pub outcome: CheckOutcome,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub completed_at: Option<u64>,
+    #[serde(default)]
+    pub canonical_url: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,9 +267,13 @@ pub(crate) enum ChecksState {
     Failing,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PrChecks {
     pub state: ChecksState,
+    #[serde(default)]
+    pub unknown: bool,
     pub passed: usize,
     pub failed: usize,
     pub pending: usize,
@@ -156,6 +307,7 @@ pub(crate) enum PrMergeable {
     Unknown,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PullRequestInfo {
@@ -165,7 +317,11 @@ pub(crate) struct PullRequestInfo {
     pub state: PrState,
     pub head: String,
     pub base: String,
+    #[serde(default)]
+    pub head_oid: Option<String>,
     pub author: Option<String>,
+    #[serde(default)]
+    pub author_bot: bool,
     pub review: Option<PrReview>,
     pub mergeable: PrMergeable,
     pub additions: usize,
@@ -173,10 +329,42 @@ pub(crate) struct PullRequestInfo {
     pub changed_files: usize,
     #[serde(default)]
     pub canonical_url: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub merged_at: Option<u64>,
+    #[serde(default)]
+    pub closed_at: Option<u64>,
     pub checks: PrChecks,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrDraftResponse {
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub fallback_from: Option<String>,
+}
+
 impl PullRequestInfo {
+    pub fn is_ready_to_merge(&self, blocker: Option<MergeBlocker>) -> bool {
+        blocker.is_none()
+            && self.state == PrState::Open
+            && !self.checks.unknown
+            && matches!(self.checks.state, ChecksState::Passing | ChecksState::None)
+            && self.mergeable == PrMergeable::Clean
+            && !matches!(
+                self.review,
+                Some(PrReview::ReviewRequired | PrReview::ChangesRequested)
+            )
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         matches!(self.state, PrState::Merged | PrState::Closed)
     }
@@ -226,16 +414,100 @@ pub(crate) enum PullRequestView {
     Pr(Box<PullRequestInfo>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CreatePrConfirmation {
-    pub confirm_token: String,
-    pub title: String,
-    pub body: String,
-    pub base: String,
-    pub draft: bool,
-    pub expected: PrExpected,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultBranchPrStep {
+    CreateBranch,
+    Commit,
+    Push,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrBranchValidation {
+    Ok,
+    Empty,
+    Invalid,
+    Exists,
+    SameAsBase,
+}
+
+pub(crate) fn validate_pr_branch_name(
+    raw_name: &str,
+    existing_branches: &[String],
+    base_branch: Option<&str>,
+) -> PrBranchValidation {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return PrBranchValidation::Empty;
+    }
+    if !super::is_valid_branch_name(name) {
+        return PrBranchValidation::Invalid;
+    }
+    if base_branch.is_some_and(|base| base == name) {
+        return PrBranchValidation::SameAsBase;
+    }
+    if existing_branches.iter().any(|existing| existing == name) {
+        return PrBranchValidation::Exists;
+    }
+    PrBranchValidation::Ok
+}
+
+pub(crate) fn plan_default_branch_pr_steps(
+    on_default: bool,
+    committable_count: usize,
+    needs_push: bool,
+) -> Vec<DefaultBranchPrStep> {
+    let mut steps = Vec::new();
+    if on_default {
+        steps.push(DefaultBranchPrStep::CreateBranch);
+    }
+    if committable_count > 0 {
+        steps.push(DefaultBranchPrStep::Commit);
+    }
+    if on_default || committable_count > 0 || needs_push {
+        steps.push(DefaultBranchPrStep::Push);
+    }
+    steps
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
+#[derive(Default)]
+pub(crate) struct PrGuideState {
+    pub branch_input: Option<Entity<InputState>>,
+    pub branch_subscription: Option<Subscription>,
+    pub commit_input: Option<Entity<TextareaState>>,
+    pub commit_subscription: Option<Subscription>,
+    pub pending_branch: Option<String>,
+    pub pending_commit: Option<String>,
+    pub prefilled_for_branch: Option<String>,
+    pub active: bool,
+    pub phase: Option<DefaultBranchPrStep>,
+    pub done: Vec<DefaultBranchPrStep>,
+    pub failed_step: Option<DefaultBranchPrStep>,
+    pub error: Option<String>,
+    pub writing_commit: bool,
+    pub target_base: Option<String>,
+}
+
+impl PrGuideState {
+    pub(crate) fn reset(&mut self) {
+        self.active = false;
+        self.phase = None;
+        self.done.clear();
+        self.failed_step = None;
+        self.error = None;
+        self.writing_commit = false;
+        self.target_base = None;
+        self.prefilled_for_branch = None;
+    }
+
+    pub(crate) fn mark_done(&mut self, step: DefaultBranchPrStep) {
+        if !self.done.contains(&step) {
+            self.done.push(step);
+        }
+    }
+}
+
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Default)]
 pub(crate) struct PrDraft {
     pub title_input: Option<Entity<InputState>>,
@@ -248,6 +520,13 @@ pub(crate) struct PrDraft {
     pub base_menu_open: bool,
     pub verify_pending: bool,
     pub clear_inputs: bool,
+    pub drafting: bool,
+    pub draft_error: Option<String>,
+    pub drafted_for: Option<(String, String)>,
+    pub draft_fallback: Option<(String, String)>,
+    pub pending_fill_title: Option<String>,
+    pub pending_fill_body: Option<String>,
+    pub guide: PrGuideState,
 }
 
 impl PrDraft {
@@ -261,6 +540,15 @@ impl PrDraft {
             self.base_menu_open = false;
             self.verify_pending = false;
             self.clear_inputs = true;
+            self.drafting = false;
+            self.draft_error = None;
+            self.drafted_for = None;
+            self.draft_fallback = None;
+            self.pending_fill_title = None;
+            self.pending_fill_body = None;
+            if !self.guide.active {
+                self.guide.reset();
+            }
         }
         self.branch = branch.map(str::to_owned);
     }
@@ -270,6 +558,13 @@ impl PrDraft {
         self.base_menu_open = false;
         self.verify_pending = false;
         self.clear_inputs = true;
+        self.drafting = false;
+        self.draft_error = None;
+        self.drafted_for = None;
+        self.draft_fallback = None;
+        self.pending_fill_title = None;
+        self.pending_fill_body = None;
+        self.guide.reset();
     }
 }
 
@@ -381,5 +676,43 @@ mod tests {
         assert!(draft.base.is_none());
         assert!(!draft.draft_pr);
         assert!(!draft.verify_pending);
+
+        let existing = vec!["main".to_owned(), "feat/used".to_owned()];
+        assert_eq!(
+            validate_pr_branch_name("feat/new", &existing, Some("main")),
+            PrBranchValidation::Ok
+        );
+        assert_eq!(
+            validate_pr_branch_name("", &existing, Some("main")),
+            PrBranchValidation::Empty
+        );
+        assert_eq!(
+            validate_pr_branch_name("feat..bad", &existing, Some("main")),
+            PrBranchValidation::Invalid
+        );
+        assert_eq!(
+            validate_pr_branch_name("main", &existing, Some("main")),
+            PrBranchValidation::SameAsBase
+        );
+        assert_eq!(
+            validate_pr_branch_name("feat/used", &existing, Some("main")),
+            PrBranchValidation::Exists
+        );
+        assert_eq!(
+            plan_default_branch_pr_steps(true, 2, false),
+            vec![
+                DefaultBranchPrStep::CreateBranch,
+                DefaultBranchPrStep::Commit,
+                DefaultBranchPrStep::Push,
+            ]
+        );
+        assert_eq!(
+            plan_default_branch_pr_steps(true, 0, false),
+            vec![DefaultBranchPrStep::CreateBranch, DefaultBranchPrStep::Push]
+        );
+        assert_eq!(
+            plan_default_branch_pr_steps(false, 1, false),
+            vec![DefaultBranchPrStep::Commit, DefaultBranchPrStep::Push]
+        );
     }
 }

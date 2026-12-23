@@ -7,12 +7,29 @@ use gpui::{Context, Task, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Workbench, host::live, session::FAKE_AGENT, ui::Theme};
+use crate::{
+    Workbench,
+    composer::{
+        attachments::{WireHostAttachment, host_sync},
+        draft_quotes::DraftQuote,
+    },
+    host::live,
+    session::FAKE_AGENT,
+    ui::Theme,
+};
 
 pub(crate) const MAX_ITEM_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_STASH_ITEMS: usize = 50;
 pub(crate) const MAX_TOTAL_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_DRAFT_QUOTES: usize = 64;
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedQuotedStash {
+    pub(crate) text: String,
+    pub(crate) quotes: Vec<DraftQuote>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +49,12 @@ struct LoadResponse {
     draft: Option<String>,
     #[serde(default)]
     stash: Vec<String>,
+    #[serde(default)]
+    quotes: Vec<DraftQuote>,
+    #[serde(default)]
+    attachments: Vec<WireHostAttachment>,
+    #[serde(default)]
+    quoted_stash: Vec<PersistedQuotedStash>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +105,8 @@ struct PendingWrite {
 struct PreparedSave {
     draft: String,
     stash: Vec<String>,
+    quotes: Vec<DraftQuote>,
+    quoted_stash: Vec<PersistedQuotedStash>,
     fingerprint: (u64, usize),
     local_skipped: Option<SkipReason>,
 }
@@ -129,7 +154,10 @@ enum ReceiveOutcome {
     Ignored,
     ApplyLoaded {
         draft: Option<String>,
+        quotes: Vec<DraftQuote>,
+        attachments: Vec<WireHostAttachment>,
         stash: Vec<String>,
+        quoted_stash: Vec<PersistedQuotedStash>,
         should_flush_local: bool,
     },
     Saved {
@@ -390,17 +418,22 @@ impl State {
                             return ReceiveOutcome::Ignored;
                         }
                         let draft = resp.draft.and_then(sanitize_loaded_item);
+                        let quotes = sanitize_loaded_quotes(resp.quotes);
+                        let attachments = sanitize_loaded_attachments(resp.attachments);
                         let stash = sanitize_loaded_stash(resp.stash);
+                        let quoted_stash = sanitize_loaded_quoted_stash(resp.quoted_stash);
                         let should_flush_local = row.local_edited && row.dirty;
-                        let apply_draft = if row.local_edited || row.submitted_since_load {
-                            None
-                        } else {
-                            draft
-                        };
+                        let block_draft = row.local_edited || row.submitted_since_load;
+                        let apply_draft = if block_draft { None } else { draft };
+                        let apply_quotes = if block_draft { Vec::new() } else { quotes };
+                        let apply_attachments = if block_draft { Vec::new() } else { attachments };
                         row.submitted_since_load = false;
                         ReceiveOutcome::ApplyLoaded {
                             draft: apply_draft,
+                            quotes: apply_quotes,
+                            attachments: apply_attachments,
                             stash,
+                            quoted_stash,
                             should_flush_local,
                         }
                     }
@@ -583,7 +616,85 @@ fn sanitize_loaded_stash(items: Vec<String>) -> Vec<String> {
     out
 }
 
-fn prepare_save_payload(raw_draft: &str, manual_stash: &[String]) -> PreparedSave {
+fn quote_bytes(q: &DraftQuote) -> usize {
+    q.id.len() + q.text.len() + q.entry_id.as_deref().map_or(0, str::len)
+}
+
+fn sanitize_loaded_quote(mut quote: DraftQuote) -> Option<DraftQuote> {
+    if !crate::composer::draft_quotes::is_valid_quote_id(&quote.id)
+        || quote.text.trim().is_empty()
+        || quote.text.len() > MAX_ITEM_BYTES
+        || quote.text.contains('\0')
+    {
+        return None;
+    }
+    quote.entry_id = quote
+        .entry_id
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\0'));
+    quote.turn_number = quote.turn_number.filter(|&n| n >= 1);
+    Some(quote)
+}
+
+fn sanitize_loaded_quotes(items: Vec<DraftQuote>) -> Vec<DraftQuote> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for item in items {
+        if out.len() >= MAX_DRAFT_QUOTES {
+            break;
+        }
+        let Some(clean) = sanitize_loaded_quote(item) else {
+            continue;
+        };
+        if !seen.insert(clean.id.clone()) {
+            continue;
+        }
+        let bytes = quote_bytes(&clean);
+        if total.saturating_add(bytes) > MAX_TOTAL_BYTES {
+            break;
+        }
+        total += bytes;
+        out.push(clean);
+    }
+    out
+}
+
+fn sanitize_loaded_quoted_stash(items: Vec<PersistedQuotedStash>) -> Vec<PersistedQuotedStash> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for item in items {
+        if out.len() >= MAX_STASH_ITEMS {
+            break;
+        }
+        if item.text.contains('\0')
+            || item.text.len() > MAX_ITEM_BYTES
+            || (!item.text.trim().is_empty() && is_slash_command(&item.text))
+        {
+            continue;
+        }
+        let quotes = sanitize_loaded_quotes(item.quotes);
+        if quotes.is_empty() {
+            continue;
+        }
+        let bytes = item.text.len() + quotes.iter().map(quote_bytes).sum::<usize>();
+        if total.saturating_add(bytes) > MAX_TOTAL_BYTES {
+            break;
+        }
+        total += bytes;
+        out.push(PersistedQuotedStash {
+            text: item.text,
+            quotes,
+        });
+    }
+    out
+}
+
+fn prepare_save_payload(
+    raw_draft: &str,
+    raw_quotes: &[DraftQuote],
+    manual_stash: &[String],
+    manual_quoted_stash: &[PersistedQuotedStash],
+) -> PreparedSave {
     let mut local_skipped = None;
     let draft = if raw_draft.trim().is_empty() || raw_draft.contains('\0') {
         String::new()
@@ -598,6 +709,29 @@ fn prepare_save_payload(raw_draft: &str, manual_stash: &[String]) -> PreparedSav
     };
 
     let mut total = draft.len();
+    let mut quotes = Vec::new();
+    let mut seen_quotes = std::collections::BTreeSet::new();
+    for item in raw_quotes {
+        if quotes.len() >= MAX_DRAFT_QUOTES {
+            local_skipped.get_or_insert(SkipReason::TooLarge);
+            break;
+        }
+        if item.text.trim().is_empty()
+            || item.text.contains('\0')
+            || !crate::composer::draft_quotes::is_valid_quote_id(&item.id)
+            || !seen_quotes.insert(item.id.clone())
+        {
+            continue;
+        }
+        let bytes = quote_bytes(item);
+        if item.text.len() > MAX_ITEM_BYTES || total.saturating_add(bytes) > MAX_TOTAL_BYTES {
+            local_skipped.get_or_insert(SkipReason::TooLarge);
+            continue;
+        }
+        total += bytes;
+        quotes.push(item.clone());
+    }
+
     let mut stash = Vec::new();
     for item in manual_stash {
         if stash.len() >= MAX_STASH_ITEMS {
@@ -619,16 +753,77 @@ fn prepare_save_payload(raw_draft: &str, manual_stash: &[String]) -> PreparedSav
         stash.push(item.clone());
     }
 
-    let fingerprint = payload_fingerprint(&draft, &stash);
+    let mut quoted_stash = Vec::new();
+    for entry in manual_quoted_stash {
+        if stash.len() + quoted_stash.len() >= MAX_STASH_ITEMS {
+            local_skipped.get_or_insert(SkipReason::TooLarge);
+            break;
+        }
+        if entry.quotes.is_empty() || entry.text.contains('\0') {
+            continue;
+        }
+        if !entry.text.trim().is_empty() && is_slash_command(&entry.text) {
+            local_skipped.get_or_insert(SkipReason::Command);
+            continue;
+        }
+        if entry.text.len() > MAX_ITEM_BYTES {
+            local_skipped.get_or_insert(SkipReason::TooLarge);
+            continue;
+        }
+        let mut entry_quotes = Vec::new();
+        let mut entry_seen = std::collections::BTreeSet::new();
+        let mut entry_bytes = entry.text.len();
+        let mut entry_too_large = false;
+        for q in &entry.quotes {
+            if entry_quotes.len() >= MAX_DRAFT_QUOTES {
+                entry_too_large = true;
+                break;
+            }
+            if q.text.trim().is_empty()
+                || q.text.contains('\0')
+                || !crate::composer::draft_quotes::is_valid_quote_id(&q.id)
+                || !entry_seen.insert(q.id.clone())
+            {
+                continue;
+            }
+            if q.text.len() > MAX_ITEM_BYTES {
+                entry_too_large = true;
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(quote_bytes(q));
+            entry_quotes.push(q.clone());
+        }
+        if entry_too_large || total.saturating_add(entry_bytes) > MAX_TOTAL_BYTES {
+            local_skipped.get_or_insert(SkipReason::TooLarge);
+            continue;
+        }
+        if entry_quotes.is_empty() {
+            continue;
+        }
+        total += entry_bytes;
+        quoted_stash.push(PersistedQuotedStash {
+            text: entry.text.clone(),
+            quotes: entry_quotes,
+        });
+    }
+
+    let fingerprint = payload_fingerprint(&draft, &quotes, &stash, &quoted_stash);
     PreparedSave {
         draft,
         stash,
+        quotes,
+        quoted_stash,
         fingerprint,
         local_skipped,
     }
 }
 
-fn payload_fingerprint(draft: &str, stash: &[String]) -> (u64, usize) {
+fn payload_fingerprint(
+    draft: &str,
+    quotes: &[DraftQuote],
+    stash: &[String],
+    quoted_stash: &[PersistedQuotedStash],
+) -> (u64, usize) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -640,9 +835,79 @@ fn payload_fingerprint(draft: &str, stash: &[String]) -> (u64, usize) {
     };
     mix(draft.as_bytes());
     let mut total = draft.len();
+    mix(b"Q");
+    for q in quotes {
+        mix(q.id.as_bytes());
+        mix(q.text.as_bytes());
+        if let Some(entry_id) = &q.entry_id {
+            mix(entry_id.as_bytes());
+        }
+        if let Some(turn) = q.turn_number {
+            mix(&turn.to_le_bytes());
+        }
+        total = total.saturating_add(quote_bytes(q));
+    }
+    mix(b"S");
     for item in stash {
         mix(item.as_bytes());
         total = total.saturating_add(item.len());
+    }
+    mix(b"QS");
+    for entry in quoted_stash {
+        mix(entry.text.as_bytes());
+        total = total.saturating_add(entry.text.len());
+        for q in &entry.quotes {
+            mix(q.id.as_bytes());
+            mix(q.text.as_bytes());
+            total = total.saturating_add(quote_bytes(q));
+        }
+    }
+    (hash, total)
+}
+
+fn sanitize_loaded_attachments(items: Vec<WireHostAttachment>) -> Vec<WireHostAttachment> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for mut item in items {
+        if out.len() >= crate::composer::ATTACHMENT_LIMIT {
+            break;
+        }
+        if !host_sync::is_valid_attachment_id(&item.id)
+            || item.name.trim().is_empty()
+            || item.name.contains('\0')
+            || !seen.insert(item.id.clone())
+        {
+            continue;
+        }
+        item.thumb = item
+            .thumb
+            .filter(|url| host_sync::is_valid_thumb_data_url(url));
+        out.push(item);
+    }
+    out
+}
+
+fn fingerprint_with_attachments(
+    base: (u64, usize),
+    attachments: &[WireHostAttachment],
+) -> (u64, usize) {
+    if attachments.is_empty() {
+        return base;
+    }
+    let (mut hash, mut total) = base;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(b"A");
+    for att in attachments {
+        mix(att.id.as_bytes());
+        mix(att.name.as_bytes());
+        total = total.saturating_add(att.id.len() + att.name.len());
     }
     (hash, total)
 }
@@ -877,8 +1142,20 @@ impl Workbench {
         } else {
             self.sessions[id].draft.clone()
         };
+        let raw_quotes = self.composer.persisted_draft_quotes(self.active, id);
+        let raw_attachments = self.host_held_attachments_for_draft(id);
         let manual_stash = self.sessions[id].stash.manual_plain_texts();
-        let has_local_content = !raw_draft.trim().is_empty() || !manual_stash.is_empty();
+        let manual_quoted_stash: Vec<PersistedQuotedStash> = self.sessions[id]
+            .stash
+            .manual_quoted_entries()
+            .into_iter()
+            .map(|(text, quotes)| PersistedQuotedStash { text, quotes })
+            .collect();
+        let has_local_content = !raw_draft.trim().is_empty()
+            || !raw_quotes.is_empty()
+            || !raw_attachments.is_empty()
+            || !manual_stash.is_empty()
+            || !manual_quoted_stash.is_empty();
 
         if !self
             .live_drafts
@@ -887,10 +1164,12 @@ impl Workbench {
             return;
         }
 
-        let prepared = prepare_save_payload(&raw_draft, &manual_stash);
+        let prepared =
+            prepare_save_payload(&raw_draft, &raw_quotes, &manual_stash, &manual_quoted_stash);
+        let fingerprint = fingerprint_with_attachments(prepared.fingerprint, &raw_attachments);
         if self
             .live_drafts
-            .should_skip_unchanged(id, &session_key, prepared.fingerprint)
+            .should_skip_unchanged(id, &session_key, fingerprint)
         {
             return;
         }
@@ -904,16 +1183,25 @@ impl Workbench {
             self.notice(notice_label(&notice, self.theme), cx);
         }
 
-        let payload = json!({
+        let mut payload = json!({
             "action": "save",
             "draft": prepared.draft,
             "stash": prepared.stash,
         });
+        if !prepared.quotes.is_empty() {
+            payload["quotes"] = json!(prepared.quotes);
+        }
+        if !raw_attachments.is_empty() {
+            payload["attachments"] = json!(raw_attachments);
+        }
+        if !prepared.quoted_stash.is_empty() {
+            payload["quotedStash"] = json!(prepared.quoted_stash);
+        }
         let Some(token) = self.send_service("drafts", id, payload, cx) else {
             return;
         };
         self.live_drafts
-            .begin_save(id, &session_key, token, prepared.fingerprint);
+            .begin_save(id, &session_key, token, fingerprint);
     }
 
     pub(crate) fn flush_all_live_drafts(&mut self, cx: &mut Context<Self>) {
@@ -963,11 +1251,14 @@ impl Workbench {
             ReceiveOutcome::Ignored => {}
             ReceiveOutcome::ApplyLoaded {
                 draft,
+                quotes,
+                attachments,
                 stash,
+                quoted_stash,
                 should_flush_local,
             } => {
                 let mut changed = false;
-                if let Some(loaded_draft) = draft {
+                if draft.is_some() || !quotes.is_empty() || !attachments.is_empty() {
                     let can_apply = if id == self.active {
                         !self.composer.is_composing(cx)
                             && self.composer.value(cx).trim().is_empty()
@@ -978,19 +1269,43 @@ impl Workbench {
                             && !self.composer.has_session_draft(self.active, id)
                     };
                     if can_apply {
-                        if id == self.active {
-                            self.with_suppressed_draft_change(|this| {
-                                this.composer.set_value(loaded_draft, window, cx);
-                            });
-                        } else {
-                            self.sessions[id].draft = loaded_draft;
+                        if let Some(loaded_draft) = draft {
+                            if id == self.active {
+                                self.sessions[id].draft = loaded_draft.clone();
+                                self.with_suppressed_draft_change(|this| {
+                                    this.composer.set_value(loaded_draft, window, cx);
+                                });
+                            } else {
+                                self.sessions[id].draft = loaded_draft;
+                            }
+                            changed = true;
                         }
-                        changed = true;
+                        if !quotes.is_empty()
+                            && self
+                                .composer
+                                .restore_persisted_draft_quotes(self.active, id, quotes)
+                        {
+                            changed = true;
+                        }
+                        if !attachments.is_empty()
+                            && self.restore_host_attachments(id, attachments, cx) > 0
+                        {
+                            changed = true;
+                        }
                     }
                 }
                 if !stash.is_empty() && self.sessions[id].stash.restore_persisted_manual(stash) > 0
                 {
                     changed = true;
+                }
+                if !quoted_stash.is_empty() {
+                    let entries = quoted_stash
+                        .into_iter()
+                        .map(|entry| (entry.text, entry.quotes))
+                        .collect();
+                    if self.sessions[id].stash.restore_persisted_quoted(entries) > 0 {
+                        changed = true;
+                    }
                 }
                 if let Some(key) = current_key.as_deref()
                     && !should_flush_local
@@ -1000,8 +1315,25 @@ impl Workbench {
                     } else {
                         self.sessions[id].draft.clone()
                     };
+                    let cur_quotes = self.composer.persisted_draft_quotes(self.active, id);
+                    let cur_attachments = self.host_held_attachments_for_draft(id);
                     let cur_stash = self.sessions[id].stash.manual_plain_texts();
-                    let fp = prepare_save_payload(&cur_draft, &cur_stash).fingerprint;
+                    let cur_quoted_stash: Vec<PersistedQuotedStash> = self.sessions[id]
+                        .stash
+                        .manual_quoted_entries()
+                        .into_iter()
+                        .map(|(text, quotes)| PersistedQuotedStash { text, quotes })
+                        .collect();
+                    let fp = fingerprint_with_attachments(
+                        prepare_save_payload(
+                            &cur_draft,
+                            &cur_quotes,
+                            &cur_stash,
+                            &cur_quoted_stash,
+                        )
+                        .fingerprint,
+                        &cur_attachments,
+                    );
                     if let Some(row) = self.live_drafts.rows.get_mut(&id)
                         && row.session_key == key
                         && row.submit_clear.is_none()
@@ -1119,13 +1451,13 @@ mod tests {
 
     #[test]
     fn prepare_save_filters_commands_oversize_and_enforces_quotas() {
-        let cmd = prepare_save_payload("  /compact", &["keep me".into(), "/help".into()]);
+        let cmd = prepare_save_payload("  /compact", &[], &["keep me".into(), "/help".into()], &[]);
         assert_eq!(cmd.draft, "");
         assert_eq!(cmd.stash, vec!["keep me".to_owned()]);
         assert_eq!(cmd.local_skipped, Some(SkipReason::Command));
 
         let huge = "a".repeat(MAX_ITEM_BYTES + 1);
-        let over = prepare_save_payload(&huge, &["ok".into()]);
+        let over = prepare_save_payload(&huge, &[], &["ok".into()], &[]);
         assert_eq!(over.draft, "");
         assert_eq!(over.stash, vec!["ok".to_owned()]);
         assert_eq!(over.local_skipped, Some(SkipReason::TooLarge));
@@ -1134,16 +1466,74 @@ mod tests {
         let chunk = "b".repeat(MAX_ITEM_BYTES);
         let total_over = prepare_save_payload(
             &chunk,
+            &[],
             &[chunk.clone(), chunk.clone(), chunk.clone(), chunk.clone()],
+            &[],
         );
         assert_eq!(total_over.draft.len(), MAX_ITEM_BYTES);
         assert_eq!(total_over.stash.len(), 3);
         assert_eq!(total_over.local_skipped, Some(SkipReason::TooLarge));
 
         let many: Vec<String> = (0..60).map(|i| format!("item {i}")).collect();
-        let capped = prepare_save_payload("draft", &many);
+        let capped = prepare_save_payload("draft", &[], &many, &[]);
         assert_eq!(capped.stash.len(), MAX_STASH_ITEMS);
         assert_eq!(capped.local_skipped, Some(SkipReason::TooLarge));
+    }
+
+    #[test]
+    fn prepare_save_and_load_preserve_quotes_and_quoted_stash() {
+        let quote = DraftQuote {
+            id: "q1".into(),
+            text: "/usr/bin/env bash\nline 2".into(),
+            entry_id: None,
+            start: Some(0),
+            end: Some(20),
+            turn_number: Some(2),
+        };
+        let qstash = PersistedQuotedStash {
+            text: String::new(),
+            quotes: vec![quote.clone()],
+        };
+        let prepared = prepare_save_payload(
+            "",
+            std::slice::from_ref(&quote),
+            &[],
+            std::slice::from_ref(&qstash),
+        );
+        assert_eq!(prepared.quotes, vec![quote.clone()]);
+        assert_eq!(prepared.quoted_stash, vec![qstash.clone()]);
+        assert_eq!(prepared.local_skipped, None);
+
+        let without_quotes = prepare_save_payload("", &[], &[], std::slice::from_ref(&qstash));
+        assert_ne!(prepared.fingerprint, without_quotes.fingerprint);
+
+        let mut state = State::default();
+        assert!(state.begin_load(0, "sess-rich", 77));
+        let out = state.apply_response(
+            0,
+            77,
+            Some("sess-rich"),
+            true,
+            Ok(json!({
+                "action": "load",
+                "enabled": true,
+                "draft": null,
+                "stash": [],
+                "quotes": [quote, { "id": "bad id!", "text": "drop me" }],
+                "quotedStash": [qstash]
+            })),
+        );
+        assert_eq!(
+            out,
+            ReceiveOutcome::ApplyLoaded {
+                draft: None,
+                quotes: vec![quote],
+                attachments: vec![],
+                stash: vec![],
+                quoted_stash: vec![qstash],
+                should_flush_local: false,
+            }
+        );
     }
 
     #[test]
@@ -1173,7 +1563,10 @@ mod tests {
             out,
             ReceiveOutcome::ApplyLoaded {
                 draft: Some("saved text".into()),
+                quotes: vec![],
+                attachments: vec![],
                 stash: vec!["s1".into(), "s2".into()],
+                quoted_stash: vec![],
                 should_flush_local: false,
             }
         );
@@ -1202,7 +1595,10 @@ mod tests {
             out,
             ReceiveOutcome::ApplyLoaded {
                 draft: None,
+                quotes: vec![],
+                attachments: vec![],
                 stash: vec!["disk stash".into()],
+                quoted_stash: vec![],
                 should_flush_local: true,
             }
         );
@@ -1245,7 +1641,7 @@ mod tests {
             true,
             Ok(json!({ "action": "load", "enabled": true, "draft": null, "stash": [] })),
         );
-        let fp = payload_fingerprint("sk-secret", &[]);
+        let fp = payload_fingerprint("sk-secret", &[], &[], &[]);
         assert!(state.begin_save(1, "sess-c", 22, fp));
         assert_eq!(
             state.apply_response(
@@ -1295,7 +1691,7 @@ mod tests {
         assert!(state.rows[&0].dirty);
 
         // 2. New edit save is in flight when late Accepted arrives -> pending_write untouched.
-        let new_fp = payload_fingerprint("new draft", &[]);
+        let new_fp = payload_fingerprint("new draft", &[], &[], &[]);
         assert!(state.begin_save(0, "sess-1", 12, new_fp));
         assert!(!state.accept_submit_clear(0, "sess-1"));
         assert!(!state.begin_clear_draft(0, "sess-1", 13));
@@ -1320,7 +1716,7 @@ mod tests {
 
         // 4. Pre-submit save in flight when submit + Accepted arrive -> does not overwrite
         // pending_write; clears cleanly once the pre-submit save settles.
-        let old_fp = payload_fingerprint("submitted text", &[]);
+        let old_fp = payload_fingerprint("submitted text", &[], &[], &[]);
         let _ = state.mark_edited(0, "sess-1");
         assert!(state.begin_save(0, "sess-1", 14, old_fp));
         state.cancel_debounce_on_submit(0, "sess-1", false);
@@ -1378,7 +1774,10 @@ mod tests {
             ),
             ReceiveOutcome::ApplyLoaded {
                 draft: None,
+                quotes: vec![],
+                attachments: vec![],
                 stash: vec![],
+                quoted_stash: vec![],
                 should_flush_local: true,
             }
         );
@@ -1547,7 +1946,7 @@ mod tests {
         // Pushing token=0 never alters another session's in-flight load/write state or tokens.
         let mut state = State::default();
         assert!(state.begin_load(0, "sess-a", 31));
-        assert!(state.begin_save(1, "sess-b", 32, payload_fingerprint("keep", &[])));
+        assert!(state.begin_save(1, "sess-b", 32, payload_fingerprint("keep", &[], &[], &[])));
         assert_eq!(
             state.apply_response(
                 0,
@@ -1569,7 +1968,10 @@ mod tests {
             ),
             ReceiveOutcome::ApplyLoaded {
                 draft: Some("restored".into()),
+                quotes: vec![],
+                attachments: vec![],
                 stash: vec![],
+                quoted_stash: vec![],
                 should_flush_local: false,
             }
         );
@@ -1587,5 +1989,61 @@ mod tests {
             }
         );
         assert!(!state.writing());
+    }
+
+    #[test]
+    fn load_response_sanitizes_host_attachments_and_fingerprint_tracks_changes() {
+        let mut state = State::default();
+        assert!(state.begin_load(0, "sess-att", 77));
+        let out = state.apply_response(
+            0,
+            77,
+            Some("sess-att"),
+            true,
+            Ok(json!({
+                "action": "load",
+                "enabled": true,
+                "draft": null,
+                "stash": [],
+                "attachments": [
+                    {
+                        "id": "att-keep-1",
+                        "type": "image",
+                        "name": "shot.png",
+                        "mimeType": "image/png",
+                        "size": 128,
+                        "thumb": "data:image/png;base64,iVBORw0KGgo="
+                    },
+                    {
+                        "id": "../bad-id",
+                        "type": "file",
+                        "name": "escape.txt"
+                    },
+                    {
+                        "id": "att-keep-1",
+                        "type": "image",
+                        "name": "duplicate.png"
+                    }
+                ]
+            })),
+        );
+        match out {
+            ReceiveOutcome::ApplyLoaded {
+                draft,
+                attachments,
+                should_flush_local,
+                ..
+            } => {
+                assert!(draft.is_none());
+                assert!(!should_flush_local);
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].id, "att-keep-1");
+                assert_eq!(attachments[0].name, "shot.png");
+                let base = prepare_save_payload("", &[], &[], &[]).fingerprint;
+                let with_att = fingerprint_with_attachments(base, &attachments);
+                assert_ne!(base, with_att);
+            }
+            other => panic!("expected ApplyLoaded, got {other:?}"),
+        }
     }
 }

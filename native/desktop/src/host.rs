@@ -1,7 +1,7 @@
 //! Narrow client for the optional Node hosts. The host owns session
 //! state. Rust keeps view state such as tool expansion and the scroll anchor.
 pub(crate) mod live;
-mod notifications;
+pub(crate) mod notifications;
 pub(crate) mod remote;
 pub(crate) mod review;
 mod services;
@@ -113,8 +113,18 @@ pub(crate) enum Request {
         question: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         quote: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<crate::sidechat::SideImageInput>,
         #[serde(skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fast: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     SideStop {
         token: u32,
@@ -174,6 +184,7 @@ struct Response {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Update {
     Ready,
+    ShowWindow,
     Service(services::Frame),
     #[serde(skip)]
     ServiceBinary(services::BinaryFrame),
@@ -269,6 +280,8 @@ enum Update {
         more: bool,
         queue: Vec<crate::queue::Item>,
         paused: bool,
+        #[serde(default, rename = "pendingInterSession")]
+        pending_inter_session: Vec<crate::composer::inter_session_queue::PendingInterSessionItem>,
     },
 }
 
@@ -279,14 +292,59 @@ struct WireRow {
     message: WireMessage,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurnModelUsage {
+    pub model: String,
+    pub input: u64,
+    pub output: u64,
+    #[serde(default)]
+    pub reasoning: Option<u64>,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurnUsage {
+    pub models: Vec<TurnModelUsage>,
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub partial_cost: bool,
+    #[serde(default)]
+    pub subscription: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurnEnd {
+    pub stop_reason: String,
+    pub duration_ms: f64,
+    #[serde(default)]
+    pub usage: Option<TurnUsage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MessageTurnMeta {
+    pub at: Option<i64>,
+    pub turn_end: Option<TurnEnd>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum WireMessage {
     User {
         text: String,
+        #[serde(default, rename = "turnEnd")]
+        turn_end: Option<Box<TurnEnd>>,
     },
     Assistant {
         text: String,
+        #[serde(default)]
+        at: Option<i64>,
+        #[serde(default, rename = "turnEnd")]
+        turn_end: Option<Box<TurnEnd>>,
     },
     Tool {
         title: String,
@@ -314,6 +372,7 @@ struct RemoteSession {
     anchors: Vec<Option<Box<str>>>,
     permissions: BTreeMap<usize, String>,
     reviews: BTreeMap<usize, Arc<Review>>,
+    turn_meta: BTreeMap<usize, Arc<MessageTurnMeta>>,
     selections: HashMap<String, ReviewState>,
     answering: HashMap<String, String>,
     more: bool,
@@ -447,12 +506,43 @@ impl RemoteSession {
         }
         let _ = self.permissions.split_off(&from);
         let prior_reviews = self.reviews.split_off(&from);
+        let prior_turn_meta = self.turn_meta.split_off(&from);
         let mut next: Vec<_> = messages
             .into_iter()
             .enumerate()
             .map(|(offset, message)| match message {
-                WireMessage::User { text } => Message::User(text),
-                WireMessage::Assistant { text } => Message::Assistant(text),
+                WireMessage::User { text, turn_end } => {
+                    if let Some(end) = turn_end {
+                        let index = from + offset;
+                        let meta = MessageTurnMeta {
+                            at: None,
+                            turn_end: Some(*end),
+                        };
+                        let stored = prior_turn_meta
+                            .get(&index)
+                            .filter(|old| old.as_ref() == &meta)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(meta));
+                        self.turn_meta.insert(index, stored);
+                    }
+                    Message::User(text)
+                }
+                WireMessage::Assistant { text, at, turn_end } => {
+                    if at.is_some() || turn_end.is_some() {
+                        let index = from + offset;
+                        let meta = MessageTurnMeta {
+                            at,
+                            turn_end: turn_end.map(|b| *b),
+                        };
+                        let stored = prior_turn_meta
+                            .get(&index)
+                            .filter(|old| old.as_ref() == &meta)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(meta));
+                        self.turn_meta.insert(index, stored);
+                    }
+                    Message::Assistant(text)
+                }
                 WireMessage::Tool { title, body, info } => Message::Tool {
                     title,
                     body,
@@ -570,6 +660,8 @@ impl RemoteSession {
                         && (!matches!(before, Message::Permission { .. })
                             || prior_reviews.get(&(from + offset))
                                 == self.reviews.get(&(from + offset)))
+                        && prior_turn_meta.get(&(from + offset))
+                            == self.turn_meta.get(&(from + offset))
                 })
                 .count();
             changed_from = from + unchanged;
@@ -656,6 +748,14 @@ impl Host {
 
     pub(crate) fn message_anchor(&self, id: usize, index: usize) -> Option<&str> {
         self.sessions.get(&id)?.anchors.get(index)?.as_deref()
+    }
+
+    pub(crate) fn message_turn_meta(&self, id: usize, index: usize) -> Option<&MessageTurnMeta> {
+        self.sessions
+            .get(&id)?
+            .turn_meta
+            .get(&index)
+            .map(Arc::as_ref)
     }
     pub(crate) fn pending_prompt(&self, id: usize) -> Option<String> {
         Some(self.sessions.get(&id)?.prompt.as_ref()?.displayed())
@@ -1034,6 +1134,7 @@ impl Workbench {
             return Err("Unexpected test host response");
         };
         match update {
+            Update::ShowWindow => notifications::activate_notification_window(window, cx),
             Update::Ready if self.live.is_none() => host.ready = true,
             Update::Ready => return Err("unsupported_version"),
             Update::Service(frame) => self.receive_service(frame, window, cx)?,
@@ -1169,6 +1270,7 @@ impl Workbench {
                 more,
                 queue,
                 paused,
+                pending_inter_session,
             } => {
                 let session = self
                     .sessions
@@ -1187,6 +1289,7 @@ impl Workbench {
                     .sessions
                     .get_mut(&id)
                     .ok_or("Unwatched test host session")?;
+                let was_in_turn = session.running || session.waiting;
                 let finished = session.running && !running;
                 let change = state.apply_thread(
                     session,
@@ -1204,11 +1307,23 @@ impl Workbench {
                     .live
                     .is_some()
                     .then(|| notifications::pending_keys(state));
+                let live_thoughts = self
+                    .live
+                    .is_some()
+                    .then(|| collect_live_thoughts(session, &state.anchors, running));
                 session.live.permissions = state.permissions.len();
+                let now_in_turn = running
+                    || info.as_ref().is_some_and(|i| {
+                        matches!(
+                            i.status,
+                            Some(live::Status::Running | live::Status::AwaitingPermission)
+                        )
+                    });
                 if let Some(info) = info {
                     session.apply_host_info(*info);
                 }
                 session.queue.replace(queue, paused);
+                session.inter_session_queue.replace(pending_inter_session);
                 self.thread.changed(id, change.from, change.prepended);
                 if finished && (self.active != id || self.page != Page::Chat) {
                     session.unread = true;
@@ -1227,6 +1342,16 @@ impl Workbench {
                         change.prepended > 0,
                         pending,
                         window,
+                        cx,
+                    );
+                }
+                if let Some(thoughts) = live_thoughts.as_deref() {
+                    self.on_live_thread_thoughts_updated(
+                        id,
+                        was_synced,
+                        was_in_turn || now_in_turn,
+                        change.prepended > 0,
+                        thoughts,
                         cx,
                     );
                 }
@@ -1385,6 +1510,31 @@ impl Workbench {
     }
 }
 
+fn collect_live_thoughts(
+    session: &Session,
+    anchors: &[Option<Box<str>>],
+    running: bool,
+) -> Vec<(String, String, bool)> {
+    let msg_count = session.messages.len();
+    let mut out = Vec::new();
+    for (idx, msg) in session.messages.iter().enumerate() {
+        if let Message::Tool {
+            title,
+            body,
+            info: None,
+            ..
+        } = msg
+            && title == "Thinking"
+            && let Some(anchor) = anchors.get(idx).and_then(Option::as_deref)
+            && !anchor.is_empty()
+        {
+            let thought_finished = !running || idx + 1 < msg_count;
+            out.push((anchor.to_owned(), body.clone(), thought_finished));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,7 +1591,12 @@ mod tests {
             token: 8,
             question: "Why?".into(),
             quote: None,
+            images: Vec::new(),
             agent: None,
+            model: None,
+            effort: None,
+            fast: None,
+            mode: None,
         });
         assert_eq!(
             ask,
@@ -1451,11 +1606,55 @@ mod tests {
             token: 8,
             question: "Why?".into(),
             quote: None,
+            images: Vec::new(),
             agent: Some("claude-code".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("high".into()),
+            fast: Some(true),
+            mode: Some("steer".into()),
         });
         assert_eq!(
             ask_agent,
-            serde_json::json!({"v":1, "id":2, "token":8, "op":"sideask", "question":"Why?", "agent":"claude-code"})
+            serde_json::json!({
+                "v":1,
+                "id":2,
+                "token":8,
+                "op":"sideask",
+                "question":"Why?",
+                "agent":"claude-code",
+                "model":"claude-sonnet-4-6",
+                "effort":"high",
+                "fast":true,
+                "mode":"steer"
+            })
+        );
+        let ask_images = wire(Request::SideAsk {
+            token: 8,
+            question: String::new(),
+            quote: None,
+            images: vec![crate::sidechat::SideImageInput {
+                mime_type: "image/png".into(),
+                data: Some("AAAA".into()),
+                blob: None,
+                name: Some("bug.png".into()),
+                thumb: None,
+            }],
+            agent: None,
+            model: None,
+            effort: None,
+            fast: None,
+            mode: None,
+        });
+        assert_eq!(
+            ask_images,
+            serde_json::json!({
+                "v":1,
+                "id":2,
+                "token":8,
+                "op":"sideask",
+                "question":"",
+                "images":[{"mimeType":"image/png","data":"AAAA","name":"bug.png"}]
+            })
         );
         assert_eq!(
             wire(Request::SideClear {
@@ -1586,6 +1785,7 @@ mod tests {
                 vec![
                     WireMessage::User {
                         text: "earlier".into(),
+                        turn_end: None,
                     },
                     tool(),
                     question("a", None),
@@ -1898,5 +2098,131 @@ mod tests {
         );
         assert_eq!(session.messages[2], Message::Assistant("Reply".into()));
         assert!(session.running);
+    }
+
+    #[test]
+    fn collect_live_thoughts_distinguishes_streaming_finished_and_tools() {
+        let tool_info = Arc::new(crate::session::ToolInfo {
+            kind: "other".into(),
+            status: "completed".into(),
+            path: None,
+            changes: vec![],
+            review: None,
+        });
+        let session = Session::new(
+            "test".into(),
+            "Live",
+            "ClaudeMark",
+            vec![
+                Message::User("hi".into()),
+                Message::Tool {
+                    title: "Thinking".into(),
+                    body: "First thought body".into(),
+                    info: None,
+                    expanded: false,
+                },
+                Message::Tool {
+                    title: "Thinking".into(),
+                    body: "Tool pretending to be thinking".into(),
+                    info: Some(tool_info),
+                    expanded: false,
+                },
+                Message::Tool {
+                    title: "Thinking".into(),
+                    body: "Trailing thought".into(),
+                    info: None,
+                    expanded: true,
+                },
+            ],
+        );
+        let anchors = vec![
+            Some("u1".into()),
+            Some("th1".into()),
+            Some("tool1".into()),
+            Some("th2".into()),
+        ];
+
+        // While running, an earlier thought followed by later entries is finished,
+        // while the trailing thought is still streaming.
+        assert_eq!(
+            collect_live_thoughts(&session, &anchors, true),
+            vec![
+                ("th1".into(), "First thought body".into(), true),
+                ("th2".into(), "Trailing thought".into(), false),
+            ]
+        );
+        // Once the turn finishes (running == false), the trailing thought is finished too.
+        assert_eq!(
+            collect_live_thoughts(&session, &anchors, false),
+            vec![
+                ("th1".into(), "First thought body".into(), true),
+                ("th2".into(), "Trailing thought".into(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_end_and_timestamp_deserialize_and_trigger_remeasure() {
+        let mut session = Session::new("test".into(), "Live", "ClaudeMark", vec![]);
+        let mut state = RemoteSession::default();
+        let streaming: Vec<WireMessage> = serde_json::from_value(serde_json::json!([
+            { "kind": "user", "text": "Explain caching" },
+            { "kind": "assistant", "text": "Done.", "at": 1_700_000_000_000_i64 }
+        ]))
+        .unwrap();
+        let first = state
+            .replace(&mut session, 0, streaming, true, false)
+            .unwrap();
+        assert_eq!(first.from, 0);
+        assert_eq!(
+            state.turn_meta.get(&1).and_then(|m| m.at),
+            Some(1_700_000_000_000)
+        );
+        assert!(
+            state
+                .turn_meta
+                .get(&1)
+                .and_then(|m| m.turn_end.as_ref())
+                .is_none()
+        );
+
+        let finished: Vec<WireMessage> = serde_json::from_value(serde_json::json!([
+            { "kind": "user", "text": "Explain caching" },
+            {
+                "kind": "assistant",
+                "text": "Done.",
+                "at": 1_700_000_000_000_i64,
+                "turnEnd": {
+                    "stopReason": "end_turn",
+                    "durationMs": 4200,
+                    "usage": {
+                        "models": [{
+                            "model": "claude-sonnet-4-6",
+                            "input": 1200,
+                            "output": 450,
+                            "reasoning": 120,
+                            "cacheRead": 8800,
+                            "cacheWrite": 0,
+                            "costUsd": 0.042
+                        }],
+                        "costUsd": 0.042,
+                        "subscription": true
+                    }
+                }
+            }
+        ]))
+        .unwrap();
+        let second = state
+            .replace(&mut session, 0, finished, false, false)
+            .unwrap();
+        assert_eq!(second.from, 1);
+        let meta = state.turn_meta.get(&1).expect("turn meta stored");
+        let end = meta.turn_end.as_ref().expect("turn end stored");
+        assert_eq!(end.stop_reason, "end_turn");
+        assert_eq!(end.duration_ms, 4200.0);
+        let usage = end.usage.as_ref().expect("usage stored");
+        assert_eq!(usage.models.len(), 1);
+        assert_eq!(usage.models[0].reasoning, Some(120));
+        assert_eq!(usage.subscription, Some(true));
     }
 }

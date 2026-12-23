@@ -318,14 +318,12 @@ fn client_review(
     };
     let usage = review.usage;
     let client_only = review.client_only;
-    let stage = move |choice| {
-        SyncConfirm::SyncNow(SyncExtras {
-            client_prefs: true,
-            decision: Some(choice),
-            usage,
-            client_only,
-            ..Default::default()
-        })
+    let extras_for = move |choice| SyncExtras {
+        client_prefs: true,
+        decision: Some(choice),
+        usage,
+        client_only,
+        ..Default::default()
     };
     col()
         .child(info_banner(
@@ -350,7 +348,7 @@ fn client_review(
                         None,
                         cx,
                         move |this, window, cx| {
-                            this.stage_live_sync_confirm(stage(ClientChoice::Local), window, cx)
+                            this.dispatch_sync_now(extras_for(ClientChoice::Local), window, cx)
                         },
                     ))
                     .child(secondary_btn(
@@ -360,7 +358,7 @@ fn client_review(
                         None,
                         cx,
                         move |this, window, cx| {
-                            this.stage_live_sync_confirm(stage(ClientChoice::Remote), window, cx)
+                            this.dispatch_sync_now(extras_for(ClientChoice::Remote), window, cx)
                         },
                     )),
             )
@@ -387,82 +385,13 @@ fn confirm_panel(t: Theme, confirm: SyncConfirm, cx: &mut Context<Workbench>) ->
             t.tr("Confirm create", "确认创建"),
             Some("SquareLock02Icon"),
         ),
-        SyncConfirm::Copy => (
-            t.tr("Copy recovery code to clipboard?", "确认复制恢复码？"),
-            t.tr(
-                "Copy the recovery code to your system clipboard and store it safely. Executed by the local host only; no plaintext is shown here.",
-                "将恢复码复制至系统剪贴板，请妥善保存。此操作仅在本机宿主执行，不会在界面显示明文。",
-            ),
-            t.tr("Confirm copy", "确认复制"),
-            Some("Copy01Icon"),
-        ),
-        SyncConfirm::Review(choice,_)=>(
-            workspace::label(t,choice),
-            workspace::confirm_text(t,choice),
-            workspace::label(t,choice),
-            Some("Shield01Icon"),
-        ),
-        SyncConfirm::Rollback(_,SyncExtras{collections:true,..})=>(
-            t.tr("Review saved collections?","复核快照中的已选项目？"),
-            t.tr("Only selected collections present in the local snapshot are eligible. Review changes before restoring. The cloud vault is unchanged.","仅恢复快照中存在且已勾选的项目。恢复前需要复核变更，云端内容保持不变。"),
-            t.tr("Review","复核"),
-            Some("RefreshIcon"),
-        ),
         SyncConfirm::Rollback(..) => (
             t.tr("Restore this snapshot?", "恢复此快照？"),
             t.tr(
-                "Replace this computer’s common preferences with the saved values. The cloud vault is unchanged. Choose any additional preferences to restore from this snapshot.",
-                "将本机常用偏好替换为快照中的值，云端内容保持不变。可勾选要一并恢复的其他偏好。",
+                "Replace this computer’s selected preferences and synced collections with the saved snapshot. The cloud vault is unchanged.",
+                "将本机所选偏好与已选同步项目恢复为此快照中的内容，云端内容保持不变。",
             ),
             t.tr("Restore snapshot", "恢复快照"),
-            Some("RefreshIcon"),
-        ),
-        SyncConfirm::SyncNow(SyncExtras { decision: Some(ClientChoice::Local), .. }) => (
-            t.tr("Keep this computer’s preferences?", "保留本机设置？"),
-            t.tr(
-                "Sync the reviewed local preferences to the cloud. If either copy has changed you will see a new review.",
-                "将上方列出的本机偏好同步至云端。若复核后任一侧发生变化，需重新选择。",
-            ),
-            t.tr("Keep local", "保留本机"),
-            Some("RefreshIcon"),
-        ),
-        SyncConfirm::SyncNow(SyncExtras { decision: Some(ClientChoice::Remote), .. }) => (
-            t.tr("Use cloud preferences?", "采用云端设置？"),
-            t.tr(
-                "Save a local snapshot, then apply the reviewed cloud preferences. If either copy has changed you will see a new review.",
-                "先保存本机快照，再将上方列出的云端偏好应用至本机。若复核后任一侧发生变化，需重新选择。",
-            ),
-            t.tr("Use cloud", "采用云端"),
-            Some("RefreshIcon"),
-        ),
-        SyncConfirm::Configure(_) => (
-            t.tr("Enable these sync settings?", "启用以下同步设置？"),
-            t.tr(
-                "This choice applies to the current storage backend on this computer. Enabling sync runs it once. Leaving backup-only mode checks Bots again. Relay push exchanges change notices with paired computers.",
-                "此选择仅对本机的当前存储后端生效。打开同步总开关会立即同步一次，退出 Bot 仅备份模式会重新核对 Bot。中继热推让配对电脑交换变更通知。",
-            ),
-            t.tr("Enable", "启用"),
-            Some("RefreshIcon"),
-        ),
-        SyncConfirm::SyncNow(SyncExtras {collections:true,..})=>(
-            t.tr("Sync selected items?","同步已选项目？"),
-            t.tr("Selected preferences sync in both directions. Review workspace uploads, local changes and deletions before they are applied.","已选偏好会双向同步。工作区的上传、写入和删除操作会在执行前请求复核。"),
-            t.tr("Confirm sync","确认同步"),
-            Some("RefreshIcon"),
-        ),
-        SyncConfirm::SyncNow(SyncExtras {client_only:true,..}) => (
-            t.tr("Sync cross-device preferences?", "同步跨端偏好？"),
-            t.tr("Only the selected client preferences will sync. Desktop settings are excluded.", "仅同步已选的跨端偏好，不同步桌面设置。"),
-            t.tr("Confirm sync", "确认同步"),
-            Some("RefreshIcon"),
-        ),
-        SyncConfirm::SyncNow(_) => (
-            t.tr("Sync common preferences now?", "确认立即手动同步常用偏好？"),
-            t.tr(
-                "Sync common General, Appearance, Conversation and Notifications preferences in both directions. The following choices apply only to this sync.",
-                "双向同步通用、外观、对话和通知中的常用偏好。以下选项仅对本次同步生效。",
-            ),
-            t.tr("Confirm sync", "确认同步"),
             Some("RefreshIcon"),
         ),
     };
@@ -496,16 +425,8 @@ fn confirm_panel(t: Theme, confirm: SyncConfirm, cx: &mut Context<Workbench>) ->
             |panel, starter| panel.child(preferences::starter_choices(t, starter, cx)),
         )
         .when_some(
-            if let SyncConfirm::Configure(prefs) = confirm {
-                Some(prefs)
-            } else {
-                None
-            },
-            |panel, prefs| panel.child(preferences::description(t, prefs)),
-        )
-        .when_some(
             match confirm {
-                SyncConfirm::SyncNow(extras) | SyncConfirm::Rollback(_, extras)
+                SyncConfirm::Rollback(_, extras)
                     if extras.decision.is_none()
                         && !extras.client_only
                         && !extras.collections_only =>
@@ -538,8 +459,8 @@ fn confirm_panel(t: Theme, confirm: SyncConfirm, cx: &mut Context<Workbench>) ->
                     .child(option(
                         "sync-extra-layout",
                         t.tr(
-                            "App icon, sidebar pins and page order",
-                            "应用图标、侧边栏置顶位置与页面顺序",
+                            "App icon, sidebar layout and page order",
+                            "应用图标、侧边栏布局与页面顺序",
                         ),
                         |target| &mut target.layout,
                     ))
@@ -556,13 +477,6 @@ fn confirm_panel(t: Theme, confirm: SyncConfirm, cx: &mut Context<Workbench>) ->
                         t.tr("Terminal font size", "终端字号"),
                         |target| &mut target.terminal,
                     ))
-                    .when(matches!(confirm, SyncConfirm::SyncNow(_)), |panel| {
-                        panel.child(option(
-                            "sync-extra-client-prefs",
-                            t.setting("sync.core.clientPrefs.name"),
-                            |target| &mut target.client_prefs,
-                        ))
-                    })
             },
         )
         .child(
@@ -929,22 +843,71 @@ impl Workbench {
                     cx,
                 ));
             } else if let Some(problem) = snapshot.as_ref().and_then(|s| s.problem) {
+                let key_mismatch =
+                    problem == SyncProblem::Key && snapshot.as_ref().is_some_and(|s| s.has_key);
+                let needs_key_recovery =
+                    matches!(problem, SyncProblem::Key | SyncProblem::Generation)
+                        && snapshot.as_ref().is_some_and(|s| s.has_key);
+                let message = if key_mismatch {
+                    t.setting("sync.status.keyMismatch").to_owned()
+                } else {
+                    problem_message(t, problem).to_owned()
+                };
                 main_card = main_card.child(info_banner(
                     t,
                     "AlertCircleIcon",
                     "settings-warn-bg",
                     "settings-warn-ink",
-                    problem_message(t, problem).to_owned(),
+                    message,
                     (!remote && connected).then(|| {
-                        secondary_btn(
-                            t,
-                            "live-sync-problem-refresh",
-                            t.tr("Refresh status", "刷新状态"),
-                            Some("RefreshIcon"),
-                            cx,
-                            |this, window, cx| this.refresh_live_sync_status(window, cx),
-                        )
-                        .into_any_element()
+                        if needs_key_recovery {
+                            row()
+                                .gap(px(6.))
+                                .flex_wrap()
+                                .child(primary_btn(
+                                    t,
+                                    "live-sync-mismatch-replace",
+                                    t.setting("sync.status.replaceKey"),
+                                    Some("Key01Icon"),
+                                    cx,
+                                    |this, window, cx| this.open_live_sync_restore(window, cx),
+                                ))
+                                .when(
+                                    snapshot
+                                        .as_ref()
+                                        .and_then(|s| s.handoff_peers.as_ref())
+                                        .is_some_and(|peers| !peers.is_empty()),
+                                    |r| {
+                                        r.child(secondary_btn(
+                                            t,
+                                            "live-sync-mismatch-handoff",
+                                            t.setting("sync.onboarding.handoffFromPeer"),
+                                            None,
+                                            cx,
+                                            |this, window, cx| this.open_key_peers(window, cx),
+                                        ))
+                                    },
+                                )
+                                .child(secondary_btn(
+                                    t,
+                                    "live-sync-problem-refresh",
+                                    t.tr("Refresh status", "刷新状态"),
+                                    Some("RefreshIcon"),
+                                    cx,
+                                    |this, window, cx| this.refresh_live_sync_status(window, cx),
+                                ))
+                                .into_any_element()
+                        } else {
+                            secondary_btn(
+                                t,
+                                "live-sync-problem-refresh",
+                                t.tr("Refresh status", "刷新状态"),
+                                Some("RefreshIcon"),
+                                cx,
+                                |this, window, cx| this.refresh_live_sync_status(window, cx),
+                            )
+                            .into_any_element()
+                        }
                     }),
                 ));
             } else if let Some(kind) = notice {
@@ -1072,8 +1035,8 @@ impl Workbench {
                                         Some("SquareLock02Icon"),
                                         cx,
                                         |this, window, cx| {
-                                            this.stage_live_sync_confirm(
-                                                SyncConfirm::Create,
+                                            this.dispatch_sync_direct(
+                                                SyncAction::Create,
                                                 window,
                                                 cx,
                                             )
@@ -1215,12 +1178,21 @@ impl Workbench {
                 true,
                 t.setting("sync.core.settings.name"),
                 Some(t.tr(
-                    "General, Appearance, Conversation and Notifications. You can include layout, usage display and terminal font size for each sync.",
-                    "通用、外观、对话和通知中的常用偏好。每次确认同步时可额外选择布局、用量显示和终端字号。",
+                    "General, Appearance, Conversation and Notifications preferences.",
+                    "通用、外观、对话和通知中的常用偏好设置。",
                 )),
-                self.preference_control(Choice::Settings, status_pill(t, PillTone::Accent, t.tr("Unavailable", "暂不可用")), cx),
+                self.preference_control(
+                    Choice::Settings,
+                    status_pill(t, PillTone::Accent, t.tr("Unavailable", "暂不可用")),
+                    cx,
+                ),
             ))
-            .children(snapshot.as_ref().map(|s|self.collection_rows(s,false,cx)).unwrap_or_default())
+            .children(
+                snapshot
+                    .as_ref()
+                    .map(|s| self.collection_rows(s, false, cx))
+                    .unwrap_or_default(),
+            )
             .child(setting_row(
                 t,
                 "live-sync-scope-client-prefs",
@@ -1228,7 +1200,11 @@ impl Workbench {
                 false,
                 t.setting("sync.core.clientPrefs.name"),
                 Some(t.setting("sync.core.clientPrefs.description")),
-                self.preference_control(Choice::Client, status_pill(t, PillTone::Neutral, t.tr("Unavailable", "暂不可用")), cx),
+                self.preference_control(
+                    Choice::Client,
+                    status_pill(t, PillTone::Neutral, t.tr("Unavailable", "暂不可用")),
+                    cx,
+                ),
             ))
             .children(self.extra_preference_rows(cx));
         let pending_group = snapshot.as_ref().filter(|_| has_crypto).and_then(|snap| {

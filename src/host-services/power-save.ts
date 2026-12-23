@@ -1,0 +1,355 @@
+// Adapted from https://github.com/KettuAI/Kettu/blob/fc141b139/src/main/power-save.ts
+import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
+import type { RemotePreventSleep } from '@shared/settings'
+import type { Logger } from './log'
+
+export interface PowerSaveBackend {
+  start(type: 'prevent-app-suspension'): number
+  stop(id: number): void
+  isStarted?(id: number): boolean
+}
+
+export type SleepInhibitorSpawn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => ChildProcess
+
+export interface LinuxSleepInhibitorOptions {
+  spawn?: SleepInhibitorSpawn
+  /** Candidate inhibitor binaries tried in order when a binary is missing (`ENOENT`). */
+  commands?: readonly string[]
+  /** Human-readable lock owner recorded in `systemd-inhibit --list`. */
+  who?: string
+  /** Human-readable lock reason recorded in `systemd-inhibit --list`. */
+  why?: string
+  log?: Pick<Logger, 'warn'>
+}
+
+export interface IdleSleepBlockerOptions {
+  backend: PowerSaveBackend
+  routinesWorking?: boolean
+  botWorkWorking?: boolean
+  remoteEnabled?: boolean
+  remotePreventSleep?: RemotePreventSleep
+  onBattery?: boolean
+}
+
+export const LINUX_SLEEP_INHIBITOR_COMMANDS = [
+  'systemd-inhibit',
+  '/usr/bin/systemd-inhibit',
+  '/bin/systemd-inhibit',
+  'elogind-inhibit',
+] as const
+
+const DEFAULT_INHIBITOR_WHO = 'Kettu'
+const DEFAULT_INHIBITOR_WHY = 'Prevent system sleep while Kettu tasks or remote access are active'
+const MAX_STDERR_BYTES = 512
+
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code
+    if (typeof code === 'string') return code
+  }
+  return undefined
+}
+
+function terminateChild(child: ChildProcess): void {
+  try {
+    child.stdin?.end()
+  } catch {
+    // Ignore stream close errors during shutdown.
+  }
+  try {
+    if (child.exitCode == null && child.signalCode == null && !child.killed) {
+      child.kill('SIGTERM')
+    }
+  } catch {
+    // Ignore ESRCH or already-exited child errors.
+  }
+}
+
+interface ActiveInhibitor {
+  id: number
+  child: ChildProcess | null
+  spawned: boolean
+  stopped: boolean
+}
+
+/**
+ * Linux `sleep`-only power save backend backed by `systemd-inhibit --what=sleep --mode=block`.
+ *
+ * Wraps `cat` with a piped stdin so closing stdin on `stop()` (or on unexpected parent crash)
+ * sends EOF to `cat`, which exits immediately and causes `systemd-inhibit` to close its logind
+ * inhibitor file descriptor without leaving orphan locks.
+ *
+ * Sleep-only inhibition leaves screen blanking and display power controls alone.
+ */
+export class LinuxSleepInhibitorBackend implements PowerSaveBackend {
+  private readonly spawnFn: SleepInhibitorSpawn
+  private readonly commands: readonly string[]
+  private readonly who: string
+  private readonly why: string
+  private readonly log?: Pick<Logger, 'warn'>
+  private readonly active = new Map<number, ActiveInhibitor>()
+  private nextId = 1
+  private resolvedCommandIndex: number | null = null
+  private binariesUnavailable = false
+  private warnedUnavailable = false
+  private warnedFailure = false
+
+  constructor(options: LinuxSleepInhibitorOptions = {}) {
+    this.spawnFn = options.spawn ?? nodeSpawn
+    this.commands = options.commands ?? LINUX_SLEEP_INHIBITOR_COMMANDS
+    this.who = options.who ?? DEFAULT_INHIBITOR_WHO
+    this.why = options.why ?? DEFAULT_INHIBITOR_WHY
+    this.log = options.log
+  }
+
+  start(type: 'prevent-app-suspension' = 'prevent-app-suspension'): number {
+    if (type !== 'prevent-app-suspension') {
+      throw new Error(`Unsupported Linux sleep inhibitor type: ${String(type)}`)
+    }
+    const id = this.nextId++
+    if (this.binariesUnavailable || this.commands.length === 0) {
+      return id
+    }
+    const entry: ActiveInhibitor = { id, child: null, spawned: false, stopped: false }
+    this.active.set(id, entry)
+    this.spawnCandidate(entry, this.resolvedCommandIndex ?? 0)
+    return id
+  }
+
+  stop(id: number): void {
+    const entry = this.active.get(id)
+    if (!entry) return
+    entry.stopped = true
+    this.active.delete(id)
+    if (entry.spawned) {
+      this.warnedFailure = false
+    }
+    const child = entry.child
+    entry.child = null
+    if (child) {
+      terminateChild(child)
+    }
+  }
+
+  isStarted(id: number): boolean {
+    const entry = this.active.get(id)
+    return entry !== undefined && !entry.stopped
+  }
+
+  private buildArgs(): readonly string[] {
+    return ['--what=sleep', `--who=${this.who}`, `--why=${this.why}`, '--mode=block', 'cat']
+  }
+
+  private warnFailureOnce(message: string, error?: unknown): void {
+    if (this.warnedFailure) return
+    this.warnedFailure = true
+    this.log?.warn(
+      error === undefined
+        ? message
+        : `${message}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+
+  private spawnCandidate(entry: ActiveInhibitor, index: number): void {
+    if (entry.stopped || this.active.get(entry.id) !== entry) return
+    const command = this.commands[index]
+    if (!command) {
+      this.active.delete(entry.id)
+      this.binariesUnavailable = true
+      if (!this.warnedUnavailable) {
+        this.warnedUnavailable = true
+        this.log?.warn(
+          'Linux sleep inhibitor unavailable (systemd-inhibit/elogind-inhibit not found)',
+        )
+      }
+      return
+    }
+
+    let child: ChildProcess
+    try {
+      child = this.spawnFn(command, this.buildArgs(), {
+        stdio: ['pipe', 'ignore', 'pipe'],
+      })
+    } catch (error) {
+      if (errorCodeOf(error) === 'ENOENT') {
+        if (this.resolvedCommandIndex !== null) {
+          this.resolvedCommandIndex = null
+          this.spawnCandidate(entry, index === 0 ? 1 : 0)
+          return
+        }
+        this.spawnCandidate(entry, index + 1)
+        return
+      }
+      this.active.delete(entry.id)
+      this.warnFailureOnce(`Failed to spawn ${command}`, error)
+      return
+    }
+
+    entry.child = child
+    child.unref?.()
+    child.stdin?.on('error', () => {
+      // Ignore EPIPE if the inhibitor exits before stop() closes stdin.
+    })
+    child.stderr?.on('error', () => {
+      // Ignore stderr stream errors during shutdown.
+    })
+
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderr.length >= MAX_STDERR_BYTES) return
+      stderr += String(chunk).slice(0, MAX_STDERR_BYTES - stderr.length)
+    })
+
+    let handledError = false
+
+    child.once('spawn', () => {
+      if (entry.stopped || entry.child !== child) {
+        terminateChild(child)
+        return
+      }
+      entry.spawned = true
+      this.resolvedCommandIndex = index
+    })
+
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      if (handledError) return
+      handledError = true
+      if (entry.child === child) entry.child = null
+      if (entry.stopped || this.active.get(entry.id) !== entry) return
+
+      if (errorCodeOf(error) === 'ENOENT') {
+        if (this.resolvedCommandIndex !== null) {
+          this.resolvedCommandIndex = null
+          this.spawnCandidate(entry, index === 0 ? 1 : 0)
+          return
+        }
+        this.spawnCandidate(entry, index + 1)
+        return
+      }
+
+      this.active.delete(entry.id)
+      this.warnFailureOnce(`Failed to start ${command}`, error)
+    })
+
+    child.once('exit', (code, signal) => {
+      if (entry.child === child) entry.child = null
+      if (handledError || entry.stopped || this.active.get(entry.id) !== entry) return
+      this.active.delete(entry.id)
+      const detail = stderr.trim()
+      if (code !== 0 || signal !== null) {
+        this.warnFailureOnce(
+          `${command} exited unexpectedly (code=${String(code)}, signal=${String(signal)})${detail ? `: ${detail}` : ''}`,
+        )
+      }
+    })
+  }
+}
+
+/**
+ * Manages a single `prevent-app-suspension` assertion shared by running routines, Bot work and
+ * remote access.
+ *
+ * Remote access holds the assertion only when `remoteEnabled` is true and either:
+ * - `remotePreventSleep === 'always'`, or
+ * - `remotePreventSleep === 'ac'` and the computer is not running on battery power.
+ *
+ * Turning off remote access, switching to battery in `'ac'` mode, or disposing on app quit
+ * releases the assertion once no other reason still needs it.
+ */
+export class IdleSleepBlocker {
+  private readonly backend: PowerSaveBackend
+  private blocker: number | null = null
+  private routinesWorking: boolean
+  private botWorkWorking: boolean
+  private remoteEnabled: boolean
+  private remotePreventSleep: RemotePreventSleep
+  private onBattery: boolean
+  private disposed = false
+
+  constructor(options: IdleSleepBlockerOptions) {
+    this.backend = options.backend
+    this.routinesWorking = options.routinesWorking ?? false
+    this.botWorkWorking = options.botWorkWorking ?? false
+    this.remoteEnabled = options.remoteEnabled ?? false
+    this.remotePreventSleep = options.remotePreventSleep ?? 'off'
+    this.onBattery = options.onBattery ?? false
+    this.reconcile()
+  }
+
+  /** Whether the shared power save blocker assertion is currently held. */
+  isBlocking(): boolean {
+    if (this.blocker === null) return false
+    return !this.backend.isStarted || this.backend.isStarted(this.blocker)
+  }
+
+  setRoutinesWorking(working: boolean): void {
+    if (this.routinesWorking === working) return
+    this.routinesWorking = working
+    this.reconcile()
+  }
+
+  setBotWorkWorking(working: boolean): void {
+    if (this.botWorkWorking === working) return
+    this.botWorkWorking = working
+    this.reconcile()
+  }
+
+  setRemote(enabled: boolean, mode: RemotePreventSleep): void {
+    if (this.remoteEnabled === enabled && this.remotePreventSleep === mode) return
+    this.remoteEnabled = enabled
+    this.remotePreventSleep = mode
+    this.reconcile()
+  }
+
+  setOnBattery(onBattery: boolean): void {
+    if (this.onBattery === onBattery) return
+    this.onBattery = onBattery
+    this.reconcile()
+  }
+
+  /** Releases any held assertion and prevents future updates from reacquiring it during quit. */
+  dispose(): void {
+    this.disposed = true
+    this.release()
+  }
+
+  private remoteNeedsAwake(): boolean {
+    if (!this.remoteEnabled) return false
+    if (this.remotePreventSleep === 'always') return true
+    if (this.remotePreventSleep === 'ac') return !this.onBattery
+    return false
+  }
+
+  private reconcile(): void {
+    const shouldBlock =
+      !this.disposed && (this.routinesWorking || this.botWorkWorking || this.remoteNeedsAwake())
+    if (shouldBlock) {
+      if (this.blocker === null) {
+        try {
+          this.blocker = this.backend.start('prevent-app-suspension')
+        } catch {
+          this.blocker = null
+        }
+      }
+    } else {
+      this.release()
+    }
+  }
+
+  private release(): void {
+    if (this.blocker === null) return
+    const id = this.blocker
+    this.blocker = null
+    try {
+      if (!this.backend.isStarted || this.backend.isStarted(id)) {
+        this.backend.stop(id)
+      }
+    } catch {
+      // Ignore power-save release failures during teardown.
+    }
+  }
+}

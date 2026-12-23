@@ -1,7 +1,10 @@
 use crate::{
     Workbench,
     settings::controls::{ghost_btn, primary_btn, secondary_btn, segmented},
-    settings_live::system::diagnostics::{Editor, PREVIEW_PAGE, Report, valid_report_id},
+    settings_live::{
+        LiveDraftReportLoad,
+        system::diagnostics::{Editor, PREVIEW_PAGE, Report, valid_report_id},
+    },
     ui::{col, row},
 };
 use gpui::{ClipboardItem, Context, Div, MouseButton, div, prelude::*, px};
@@ -267,7 +270,114 @@ fn render(this: &Workbench, editor: &Editor, width: f32, cx: &mut Context<Workbe
         t.tr("Includes the app version, system, settings without personal details, and activity logs for the selected time. Review the contents before sharing.",
             "包含应用版本、系统、去掉个人信息的设置和所选时间范围内的操作记录。分享前请检查内容。")
     };
-    body.child(field(t, t.setting("report:what"), description))
+    let draft_controls = &this.live_settings.agents_extra.controls;
+    let draft_loading = matches!(
+        draft_controls.draft_report,
+        Some(LiveDraftReportLoad::Loading)
+    ) || draft_controls.draft_report_token.is_some();
+    let draft_ready_text = match &draft_controls.draft_report {
+        Some(LiveDraftReportLoad::Ready(report)) => report.draft.clone(),
+        _ => None,
+    };
+    let current_desc = editor.description.read(cx).value().trim().to_owned();
+    let can_apply_draft = draft_ready_text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty() && text.trim() != current_desc);
+    let draft_status: Option<(bool, String)> = match &draft_controls.draft_report {
+        Some(LiveDraftReportLoad::Loading) => Some((
+            false,
+            t.tr(
+                "Drafting problem summary with agent…",
+                "正在由智能体起草问题描述…",
+            )
+            .to_owned(),
+        )),
+        Some(LiveDraftReportLoad::Ready(report)) => match (&report.draft, &report.agent) {
+            (Some(_), Some(by)) => Some((
+                false,
+                match report.fallback_from.as_deref() {
+                    Some(from) if t.zh => format!("由 {by} 起草（{from} 当前不可用）"),
+                    Some(from) => format!("Drafted by {by} ({from} was unavailable)"),
+                    None if t.zh => format!("由 {by} 起草"),
+                    None => format!("Drafted by {by}"),
+                },
+            )),
+            (Some(_), None) => Some((false, t.tr("Draft ready", "草稿已生成").to_owned())),
+            (None, _) => Some((
+                false,
+                t.tr(
+                    "No automatic draft was available.",
+                    "暂无可自动生成的草稿。",
+                )
+                .to_owned(),
+            )),
+        },
+        Some(LiveDraftReportLoad::Failed(err)) => Some((true, err.clone())),
+        None => None,
+    };
+    let description_block = col().gap(px(6.)).child(description).when(
+        this.live.is_some() && !this.is_remote_workspace(),
+        |el| {
+            el.child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(if draft_status.as_ref().is_some_and(|(err, _)| *err) {
+                                t.c("danger")
+                            } else {
+                                t.c("shell-muted")
+                            })
+                            .when_some(draft_status, |el, (_, msg)| el.child(msg)),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .when(can_apply_draft, |r| {
+                                r.child(secondary_btn(
+                                    t,
+                                    "report-apply-agent-draft",
+                                    t.tr("Apply draft", "填入草稿"),
+                                    None,
+                                    cx,
+                                    move |this, window, cx| {
+                                        if !busy {
+                                            this.apply_live_draft_to_report_editor(window, cx);
+                                        }
+                                    },
+                                ))
+                            })
+                            .child(
+                                ghost_btn(
+                                    t,
+                                    "report-draft-with-agent",
+                                    if draft_loading {
+                                        t.tr("Drafting…", "起草中…")
+                                    } else {
+                                        t.tr("Draft with agent", "智能体起草")
+                                    },
+                                    cx,
+                                    move |this, _, cx| {
+                                        if !busy && !draft_loading {
+                                            this.request_live_draft_report(
+                                                None, None, None, None, cx,
+                                            );
+                                        }
+                                    },
+                                )
+                                .when(busy || draft_loading, |b| b.opacity(0.5)),
+                            ),
+                    ),
+            )
+        },
+    );
+    body.child(field(t, t.setting("report:what"), description_block))
         .child(field(t, t.setting("report:range"), range))
         .child(field(t, t.setting("report:extras.label"), extras))
         .child(
@@ -324,7 +434,7 @@ fn render(this: &Workbench, editor: &Editor, width: f32, cx: &mut Context<Workbe
                                     cx,
                                     move |this, window, cx| {
                                         if signed_in && ready {
-                                            this.prepare_report(false, window, cx)
+                                            this.submit_draft_report(window, cx)
                                         }
                                     },
                                 )

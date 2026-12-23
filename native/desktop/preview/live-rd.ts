@@ -13,6 +13,7 @@ import {
   isRemoteDesktopQuality,
   REMOTE_DESKTOP_CLOSE_REASONS,
   REMOTE_DESKTOP_CURSOR_SHAPES,
+  REMOTE_DESKTOP_IDLE_SUSPEND_MS,
   REMOTE_DESKTOP_MAX_DISPLAY_INDEX,
   REMOTE_DESKTOP_MAX_VIDEO_PAYLOAD_BYTES,
   REMOTE_DESKTOP_VIDEO_HEADER_BYTES,
@@ -71,6 +72,7 @@ const MAX_SESSION_SEQ = 0xffff_ffff
 const LIST_KEYS = new Set(['action', 'refresh'])
 const OPEN_KEYS = new Set(['action', 'hostId', 'quality', 'displayIndex', 'bypassP2pBackoff'])
 const CLOSE_KEYS = new Set(['action', 'sessionSeq'])
+const PAUSE_KEYS = new Set(['action', 'sessionSeq', 'paused'])
 const SESSION_ONLY_KEYS = new Set(['action', 'sessionSeq'])
 const SET_MODE_KEYS = new Set(['action', 'sessionSeq', 'mode'])
 const SET_QUALITY_KEYS = new Set(['action', 'sessionSeq', 'quality'])
@@ -155,7 +157,7 @@ export interface WireRdSessionSummary {
   sessionSeq: number
   hostId: string
   hostName: string
-  phase: 'connecting' | 'p2p' | 'live' | 'closed' | 'error'
+  phase: 'connecting' | 'p2p' | 'live' | 'paused' | 'closed' | 'error'
   mode: RemoteDesktopMode
   quality: RemoteDesktopQuality
   routeKind: RemoteDesktopRouteKind | null
@@ -166,6 +168,7 @@ export interface WireRdSessionSummary {
   height: number | null
   activeController: WireRdController | null
   agentOperator: WireRdAgentOperator | null
+  idleRemainingMs?: number
 }
 
 export interface RdServiceOptions {
@@ -176,6 +179,7 @@ export interface RdServiceOptions {
   ackStaleMs?: number
   pingIntervalMs?: number
   statsIntervalMs?: number
+  idleSuspendMs?: number
 }
 
 type ParsedRequest =
@@ -188,6 +192,7 @@ type ParsedRequest =
       bypassP2pBackoff: boolean
     }
   | { action: 'close'; sessionSeq?: number }
+  | { action: 'pause'; sessionSeq: number; paused: boolean }
   | { action: 'setMode'; sessionSeq: number; mode: RemoteDesktopMode }
   | { action: 'takeOver'; sessionSeq: number }
   | { action: 'setQuality'; sessionSeq: number; quality: RemoteDesktopQuality }
@@ -215,7 +220,7 @@ interface ActiveSession {
   readonly sessionSeq: number
   readonly hostId: string
   hostName: string
-  phase: 'connecting' | 'p2p' | 'live' | 'closed' | 'error'
+  phase: 'connecting' | 'p2p' | 'live' | 'paused' | 'closed' | 'error'
   /** Explicit local user opt-in via `setMode('control')` or `takeOver`. Cleared on view/revoke. */
   userWantsControl: boolean
   /** Remote host confirmation of control mode for this session while `userWantsControl` is true. */
@@ -240,6 +245,8 @@ interface ActiveSession {
   inFlightFrames: number
   pendingFrame: PendingJpegFrame | null
   frameTimer: ReturnType<typeof setTimeout> | null
+  pausedAtMs: number | null
+  idleTimer: ReturnType<typeof setTimeout> | null
   pingSeq: number
   pingTimer: ReturnType<typeof setInterval> | null
   statsTimer: ReturnType<typeof setInterval> | null
@@ -577,6 +584,12 @@ function parseRequest(data: unknown): ParsedRequest {
         data.sessionSeq === undefined ? undefined : parseSessionSeq(data.sessionSeq)
       return { action: 'close', ...(sessionSeq !== undefined ? { sessionSeq } : {}) }
     }
+    case 'pause': {
+      assertAllowedKeys(data, PAUSE_KEYS)
+      const sessionSeq = parseSessionSeq(data.sessionSeq)
+      if (typeof data.paused !== 'boolean') throw new PreviewError('invalid_request')
+      return { action: 'pause', sessionSeq, paused: data.paused }
+    }
     case 'setMode': {
       assertAllowedKeys(data, SET_MODE_KEYS)
       const sessionSeq = parseSessionSeq(data.sessionSeq)
@@ -664,12 +677,14 @@ export class RdService {
   private readonly ackStaleMs: number
   private readonly pingIntervalMs: number
   private readonly statsIntervalMs: number
+  private readonly idleSuspendMs: number
 
   private closing = false
   private hubStarted = false
   private hubUnsub: (() => void) | null = null
   private sessionSeq = 0
-  private active: ActiveSession | null = null
+  private readonly sessions = new Map<number, ActiveSession>()
+  private activeSessionSeq: number | null = null
 
   constructor(
     private readonly ctx: ServiceContext,
@@ -683,6 +698,7 @@ export class RdService {
     this.ackStaleMs = options.ackStaleMs ?? ACK_STALE_MS
     this.pingIntervalMs = options.pingIntervalMs ?? RTT_PING_INTERVAL_MS
     this.statsIntervalMs = options.statsIntervalMs ?? STATS_EMIT_INTERVAL_MS
+    this.idleSuspendMs = options.idleSuspendMs ?? REMOTE_DESKTOP_IDLE_SUSPEND_MS
   }
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
@@ -695,6 +711,8 @@ export class RdService {
         return this.handleOpen(req)
       case 'close':
         return this.handleClose(req.sessionSeq)
+      case 'pause':
+        return this.handlePause(req.sessionSeq, req.paused)
       case 'setMode':
         return this.handleSetMode(req.sessionSeq, req.mode)
       case 'takeOver':
@@ -719,7 +737,22 @@ export class RdService {
     const unsub = this.hubUnsub
     this.hubUnsub = null
     unsub?.()
-    this.teardownActive(null, false)
+    this.teardownAll(null, false)
+  }
+
+  private activeSession(): ActiveSession | null {
+    if (this.activeSessionSeq === null) return null
+    const session = this.sessions.get(this.activeSessionSeq) ?? null
+    if (!session || session.closed) {
+      this.activeSessionSeq = null
+      return null
+    }
+    return session
+  }
+
+  private sessionBySeq(sessionSeq: number): ActiveSession | null {
+    const session = this.sessions.get(sessionSeq) ?? null
+    return session && !session.closed ? session : null
   }
 
   private async ensureHubStarted(): Promise<void> {
@@ -809,6 +842,11 @@ export class RdService {
   }
 
   private summaryOf(session: ActiveSession): WireRdSessionSummary {
+    let idleRemainingMs: number | undefined
+    if (session.phase === 'paused' && session.pausedAtMs !== null) {
+      const elapsed = Math.max(0, this.monotonicMs() - session.pausedAtMs)
+      idleRemainingMs = Math.max(0, Math.round(this.idleSuspendMs - elapsed))
+    }
     return {
       sessionSeq: session.sessionSeq,
       hostId: session.hostId,
@@ -824,6 +862,7 @@ export class RdService {
       height: session.height,
       activeController: session.activeController,
       agentOperator: session.agentOperator,
+      ...(idleRemainingMs !== undefined ? { idleRemainingMs } : {}),
     }
   }
 
@@ -853,20 +892,23 @@ export class RdService {
     if (event.type === 'changed') {
       const hosts = this.emitProjectedHosts()
       if (!hosts) return
-      if (this.active && !this.active.closed) {
-        const match = hosts.find((h) => h.id === this.active?.hostId)
+      for (const session of [...this.sessions.values()]) {
+        if (session.closed) continue
+        const match = hosts.find((h) => h.id === session.hostId)
         if (!match) {
-          this.teardownActive('host_disconnected', true)
+          this.teardownSession(session, 'host_disconnected', true)
         } else {
-          this.active.hostName = match.name
-          if (!match.online && this.active.phase !== 'closed' && this.active.phase !== 'error') {
-            this.teardownActive('host_disconnected', true)
+          session.hostName = match.name
+          if (!match.online && session.phase !== 'closed' && session.phase !== 'error') {
+            this.teardownSession(session, 'host_disconnected', true)
           }
         }
       }
     } else if (event.type === 'closed') {
-      if (this.active && !this.active.closed && this.active.hostId === event.hostId) {
-        this.teardownActive('host_disconnected', true)
+      for (const session of [...this.sessions.values()]) {
+        if (!session.closed && session.hostId === event.hostId) {
+          this.teardownSession(session, 'host_disconnected', true)
+        }
       }
       this.emitProjectedHosts()
     } else if (event.type === 'resync') {
@@ -878,13 +920,19 @@ export class RdService {
     action: 'list'
     hosts: WireRdHost[]
     session: WireRdSessionSummary | null
+    sessions: WireRdSessionSummary[]
   }> {
     await this.ensureHubStarted()
     const hosts = this.projectHosts()
+    const active = this.activeSession()
+    const summaries = [...this.sessions.values()]
+      .filter((session) => !session.closed)
+      .map((session) => this.summaryOf(session))
     return {
       action: 'list',
       hosts,
-      session: this.active && !this.active.closed ? this.summaryOf(this.active) : null,
+      session: active && active.phase !== 'paused' ? this.summaryOf(active) : null,
+      sessions: summaries,
     }
   }
 
@@ -901,19 +949,33 @@ export class RdService {
     const client = this.safeClient()
     if (!client) throw new PreviewError('request_failed')
 
-    // Always tear down any existing session before opening a new one.
-    this.teardownActive('user', false)
+    // Tear down any existing session for the same host (including a paused keep-alive one)
+    // and any currently unpaused active session, while keeping other hosts' paused keep-alive
+    // sessions intact in the pool.
+    for (const existing of [...this.sessions.values()]) {
+      if (existing.hostId === host.id) {
+        this.teardownSession(existing, 'user', false)
+      }
+    }
+    const prevActive = this.activeSession()
+    if (prevActive && prevActive.phase !== 'paused') {
+      this.teardownSession(prevActive, 'user', false)
+    }
 
     const sessionSeq = ++this.sessionSeq
     let sessionRef: ActiveSession | null = null
 
     const { bridgePort, viewerEnd } = createLocalViewerPort(
       (msg) => {
-        if (!sessionRef || this.active !== sessionRef || sessionRef.closed) return
+        if (!sessionRef || this.sessions.get(sessionSeq) !== sessionRef || sessionRef.closed) {
+          return
+        }
         this.onBridgeMessage(sessionRef, msg)
       },
       () => {
-        if (!sessionRef || this.active !== sessionRef || sessionRef.closed) return
+        if (!sessionRef || this.sessions.get(sessionSeq) !== sessionRef || sessionRef.closed) {
+          return
+        }
         this.finishClosed(sessionRef, 'transport_dropped')
       },
     )
@@ -947,6 +1009,8 @@ export class RdService {
       inFlightFrames: 0,
       pendingFrame: null,
       frameTimer: null,
+      pausedAtMs: null,
+      idleTimer: null,
       pingSeq: 0,
       pingTimer: null,
       statsTimer: null,
@@ -961,7 +1025,8 @@ export class RdService {
       hostStats: null,
     }
     sessionRef = session
-    this.active = session
+    this.sessions.set(sessionSeq, session)
+    this.activeSessionSeq = sessionSeq
 
     const openParams: RemoteDesktopBinaryViewerOpenParams = {
       mode: 'view',
@@ -985,23 +1050,149 @@ export class RdService {
     closed: boolean
     stale?: true
   } {
-    const current = this.active
-    if (!current || current.closed) {
+    if (sessionSeq !== undefined) {
+      const target = this.sessionBySeq(sessionSeq)
+      if (!target) {
+        return {
+          action: 'close',
+          closed: false,
+          ...(this.sessions.size > 0 || sessionSeq <= this.sessionSeq ? { stale: true } : {}),
+        }
+      }
+      this.teardownSession(target, 'user', false)
+      return { action: 'close', closed: true }
+    }
+    const current = this.activeSession()
+    if (!current) {
       return { action: 'close', closed: false }
     }
-    if (sessionSeq !== undefined && current.sessionSeq !== sessionSeq) {
-      return { action: 'close', closed: false, stale: true }
-    }
-    this.teardownActive('user', false)
+    this.teardownSession(current, 'user', false)
     return { action: 'close', closed: true }
   }
 
-  private requireLiveSession(sessionSeq: number): ActiveSession {
-    const session = this.active
-    if (!session || session.closed) {
+  private handlePause(
+    sessionSeq: number,
+    paused: boolean,
+  ): {
+    action: 'pause'
+    sessionSeq: number
+    paused: boolean
+    phase: 'live' | 'paused'
+    idleSuspendMs?: number
+  } {
+    const session = this.sessionBySeq(sessionSeq)
+    if (!session) {
       throw new PreviewError('session_closed')
     }
-    if (session.sessionSeq !== sessionSeq) {
+    if (paused) {
+      if (session.phase === 'paused') {
+        return {
+          action: 'pause',
+          sessionSeq: session.sessionSeq,
+          paused: true,
+          phase: 'paused',
+          idleSuspendMs: this.idleSuspendMs,
+        }
+      }
+      if (session.phase !== 'live') {
+        throw new PreviewError('session_not_started')
+      }
+      this.pauseSession(session)
+      return {
+        action: 'pause',
+        sessionSeq: session.sessionSeq,
+        paused: true,
+        phase: 'paused',
+        idleSuspendMs: this.idleSuspendMs,
+      }
+    }
+
+    if (session.phase === 'live') {
+      this.activeSessionSeq = session.sessionSeq
+      const now = this.monotonicMs()
+      if (now - session.lastKeyframeAt >= KEYFRAME_THROTTLE_MS) {
+        session.lastKeyframeAt = now
+        this.sendControl(session, { type: 'video.requestKeyframe' })
+      }
+      return {
+        action: 'pause',
+        sessionSeq: session.sessionSeq,
+        paused: false,
+        phase: 'live',
+      }
+    }
+    if (session.phase !== 'paused') {
+      throw new PreviewError('session_not_started')
+    }
+    this.resumeSession(session)
+    return {
+      action: 'pause',
+      sessionSeq: session.sessionSeq,
+      paused: false,
+      phase: 'live',
+    }
+  }
+
+  private pauseSession(session: ActiveSession): void {
+    if (session.closed || session.phase !== 'live') return
+    this.sendControl(session, { type: 'input.releaseAll' })
+    this.clearRuntimeTimers(session)
+    session.phase = 'paused'
+    session.pausedAtMs = this.monotonicMs()
+    if (this.activeSessionSeq === session.sessionSeq) {
+      this.activeSessionSeq = null
+    }
+    this.sendControl(session, { type: 'video.pause', paused: true })
+    this.clearIdleTimer(session)
+    if (this.idleSuspendMs > 0) {
+      session.idleTimer = setTimeout(() => {
+        session.idleTimer = null
+        if (session.closed || session.phase !== 'paused') return
+        if (this.sessions.get(session.sessionSeq) !== session) return
+        this.teardownSession(session, 'idle_timeout', true)
+      }, this.idleSuspendMs)
+    }
+    this.emitEvent({
+      event: 'phase',
+      sessionSeq: session.sessionSeq,
+      hostId: session.hostId,
+      phase: 'paused',
+      ...(session.routeKind ? { routeKind: session.routeKind } : {}),
+    })
+  }
+
+  private resumeSession(session: ActiveSession): void {
+    if (session.closed || session.phase !== 'paused') return
+    const otherActive = this.activeSession()
+    if (otherActive && otherActive !== session) {
+      if (otherActive.phase === 'live') {
+        this.pauseSession(otherActive)
+      } else {
+        this.teardownSession(otherActive, 'user', true)
+      }
+    }
+    this.clearIdleTimer(session)
+    session.pausedAtMs = null
+    session.phase = 'live'
+    session.inFlightFrames = 0
+    session.hasFrame = false
+    this.activeSessionSeq = session.sessionSeq
+    this.sendControl(session, { type: 'video.pause', paused: false })
+    session.lastKeyframeAt = this.monotonicMs()
+    this.sendControl(session, { type: 'video.requestKeyframe' })
+    this.startDiagnosticsTimers(session)
+    this.emitEvent({
+      event: 'phase',
+      sessionSeq: session.sessionSeq,
+      hostId: session.hostId,
+      phase: 'live',
+      ...(session.routeKind ? { routeKind: session.routeKind } : {}),
+    })
+  }
+
+  private requireLiveSession(sessionSeq: number): ActiveSession {
+    const session = this.sessionBySeq(sessionSeq)
+    if (!session) {
       throw new PreviewError('session_closed')
     }
     if (session.phase !== 'live') {
@@ -1100,8 +1291,8 @@ export class RdService {
     ok: true
     stale?: true
   } {
-    const session = this.active
-    if (!session || session.closed || session.sessionSeq !== sessionSeq) {
+    const session = this.sessionBySeq(sessionSeq)
+    if (!session) {
       return { action: 'releaseAll', ok: true, stale: true }
     }
     if (session.phase === 'live') {
@@ -1125,8 +1316,8 @@ export class RdService {
     seq: number,
     decodeMs?: number,
   ): { action: 'ack'; ok: true; stale?: true } {
-    const session = this.active
-    if (!session || session.closed || session.sessionSeq !== sessionSeq) {
+    const session = this.sessionBySeq(sessionSeq)
+    if (!session) {
       return { action: 'ack', ok: true, stale: true }
     }
     if (seq > session.lastAckedSeq) {
@@ -1139,11 +1330,20 @@ export class RdService {
     if (decodeMs !== undefined) {
       session.decodeMs = Math.max(1, Math.round(decodeMs))
     }
-    this.maybeFlushPendingFrame(session)
+    if (session.phase === 'live') {
+      this.maybeFlushPendingFrame(session)
+    }
     return { action: 'ack', ok: true }
   }
 
-  private clearSessionResources(session: ActiveSession): void {
+  private clearIdleTimer(session: ActiveSession): void {
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+  }
+
+  private clearRuntimeTimers(session: ActiveSession): void {
     if (session.frameTimer !== null) {
       clearTimeout(session.frameTimer)
       session.frameTimer = null
@@ -1160,14 +1360,25 @@ export class RdService {
     session.frameTimes.length = 0
     session.byteSamples.length = 0
     session.hostStats = null
+  }
+
+  private clearSessionResources(session: ActiveSession): void {
+    this.clearRuntimeTimers(session)
+    this.clearIdleTimer(session)
+    session.pausedAtMs = null
     session.userWantsControl = false
     session.remoteConfirmedControl = false
   }
 
-  private teardownActive(reason: WireRdCloseReason | null, emitClose: boolean): void {
-    const session = this.active
-    if (!session) return
-    this.active = null
+  private teardownSession(
+    session: ActiveSession,
+    reason: WireRdCloseReason | null,
+    emitClose: boolean,
+  ): void {
+    this.sessions.delete(session.sessionSeq)
+    if (this.activeSessionSeq === session.sessionSeq) {
+      this.activeSessionSeq = null
+    }
     if (session.closed) return
     if (session.phase === 'live') {
       try {
@@ -1195,12 +1406,22 @@ export class RdService {
     }
   }
 
+  private teardownAll(reason: WireRdCloseReason | null, emitClose: boolean): void {
+    for (const session of [...this.sessions.values()]) {
+      this.teardownSession(session, reason, emitClose)
+    }
+    this.activeSessionSeq = null
+  }
+
   private finishClosed(session: ActiveSession, reason: WireRdCloseReason): void {
+    this.sessions.delete(session.sessionSeq)
+    if (this.activeSessionSeq === session.sessionSeq) {
+      this.activeSessionSeq = null
+    }
     if (session.closed) return
     session.closed = true
     session.phase = 'closed'
     this.clearSessionResources(session)
-    if (this.active === session) this.active = null
     this.emitEvent({
       event: 'closed',
       sessionSeq: session.sessionSeq,
@@ -1210,6 +1431,10 @@ export class RdService {
   }
 
   private finishError(session: ActiveSession, error: WireRdError): void {
+    this.sessions.delete(session.sessionSeq)
+    if (this.activeSessionSeq === session.sessionSeq) {
+      this.activeSessionSeq = null
+    }
     if (session.closed) return
     session.closed = true
     session.phase = 'error'
@@ -1220,7 +1445,6 @@ export class RdService {
       // Ignore close errors.
     }
     session.bridge.close()
-    if (this.active === session) this.active = null
     this.emitEvent({
       event: 'error',
       sessionSeq: session.sessionSeq,
@@ -1446,7 +1670,7 @@ export class RdService {
           }
         } else {
           // Remote revoked control or confirmed view: clear both intent and confirmation.
-          if (wasControlling) {
+          if (wasControlling && session.phase === 'live') {
             this.sendControl(session, { type: 'input.releaseAll' })
           }
           session.remoteConfirmedControl = false
@@ -1525,6 +1749,12 @@ export class RdService {
       ...(session.decodeMs !== null ? { decodeMs: session.decodeMs } : {}),
     })
 
+    // In-flight video packets arriving while suspended in keep-alive are acked for host
+    // flow-control health but never emitted to the UI.
+    if (session.phase !== 'live' || this.activeSessionSeq !== session.sessionSeq) {
+      return
+    }
+
     if (packet.kind !== 'jpeg') {
       session.droppedFrames += 1
       session.consecutiveNonJpegFrames += 1
@@ -1602,13 +1832,20 @@ export class RdService {
         : Math.max(1, this.minFrameIntervalMs - elapsed)
     session.frameTimer = setTimeout(() => {
       session.frameTimer = null
-      if (session.closed || this.active !== session) return
+      if (
+        session.closed ||
+        session.phase !== 'live' ||
+        this.sessions.get(session.sessionSeq) !== session ||
+        this.activeSessionSeq !== session.sessionSeq
+      ) {
+        return
+      }
       this.maybeFlushPendingFrame(session)
     }, waitMs)
   }
 
   private maybeFlushPendingFrame(session: ActiveSession): void {
-    if (session.closed || !session.pendingFrame) return
+    if (session.closed || session.phase !== 'live' || !session.pendingFrame) return
     const now = this.monotonicMs()
     if (!this.canEmitFrameNow(session, now)) {
       this.scheduleFrameFlush(session, now)

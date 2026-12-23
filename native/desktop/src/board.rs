@@ -1,6 +1,7 @@
 mod live;
 mod logs;
 mod model;
+mod plugin_status;
 mod project;
 mod rows;
 mod sections;
@@ -8,7 +9,7 @@ mod state;
 mod widgets;
 
 use crate::{
-    Workbench,
+    Pane, Workbench,
     ui::{Theme, col, icon, row},
 };
 use gpui::{AnyElement, Context, FontWeight, Window, div, list, prelude::*, px};
@@ -79,6 +80,8 @@ impl Workbench {
         }
         let session = &self.sessions[active];
         self.board.demo = self.board_demo_artifacts();
+        let plugin_status = plugin_status::collect_board_plugin_status(self);
+        self.board.sync_plugin_status(plugin_status);
         self.board.prepare_rows(session.progress);
         if self.board.logs.is_some() {
             return self.render_board_logs(width, height, window, cx);
@@ -96,6 +99,58 @@ impl Workbench {
             || session.context_percent.is_some()
         {
             board = board.child(self.board_project_card(width, window, cx));
+        }
+        if let Some(swarm) = session.host_info.swarm.as_ref()
+            && (swarm.is_active() || !swarm.members.is_empty())
+        {
+            let title = if swarm.title.trim().is_empty() {
+                t.tr("Agent swarm", "智能体协作群").to_owned()
+            } else {
+                swarm.title.clone()
+            };
+            let live_members = swarm.live_member_count().max(swarm.total_members);
+            let running = swarm.active_count();
+            let badge = if running > 0 {
+                if t.zh {
+                    format!("{running} 运行中")
+                } else {
+                    format!("{running} running")
+                }
+            } else if t.zh {
+                format!("{live_members} 成员")
+            } else if live_members == 1 {
+                "1 member".to_owned()
+            } else {
+                format!("{live_members} members")
+            };
+            let (badge_bg, badge_fg) = if running > 0 {
+                (t.c("success-tint"), t.c("success"))
+            } else {
+                (t.c("bg-hover"), t.c("text-secondary"))
+            };
+            board = board.child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        widgets::trigger("board-open-swarm", title.clone(), t)
+                            .w_full()
+                            .min_w_0()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .gap(px(8.))
+                            .child(widgets::mark("UserMultiple02Icon", badge_bg, badge_fg))
+                            .child(widgets::title(title, t))
+                            .child(widgets::pill(badge, badge_bg, badge_fg, t))
+                            .child(icon("ArrowUpRight01Icon", 12., t.c("text-tertiary")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_pane(Some(Pane::Swarm), cx);
+                            })),
+                    ),
+            );
         }
         if let Some(err) = bg_error {
             board = board.child(
@@ -165,6 +220,7 @@ impl Workbench {
             Row::Git => self.board_git(cx),
             Row::BgTask(index) => self.board_bg_task(index, window, cx),
             Row::Item(index) => self.board_item(index, window, cx),
+            Row::PluginStatus(index) => self.board_plugin_status_row(index, cx),
             Row::Demo(index) => self.board_demo_row(index, cx),
             Row::Drawer(id) => self.board_drawer(id, cx),
             Row::Plan => self.board_plan(cx),
@@ -174,7 +230,10 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .when(
-                matches!(row, Row::Git | Row::BgTask(_) | Row::Item(_) | Row::Demo(_)),
+                matches!(
+                    row,
+                    Row::Git | Row::BgTask(_) | Row::Item(_) | Row::PluginStatus(_) | Row::Demo(_)
+                ),
                 |d| d.px(px(6.)).pb(px(1.)),
             )
             .when(ix + 1 == self.board.rows.len(), |d| d.pb(px(24.)))

@@ -8,7 +8,7 @@ use gpui::{
 use crate::{
     Workbench,
     keys::matches_binding,
-    terminal_live::{Action, Control, Info, Opener},
+    terminal_live::{Action, Control, Info, Opener, SignInAccountState, SignInBanner, SignInPhase},
     ui::{Theme, col, icon, row},
 };
 
@@ -52,6 +52,47 @@ pub(super) fn is_readonly_terminal_shortcut(
         return true;
     }
     cfg!(target_os = "macos") && matches_binding(key, "Mod+A")
+}
+
+/// Whether a keystroke is a Ctrl+C foreground interrupt (permitted even while the agent holds
+/// exclusive control, matching upstream `holdsTerminalInput` + OwnerBar Stop).
+pub(super) fn is_ctrl_c_interrupt(key: &Keystroke, ctrl_c_copy: bool, has_selection: bool) -> bool {
+    if !matches_binding(key, "Ctrl+C") {
+        return false;
+    }
+    !(!cfg!(target_os = "macos") && ctrl_c_copy && has_selection)
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub(super) fn format_terminal_elapsed(created_at_ms: u64, now_ms: u64) -> Option<String> {
+    if created_at_ms == 0 || now_ms < created_at_ms {
+        return None;
+    }
+    let secs = (now_ms - created_at_ms) / 1000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            Some(format!("{mins}m"))
+        } else {
+            Some(format!("{mins}m {rem}s"))
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            Some(format!("{hours}h"))
+        } else {
+            Some(format!("{hours}h {mins}m"))
+        }
+    }
 }
 
 /// Compact status badge drawn inside each live terminal tab.
@@ -104,7 +145,8 @@ pub(super) fn tab_badge(info: &Info, remote: bool, t: Theme) -> Option<AnyElemen
     })
 }
 
-/// Ownership and shared-access strip above a local live terminal viewport.
+/// Ownership, detected local URL, elapsed duration, interrupt, and shared-access strip above a
+/// local live terminal viewport.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn owner_strip(
     tab_id: usize,
@@ -116,7 +158,8 @@ pub(super) fn owner_strip(
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
     let shared_user = info.is_shared_user_terminal();
-    if info.opener == Opener::User && !shared_user && !info.agent_asks {
+    let has_local_url = info.local_url.is_some();
+    if info.opener == Opener::User && !shared_user && !info.agent_asks && !has_local_url {
         return None;
     }
 
@@ -149,7 +192,7 @@ pub(super) fn owner_strip(
                 format!("Shared with {agent}")
             },
         ),
-        Opener::User => (
+        Opener::User if info.agent_asks => (
             "Key01Icon",
             t.c("attention"),
             if t.zh {
@@ -158,7 +201,22 @@ pub(super) fn owner_strip(
                 format!("{agent} is requesting access")
             },
         ),
+        Opener::User => (
+            "LinkSquare02Icon",
+            t.c("control-on"),
+            t.tr("Local server detected", "检测到本地服务").to_owned(),
+        ),
     };
+
+    let elapsed = (info.busy && info.exit_code.is_none())
+        .then(|| format_terminal_elapsed(info.created_at, now_unix_ms()))
+        .flatten();
+    let title_note = (!narrow && !info.title.trim().is_empty() && info.title != info.name)
+        .then(|| info.title.clone());
+    let local_url = info.local_url.clone();
+    let can_stop = info.busy
+        && info.exit_code.is_none()
+        && (info.opener != Opener::User || info.control == Control::Agent || shared_user);
 
     let revoking = pending_control == Some(Action::RevokeAccess);
     let control_busy = pending_control.is_some();
@@ -194,6 +252,83 @@ pub(super) fn owner_strip(
                     .text_color(t.c("text-primary"))
                     .child(summary),
             )
+            .when_some(title_note, |d, note| {
+                d.child(
+                    div()
+                        .max_w(px(140.0))
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(t.c("text-tertiary"))
+                        .child(note),
+                )
+            })
+            .when_some(elapsed, |d, dur| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(t.c("text-tertiary"))
+                        .child(dur),
+                )
+            })
+            .when_some(local_url, |d, url| {
+                let open_url = url.clone();
+                let short = url
+                    .strip_prefix("http://")
+                    .or_else(|| url.strip_prefix("https://"))
+                    .unwrap_or(&url)
+                    .to_owned();
+                d.child(
+                    pane_btn(
+                        ("term-live-local-url", tab_id),
+                        Some("LinkSquare02Icon"),
+                        if narrow {
+                            t.tr("Open", "打开").to_owned()
+                        } else {
+                            short
+                        },
+                        false,
+                        false,
+                        t,
+                    )
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .text_size(px(11.0))
+                    .role(Role::Button)
+                    .aria_label(url)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.request_link(&open_url, window, cx);
+                    })),
+                )
+            })
+            .when(can_stop, |d| {
+                let stop_label = t.tr("Stop", "停止");
+                d.child(
+                    pane_btn(
+                        ("term-live-owner-stop", tab_id),
+                        Some("StopCircleIcon"),
+                        stop_label,
+                        false,
+                        false,
+                        t,
+                    )
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .text_size(px(11.0))
+                    .bg(t.c("danger-tint"))
+                    .border_color(t.c("danger-border"))
+                    .text_color(t.c("danger"))
+                    .role(Role::Button)
+                    .aria_label(stop_label)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.interrupt_live_terminal(tab_id, cx);
+                    })),
+                )
+            })
             .when(
                 info.agent_asks && (info.opener != Opener::User || shared_user),
                 |d| {
@@ -238,6 +373,134 @@ pub(super) fn owner_strip(
                 )
             }),
     )
+}
+
+/// Bottom status strip for an agent sign-in terminal (both project-scoped and home `terminals.signIn`),
+/// matching upstream `SignInTerminalDialog` status feedback.
+pub(super) fn sign_in_strip(
+    tab_id: usize,
+    banner: &SignInBanner,
+    agent_name: &str,
+    home_sign_in: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let (bg, fg, glyph, status_text, is_done) = match banner.phase {
+        SignInPhase::Running => (
+            t.c("bg-subtle"),
+            t.c("text-secondary"),
+            "Key01Icon",
+            if home_sign_in {
+                if t.zh {
+                    format!("正在本机主目录运行 {agent_name} 登录命令…")
+                } else {
+                    format!("Running {agent_name} sign-in in your home folder…")
+                }
+            } else if t.zh {
+                format!("正在运行 {agent_name} 登录命令…")
+            } else {
+                format!("Running {agent_name} sign-in…")
+            },
+            false,
+        ),
+        SignInPhase::Checking => (
+            t.c("bg-subtle"),
+            t.c("text-secondary"),
+            "RefreshIcon",
+            if t.zh {
+                format!("正在检查 {agent_name} 登录状态…")
+            } else {
+                format!("Checking {agent_name} account status…")
+            },
+            false,
+        ),
+        SignInPhase::Checked => match banner.state {
+            SignInAccountState::SignedIn => (
+                t.c("success-tint"),
+                t.c("success"),
+                "CheckmarkCircle02Icon",
+                if t.zh {
+                    format!("{agent_name} 已登录")
+                } else {
+                    format!("Signed in to {agent_name}")
+                },
+                true,
+            ),
+            SignInAccountState::Required => (
+                t.c("warning-tint"),
+                t.c("warning"),
+                "Alert02Icon",
+                if t.zh {
+                    format!("{agent_name} 尚未完成登录，可继续操作或关闭重试。")
+                } else {
+                    format!("{agent_name} is not signed in yet.")
+                },
+                true,
+            ),
+            SignInAccountState::Unknown => (
+                t.c("bg-subtle"),
+                t.c("text-secondary"),
+                "ComputerTerminal01Icon",
+                if t.zh {
+                    format!("{agent_name} 登录命令已结束。")
+                } else {
+                    format!("{agent_name} sign-in finished.")
+                },
+                true,
+            ),
+        },
+    };
+    let close_label = if is_done {
+        t.tr("Close", "关闭")
+    } else {
+        t.tr("Cancel", "取消")
+    };
+    row()
+        .flex_none()
+        .w_full()
+        .min_h(px(30.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .gap(px(8.0))
+        .bg(bg)
+        .border_t_1()
+        .border_color(t.c("border-subtle"))
+        .text_size(px(11.5))
+        .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(glyph, 13.0, fg))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(if is_done && banner.state == SignInAccountState::SignedIn {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(status_text),
+        )
+        .child(
+            pane_btn(
+                ("term-live-signin-close", tab_id),
+                None,
+                close_label,
+                is_done && banner.state == SignInAccountState::SignedIn,
+                false,
+                t,
+            )
+            .h(px(22.0))
+            .px(px(8.0))
+            .text_size(px(11.0))
+            .role(Role::Button)
+            .aria_label(close_label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_live_terminal(Some(tab_id), home_sign_in, cx);
+            })),
+        )
 }
 
 /// Bottom strip shown while a terminal program waits for a password.
@@ -592,5 +855,17 @@ mod tests {
             false,
             false
         ));
+        // Ctrl+C interrupts foreground process even under exclusive lock unless acting as selection copy.
+        assert!(is_ctrl_c_interrupt(&key("ctrl-c"), false, false));
+        assert!(is_ctrl_c_interrupt(&key("ctrl-c"), true, false));
+        if cfg!(not(target_os = "macos")) {
+            assert!(!is_ctrl_c_interrupt(&key("ctrl-c"), true, true));
+        }
+        assert_eq!(format_terminal_elapsed(1_000, 13_000), Some("12s".into()));
+        assert_eq!(
+            format_terminal_elapsed(1_000, 126_000),
+            Some("2m 5s".into())
+        );
+        assert_eq!(format_terminal_elapsed(0, 10_000), None);
     }
 }

@@ -200,24 +200,13 @@ export async function verifyLiveDeviceHost(mod) {
     assert.equal(deviceHost.handle(host, { type: 'host:ready' }), false)
     assert.equal(spawned, 0)
 
-    // Disallowed methods (auto-scan, streaming, takeover, shutdown) refuse without spawning.
-    for (const restricted of [
-      ['devices.watchList', {}],
-      ['devices.unwatchList', {}],
-      ['devices.watch', { deviceId: 'ios-sim:1', sessionId: 's1' }],
-      ['devices.unwatch', { deviceId: 'ios-sim:1', sessionId: 's1' }],
-      ['devices.ack', { deviceId: 'ios-sim:1', sessionId: 's1', seq: 1 }],
-      ['devices.move', { deviceId: 'ios-sim:1', sessionId: 's1' }],
-      ['devices.shutdown', { deviceId: 'ios-sim:1', sessionId: 's1' }],
-      ['devices.close', { deviceId: 'ios-sim:1', sessionId: 's1', shutdown: true }],
-    ]) {
-      await assert.rejects(
-        () => deviceHost.request(restricted[0], restricted[1]),
-        (error) => isPreviewError(error, 'operation_restricted'),
-      )
-    }
+    // Unknown methods and malformed params refuse without spawning.
     await assert.rejects(
       () => deviceHost.request('devices.bogus', {}),
+      (error) => isPreviewError(error, 'invalid_request'),
+    )
+    await assert.rejects(
+      () => deviceHost.request('devices.list', ['bad']),
       (error) => isPreviewError(error, 'invalid_request'),
     )
     assert.equal(spawned, 0)
@@ -296,6 +285,49 @@ export async function verifyLiveDeviceHost(mod) {
               })
               return
             }
+            if (
+              req.method === 'devices.watchList' ||
+              req.method === 'devices.unwatchList' ||
+              req.method === 'devices.unwatch' ||
+              req.method === 'devices.ack' ||
+              req.method === 'devices.shutdown' ||
+              req.method === 'devices.close' ||
+              req.method === 'devices.setAppearance'
+            ) {
+              port.postMessage({ type: 'response', id: req.id, result: null })
+              return
+            }
+            if (req.method === 'devices.watch') {
+              port.postMessage({
+                type: 'response',
+                id: req.id,
+                result: {
+                  screen: {
+                    width: 1080,
+                    height: 2400,
+                    orientation: 'portrait',
+                    codec: 'avc1.42e01e',
+                  },
+                },
+              })
+              return
+            }
+            if (req.method === 'devices.move') {
+              port.postMessage({
+                type: 'response',
+                id: req.id,
+                result: { id: req.params.deviceId, sessionId: req.params.sessionId },
+              })
+              return
+            }
+            if (req.method === 'devices.appearance') {
+              port.postMessage({
+                type: 'response',
+                id: req.id,
+                result: { appearance: 'dark' },
+              })
+              return
+            }
             if (req.method === 'devices.open') {
               // Simulate a cross-session busy error carrying another sessionId in data.
               port.postMessage({
@@ -336,20 +368,101 @@ export async function verifyLiveDeviceHost(mod) {
     })
 
     const { results, handedBacks, host } = makeAgentHost()
-    // Observe host early via an unrelated message (like live-service.ts forwarding host:ready).
+    const observedEvents = []
+    const unsubEvents = deviceHost.onEvent((event) => {
+      observedEvents.push(event)
+    })
+    // Observe host early via an unrelated message (like live-service.ts forwarding host:ready)
+    // and buffer an idle sessions-ended notification without spawning.
     assert.equal(deviceHost.handle(host, { type: 'host:ready' }), false)
+    assert.equal(
+      deviceHost.handle(host, { type: 'host:sessions-ended', sessionIds: ['s-old'] }),
+      false,
+    )
 
     const env = await deviceHost.request('devices.environment', {})
     assert.equal(env.android, true)
     assert.equal(activeFake.stdoutResumed, true)
     assert.equal(activeFake.stderrResumed, true)
 
-    // Verify init message carries isolated profile, resourcesPath, allowDevices=false, windowsVisible=false.
+    // Verify init message carries isolated profile, resourcesPath, allowDevices=false,
+    // windowsVisible=true, and buffered endedSessionIds.
     const initEntry = activeFake.received.find((r) => r.message.type === 'device-host:init')
     assert.equal(initEntry.message.dataDir, '/isolated/gpui-profile')
     assert.equal(initEntry.message.resourcesPath, '/bundle')
     assert.equal(initEntry.message.allowDevices, false)
-    assert.equal(initEntry.message.windowsVisible, false)
+    assert.equal(initEntry.message.windowsVisible, true)
+    assert.deepEqual(initEntry.message.endedSessionIds, ['s-old'])
+
+    // Verify upstream lifecycle, polling, streaming, and appearance methods are allowed.
+    await deviceHost.request('devices.watchList', {})
+    const watchRes = await deviceHost.request('devices.watch', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+    })
+    assert.equal(watchRes.screen.codec, 'avc1.42e01e')
+    await deviceHost.request('devices.ack', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+      seq: 1,
+    })
+    await deviceHost.request('devices.unwatch', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+    })
+    const moved = await deviceHost.request('devices.move', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+    })
+    assert.equal(moved.sessionId, 's1')
+    const appRes = await deviceHost.request('devices.appearance', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+    })
+    assert.equal(appRes.appearance, 'dark')
+    await deviceHost.request('devices.setAppearance', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+      appearance: 'light',
+    })
+    await deviceHost.request('devices.shutdown', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+    })
+    await deviceHost.request('devices.close', {
+      deviceId: 'android:emu-5554',
+      sessionId: 's1',
+      shutdown: true,
+    })
+    await deviceHost.request('devices.unwatchList', {})
+
+    // Device events emitted by the worker port are forwarded to onEvent listeners.
+    activeFake.attachedPort.postMessage({
+      type: 'event',
+      event: { type: 'devices.changed', devices: [] },
+    })
+    activeFake.attachedPort.postMessage({
+      type: 'event',
+      event: { type: 'device.stream', deviceId: 'android:emu-5554', state: 'live' },
+    })
+    activeFake.attachedPort.postMessage({
+      type: 'event',
+      event: { type: 'bogus.event' },
+    })
+    await setImmediate()
+    assert.deepEqual(observedEvents, [
+      { type: 'devices.changed', devices: [] },
+      { type: 'device.stream', deviceId: 'android:emu-5554', state: 'live' },
+    ])
+    unsubEvents()
+
+    // setWindowsVisible forwards device-host:windows-visible to active worker.
+    deviceHost.setWindowsVisible(false)
+    assert.ok(
+      activeFake.received.some(
+        (r) => r.message.type === 'device-host:windows-visible' && r.message.visible === false,
+      ),
+    )
 
     // Verify MessagePort transfer on connect.
     const connectEntry = activeFake.received.find((r) => r.message.type === 'device-host:connect')
@@ -571,10 +684,13 @@ export async function verifyLiveDeviceHost(mod) {
     )
     assert.equal(results.length, 1, 'Timed-out call must never settle twice on worker exit')
 
-    // Explicit user retry after crash lazily starts worker 2 and succeeds.
+    // Explicit user retry after crash lazily starts worker 2, emits devices.restarted, and succeeds.
+    const restartEvents = []
+    flakyHost.onEvent((event) => restartEvents.push(event))
     const recovered = await flakyHost.request('devices.environment', {})
     assert.equal(workersCreated, 2)
     assert.deepEqual(recovered.problems, ['android-sdk-missing'])
+    assert.deepEqual(restartEvents, [{ type: 'devices.restarted' }])
 
     // Shutdown timeout terminates hanging worker 2 cleanly.
     await flakyHost.close()

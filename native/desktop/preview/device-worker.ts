@@ -12,6 +12,8 @@ import type { FromPort } from '@shared/port-rpc'
 import type { startDeviceHost, StartedDeviceHost } from '../../../src/device-host/start'
 
 const LOCAL_WINDOW_ID = 1
+const MAX_ENDED_SESSION_IDS = 512
+const MAX_ID_CHARS = 256
 
 export interface WorkerMessagePort {
   postMessage(message: unknown): void
@@ -46,6 +48,28 @@ function isWorkerMessagePort(value: unknown): value is WorkerMessagePort {
     typeof candidate.on === 'function' &&
     typeof candidate.close === 'function'
   )
+}
+
+function isValidSessionId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_ID_CHARS) return false
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
+  return true
+}
+
+function sanitizeEndedSessionIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (out.length >= MAX_ENDED_SESSION_IDS) break
+    if (!isValidSessionId(item) || seen.has(item)) continue
+    seen.add(item)
+    out.push(item)
+  }
+  return out
 }
 
 function isValidInitMessage(
@@ -152,7 +176,8 @@ function workerResourcesDir(): string | null {
 
 /**
  * Wires `startDeviceHost` onto a worker parent port with strict local-only invariants:
- * remote device ports, network sockets, and automatic background discovery are always refused.
+ * remote device ports and network sockets are always refused while local window visibility
+ * and ended-session lease cleanup pass through for on-demand local discovery (`devices.watchList`).
  */
 export function attachDeviceWorker(
   parent: WorkerParentPort,
@@ -214,6 +239,7 @@ export function attachDeviceWorker(
             for (const [k, v] of Object.entries(data.nodeRuntime.env)) {
               if (typeof v === 'string') cleanEnv[k] = v
             }
+            const endedSessionIds = sanitizeEndedSessionIds(data.endedSessionIds)
             const sanitized: Extract<MainToDeviceHost, { type: 'device-host:init' }> = {
               type: 'device-host:init',
               platform: data.platform,
@@ -223,7 +249,8 @@ export function attachDeviceWorker(
               dataDir: data.dataDir,
               resourcesPath,
               allowDevices: false,
-              windowsVisible: false,
+              windowsVisible: data.windowsVisible !== false,
+              ...(endedSessionIds.length > 0 ? { endedSessionIds } : {}),
             }
             initialized = true
             try {
@@ -238,7 +265,9 @@ export function attachDeviceWorker(
             if (initialized) listener({ type: 'device-host:allow-devices', allowed: false })
             return
           case 'device-host:windows-visible':
-            if (initialized) listener({ type: 'device-host:windows-visible', visible: false })
+            if (initialized) {
+              listener({ type: 'device-host:windows-visible', visible: Boolean(data.visible) })
+            }
             return
           case 'device-host:locale':
           case 'device-host:sessions-ended':

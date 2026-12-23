@@ -15,6 +15,7 @@ import {
 } from '@shared/device-agent'
 import {
   DEVICE_METHODS,
+  type DeviceEvent,
   type DeviceMethod,
   type DeviceParams,
   type DeviceResult,
@@ -65,6 +66,7 @@ export interface LiveDeviceHostOptions {
   platform?: Platform
   appVersion?: string
   nodeRuntime?: NodeRuntime
+  windowsVisible?: boolean
   startTimeoutMs?: number
   requestTimeoutMs?: number
   callTimeoutMs?: number
@@ -78,21 +80,20 @@ const DEFAULT_START_TIMEOUT_MS = 15_000
 const DEFAULT_REQUEST_TIMEOUT_MS = 90_000
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000
 const MAX_QUEUED_CONTROL = 256
+const MAX_PENDING_ENDED_SESSIONS = 512
 const MAX_ID_CHARS = 256
 const MAX_ERROR_MESSAGE_CHARS = 300
 
 const ALL_DEVICE_METHODS: ReadonlySet<string> = new Set(DEVICE_METHODS)
 
-// Disallow background auto-scanning, continuous video streaming, cross-session takeover,
-// and device shutdown from the GPUI desktop UI.
-const RESTRICTED_METHODS: ReadonlySet<DeviceMethod> = new Set([
-  'devices.watchList',
-  'devices.unwatchList',
-  'devices.watch',
-  'devices.unwatch',
-  'devices.ack',
-  'devices.move',
-  'devices.shutdown',
+const VALID_DEVICE_EVENT_TYPES: ReadonlySet<DeviceEvent['type']> = new Set([
+  'devices.changed',
+  'device.screen',
+  'device.frame',
+  'device.stream',
+  'devices.restarted',
+  'device.opened',
+  'device.act',
 ])
 
 const VALID_PORT_ERROR_CODES: ReadonlySet<PortErrorCode> = new Set([
@@ -207,8 +208,22 @@ function defaultBundleDir(): string {
   return typeof __dirname === 'string' && __dirname.length > 0 ? __dirname : process.cwd()
 }
 
+function isValidReclaimFrom(raw: unknown): boolean {
+  if (raw === undefined) return true
+  if (!isPlainObject(raw)) return false
+  return isNonEmptyId(raw.sessionId) && (raw.reason === 'ended' || raw.reason === 'idle_virtual')
+}
+
 function isValidDeviceCall(raw: unknown): raw is DeviceCall {
   if (!isPlainObject(raw) || typeof raw.kind !== 'string') return false
+  if (raw.kind === 'reclaim_ended') {
+    return (
+      Array.isArray(raw.sessionIds) &&
+      raw.sessionIds.length > 0 &&
+      raw.sessionIds.length <= MAX_PENDING_ENDED_SESSIONS &&
+      raw.sessionIds.every(isNonEmptyId)
+    )
+  }
   if (!isNonEmptyId(raw.sessionId)) return false
   switch (raw.kind) {
     case 'list':
@@ -217,7 +232,8 @@ function isValidDeviceCall(raw: unknown): raw is DeviceCall {
       return (
         isNonEmptyId(raw.deviceId) &&
         typeof raw.agentName === 'string' &&
-        raw.agentName.length <= MAX_ID_CHARS
+        raw.agentName.length <= MAX_ID_CHARS &&
+        isValidReclaimFrom(raw.reclaimFrom)
       )
     case 'close':
       return isNonEmptyId(raw.deviceId) && typeof raw.shutdown === 'boolean'
@@ -235,6 +251,14 @@ function isValidDeviceCall(raw: unknown): raw is DeviceCall {
     default:
       return false
   }
+}
+
+function isValidDeviceEvent(raw: unknown): raw is DeviceEvent {
+  return (
+    isPlainObject(raw) &&
+    typeof raw.type === 'string' &&
+    VALID_DEVICE_EVENT_TYPES.has(raw.type as DeviceEvent['type'])
+  )
 }
 
 function isValidDeviceCallAnswer(value: unknown): value is DeviceCallAnswer {
@@ -331,6 +355,10 @@ export class LiveDeviceHost {
 
   private session: WorkerSession | null = null
   private host: DeviceCallHost | null = null
+  private windowsVisible: boolean
+  private hasEverBooted = false
+  private readonly eventListeners = new Set<(event: DeviceEvent) => void>()
+  private readonly pendingEndedSessionIds = new Set<string>()
   private readonly allPendingCalls = new Set<PendingAgentCall>()
   private nextRequestId = 1
   private nextWireCallId = 1
@@ -348,6 +376,7 @@ export class LiveDeviceHost {
     this.platform = options.platform ?? (process.platform as Platform)
     this.appVersion = options.appVersion ?? version
     this.nodeRuntime = options.nodeRuntime ?? { command: process.execPath, env: {} }
+    this.windowsVisible = options.windowsVisible !== false
     this.startTimeoutMs = normalizeTimeoutMs(options.startTimeoutMs, DEFAULT_START_TIMEOUT_MS)
     this.requestTimeoutMs = normalizeTimeoutMs(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS)
     this.callTimeoutMs = normalizeTimeoutMs(options.callTimeoutMs, DEVICE_CALL_TIMEOUT_MS)
@@ -377,6 +406,26 @@ export class LiveDeviceHost {
       })
   }
 
+  onEvent(listener: (event: DeviceEvent) => void): () => void {
+    if (this.closed) return () => undefined
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+    }
+  }
+
+  setWindowsVisible(visible: boolean): void {
+    const next = Boolean(visible)
+    if (this.windowsVisible === next) return
+    this.windowsVisible = next
+    if (!this.closed && this.session) {
+      this.forwardControlIfActive({
+        type: 'device-host:windows-visible',
+        visible: next,
+      })
+    }
+  }
+
   async request<M extends DeviceMethod>(
     method: M,
     params: DeviceParams<M>,
@@ -385,18 +434,8 @@ export class LiveDeviceHost {
     if (typeof method !== 'string' || !ALL_DEVICE_METHODS.has(method)) {
       throw new PreviewError('invalid_request')
     }
-    if (RESTRICTED_METHODS.has(method)) {
-      throw new PreviewError('operation_restricted')
-    }
     if (params !== undefined && !isPlainObject(params)) {
       throw new PreviewError('invalid_request')
-    }
-    if (
-      method === 'devices.close' &&
-      isPlainObject(params) &&
-      (params as Record<string, unknown>).shutdown === true
-    ) {
-      throw new PreviewError('operation_restricted')
     }
     let clonedParams: unknown
     try {
@@ -477,14 +516,25 @@ export class LiveDeviceHost {
         return true
       }
       case 'host:sessions-ended': {
-        // Shared broadcast: notify active worker if running, never start lazily, never swallow.
-        if (!this.closed && this.session && Array.isArray(message.sessionIds)) {
+        // Shared broadcast: notify active worker if running, buffer when idle without spawning,
+        // and never swallow so other services still observe ended sessions.
+        if (!this.closed && Array.isArray(message.sessionIds)) {
           const sessionIds = message.sessionIds.filter(isNonEmptyId)
           if (sessionIds.length > 0) {
-            this.forwardControlIfActive({
-              type: 'device-host:sessions-ended',
-              sessionIds,
-            })
+            if (this.session && this.session.state !== 'closed') {
+              this.forwardControlIfActive({
+                type: 'device-host:sessions-ended',
+                sessionIds,
+              })
+            } else {
+              for (const sessionId of sessionIds) {
+                if (this.pendingEndedSessionIds.size >= MAX_PENDING_ENDED_SESSIONS) {
+                  const oldest = this.pendingEndedSessionIds.values().next().value
+                  if (oldest !== undefined) this.pendingEndedSessionIds.delete(oldest)
+                }
+                this.pendingEndedSessionIds.add(sessionId)
+              }
+            }
           }
         }
         return false
@@ -755,6 +805,8 @@ export class LiveDeviceHost {
         }
       })
 
+      const endedSessionIds = [...this.pendingEndedSessionIds]
+      this.pendingEndedSessionIds.clear()
       const initMessage: Extract<MainToDeviceHost, { type: 'device-host:init' }> = {
         type: 'device-host:init',
         platform: this.platform,
@@ -764,7 +816,8 @@ export class LiveDeviceHost {
         dataDir: this.profile,
         resourcesPath: this.resourcesPath,
         allowDevices: false,
-        windowsVisible: false,
+        windowsVisible: this.windowsVisible,
+        ...(endedSessionIds.length > 0 ? { endedSessionIds } : {}),
       }
       worker.postMessage(initMessage)
     } catch {
@@ -800,6 +853,8 @@ export class LiveDeviceHost {
           return
         }
         session.state = 'ready'
+        const restarted = this.hasEverBooted
+        this.hasEverBooted = true
         for (const queued of session.queuedControl.splice(0)) {
           try {
             session.worker.postMessage(queued)
@@ -809,6 +864,9 @@ export class LiveDeviceHost {
           }
         }
         session.resolveReady(session)
+        if (restarted) {
+          this.dispatchEvent({ type: 'devices.restarted' })
+        }
         return
       }
       case 'device-host:answer': {
@@ -844,11 +902,23 @@ export class LiveDeviceHost {
     }
   }
 
+  private dispatchEvent(event: DeviceEvent): void {
+    if (this.closed || this.eventListeners.size === 0) return
+    for (const listener of [...this.eventListeners]) {
+      callSafely(() => listener(event))
+    }
+  }
+
   private handlePortMessage(session: WorkerSession, data: unknown): void {
     if (session.state === 'closed' || this.session !== session) return
     if (!isPlainObject(data) || typeof data.type !== 'string') return
     const frame = data as FromPort<unknown>
-    if (frame.type === 'event') return
+    if (frame.type === 'event') {
+      if (isValidDeviceEvent(frame.event)) {
+        this.dispatchEvent(frame.event)
+      }
+      return
+    }
     if (!Number.isSafeInteger(frame.id)) return
     const pending = session.pendingRequests.get(frame.id)
     if (!pending) return
@@ -920,6 +990,8 @@ export class LiveDeviceHost {
   private async closeOnce(): Promise<void> {
     this.closed = true
     this.host = null
+    this.eventListeners.clear()
+    this.pendingEndedSessionIds.clear()
 
     const stoppedAnswer: DeviceCallAnswer = {
       error: { code: 'unavailable', message: this.text('stopped') },

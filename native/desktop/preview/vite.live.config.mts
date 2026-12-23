@@ -1,9 +1,11 @@
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import { csstreeInlineData } from '../../../tools/build/csstree-inline-data.ts'
 import { pageRuntime } from '../../../tools/build/page-runtime.ts'
+import { pluginEngine } from '../../../tools/build/plugin-engine.ts'
 import { ssh2PureJs } from '../../../tools/build/ssh2-pure-js.ts'
 import {
   agentMarkNotice,
@@ -28,7 +30,9 @@ export default defineConfig(({ mode }) => {
       ),
       __KETTU_GPUI_PACKAGED__: JSON.stringify(packaged),
       __KETTU_GPUI_WEB_DEV_ROOT__: JSON.stringify(
-        packaged ? null : resolve(root, 'out/desktop-web'),
+        packaged
+          ? null
+          : resolve(root, existsSync(resolve(root, 'out/web')) ? 'out/web' : 'out/desktop-web'),
       ),
     },
     resolve: { alias: { '@shared': resolve(root, 'src/shared') } },
@@ -53,6 +57,7 @@ export default defineConfig(({ mode }) => {
       },
       ssh2PureJs(),
       csstreeInlineData(),
+      pluginEngine(),
       pageRuntime(resolve(root, 'src/shared/artifact-runtime/runtime.ts')),
       packaged &&
         standaloneThirdPartyNotices(
@@ -83,6 +88,8 @@ export default defineConfig(({ mode }) => {
           'agy-worker': source('acp/agy-worker.ts'),
           'session-router': source('session-router/router.ts'),
           'cline-host': source('cline/cline-host.ts'),
+          'plugin-host': resolve(root, 'src/plugin-host/node-main.ts'),
+          'agents-cli': resolve(root, 'src/daemon/agents-cli-main.ts'),
           'device-worker': resolve(root, 'native/desktop/preview', 'device-worker.ts'),
         },
         external: [/^node:/, /^node-datachannel(\/|$)/],

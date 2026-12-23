@@ -668,7 +668,14 @@ describe('ConfigSyncService', () => {
     await serviceB.start()
     await serviceB.restoreWithRecoveryCode(recovery.recoveryCode)
 
-    // A、B 两端同时修改 /ship.md 触发并发冲突
+    const setBase = (content: string) =>
+      adapterA.commandsRoles.set('base', { id: 'base', kind: 'command', name: 'base', content })
+    setBase('v1')
+    await serviceA.syncNow()
+    await serviceB.syncNow()
+
+    // A、B 两端同时修改 /ship.md 触发并发冲突；/base.md 只在 A 上改过，B 覆盖它之前建快照
+    setBase('v2')
     adapterA.commandsRoles.set('ship', {
       id: 'ship',
       kind: 'command',
@@ -1300,7 +1307,11 @@ describe('ConfigSyncService', () => {
       await svc.getState()
       await svc.syncNow()
       expect(backendTwoListCalls[0]).toBe(0)
-      expect(local.commandsRoles.get('sample')?.content).toBe('Endpoint two value')
+      // The new endpoint never had the local item, so its different one must not replace it.
+      expect(local.commandsRoles.get('sample')?.content).toBe('Endpoint one value')
+      expect((await svc.getState()).conflicts).toMatchObject([
+        { domain: 'commands-roles', itemId: 'command:sample' },
+      ])
 
       // Switching back to the first endpoint preserves its own cursor without resetting to 0.
       activeBackend = backendOne
@@ -1497,8 +1508,11 @@ describe('ConfigSyncService', () => {
       await listEntered
 
       // Replace the active manager via setBackend() while old manager is mid-sync.
+      const dispose = vi.spyOn(ConfigSyncManager.prototype, 'dispose')
       const replacePromise = serviceB.setBackend('plugin-alt')
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      // The backend is saved to disk first, which a busy computer takes its time for.
+      await vi.waitFor(() => expect(dispose).toHaveBeenCalled(), { timeout: 5_000 })
+      dispose.mockRestore()
       // Replacement manager must not be instantiated until the old manager finishes draining.
       expect(events).toEqual(['old-sync:list-enter'])
 

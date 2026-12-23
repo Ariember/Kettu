@@ -243,4 +243,46 @@ export async function verifyBackendPicker({ root, cipher }) {
   picker.clear()
   await assert.rejects(picker.load(owner), error('request_failed'))
   assert.ok(checks >= 6)
+
+  // Live plugin-state subscription invalidates stale menu review and reports currentUnavailable.
+  const reactiveProfile = path.join(root, 'backend-selection-reactive')
+  await mkdir(reactiveProfile)
+  const stateListeners = new Set()
+  let liveBackends = [plugin]
+  const changeEvents = []
+  const reactivePicker = new LocalSyncBackends({
+    ...options,
+    profile: reactiveProfile,
+    checkStore(file) {
+      assert.equal(path.dirname(file), path.join(reactiveProfile, 'sync'))
+    },
+    owner: () => null,
+    pluginState: {
+      pluginSyncBackends: () => liveBackends,
+      subscribeSyncBackends: (listener) => {
+        stateListeners.add(listener)
+        return () => stateListeners.delete(listener)
+      },
+    },
+    onPluginBackendsChanged: (details) => changeEvents.push(details),
+  })
+  const firstMenu = await reactivePicker.menu(null, false, () => {})
+  await reactivePicker.menu(
+    null,
+    backendRequest({ action: 'syncBackends', revision: firstMenu.revision, index: 3 }),
+    () => {},
+  )
+  liveBackends = []
+  for (const listener of stateListeners) listener([])
+  assert.deepEqual(changeEvents, [{ currentUnavailable: true }])
+  await assert.rejects(
+    reactivePicker.menu(
+      null,
+      backendRequest({ action: 'syncBackends', revision: firstMenu.revision, index: 3 }),
+      () => {},
+    ),
+    error('conflict'),
+  )
+  reactivePicker.close()
+  assert.equal(stateListeners.size, 0)
 }

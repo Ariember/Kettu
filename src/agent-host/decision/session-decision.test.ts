@@ -12,7 +12,8 @@ import { Diagnostics } from '../diagnostics'
 import type { GenUiCreateRequest } from '../genui/tools'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from '../sessions/deps'
 import { returnedFile, sessionsFile } from '../storage'
 import { ThreadDb } from '../threads/db'
 import type { ThreadStore } from '../threads/store'
@@ -1229,7 +1230,7 @@ describe('SessionManager cross-session entry-id waiter isolation (#7478)', () =>
       sshBSettled = true
     })
     h.sessions.answerBotSshAccess(sessionA.id, 'e:10', 'allow_once', 'read')
-    expect(await sshA.answer).toEqual({ decision: 'allow_once', level: 'read' })
+    expect(await sshA.answer).toEqual({ decision: 'allow_once', level: 'exec' })
     expect(sshBSettled).toBe(false)
     h.sessions.answerBotSshAccess(sessionB.id, 'e:10', 'decline')
     expect(await sshB.answer).toEqual({ decision: 'decline' })

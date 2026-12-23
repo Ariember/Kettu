@@ -43,6 +43,7 @@ impl Pane {
                 | Self::Diff
                 | Self::SideChat
                 | Self::Requests
+                | Self::Plugin
         )
     }
 }
@@ -465,6 +466,9 @@ impl Workbench {
         if self.live.is_some() && !self.is_remote_workspace() {
             self.ensure_live_artifacts_loaded(cx);
         }
+        if self.live.is_some() {
+            self.ensure_market_views_surfaces_loaded(cx);
+        }
         let focus = self.surfaces.handle(cx);
         let focused = focus.is_focused(window);
         let items = self.surface_items();
@@ -561,6 +565,98 @@ impl Workbench {
                 );
             }
             picker = picker.child(self.surface_row(item, menu, focused, cx));
+        }
+        if self.live.is_some() {
+            let plugin_panes = self.plugin_pane_candidates();
+            if !plugin_panes.is_empty() {
+                picker = picker
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .my(px(5.))
+                            .h(px(1.))
+                            .when(menu, |d| d.mx(px(3.)))
+                            .bg(t.c(if menu {
+                                "border-subtle"
+                            } else {
+                                "border-default"
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px(px(9.))
+                            .pt(px(2.))
+                            .pb(px(4.))
+                            .flex_shrink_0()
+                            .text_color(t.c("text-tertiary"))
+                            .text_size(px(11.5))
+                            .child(t.tr("Plugin panels", "插件面板")),
+                    );
+                for (p_idx, cand) in plugin_panes.into_iter().enumerate() {
+                    let opened = self.sessions[self.active]
+                        .panel
+                        .has_plugin_pane(&cand.plugin_id, &cand.view_id);
+                    let pid = cand.plugin_id.clone();
+                    let vid = cand.view_id.clone();
+                    let caption: SharedString = if opened {
+                        t.tr("Opened", "已打开").into()
+                    } else {
+                        cand.plugin_title.clone().into()
+                    };
+                    let row_id = SharedString::from(format!(
+                        "surface-plugin-{}-{}-{}",
+                        if menu { "m" } else { "p" },
+                        p_idx,
+                        cand.view_id
+                    ));
+                    picker = picker.child(
+                        row()
+                            .id(row_id)
+                            .role(Role::MenuItem)
+                            .aria_label(format!("{} · {}", cand.view_title, caption))
+                            .w_full()
+                            .flex_shrink_0()
+                            .h(px(if menu { 32. } else { 34. }))
+                            .px(px(if menu { 8. } else { 9. }))
+                            .gap(px(10.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.layout.tabs_menu = false;
+                                this.open_plugin_side_pane(
+                                    pid.clone(),
+                                    vid.clone(),
+                                    std::collections::BTreeMap::new(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon(
+                                cand.icon_glyph,
+                                if menu { 15. } else { 16. },
+                                t.c("icon-default"),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.c("text-primary"))
+                                    .child(cand.view_title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(92.))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(caption),
+                            ),
+                    );
+                }
+            }
         }
         picker.into_any_element()
     }

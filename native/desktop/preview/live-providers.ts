@@ -1,15 +1,19 @@
 // Live model providers service for GPUI --live mode (`providers.*`, `agentProviders.*`).
-// Projects only safe, credential-free metadata and requires explicit confirmation on all
-// binding, default-route, discovery-import, and probe mutations.
+// Projects only safe, credential-free metadata and enforces explicit confirmation only where
+// upstream confirms (destructive provider removal, discovered config import, and unconfirmed key
+// host confirmation).
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { providerNewModels } from '@shared/provider-new-models'
 import type { AgentStatus, HostEvent } from '@shared/agent-host'
 import {
   resolveProviderRoute,
   supportedProtocolsForHarness,
   supportsModelProviders,
+  supportsTerminalProviderConfig,
   type AgentDefaultProviderChoice,
   type AgentProviderBinding,
+  type AgentProviderBindingUpdateInput,
   type AgentProviderSelectionInput,
   type AgentProvidersConfig,
   type DiscoveredConfigProvider,
@@ -22,6 +26,7 @@ import {
   PROVIDER_MAX_MODELS,
   PROVIDER_MAX_NAME_CHARS,
   PROVIDER_MAX_URL_CHARS,
+  PROVIDER_NEW_MODELS,
   PROVIDER_PROTOCOLS,
   isLocalEndpoints,
   isLoopbackUrl,
@@ -39,6 +44,7 @@ import {
   type ProviderKind,
   type ProviderModel,
   type ProviderModelSource,
+  type ProviderNewModels,
   type ProviderPreset,
   type ProviderPresetsState,
   type ProviderProtocol,
@@ -56,9 +62,14 @@ import {
   parseAuthKindParam,
   parseEndpointKeyPolicyParam,
   parseEndpointsParam,
+  parseExpectedHostsParam,
   parseInitialModelsParam,
   parseModelIdParam,
   parseModelInputParam,
+  parseNewModelsPolicyParam,
+  parseOptionalBindingModelParam,
+  parseOptionalContextWindowParam,
+  parseProviderIdsParam,
   parseProviderNameParam,
   type EndpointKeyPolicy,
   type ParsedModelInput,
@@ -68,12 +79,37 @@ import { PreviewError, toSafeErrorCode } from './protocol'
 
 const LIST_KEYS = new Set(['action'])
 const CATALOG_KEYS = new Set(['action', 'catalog'])
+const GET_PROVIDER_KEYS = new Set(['action', 'providerId'])
+const DISCOVER_KEYS = new Set(['action', 'agentId'])
+const DISCOVER_AGENT_KEYS = new Set(['action', 'agentId'])
+const REFRESH_BALANCE_KEYS = new Set(['action', 'providerId', 'confirmed'])
+const REFRESH_BALANCES_KEYS = new Set(['action', 'providerIds', 'confirmed'])
+const CONFIRM_KEY_KEYS = new Set(['action', 'providerId', 'expectedHosts', 'confirmed'])
 const BIND_KEYS = new Set(['action', 'agentId', 'providerId', 'confirmed', 'convert'])
 const UNBIND_KEYS = new Set(['action', 'agentId', 'providerId', 'confirmed'])
 const SET_OFFICIAL_DISABLED_KEYS = new Set(['action', 'agentId', 'disabled', 'confirmed'])
 const SET_DEFAULT_KEYS = new Set(['action', 'agentId', 'target', 'confirmed'])
 const SET_CONVERT_KEYS = new Set(['action', 'agentId', 'providerId', 'convert', 'confirmed'])
-const IMPORT_DISCOVERED_KEYS = new Set(['action', 'opaqueId', 'confirmed'])
+const UPDATE_BINDING_KEYS = new Set([
+  'action',
+  'agentId',
+  'providerId',
+  'mainModel',
+  'fastModel',
+  'subagentModel',
+  'contextWindow',
+  'convert',
+  'terminalEnabled',
+  'confirmed',
+])
+const IMPORT_DISCOVERED_KEYS = new Set(['action', 'opaqueId', 'name', 'bindAgent', 'confirmed'])
+const IMPORT_AGENT_DISCOVERED_KEYS = new Set([
+  'action',
+  'opaqueId',
+  'name',
+  'bindAgent',
+  'confirmed',
+])
 const PROBE_PROVIDER_KEYS = new Set(['action', 'providerId', 'confirmed'])
 const SYNC_MODELS_KEYS = new Set(['action', 'providerId', 'confirmed'])
 const APPLY_MODEL_SYNC_KEYS = new Set([
@@ -100,6 +136,12 @@ const UPDATE_PROVIDER_KEYS = new Set([
   'action',
   'providerId',
   'name',
+  'disabled',
+  'turnedOn',
+  'followPresetUpdates',
+  'newModels',
+  'routeId',
+  'catalogSequence',
   'endpoints',
   'authKind',
   'endpointKeyPolicy',
@@ -110,6 +152,14 @@ const UPDATE_PROVIDER_KEYS = new Set([
 const SET_KEY_KEYS = new Set(['action', 'providerId', 'apiKey', 'confirmed'])
 const CLEAR_KEY_KEYS = new Set(['action', 'providerId', 'confirmed'])
 const TOGGLE_MODEL_KEYS = new Set(['action', 'providerId', 'modelId', 'enabled', 'confirmed'])
+const BATCH_SET_MODELS_KEYS = new Set([
+  'action',
+  'providerId',
+  'modelIds',
+  'enabled',
+  'replaceWithId',
+  'confirmed',
+])
 const UPSERT_MODEL_KEYS = new Set(['action', 'providerId', 'model', 'confirmed'])
 const REMOVE_MODEL_KEYS = new Set(['action', 'providerId', 'modelId', 'confirmed'])
 const REMOVE_PROVIDER_KEYS = new Set(['action', 'providerId', 'confirmed'])
@@ -171,13 +221,35 @@ type ParsedDefaultTarget =
   { kind: 'official' } | { kind: 'provider'; providerId: string; model?: string } | null
 
 type ParsedRequest =
-  | { action: 'list' | 'refresh' | 'discover'; catalog?: true }
+  | { action: 'list' | 'refresh'; catalog?: true }
+  | { action: 'getProvider'; providerId: string }
+  | { action: 'discover'; agentId?: AgentId }
+  | { action: 'discoverAgent'; agentId: AgentId }
+  | { action: 'refreshBalance'; providerId: string }
+  | { action: 'refreshBalances'; providerIds?: string[] }
+  | {
+      action: 'confirmKey'
+      providerId: string
+      expectedHosts: Partial<Record<ProviderProtocol, string>>
+    }
   | { action: 'bind'; agentId: AgentId; providerId: string; convert?: boolean }
   | { action: 'unbind'; agentId: AgentId; providerId: string }
   | { action: 'setOfficialDisabled'; agentId: AgentId; disabled: boolean }
   | { action: 'setDefault'; agentId: AgentId; target: ParsedDefaultTarget }
   | { action: 'setConvert'; agentId: AgentId; providerId: string; convert: boolean }
-  | { action: 'importDiscovered'; opaqueId: string }
+  | {
+      action: 'updateBinding'
+      agentId: AgentId
+      providerId: string
+      mainModel?: string
+      fastModel?: string | null
+      subagentModel?: string | null
+      contextWindow?: number | null
+      convert?: boolean
+      terminalEnabled?: boolean
+    }
+  | { action: 'importDiscovered'; opaqueId: string; name?: string; bindAgent?: boolean }
+  | { action: 'importAgentDiscovered'; opaqueId: string; name?: string; bindAgent?: boolean }
   | { action: 'probeProvider'; providerId: string }
   | { action: 'syncModels'; providerId: string }
   | {
@@ -201,6 +273,12 @@ type ParsedRequest =
       action: 'updateProvider'
       providerId: string
       name?: string
+      disabled?: boolean
+      turnedOn?: false
+      followPresetUpdates?: boolean
+      newModels?: ProviderNewModels
+      routeId?: string
+      catalogSequence?: number
       endpoints?: ProviderEndpoints
       authKind?: ProviderAuthKind
       endpointKeyPolicy?: EndpointKeyPolicy
@@ -210,6 +288,13 @@ type ParsedRequest =
   | { action: 'setKey'; providerId: string; apiKey: string }
   | { action: 'clearKey'; providerId: string }
   | { action: 'toggleModel'; providerId: string; modelId: string; enabled: boolean }
+  | {
+      action: 'batchSetModels'
+      providerId: string
+      modelIds: string[]
+      enabled: boolean
+      replaceWithId?: string
+    }
   | { action: 'upsertModel'; providerId: string; model: ParsedModelInput }
   | { action: 'removeModel'; providerId: string; modelId: string }
   | { action: 'removeProvider'; providerId: string }
@@ -237,6 +322,8 @@ export interface WireProviderBalance {
   currency: string
   unlimited?: boolean
   scope?: 'account' | 'key'
+  fetchedAt?: number | null
+  stale?: boolean
 }
 
 export interface WireProvider {
@@ -244,6 +331,12 @@ export interface WireProvider {
   id: string
   name: string
   kind: ProviderKind
+  presetId?: string | null
+  routeId?: string | null
+  followPresetUpdates?: boolean
+  newModels: ProviderNewModels
+  disabled: boolean
+  turnedOn?: boolean
   readOnly: boolean
   isLocal: boolean
   hostLabel: string | null
@@ -251,8 +344,11 @@ export interface WireProvider {
   protocols: ProviderProtocol[]
   authKind: ProviderAuthKind
   keyConfigured: boolean
+  keyUnconfirmed: boolean
   hasCustomHeaders: boolean
   hasBalanceSpec: boolean
+  hasQuotaSpec: boolean
+  balanceError: boolean
   status: ProviderConnectionState
   errorKind: ProviderErrorKind | null
   checkedAt: number | null
@@ -261,6 +357,8 @@ export interface WireProvider {
   balance: WireProviderBalance | null
   enabledModelCount: number
   totalModelCount: number
+  newModelCount: number
+  missingModelCount: number
   models: WireProviderModel[]
 }
 
@@ -299,6 +397,7 @@ export interface WireAgentProviders {
   name: string
   harnessId: HarnessId
   supportedProtocols: ProviderProtocol[]
+  supportsTerminalConfig: boolean
   officialDisabled: boolean
   defaultSelection: WireDefaultSelection | null
   bindings: WireAgentBinding[]
@@ -319,6 +418,7 @@ export interface WireDiscoveredProvider {
   model?: string
   matchedProviderId?: string
   matchedProviderName?: string
+  agentScoped?: boolean
 }
 
 export interface WireSyncAddedModel {
@@ -378,6 +478,7 @@ interface StoredDiscoveredEntry {
   isLocal: boolean
   sourceFileName: string
   defaultName: string
+  agentScoped: boolean
   wire: WireDiscoveredProvider
 }
 
@@ -387,6 +488,24 @@ function requireConfirmed(data: Record<string, unknown>): void {
   if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
     throw new PreviewError('invalid_request')
   }
+}
+
+function checkOptionalConfirmed(data: Record<string, unknown>): void {
+  if (Object.hasOwn(data, 'confirmed') && data.confirmed !== undefined && data.confirmed !== true) {
+    throw new PreviewError('invalid_request')
+  }
+}
+
+function isUnsupportedHostMethodError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : isRecord(error) && typeof error.message === 'string'
+          ? error.message
+          : ''
+  return /unknown method|not implemented|method not found|unsupported/i.test(message)
 }
 
 function parseAgentIdParam(value: unknown): AgentId {
@@ -488,12 +607,50 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
       }
       checkAllowedKeys(data, LIST_KEYS)
       return { action: data.action }
-    case 'discover':
-      checkAllowedKeys(data, LIST_KEYS)
-      return { action: data.action }
+    case 'getProvider':
+      checkAllowedKeys(data, GET_PROVIDER_KEYS)
+      return { action: 'getProvider', providerId: parseProviderIdParam(data.providerId) }
+    case 'discover': {
+      checkAllowedKeys(data, DISCOVER_KEYS)
+      const agentId =
+        Object.hasOwn(data, 'agentId') && data.agentId !== undefined
+          ? parseAgentIdParam(data.agentId)
+          : undefined
+      return agentId ? { action: 'discover', agentId } : { action: 'discover' }
+    }
+    case 'discoverAgent': {
+      checkAllowedKeys(data, DISCOVER_AGENT_KEYS)
+      return { action: 'discoverAgent', agentId: parseAgentIdParam(data.agentId) }
+    }
+    case 'refreshBalance':
+      checkAllowedKeys(data, REFRESH_BALANCE_KEYS)
+      checkOptionalConfirmed(data)
+      return {
+        action: 'refreshBalance',
+        providerId: parseProviderIdParam(data.providerId),
+      }
+    case 'refreshBalances': {
+      checkAllowedKeys(data, REFRESH_BALANCES_KEYS)
+      checkOptionalConfirmed(data)
+      const providerIds =
+        Object.hasOwn(data, 'providerIds') && data.providerIds !== undefined
+          ? parseProviderIdsParam(data.providerIds, MAX_PROVIDERS)
+          : undefined
+      return providerIds
+        ? { action: 'refreshBalances', providerIds }
+        : { action: 'refreshBalances' }
+    }
+    case 'confirmKey':
+      checkAllowedKeys(data, CONFIRM_KEY_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'confirmKey',
+        providerId: parseProviderIdParam(data.providerId),
+        expectedHosts: parseExpectedHostsParam(data.expectedHosts),
+      }
     case 'bind': {
       checkAllowedKeys(data, BIND_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       const agentId = parseAgentIdParam(data.agentId)
       const providerId = parseProviderIdParam(data.providerId)
       if (Object.hasOwn(data, 'convert') && typeof data.convert !== 'boolean') {
@@ -508,7 +665,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'unbind': {
       checkAllowedKeys(data, UNBIND_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       return {
         action: 'unbind',
         agentId: parseAgentIdParam(data.agentId),
@@ -517,7 +674,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'setOfficialDisabled': {
       checkAllowedKeys(data, SET_OFFICIAL_DISABLED_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       if (typeof data.disabled !== 'boolean') throw new PreviewError('invalid_request')
       return {
         action: 'setOfficialDisabled',
@@ -527,7 +684,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'setDefault': {
       checkAllowedKeys(data, SET_DEFAULT_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       if (!Object.hasOwn(data, 'target')) throw new PreviewError('invalid_request')
       return {
         action: 'setDefault',
@@ -537,7 +694,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'setConvert': {
       checkAllowedKeys(data, SET_CONVERT_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       if (!Object.hasOwn(data, 'convert') || typeof data.convert !== 'boolean') {
         throw new PreviewError('invalid_request')
       }
@@ -548,17 +705,87 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
         convert: data.convert,
       }
     }
-    case 'importDiscovered': {
-      checkAllowedKeys(data, IMPORT_DISCOVERED_KEYS)
-      requireConfirmed(data)
+    case 'updateBinding': {
+      checkAllowedKeys(data, UPDATE_BINDING_KEYS)
+      checkOptionalConfirmed(data)
+      const agentId = parseAgentIdParam(data.agentId)
+      const providerId = parseProviderIdParam(data.providerId)
+      const mainModel =
+        Object.hasOwn(data, 'mainModel') && data.mainModel !== undefined
+          ? parseModelIdParam(data.mainModel)
+          : undefined
+      const fastModel =
+        Object.hasOwn(data, 'fastModel') && data.fastModel !== undefined
+          ? parseOptionalBindingModelParam(data.fastModel)
+          : undefined
+      const subagentModel =
+        Object.hasOwn(data, 'subagentModel') && data.subagentModel !== undefined
+          ? parseOptionalBindingModelParam(data.subagentModel)
+          : undefined
+      const contextWindow =
+        Object.hasOwn(data, 'contextWindow') && data.contextWindow !== undefined
+          ? parseOptionalContextWindowParam(data.contextWindow)
+          : undefined
+      let convert: boolean | undefined
+      if (Object.hasOwn(data, 'convert') && data.convert !== undefined) {
+        if (typeof data.convert !== 'boolean') throw new PreviewError('invalid_request')
+        convert = data.convert
+      }
+      let terminalEnabled: boolean | undefined
+      if (Object.hasOwn(data, 'terminalEnabled') && data.terminalEnabled !== undefined) {
+        if (typeof data.terminalEnabled !== 'boolean') throw new PreviewError('invalid_request')
+        terminalEnabled = data.terminalEnabled
+      }
+      if (
+        mainModel === undefined &&
+        fastModel === undefined &&
+        subagentModel === undefined &&
+        contextWindow === undefined &&
+        convert === undefined &&
+        terminalEnabled === undefined
+      ) {
+        throw new PreviewError('invalid_request')
+      }
       return {
-        action: 'importDiscovered',
+        action: 'updateBinding',
+        agentId,
+        providerId,
+        ...(mainModel !== undefined ? { mainModel } : {}),
+        ...(fastModel !== undefined ? { fastModel } : {}),
+        ...(subagentModel !== undefined ? { subagentModel } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(convert !== undefined ? { convert } : {}),
+        ...(terminalEnabled !== undefined ? { terminalEnabled } : {}),
+      }
+    }
+    case 'importDiscovered':
+    case 'importAgentDiscovered': {
+      checkAllowedKeys(
+        data,
+        data.action === 'importAgentDiscovered'
+          ? IMPORT_AGENT_DISCOVERED_KEYS
+          : IMPORT_DISCOVERED_KEYS,
+      )
+      requireConfirmed(data)
+      const name =
+        Object.hasOwn(data, 'name') && data.name !== undefined
+          ? parseProviderNameParam(data.name)
+          : undefined
+      let bindAgent: boolean | undefined
+      if (Object.hasOwn(data, 'bindAgent') && data.bindAgent !== undefined) {
+        if (typeof data.bindAgent !== 'boolean') throw new PreviewError('invalid_request')
+        bindAgent = data.bindAgent
+      }
+      return {
+        action: data.action,
         opaqueId: parseOpaqueDiscoveredIdParam(data.opaqueId),
+        ...(name !== undefined ? { name } : {}),
+        ...(bindAgent !== undefined ? { bindAgent } : {}),
       }
     }
     case 'probeProvider': {
       checkAllowedKeys(data, PROBE_PROVIDER_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       return {
         action: 'probeProvider',
         providerId: parseProviderIdParam(data.providerId),
@@ -566,7 +793,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'syncModels': {
       checkAllowedKeys(data, SYNC_MODELS_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       return {
         action: 'syncModels',
         providerId: parseProviderIdParam(data.providerId),
@@ -574,7 +801,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'applyModelSync': {
       checkAllowedKeys(data, APPLY_MODEL_SYNC_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       const addIds = parseModelIdArrayParam(data.addIds)
       const removeIds = parseModelIdArrayParam(data.removeIds)
       if (addIds.length === 0 && removeIds.length === 0) {
@@ -594,7 +821,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'createProvider': {
       checkAllowedKeys(data, CREATE_PROVIDER_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       const presetId = data.presetId === undefined ? undefined : parseProviderIdParam(data.presetId)
       const routeId = data.routeId === undefined ? undefined : parseProviderIdParam(data.routeId)
       if (
@@ -637,21 +864,67 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'updateProvider': {
       checkAllowedKeys(data, UPDATE_PROVIDER_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       const providerId = parseProviderIdParam(data.providerId)
       const name =
         Object.hasOwn(data, 'name') && data.name !== undefined
           ? parseProviderNameParam(data.name)
           : undefined
+      let disabled: boolean | undefined
+      if (Object.hasOwn(data, 'disabled') && data.disabled !== undefined) {
+        if (typeof data.disabled !== 'boolean') throw new PreviewError('invalid_request')
+        disabled = data.disabled
+      }
+      let turnedOn: false | undefined
+      if (Object.hasOwn(data, 'turnedOn') && data.turnedOn !== undefined) {
+        if (data.turnedOn !== false) throw new PreviewError('invalid_request')
+        turnedOn = false
+      }
+      let followPresetUpdates: boolean | undefined
+      if (Object.hasOwn(data, 'followPresetUpdates') && data.followPresetUpdates !== undefined) {
+        if (typeof data.followPresetUpdates !== 'boolean') throw new PreviewError('invalid_request')
+        followPresetUpdates = data.followPresetUpdates
+      }
+      const newModels =
+        Object.hasOwn(data, 'newModels') && data.newModels !== undefined
+          ? parseNewModelsPolicyParam(data.newModels)
+          : undefined
+      const routeId =
+        Object.hasOwn(data, 'routeId') && data.routeId !== undefined
+          ? parseProviderIdParam(data.routeId)
+          : undefined
+      let catalogSequence: number | undefined
+      if (Object.hasOwn(data, 'catalogSequence') && data.catalogSequence !== undefined) {
+        if (!Number.isSafeInteger(data.catalogSequence)) throw new PreviewError('invalid_request')
+        catalogSequence = data.catalogSequence as number
+      }
       const endpoints =
         Object.hasOwn(data, 'endpoints') && data.endpoints !== undefined
           ? parseEndpointsParam(data.endpoints)
           : undefined
+      if (routeId && endpoints !== undefined) {
+        throw new PreviewError('invalid_request')
+      }
+      if (routeId && catalogSequence === undefined) {
+        throw new PreviewError('invalid_request')
+      }
+      if (!routeId && catalogSequence !== undefined) {
+        throw new PreviewError('invalid_request')
+      }
       const authKind =
         Object.hasOwn(data, 'authKind') && data.authKind !== undefined
           ? parseAuthKindParam(data.authKind)
           : undefined
-      if (name === undefined && endpoints === undefined && authKind === undefined) {
+      if (
+        name === undefined &&
+        disabled === undefined &&
+        turnedOn === undefined &&
+        followPresetUpdates === undefined &&
+        newModels === undefined &&
+        routeId === undefined &&
+        endpoints === undefined &&
+        authKind === undefined
+      ) {
         throw new PreviewError('invalid_request')
       }
       const endpointKeyPolicy =
@@ -684,6 +957,11 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
         action: 'updateProvider',
         providerId,
         ...(name !== undefined ? { name } : {}),
+        ...(disabled !== undefined ? { disabled } : {}),
+        ...(turnedOn !== undefined ? { turnedOn } : {}),
+        ...(followPresetUpdates !== undefined ? { followPresetUpdates } : {}),
+        ...(newModels !== undefined ? { newModels } : {}),
+        ...(routeId !== undefined ? { routeId, catalogSequence } : {}),
         ...(endpoints !== undefined ? { endpoints } : {}),
         ...(authKind !== undefined ? { authKind } : {}),
         ...(endpointKeyPolicy !== undefined ? { endpointKeyPolicy } : {}),
@@ -693,7 +971,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'setKey': {
       checkAllowedKeys(data, SET_KEY_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       return {
         action: 'setKey',
         providerId: parseProviderIdParam(data.providerId),
@@ -702,7 +980,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'clearKey': {
       checkAllowedKeys(data, CLEAR_KEY_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       return {
         action: 'clearKey',
         providerId: parseProviderIdParam(data.providerId),
@@ -710,7 +988,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'toggleModel': {
       checkAllowedKeys(data, TOGGLE_MODEL_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       if (!Object.hasOwn(data, 'enabled') || typeof data.enabled !== 'boolean') {
         throw new PreviewError('invalid_request')
       }
@@ -721,9 +999,31 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
         enabled: data.enabled,
       }
     }
+    case 'batchSetModels': {
+      checkAllowedKeys(data, BATCH_SET_MODELS_KEYS)
+      checkOptionalConfirmed(data)
+      if (!Object.hasOwn(data, 'enabled') || typeof data.enabled !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      const modelIds = parseModelIdArrayParam(data.modelIds)
+      if (modelIds.length === 0) throw new PreviewError('invalid_request')
+      const replaceWithId =
+        Object.hasOwn(data, 'replaceWithId') &&
+        data.replaceWithId !== undefined &&
+        data.replaceWithId !== null
+          ? parseModelIdParam(data.replaceWithId)
+          : undefined
+      return {
+        action: 'batchSetModels',
+        providerId: parseProviderIdParam(data.providerId),
+        modelIds,
+        enabled: data.enabled,
+        ...(replaceWithId !== undefined ? { replaceWithId } : {}),
+      }
+    }
     case 'upsertModel': {
       checkAllowedKeys(data, UPSERT_MODEL_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       return {
         action: 'upsertModel',
         providerId: parseProviderIdParam(data.providerId),
@@ -732,7 +1032,7 @@ function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequ
     }
     case 'removeModel': {
       checkAllowedKeys(data, REMOVE_MODEL_KEYS)
-      requireConfirmed(data)
+      checkOptionalConfirmed(data)
       return {
         action: 'removeModel',
         providerId: parseProviderIdParam(data.providerId),
@@ -913,6 +1213,7 @@ function projectDiscoveredEntry(
     isLocal,
     sourceFileName,
     defaultName: displayName,
+    agentScoped: false,
     wire,
   }
 }
@@ -963,7 +1264,6 @@ function projectModel(raw: ProviderModel): WireProviderModel | null {
 
 function projectBalance(provider: ModelProvider): WireProviderBalance | null {
   if (provider.isLocal || !provider.balance || !isRecord(provider.balance)) return null
-  if (provider.balance.error) return null
   const currency =
     typeof provider.balance.currency === 'string'
       ? provider.balance.currency.trim().toUpperCase()
@@ -979,11 +1279,15 @@ function projectBalance(provider: ModelProvider): WireProviderBalance | null {
     provider.balance.scope === 'account' || provider.balance.scope === 'key'
       ? provider.balance.scope
       : undefined
+  const fetchedAt = safeNonNegativeInt(provider.balance.fetchedAt)
+  const stale = typeof provider.balance.error === 'string' && provider.balance.error.length > 0
   return {
     total,
     currency,
     ...(unlimited ? { unlimited: true } : {}),
     ...(scope ? { scope } : {}),
+    ...(fetchedAt !== null ? { fetchedAt } : {}),
+    ...(stale ? { stale: true } : {}),
   }
 }
 
@@ -1001,8 +1305,25 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
   const isLocal = raw.isLocal === true || isLocalEndpoints(endpoints)
   const authKind: ProviderAuthKind = isProviderAuthKind(raw.authKind) ? raw.authKind : 'bearer'
   const keyConfigured = isRecord(raw.key) && raw.key.set === true
+  const keyUnconfirmed = isRecord(raw.key) && raw.key.unconfirmed === true
+  const disabled = raw.disabled === true
+  const turnedOn = raw.turnedOn === true
+  const presetId = isValidProviderId(raw.presetId) ? raw.presetId : null
+  const routeId = isValidProviderId(raw.routeId) ? raw.routeId : null
+  const followPresetUpdates = raw.followPresetUpdates === true
+  const newModels = providerNewModels({
+    models: Array.isArray(raw.models) ? raw.models : [],
+    newModels:
+      raw.newModels && PROVIDER_NEW_MODELS.includes(raw.newModels) ? raw.newModels : undefined,
+  })
   const hasCustomHeaders = isRecord(raw.headers) && Object.keys(raw.headers).length > 0
   const hasBalanceSpec = isRecord(raw.balanceSpec)
+  const hasQuotaSpec = isRecord(raw.quotaSpec) && raw.quotaSpec.mode !== 'off'
+  const balanceError =
+    !isLocal &&
+    isRecord(raw.balance) &&
+    typeof raw.balance.error === 'string' &&
+    raw.balance.error.length > 0
   const readOnly = kind === 'plugin'
 
   const rawStatus = isRecord(raw.status) ? raw.status : undefined
@@ -1039,11 +1360,15 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
 
   const models: WireProviderModel[] = []
   const seenModels = new Set<string>()
+  let newModelCount = 0
+  let missingModelCount = 0
   if (Array.isArray(raw.models)) {
     for (const item of raw.models.slice(0, PROVIDER_MAX_MODELS)) {
       const projected = projectModel(item)
       if (!projected || seenModels.has(projected.id)) continue
       seenModels.add(projected.id)
+      if (item.isNew === true) newModelCount++
+      if (projected.enabled && projected.missingUpstream) missingModelCount++
       models.push(projected)
     }
   }
@@ -1054,6 +1379,12 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
     name,
     kind,
     ...(isValidProviderId(raw.icon) && { icon: raw.icon }),
+    ...(presetId ? { presetId } : {}),
+    ...(routeId ? { routeId } : {}),
+    ...(presetId ? { followPresetUpdates } : {}),
+    newModels,
+    disabled,
+    ...(turnedOn ? { turnedOn: true } : {}),
     readOnly,
     isLocal,
     hostLabel: safeHostLabel(endpoints),
@@ -1061,8 +1392,11 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
     protocols,
     authKind,
     keyConfigured,
+    keyUnconfirmed,
     hasCustomHeaders,
     hasBalanceSpec,
+    hasQuotaSpec,
+    balanceError,
     status,
     errorKind,
     checkedAt,
@@ -1071,6 +1405,8 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
     balance: projectBalance({ ...raw, isLocal }),
     enabledModelCount,
     totalModelCount: models.length,
+    newModelCount,
+    missingModelCount,
     models,
   }
 }
@@ -1329,6 +1665,7 @@ export class ProvidersService {
           authKind: entry.wire.authKind,
           displayName: entry.wire.displayName,
           ...(entry.wire.model ? { model: entry.wire.model } : {}),
+          ...(entry.agentScoped ? { agentScoped: true } : {}),
         }
         entry.wire = cleaned
       }
@@ -1419,6 +1756,7 @@ export class ProvidersService {
         name: sanitizeLine(status.name, PROVIDER_MAX_NAME_CHARS) ?? agentId,
         harnessId,
         supportedProtocols: [...supportedProtocolsForHarness(harnessId)],
+        supportsTerminalConfig: supportsTerminalProviderConfig(harnessId),
         officialDisabled,
         defaultSelection: projectDefaultSelection(
           config?.defaultSelection,
@@ -1584,18 +1922,45 @@ export class ProvidersService {
     providerId: string,
     convert: boolean,
   ): Promise<WireProvidersSnapshot> {
+    return this.handleUpdateBinding({ agentId, providerId, convert })
+  }
+
+  private async handleUpdateBinding(req: {
+    agentId: AgentId
+    providerId: string
+    mainModel?: string
+    fastModel?: string | null
+    subagentModel?: string | null
+    contextWindow?: number | null
+    convert?: boolean
+    terminalEnabled?: boolean
+  }): Promise<WireProvidersSnapshot> {
     const { rawProviders, visibleAgents } = await this.readSnapshotBody()
-    if (!visibleAgents.has(agentId)) throw new PreviewError('agent_unavailable')
-    if (!rawProviders.has(providerId)) throw new PreviewError('not_found')
-    const current = await this.readAgentConfig(agentId)
-    if (!current.bindings.some((b) => b.providerId === providerId)) {
+    if (!visibleAgents.has(req.agentId)) throw new PreviewError('agent_unavailable')
+    if (!rawProviders.has(req.providerId)) throw new PreviewError('not_found')
+    const current = await this.readAgentConfig(req.agentId)
+    if (!current.bindings.some((b) => b.providerId === req.providerId)) {
       throw new PreviewError('not_found')
+    }
+    const harnessId = harnessOf(req.agentId)
+    if (req.terminalEnabled !== undefined && !supportsTerminalProviderConfig(harnessId)) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    const binding: AgentProviderBindingUpdateInput = {
+      providerId: req.providerId,
+      ...(req.mainModel !== undefined ? { mainModel: req.mainModel } : {}),
+      ...(req.fastModel !== undefined ? { fastModel: req.fastModel } : {}),
+      ...(req.subagentModel !== undefined ? { subagentModel: req.subagentModel } : {}),
+      ...(req.contextWindow !== undefined ? { contextWindow: req.contextWindow } : {}),
+      ...(req.convert !== undefined ? { convert: req.convert } : {}),
+      ...(req.terminalEnabled !== undefined ? { terminal: { enabled: req.terminalEnabled } } : {}),
     }
 
     try {
       await this.ctx.port.request('agentProviders.updateBinding', {
-        agentId,
-        binding: { providerId, convert },
+        agentId: req.agentId,
+        binding,
       })
     } catch (error: unknown) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -1605,35 +1970,164 @@ export class ProvidersService {
     return this.commitSnapshot(updated.body)
   }
 
-  private async handleDiscover(): Promise<WireProvidersSnapshot> {
-    const { body, rawProviders, visibleAgents } = await this.readSnapshotBody()
-    const agentIds = sortAgentIds(visibleAgents.keys()).slice(0, MAX_AGENTS)
-    let perAgent: DiscoveredConfigProvider[][]
+  private async handleGetProvider(providerId: string): Promise<WireProvidersSnapshot> {
+    let raw: ModelProvider | null
     try {
-      perAgent = await Promise.all(
-        agentIds.map((agentId) => this.ctx.port.request('agentProviders.discover', { agentId })),
-      )
+      raw = await this.ctx.port.request('providers.get', { providerId })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!raw) throw new PreviewError('not_found')
+    const projected = projectProvider(raw)
+    if (!projected) throw new PreviewError('request_failed')
+
+    const updated = await this.readSnapshotBody()
+    const idx = updated.body.providers.findIndex((item) => item.id === providerId)
+    if (idx >= 0) {
+      updated.body.providers[idx] = projected
+    } else if (updated.body.providers.length < MAX_PROVIDERS) {
+      updated.body.providers.push(projected)
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleRefreshBalance(providerId: string): Promise<WireProvidersSnapshot> {
+    const { rawProviders } = await this.readSnapshotBody()
+    const provider = rawProviders.get(providerId)
+    if (!provider) throw new PreviewError('not_found')
+    if (provider.isLocal || isLocalEndpoints(provider.endpoints)) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    try {
+      await this.ctx.port.request('providers.refreshBalance', { providerId })
     } catch (error: unknown) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }
 
+    const updated = await this.readSnapshotBody()
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleRefreshBalances(providerIds?: string[]): Promise<WireProvidersSnapshot> {
+    try {
+      await this.ctx.port.request(
+        'providers.refreshBalances',
+        providerIds ? { providerIds } : undefined,
+      )
+    } catch (error: unknown) {
+      if (!isUnsupportedHostMethodError(error)) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+    }
+
+    const updated = await this.readSnapshotBody()
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleConfirmKey(
+    providerId: string,
+    expectedHosts: Partial<Record<ProviderProtocol, string>>,
+  ): Promise<WireProvidersSnapshot> {
+    let live: ModelProvider | null
+    try {
+      live = await this.ctx.port.request('providers.get', { providerId })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!live) throw new PreviewError('not_found')
+    if (live.kind === 'plugin') throw new PreviewError('operation_restricted')
+
+    const liveHosts = safeProtocolHosts(isRecord(live.endpoints) ? live.endpoints : {})
+    if (!isDeepStrictEqual(liveHosts, expectedHosts)) {
+      throw new PreviewError('conflict')
+    }
+
+    let rawResult: ModelProvider
+    try {
+      rawResult = await this.ctx.port.request('providers.confirmKey', {
+        providerId,
+        endpoints: live.endpoints,
+      })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (
+      !isRecord(rawResult) ||
+      rawResult.id !== providerId ||
+      (isRecord(rawResult.key) && rawResult.key.unconfirmed === true)
+    ) {
+      throw new PreviewError('request_failed')
+    }
+
+    const updated = await this.readSnapshotBody()
+    const wire = updated.body.providers.find((item) => item.id === providerId)
+    if (!wire || wire.keyUnconfirmed) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async requestDiscoverRpc(
+    agentId: AgentId | undefined,
+    preferAgentRpc: boolean,
+  ): Promise<DiscoveredConfigProvider[]> {
+    if (agentId && preferAgentRpc) {
+      try {
+        return await this.ctx.port.request('agentProviders.discover', { agentId })
+      } catch (error: unknown) {
+        if (!isUnsupportedHostMethodError(error)) {
+          throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+        }
+      }
+    }
+    try {
+      return await this.ctx.port.request('providers.discover', agentId ? { agentId } : undefined)
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+  }
+
+  private async handleDiscover(
+    agentId?: AgentId,
+    agentScoped = false,
+  ): Promise<WireProvidersSnapshot> {
+    const { body, rawProviders, visibleAgents } = await this.readSnapshotBody()
+    if (agentId && !visibleAgents.has(agentId)) {
+      throw new PreviewError('agent_unavailable')
+    }
+
+    const useAgentRpc = agentScoped || agentId !== undefined
+    const rawList = await this.requestDiscoverRpc(agentId, useAgentRpc)
+    if (!Array.isArray(rawList)) throw new PreviewError('request_failed')
+
     const nextTokens = new Map<string, StoredDiscoveredEntry>()
     const seen = new Set<string>()
-    for (let i = 0; i < agentIds.length; i++) {
-      const agentId = agentIds[i]!
-      const list = perAgent[i]
-      if (!Array.isArray(list)) throw new PreviewError('request_failed')
-      const status = visibleAgents.get(agentId)!
-      const agentName = sanitizeLine(status.name, PROVIDER_MAX_NAME_CHARS) ?? agentId
-      for (const raw of list) {
-        if (nextTokens.size >= MAX_DISCOVERED) break
-        const projected = projectDiscoveredEntry(raw, agentId, agentName, rawProviders)
-        if (!projected) continue
-        const dedupKey = `${agentId}\0${projected.discoveredId}`
-        if (seen.has(dedupKey)) continue
-        seen.add(dedupKey)
-        nextTokens.set(projected.opaqueId, projected)
+    if (agentId) {
+      for (const [key, entry] of this.discoveredTokens.entries()) {
+        if (entry.agentId === agentId) continue
+        nextTokens.set(key, entry)
+        seen.add(`${entry.agentId}\0${entry.discoveredId}`)
       }
+    }
+
+    for (const raw of rawList) {
+      if (nextTokens.size >= MAX_DISCOVERED) break
+      if (!isRecord(raw) || typeof raw.agentId !== 'string' || !isAgentId(raw.agentId)) continue
+      if (agentId && raw.agentId !== agentId) continue
+      const status = visibleAgents.get(raw.agentId)
+      if (!status) continue
+      const agentName = sanitizeLine(status.name, PROVIDER_MAX_NAME_CHARS) ?? raw.agentId
+      const projected = projectDiscoveredEntry(raw, raw.agentId, agentName, rawProviders)
+      if (!projected) continue
+      if (useAgentRpc) {
+        projected.agentScoped = true
+        projected.wire = { ...projected.wire, agentScoped: true }
+      }
+      const dedupKey = `${raw.agentId}\0${projected.discoveredId}`
+      if (seen.has(dedupKey)) continue
+      seen.add(dedupKey)
+      nextTokens.set(projected.opaqueId, projected)
     }
 
     this.discoveredTokens = nextTokens
@@ -1645,24 +2139,27 @@ export class ProvidersService {
     })
   }
 
-  private async handleImportDiscovered(opaqueId: string): Promise<WireProvidersSnapshot> {
-    const stored = this.discoveredTokens.get(opaqueId)
+  private async handleImportDiscovered(
+    req: {
+      opaqueId: string
+      name?: string
+      bindAgent?: boolean
+    },
+    forceAgentRpc = false,
+  ): Promise<WireProvidersSnapshot> {
+    const stored = this.discoveredTokens.get(req.opaqueId)
     if (!stored) throw new PreviewError('not_found')
 
     const { rawProviders, visibleAgents } = await this.readSnapshotBody()
     if (!visibleAgents.has(stored.agentId)) throw new PreviewError('agent_unavailable')
 
-    let liveList: DiscoveredConfigProvider[]
-    try {
-      liveList = await this.ctx.port.request('agentProviders.discover', { agentId: stored.agentId })
-    } catch (error: unknown) {
-      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
-    }
+    const useAgentRpc = forceAgentRpc || stored.agentScoped
+    const liveList = await this.requestDiscoverRpc(stored.agentId, useAgentRpc)
     if (!Array.isArray(liveList)) throw new PreviewError('request_failed')
 
     const live = liveList.find((item) => isRecord(item) && item.id === stored.discoveredId)
     if (!live) {
-      this.discoveredTokens.delete(opaqueId)
+      this.discoveredTokens.delete(req.opaqueId)
       throw new PreviewError('not_found')
     }
 
@@ -1678,29 +2175,42 @@ export class ProvidersService {
       liveLocal !== stored.isLocal ||
       liveFile !== stored.sourceFileName
     ) {
-      this.discoveredTokens.delete(opaqueId)
+      this.discoveredTokens.delete(req.opaqueId)
       throw new PreviewError('conflict')
     }
 
-    if (typeof live.matchedProviderId === 'string' && rawProviders.has(live.matchedProviderId)) {
-      this.discoveredTokens.delete(opaqueId)
+    const bindAgent = req.bindAgent ?? true
+    if (
+      !bindAgent &&
+      typeof live.matchedProviderId === 'string' &&
+      rawProviders.has(live.matchedProviderId)
+    ) {
+      this.discoveredTokens.delete(req.opaqueId)
       throw new PreviewError('conflict')
     }
 
+    const resolvedName = req.name ?? stored.defaultName
+    const importParams = {
+      agentId: stored.agentId,
+      discoveredId: stored.discoveredId,
+      name: resolvedName,
+      bindAgent,
+    }
     try {
-      // Import into library only (`bindAgent: false`) so existing agent routing and defaults
-      // never switch automatically to an unconfirmed provider or model.
-      await this.ctx.port.request('agentProviders.import', {
-        agentId: stored.agentId,
-        discoveredId: stored.discoveredId,
-        name: stored.defaultName,
-        bindAgent: false,
-      })
+      if (useAgentRpc) {
+        const res = await this.ctx.port.request('agentProviders.import', importParams)
+        if (!isRecord(res) || !isRecord(res.provider) || typeof res.provider.id !== 'string') {
+          throw new PreviewError('request_failed')
+        }
+      } else {
+        await this.ctx.port.request('providers.import', importParams)
+      }
     } catch (error: unknown) {
+      if (error instanceof PreviewError) throw error
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }
 
-    this.discoveredTokens.delete(opaqueId)
+    this.discoveredTokens.delete(req.opaqueId)
     const updated = await this.readSnapshotBody()
     return this.commitSnapshot(updated.body)
   }
@@ -2090,6 +2600,12 @@ export class ProvidersService {
   private async handleUpdateProvider(req: {
     providerId: string
     name?: string
+    disabled?: boolean
+    turnedOn?: false
+    followPresetUpdates?: boolean
+    newModels?: ProviderNewModels
+    routeId?: string
+    catalogSequence?: number
     endpoints?: ProviderEndpoints
     authKind?: ProviderAuthKind
     endpointKeyPolicy?: EndpointKeyPolicy
@@ -2099,7 +2615,28 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const existing = current.rawProviders.get(req.providerId)
     if (!existing) throw new PreviewError('not_found')
-    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
+    const isPlugin = existing.kind === 'plugin'
+    // Align with host refuseOfPlugin: only plugin-owned identity/connection fields are refused;
+    // users can still toggle disabled, dismiss turnedOn, or change newModels policy.
+    const pluginOwnedEdit =
+      req.name !== undefined ||
+      req.endpoints !== undefined ||
+      req.authKind !== undefined ||
+      req.routeId !== undefined ||
+      req.followPresetUpdates !== undefined
+    if (isPlugin && pluginOwnedEdit) throw new PreviewError('operation_restricted')
+
+    let resolvedRouteEndpoints: ProviderEndpoints | undefined
+    if (req.routeId !== undefined) {
+      if (!existing.presetId) throw new PreviewError('operation_restricted')
+      const manifest = await this.ctx.port.request('providers.presets', undefined)
+      const preset = manifest.presets.find((item) => item.id === existing.presetId)
+      const route = preset?.routes?.find((r) => r.id === req.routeId)
+      if (!route || manifest.sequence !== req.catalogSequence) {
+        throw new PreviewError('conflict')
+      }
+      resolvedRouteEndpoints = parseEndpointsParam(route.endpoints)
+    }
 
     const existingEndpoints: ProviderEndpoints = isRecord(existing.endpoints)
       ? (existing.endpoints as ProviderEndpoints)
@@ -2110,21 +2647,10 @@ export class ProvidersService {
     const addressChanged =
       req.endpoints !== undefined && hasEndpointAddressChange(existingEndpoints, req.endpoints)
 
-    // Never silently keep an old stored API key, custom headers, or balanceSpec across an address change.
-    if (addressChanged && hasStoredKey) {
-      if (req.endpointKeyPolicy !== 'clear' && req.endpointKeyPolicy !== 'replace') {
-        throw new PreviewError('operation_restricted')
-      }
-    }
-    if (addressChanged && (hasCustomHeaders || hasBalanceSpec)) {
-      if (req.clearAddressBoundConfig !== true) {
-        throw new PreviewError('operation_restricted')
-      }
-    }
-
-    // Only clear the stored key before update when explicitly clearing OR when changing
-    // endpoint addresses (so an old key can never reach a new address). Pure in-place key
-    // replacement without an address change must NOT wipe the working key beforehand.
+    // When the caller explicitly requests clearing or replacing the stored key on address
+    // change, clear the old key before updating so it can never reach the new address.
+    // Otherwise let the host's own address-binding hold (`key.unconfirmed`) handle confirmation,
+    // matching upstream EditEndpointsDialog + UnconfirmedKeyAlert.
     const shouldClearKeyBeforeUpdate =
       hasStoredKey &&
       (req.endpointKeyPolicy === 'clear' || (addressChanged && req.endpointKeyPolicy === 'replace'))
@@ -2148,12 +2674,24 @@ export class ProvidersService {
       keyClearedBeforeUpdate = true
     }
 
+    const clearExtras = addressChanged && req.clearAddressBoundConfig === true
     const patch: ProviderUpdatePatch = {
       ...(req.name !== undefined ? { name: req.name } : {}),
-      ...(req.endpoints !== undefined ? { endpoints: req.endpoints } : {}),
+      ...(req.disabled !== undefined ? { disabled: req.disabled } : {}),
+      ...(req.turnedOn !== undefined ? { turnedOn: req.turnedOn } : {}),
+      ...(req.followPresetUpdates !== undefined
+        ? { followPresetUpdates: req.followPresetUpdates }
+        : {}),
+      ...(req.newModels !== undefined ? { newModels: req.newModels } : {}),
+      ...(req.routeId !== undefined ? { routeId: req.routeId } : {}),
+      ...(resolvedRouteEndpoints !== undefined
+        ? { endpoints: resolvedRouteEndpoints }
+        : req.endpoints !== undefined
+          ? { endpoints: req.endpoints }
+          : {}),
       ...(req.authKind !== undefined ? { authKind: req.authKind } : {}),
-      ...(addressChanged && hasCustomHeaders ? { headers: {} } : {}),
-      ...(addressChanged && hasBalanceSpec ? { balanceSpec: null } : {}),
+      ...(clearExtras && hasCustomHeaders ? { headers: {} } : {}),
+      ...(clearExtras && hasBalanceSpec ? { balanceSpec: null } : {}),
     }
 
     let rawUpdated: unknown
@@ -2213,11 +2751,12 @@ export class ProvidersService {
     if (req.endpointKeyPolicy === 'replace' && !updatedWire.keyConfigured) {
       throw new PreviewError('request_failed')
     }
-    if (addressChanged && (updatedWire.hasCustomHeaders || updatedWire.hasBalanceSpec)) {
+    if (clearExtras && (updatedWire.hasCustomHeaders || updatedWire.hasBalanceSpec)) {
       throw new PreviewError('request_failed')
     }
-    if (req.endpoints !== undefined) {
-      const expectedProtocols = providerProtocols({ endpoints: req.endpoints })
+    const targetEndpoints = resolvedRouteEndpoints ?? req.endpoints
+    if (targetEndpoints !== undefined) {
+      const expectedProtocols = providerProtocols({ endpoints: targetEndpoints })
       if (!isDeepStrictEqual(updatedWire.protocols, expectedProtocols)) {
         throw new PreviewError('request_failed')
       }
@@ -2291,20 +2830,9 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const provider = current.rawProviders.get(providerId)
     if (!provider) throw new PreviewError('not_found')
-    if (provider.kind === 'plugin') throw new PreviewError('operation_restricted')
     const models = Array.isArray(provider.models) ? provider.models : []
     if (!models.some((m) => isRecord(m) && m.id === modelId)) {
       throw new PreviewError('not_found')
-    }
-    if (!enabled) {
-      const { protectedByModel } = protectedModelsForProvider(
-        providerId,
-        current.rawConfigs,
-        current.visibleAgents,
-      )
-      if (protectedByModel.has(modelId)) {
-        throw new PreviewError('operation_restricted')
-      }
     }
 
     const nextModels: ProviderModel[] = models.map((m) => {
@@ -2336,6 +2864,54 @@ export class ProvidersService {
     return this.commitSnapshot(updated.body)
   }
 
+  private async handleBatchSetModels(
+    providerId: string,
+    modelIds: readonly string[],
+    enabled: boolean,
+    replaceWithId?: string,
+  ): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const provider = current.rawProviders.get(providerId)
+    if (!provider) throw new PreviewError('not_found')
+    const models = Array.isArray(provider.models) ? provider.models : []
+    const targetSet = new Set(modelIds)
+    const existingIds = new Set(models.map((m) => m.id))
+    for (const id of targetSet) {
+      if (!existingIds.has(id)) throw new PreviewError('not_found')
+    }
+    if (replaceWithId !== undefined && !existingIds.has(replaceWithId)) {
+      throw new PreviewError('not_found')
+    }
+
+    const nextModels: ProviderModel[] = models.map((m) => {
+      if (replaceWithId !== undefined && m.id === replaceWithId) {
+        const next: ProviderModel = { ...m, enabled: true, userModified: true }
+        delete next.isNew
+        return next
+      }
+      if (!targetSet.has(m.id)) return m
+      const next: ProviderModel = { ...m, enabled, userModified: true }
+      delete next.isNew
+      return next
+    })
+
+    let rawUpdated: unknown
+    try {
+      rawUpdated = await this.ctx.port.request('providers.update', {
+        providerId,
+        patch: { models: nextModels },
+      })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!isRecord(rawUpdated) || rawUpdated.id !== providerId) {
+      throw new PreviewError('request_failed')
+    }
+
+    const updated = await this.readSnapshotBody()
+    return this.commitSnapshot(updated.body)
+  }
+
   private async handleUpsertModel(
     providerId: string,
     input: ParsedModelInput,
@@ -2343,7 +2919,6 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const provider = current.rawProviders.get(providerId)
     if (!provider) throw new PreviewError('not_found')
-    if (provider.kind === 'plugin') throw new PreviewError('operation_restricted')
 
     const configured = new Set(providerProtocols(provider))
     if (input.protocols && input.protocols.some((proto) => !configured.has(proto))) {
@@ -2353,16 +2928,6 @@ export class ProvidersService {
     const models = Array.isArray(provider.models) ? [...provider.models] : []
     const existingIdx = models.findIndex((m) => isRecord(m) && m.id === input.id)
     if (existingIdx >= 0) {
-      if (!input.enabled) {
-        const { protectedByModel } = protectedModelsForProvider(
-          providerId,
-          current.rawConfigs,
-          current.visibleAgents,
-        )
-        if (protectedByModel.has(input.id)) {
-          throw new PreviewError('operation_restricted')
-        }
-      }
       const prev = models[existingIdx]!
       const next: ProviderModel = {
         ...prev,
@@ -2429,22 +2994,9 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const provider = current.rawProviders.get(providerId)
     if (!provider) throw new PreviewError('not_found')
-    if (provider.kind === 'plugin') throw new PreviewError('operation_restricted')
     const models = Array.isArray(provider.models) ? provider.models : []
     if (!models.some((m) => isRecord(m) && m.id === modelId)) {
       throw new PreviewError('not_found')
-    }
-
-    const { protectedByModel, providerReferenced } = protectedModelsForProvider(
-      providerId,
-      current.rawConfigs,
-      current.visibleAgents,
-    )
-    if (protectedByModel.has(modelId)) {
-      throw new PreviewError('operation_restricted')
-    }
-    if (providerReferenced && models.length <= 1) {
-      throw new PreviewError('operation_restricted')
     }
 
     const nextModels = models.filter((m) => m.id !== modelId)
@@ -2478,12 +3030,6 @@ export class ProvidersService {
     const existing = current.rawProviders.get(providerId)
     if (!existing) throw new PreviewError('not_found')
     if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
-    const { providerReferenced } = protectedModelsForProvider(
-      providerId,
-      current.rawConfigs,
-      current.visibleAgents,
-    )
-    if (providerReferenced) throw new PreviewError('operation_restricted')
 
     try {
       await this.ctx.port.request('providers.remove', { providerId })
@@ -2562,8 +3108,18 @@ export class ProvidersService {
         const { body } = await this.readSnapshotBody()
         return this.commitSnapshot(body)
       }
+      case 'getProvider':
+        return this.handleGetProvider(req.providerId)
       case 'discover':
-        return this.handleDiscover()
+        return this.handleDiscover(req.agentId, false)
+      case 'discoverAgent':
+        return this.handleDiscover(req.agentId, true)
+      case 'refreshBalance':
+        return this.handleRefreshBalance(req.providerId)
+      case 'refreshBalances':
+        return this.handleRefreshBalances(req.providerIds)
+      case 'confirmKey':
+        return this.handleConfirmKey(req.providerId, req.expectedHosts)
       case 'bind':
         return this.handleBind(req.agentId, req.providerId, req.convert)
       case 'unbind':
@@ -2574,8 +3130,12 @@ export class ProvidersService {
         return this.handleSetDefault(req.agentId, req.target)
       case 'setConvert':
         return this.handleSetConvert(req.agentId, req.providerId, req.convert)
+      case 'updateBinding':
+        return this.handleUpdateBinding(req)
       case 'importDiscovered':
-        return this.handleImportDiscovered(req.opaqueId)
+        return this.handleImportDiscovered(req, false)
+      case 'importAgentDiscovered':
+        return this.handleImportDiscovered(req, true)
       case 'probeProvider':
         return this.handleProbeProvider(req.providerId)
       case 'syncModels':
@@ -2592,6 +3152,13 @@ export class ProvidersService {
         return this.handleClearKey(req.providerId)
       case 'toggleModel':
         return this.handleToggleModel(req.providerId, req.modelId, req.enabled)
+      case 'batchSetModels':
+        return this.handleBatchSetModels(
+          req.providerId,
+          req.modelIds,
+          req.enabled,
+          req.replaceWithId,
+        )
       case 'upsertModel':
         return this.handleUpsertModel(req.providerId, req.model)
       case 'removeModel':

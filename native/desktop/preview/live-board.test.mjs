@@ -38,9 +38,21 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
   const { displayInfo, diffThreadMessages, messageAnchor } = protocolMod
 
   const calls = []
+  const emitted = []
   let boundSessionId = 'session-1'
   let listedIds = new Set(['session-1'])
-  let directory = new Map([['session-1', { id: 'session-1', archivedAt: null, child: false }]])
+  let directory = new Map([
+    ['session-1', { id: 'session-1', archivedAt: null, child: false }],
+    ['child-1', { id: 'child-1', archivedAt: null, child: true, parentId: 'session-1' }],
+    ['grandchild-1', { id: 'grandchild-1', archivedAt: null, child: true, parentId: 'child-1' }],
+    [
+      'archived-child',
+      { id: 'archived-child', archivedAt: 1234, child: true, parentId: 'session-1' },
+    ],
+    ['cycle-a', { id: 'cycle-a', archivedAt: null, child: true, parentId: 'cycle-b' }],
+    ['cycle-b', { id: 'cycle-b', archivedAt: null, child: true, parentId: 'cycle-a' }],
+    ['foreign-1', { id: 'foreign-1', archivedAt: null, child: true, parentId: 'other-root' }],
+  ])
   let views = new Map()
   let taskLogImpl = async (params) => ({
     output: `\u001b[31mError\u001b[0m API_KEY=${SECRET}\nAuthorization: Bearer supersecrettokenvalue\nline ok\u0007\n`,
@@ -56,6 +68,48 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
     truncated: true,
   })
   let stopImpl = async () => undefined
+  const samplePr = {
+    url: 'https://github.com/Fox/Kettu/pull/42',
+    owner: 'Fox',
+    repo: 'Kettu',
+    number: 42,
+    title: 'Fix terminal parity',
+    state: 'open',
+    head: 'feat/term',
+    base: 'main',
+    checks: { state: 'failing', passed: 2, failed: 1, pending: 0, runs: [] },
+    review: null,
+    mergeable: 'clean',
+    updatedAt: 5000,
+    author: null,
+    createdAt: 4000,
+    mergedAt: null,
+    closedAt: null,
+    additions: 120,
+    deletions: 30,
+    changedFiles: 4,
+  }
+  const sampleWatch = {
+    prUrl: samplePr.url,
+    projectPath: '/workspace/demo',
+    owner: 'Fox',
+    repo: 'Kettu',
+    number: 42,
+    headBranch: 'feat/term',
+    baseBranch: 'main',
+    phase: 'watching',
+    lastHeadSha: null,
+    lastReviewId: null,
+    lastTriggerDigest: null,
+    pushedSha: null,
+    failCount: 0,
+    attemptCount: 0,
+    haltReason: null,
+    summary: 'Watching CI',
+    sessionId: null,
+    worktreeIsolated: true,
+    updatedAt: 5100,
+  }
 
   const service = new BoardService({
     port: {
@@ -64,6 +118,39 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
         if (method === 'sessions.taskLog') return taskLogImpl(params)
         if (method === 'sessions.taskOutput') return taskOutputImpl(params)
         if (method === 'sessions.stopTask') return stopImpl(params)
+        if (method === 'sessions.summary') {
+          return { summary: directory.get(params.sessionId) ?? null }
+        }
+        if (method === 'sessions.cancel') return undefined
+        if (method === 'git.watchReferences') return undefined
+        if (method === 'git.pullRequest') return samplePr
+        if (method === 'git.issue') {
+          return {
+            kind: 'issue',
+            issue: {
+              url: params.url,
+              owner: 'Fox',
+              repo: 'Kettu',
+              number: 9,
+              title: 'Track parity',
+              state: 'open',
+              author: null,
+              labels: [{ name: 'bug', color: 'ff0000' }],
+              labelCount: 1,
+              comments: 2,
+              createdAt: 1000,
+              closedAt: null,
+              closedBy: null,
+            },
+          }
+        }
+        if (method === 'autofix.snapshot') return [sampleWatch]
+        if (method === 'autofix.toggle') {
+          return { ...sampleWatch, phase: params.enabled ? 'watching' : 'idle' }
+        }
+        if (method === 'autofix.retry') {
+          return { ...sampleWatch, phase: 'fixing', summary: 'Retrying fix' }
+        }
         throw new Error(`unexpected method ${method}`)
       },
     },
@@ -81,7 +168,7 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
     profile: 'test',
     locale: () => currentLocale,
     cloud: () => false,
-    emit: () => {},
+    emit: (id, data) => emitted.push({ id, data }),
   })
 
   const tasks = [
@@ -122,7 +209,7 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
       summary: null,
       stopCapability: 'ask_agent',
       outputReadable: true,
-      schedule: { mode: 'cron', expression: '0 * * * *' },
+      schedule: { mode: 'cron', cron: '0 * * * *' },
     },
     {
       id: 'bg-nostop',
@@ -156,6 +243,7 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
   assert.equal(listRes.tasks[0].outputReadable, true)
   assert.equal(listRes.tasks[1].kind, 'cron')
   assert.equal(listRes.tasks[1].outputReadable, false)
+  assert.deepEqual(listRes.tasks[1].schedule, { mode: 'cron', cron: '0 * * * *' })
   assert.equal(listRes.tasks[3].stopCapability, 'none') // ended tasks cannot be stopped
   assert.equal(JSON.stringify(listRes).includes(SECRET), false)
   assert.equal(JSON.stringify(listRes).includes('pass123'), false)
@@ -283,7 +371,8 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
   )
   assert.equal(calls.length, callsBeforeGuards, 'rejected guards must never invoke host RPCs')
 
-  // 5. Confirmed stop calls sessions.stopTask with exact bound sessionId + taskId, blocks concurrent double-stop.
+  // 5. Direct stop (no extra confirmation required) calls sessions.stopTask with exact bound
+  //    sessionId + taskId, blocks concurrent double-stop, and remains compatible with confirmed:true.
   let releaseStop
   stopImpl = () =>
     new Promise((resolve) => {
@@ -292,10 +381,9 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
   const stopPromise = service.handle(0, 13, {
     action: 'stop',
     taskId: 'bg-running',
-    confirmed: true,
   })
   await assert.rejects(
-    service.handle(0, 14, { action: 'stop', taskId: 'bg-running', confirmed: true }),
+    service.handle(0, 14, { action: 'stop', taskId: 'bg-running' }),
     (e) => e.code === 'session_busy',
   )
   releaseStop()
@@ -306,8 +394,16 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
     capability: 'process_tree',
     requested: true,
   })
+  stopImpl = async () => undefined
+  const compatStopRes = await service.handle(0, 25, {
+    action: 'stop',
+    taskId: 'bg-running',
+    confirmed: true,
+  })
+  assert.equal(compatStopRes.requested, true)
 
-  // 6. Cross-session mismatch and subagent privilege escalation are strictly blocked.
+  // 6. Cross-session mismatch is blocked; subagents and collaborative project bot_work sessions
+  //    keep full upstream read/stop capability, while bot_private bot_work is watch-only (read ok, stop blocked).
   views.set(0, makeSession({ id: 'other-session', background: tasks }))
   await assert.rejects(service.handle(0, 15, { action: 'list' }), (e) => e.code === 'conflict')
 
@@ -316,29 +412,188 @@ export async function verifyLiveBoard(boardMod, protocolMod) {
     makeSession({ id: 'session-1', origin: 'subagent', parentId: 'root-1', background: tasks }),
   )
   const subList = await service.handle(0, 16, { action: 'list' })
-  assert.equal(
-    subList.tasks.every((t) => t.stopCapability === 'none' && t.outputReadable === false),
-    true,
+  assert.equal(subList.tasks[0].stopCapability, 'process_tree')
+  assert.equal(subList.tasks[0].outputReadable, true)
+  const subOut = await service.handle(0, 18, { action: 'output', taskId: 'bg-running' })
+  assert.equal(subOut.action, 'output')
+  const subStop = await service.handle(0, 17, { action: 'stop', taskId: 'bg-running' })
+  assert.equal(subStop.requested, true)
+
+  views.set(
+    0,
+    makeSession({
+      id: 'session-1',
+      origin: 'bot_work',
+      bot: { botId: 'b1', role: 'work', visibility: 'project' },
+      background: tasks,
+    }),
   )
-  await assert.rejects(
-    service.handle(0, 17, { action: 'stop', taskId: 'bg-running', confirmed: true }),
-    (e) => e.code === 'operation_restricted',
+  const collabList = await service.handle(0, 26, { action: 'list' })
+  assert.equal(collabList.tasks[0].stopCapability, 'process_tree')
+  assert.equal(collabList.tasks[0].outputReadable, true)
+  const collabStop = await service.handle(0, 27, { action: 'stop', taskId: 'bg-running' })
+  assert.equal(collabStop.requested, true)
+
+  views.set(
+    0,
+    makeSession({
+      id: 'session-1',
+      origin: 'bot_work',
+      bot: { botId: 'b1', role: 'work', visibility: 'bot_private' },
+      background: tasks,
+    }),
   )
+  const privateList = await service.handle(0, 28, { action: 'list' })
+  assert.equal(privateList.tasks[0].stopCapability, 'none')
+  assert.equal(privateList.tasks[0].outputReadable, true)
+  const privateOut = await service.handle(0, 29, { action: 'output', taskId: 'bg-running' })
+  assert.equal(privateOut.action, 'output')
   await assert.rejects(
-    service.handle(0, 18, { action: 'output', taskId: 'bg-running' }),
+    service.handle(0, 30, { action: 'stop', taskId: 'bg-running' }),
     (e) => e.code === 'operation_restricted',
   )
 
-  // 7. Archived session denies output and stop.
+  // 7. Archived session denies stop (session_closed) while still allowing read-only output inspection.
   views.set(0, makeSession({ id: 'session-1', background: tasks }))
   directory.set('session-1', { id: 'session-1', archivedAt: 9999, child: false })
+  const archivedList = await service.handle(0, 31, { action: 'list' })
+  assert.equal(archivedList.tasks[0].stopCapability, 'none')
+  assert.equal(archivedList.tasks[0].outputReadable, true)
   await assert.rejects(
-    service.handle(0, 19, { action: 'stop', taskId: 'bg-running', confirmed: true }),
+    service.handle(0, 19, { action: 'stop', taskId: 'bg-running' }),
     (e) => e.code === 'session_closed',
   )
+  const archivedOut = await service.handle(0, 20, { action: 'output', taskId: 'bg-running' })
+  assert.equal(archivedOut.action, 'output')
+
+  // 7b. Real subagent cancel (verifies parent ownership) + live GitHub sync, AutoFix, and push events.
+  directory.set('session-1', { id: 'session-1', archivedAt: null, child: false })
   await assert.rejects(
-    service.handle(0, 20, { action: 'output', taskId: 'bg-running' }),
-    (e) => e.code === 'session_closed',
+    service.handle(0, 32, { action: 'cancelSubagent', sessionId: 'foreign-1' }),
+    (e) => e.code === 'operation_restricted',
+  )
+  const cancelSubRes = await service.handle(0, 33, {
+    action: 'cancelSubagent',
+    sessionId: 'child-1',
+  })
+  assert.deepEqual(cancelSubRes, {
+    action: 'cancelSubagent',
+    sessionId: 'child-1',
+    requested: true,
+  })
+  assert.ok(calls.some(([m, p]) => m === 'sessions.cancel' && p.sessionId === 'child-1'))
+
+  // Nested descendant subagent can be cancelled; archived child, cyclic parent chain, and self are rejected.
+  const cancelGrandchildRes = await service.handle(0, 37, {
+    action: 'cancelSubagent',
+    sessionId: 'grandchild-1',
+  })
+  assert.deepEqual(cancelGrandchildRes, {
+    action: 'cancelSubagent',
+    sessionId: 'grandchild-1',
+    requested: true,
+  })
+  for (const rejectedId of ['session-1', 'archived-child', 'cycle-a']) {
+    await assert.rejects(
+      service.handle(0, 38, { action: 'cancelSubagent', sessionId: rejectedId }),
+      (e) => e.code === 'operation_restricted',
+    )
+  }
+
+  const issueUrl = 'https://github.com/Fox/Kettu/issues/9'
+  const ghSync = await service.handle(0, 34, {
+    action: 'githubSync',
+    urls: [samplePr.url, issueUrl],
+    fresh: true,
+  })
+  assert.equal(ghSync.action, 'githubSync')
+  assert.equal(ghSync.references.length, 2)
+  assert.equal(ghSync.references[0].kind, 'pull')
+  assert.equal(ghSync.references[0].autoFixEligible, true)
+  assert.equal(ghSync.references[1].kind, 'issue')
+  assert.equal(ghSync.watches.length, 1)
+  assert.equal(ghSync.watches[0].phase, 'watching')
+
+  const afToggle = await service.handle(0, 35, {
+    action: 'autofixToggle',
+    url: samplePr.url,
+    enabled: false,
+  })
+  assert.equal(afToggle.action, 'autofixToggle')
+  assert.equal(afToggle.watch.phase, 'idle')
+
+  const afRetry = await service.handle(0, 36, {
+    action: 'autofixRetry',
+    url: samplePr.url,
+  })
+  assert.equal(afRetry.action, 'autofixRetry')
+  assert.equal(afRetry.watch.phase, 'fixing')
+
+  emitted.length = 0
+  service.receive({
+    type: 'autofix.changed',
+    watch: { ...sampleWatch, phase: 'pushed', summary: 'Pushed fix' },
+  })
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0].id, 0)
+  assert.equal(emitted[0].data.action, 'autofixUpdate')
+  assert.equal(emitted[0].data.watch.phase, 'pushed')
+
+  // 7c. Raised upstream-aligned bounds: >64 background tasks and >16 GitHub references are kept,
+  //     while runaway inputs (>256 tasks / >64 URLs) stay bounded.
+  const manyTasks = Array.from({ length: 80 }, (_, idx) => ({
+    id: `bg-many-${idx}`,
+    kind: 'shell',
+    title: `Task ${idx}`,
+    status: idx < 10 ? 'running' : 'completed',
+    startedAt: 1000 + idx,
+    endedAt: idx < 10 ? null : 2000 + idx,
+    summary: null,
+    stopCapability: idx < 10 ? 'native' : 'none',
+    outputReadable: true,
+  }))
+  views.set(0, makeSession({ id: 'session-1', background: manyTasks }))
+  const manyList = await service.handle(0, 39, { action: 'list' })
+  assert.equal(manyList.totalTasks, 80)
+  assert.equal(manyList.tasks.length, 80)
+  assert.equal(manyList.truncated, false)
+
+  const runawayTasks = Array.from({ length: 260 }, (_, idx) => ({
+    id: `bg-runaway-${idx}`,
+    kind: 'shell',
+    title: `Runaway ${idx}`,
+    status: 'completed',
+    startedAt: 1000 + idx,
+    endedAt: 2000 + idx,
+    summary: null,
+    stopCapability: 'none',
+    outputReadable: false,
+  }))
+  views.set(0, makeSession({ id: 'session-1', background: runawayTasks }))
+  const boundedList = await service.handle(0, 40, { action: 'list' })
+  assert.equal(boundedList.totalTasks, 260)
+  assert.equal(boundedList.tasks.length, 256)
+  assert.equal(boundedList.truncated, true)
+  views.set(0, makeSession({ id: 'session-1', background: tasks }))
+
+  const manyUrls = Array.from(
+    { length: 20 },
+    (_, idx) => `https://github.com/Fox/Kettu/issues/${idx + 1}`,
+  )
+  const manyGhSync = await service.handle(0, 41, {
+    action: 'githubSync',
+    urls: manyUrls,
+    fresh: true,
+  })
+  assert.equal(manyGhSync.references.length, 20)
+
+  const tooManyUrls = Array.from(
+    { length: 65 },
+    (_, idx) => `https://github.com/Fox/Kettu/issues/${idx + 1}`,
+  )
+  await assert.rejects(
+    service.handle(0, 42, { action: 'githubSync', urls: tooManyUrls }),
+    (e) => e.code === 'invalid_request',
   )
 
   // 8. protocol.ts backgroundDigest trigger: omitted when empty, memoized, detects status change.

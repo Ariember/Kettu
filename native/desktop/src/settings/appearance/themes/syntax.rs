@@ -115,8 +115,8 @@ mod tests {
         assert_eq!(actual.color, md.color);
         assert_eq!(actual.color, Some(rgba(0x52ff80ff).into()));
         assert!(syntax_style(Theme { dark: false, ..t }, "keyword").is_none());
-        assert!(paint::protected(|| syntax_style(t, "keyword")).is_none());
-        assert!(paint::protected(|| paint::color("text-primary", true)).is_none());
+        assert!(paint::always_protected(|| syntax_style(t, "keyword")).is_none());
+        assert!(paint::always_protected(|| paint::color("text-primary", true)).is_none());
         assert_eq!(paint::color("text-primary", true), Some(0xfeed01ff));
         paint::install(&Package::default());
         assert!(syntax_style(t, "keyword").is_none());

@@ -354,8 +354,11 @@ mod tests {
             anchor_page_name: None,
             anchor_missing: missing,
             comments: vec![CommentMessage {
+                n: 0,
                 by_agent: last_by_agent,
+                by_owner: !last_by_agent,
                 created_at: 1000,
+                sent_at,
                 body: "Body".into(),
             }],
         }

@@ -1,16 +1,30 @@
 //! Live mode shares the native tab strip and split pane but never reads demo data.
+mod actions;
+pub(super) mod context_menu;
+mod diff_view;
+mod history_view;
+mod hover_view;
+mod markdown_find;
+mod media_view;
 mod navigation;
+mod review_view;
 mod view;
 
-pub(super) use navigation::{BatchCloseKind, close_tabs_batch};
-use navigation::{handle_draft_keydown, handle_search_keydown, reveal_in_tree};
+pub(super) use actions::auto_save_tab;
+pub(super) use diff_view::live_change_badge;
+pub(super) use hover_view::{hover_preview_overlay, schedule_hover_close, schedule_hover_open};
+pub(super) use navigation::{BatchCloseKind, close_tabs_batch, handle_code_editor_search_keydown};
+use navigation::{
+    handle_draft_keydown, handle_rail_keydown, handle_search_keydown, handle_stage_keydown,
+    reveal_in_tree,
+};
 pub(super) use view::{rail, stage};
 
 use super::*;
 use crate::files_live::{
-    Action, Confirm, Content, Copied, DecodedPreview, DiskStatus, Document, Failure, FileClipboard,
-    Kind, Pending, Saved, SearchStatus, Text, Tree, Workspace, decode_preview, evaluate_probe,
-    inside, is_media_preview_path, parse_search, relative_path, short_version,
+    Action, Confirm, Content, Copied, DecodedPreview, DiskStatus, Document, Failure, Kind, Pending,
+    Saved, SearchStatus, ShownEncoding, Text, Tree, Workspace, decode_preview, evaluate_probe,
+    file_read_limit, inside, is_media_preview_path, parse_search, relative_path, short_version,
 };
 use gpui_component::input::{Position, RopeExt as _};
 use serde_json::{Value, json};
@@ -41,10 +55,24 @@ impl Workbench {
             return false;
         };
         let index = self.panes.ensure_project(&root);
+        let prev_active = self.panes.files.per_project[index]
+            .active_tab
+            .and_then(|i| self.panes.files.per_project[index].tabs.get(i))
+            .map(|tab| tab.path.clone());
+        if let Some(prev) = prev_active.as_deref()
+            && prev != path
+        {
+            crate::files_live::stop_audio_preview_playback();
+            actions::auto_save_tab(self, index, prev, cx);
+        }
         let ws = self.live_files.projects.entry(index).or_default();
         let ui = &mut self.panes.files.per_project[index];
         ws.cancel_delete();
         ws.confirm = None;
+        ws.stage_menu_open = false;
+        ws.encoding_menu_open = false;
+        ws.preview_menu_open = false;
+        ws.operations.direct_delete = None;
         ui.tree_edit = None;
         if ws.tree.as_ref().and_then(|tree| tree.kind(&path)) == Some(Kind::Folder) {
             ui.rail_open = true;
@@ -123,6 +151,103 @@ impl Workbench {
         true
     }
 
+    /// Returns the cached read-only agent folder for a workspace if already fetched.
+    pub(crate) fn cached_agent_folder(&self, workspace: &str) -> Option<&str> {
+        let proj_idx = self
+            .panes
+            .projects
+            .iter()
+            .position(|p| p.key == workspace)?;
+        self.live_files
+            .projects
+            .get(&proj_idx)?
+            .agent_folder
+            .as_ref()?
+            .as_deref()
+    }
+
+    /// Opens a read-only file inside the active session agent's own folder (`files.readAgentFile`).
+    pub(crate) fn open_live_agent_file(
+        &mut self,
+        abs_path: &str,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.sessions.get(self.active) else {
+            return false;
+        };
+        let Some(root) = session.workspace_folder().map(str::to_owned) else {
+            return false;
+        };
+        if !self.live.as_ref().is_some_and(|live| {
+            live.projects
+                .iter()
+                .any(|p| p.path == session.project && !p.missing)
+        }) {
+            return false;
+        }
+        let Some(parsed) = crate::links::local::parse_outside_target(abs_path) else {
+            self.notice(Failure::Invalid.message(self.theme), cx);
+            return false;
+        };
+        let index = self.panes.ensure_project(&root);
+        crate::files_live::stop_audio_preview_playback();
+        let tab_path = parsed.path;
+        let ws = self.live_files.projects.entry(index).or_default();
+        let ui = &mut self.panes.files.per_project[index];
+        ws.agent_tabs.insert(tab_path.clone());
+        select_tab(ui, &tab_path, true, false);
+        if let Some(line) = line.or(parsed.line) {
+            ws.pending_lines.insert(tab_path.clone(), line);
+        }
+        if ws.wide == Some(false) {
+            ui.rail_open = false;
+        }
+        self.show_pane(Some(Pane::Files), cx);
+        actions::request_read_agent_file(self, index, tab_path, cx);
+        cx.notify();
+        true
+    }
+
+    /// Probes a validated outside-project path via `files.statOutside` and displays its action card.
+    pub(crate) fn inspect_outside_path(&mut self, raw_path: &str, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.sessions.get(self.active) else {
+            return false;
+        };
+        let Some(root) = session.workspace_folder().map(str::to_owned) else {
+            return false;
+        };
+        let Some(parsed) = crate::links::local::parse_outside_target(raw_path) else {
+            self.notice(Failure::Invalid.message(self.theme), cx);
+            return false;
+        };
+        let index = self.panes.ensure_project(&root);
+        self.show_pane(Some(Pane::Files), cx);
+        actions::request_stat_outside(self, index, parsed.path, cx);
+        cx.notify();
+        true
+    }
+
+    /// Requests a host `media.open` grant for a project or thread-named media path.
+    #[allow(dead_code)]
+    pub(crate) fn open_live_media(&mut self, raw_path: &str, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.sessions.get(self.active) else {
+            return false;
+        };
+        let Some(root) = session.workspace_folder().map(str::to_owned) else {
+            return false;
+        };
+        let path = relative_path(&root, raw_path)
+            .or_else(|| crate::links::local::parse_outside_target(raw_path).map(|t| t.path));
+        let Some(path) = path else {
+            self.notice(Failure::Invalid.message(self.theme), cx);
+            return false;
+        };
+        let index = self.panes.ensure_project(&root);
+        actions::request_media_open(self, index, path, cx);
+        true
+    }
+
     fn files_request(
         &mut self,
         index: usize,
@@ -187,6 +312,16 @@ impl Workbench {
                 && let Some(index) = self.panes.projects.iter().position(|p| p.key == project)
                 && let Some(ws) = self.live_files.projects.get_mut(&index)
             {
+                if let Some(changed_root) = value["root"].as_str()
+                    && !changed_root.is_empty()
+                    && changed_root != project
+                {
+                    ws.multi_root.secondary_trees.remove(changed_root);
+                    ws.multi_root.secondary_errors.remove(changed_root);
+                    ws.hover.invalidate_cache();
+                    cx.notify();
+                    return;
+                }
                 let active_path = self.panes.files.per_project[index]
                     .active_tab
                     .and_then(|i| self.panes.files.per_project[index].tabs.get(i))
@@ -194,6 +329,15 @@ impl Workbench {
                 ws.mark_changed(active_path.as_deref());
                 cx.notify();
             }
+            return;
+        }
+        if self
+            .live_files
+            .projects
+            .values()
+            .any(|ws| ws.ext_pending.get(&token).is_some_and(|p| p.id == id))
+        {
+            actions::receive_extended(self, id, token, result, window, cx);
             return;
         }
         let Some((&index, ws)) = self
@@ -223,9 +367,12 @@ impl Workbench {
                 Action::Folder(path) => Some(path.clone()),
                 _ => None,
             };
-            let task = cx
-                .background_executor()
-                .spawn(async move { result.and_then(|data| Tree::parse(data, folder.as_deref())) });
+            let task = cx.background_executor().spawn(async move {
+                result.and_then(|data| match folder.as_deref() {
+                    None => Tree::parse_if_changed(data),
+                    Some(sub) => Tree::parse(data, Some(sub)).map(Some),
+                })
+            });
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 _ = this.update(cx, |this, cx| {
@@ -247,11 +394,14 @@ impl Workbench {
                         ws.refresh = true;
                     } else {
                         match (action, result) {
-                            (Action::List, Ok(tree)) => {
+                            (Action::List, Ok(Some(tree))) => {
                                 ws.tree = Some(tree);
                                 ws.tree_error = None;
                             }
-                            (Action::Folder(path), Ok(subtree)) => {
+                            (Action::List, Ok(None)) => {
+                                ws.tree_error = None;
+                            }
+                            (Action::Folder(path), Ok(Some(subtree))) => {
                                 if let Some(tree) = &mut ws.tree {
                                     tree.merge(subtree);
                                     ws.folder_errors.remove(&path);
@@ -367,6 +517,22 @@ impl Workbench {
                                 install_non_text_document(ws, path, Document::Image(img));
                                 None
                             }
+                            Ok(DecodedPreview::Audio(audio)) => {
+                                install_non_text_document(ws, path, Document::Audio(audio));
+                                None
+                            }
+                            Ok(DecodedPreview::Video(video)) => {
+                                install_non_text_document(ws, path, Document::Video(video));
+                                None
+                            }
+                            Ok(DecodedPreview::Pdf(pdf)) => {
+                                install_non_text_document(ws, path, Document::Pdf(pdf));
+                                None
+                            }
+                            Ok(DecodedPreview::Office(office)) => {
+                                install_non_text_document(ws, path, Document::Office(office));
+                                None
+                            }
                             Ok(DecodedPreview::Media(media)) => {
                                 install_non_text_document(ws, path, Document::Media(media));
                                 None
@@ -423,6 +589,14 @@ impl Workbench {
                     ws.pending_lines.remove(&path);
                     return;
                 }
+                if let Some(enc) = data
+                    .get("encoding")
+                    .and_then(|v| serde_json::from_value::<ShownEncoding>(v.clone()).ok())
+                {
+                    ws.operations.encodings.insert(path.clone(), enc);
+                } else {
+                    ws.operations.encodings.remove(&path);
+                }
                 let jump_editor = match serde_json::from_value::<Content>(data) {
                     Ok(Content::Text {
                         size,
@@ -464,6 +638,14 @@ impl Workbench {
                 if ws.saving(&path) {
                     return;
                 }
+                let baseline = match ws.documents.get(&path) {
+                    Some(Document::Text(text)) if text.dirty => text.version.clone(),
+                    _ => return,
+                };
+                ws.conflicts
+                    .entry(path.clone())
+                    .or_default()
+                    .apply_probe(baseline.as_deref(), Ok(data.clone()));
                 if let Some(Document::Text(text)) = ws.documents.get_mut(&path)
                     && text.dirty
                 {
@@ -471,25 +653,14 @@ impl Workbench {
                     match status {
                         None => {
                             text.disk_status = None;
+                            ws.conflicts.remove(&path);
                             if text.error == Some(Failure::Conflict) {
                                 text.error = None;
                             }
-                            if matches!(&ws.confirm, Some(Confirm::Overwrite { path: p, .. }) if *p == path)
-                            {
-                                ws.confirm = None;
-                            }
                         }
                         Some(next_status) => {
-                            let next_ver = next_status.overwrite_version().map(str::to_owned);
                             text.disk_status = Some(next_status);
                             text.error = Some(Failure::Conflict);
-                            if matches!(
-                                &ws.confirm,
-                                Some(Confirm::Overwrite { path: p, disk_version })
-                                    if *p == path && next_ver.as_deref() != Some(disk_version.as_str())
-                            ) {
-                                ws.confirm = None;
-                            }
                         }
                     }
                 }
@@ -497,9 +668,10 @@ impl Workbench {
             Action::Write { path, sent } => {
                 ws.clear_stale_doc(&path);
                 ws.clear_stale_probe(&path);
-                if matches!(&ws.confirm, Some(Confirm::Overwrite { path: p, .. }) if *p == path) {
-                    ws.confirm = None;
-                }
+                ws.conflicts.remove(&path);
+                ws.changes_loaded = false;
+                ws.diffs.remove(&path);
+                let mut saved_clean = false;
                 if let Some(Document::Text(text)) = ws.documents.get_mut(&path) {
                     if let Ok(saved) = serde_json::from_value::<Saved>(data) {
                         text.size = saved.size;
@@ -508,9 +680,43 @@ impl Workbench {
                         text.dirty = text.editor.read(cx).value() != text.baseline;
                         text.error = None;
                         text.disk_status = None;
+                        saved_clean = !text.dirty;
                     } else {
                         text.error = Some(Failure::Failed);
                     }
+                }
+                let close_pending = ws.closing_after_save.remove(&path);
+                let in_unsaved_queue =
+                    ws.operations.unsaved_close.current.as_deref() == Some(path.as_str());
+                if saved_clean && (close_pending || in_unsaved_queue) {
+                    ws.forget(&path);
+                    ws.reviews.apply_removed(std::slice::from_ref(&path));
+                    let next = if in_unsaved_queue {
+                        ws.operations.unsaved_close.advance()
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = ui.tabs.iter().position(|t| t.path == path) {
+                        close_tab_at(ui, idx);
+                    }
+                    if let Some(next_path) = next
+                        && let Some(next_idx) = ui.tabs.iter().position(|t| t.path == next_path)
+                    {
+                        ui.active_tab = Some(next_idx);
+                        ui.selected_path = Some(next_path);
+                    } else {
+                        ui.selected_path = ui.active_tab.map(|i| ui.tabs[i].path.clone());
+                        if ui.tabs.is_empty() {
+                            ui.rail_open = true;
+                        }
+                    }
+                } else if close_pending && !saved_clean {
+                    // Auto-save on close did not settle cleanly; fall back to upstream's unsaved prompt.
+                    if let Some(idx) = ui.tabs.iter().position(|t| t.path == path) {
+                        ui.active_tab = Some(idx);
+                        ui.selected_path = Some(path.clone());
+                    }
+                    ws.operations.unsaved_close.enqueue_batch(vec![path]);
                 }
             }
             Action::Create { path, folder } => {
@@ -526,12 +732,15 @@ impl Workbench {
                     }
                 }
                 ws.reset_tree();
+                ws.changes_loaded = false;
             }
             Action::Rename { from, to } => {
                 ui.tree_edit = None;
-                // Dirty descendants block rename. Reload clean documents under
-                // their new names, with the appropriate language and version.
-                ws.forget(&from);
+                let pairs = vec![(from.clone(), to.clone())];
+                // Keep dirty open documents under their new paths; reload clean ones.
+                ws.remap_moved_documents(&pairs);
+                ws.operations.apply_moves(&pairs);
+                ws.reviews.apply_moves(&pairs);
                 if ws
                     .clipboard
                     .as_ref()
@@ -558,6 +767,7 @@ impl Workbench {
                 ui.expanded_folders.extend(ancestor_folders(&to));
                 ui.selected_path = Some(to.clone());
                 ws.reset_tree();
+                ws.changes_loaded = false;
                 feedback = Some(if self.theme.zh {
                     format!("已移动到 {to}")
                 } else {
@@ -574,13 +784,20 @@ impl Workbench {
                 {
                     ui.expanded_folders.extend(ancestor_folders(&first));
                     ui.selected_path = Some(first.clone());
-                    feedback = Some(if self.theme.zh {
+                    feedback = Some(if copied.paths.len() > 1 {
+                        if self.theme.zh {
+                            format!("已复制 {} 个项目", copied.paths.len())
+                        } else {
+                            format!("Copied {} items", copied.paths.len())
+                        }
+                    } else if self.theme.zh {
                         format!("已复制到 {first}")
                     } else {
                         format!("Copied to {first}")
                     });
                 }
                 ws.reset_tree();
+                ws.changes_loaded = false;
             }
             Action::PrepareDelete {
                 path,
@@ -611,6 +828,7 @@ impl Workbench {
             }
             Action::Delete { path, permanently } => {
                 ws.forget(&path);
+                ws.reviews.apply_removed(std::slice::from_ref(&path));
                 if ws
                     .clipboard
                     .as_ref()
@@ -738,102 +956,6 @@ pub(super) fn schedule_search(
         });
     });
     ws.search.debounce = Some(task);
-    cx.notify();
-}
-
-pub(super) fn paste_clipboard(
-    this: &mut Workbench,
-    index: usize,
-    target_folder: String,
-    cx: &mut Context<Workbench>,
-) {
-    if this.file_project_index() != Some(index) {
-        return;
-    }
-    let Some(ws) = this.live_files.projects.get_mut(&index) else {
-        return;
-    };
-    if ws.busy() {
-        return;
-    }
-    let Some(clip) = ws.clipboard.clone() else {
-        return;
-    };
-    ws.error = None;
-    ws.cancel_delete();
-    ws.confirm = None;
-    if !target_folder.is_empty() && inside(&target_folder, &clip.path) {
-        ws.error = Some(Failure::Invalid);
-        cx.notify();
-        return;
-    }
-    if clip.cut {
-        let name = file_name(&clip.path);
-        let to = if target_folder.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{target_folder}/{name}")
-        };
-        if to == clip.path || relative_path("", &to).is_none() {
-            ws.error = Some(Failure::Invalid);
-            cx.notify();
-            return;
-        }
-        if ws.dirty_under(&clip.path) || ws.dirty_under(&to) {
-            ws.error = Some(Failure::Dirty);
-            cx.notify();
-            return;
-        }
-        ws.clipboard = None;
-        this.files_request(
-            index,
-            Action::Rename {
-                from: clip.path.clone(),
-                to: to.clone(),
-            },
-            json!({"action": "rename", "from": clip.path, "to": to}),
-            cx,
-        );
-    } else {
-        if ws.dirty_under(&clip.path) {
-            ws.error = Some(Failure::Dirty);
-            cx.notify();
-            return;
-        }
-        this.files_request(
-            index,
-            Action::Copy {
-                folder: target_folder.clone(),
-            },
-            json!({"action": "copy", "paths": [clip.path], "folder": target_folder}),
-            cx,
-        );
-    }
-}
-
-pub(super) fn set_clipboard(
-    this: &mut Workbench,
-    index: usize,
-    path: String,
-    cut: bool,
-    cx: &mut Context<Workbench>,
-) {
-    let ws = this.live_files.projects.entry(index).or_default();
-    if cut && ws.dirty_under(&path) {
-        ws.error = Some(Failure::Dirty);
-        cx.notify();
-        return;
-    }
-    ws.error = None;
-    let base = file_name(&path).to_owned();
-    ws.clipboard = Some(FileClipboard { path, cut });
-    let msg = match (this.theme.zh, cut) {
-        (true, true) => format!("已剪切 {base}，选择目标目录粘贴"),
-        (true, false) => format!("已复制 {base}，选择目标目录粘贴"),
-        (false, true) => format!("Cut {base}. Choose a folder to paste."),
-        (false, false) => format!("Copied {base}. Choose a folder to paste."),
-    };
-    this.notice(msg, cx);
     cx.notify();
 }
 
@@ -1059,7 +1181,14 @@ pub(super) fn reveal_in_file_manager(
         cx.notify();
         return;
     }
-    if relative_path("", &path).as_deref() != Some(path.as_str()) {
+    let primary = this
+        .panes
+        .projects
+        .get(index)
+        .map(|p| p.key.clone())
+        .unwrap_or_default();
+    let parsed = crate::files_live::parse_root_file_tab_id(&primary, &path);
+    if relative_path("", parsed.path).as_deref() != Some(parsed.path) {
         let ws = this.live_files.projects.entry(index).or_default();
         ws.error = Some(Failure::Invalid);
         this.notice(Failure::Invalid.message(this.theme), cx);
@@ -1068,10 +1197,11 @@ pub(super) fn reveal_in_file_manager(
     }
     {
         let ws = this.live_files.projects.entry(index).or_default();
-        if ws
-            .tree
-            .as_ref()
-            .is_some_and(|tree| tree.kind(&path) == Some(Kind::External))
+        if !parsed.is_external
+            && ws
+                .tree
+                .as_ref()
+                .is_some_and(|tree| tree.kind(parsed.path) == Some(Kind::External))
         {
             ws.error = Some(Failure::Restricted);
             this.notice(Failure::Restricted.message(this.theme), cx);
@@ -1088,12 +1218,9 @@ pub(super) fn reveal_in_file_manager(
             ws.error = None;
         }
     }
-    this.files_request(
-        index,
-        Action::Reveal,
-        json!({ "action": "reveal", "path": path }),
-        cx,
-    );
+    let mut payload = json!({ "action": "reveal" });
+    actions::attach_root_path(&primary, &path, &mut payload);
+    this.files_request(index, Action::Reveal, payload, cx);
 }
 
 impl Workspace {
@@ -1132,6 +1259,14 @@ impl Workspace {
                 if self.saving(&path) {
                     return None;
                 }
+                let baseline = match self.documents.get(&path) {
+                    Some(Document::Text(doc)) if doc.dirty => doc.version.clone(),
+                    _ => return None,
+                };
+                self.conflicts
+                    .entry(path.clone())
+                    .or_default()
+                    .apply_probe(baseline.as_deref(), Err(error));
                 if let Some(Document::Text(doc)) = self.documents.get_mut(&path)
                     && doc.dirty
                 {
@@ -1150,8 +1285,8 @@ impl Workspace {
                 None
             }
             Action::Write { path, .. } => {
-                if matches!(&self.confirm, Some(Confirm::Overwrite { path: p, .. }) if *p == path) {
-                    self.confirm = None;
+                if let Some(conflict) = self.conflicts.get_mut(&path) {
+                    conflict.kept_version = None;
                 }
                 if let Some(Document::Text(doc)) = self.documents.get_mut(&path) {
                     doc.error = Some(error);
@@ -1161,6 +1296,9 @@ impl Workspace {
                 }
                 if error == Failure::Conflict {
                     self.queue_probe(&path);
+                }
+                if self.closing_after_save.remove(&path) {
+                    self.operations.unsaved_close.enqueue_batch(vec![path]);
                 }
                 None
             }
@@ -1543,6 +1681,57 @@ pub(super) fn prepare(
         ws.reset_tree();
     }
     let load = ws.tree.is_none() && ws.tree_error.is_none() && !listing;
+    let load_roots = !ws.multi_root.loaded;
+    let load_changes = ws.tree.is_some()
+        && !ws.changes_loaded
+        && !ws
+            .ext_pending
+            .values()
+            .any(|p| matches!(p.action, crate::files_live::ExtendedAction::Changes));
+    let load_agent_folder = ws.agent_folder.is_none()
+        && !ws
+            .ext_pending
+            .values()
+            .any(|p| matches!(p.action, crate::files_live::ExtendedAction::AgentFolder));
+    let mut secondary_root_loads = Vec::new();
+    let mut secondary_folder_loads = Vec::new();
+    if ws.multi_root.is_multi() {
+        for root in &ws.multi_root.roots {
+            if root.is_primary || !ws.multi_root.is_root_expanded(&root.path) {
+                continue;
+            }
+            if !ws.multi_root.secondary_trees.contains_key(&root.path)
+                && !ws.multi_root.secondary_errors.contains_key(&root.path)
+            {
+                secondary_root_loads.push(root.path.clone());
+            } else if let Some(sec_tree) = ws.multi_root.secondary_trees.get(&root.path)
+                && let Some(sec_expanded) = ws.multi_root.secondary_expanded.get(&root.path)
+            {
+                let sec_errs = ws.multi_root.secondary_folder_errors.get(&root.path);
+                for folder in sec_expanded {
+                    let needs = sec_tree.partial_folders.contains(folder)
+                        || (ui.show_ignored && sec_tree.lazy.contains(folder));
+                    if needs
+                        && !sec_tree.children.contains_key(folder)
+                        && !sec_errs.is_some_and(|e| e.contains_key(folder))
+                    {
+                        secondary_folder_loads.push((root.path.clone(), folder.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let load_diff = ui.active_tab.and_then(|i| ui.tabs.get(i)).and_then(|tab| {
+        if tab.view_mode != DocViewMode::Diff || ws.diffs.contains_key(&tab.path) {
+            return None;
+        }
+        let old_path = ws
+            .changes
+            .get(&tab.path)
+            .and_then(|c| c.old_path.as_deref())
+            .map(str::to_owned);
+        Some((tab.path.clone(), old_path))
+    });
     let read = ui.active_tab.and_then(|i| ui.tabs.get(i)).and_then(|tab| {
         if ws.reading(&tab.path) || ws.saving(&tab.path) {
             return None;
@@ -1560,11 +1749,11 @@ pub(super) fn prepare(
         (dirty && ws.stale_probes.contains(&tab.path)).then(|| tab.path.clone())
     });
     let mut folders = Vec::new();
-    if ui.show_ignored
-        && let Some(tree) = &ws.tree
-    {
+    if let Some(tree) = &ws.tree {
         for path in &ui.expanded_folders {
-            if tree.lazy.contains(path)
+            let needs_load = tree.partial_folders.contains(path)
+                || (ui.show_ignored && tree.lazy.contains(path));
+            if needs_load
                 && !tree.children.contains_key(path)
                 && !ws.folder_errors.contains_key(path)
                 && !ws
@@ -1579,24 +1768,48 @@ pub(super) fn prepare(
     if load {
         this.files_request(index, Action::List, json!({"action":"list"}), cx);
     }
+    if load_roots {
+        actions::request_workspace_roots(this, index, cx);
+    }
+    for sec_root in secondary_root_loads {
+        actions::request_secondary_root_list(this, index, sec_root, cx);
+    }
+    for (sec_root, sec_folder) in secondary_folder_loads {
+        actions::request_secondary_root_folder(this, index, sec_root, sec_folder, cx);
+    }
+    if load_changes {
+        actions::request_changes(this, index, cx);
+    }
+    if load_agent_folder {
+        actions::request_agent_folder(this, index, cx);
+    }
+    if let Some((diff_path, old_path)) = load_diff {
+        actions::request_diff(this, index, diff_path, old_path, None, cx);
+    }
     if let Some(path) = read {
+        let is_agent = this
+            .live_files
+            .projects
+            .get(&index)
+            .is_some_and(|ws| ws.agent_tabs.contains(&path));
         if let Some(ws) = this.live_files.projects.get_mut(&index) {
             ws.take_stale_doc(&path);
         }
-        if is_media_preview_path(&path) {
-            this.files_request(
-                index,
-                Action::Preview(path.clone()),
-                json!({"action":"preview","path":path}),
-                cx,
-            );
+        if is_agent {
+            actions::request_read_agent_file(this, index, path, cx);
         } else {
-            this.files_request(
-                index,
-                Action::Read(path.clone()),
-                json!({"action":"read","path":path}),
-                cx,
-            );
+            let parsed = crate::files_live::parse_root_file_tab_id(&workspace, &path);
+            if !parsed.is_external && crate::links::local::parse_outside_target(&path).is_some() {
+                actions::request_media_open(this, index, path, cx);
+            } else if is_media_preview_path(parsed.path) {
+                let mut payload = json!({"action":"preview"});
+                actions::attach_root_path(&workspace, &path, &mut payload);
+                this.files_request(index, Action::Preview(path), payload, cx);
+            } else {
+                let mut payload = json!({"action":"read"});
+                actions::attach_root_path(&workspace, &path, &mut payload);
+                this.files_request(index, Action::Read(path), payload, cx);
+            }
         }
     }
     if let Some(path) = probe {
@@ -1608,12 +1821,9 @@ pub(super) fn prepare(
                 text.disk_status = Some(DiskStatus::Probing);
             }
         }
-        this.files_request(
-            index,
-            Action::Probe(path.clone()),
-            json!({"action":"probe","path":path}),
-            cx,
-        );
+        let mut payload = json!({"action":"probe"});
+        actions::attach_root_path(&workspace, &path, &mut payload);
+        this.files_request(index, Action::Probe(path), payload, cx);
     }
     for path in folders {
         this.files_request(
@@ -1742,22 +1952,61 @@ pub(super) fn close_tab(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> bool {
-    let ui = &mut this.panes.files.per_project[index];
-    let Some(tab) = ui.tabs.get(idx) else {
-        return false;
+    let path = {
+        let ui = &this.panes.files.per_project[index];
+        let Some(tab) = ui.tabs.get(idx) else {
+            return false;
+        };
+        tab.path.clone()
     };
-    let path = tab.path.clone();
-    let ws = this.live_files.projects.entry(index).or_default();
-    if ws.saving(&path) {
+    let (saving, dirty, can_auto_save) = {
+        let ws = this.live_files.projects.entry(index).or_default();
+        let saving = ws.saving(&path);
+        let dirty = ws.dirty_under(&path);
+        let can_auto_save = dirty
+            && !saving
+            && !ws.busy()
+            && !ws.agent_tabs.contains(&path)
+            && ws
+                .conflicts
+                .get(&path)
+                .is_none_or(crate::files_live::ConflictState::can_auto_save)
+            && matches!(
+                ws.documents.get(&path),
+                Some(Document::Text(t))
+                    if t.dirty
+                        && t.version.is_some()
+                        && !t.redacted
+                        && t.error != Some(Failure::Conflict)
+                        && t.disk_status.is_none()
+                        && !t.editor.read(cx).is_composing()
+            );
+        (saving, dirty, can_auto_save)
+    };
+    if saving {
+        let ws = this.live_files.projects.entry(index).or_default();
+        ws.closing_after_save.insert(path);
+        cx.notify();
         return true;
     }
-    if ws.dirty_under(&path) {
+    if can_auto_save {
+        // Match upstream file-tabbar: auto-save clean non-conflicted edits on close without an extra prompt.
+        let ws = this.live_files.projects.entry(index).or_default();
+        ws.closing_after_save.insert(path.clone());
+        save(this, index, &path, cx);
+        cx.notify();
+        return true;
+    }
+    let ui = &mut this.panes.files.per_project[index];
+    let ws = this.live_files.projects.entry(index).or_default();
+    if dirty {
         ui.active_tab = Some(idx);
         ui.selected_path = Some(path.clone());
         if ws.wide == Some(false) {
             ui.rail_open = false;
         }
-        ws.confirm = Some(Confirm::Discard { path, close: true });
+        ws.confirm = None;
+        ws.operations.unsaved_close.enqueue_batch(vec![path]);
     } else {
         ws.forget(&path);
         let active = ui.active_tab == Some(idx);
@@ -1814,7 +2063,7 @@ pub(super) fn commit(this: &mut Workbench, index: usize, cx: &mut Context<Workbe
     ws.error = None;
     match edit {
         TreeEditKind::Rename { path: from } => {
-            if ws.dirty_under(from) || ws.dirty_under(&path) {
+            if ws.saving_under(from) || ws.saving_under(&path) {
                 ws.error = Some(Failure::Dirty);
                 cx.notify();
                 return;
@@ -1855,10 +2104,16 @@ fn save(this: &mut Workbench, index: usize, path: &str, cx: &mut Context<Workben
     if ws.busy() {
         return;
     }
+    if ws.conflicts.get(path).is_some_and(|c| c.changed_on_disk) {
+        return;
+    }
+    let kept_version = ws.conflicts.get(path).and_then(|c| c.kept_version.clone());
     let Some(Document::Text(text)) = ws.documents.get_mut(path) else {
         return;
     };
-    let Some(version) = &text.version else { return };
+    let Some(version) = kept_version.or_else(|| text.version.clone()) else {
+        return;
+    };
     if !text.dirty
         || text.editor.read(cx).is_composing()
         || text.error == Some(Failure::Conflict)
@@ -1867,71 +2122,21 @@ fn save(this: &mut Workbench, index: usize, path: &str, cx: &mut Context<Workben
         return;
     }
     let sent = text.editor.read(cx).value();
-    // Match FILE_READ_LIMIT. The pipe allows for JSON escaping on the writer thread.
-    if sent.len() > 1024 * 1024 {
+    // Honor fileReadLimit: 10 MB for HTML files, 1 MB for other text files.
+    let limit = file_read_limit(path) as usize;
+    if sent.len() > limit {
         text.error = Some(Failure::Large);
         cx.notify();
         return;
     }
-    let data = json!({"action":"write","path":path,"version":version,"text":&*sent});
-    ws.confirm = None;
-    this.files_request(
-        index,
-        Action::Write {
-            path: path.into(),
-            sent,
-        },
-        data,
-        cx,
-    );
-}
-
-pub(super) fn overwrite_confirmed(
-    this: &mut Workbench,
-    index: usize,
-    path: &str,
-    expected_disk_version: &str,
-    cx: &mut Context<Workbench>,
-) {
-    if this.file_project_index() != Some(index) {
-        return;
-    }
-    let Some(ws) = this.live_files.projects.get_mut(&index) else {
-        return;
-    };
-    if ws.busy() {
-        return;
-    }
-    let Some(Document::Text(text)) = ws.documents.get_mut(path) else {
-        return;
-    };
-    if text.version.is_none() || text.redacted || !text.dirty || text.editor.read(cx).is_composing()
-    {
-        return;
-    }
-    let matches_probed = text
-        .disk_status
-        .as_ref()
-        .and_then(DiskStatus::overwrite_version)
-        == Some(expected_disk_version);
-    if !matches_probed {
-        ws.confirm = None;
-        cx.notify();
-        return;
-    }
-    let sent = text.editor.read(cx).value();
-    if sent.len() > 1024 * 1024 {
-        text.error = Some(Failure::Large);
-        ws.confirm = None;
-        cx.notify();
-        return;
-    }
-    let data = json!({
-        "action": "write",
-        "path": path,
-        "version": expected_disk_version,
-        "text": &*sent,
-    });
+    let primary = this
+        .panes
+        .projects
+        .get(index)
+        .map(|p| p.key.clone())
+        .unwrap_or_default();
+    let mut data = json!({"action":"write","version":version,"text":&*sent});
+    actions::attach_root_path(&primary, path, &mut data);
     ws.confirm = None;
     this.files_request(
         index,

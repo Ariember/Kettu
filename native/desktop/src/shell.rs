@@ -64,12 +64,19 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "visual-tests")]
         crate::visual_tests::clear_targets();
+        self.theme.reduce_motion = !self.settings.allows_motion(window.is_window_active());
         self.sync_desktop_indicators(window, cx);
         self.sync_global_shortcuts(window, cx);
         self.maybe_refresh_expired_plan_ring(cx);
         if self.onboarding.is_none() && self.services_ready() {
             self.ensure_live_inbox_loaded(cx);
+            self.ensure_workbench_slots(cx);
+            self.ensure_market_views_surfaces_loaded(cx);
+            self.sync_workspace_scope(window, cx);
+            self.sync_linked_navigation(window, cx);
             self.ensure_live_tasks_loaded(cx);
+            self.ensure_session_browser_overview(cx);
+            self.sync_session_browser_focus(cx);
         }
         self.sync_turn_undo_dialog(window, cx);
         let viewport = window.viewport_size();
@@ -97,8 +104,9 @@ impl Render for Workbench {
                 this.tab_strip.used = false;
                 this.layout.bottom_terminal_used = false;
             }))
-            .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
                 this.finish_bottom_terminal_mouse_up(cx);
+                this.handle_mouse_nav(event, window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
                 if this.sidebar.peek.suppresses_toggle()
@@ -109,6 +117,7 @@ impl Render for Workbench {
             }))
             .capture_key_down(cx.listener(|this, event, window, cx| {
                 if this.recover_theme_shortcut(event, window, cx)
+                    || this.handle_tray_panel_key(event, window, cx)
                     || this.theme_package_key(event, window, cx)
                     || this.turn_undo_key(event, window, cx)
                 {
@@ -130,6 +139,8 @@ impl Render for Workbench {
             }
         } else {
             let narrow = w < NARROW;
+            self.layout.activity_sidebar = self.settings.activity_sidebar;
+            self.sync_sidebar_style_width();
             self.reconcile_terminal_dock(narrow);
             terminal_dock::reconcile_drag_state(
                 self.active,
@@ -192,10 +203,12 @@ impl Render for Workbench {
                 window.request_animation_frame();
             }
             let sidebar_w = self.layout.expanded_sidebar_width(w);
+            let collapsed_left =
+                sidebar::activity_bar::collapsed_left_inset(self.settings.activity_sidebar, GAP);
             let visible_left = if sidebar_surface.visible {
-                (GAP + sidebar_surface.progress * (sidebar_w - GAP)).round()
+                (collapsed_left + sidebar_surface.progress * (sidebar_w - collapsed_left)).round()
             } else {
-                GAP
+                collapsed_left
             };
             let sidebar_settled_open = sidebar_surface.visible && !sidebar_surface.moving;
             if sidebar_surface.visible {
@@ -246,6 +259,17 @@ impl Render for Workbench {
                             }),
                     );
                 }
+            } else if self.settings.activity_sidebar && !drawer_surface.visible {
+                let top_inset = if BAND > 0. { 0. } else { HEADER };
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top(px(BAND))
+                        .bottom_0()
+                        .left_0()
+                        .w(px(sidebar::activity_bar::ACTIVITY_BAR_COLUMN_WIDTH))
+                        .child(self.render_collapsed_activity_bar(top_inset, window, cx)),
+                );
             }
             if BAND > 0. {
                 root = root.child(self.title_bar(
@@ -335,7 +359,11 @@ impl Render for Workbench {
                 root = root.child(self.floating_sidebar(window, cx));
             }
             if drawer_surface.visible {
-                let drawer_w = narrow::drawer_width(w, self.layout.sidebar);
+                let drawer_w = sidebar::activity_bar::drawer_width_for_style(
+                    self.settings.activity_sidebar,
+                    w,
+                    self.layout.sidebar,
+                );
                 let top = narrow::drawer_top(BAND);
                 let drawer_focus = self
                     .layout
@@ -391,16 +419,56 @@ impl Render for Workbench {
                             }),
                     );
             }
+            if let Some(branch) = self.branch_tray_popup(w, h, window, cx) {
+                root = root.child(branch);
+            }
+            if let Some(panel) = self.render_session_browser_panel(w, h, window, cx) {
+                root = root.child(panel);
+            }
             // Interactive notices stay behind dialogs and confirmation surfaces.
+            if let Some(panel) = self.render_tray_panel(w, h, cx) {
+                root = root.child(panel);
+            }
             if let Some(notice) = self.render_foreground_notice(w, cx) {
                 root = root.child(notice);
+            }
+            if let Some(toast) = self.render_archive_undo_toast(w, cx) {
+                root = root.child(toast);
             }
             if let Some(overlay) = self.overlay {
                 root = root.child(self.render_overlay(overlay, w, h, window, cx));
             }
+            if let Some(prompt) = self.render_ui_view_prompt_banner(cx) {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .right(px(16.))
+                        .bottom(px(52.))
+                        .w(px((w - 32.).clamp(212., 430.)))
+                        .occlude()
+                        .child(prompt),
+                );
+            }
+            if let Some(ask) = self.render_project_add_overlay(cx) {
+                root = root.child(ask);
+            }
+            if self.overlay != Some(crate::actions::Overlay::Settings)
+                && let Some(import) = self.migration_dialog_overlay(window, cx)
+            {
+                root = root.child(import);
+            }
+
             if let Some(dialog) =
                 crate::settings::themes::secure_dialog(|| self.theme_package_dialog(w, h, cx))
             {
+                root = root.child(dialog);
+            }
+            if let Some(dialog) = crate::settings::themes::protected(|| {
+                self.render_session_delete_dialog(w, h, window, cx)
+            }) {
+                root = root.child(dialog);
+            }
+            if let Some(dialog) = self.render_session_controls_dialog(cx) {
                 root = root.child(dialog);
             }
             if let Some(dialog) = self.render_turn_undo_dialog(w, h, cx) {
@@ -408,6 +476,9 @@ impl Render for Workbench {
             }
             if let Some(prompt) = crate::settings::themes::protected(|| self.link_dialog(cx)) {
                 root = root.child(prompt);
+            }
+            if let Some(dialog) = self.render_edit_project_dialog(w, h, window, cx) {
+                root = root.child(dialog);
             }
             if let Some(picker) = self.render_remote_folder_picker(w, h, cx) {
                 root = root.child(picker);
@@ -417,6 +488,15 @@ impl Render for Workbench {
             {
                 root = root.child(prompt);
             }
+        }
+        if let Some(dialog) = self.render_ssh_sign_in_modal(cx) {
+            root = root.child(dialog);
+        }
+        if let Some(modal) = self.render_live_bot_avatar_crop_modal(cx) {
+            root = root.child(modal);
+        }
+        if let Some(bar) = self.render_computer_control_bar(w, cx) {
+            root = root.child(bar);
         }
         if let Some(indicator) = self.render_live_sharing_indicator(w, cx) {
             root = root.child(indicator);
@@ -673,13 +753,47 @@ impl Workbench {
         }
         let (width, height) = (width - 2., height - 2.);
         let t = self.theme;
+        let kind = match self.page {
+            Page::Marketplace => "plugins",
+            Page::Routines => "routines",
+            Page::Bots => "bots",
+            Page::Artifacts => "artifacts",
+            Page::Overview => "tasks",
+            _ => "",
+        };
+        let members = self
+            .prepare_workspace_index(kind, "", cx)
+            .and_then(|_| self.render_workspace_index(kind, "", cx));
+        let (members, height) = if let Some(items) = members {
+            let local = self.workspace_includes_local();
+            let space = if local {
+                (height * 0.23).min(160.)
+            } else {
+                height
+            };
+            let panel = div()
+                .id("workspace-page-members")
+                .h(px(space))
+                .w_full()
+                .overflow_y_scroll()
+                .p(px(12.))
+                .child(items);
+            if !local {
+                return ui::sheet(t).child(panel).into_any_element();
+            }
+            (Some(panel), height - space)
+        } else {
+            (None, height)
+        };
         let content = match self.page {
             Page::Marketplace | Page::Routines => {
                 self.render_catalog(self.page, width, height, window, cx)
             }
+            Page::PluginView => self.render_standalone_plugin_view_page(width, height, window, cx),
             _ => self.render_page(self.page, width, height, window, cx),
         };
         ui::sheet(t)
+            .children(members)
             .child(div().relative().flex_1().min_h_0().w_full().child(content))
             .into_any_element()
     }
@@ -768,6 +882,7 @@ impl Workbench {
             && (self.live.is_some() || self.host.as_ref().is_none_or(|h| h.ready))
         {
             head = head
+                .children(self.session_source_link(index, width, cx))
                 .child(
                     row()
                         .id("session-title")
@@ -826,6 +941,7 @@ impl Workbench {
                     )
                 }),
         );
+        head = head.children(self.render_session_browser_header_button(index, width, cx));
         if !session.messages.is_empty() || !session.project.is_empty() {
             head = head
                 .child(
@@ -1049,6 +1165,9 @@ impl Workbench {
                 };
                 stage = stage.child(bar);
             }
+            if focused && let Some(branches) = self.render_session_branch_bar(index, column, cx) {
+                stage = stage.child(branches);
+            }
             let mut thread = div()
                 .id(("chat-thread-wrap", index))
                 .relative()
@@ -1067,6 +1186,7 @@ impl Workbench {
                     }))
                 })
                 .children(self.settings.theme_background("thread", t, 0.))
+                .when(focused, |el| el.child(self.wheel_zoom_capture_layer(cx)))
                 .child(self.render_thread(index, column, window, cx));
             if focused && available > 480. {
                 thread = thread
@@ -1094,16 +1214,80 @@ impl Workbench {
                         }),
                 );
             }
-            stage = stage.child(thread);
+            if focused
+                && let Some(find_bar) = self.render_thread_find_bar(index, available, window, cx)
+            {
+                thread = thread.child(find_bar);
+            }
+            if focused && let Some(panel) = self.render_thread_insights(index, column, cx) {
+                stage = stage.child(
+                    div()
+                        .w(px(column))
+                        .min_h_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(panel),
+                );
+            } else {
+                stage = stage.child(thread);
+            }
+            if focused
+                && let Some(suggestions) =
+                    self.render_live_session_workflow_suggestions(index, column, cx)
+            {
+                stage = stage.child(
+                    div()
+                        .id(("session-workflow-suggestions", index))
+                        .w(px(column))
+                        .max_h(px((height * 0.32).max(96.)))
+                        .overflow_y_scroll()
+                        .child(suggestions),
+                );
+            }
+            if focused && let Some(controls) = self.render_session_controls(index, column, cx) {
+                stage = stage.child(
+                    div()
+                        .id(("session-controls", index))
+                        .w(px(column))
+                        .max_h(px((height * 0.28).max(80.)))
+                        .overflow_y_scroll()
+                        .child(controls),
+                );
+            }
         }
+        let star_line_el = if empty && focused {
+            let hidden = self.composer.has_pending_input(cx);
+            self.star_line(hidden, cx)
+        } else {
+            None
+        };
+        let computer_banner = if focused && index == self.active {
+            self.render_computer_session_banner(column, cx)
+        } else {
+            None
+        };
         let stage = stage
+            .when_some(computer_banner, |el, banner| {
+                el.child(div().w(px(column)).flex_shrink_0().pb(px(6.)).child(banner))
+            })
             .child(col().w(px(column)).flex_shrink_0().child(if focused {
                 self.render_composer(column, available_height.max(1.), window, cx)
                     .into_any_element()
             } else {
                 self.render_secondary_composer(index, column, available_height.max(1.), window, cx)
             }))
-            .when_some(start_list_el, |el, list| el.child(list));
+            .when_some(start_list_el, |el, list| el.child(list))
+            .when_some(star_line_el, |el, line| {
+                el.child(
+                    div()
+                        .mt_auto()
+                        .pb(px(14.))
+                        .w(px(column))
+                        .flex()
+                        .justify_center()
+                        .child(line),
+                )
+            });
         if let Some(fl) = float_layout.filter(|fl| !fl.overlay) {
             let card_h = (height - 24.).max(120.);
             let rail_outer_w = ((fl.rail_width + 12.) * float_surface.progress).round();
@@ -1197,6 +1381,7 @@ impl Pane {
             Self::Requests => t.tr("Requests", "请求"),
             Self::Surfaces => t.tr("Open in side panel", "在侧边面板里打开"),
             Self::Artifacts => t.tr("Artifacts", "产物"),
+            Self::Plugin => t.tr("Plugin panel", "插件面板"),
         }
     }
     pub(crate) fn icon(self) -> &'static str {
@@ -1213,6 +1398,7 @@ impl Pane {
             Self::Requests => "Activity01Icon",
             Self::Artifacts => "StackStarIcon",
             Self::Surfaces => "SidebarRightIcon",
+            Self::Plugin => "PuzzleIcon",
         }
     }
 }

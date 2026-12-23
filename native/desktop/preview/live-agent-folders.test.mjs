@@ -22,7 +22,7 @@ const options = {
   logLevel: 'silent',
 }
 const {
-  module: { LiveAgentFolders },
+  module: { LiveAgentFolders, registerExistingAgentFolder },
 } = await runnerImport(path.join(import.meta.dirname, 'live-agent-folders.ts'), options)
 const home = await realpath(await mkdtemp(join(tmpdir(), 'gpui-agent-folders-')))
 const existing = join(home, 'selected')
@@ -137,6 +137,47 @@ try {
   statuses.find((s) => s.id === 'antigravity').isolation.supported = false
   await assert.rejects(add('Unsupported', 'antigravity'), { code: 'agent_unavailable' })
   assert.equal(files.addedAgents.length, 3)
+
+  // Reusable host settingsCall kind:'addAgent' helper registers existing isolated folders read-only.
+  const externalAgy = join(home, 'external-agy')
+  await mkdir(externalAgy)
+  const registeredId = await registerExistingAgentFolder(
+    settings,
+    { harnessId: 'antigravity', name: 'External Agy', configDir: externalAgy },
+    { homeDir: home },
+  )
+  assert.equal(registeredId, 'antigravity~external-agy')
+  const regEntry = files.addedAgents.find((a) => a.id === registeredId)
+  assert.ok(regEntry)
+  assert.equal(regEntry.created, false)
+  assert.equal(regEntry.configDir, externalAgy)
+  // readOnlyExisting:true must not create .gemini/antigravity-cli inside the existing directory.
+  await assert.rejects(lstat(join(externalAgy, '.gemini')), { code: 'ENOENT' })
+  // Rejects duplicate folder, symlinked isolation dir, default dir, and invalid harness.
+  await assert.rejects(service.registerExisting('antigravity', 'Dup', externalAgy))
+  await assert.rejects(
+    registerExistingAgentFolder(
+      settings,
+      { harnessId: 'antigravity', name: 'Bad Link', configDir: linked },
+      { homeDir: home },
+    ),
+    { code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    registerExistingAgentFolder(
+      settings,
+      { harnessId: 'codex', name: 'Default Codex', configDir: join(home, '.codex') },
+      { homeDir: home },
+    ),
+  )
+  await assert.rejects(
+    registerExistingAgentFolder(
+      settings,
+      { harnessId: 'fake-agent', name: 'Unsupported', configDir: externalAgy },
+      { homeDir: home },
+    ),
+    { code: 'invalid_request' },
+  )
   console.log('Agent folder picks, isolation checks, write rollback and shared settings passed.')
 } finally {
   await rm(home, { recursive: true, force: true })

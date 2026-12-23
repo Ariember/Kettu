@@ -121,14 +121,25 @@ interface Session {
 
 type Deferred = (ctx: MapperContext) => MapperOutput | null
 
+function pathApiFor(
+  file: string,
+  platform?: NodeJS.Platform,
+): typeof path.posix | typeof path.win32 {
+  if (platform !== undefined) return platform === 'win32' ? path.win32 : path.posix
+  if (file.startsWith('/') && !file.startsWith('//') && !file.includes('\\')) return path.posix
+  return process.platform === 'win32' ? path.win32 : path.posix
+}
+
 /** Where the installed `cline` package keeps the SDK, from the package's bin entry. */
-export function sdkEntry(binEntry: string): string {
-  return path.join(path.dirname(binEntry), '..', '..', '@cline', 'sdk', 'dist', 'index.js')
+export function sdkEntry(binEntry: string, platform?: NodeJS.Platform): string {
+  const p = pathApiFor(binEntry, platform)
+  return p.join(p.dirname(binEntry), '..', '..', '@cline', 'sdk', 'dist', 'index.js')
 }
 
 /** A folder beside the install for Node.js's compile cache, removed with the install. */
-function compileCacheDir(binEntry: string): string {
-  return path.join(path.dirname(binEntry), '..', '..', '.cache', 'kettu-compile')
+function compileCacheDir(binEntry: string, platform?: NodeJS.Platform): string {
+  const p = pathApiFor(binEntry, platform)
+  return p.join(p.dirname(binEntry), '..', '..', '.cache', 'kettu-compile')
 }
 
 /** Kettu's prompt as Cline takes it: text, images as data URLs and files by path. */
@@ -237,7 +248,7 @@ export function questionAnswer(
   options: readonly string[],
   answer: PermissionAnswer,
 ): string | null {
-  if (answer === 'cancelled' || 'values' in answer) return null
+  if (answer === 'cancelled' || 'values' in answer || 'unsupported' in answer) return null
   if ('optionId' in answer) {
     const chosen = ANSWER.exec(answer.optionId)
     return (chosen ? options[Number(chosen[1])] : undefined) ?? answer.note?.trim() ?? null
@@ -319,10 +330,13 @@ export class ClineConnection implements AgentConnection {
       throw new ClineSdkUnavailable('Kettu has no process to run the SDK in')
     }
     // Tell the host which startup variables to drop before the SDK runs any commands.
-    const own = { ...nodeRuntime.env, [COMPILE_CACHE]: compileCacheDir(bin) }
+    const own = {
+      ...nodeRuntime.env,
+      [COMPILE_CACHE]: compileCacheDir(bin, this.context.platform),
+    }
     const child = this.context.spawn({
       command: nodeRuntime.command,
-      args: [clineHostPath, sdkEntry(bin), ...Object.keys(own)],
+      args: [clineHostPath, sdkEntry(bin, this.context.platform), ...Object.keys(own)],
       env: { ...env, ...spec.env, ...own },
     })
     const { stream, close } = messageStream({

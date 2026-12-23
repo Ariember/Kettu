@@ -1,19 +1,23 @@
 //! GPUI views for the local live Mobile Devices pane.
-//! Supports light/dark themes, EN/ZH localization, narrow/wide widths,
-//! explicit scanning, confirmation banners, SDK/device setup guides,
-//! bounded PNG screenshot interaction, hardware buttons, and IME-safe text input.
+//! Mirrors upstream `devices-pane.tsx`: auto-discovery list, one-click connect/move/disconnect/
+//! shutdown/take-over/hand-back, live frame streaming with Reconnect fallback, Screenshot &
+//! MP4 recording tools with elapsed timer, More menu with Light/Dark appearance toggle,
+//! SDK/device setup guides, hardware buttons (including Lock), scroll & tap input, and
+//! IME-safe text input.
 use gpui::{
-    AnyElement, CursorStyle, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit,
-    SharedString, Stateful, canvas, div, prelude::*, px,
+    AnyElement, CursorStyle, Div, ElementId, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollEvent, SharedString, Stateful, canvas, div,
+    prelude::*, px,
 };
 use gpui_component::{input::Input, scroll::ScrollableElement as _};
 
 use super::{
-    ConfirmAction, Snapshot,
-    frame::fit_device_viewport,
+    Snapshot,
+    frame::{DecodedDeviceFrame, fit_device_viewport},
     protocol::{
-        DeviceAction, DeviceButton, DeviceControl, DeviceEntry, DeviceEnvironment, DeviceHolder,
-        DeviceState, problem_detail, problem_label, safe_error_message,
+        DeviceAction, DeviceAppearance, DeviceButton, DeviceControl, DeviceEntry,
+        DeviceEnvironment, DeviceHolder, DeviceState, DeviceStreamState, SavedCapture,
+        holder_status_label, problem_detail, problem_label, problem_link, safe_error_message,
     },
 };
 use crate::{
@@ -21,6 +25,14 @@ use crate::{
     pages::kit::{action_btn, card_shadow, pill_badge, status_dot},
     ui::{Theme, col, icon, row},
 };
+
+struct StageRenderCtx {
+    width: f32,
+    height: f32,
+    narrow: bool,
+    busy: bool,
+    t: Theme,
+}
 
 fn compact_btn(
     id: impl Into<ElementId>,
@@ -68,6 +80,48 @@ fn compact_btn(
         })
         .when_some(glyph, |el, ic| el.child(icon(ic, 13.5, fg)))
         .child(text)
+}
+
+fn icon_only_btn(
+    id: impl Into<ElementId>,
+    glyph: &'static str,
+    aria: impl Into<SharedString>,
+    active: bool,
+    disabled: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    let fg = if active {
+        t.c("primary-foreground")
+    } else {
+        t.c("text-primary")
+    };
+    row()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(aria.into())
+        .flex_none()
+        .justify_center()
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .when(!disabled, |el| {
+            el.focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                .cursor_pointer()
+        })
+        .when(disabled, |el| el.opacity(0.45))
+        .when(active, |el| {
+            el.bg(t.c("primary-from"))
+                .when(!disabled, |d| d.hover(|s| s.bg(t.c("primary-hover-from"))))
+        })
+        .when(!active, |el| {
+            el.border_1()
+                .border_color(t.c("border-default"))
+                .bg(t.c("bg-surface"))
+                .when(!disabled, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+        })
+        .child(icon(glyph, 14.0, fg))
 }
 
 fn danger_btn(
@@ -159,6 +213,36 @@ fn centered_notice(
     box_el
 }
 
+fn holder_status_badge(status: &str, t: Theme) -> Div {
+    let label = holder_status_label(status, t);
+    let (bg, fg, live_dot) = match status {
+        "failed" => (t.c("danger-tint"), t.c("danger"), false),
+        "auth_required" | "awaiting_permission" => (t.c("warning-tint"), t.c("warning"), false),
+        "running" | "starting" => (t.c("info-tint"), t.c("info"), true),
+        "external" => (t.c("info-tint"), t.c("info"), false),
+        _ => (t.c("bg-subtle"), t.c("text-secondary"), false),
+    };
+    if live_dot {
+        row()
+            .flex_none()
+            .gap(px(5.0))
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(999.0))
+            .bg(bg)
+            .child(status_dot(fg, 5.5))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .child(label),
+            )
+    } else {
+        pill_badge(label, bg, fg)
+    }
+}
+
 fn device_state_badge(device: &DeviceEntry, t: Theme) -> Option<Div> {
     if !device.problems.is_empty() {
         return Some(pill_badge(
@@ -235,8 +319,8 @@ fn render_host_setup_card(env: &DeviceEnvironment, t: Theme) -> Div {
                 .line_height(px(17.0))
                 .text_color(t.c("text-secondary"))
                 .child(t.tr(
-                    "Kettu does not download or install SDKs automatically. Install missing tools locally, then click Refresh.",
-                    "Kettu 不会自动下载或安装 SDK。请在本机安装所需工具后点击刷新。",
+                    "Kettu does not install these itself; install missing tools locally and Kettu will detect them automatically.",
+                    "Kettu 不替你安装这些工具；在本机安装后会自动检测。",
                 )),
         )
         .child(
@@ -283,31 +367,43 @@ fn render_host_setup_card(env: &DeviceEnvironment, t: Theme) -> Div {
                 )),
         );
 
-    for problem in &problems {
-        card = card.child(
-            col()
-                .w_full()
-                .rounded(px(8.0))
-                .bg(t.c("bg-subtle"))
-                .px(px(10.0))
-                .py(px(7.0))
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-primary"))
-                        .child(problem_label(problem, t)),
-                )
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(problem_detail(problem, t)),
-                ),
-        );
+    for (idx, problem) in problems.iter().enumerate() {
+        let mut item = col()
+            .w_full()
+            .rounded(px(8.0))
+            .bg(t.c("bg-subtle"))
+            .px(px(10.0))
+            .py(px(7.0))
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-primary"))
+                    .child(problem_label(problem, t)),
+            )
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(problem_detail(problem, t)),
+            );
+        if let Some((link_label, url)) = problem_link(problem, t) {
+            item = item.child(
+                div()
+                    .id(("dev-host-setup-link", idx))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("control-on"))
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| cx.open_url(url))
+                    .child(link_label),
+            );
+        }
+        card = card.child(item);
     }
 
     card
@@ -348,36 +444,48 @@ fn render_device_problems_card(device: &DeviceEntry, t: Theme) -> Div {
                 .line_height(px(17.0))
                 .text_color(t.c("text-secondary"))
                 .child(t.tr(
-                    "Finish these steps on the device or this computer, then click Refresh.",
-                    "在设备或本机完成以下步骤后，点击刷新重新检查。",
+                    "Kettu checks again as you go.",
+                    "你做完一步，Kettu 会自动重新检查。",
                 )),
         );
 
-    for problem in &device.problems {
-        card = card.child(
-            col()
-                .w_full()
-                .rounded(px(8.0))
-                .bg(t.c("bg-subtle"))
-                .px(px(10.0))
-                .py(px(7.0))
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-primary"))
-                        .child(problem_label(problem, t)),
-                )
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(problem_detail(problem, t)),
-                ),
-        );
+    for (idx, problem) in device.problems.iter().enumerate() {
+        let mut item = col()
+            .w_full()
+            .rounded(px(8.0))
+            .bg(t.c("bg-subtle"))
+            .px(px(10.0))
+            .py(px(7.0))
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-primary"))
+                    .child(problem_label(problem, t)),
+            )
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(problem_detail(problem, t)),
+            );
+        if let Some((link_label, url)) = problem_link(problem, t) {
+            item = item.child(
+                div()
+                    .id(("dev-device-setup-link", idx))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("control-on"))
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| cx.open_url(url))
+                    .child(link_label),
+            );
+        }
+        card = card.child(item);
     }
 
     card
@@ -404,10 +512,7 @@ impl Workbench {
             return root
                 .child(centered_notice(
                     "SmartPhone01Icon",
-                    t.tr(
-                        "Unavailable in remote window",
-                        "远端主机窗口不可用",
-                    ),
+                    t.tr("Unavailable in remote window", "远端主机窗口不可用"),
                     Some(
                         t.tr(
                             "Local mobile devices stay strictly on this computer and are never shared to remote host windows.",
@@ -428,8 +533,8 @@ impl Workbench {
                     t.tr("Local live session required", "需要本机实时会话"),
                     Some(
                         t.tr(
-                            "Connect to local services to scan and interact with local mobile devices.",
-                            "连接本机服务后即可主动扫描并操作本机移动设备。",
+                            "Connect to local services to inspect and interact with local mobile devices.",
+                            "连接本机服务后即可查看并操作本机移动设备。",
                         )
                         .into(),
                     ),
@@ -466,8 +571,8 @@ impl Workbench {
                     ),
                     Some(
                         t.tr(
-                            "Start a local session before scanning or connecting a simulator or USB device.",
-                            "请先开始一个本机会话，再扫描或连接模拟器与真机。",
+                            "Start a local session before connecting a simulator or USB device.",
+                            "请先开始一个本机会话，再连接模拟器或真机。",
                         )
                         .into(),
                     ),
@@ -478,24 +583,10 @@ impl Workbench {
         }
 
         let state = &self.live_devices;
-        let busy = state.is_busy();
+        let busy = state.is_mutating();
         let has_snapshot = state.snapshot.is_some();
-        let refresh_label = if has_snapshot {
-            if busy
-                && state
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.action == DeviceAction::List)
-            {
-                t.tr("Scanning…", "扫描中…")
-            } else {
-                t.tr("Refresh", "刷新")
-            }
-        } else if busy {
-            t.tr("Scanning…", "扫描中…")
-        } else {
-            t.tr("Scan", "扫描")
-        };
+        let scanning =
+            state.has_pending(DeviceAction::List) || state.has_pending(DeviceAction::WatchList);
 
         let header = row()
             .flex_none()
@@ -528,12 +619,16 @@ impl Workbench {
                 compact_btn(
                     "devices-header-refresh",
                     Some("RefreshIcon"),
-                    refresh_label,
-                    !has_snapshot,
-                    busy,
+                    if scanning {
+                        t.tr("Scanning…", "扫描中…")
+                    } else {
+                        t.tr("Refresh", "刷新")
+                    },
+                    false,
+                    busy || scanning,
                     t,
                 )
-                .when(!busy, |el| {
+                .when(!busy && !scanning, |el| {
                     el.on_click(cx.listener(|this, _, _, cx| {
                         this.request_devices_list(cx);
                     }))
@@ -542,8 +637,8 @@ impl Workbench {
 
         let mut root = root.child(header);
 
-        if let Some(confirm) = state.confirm.as_ref() {
-            root = root.child(self.render_confirmation_banner(confirm, busy, t, cx));
+        if let Some(cap) = state.saved_capture.as_ref() {
+            root = root.child(self.render_saved_capture_banner(cap, t, cx));
         }
 
         if let Some(err_code) = state.error.as_deref()
@@ -553,15 +648,43 @@ impl Workbench {
         }
 
         let body = match state.snapshot.as_ref() {
-            None => self.render_unscanned_or_error(busy, state.error.as_deref(), t, cx),
+            None => self.render_loading_or_error(scanning || busy, state.error.as_deref(), t, cx),
             Some(snapshot) => {
                 let selected_here = state
                     .selected_device()
                     .filter(|d| d.holder == DeviceHolder::Here);
-                if let Some(device) = selected_here
+                if let Some(opening_name) = state.opening_device_name.as_deref()
+                    && (selected_here.is_none() || state.show_list)
+                {
+                    centered_notice(
+                        "RefreshIcon",
+                        if t.zh {
+                            format!("正在启动 {opening_name}…")
+                        } else {
+                            format!("Starting {opening_name}…")
+                        },
+                        Some(
+                            t.tr(
+                                "A simulator or emulator can take a minute to boot.",
+                                "模拟器启动可能要一分钟。",
+                            )
+                            .into(),
+                        ),
+                        None,
+                        t,
+                    )
+                    .into_any_element()
+                } else if let Some(device) = selected_here
                     && !state.show_list
                 {
-                    self.render_device_stage(device, snapshot, width, height, narrow, busy, t, cx)
+                    let stage_ctx = StageRenderCtx {
+                        width,
+                        height,
+                        narrow,
+                        busy,
+                        t,
+                    };
+                    self.render_device_stage(device, snapshot, &stage_ctx, cx)
                 } else {
                     self.render_device_list(snapshot, narrow, busy, t, cx)
                 }
@@ -571,155 +694,74 @@ impl Workbench {
         root.child(body).into_any_element()
     }
 
-    fn render_confirmation_banner(
+    fn render_saved_capture_banner(
         &self,
-        confirm: &ConfirmAction,
-        busy: bool,
+        cap: &SavedCapture,
         t: Theme,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
-        let (title, detail, confirm_label, is_danger) = match confirm.action {
-            DeviceAction::Open => (
-                if t.zh {
-                    format!("连接 {}？", confirm.device_name)
-                } else {
-                    format!("Connect {}?", confirm.device_name)
-                },
-                if confirm.is_virtual_shutdown {
-                    t.tr(
-                        "This simulator or emulator is shut down and may boot when attached to this session.",
-                        "此模拟器当前已关机，连接到当前会话时可能会启动它。",
-                    )
-                } else {
-                    t.tr(
-                        "Attach this local device to the current session and capture an on-demand PNG screenshot.",
-                        "将此本机设备绑定到当前会话，并请求一张按需 PNG 截图。",
-                    )
-                },
-                t.tr("Confirm connect", "确认连接"),
-                false,
-            ),
-            DeviceAction::Close => (
-                if t.zh {
-                    format!("断开 {}？", confirm.device_name)
-                } else {
-                    format!("Disconnect {}?", confirm.device_name)
-                },
-                t.tr(
-                    "Release this device from the current session and stop showing its screen immediately.",
-                    "将此设备从当前会话释放，并立即停止显示其画面。",
-                ),
-                t.tr("Confirm disconnect", "确认断开"),
-                true,
-            ),
-            DeviceAction::TakeOver => (
-                if t.zh {
-                    format!("接管 {} 控制权？", confirm.device_name)
-                } else {
-                    format!("Take over {}?", confirm.device_name)
-                },
-                t.tr(
-                    "Agent device calls will wait until you hand control back.",
-                    "接管后智能体对设备的调用将暂停等待，直到你交还控制权。",
-                ),
-                t.tr("Confirm take over", "确认接管"),
-                false,
-            ),
-            DeviceAction::HandBack => (
-                if t.zh {
-                    format!("将 {} 交还智能体？", confirm.device_name)
-                } else {
-                    format!("Hand {} back to agent?", confirm.device_name)
-                },
-                t.tr(
-                    "Allow the active agent turn to resume driving this device.",
-                    "允许当前智能体会合继续操作此设备。",
-                ),
-                t.tr("Confirm hand back", "确认交还"),
-                false,
-            ),
-            _ => (
-                confirm.device_name.clone(),
-                t.tr("Confirm this device action.", "确认执行此设备操作。"),
-                t.tr("Confirm", "确认"),
-                false,
-            ),
-        };
-
-        let confirm_btn = if is_danger {
-            danger_btn(
-                "devices-confirm-accept",
-                Some("Unlink01Icon"),
-                confirm_label,
-                busy,
-                t,
-            )
+        let title = if cap.kind == "mp4" {
+            t.tr("Recording saved to Downloads", "录屏已存到下载文件夹")
         } else {
-            compact_btn(
-                "devices-confirm-accept",
-                Some("CheckmarkCircle02Icon"),
-                confirm_label,
-                true,
-                busy,
-                t,
-            )
-        }
-        .when(!busy, |el| {
-            el.on_click(cx.listener(|this, _, _, cx| {
-                this.execute_device_confirmation(cx);
-            }))
-        });
-
-        col()
+            t.tr("Screenshot saved to Downloads", "截图已存到下载文件夹")
+        };
+        row()
             .flex_none()
             .w_full()
             .px(px(12.0))
-            .py(px(10.0))
-            .gap(px(6.0))
+            .py(px(7.0))
+            .gap(px(8.0))
             .border_b_1()
-            .border_color(t.c("border-default"))
-            .bg(if is_danger {
-                t.c("danger-tint")
-            } else {
-                t.c("warning-tint")
-            })
+            .border_color(t.c("border-subtle"))
+            .bg(t.c("success-tint"))
+            .child(icon("CheckmarkCircle02Icon", 14.0, t.c("success")))
             .child(
-                div()
-                    .whitespace_normal()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("text-primary"))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .whitespace_normal()
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
-                    .text_color(t.c("text-secondary"))
-                    .child(detail),
-            )
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .pt(px(2.0))
-                    .child(confirm_btn)
+                col()
+                    .flex_1()
+                    .min_w_0()
                     .child(
-                        compact_btn(
-                            "devices-confirm-cancel",
-                            Some("Cancel01Icon"),
-                            t.tr("Cancel", "取消"),
-                            false,
-                            busy,
-                            t,
-                        )
-                        .when(!busy, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_device_confirmation(cx);
-                            }))
-                        }),
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(cap.file_name.clone()),
                     ),
+            )
+            .child(
+                compact_btn(
+                    "devices-capture-show",
+                    Some("FolderOpenIcon"),
+                    t.tr("Show", "显示"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reveal_saved_capture(cx);
+                })),
+            )
+            .child(
+                icon_only_btn(
+                    "devices-capture-dismiss",
+                    "Cancel01Icon",
+                    t.tr("Dismiss", "关闭"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dismiss_saved_capture(cx);
+                })),
             )
     }
 
@@ -754,7 +796,7 @@ impl Workbench {
                 compact_btn(
                     "devices-error-retry",
                     Some("RefreshIcon"),
-                    t.tr("Retry", "重试"),
+                    t.tr("Try again", "重试"),
                     false,
                     busy,
                     t,
@@ -767,30 +809,16 @@ impl Workbench {
             )
     }
 
-    fn render_unscanned_or_error(
+    fn render_loading_or_error(
         &self,
         busy: bool,
         error: Option<&str>,
         t: Theme,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
-        if busy {
-            return centered_notice(
-                "RefreshIcon",
-                t.tr("Scanning local devices…", "正在扫描本机设备…"),
-                Some(
-                    t.tr(
-                        "Checking local Android and iOS tooling and available simulators or USB devices.",
-                        "正在检查本机 Android / iOS 工具链及可用的模拟器或 USB 设备。",
-                    )
-                    .into(),
-                ),
-                None,
-                t,
-            )
-            .into_any_element();
-        }
-        if let Some(code) = error {
+        if let Some(code) = error
+            && !busy
+        {
             let retry = action_btn(
                 "devices-initial-retry",
                 Some("RefreshIcon"),
@@ -811,28 +839,17 @@ impl Workbench {
             )
             .into_any_element();
         }
-        let scan_btn = action_btn(
-            "devices-initial-scan",
-            Some("RefreshIcon"),
-            t.tr("Scan devices", "扫描设备"),
-            true,
-            t,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.request_devices_list(cx);
-        }))
-        .into_any_element();
         centered_notice(
-            "SmartPhone01Icon",
-            t.tr("Scan local mobile devices", "扫描本机移动设备"),
+            "RefreshIcon",
+            t.tr("Scanning local devices…", "正在扫描本机设备…"),
             Some(
                 t.tr(
-                    "Kettu scans only when you ask. Previews use on-demand PNG screenshots (not live video) and never share local devices remotely.",
-                    "Kettu 仅在你主动点击时扫描本机设备。画面采用按需 PNG 截图（非实时视频），且绝不向远端开放。",
+                    "Simulators that are shut down start automatically when you choose them.",
+                    "已关机的模拟器选中后会自动启动。",
                 )
                 .into(),
             ),
-            Some(scan_btn),
+            None,
             t,
         )
         .into_any_element()
@@ -890,8 +907,8 @@ impl Workbench {
                 t.tr("No devices found", "没有找到设备"),
                 Some(
                     t.tr(
-                        "Install Xcode for iOS simulators or the Android SDK for emulators, or connect a phone with a USB cable, then refresh.",
-                        "安装 Xcode 可使用 iOS 模拟器，安装 Android SDK 可使用 Android 模拟器；真机请用数据线连接到本机后刷新。",
+                        "Install Xcode for iOS simulators, or the Android SDK for emulators, and connect a phone with a cable.",
+                        "装上 Xcode 才有 iOS 模拟器，装上 Android SDK 才有 Android 模拟器；真机用数据线连到这台电脑。",
                     )
                     .into(),
                 ),
@@ -911,7 +928,7 @@ impl Workbench {
             }
             if !free.is_empty() {
                 content = content.child(self.render_device_group(
-                    t.tr("Available on this computer", "本机可用设备"),
+                    t.tr("Open a device", "打开一台设备"),
                     &free,
                     narrow,
                     busy,
@@ -921,7 +938,7 @@ impl Workbench {
             }
             if !other.is_empty() {
                 content = content.child(self.render_device_group(
-                    t.tr("In another session", "被其他会话占用"),
+                    t.tr("In another session", "在另一个会话"),
                     &other,
                     narrow,
                     busy,
@@ -959,7 +976,19 @@ impl Workbench {
             .overflow_hidden();
 
         for (pos, &(idx, device)) in items.iter().enumerate() {
-            let meta = format!("{} · {}", device.os_summary(), device.kind.label(t));
+            let meta = if device.holder == DeviceHolder::Other {
+                let holder = device
+                    .holder_title
+                    .as_deref()
+                    .unwrap_or_else(|| t.tr("Another session", "其他会话"));
+                format!(
+                    "{} · {} · {holder}",
+                    device.os_summary(),
+                    device.kind.label(t)
+                )
+            } else {
+                format!("{} · {}", device.os_summary(), device.kind.label(t))
+            };
             let dev_id = device.id.clone();
 
             let mut badges = row().flex_wrap().gap(px(5.0));
@@ -967,10 +996,9 @@ impl Workbench {
                 badges = badges.child(state_pill);
             }
             if device.holder == DeviceHolder::Other {
-                badges = badges.child(pill_badge(
-                    t.tr("In another session", "在另一个会话"),
-                    t.c("info-tint"),
-                    t.c("info"),
+                badges = badges.child(holder_status_badge(
+                    device.holder_status.as_deref().unwrap_or("unknown"),
+                    t,
                 ));
             } else if device.holder == DeviceHolder::Here {
                 match device.control {
@@ -1008,7 +1036,7 @@ impl Workbench {
                         .child(
                             compact_btn(
                                 ("dev-view", idx),
-                                Some("Camera01Icon"),
+                                Some("SmartPhone01Icon"),
                                 t.tr("Open", "查看"),
                                 true,
                                 busy,
@@ -1031,11 +1059,7 @@ impl Workbench {
                             )
                             .when(!busy, |el| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.stage_device_confirmation(
-                                        DeviceAction::Close,
-                                        disc_id.clone(),
-                                        cx,
-                                    );
+                                    this.close_device(disc_id.clone(), cx);
                                 }))
                             }),
                         );
@@ -1047,7 +1071,7 @@ impl Workbench {
                             ("dev-connect-row", idx),
                             Some("PlayIcon"),
                             if device.state == DeviceState::Shutdown && device.kind.is_virtual() {
-                                t.tr("Start & connect", "启动并连接")
+                                t.tr("Start", "启动")
                             } else {
                                 t.tr("Connect", "连接")
                             },
@@ -1057,16 +1081,29 @@ impl Workbench {
                         )
                         .when(!busy, |el| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.stage_device_confirmation(
-                                    DeviceAction::Open,
-                                    open_id.clone(),
-                                    cx,
-                                );
+                                this.open_device(open_id.clone(), cx);
                             }))
                         }),
                     );
                 }
-                DeviceHolder::Other => {}
+                DeviceHolder::Other => {
+                    let move_id = dev_id.clone();
+                    actions = actions.child(
+                        compact_btn(
+                            ("dev-move-row", idx),
+                            Some("PlayIcon"),
+                            t.tr("Move here", "移到这里"),
+                            false,
+                            busy,
+                            t,
+                        )
+                        .when(!busy, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_device(move_id.clone(), cx);
+                            }))
+                        }),
+                    );
+                }
             }
 
             let info_block = row()
@@ -1159,24 +1196,23 @@ impl Workbench {
             .child(list)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_device_stage(
         &self,
         device: &DeviceEntry,
         snapshot: &Snapshot,
-        width: f32,
-        height: f32,
-        narrow: bool,
-        busy: bool,
-        t: Theme,
+        ctx: &StageRenderCtx,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        let t = ctx.t;
         let state = &self.live_devices;
         let can_capture = device.can_capture();
-        let can_interact = device.can_interact() && !busy;
-        let dev_id_close = device.id.clone();
+        let can_interact = device.can_interact() && !ctx.busy;
+        let is_recording = state
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.device_id == device.id);
+        let can_record = can_capture && state.stream_can_record;
 
-        // Device context bar: back to list, name/os, manual capture, disconnect.
         let context_left = row()
             .flex_1()
             .min_w_0()
@@ -1185,20 +1221,18 @@ impl Workbench {
                 compact_btn(
                     "devices-back-list",
                     Some("ArrowLeft01Icon"),
-                    if narrow {
+                    if ctx.narrow {
                         t.tr("List", "列表")
                     } else {
                         t.tr("Devices", "设备列表")
                     },
                     false,
-                    busy,
+                    ctx.busy,
                     t,
                 )
-                .when(!busy, |el| {
+                .when(!ctx.busy, |el| {
                     el.on_click(cx.listener(|this, _, _, cx| {
-                        this.live_devices.show_list = true;
-                        this.live_devices.confirm = None;
-                        cx.notify();
+                        this.show_device_list(cx);
                     }))
                 }),
             )
@@ -1221,58 +1255,118 @@ impl Workbench {
                             .truncate()
                             .text_size(px(11.0))
                             .text_color(t.c("text-tertiary"))
-                            .child(format!(
-                                "{} · {}",
-                                device.os_summary(),
-                                device.kind.label(t)
-                            )),
+                            .child({
+                                let landscape = state
+                                    .screen_info
+                                    .as_ref()
+                                    .and_then(|s| s.orientation.as_deref())
+                                    == Some("landscape");
+                                if landscape {
+                                    format!(
+                                        "{} · {} · {}",
+                                        device.os_summary(),
+                                        device.kind.label(t),
+                                        t.tr("Landscape", "横屏"),
+                                    )
+                                } else {
+                                    format!("{} · {}", device.os_summary(), device.kind.label(t))
+                                }
+                            }),
                     ),
             );
 
-        let context_actions = row()
-            .flex_none()
-            .flex_wrap()
-            .gap(px(6.0))
-            .child(
-                compact_btn(
-                    "devices-capture-btn",
-                    Some("Camera01Icon"),
-                    if narrow {
-                        t.tr("Shot", "截屏")
-                    } else {
-                        t.tr("Refresh shot", "刷新截图")
-                    },
-                    false,
-                    busy || !can_capture,
-                    t,
-                )
-                .when(!busy && can_capture, |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| {
-                        this.request_selected_capture(cx);
-                    }))
-                }),
+        let mut context_actions = row().flex_none().flex_wrap().gap(px(5.0));
+        context_actions = context_actions.child(
+            icon_only_btn(
+                "devices-save-screenshot",
+                "Camera01Icon",
+                t.tr("Screenshot", "截图"),
+                false,
+                ctx.busy || !can_capture,
+                t,
             )
-            .child(
-                compact_btn(
-                    "devices-disconnect-btn",
-                    Some("Unlink01Icon"),
-                    t.tr("Disconnect", "断开"),
-                    false,
-                    busy,
+            .when(!ctx.busy && can_capture, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| {
+                    this.save_device_screenshot(cx);
+                }))
+            }),
+        );
+
+        if is_recording {
+            if let Some(elapsed) = state.recording_elapsed_label() {
+                context_actions = context_actions.child(
+                    row()
+                        .flex_none()
+                        .h(px(26.0))
+                        .px(px(7.0))
+                        .gap(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(t.c("danger-tint"))
+                        .border_1()
+                        .border_color(t.c("danger-border"))
+                        .child(status_dot(t.c("danger"), 6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("danger"))
+                                .child(elapsed),
+                        ),
+                );
+            }
+            context_actions = context_actions.child(
+                danger_btn(
+                    "devices-stop-recording",
+                    Some("StopIcon"),
+                    if ctx.narrow {
+                        t.tr("Stop", "停止")
+                    } else {
+                        t.tr("Stop recording", "停止录屏")
+                    },
+                    ctx.busy,
                     t,
                 )
-                .when(!busy, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.stage_device_confirmation(
-                            DeviceAction::Close,
-                            dev_id_close.clone(),
-                            cx,
-                        );
+                .when(!ctx.busy, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.stop_device_recording(cx);
                     }))
                 }),
             );
+        } else {
+            context_actions = context_actions.child(
+                icon_only_btn(
+                    "devices-start-recording",
+                    "RecordIcon",
+                    t.tr("Record", "录屏"),
+                    false,
+                    ctx.busy || !can_record,
+                    t,
+                )
+                .when(!ctx.busy && can_record, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.start_device_recording(cx);
+                    }))
+                }),
+            );
+        }
 
-        let context_bar = if narrow {
+        context_actions = context_actions.child(
+            icon_only_btn(
+                "devices-more-menu-btn",
+                "MoreHorizontalIcon",
+                t.tr("More", "更多"),
+                state.more_open,
+                ctx.busy,
+                t,
+            )
+            .when(!ctx.busy, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_device_more_menu(cx);
+                }))
+            }),
+        );
+
+        let context_bar = if ctx.narrow {
             col()
                 .flex_none()
                 .w_full()
@@ -1301,72 +1395,50 @@ impl Workbench {
 
         let mut content = col().w_full().p(px(12.0)).gap(px(10.0));
 
-        // Explicit disclosure: bounded on-demand PNG snapshot, not continuous live video.
+        if let Some(action) = state.active_mutation() {
+            let label = match action {
+                DeviceAction::Open => t.tr("Starting device…", "正在启动设备…"),
+                DeviceAction::Move => t.tr("Moving device here…", "正在将设备移到这里…"),
+                DeviceAction::Close => t.tr("Disconnecting…", "正在断开连接…"),
+                DeviceAction::Shutdown => t.tr("Shutting down…", "正在关机…"),
+                DeviceAction::TakeOver => t.tr("Taking over…", "正在接管控制…"),
+                DeviceAction::HandBack => t.tr("Handing back…", "正在交还控制…"),
+                DeviceAction::SaveScreenshot => t.tr("Saving screenshot…", "正在保存截图…"),
+                DeviceAction::StartRecording => t.tr("Starting recording…", "正在开始录屏…"),
+                DeviceAction::StopRecording => t.tr("Saving recording…", "正在保存录屏…"),
+                DeviceAction::Capture => t.tr("Capturing screen…", "正在获取画面…"),
+                DeviceAction::Input => t.tr("Sending input…", "正在发送输入…"),
+                _ => t.tr("Working…", "正在处理…"),
+            };
+            content = content.child(
+                row()
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .gap(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(t.c("bg-subtle"))
+                    .child(icon("RefreshIcon", 13.0, t.c("text-tertiary")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(label),
+                    ),
+            );
+        }
+
+        if let Some(control_bar) = self.render_control_banner(device, ctx.busy, t, cx) {
+            content = content.child(control_bar);
+        }
+
         let matching_frame = state
             .frame
             .as_ref()
             .filter(|f| f.device_id == device.id && can_capture);
-        let status_label: SharedString = if state.decoding {
-            t.tr("Decoding PNG screenshot…", "正在解码 PNG 截图…")
-                .into()
-        } else if let Some(pending) = state.pending.as_ref() {
-            match pending.action {
-                DeviceAction::Capture => t.tr("Capturing screenshot…", "正在获取截图…").into(),
-                DeviceAction::Input => t.tr("Sending input…", "正在发送输入…").into(),
-                DeviceAction::Open => t.tr("Starting device…", "正在连接设备…").into(),
-                DeviceAction::Close => t.tr("Disconnecting…", "正在断开连接…").into(),
-                DeviceAction::TakeOver => t.tr("Taking over…", "正在接管控制…").into(),
-                DeviceAction::HandBack => t.tr("Handing back…", "正在交还控制…").into(),
-                DeviceAction::List => t.tr("Refreshing…", "正在刷新…").into(),
-            }
-        } else if let Some(frame) = matching_frame {
-            if t.zh {
-                format!(
-                    "按需 PNG 截图（非实时视频）· {}×{}",
-                    frame.width, frame.height
-                )
-            } else {
-                format!(
-                    "On-demand PNG snapshot (not live video) · {}×{}",
-                    frame.width, frame.height
-                )
-            }
-            .into()
-        } else {
-            t.tr(
-                "On-demand PNG snapshot mode (not live video)",
-                "按需 PNG 截图模式（非实时视频）",
-            )
-            .into()
-        };
 
-        content = content.child(
-            row()
-                .w_full()
-                .px(px(9.0))
-                .py(px(6.0))
-                .gap(px(6.0))
-                .rounded(px(7.0))
-                .bg(t.c("bg-subtle"))
-                .child(icon("InformationCircleIcon", 13.5, t.c("text-tertiary")))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(status_label),
-                ),
-        );
-
-        // Agent/user control handover bar.
-        if let Some(control_bar) = self.render_control_banner(device, busy, t, cx) {
-            content = content.child(control_bar);
-        }
-
-        // Device readiness branches aligned with upstream devices-pane.tsx.
         if !device.problems.is_empty() {
             if snapshot.environment.needs_host_setup() {
                 content = content.child(render_host_setup_card(&snapshot.environment, t));
@@ -1382,8 +1454,8 @@ impl Workbench {
                 },
                 Some(
                     t.tr(
-                        "A simulator or emulator can take a minute to boot. Click Refresh to check again.",
-                        "模拟器启动可能需要一分钟，请稍后点击刷新查看状态。",
+                        "A simulator or emulator can take a minute to boot.",
+                        "模拟器启动可能要一分钟。",
                     )
                     .into(),
                 ),
@@ -1399,14 +1471,14 @@ impl Workbench {
                 true,
                 t,
             )
-            .when(!busy, |el| {
+            .when(!ctx.busy, |el| {
                 el.on_click(cx.listener(move |this, _, _, cx| {
-                    this.stage_device_confirmation(DeviceAction::Open, boot_id.clone(), cx);
+                    this.open_device(boot_id.clone(), cx);
                 }))
             })
             .into_any_element();
             content = content.child(centered_notice(
-                "SmartPhone01Icon",
+                "ShutDownIcon",
                 if t.zh {
                     format!("{} 已关机", device.name)
                 } else {
@@ -1414,8 +1486,8 @@ impl Workbench {
                 },
                 Some(
                     t.tr(
-                        "Start it to capture screenshots and interact with its screen.",
-                        "启动后才能获取截图并操作屏幕。",
+                        "Start it to see and use its screen.",
+                        "启动后才能看到和操作它的屏幕。",
                     )
                     .into(),
                 ),
@@ -1432,8 +1504,8 @@ impl Workbench {
                 },
                 Some(
                     t.tr(
-                        "Reconnect the device to this computer, then click Refresh.",
-                        "将其重新连接到这台电脑后点击刷新。",
+                        "Connect it to this computer again.",
+                        "把它重新连到这台电脑。",
                     )
                     .into(),
                 ),
@@ -1441,15 +1513,11 @@ impl Workbench {
                 t,
             ));
         } else {
-            // Ready device: screenshot stage + hardware buttons + explicit text input.
-            content = content.child(self.render_screenshot_box(
+            content = content.child(self.render_stream_stage(
                 device,
                 matching_frame,
-                width,
-                height,
-                busy,
+                ctx,
                 can_interact,
-                t,
                 cx,
             ));
 
@@ -1471,8 +1539,8 @@ impl Workbench {
                                 .text_size(px(11.0))
                                 .text_color(t.c("warning"))
                                 .child(t.tr(
-                                    "Touch and text input are not supported on this device; screenshot preview only.",
-                                    "此设备不支持触控和文字输入，仅支持截图查看。",
+                                    "Touch and text input are not supported on this device; preview only.",
+                                    "此设备不支持触控和文字输入，仅支持画面查看。",
                                 )),
                         ),
                 );
@@ -1482,11 +1550,64 @@ impl Workbench {
             content = content.child(self.render_text_input_bar(can_interact, t, cx));
         }
 
-        col()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .child(context_bar)
+        let held_devices: Vec<&DeviceEntry> = snapshot
+            .devices
+            .iter()
+            .filter(|d| d.holder == DeviceHolder::Here)
+            .collect();
+        let mut wrapper = col().flex_1().w_full().min_h_0();
+        if held_devices.len() > 1 {
+            let mut tab_bar = row()
+                .flex_none()
+                .w_full()
+                .flex_wrap()
+                .px(px(10.0))
+                .py(px(6.0))
+                .gap(px(5.0))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-subtle"));
+            for (idx, item) in held_devices.iter().enumerate() {
+                let is_active = item.id == device.id;
+                let switch_id = item.id.clone();
+                tab_bar = tab_bar.child(
+                    compact_btn(
+                        ("devices-held-tab", idx),
+                        None,
+                        item.name.clone(),
+                        is_active,
+                        ctx.busy && !is_active,
+                        t,
+                    )
+                    .when(!is_active && !ctx.busy, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_held_device(switch_id.clone(), cx);
+                        }))
+                    }),
+                );
+            }
+            tab_bar = tab_bar.child(
+                icon_only_btn(
+                    "devices-held-tab-add",
+                    "Add01Icon",
+                    t.tr("Add device", "添加设备"),
+                    false,
+                    ctx.busy,
+                    t,
+                )
+                .when(!ctx.busy, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.show_device_list(cx);
+                    }))
+                }),
+            );
+            wrapper = wrapper.child(tab_bar);
+        }
+        wrapper = wrapper.child(context_bar);
+        if state.more_open {
+            wrapper = wrapper.child(self.render_device_more_menu(device, ctx.busy, t, cx));
+        }
+        wrapper
             .child(
                 div()
                     .id("devices-stage-scroll")
@@ -1499,6 +1620,173 @@ impl Workbench {
             .into_any_element()
     }
 
+    fn render_device_more_menu(
+        &self,
+        device: &DeviceEntry,
+        busy: bool,
+        t: Theme,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let state = &self.live_devices;
+        let virtual_dev = device.kind.is_virtual();
+        let current_app = if state.appearance_device_id.as_deref() == Some(device.id.as_str()) {
+            state.appearance
+        } else {
+            None
+        };
+        let app_disabled = busy || state.appearance_loading || current_app.is_none();
+        let disconnect_sub = if device.booted_by_host {
+            t.tr(
+                "Kettu started it, so it shuts down",
+                "它是 Kettu 启动的，会一起关机",
+            )
+        } else if virtual_dev {
+            t.tr("It stays on", "它会继续开着")
+        } else {
+            t.tr("It stays connected", "它会继续连着")
+        };
+
+        let dev_id_close = device.id.clone();
+        let dev_id_shut = device.id.clone();
+        let can_shutdown = virtual_dev && device.state != DeviceState::Shutdown && !busy;
+
+        let mut menu = col()
+            .flex_none()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(t.c("border-default"))
+            .bg(t.c("bg-surface"))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-tertiary"))
+                            .child(if state.appearance_loading {
+                                t.tr("Appearance · Checking…", "外观 · 检测中…")
+                            } else if current_app.is_none() {
+                                t.tr("Appearance · Unavailable", "外观 · 不可用")
+                            } else {
+                                t.tr("Appearance", "外观")
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .child(
+                                compact_btn(
+                                    "devices-more-light",
+                                    Some("Sun03Icon"),
+                                    t.tr("Light", "浅色"),
+                                    current_app == Some(DeviceAppearance::Light),
+                                    app_disabled,
+                                    t,
+                                )
+                                .when(!app_disabled, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_device_appearance(DeviceAppearance::Light, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                compact_btn(
+                                    "devices-more-dark",
+                                    Some("Moon02Icon"),
+                                    t.tr("Dark", "深色"),
+                                    current_app == Some(DeviceAppearance::Dark),
+                                    app_disabled,
+                                    t,
+                                )
+                                .when(!app_disabled, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_device_appearance(DeviceAppearance::Dark, cx);
+                                    }))
+                                }),
+                            ),
+                    ),
+            )
+            .child(div().w_full().h(px(1.0)).bg(t.c("border-subtle")))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr("Disconnect", "断开")),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(px(11.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(disconnect_sub),
+                            ),
+                    )
+                    .child(
+                        compact_btn(
+                            "devices-more-disconnect",
+                            Some("Unlink01Icon"),
+                            t.tr("Disconnect", "断开"),
+                            false,
+                            busy,
+                            t,
+                        )
+                        .when(!busy, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_device(dev_id_close.clone(), cx);
+                            }))
+                        }),
+                    ),
+            );
+
+        if virtual_dev {
+            menu = menu.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .child(t.tr("Shut down simulator", "关闭模拟器")),
+                    )
+                    .child(
+                        danger_btn(
+                            "devices-more-shutdown",
+                            Some("ShutDownIcon"),
+                            t.tr("Shut down", "关机"),
+                            !can_shutdown,
+                            t,
+                        )
+                        .when(can_shutdown, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.shutdown_device(dev_id_shut.clone(), cx);
+                            }))
+                        }),
+                    ),
+            );
+        }
+
+        menu
+    }
+
     fn render_control_banner(
         &self,
         device: &DeviceEntry,
@@ -1507,6 +1795,10 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Option<Div> {
         let dev_id = device.id.clone();
+        let agent_label = device
+            .agent_name
+            .as_deref()
+            .unwrap_or_else(|| t.tr("Agent", "智能体"));
         match device.control {
             DeviceControl::Idle => None,
             DeviceControl::Agent => Some(
@@ -1535,10 +1827,13 @@ impl Workbench {
                                     .text_size(px(11.5))
                                     .line_height(px(16.0))
                                     .text_color(t.c("text-primary"))
-                                    .child(t.tr(
-                                        "Agent is using this device. Take over to tap or type.",
-                                        "智能体正在操作设备，接管控制后可点按或输入。",
-                                    )),
+                                    .child(if t.zh {
+                                        format!("{agent_label} 正在操作此设备，接管后可点按或输入。")
+                                    } else {
+                                        format!(
+                                            "{agent_label} is using this device. Take over to tap or type."
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -1552,11 +1847,7 @@ impl Workbench {
                         )
                         .when(!busy, |el| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.stage_device_confirmation(
-                                    DeviceAction::TakeOver,
-                                    dev_id.clone(),
-                                    cx,
-                                );
+                                this.take_over_device(dev_id.clone(), cx);
                             }))
                         }),
                     ),
@@ -1570,9 +1861,9 @@ impl Workbench {
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(t.c("primary-from"))
+                    .bg(t.c("bg-subtle"))
                     .border_1()
-                    .border_color(t.c("border-subtle"))
+                    .border_color(t.c("control-on"))
                     .child(
                         row()
                             .flex_1()
@@ -1604,11 +1895,7 @@ impl Workbench {
                         )
                         .when(!busy, |el| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.stage_device_confirmation(
-                                    DeviceAction::HandBack,
-                                    dev_id.clone(),
-                                    cx,
-                                );
+                                this.hand_back_device(dev_id.clone(), cx);
                             }))
                         }),
                     ),
@@ -1640,23 +1927,23 @@ impl Workbench {
                                     .line_height(px(16.0))
                                     .text_color(t.c("text-primary"))
                                     .child(t.tr(
-                                        "Agent asked you to complete a step on this device. Tap or type below, then refresh.",
-                                        "智能体请求你在此设备上完成一步操作。可在下方点按或输入，完成后点击刷新。",
+                                        "Agent asked you to complete a step on this device.",
+                                        "智能体请求你在此设备上完成一步操作。",
                                     )),
                             ),
                     )
                     .child(
                         compact_btn(
-                            "devices-asks-refresh",
-                            Some("RefreshIcon"),
-                            t.tr("Refresh", "刷新"),
-                            false,
+                            "devices-asks-done",
+                            Some("Tick02Icon"),
+                            t.tr("Done", "完成"),
+                            true,
                             busy,
                             t,
                         )
                         .when(!busy, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| {
-                                this.request_devices_list(cx);
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.hand_back_device(dev_id.clone(), cx);
                             }))
                         }),
                     ),
@@ -1664,58 +1951,62 @@ impl Workbench {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_screenshot_box(
+    fn render_stream_stage(
         &self,
         device: &DeviceEntry,
-        frame: Option<&super::frame::DecodedDeviceFrame>,
-        width: f32,
-        height: f32,
-        busy: bool,
+        frame: Option<&DecodedDeviceFrame>,
+        ctx: &StageRenderCtx,
         can_interact: bool,
-        t: Theme,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
+        let t = ctx.t;
         let state = &self.live_devices;
-        let stage_w = (width - 36.0).max(140.0);
-        let stage_h = (height - 320.0).clamp(200.0, 460.0);
+        let stage_w = (ctx.width - 36.0).max(140.0);
+        let stage_h = (ctx.height - 270.0).clamp(210.0, 760.0);
+        let stream_ended = matches!(
+            state.stream_state,
+            Some(DeviceStreamState::Stopped | DeviceStreamState::Error)
+        );
 
         let Some(decoded) = frame else {
-            let (glyph, title, detail, btn_label) = if let Some(err) = state.frame_error.as_deref()
-            {
-                (
-                    "Alert02Icon",
-                    t.tr("Screenshot failed", "获取截图失败"),
-                    safe_error_message(err, t),
-                    t.tr("Retry capture", "重试截屏"),
+            if stream_ended {
+                let reason = state
+                    .stream_error
+                    .as_deref()
+                    .map(|e| safe_error_message(e, t))
+                    .unwrap_or_else(|| t.tr("The screen could not be shown.", "画面显示不了。"));
+                let retry_btn = action_btn(
+                    "devices-stream-retry",
+                    Some("RefreshIcon"),
+                    t.tr("Reconnect", "重新连接"),
+                    false,
+                    t,
                 )
-            } else {
-                (
-                    "Camera01Icon",
-                    t.tr("No screenshot loaded", "尚未加载截图"),
-                    t.tr(
-                        "Request a PNG snapshot to inspect the screen and tap directly on it.",
-                        "点击请求一张 PNG 截图即可查看画面并在屏幕上直接点按。",
-                    ),
-                    t.tr("Capture screenshot", "获取截图"),
-                )
-            };
-
-            let capture_btn = action_btn(
-                "devices-placeholder-capture",
-                Some("Camera01Icon"),
-                btn_label,
-                true,
-                t,
-            )
-            .when(busy, |el| el.opacity(0.45))
-            .when(!busy, |el| {
-                el.on_click(cx.listener(|this, _, _, cx| {
-                    this.request_selected_capture(cx);
-                }))
-            })
-            .into_any_element();
-
+                .when(!ctx.busy, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.reconnect_device_stream(cx);
+                    }))
+                })
+                .into_any_element();
+                return col()
+                    .w_full()
+                    .min_h(px(210.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .bg(t.c("bg-surface"))
+                    .child(centered_notice(
+                        "Alert02Icon",
+                        if t.zh {
+                            format!("显示不了 {}", device.name)
+                        } else {
+                            format!("Couldn’t show {}", device.name)
+                        },
+                        Some(reason.into()),
+                        Some(retry_btn),
+                        t,
+                    ));
+            }
             return col()
                 .w_full()
                 .min_h(px(210.0))
@@ -1724,20 +2015,25 @@ impl Workbench {
                 .border_color(t.c("border-default"))
                 .bg(t.c("bg-surface"))
                 .child(centered_notice(
-                    glyph,
-                    title,
-                    Some(detail.into()),
-                    Some(capture_btn),
+                    "RefreshIcon",
+                    t.tr("Waiting for the screen…", "正在等画面…"),
+                    None,
+                    None,
                     t,
                 ));
         };
 
-        let (vp_w, vp_h) = fit_device_viewport(stage_w, stage_h, decoded.width, decoded.height)
+        let (frame_w, frame_h) = state
+            .screen_info
+            .as_ref()
+            .filter(|s| s.width > 0 && s.height > 0 && decoded.width == 0)
+            .map_or((decoded.width, decoded.height), |s| (s.width, s.height));
+        let (vp_w, vp_h) = fit_device_viewport(stage_w, stage_h, frame_w, frame_h)
             .unwrap_or((stage_w.min(260.0), stage_h.min(420.0)));
         let bounds_tracker = state.viewport_bounds.clone();
 
         let mut viewport = div()
-            .id("devices-screenshot-viewport")
+            .id("devices-stream-viewport")
             .relative()
             .flex_none()
             .w(px(vp_w))
@@ -1745,7 +2041,11 @@ impl Workbench {
             .rounded(px(12.0))
             .overflow_hidden()
             .border_1()
-            .border_color(t.c("border-strong"))
+            .border_color(if device.control == DeviceControl::Agent {
+                t.c("warning")
+            } else {
+                t.c("border-strong")
+            })
             .bg(t.c("bg-surface"))
             .shadow(card_shadow(t))
             .when(can_interact, |el| el.cursor(CursorStyle::PointingHand))
@@ -1754,9 +2054,36 @@ impl Workbench {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.handle_device_viewport_tap(event.position, cx);
+                    this.handle_device_pointer_down(event.position, cx);
                 }),
             )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.handle_device_pointer_move(event.position, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.handle_device_pointer_up(event.position, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.handle_device_pointer_up(event.position, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(24.0));
+                if delta.x.as_f32() != 0.0 || delta.y.as_f32() != 0.0 {
+                    this.handle_device_viewport_scroll(
+                        event.position,
+                        delta.x.as_f32(),
+                        delta.y.as_f32(),
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 gpui::img(decoded.preview.image())
                     .size_full()
@@ -1790,11 +2117,58 @@ impl Workbench {
             );
         }
 
+        if let Some((Some((ax, ay)), at_time)) = state.last_agent_act
+            && at_time.elapsed().as_secs() < 3
+        {
+            let dot_x = (ax as f32 * vp_w - 8.0).clamp(0.0, (vp_w - 16.0).max(0.0));
+            let dot_y = (ay as f32 * vp_h - 8.0).clamp(0.0, (vp_h - 16.0).max(0.0));
+            viewport = viewport.child(
+                div()
+                    .absolute()
+                    .left(px(dot_x))
+                    .top(px(dot_y))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded(px(999.0))
+                    .border_2()
+                    .border_color(t.c("warning"))
+                    .bg(t.c("warning-tint")),
+            );
+        }
+
+        if stream_ended {
+            viewport = viewport.child(
+                col()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .bg(t.c("bg-app"))
+                    .opacity(0.88)
+                    .child(
+                        compact_btn(
+                            "devices-stream-reconnect-overlay",
+                            Some("RefreshIcon"),
+                            t.tr("Reconnect", "重新连接"),
+                            false,
+                            ctx.busy,
+                            t,
+                        )
+                        .when(!ctx.busy, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                this.reconnect_device_stream(cx);
+                            }))
+                        }),
+                    ),
+            );
+        }
+
         let mut wrapper = col()
             .w_full()
             .items_center()
             .gap(px(6.0))
-            .py(px(6.0))
+            .py(px(4.0))
             .child(viewport);
 
         if let Some(err) = state.frame_error.as_deref() {
@@ -1806,17 +2180,6 @@ impl Workbench {
                     .text_size(px(11.0))
                     .text_color(t.c("danger"))
                     .child(safe_error_message(err, t)),
-            );
-        } else if device.input && device.control != DeviceControl::Agent {
-            wrapper = wrapper.child(
-                div()
-                    .text_center()
-                    .text_size(px(11.0))
-                    .text_color(t.c("text-tertiary"))
-                    .child(t.tr(
-                        "Click anywhere on the screenshot to tap; refreshes automatically after input.",
-                        "点击截图任意位置即可点按；每次输入后会自动刷新一次截图。",
-                    )),
             );
         }
 
@@ -1856,7 +2219,7 @@ impl Workbench {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("text-tertiary"))
-                    .child(t.tr("Hardware buttons", "硬件按键")),
+                    .child(t.tr("Hardware buttons", "硬件键")),
             )
             .child(bar)
     }
@@ -1908,21 +2271,52 @@ impl Workbench {
             );
         }
 
-        field_row = field_row.child(
-            compact_btn(
-                "devices-send-text",
-                Some("ArrowUp02Icon"),
-                t.tr("Send", "发送"),
-                true,
-                !can_interact,
-                t,
+        field_row = field_row
+            .child(
+                compact_btn(
+                    "devices-send-text",
+                    Some("ArrowUp02Icon"),
+                    t.tr("Send", "发送"),
+                    true,
+                    !can_interact,
+                    t,
+                )
+                .when(can_interact, |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_device_text_input(window, cx);
+                    }))
+                }),
             )
-            .when(can_interact, |el| {
-                el.on_click(cx.listener(|this, _, window, cx| {
-                    this.submit_device_text_input(window, cx);
-                }))
-            }),
-        );
+            .child(
+                compact_btn(
+                    "devices-key-backspace",
+                    None,
+                    t.tr("Bksp", "退格"),
+                    false,
+                    !can_interact,
+                    t,
+                )
+                .when(can_interact, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.send_device_key("Backspace", cx);
+                    }))
+                }),
+            )
+            .child(
+                compact_btn(
+                    "devices-key-enter",
+                    None,
+                    t.tr("Enter", "回车"),
+                    false,
+                    !can_interact,
+                    t,
+                )
+                .when(can_interact, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.send_device_key("Enter", cx);
+                    }))
+                }),
+            );
 
         container = container.child(field_row);
 

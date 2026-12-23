@@ -128,6 +128,53 @@ fn render_live_agent_row(agent: &Agent, idx: usize, t: Theme) -> AnyElement {
         .into_any_element()
 }
 
+fn migration_source_label(source: &str) -> &str {
+    match source {
+        "orca" => "Orca",
+        "t3" => "T3 Code",
+        "paseo" => "Paseo",
+        other => other,
+    }
+}
+
+fn join_tool_labels(sources: &[&str], zh: bool) -> String {
+    let labels: Vec<&str> = sources.iter().map(|s| migration_source_label(s)).collect();
+    let conjunction = if zh { " 与 " } else { " and " };
+    match labels.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [a, b] => format!("{a}{conjunction}{b}"),
+        [rest @ .., last] => format!("{}{conjunction}{last}", rest.join(", ")),
+    }
+}
+
+fn can_show_onboarding_migration_strip(
+    has_live: bool,
+    services_ready: bool,
+    remote_workspace: bool,
+    settings_available: bool,
+    dismissed: bool,
+) -> bool {
+    has_live && services_ready && !remote_workspace && settings_available && !dismissed
+}
+
+fn onboarding_migration_copy(sources: &[&str], t: Theme) -> Option<(String, &'static str)> {
+    if sources.is_empty() {
+        return None;
+    }
+    let tools = join_tool_labels(sources, t.zh);
+    let title = if t.zh {
+        format!("检测到本机装有 {tools}")
+    } else {
+        format!("{tools} detected on this computer")
+    };
+    let description = t.tr(
+        "Bring projects, sessions and Bots read-only now or later in Settings › Import & Migration.",
+        "可现在或稍后在「设置 › 导入与迁移」里只读带入项目、历史会话与 Bot。",
+    );
+    Some((title, description))
+}
+
 impl Workbench {
     pub(crate) fn open_live_onboarding(
         &mut self,
@@ -144,6 +191,9 @@ impl Workbench {
             self.settings.language,
             system_zh,
         ));
+        if mapped == Step::Welcome {
+            self.ensure_onboarding_migration_detect(cx);
+        }
         cx.notify();
     }
 
@@ -257,18 +307,180 @@ impl Workbench {
         Some(card)
     }
 
+    fn open_migration_from_onboarding(
+        &mut self,
+        primary_source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() || !self.page_available(crate::Page::Settings) {
+            return;
+        }
+        self.live_settings.onboarding.completed_locally = true;
+        self.finish_onboarding(window, cx);
+        self.settings
+            .open_section(crate::settings::SectionId::Migration);
+        self.navigate(crate::Page::Settings, window, cx);
+        self.open_migration(window, cx);
+        self.live_migration.focus_source(primary_source);
+    }
+
+    fn render_onboarding_migration_strip(
+        &self,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !can_show_onboarding_migration_strip(
+            self.live.is_some(),
+            self.services_ready(),
+            self.is_remote_workspace(),
+            self.page_available(crate::Page::Settings),
+            self.live_migration.onboarding_strip_dismissed,
+        ) {
+            return None;
+        }
+        let detected = self.live_migration.detected_workbenches();
+        let primary_source = (*detected.first()?).to_owned();
+        let (title, description) = onboarding_migration_copy(&detected, t)?;
+
+        let primary_border = t.c("control-on").opacity(0.28);
+        let primary_hover = t.c("control-on").opacity(if t.dark { 0.22 } else { 0.14 });
+
+        let strip = col()
+            .id("onboarding-migration-strip")
+            .w_full()
+            .mt(px(20.))
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(10.))
+            .rounded(px(12.))
+            .bg(t.c("bg-surface"))
+            .border(px(0.5))
+            .border_color(t.c("border-subtle"))
+            .shadow(card_shadow(t))
+            .child(
+                row()
+                    .w_full()
+                    .items_start()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(t.c("bg-subtle"))
+                            .child(icon(
+                                "ArrowDataTransferHorizontalIcon",
+                                16.0,
+                                t.c("shell-ink"),
+                            )),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(t.ui))
+                                    .line_height(px(19.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("shell-ink"))
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(t.ui - 1.5))
+                                    .line_height(px(17.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(description),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .id("onboarding-migration-dismiss")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(t.ui - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("shell-muted"))
+                            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("shell-ink")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_migration.dismiss_onboarding_strip();
+                                cx.notify();
+                            }))
+                            .child(t.tr("Not now", "暂不")),
+                    )
+                    .child(
+                        row()
+                            .id("onboarding-migration-start")
+                            .h(px(28.))
+                            .px(px(11.))
+                            .rounded(px(7.))
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(t.c("control-on-tint"))
+                            .border(px(0.5))
+                            .border_color(primary_border)
+                            .text_size(px(t.ui - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("control-on"))
+                            .hover(move |s| s.bg(primary_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_migration_from_onboarding(
+                                    primary_source.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(t.tr("Migrate…", "去迁移…")),
+                    ),
+            );
+
+        Some(strip.into_any_element())
+    }
+
     pub(super) fn render_live_welcome_step(
         &self,
         width: f32,
         height: f32,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        if can_show_onboarding_migration_strip(
+            self.live.is_some(),
+            self.services_ready(),
+            self.is_remote_workspace(),
+            self.page_available(crate::Page::Settings),
+            self.live_migration.onboarding_strip_dismissed,
+        ) && self.live_migration.needs_onboarding_detect()
+        {
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.ensure_onboarding_migration_detect(cx);
+                });
+            });
+        }
         let ob = self.onboarding.as_ref();
         let lang_mode = ob.map_or(self.settings.language, |o| o.lang_mode);
         let lang_open = ob.is_some_and(|o| o.lang_open);
         let sys_zh = ob.and_then(|o| o.system_zh).unwrap_or(t.zh);
         let saving = self.live_settings.onboarding.is_saving_complete();
+        let migration_strip = self.render_onboarding_migration_strip(t, cx);
         let error_block = self.render_live_error_block(t, cx);
 
         let body = col()
@@ -326,6 +538,7 @@ impl Workbench {
                 ),
                 t,
             ))
+            .when_some(migration_strip, |el, strip| el.child(strip))
             .when_some(error_block, |el, card| el.child(card));
 
         let foot = div()
@@ -645,5 +858,52 @@ mod tests {
         assert_eq!(ob.lang_mode, LanguagePref::Chinese);
         assert_eq!(ob.system_zh, Some(true));
         assert!(!Onboarding::default().is_live_first_run());
+    }
+
+    #[test]
+    fn join_tool_labels_matches_upstream_en_and_zh() {
+        assert_eq!(join_tool_labels(&[], false), "");
+        assert_eq!(join_tool_labels(&["orca"], false), "Orca");
+        assert_eq!(join_tool_labels(&["orca", "t3"], false), "Orca and T3 Code");
+        assert_eq!(
+            join_tool_labels(&["orca", "t3", "paseo"], false),
+            "Orca, T3 Code and Paseo"
+        );
+        assert_eq!(join_tool_labels(&["orca", "t3"], true), "Orca 与 T3 Code");
+        assert_eq!(
+            join_tool_labels(&["orca", "t3", "paseo"], true),
+            "Orca, T3 Code 与 Paseo"
+        );
+    }
+
+    #[test]
+    fn onboarding_migration_strip_gating_and_copy() {
+        assert!(can_show_onboarding_migration_strip(
+            true, true, false, true, false
+        ));
+        assert!(!can_show_onboarding_migration_strip(
+            false, true, false, true, false
+        ));
+        assert!(!can_show_onboarding_migration_strip(
+            true, false, false, true, false
+        ));
+        assert!(!can_show_onboarding_migration_strip(
+            true, true, true, true, false
+        ));
+        assert!(!can_show_onboarding_migration_strip(
+            true, true, false, false, false
+        ));
+        assert!(!can_show_onboarding_migration_strip(
+            true, true, false, true, true
+        ));
+
+        assert!(onboarding_migration_copy(&[], test_theme(false)).is_none());
+        let (en_title, en_desc) =
+            onboarding_migration_copy(&["orca", "t3"], test_theme(false)).expect("en copy");
+        let (zh_title, zh_desc) =
+            onboarding_migration_copy(&["orca", "t3"], test_theme(true)).expect("zh copy");
+        assert!(en_title.contains("Orca and T3 Code"));
+        assert!(zh_title.contains("Orca 与 T3 Code"));
+        assert_ne!(en_desc, zh_desc);
     }
 }

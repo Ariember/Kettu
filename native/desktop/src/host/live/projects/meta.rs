@@ -1,14 +1,17 @@
 //! Wire transport and snapshot reconciliation for live project lifecycle, groups, sorting, and renames.
 use crate::{
-    Page, Workbench,
+    Workbench,
+    host::live::projects::same_project_path,
     sidebar::{
         projects::{
-            ArchivedProject, LivePinnedSort, LiveSessionSort, NoProjectMeta, PendingOp,
-            ProjectGroup, ProjectMeta, ProjectsMetaState, SortTarget, project_error_label,
-            valid_group_id, valid_group_name, valid_project_name,
+            ArchiveConfirmState, ArchivedProject, LivePinnedSort, LiveSessionSort, NoProjectMeta,
+            PendingOp, ProjectGroup, ProjectMeta, ProjectsMetaState, SortTarget,
+            edit_model::{ProjectUpdatePatch, WireManagedMcpServer, WireProjectMcpOverview},
+            project_error_label, valid_group_id, valid_group_name, valid_project_name,
         },
         session_is_running,
     },
+    worktrees_live::icons::{ProjectIcon, decode_project_icon_image},
 };
 use gpui::Context;
 use serde::Deserialize;
@@ -23,13 +26,56 @@ struct WireProjectMeta {
     path: String,
     name: String,
     #[serde(default)]
+    custom_name: bool,
+    #[serde(default)]
+    missing: bool,
+    #[serde(default)]
     group_id: Option<String>,
     #[serde(default)]
     session_sort: Option<LiveSessionSort>,
     #[serde(default)]
+    session_order: Vec<String>,
+    #[serde(default)]
     order: Option<usize>,
     #[serde(default)]
     last_activity_at: Option<u64>,
+    #[serde(default)]
+    icon: Option<ProjectIcon>,
+    #[serde(default)]
+    folders: Vec<String>,
+    #[serde(default)]
+    missing_folders: Vec<String>,
+    #[serde(default)]
+    repositories: Vec<super::ProjectRepository>,
+    #[serde(default)]
+    ignore_repositories: Vec<String>,
+    #[serde(default)]
+    suggested_folders: Vec<super::SuggestedFolder>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpBundleReply {
+    action: String,
+    overview: WireProjectMcpOverview,
+    #[serde(default)]
+    managed: Vec<WireManagedMcpServer>,
+    #[serde(default)]
+    managed_supported: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveCheckReply {
+    action: String,
+    #[serde(default)]
+    active_sessions: usize,
+    #[serde(default)]
+    running_sessions: usize,
+    #[serde(default)]
+    running_work_count: usize,
+    #[serde(default)]
+    needs_confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -38,7 +84,11 @@ struct WireNoProjectMeta {
     #[serde(default)]
     session_sort: Option<LiveSessionSort>,
     #[serde(default)]
+    session_order: Vec<String>,
+    #[serde(default)]
     pinned_session_sort: Option<LivePinnedSort>,
+    #[serde(default)]
+    pinned_session_order: Vec<String>,
     #[serde(default)]
     pinned_project_order: Vec<String>,
 }
@@ -204,10 +254,19 @@ fn validate_snapshot(
             wire.path,
             ProjectMeta {
                 name: wire.name,
+                custom_name: wire.custom_name,
+                missing: wire.missing,
                 group_id,
                 session_sort: wire.session_sort.unwrap_or_default(),
+                session_order: wire.session_order,
                 order: wire.order,
                 last_activity_at: wire.last_activity_at,
+                icon: wire.icon,
+                folders: wire.folders,
+                missing_folders: wire.missing_folders,
+                repositories: wire.repositories,
+                ignore_repositories: wire.ignore_repositories,
+                suggested_folders: wire.suggested_folders,
             },
         );
     }
@@ -225,7 +284,9 @@ fn validate_snapshot(
         archived_projects,
         no_project: NoProjectMeta {
             session_sort: reply.no_project.session_sort.unwrap_or_default(),
+            session_order: reply.no_project.session_order,
             pinned_session_sort: reply.no_project.pinned_session_sort.unwrap_or_default(),
+            pinned_session_order: reply.no_project.pinned_session_order,
             pinned_project_order,
         },
         created_group_id: reply.group.map(|g| g.id),
@@ -252,10 +313,20 @@ fn commit_snapshot(
         }
     }
     for project in &mut live.projects {
-        if let Some(meta) = validated.by_path.get(&project.path)
-            && !meta.name.is_empty()
-        {
-            project.name = meta.name.clone();
+        if let Some(meta) = validated.by_path.get(&project.path) {
+            if !meta.name.is_empty() {
+                project.name = meta.name.clone();
+            }
+            project.custom_name = meta.custom_name;
+            project.missing = meta.missing;
+            project.folders = meta.folders.clone();
+            project.missing_folders = meta.missing_folders.clone();
+            project.repositories = meta.repositories.clone();
+            project.ignore_repositories = meta.ignore_repositories.clone();
+            project.suggested_folders = meta.suggested_folders.clone();
+            if !meta.repositories.is_empty() {
+                project.git = meta.repositories.iter().any(|r| r.git);
+            }
         }
     }
 
@@ -279,7 +350,8 @@ fn apply_snapshot(
 }
 
 impl Workbench {
-    pub(crate) fn project_archive_blocker(&self, path: &str) -> Option<&'static str> {
+    /// Hard preconditions that prevent archiving regardless of user confirmation.
+    pub(crate) fn project_archive_precondition_error(&self, path: &str) -> Option<&'static str> {
         let live = self.live.as_ref()?;
         let t = self.theme;
         if path.trim().is_empty() {
@@ -297,23 +369,20 @@ impl Workbench {
                 "请等待当前项目更改完成。",
             ));
         }
-        for (idx, sess) in self.sessions.iter().enumerate() {
+        None
+    }
+
+    fn local_project_archive_counts(&self, path: &str) -> (usize, usize, bool) {
+        let mut active = 0usize;
+        let mut running = 0usize;
+        let mut has_drafts = false;
+        for sess in &self.sessions {
             if sess.archived || sess.project != path {
                 continue;
             }
-            if (self.page == Page::Chat && (self.active == idx || self.split.contains(idx)))
-                || (sess.is_draft() && self.active == idx)
-            {
-                return Some(t.tr(
-                    "Switch away from this project before archiving.",
-                    "归档前请先切换到其他项目会话。",
-                ));
-            }
+            active += 1;
             if !sess.draft.trim().is_empty() {
-                return Some(t.tr(
-                    "Clear or send unsent drafts in this project before archiving.",
-                    "此项目存在未发送草稿，请先处理后再归档。",
-                ));
+                has_drafts = true;
             }
             if sess.waiting
                 || session_is_running(sess)
@@ -321,13 +390,75 @@ impl Workbench {
                 || sess.live.changing()
                 || sess.live.archiving()
             {
-                return Some(t.tr(
-                    "Wait for running or waiting sessions in this project to finish.",
-                    "请先等待此项目中运行中或待处理的会话结束。",
-                ));
+                running += 1;
             }
         }
-        None
+        (active, running, has_drafts)
+    }
+
+    fn sync_project_icon_images(&mut self, cx: &mut Context<Self>) {
+        let meta = &mut self.sidebar.projects.meta;
+        let valid_paths: HashSet<String> = meta.by_path.keys().cloned().collect();
+        meta.icon_images.retain(|k, _| valid_paths.contains(k));
+        meta.icon_data_urls.retain(|k, _| valid_paths.contains(k));
+
+        let mut to_decode: Vec<(String, String)> = Vec::new();
+        for (path, entry) in &meta.by_path {
+            match &entry.icon {
+                Some(ProjectIcon::Image {
+                    data_url: Some(url),
+                    ..
+                }) => {
+                    if meta.icon_data_urls.get(path).map(String::as_str) != Some(url.as_str()) {
+                        meta.icon_data_urls.insert(path.clone(), url.clone());
+                        meta.icon_images.remove(path);
+                        to_decode.push((path.clone(), url.clone()));
+                    }
+                }
+                _ => {
+                    meta.icon_data_urls.remove(path);
+                    meta.icon_images.remove(path);
+                }
+            }
+        }
+        if to_decode.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for (path, url) in to_decode {
+                        if let Some(img) = decode_project_icon_image(&url) {
+                            out.push((path, url, img));
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let mut changed = false;
+                for (path, url, img) in decoded {
+                    if app
+                        .sidebar
+                        .projects
+                        .meta
+                        .icon_data_urls
+                        .get(&path)
+                        .map(String::as_str)
+                        == Some(url.as_str())
+                    {
+                        app.sidebar.projects.meta.icon_images.insert(path, img);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn load_live_projects_meta(&mut self, cx: &mut Context<Self>) {
@@ -618,10 +749,175 @@ impl Workbench {
         true
     }
 
+    pub(crate) fn save_live_project_edit(
+        &mut self,
+        path: &str,
+        patch: ProjectUpdatePatch,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let t = self.theme;
+        if !self.services_ready() {
+            self.notice(
+                t.tr("Connect to local services first.", "请先连接本机服务。"),
+                cx,
+            );
+            return false;
+        }
+        if self.sidebar.projects.meta.has_pending_write() || patch.is_empty() {
+            return false;
+        }
+        let Some((handle, previous_folders)) = self.live.as_ref().and_then(|live| {
+            let project = live.project(path)?;
+            Some((
+                project.handle()?.to_owned(),
+                project
+                    .all_folders()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            ))
+        }) else {
+            self.notice(
+                t.tr("Check the project and try again.", "请核对项目后重试。"),
+                cx,
+            );
+            return false;
+        };
+        let payload = patch.into_wire_payload(&handle);
+        let Some(token) = self.send_service("projects", 0, payload, cx) else {
+            return false;
+        };
+        self.sidebar.projects.meta.action_error = None;
+        self.sidebar.projects.meta.pending_ops.insert(
+            token,
+            PendingOp::EditProject {
+                path: path.to_owned(),
+                previous_folders,
+            },
+        );
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn load_live_project_mcp(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.services_ready() {
+            return;
+        }
+        let Some(handle) = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(path))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let payload = json!({ "action": "mcp", "handle": handle });
+        let Some(token) = self.send_service("projects", 0, payload, cx) else {
+            return;
+        };
+        if let Some(dialog) = &mut self.sidebar.projects.edit_dialog
+            && dialog.path == path
+        {
+            dialog.mcp.loading = true;
+            dialog.mcp.error = None;
+        }
+        self.sidebar.projects.meta.pending_ops.insert(
+            token,
+            PendingOp::LoadProjectMcp {
+                path: path.to_owned(),
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_live_project_mcp(
+        &mut self,
+        path: &str,
+        server_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.services_ready() {
+            return;
+        }
+        let Some(handle) = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(path))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let payload = json!({
+            "action": "toggleMcp",
+            "handle": handle,
+            "serverId": server_id,
+            "enabled": enabled,
+        });
+        let Some(token) = self.send_service("projects", 0, payload, cx) else {
+            return;
+        };
+        if let Some(dialog) = &mut self.sidebar.projects.edit_dialog
+            && dialog.path == path
+        {
+            dialog.mcp.busy_ids.insert(server_id.to_owned());
+            dialog.mcp.error = None;
+        }
+        self.sidebar.projects.meta.pending_ops.insert(
+            token,
+            PendingOp::ToggleProjectMcp {
+                path: path.to_owned(),
+                server_id: server_id.to_owned(),
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn allow_live_project_mcp_config(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.services_ready() {
+            return;
+        }
+        let Some(handle) = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(path))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let payload = json!({ "action": "allowMcpConfig", "handle": handle });
+        let Some(token) = self.send_service("projects", 0, payload, cx) else {
+            return;
+        };
+        if let Some(dialog) = &mut self.sidebar.projects.edit_dialog
+            && dialog.path == path
+        {
+            dialog.mcp.allowing_consent = true;
+            dialog.mcp.error = None;
+        }
+        self.sidebar.projects.meta.pending_ops.insert(
+            token,
+            PendingOp::AllowProjectMcpConfig {
+                path: path.to_owned(),
+            },
+        );
+        cx.notify();
+    }
+
     pub(crate) fn set_live_session_sort(
         &mut self,
         target: SortTarget,
         sort: LiveSessionSort,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_live_session_sort_with_order(target, sort, None, cx);
+    }
+
+    pub(crate) fn set_live_session_sort_with_order(
+        &mut self,
+        target: SortTarget,
+        sort: LiveSessionSort,
+        order: Option<Vec<String>>,
         cx: &mut Context<Self>,
     ) {
         let t = self.theme;
@@ -635,7 +931,7 @@ impl Workbench {
         if self.sidebar.projects.meta.has_pending_write() {
             return;
         }
-        let payload = match &target {
+        let mut payload = match &target {
             SortTarget::Project(path) => {
                 let Some(handle) = self
                     .live
@@ -656,6 +952,11 @@ impl Workbench {
             }
             SortTarget::Pinned => return,
         };
+        if let Some(order) = order
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("order".to_owned(), json!(order));
+        }
         let Some(token) = self.send_service("projects", 0, payload, cx) else {
             return;
         };
@@ -669,6 +970,15 @@ impl Workbench {
     }
 
     pub(crate) fn set_live_pinned_sort(&mut self, sort: LivePinnedSort, cx: &mut Context<Self>) {
+        self.set_live_pinned_sort_with_order(sort, None, cx);
+    }
+
+    pub(crate) fn set_live_pinned_sort_with_order(
+        &mut self,
+        sort: LivePinnedSort,
+        order: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
         let t = self.theme;
         if !self.services_ready() {
             self.notice(
@@ -680,7 +990,12 @@ impl Workbench {
         if self.sidebar.projects.meta.has_pending_write() {
             return;
         }
-        let payload = json!({ "action": "setSessionSort", "target": "pinned", "sort": sort });
+        let mut payload = json!({ "action": "setSessionSort", "target": "pinned", "sort": sort });
+        if let Some(order) = order
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("order".to_owned(), json!(order));
+        }
         let Some(token) = self.send_service("projects", 0, payload, cx) else {
             return;
         };
@@ -777,8 +1092,58 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Upstream-parity archive entrypoint: queries host `archiveCheck`, archives
+    /// immediately when idle, or opens the confirmation card when running work exists.
+    pub(crate) fn request_archive_live_project(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(reason) = self.project_archive_precondition_error(path) {
+            self.notice(reason, cx);
+            return;
+        }
+        let Some(handle) = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(path))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let (local_active, local_running, has_drafts) = self.local_project_archive_counts(path);
+        if local_running > 0 || has_drafts {
+            self.sidebar.projects.close_editor();
+            self.sidebar.projects.confirm_archive = Some(ArchiveConfirmState {
+                path: path.to_owned(),
+                checking: true,
+                active_sessions: local_active,
+                running_sessions: local_running,
+                running_work_count: 0,
+                has_drafts,
+            });
+        }
+        let payload = json!({ "action": "archiveCheck", "handle": handle });
+        let Some(token) = self.send_service("projects", 0, payload, cx) else {
+            return;
+        };
+        self.sidebar.projects.meta.action_error = None;
+        self.sidebar.projects.meta.pending_ops.insert(
+            token,
+            PendingOp::ArchiveCheck {
+                path: path.to_owned(),
+            },
+        );
+        cx.notify();
+    }
+
     pub(crate) fn archive_live_project(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(reason) = self.project_archive_blocker(path) {
+        self.send_archive_live_project(path, false, cx);
+    }
+
+    /// Confirmed force archive: stops running sessions/background work on the host and archives.
+    pub(crate) fn force_archive_live_project(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.send_archive_live_project(path, true, cx);
+    }
+
+    fn send_archive_live_project(&mut self, path: &str, force: bool, cx: &mut Context<Self>) {
+        if let Some(reason) = self.project_archive_precondition_error(path) {
             self.notice(reason, cx);
             return;
         }
@@ -788,7 +1153,11 @@ impl Workbench {
         }) else {
             return;
         };
-        let payload = json!({ "action": "archive", "handle": handle });
+        let payload = if force {
+            json!({ "action": "archive", "handle": handle, "force": true })
+        } else {
+            json!({ "action": "archive", "handle": handle })
+        };
         let Some(token) = self.send_service("projects", 0, payload, cx) else {
             return;
         };
@@ -798,6 +1167,7 @@ impl Workbench {
             PendingOp::ArchiveProject {
                 path: path.to_owned(),
                 name,
+                force,
             },
         );
         cx.notify();
@@ -888,7 +1258,10 @@ impl Workbench {
                         .map_err(str::to_owned)
                 });
             match parsed {
-                Ok(_) => self.sidebar.projects.prune_stale_ui(),
+                Ok(_) => {
+                    self.sidebar.projects.prune_stale_ui();
+                    self.sync_project_icon_images(cx);
+                }
                 Err(code) => self.sidebar.projects.meta.load_error = Some(code),
             }
             if self.sidebar.projects.meta.reload_needed {
@@ -902,6 +1275,111 @@ impl Workbench {
         let Some(op) = self.sidebar.projects.meta.pending_ops.remove(&token) else {
             return;
         };
+        match &op {
+            PendingOp::LoadProjectMcp { path }
+            | PendingOp::ToggleProjectMcp { path, .. }
+            | PendingOp::AllowProjectMcpConfig { path } => {
+                let expected = op.expected_action();
+                let parsed = result
+                    .and_then(|v| {
+                        serde_json::from_value::<McpBundleReply>(v)
+                            .map_err(|_| "request_failed".to_owned())
+                    })
+                    .and_then(|reply| {
+                        if reply.action == expected {
+                            Ok(reply)
+                        } else {
+                            Err("conflict".to_owned())
+                        }
+                    });
+                let path_owned = path.clone();
+                if let Some(dialog) = &mut self.sidebar.projects.edit_dialog
+                    && dialog.path == path_owned
+                {
+                    match &op {
+                        PendingOp::LoadProjectMcp { .. } => dialog.mcp.loading = false,
+                        PendingOp::ToggleProjectMcp { server_id, .. } => {
+                            dialog.mcp.busy_ids.remove(server_id);
+                        }
+                        PendingOp::AllowProjectMcpConfig { .. } => {
+                            dialog.mcp.allowing_consent = false;
+                        }
+                        _ => {}
+                    }
+                    match parsed {
+                        Ok(reply) => {
+                            dialog.mcp.apply_bundle(
+                                reply.overview,
+                                reply.managed,
+                                reply.managed_supported,
+                            );
+                            if matches!(op, PendingOp::AllowProjectMcpConfig { .. }) {
+                                self.notice(
+                                    self.theme.tr(
+                                        "Project config MCP servers allowed.",
+                                        "已允许此项目的配置文件 MCP 服务。",
+                                    ),
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(code) => {
+                            dialog.mcp.error =
+                                Some(project_error_label(&code, self.theme).to_owned());
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        if let PendingOp::ArchiveCheck { path } = op {
+            let (local_active, local_running, has_drafts) =
+                self.local_project_archive_counts(&path);
+            match result
+                .and_then(|v| {
+                    serde_json::from_value::<ArchiveCheckReply>(v)
+                        .map_err(|_| "request_failed".to_owned())
+                })
+                .and_then(|r| {
+                    if r.action == "archiveCheck" {
+                        Ok(r)
+                    } else {
+                        Err("conflict".to_owned())
+                    }
+                }) {
+                Ok(reply) if !reply.needs_confirm && local_running == 0 && !has_drafts => {
+                    self.sidebar.projects.confirm_archive = None;
+                    self.archive_live_project(&path, cx);
+                }
+                Ok(reply) => {
+                    self.sidebar.projects.close_editor();
+                    self.sidebar.projects.confirm_archive = Some(ArchiveConfirmState {
+                        path,
+                        checking: false,
+                        active_sessions: reply.active_sessions.max(local_active),
+                        running_sessions: reply.running_sessions.max(local_running),
+                        running_work_count: reply.running_work_count,
+                        has_drafts,
+                    });
+                }
+                Err(_) => {
+                    // Fail safe: if host running-work check failed, ask confirmation before stopping.
+                    self.sidebar.projects.close_editor();
+                    self.sidebar.projects.confirm_archive = Some(ArchiveConfirmState {
+                        path,
+                        checking: false,
+                        active_sessions: local_active,
+                        running_sessions: local_running.max(1),
+                        running_work_count: 0,
+                        has_drafts,
+                    });
+                }
+            }
+            cx.notify();
+            return;
+        }
         let expected = op.expected_action();
         let outcome = result
             .and_then(|value| {
@@ -932,14 +1410,50 @@ impl Workbench {
                     PendingOp::RenameGroup { .. } | PendingOp::RenameProject { .. } => {
                         self.sidebar.projects.close_editor();
                     }
+                    PendingOp::EditProject {
+                        path,
+                        previous_folders,
+                    } => {
+                        let kept_folders: Vec<String> = self
+                            .live
+                            .as_ref()
+                            .and_then(|live| live.project(&path))
+                            .map(|p| p.all_folders().into_iter().map(str::to_owned).collect())
+                            .unwrap_or_else(|| vec![path.clone()]);
+                        let removed: Vec<String> = previous_folders
+                            .into_iter()
+                            .filter(|prev| {
+                                !kept_folders
+                                    .iter()
+                                    .any(|kept| same_project_path(kept, prev))
+                            })
+                            .collect();
+                        if !removed.is_empty()
+                            && let Some(active) = self.sessions.get_mut(self.active)
+                            && active.is_draft()
+                            && removed
+                                .iter()
+                                .any(|folder| same_project_path(&active.project, folder))
+                        {
+                            active.project = path.clone();
+                        }
+                        self.sidebar.projects.edit_dialog = None;
+                        self.notice(t.tr("Project settings saved.", "已保存项目设置。"), cx);
+                    }
                     PendingOp::MoveProject {
                         group_id: Some(gid),
                         ..
                     } => {
                         self.sidebar.projects.collapsed_groups.remove(&gid);
                     }
-                    PendingOp::ArchiveProject { path, name } => {
-                        if self.sidebar.projects.confirm_archive.as_deref() == Some(path.as_str()) {
+                    PendingOp::ArchiveProject { path, name, .. } => {
+                        if self
+                            .sidebar
+                            .projects
+                            .confirm_archive
+                            .as_ref()
+                            .is_some_and(|c| c.path == path)
+                        {
                             self.sidebar.projects.confirm_archive = None;
                         }
                         self.sidebar.close_popups();
@@ -967,7 +1481,20 @@ impl Workbench {
                         };
                         self.notice(msg, cx);
                     }
-                    PendingOp::RescanProject { .. } => {
+                    PendingOp::RescanProject { path } => {
+                        let refresh_mcp = self
+                            .sidebar
+                            .projects
+                            .edit_dialog
+                            .as_mut()
+                            .filter(|d| d.path == path)
+                            .map(|d| {
+                                d.rescanning = false;
+                            })
+                            .is_some();
+                        if refresh_mcp {
+                            self.load_live_project_mcp(&path, cx);
+                        }
                         self.notice(
                             t.tr("Project repositories rescanned.", "已完成项目仓库扫描。"),
                             cx,
@@ -976,13 +1503,46 @@ impl Workbench {
                     _ => {}
                 }
                 self.sidebar.projects.prune_stale_ui();
+                self.sync_project_icon_images(cx);
                 if self.sidebar.projects.meta.reload_needed {
                     self.sidebar.projects.meta.reload_needed = false;
                     self.load_live_projects_meta(cx);
                 }
             }
             Err(code) => {
+                if code == "session_busy"
+                    && let PendingOp::ArchiveProject {
+                        path, force: false, ..
+                    } = op
+                {
+                    let (local_active, local_running, has_drafts) =
+                        self.local_project_archive_counts(&path);
+                    self.sidebar.projects.close_editor();
+                    self.sidebar.projects.confirm_archive = Some(ArchiveConfirmState {
+                        path,
+                        checking: false,
+                        active_sessions: local_active,
+                        running_sessions: local_running,
+                        running_work_count: 1,
+                        has_drafts,
+                    });
+                    cx.notify();
+                    return;
+                }
                 let message = project_error_label(&code, self.theme);
+                if let PendingOp::EditProject { path, .. } = &op
+                    && let Some(dialog) = &mut self.sidebar.projects.edit_dialog
+                    && dialog.path == *path
+                {
+                    dialog.saving = false;
+                    dialog.submit_error = Some(message.to_owned());
+                } else if let PendingOp::RescanProject { path } = &op
+                    && let Some(dialog) = &mut self.sidebar.projects.edit_dialog
+                    && dialog.path == *path
+                {
+                    dialog.rescanning = false;
+                    dialog.submit_error = Some(message.to_owned());
+                }
                 self.sidebar.projects.meta.action_error = Some(code.clone());
                 self.notice(message, cx);
                 if matches!(
@@ -1030,7 +1590,14 @@ mod tests {
                 {"id": "g1", "name": "First", "order": 0}
             ],
             "projects": [
-                {"path": "/a", "name": "Alpha Renamed", "groupId": "g1", "sessionSort": "name", "order": 1},
+                {
+                    "path": "/a",
+                    "name": "Alpha Renamed",
+                    "groupId": "g1",
+                    "sessionSort": "name",
+                    "order": 1,
+                    "icon": {"kind": "icon", "value": "rocket", "color": "blue"}
+                },
                 {"path": "/b", "name": "Beta", "groupId": "missing-group", "order": 0},
                 {"path": "/rogue", "name": "Rogue", "groupId": "g1"}
             ],
@@ -1056,6 +1623,13 @@ mod tests {
         assert_eq!(state.archived_projects[0].path, "/archived");
         assert_eq!(state.by_path["/a"].group_id.as_deref(), Some("g1"));
         assert_eq!(state.by_path["/a"].session_sort, LiveSessionSort::Name);
+        assert_eq!(
+            state.by_path["/a"].icon,
+            Some(ProjectIcon::Icon {
+                value: "rocket".into(),
+                color: Some("blue".into())
+            })
+        );
         assert_eq!(state.by_path["/b"].group_id, None);
         assert_eq!(live.projects[0].name, "Alpha Renamed");
         assert_eq!(state.no_project.session_sort, LiveSessionSort::Created);
@@ -1117,6 +1691,7 @@ mod tests {
                 Some(PendingOp::ArchiveProject {
                     path: "/a".into(),
                     name: "Alpha".into(),
+                    force: false,
                 }),
                 json!({
                     "action": "archive",
@@ -1204,5 +1779,96 @@ mod tests {
         apply_snapshot(&mut state, rescan_ok, Some(&rescan_op), &mut live).unwrap();
         assert!(live.project("/a").unwrap().git);
         assert_eq!(live.project("/a").unwrap().pinned_at(), Some(42));
+
+        // Force-archive commits archived project and removes it from live catalog.
+        let check_reply: ArchiveCheckReply = serde_json::from_value(json!({
+            "action": "archiveCheck",
+            "activeSessions": 3,
+            "runningSessions": 1,
+            "runningWorkCount": 2,
+            "needsConfirm": true
+        }))
+        .unwrap();
+        assert!(check_reply.needs_confirm);
+        assert_eq!(check_reply.active_sessions, 3);
+        assert_eq!(check_reply.running_sessions, 1);
+        assert_eq!(check_reply.running_work_count, 2);
+
+        let force_archive_ok: SnapshotReply = serde_json::from_value(json!({
+            "action": "archive",
+            "archivedPath": "/a",
+            "groups": [{"id": "g1", "name": "Core", "order": 0}],
+            "projects": [{"path": "/b", "name": "Beta"}],
+            "archivedProjects": [
+                {"path": "/a", "name": "Alpha", "missing": false, "archivedAt": 999, "handle": "arch-a"}
+            ],
+            "noProject": {"pinnedProjectOrder": []}
+        }))
+        .unwrap();
+        let force_op = PendingOp::ArchiveProject {
+            path: "/a".into(),
+            name: "Alpha".into(),
+            force: true,
+        };
+        apply_snapshot(&mut state, force_archive_ok, Some(&force_op), &mut live).unwrap();
+        assert!(live.project("/a").is_none());
+        assert_eq!(state.archived_projects.len(), 1);
+        assert_eq!(state.archived_projects[0].path, "/a");
+    }
+
+    #[test]
+    fn snapshot_reconciles_multi_root_folders_missing_folders_repos_and_suggestions() {
+        let mut live = Live::default();
+        live.update_project_catalog(vec![live_project("/work/alpha", "Alpha")])
+            .unwrap();
+        let mut state = ProjectsMetaState::default();
+        let reply: SnapshotReply = serde_json::from_value(json!({
+            "action": "list",
+            "groups": [],
+            "projects": [{
+                "path": "/work/alpha",
+                "name": "Alpha",
+                "customName": true,
+                "missing": false,
+                "folders": ["/work/alpha", "/work/shared", "/work/gone"],
+                "missingFolders": ["/work/gone"],
+                "repositories": [
+                    { "path": "/work/alpha", "name": "alpha", "source": "root", "git": false },
+                    { "path": "/work/alpha/packages/api", "name": "api", "source": "discovered", "git": true },
+                    { "path": "/work/shared", "name": "shared", "source": "added", "git": false }
+                ],
+                "ignoreRepositories": ["packages/legacy"],
+                "suggestedFolders": [
+                    { "path": "/work/docs", "name": "docs" }
+                ]
+            }],
+            "archivedProjects": [],
+            "noProject": {}
+        }))
+        .unwrap();
+
+        apply_snapshot(&mut state, reply, None, &mut live).expect("apply multi-root snapshot");
+        let proj = live.project("/work/alpha").expect("alpha project");
+        assert!(proj.custom_name);
+        assert!(proj.git);
+        assert_eq!(
+            proj.all_folders(),
+            vec!["/work/alpha", "/work/shared", "/work/gone"]
+        );
+        assert_eq!(proj.added_folders(), vec!["/work/shared", "/work/gone"]);
+        assert!(proj.is_folder_missing("/work/gone"));
+        assert!(!proj.is_folder_missing("/work/shared"));
+        assert_eq!(proj.repositories.len(), 3);
+        assert_eq!(proj.ignore_repositories, vec!["packages/legacy".to_owned()]);
+        assert_eq!(proj.suggested_folders.len(), 1);
+        assert_eq!(
+            live.project_for_folder("/work/shared")
+                .map(|p| p.path.as_str()),
+            Some("/work/alpha")
+        );
+
+        let meta = state.by_path.get("/work/alpha").expect("alpha meta");
+        assert_eq!(meta.folders.len(), 3);
+        assert_eq!(meta.missing_folders, vec!["/work/gone".to_owned()]);
     }
 }

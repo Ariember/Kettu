@@ -3,8 +3,9 @@
 // after a port change, revocation or stop.
 import { statfs } from 'node:fs/promises'
 import type { SettingsFile } from '@shared/settings'
-import type { InboxOffer } from '@shared/remote/inbox'
+import { INBOX_SEND_TIMEOUT_MS, type InboxOffer, type InboxRecentItem } from '@shared/remote/inbox'
 import type { DataLaneRouter } from '../../../src/remote-host/data-lane'
+import { HostFileTransferService } from '../../../src/remote-host/file-transfer'
 import { HostInboxService } from '../../../src/remote-host/inbox'
 import {
   UserForwardsService,
@@ -46,10 +47,11 @@ export interface WireHostingData {
   active: Array<{ device: string; port: number; via: 'direct' | 'relay' }>
 }
 
-const CONFIRM_MS = 60_000
+const CONFIRM_MS = INBOX_SEND_TIMEOUT_MS
 export class HostingData {
   private readonly forwards: UserForwardsService
   private readonly inbox: HostInboxService
+  private readonly fileTransfer: HostFileTransferService
   private readonly waiting: Pending[] = []
   private readonly detach: Array<() => void> = []
   private closed = false
@@ -68,9 +70,14 @@ export class HostingData {
         if (enabled()) options.changed()
       },
     })
+    const requestConfirmation = (
+      offer: InboxOffer,
+      device: { id: string; name: string },
+      signal?: AbortSignal,
+    ) => this.confirm(offer, device.id, device.name, signal)
     this.inbox = new HostInboxService({
       getConfig: () => options.settings().inbox,
-      requestConfirmation: (offer, device) => this.confirm(offer, device.id, device.name),
+      requestConfirmation,
       confirmTimeoutMs: CONFIRM_MS,
       onReceived: () => {
         if (!enabled()) return
@@ -78,12 +85,18 @@ export class HostingData {
         void this.refreshSpace()
       },
     })
+    this.fileTransfer = new HostFileTransferService({
+      getInboxConfig: () => options.settings().inbox,
+      requestConfirmation,
+      confirmTimeoutMs: CONFIRM_MS,
+    })
   }
 
   bind(router: DataLaneRouter) {
     if (this.closed || this.detach.length) throw new PreviewError('operation_restricted')
     this.detach.push(this.forwards.register(router))
     this.detach.push(this.inbox.register(router))
+    this.detach.push(this.fileTransfer.register(router))
     void this.refreshSpace()
   }
 
@@ -99,9 +112,15 @@ export class HostingData {
     this.options.changed()
   }
 
-  private confirm(incoming: InboxOffer, deviceId: string, deviceName: string): Promise<boolean> {
+  private confirm(
+    incoming: InboxOffer,
+    deviceId: string,
+    deviceName: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     if (
       this.closed ||
+      signal?.aborted ||
       !this.options.active() ||
       !this.options.known(deviceId) ||
       this.waiting.length >= 8
@@ -112,6 +131,7 @@ export class HostingData {
     if (!name || !filename) return Promise.resolve(false)
     const offer = { id: this.options.nextId(), name, filename, size: incoming.sizeBytes }
     return new Promise((resolve) => {
+      const onAbort = () => pending.settle(false)
       const pending: Pending = {
         offer,
         deviceId,
@@ -121,9 +141,11 @@ export class HostingData {
           if (at < 0) return
           this.waiting.splice(at, 1)
           clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
           resolve(
             accept &&
               !this.closed &&
+              !signal?.aborted &&
               this.options.active() &&
               this.options.known(deviceId) &&
               pending.directory === this.inbox.getResolvedDir(),
@@ -133,9 +155,23 @@ export class HostingData {
       }
       const timer = setTimeout(() => pending.settle(false), CONFIRM_MS - 100)
       timer.unref()
+      signal?.addEventListener('abort', onAbort, { once: true })
       this.waiting.push(pending)
       this.options.changed()
     })
+  }
+
+  /** Live inbox directory, config, and verified recent transfers for `LivePluginRemote`. */
+  inboxSnapshot(): {
+    resolvedDir: string
+    config: SettingsFile['remote']['inbox']
+    recent: InboxRecentItem[]
+  } {
+    return {
+      resolvedDir: this.inbox.getResolvedDir(),
+      config: this.options.settings().inbox,
+      recent: this.inbox.listRecent(),
+    }
   }
 
   snapshot(): WireHostingData {

@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gpui::{App, Entity, Subscription};
+use gpui::{App, Entity, Subscription, Task};
 use gpui_component::input::InputState;
 use serde::Deserialize;
 use serde_json::Value;
@@ -121,12 +121,34 @@ pub(super) struct TaskSummary {
     pub(super) branch: Option<String>,
     pub(super) pinned: bool,
     pub(super) archived: bool,
+    #[serde(default)]
+    pub(super) archived_at: Option<i64>,
     pub(super) unread: bool,
+    #[serde(default)]
+    pub(super) manual_unread: bool,
+    #[serde(default)]
+    pub(super) from_session_id: Option<String>,
     #[serde(default)]
     pub(super) created_at: i64,
     pub(super) updated_at: i64,
     #[serde(default)]
     pub(super) steps: Vec<TaskStepSummary>,
+}
+
+/// Running Workflow task attributed to a Bot's chat or work session (`from.sessionId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinkedWorkflowTask<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) workflow_name: &'a str,
+    pub(crate) project_name: &'a str,
+    pub(crate) branch: Option<&'a str>,
+    pub(crate) active_step_name: Option<&'a str>,
+    pub(crate) step_done: usize,
+    pub(crate) step_total: usize,
+    pub(crate) running: bool,
+    pub(crate) needs_you: bool,
+    pub(crate) updated_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +174,10 @@ pub(crate) struct SidebarTask<'a> {
 pub(super) struct WorkflowOutcome {
     pub(super) name: String,
     pub(super) label: String,
+    #[serde(default)]
+    pub(super) to: Vec<String>,
+    #[serde(default)]
+    pub(super) end: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -159,6 +185,8 @@ pub(super) struct WorkflowOutcome {
 pub(super) struct StepInputConfig {
     #[serde(default)]
     pub(super) required: bool,
+    #[serde(default)]
+    pub(super) allow_attachments: Option<bool>,
     #[serde(default)]
     pub(super) choices: Vec<String>,
 }
@@ -226,6 +254,10 @@ pub(super) struct RoundView {
     pub(super) n: usize,
     pub(super) state: RoundState,
     #[serde(default)]
+    pub(super) queued_at: i64,
+    #[serde(default)]
+    pub(super) started_at: Option<i64>,
+    #[serde(default)]
     pub(super) agent_id: Option<String>,
     #[serde(default)]
     pub(super) model: Option<String>,
@@ -256,6 +288,24 @@ pub(super) struct RoundView {
 pub(super) struct TaskNote {
     pub(super) at: i64,
     pub(super) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PoolIssue {
+    pub(super) agent_id: String,
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    pub(super) why: String,
+    #[serde(default)]
+    pub(super) resets_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AutoModelCandidate {
+    pub(super) agent_id: String,
+    pub(super) model: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -300,6 +350,8 @@ pub(super) enum TaskNeed {
         host: Option<String>,
         #[serde(default)]
         conflict: Option<String>,
+        #[serde(default)]
+        issues: Vec<PoolIssue>,
     },
     Stuck {
         #[serde(rename = "stepId")]
@@ -326,6 +378,10 @@ pub(super) enum TaskNeed {
         #[serde(rename = "elapsedMs")]
         elapsed_ms: i64,
         limit: usize,
+        #[serde(default, rename = "maxRounds")]
+        max_rounds: Option<usize>,
+        #[serde(default, rename = "maxDurationMinutes")]
+        max_duration_minutes: Option<usize>,
     },
 }
 
@@ -382,11 +438,22 @@ pub(super) struct TaskSaveWorkflowState {
     #[serde(default)]
     pub(super) eligible: bool,
     #[serde(default)]
+    pub(super) can_publish: bool,
+    #[serde(default)]
     pub(super) workflow_hash: Option<String>,
     #[serde(default)]
     pub(super) workflow_description: Option<String>,
     #[serde(default)]
     pub(super) saved: Option<SavedWorkflowRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CircuitBreakerInfo {
+    #[serde(default)]
+    pub(super) max_rounds: Option<u32>,
+    #[serde(default)]
+    pub(super) max_duration_minutes: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -409,6 +476,12 @@ pub(super) struct TaskView {
     #[serde(default)]
     pub(super) deliverables: Vec<TaskDeliverable>,
     #[serde(default)]
+    pub(super) permission_level: Option<String>,
+    #[serde(default)]
+    pub(super) auto_pool: Option<Vec<AutoModelCandidate>>,
+    #[serde(default)]
+    pub(super) circuit_breaker: Option<CircuitBreakerInfo>,
+    #[serde(default)]
     pub(super) circuit_breaker_tripped: bool,
     #[serde(default)]
     pub(super) save_workflow: TaskSaveWorkflowState,
@@ -427,9 +500,60 @@ pub(super) enum ListFilter {
 pub(super) enum DetailTab {
     #[default]
     Steps,
+    Timeline,
     Needs,
     Deliverables,
     Pin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum StepSubPane {
+    #[default]
+    Conversation,
+    Details,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StepSessionMessage {
+    pub(super) id: String,
+    pub(super) role: String,
+    pub(super) text: String,
+    #[serde(default)]
+    pub(super) tool_name: Option<String>,
+    #[serde(default)]
+    pub(super) streaming: bool,
+    #[serde(default)]
+    pub(super) pending: bool,
+    #[serde(default)]
+    pub(super) at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StepSessionSnapshot {
+    pub(super) task_id: String,
+    pub(super) session_id: String,
+    pub(super) title: String,
+    pub(super) status: String,
+    pub(super) archived: bool,
+    pub(super) total_entries: usize,
+    pub(super) entries: Vec<StepSessionMessage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepSessionRequestKind {
+    Read,
+    Prompt,
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingStepSession {
+    pub(super) id: usize,
+    pub(super) token: u32,
+    pub(super) task_id: String,
+    pub(super) session_id: String,
+    pub(super) kind: StepSessionRequestKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -449,26 +573,13 @@ pub(super) struct TaskSession {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ConfirmKind {
     Cancel,
-    CompleteStep,
-    RetriggerStep,
-    ClearAsking,
-    ReopenRound,
-    SaveWorkflow,
+    Delete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ConfirmAction {
     pub(super) kind: ConfirmKind,
     pub(super) task_id: String,
-    pub(super) step_id: Option<String>,
-    pub(super) round_id: Option<String>,
-    pub(super) round_n: Option<usize>,
-    pub(super) outcome: Option<String>,
-    pub(super) outcome_label: Option<String>,
-    pub(super) text: Option<String>,
-    pub(super) workflow_hash: Option<String>,
-    pub(super) restarts_ended: bool,
-    pub(super) from_retry_input: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,14 +590,24 @@ pub(super) enum ActionKind {
     TriggerInput,
     Retry,
     Cancel,
+    Delete,
     Pin,
     Note,
     Update,
+    Archive,
+    Restore,
     CompleteStep,
     RetriggerStep,
     ClearAsking,
     ReopenRound,
+    RunLocal,
+    ExtendSendBackLimit,
+    ExtendCircuitBreaker,
+    IgnorePlanLimits,
+    SetAutoPool,
+    AllowSharedReview,
     SaveWorkflow,
+    PublishWorkflow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,15 +650,26 @@ pub(super) enum NoticeKind {
     Answered,
     Retried,
     Cancelled,
+    Deleted,
     PinSaved,
     NoteAdded,
     Updated,
+    Archived,
+    Restored,
     StepCompleted,
     StepRetriggered,
     AskingCleared,
     RoundReopened,
+    RunLocalStarted,
+    SendBackExtended,
+    CircuitBreakerExtended,
+    PlanLimitsIgnored,
+    AutoPoolUpdated,
+    SharedReviewAllowed,
     WorkflowSavedApproved,
     WorkflowSavedUnapproved,
+    WorkflowPublishAsked,
+    StepSessionStopped,
     Conflict,
     ActionFailed,
 }
@@ -568,9 +700,49 @@ struct TaskResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DeleteResponse {
+    revision: u64,
+    task_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishWorkflowResponse {
+    revision: u64,
+    task_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionsResponse {
     task_id: String,
     sessions: Vec<TaskSession>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepSessionResponse {
+    revision: u64,
+    task_id: String,
+    session_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    total_entries: usize,
+    #[serde(default)]
+    entries: Vec<StepSessionMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelStepSessionResponse {
+    revision: u64,
+    task_id: String,
+    session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -585,6 +757,73 @@ enum PushEvent {
         #[serde(rename = "taskId")]
         task_id: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TaskArchiveUndoToast {
+    pub(super) serial: u64,
+    pub(super) task_id: String,
+    pub(super) title: String,
+}
+
+#[derive(Default)]
+pub(super) struct TaskArchiveUndoState {
+    active: Option<TaskArchiveUndoToast>,
+    next_serial: u64,
+    timer: Option<Task<()>>,
+}
+
+impl TaskArchiveUndoState {
+    pub(super) fn active(&self) -> Option<&TaskArchiveUndoToast> {
+        self.active.as_ref()
+    }
+
+    pub(super) fn push(&mut self, task_id: String, title: String) -> u64 {
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        let serial = self.next_serial;
+        self.active = Some(TaskArchiveUndoToast {
+            serial,
+            task_id,
+            title,
+        });
+        serial
+    }
+
+    pub(super) fn take(&mut self) -> Option<TaskArchiveUndoToast> {
+        self.timer = None;
+        self.active.take()
+    }
+
+    pub(super) fn dismiss_serial(&mut self, serial: u64) -> bool {
+        if self.active.as_ref().is_some_and(|t| t.serial == serial) {
+            self.timer = None;
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn dismiss_task_id(&mut self, task_id: &str) -> bool {
+        if self.active.as_ref().is_some_and(|t| t.task_id == task_id) {
+            self.timer = None;
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn clear(&mut self) -> bool {
+        let had = self.active.is_some();
+        self.timer = None;
+        self.active = None;
+        had
+    }
+
+    pub(super) fn set_timer(&mut self, task: Task<()>) {
+        self.timer = Some(task);
+    }
 }
 
 #[derive(Default)]
@@ -603,7 +842,19 @@ pub(crate) struct State {
     pub(super) selected_step_id: Option<String>,
     pub(super) filter: ListFilter,
     pub(super) detail_tab: DetailTab,
+    pub(super) step_sub_pane: StepSubPane,
+    pub(super) step_session: Option<StepSessionSnapshot>,
+    pub(super) step_session_error: Option<String>,
+    pub(super) pending_step_session: Option<PendingStepSession>,
+    pub(super) step_chat_input: Option<Entity<InputState>>,
     pub(super) confirm_action: Option<ConfirmAction>,
+    pub(super) renaming_task_id: Option<String>,
+    pub(super) rename_input: Option<Entity<InputState>>,
+    pub(super) cb_extend_rounds: u32,
+    pub(super) cb_extend_minutes: u32,
+    pub(super) cb_note_input: Option<Entity<InputState>>,
+    pub(super) pool_add_agent_id: Option<String>,
+    pub(super) pool_model_input: Option<Entity<InputState>>,
     pub(super) input_choice: Option<String>,
     pub(super) pin_step_id: Option<String>,
     pub(super) pin_agent_id: Option<String>,
@@ -618,6 +869,9 @@ pub(crate) struct State {
     pub(super) pending_detail: Option<PendingDetail>,
     pub(super) pending_sessions: Option<PendingSessions>,
     pub(super) pending_action: Option<PendingAction>,
+    pub(super) archive_undo: TaskArchiveUndoState,
+    pub(super) pending_archive_undo: Option<(String, String)>,
+    pub(super) last_restored_project: Option<String>,
     pub(super) drafts: DraftStore,
     pub(super) active_inputs: ActiveInputs,
     pub(super) syncing_inputs: bool,
@@ -688,6 +942,59 @@ impl State {
         out
     }
 
+    /// Collects non-archived running Workflow tasks initiated from any session ID in
+    /// `session_ids`, mirroring upstream `collectBotWorkflowTasks`.
+    pub(crate) fn running_workflows_for_sessions(
+        &self,
+        session_ids: &HashSet<&str>,
+    ) -> Vec<LinkedWorkflowTask<'_>> {
+        if session_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for task in &self.tasks {
+            if task.archived || task.status != TaskStatus::Running || task.id.is_empty() {
+                continue;
+            }
+            let Some(from_sid) = task
+                .from_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !session_ids.contains(from_sid) || !seen.insert(task.id.as_str()) {
+                continue;
+            }
+            let active_step_name = task
+                .steps
+                .iter()
+                .find(|s| matches!(s.state, StepState::NeedsYou | StepState::Error))
+                .or_else(|| task.steps.iter().find(|s| s.state == StepState::Running))
+                .map(|s| s.name.as_str());
+            out.push(LinkedWorkflowTask {
+                id: task.id.as_str(),
+                title: task.title.as_str(),
+                workflow_name: task.workflow_name.as_str(),
+                project_name: task.project_name.as_str(),
+                branch: task
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty()),
+                active_step_name,
+                step_done: task.step_done,
+                step_total: task.step_total,
+                running: true,
+                needs_you: task.needs_you,
+                updated_at: task.updated_at,
+            });
+        }
+        out
+    }
+
     pub(crate) fn active_task_ids(&self) -> Vec<&str> {
         let mut active: Vec<&TaskSummary> = self
             .tasks
@@ -741,6 +1048,11 @@ impl State {
 
     pub(crate) fn task_is_unread(&self, id: &str) -> bool {
         self.summary_by_id(id).is_some_and(|t| t.unread)
+    }
+
+    pub(super) fn task_should_auto_mark_read(&self, id: &str) -> bool {
+        self.summary_by_id(id)
+            .is_some_and(|t| t.unread && !t.manual_unread)
     }
 
     pub(crate) fn task_title(&self, id: &str) -> Option<&str> {
@@ -967,31 +1279,7 @@ impl State {
             {
                 let stale = match pending.kind {
                     ConfirmKind::Cancel => view.summary.status != TaskStatus::Running,
-                    ConfirmKind::RetriggerStep => {
-                        view.circuit_breaker_tripped
-                            || pending.step_id.as_deref().is_none_or(|sid| {
-                                latest_round_for_step(&view, sid).map(|r| r.id.as_str())
-                                    != pending.round_id.as_deref()
-                            })
-                    }
-                    ConfirmKind::CompleteStep
-                    | ConfirmKind::ClearAsking
-                    | ConfirmKind::ReopenRound => {
-                        view.summary.status != TaskStatus::Running
-                            || view.circuit_breaker_tripped
-                            || pending.step_id.as_deref().is_none_or(|sid| {
-                                latest_round_for_step(&view, sid).map(|r| r.id.as_str())
-                                    != pending.round_id.as_deref()
-                            })
-                    }
-                    ConfirmKind::SaveWorkflow => {
-                        view.summary.status != TaskStatus::Done
-                            || !view.save_workflow.eligible
-                            || view.workflow_steps.is_empty()
-                            || view.summary.workflow_name.trim().is_empty()
-                            || view.save_workflow.saved.is_some()
-                            || view.save_workflow.workflow_hash != pending.workflow_hash
-                    }
+                    ConfirmKind::Delete => view.summary.status == TaskStatus::Running,
                 };
                 if stale {
                     self.confirm_action = None;
@@ -1091,10 +1379,12 @@ impl State {
                         .filter(|t| !t.archived)
                         .map(|t| t.id.as_str())
                         .collect();
+                    let all_known: HashSet<&str> =
+                        self.tasks.iter().map(|t| t.id.as_str()).collect();
                     self.drafts.prune_to_known_tasks(&known);
                     let mut lost_selected = false;
                     if let Some(sel) = self.selected_task_id.as_deref()
-                        && !known.contains(sel)
+                        && !all_known.contains(sel)
                     {
                         self.detail = None;
                         self.sessions.clear();
@@ -1198,6 +1488,93 @@ impl State {
         }
 
         if self
+            .pending_step_session
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.token == token)
+        {
+            let pending = self.pending_step_session.take().unwrap();
+            if id != active_row
+                || self.selected_task_id.as_deref() != Some(pending.task_id.as_str())
+            {
+                return ReceiveOutcome::Ignored;
+            }
+            match pending.kind {
+                StepSessionRequestKind::Read | StepSessionRequestKind::Prompt => match result {
+                    Ok(value) => match serde_json::from_value::<StepSessionResponse>(value) {
+                        Ok(resp)
+                            if resp.task_id == pending.task_id
+                                && resp.session_id == pending.session_id =>
+                        {
+                            if resp.revision >= self.last_revision {
+                                self.last_revision = resp.revision;
+                            }
+                            self.step_session_error = None;
+                            self.step_session = Some(StepSessionSnapshot {
+                                task_id: resp.task_id,
+                                session_id: resp.session_id,
+                                title: resp.title,
+                                status: resp.status,
+                                archived: resp.archived,
+                                total_entries: resp.total_entries,
+                                entries: resp.entries,
+                            });
+                            return ReceiveOutcome::Updated {
+                                reload_detail: None,
+                                clear_inputs: false,
+                                notice: None,
+                            };
+                        }
+                        _ => {
+                            self.step_session_error = Some("request_failed".into());
+                            return ReceiveOutcome::Updated {
+                                reload_detail: None,
+                                clear_inputs: false,
+                                notice: None,
+                            };
+                        }
+                    },
+                    Err(code) => {
+                        self.step_session_error = Some(code);
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: if pending.kind == StepSessionRequestKind::Prompt {
+                                Some(NoticeKind::ActionFailed)
+                            } else {
+                                None
+                            },
+                        };
+                    }
+                },
+                StepSessionRequestKind::Cancel => match result {
+                    Ok(value) => {
+                        if let Ok(resp) = serde_json::from_value::<CancelStepSessionResponse>(value)
+                            && resp.task_id == pending.task_id
+                            && resp.session_id == pending.session_id
+                            && resp.revision >= self.last_revision
+                        {
+                            self.last_revision = resp.revision;
+                        }
+                        self.step_session_error = None;
+                        return ReceiveOutcome::Updated {
+                            reload_detail: Some(pending.task_id),
+                            clear_inputs: false,
+                            notice: Some(NoticeKind::StepSessionStopped),
+                        };
+                    }
+                    Err(code) => {
+                        self.step_session_error = Some(code);
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: Some(NoticeKind::ActionFailed),
+                        };
+                    }
+                },
+            }
+        }
+
+        if self
             .pending_action
             .as_ref()
             .is_some_and(|p| p.id == id && p.token == token)
@@ -1207,6 +1584,60 @@ impl State {
                 return ReceiveOutcome::Ignored;
             }
             match result {
+                Ok(value) if pending.kind == ActionKind::Delete => {
+                    let Ok(resp) = serde_json::from_value::<DeleteResponse>(value) else {
+                        self.action_error = Some("request_failed".into());
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: Some(NoticeKind::ActionFailed),
+                        };
+                    };
+                    if resp.revision >= self.last_revision {
+                        self.last_revision = resp.revision;
+                    }
+                    self.tasks.retain(|t| t.id != resp.task_id);
+                    self.drafts.remove_task(&resp.task_id);
+                    let was_selected =
+                        self.selected_task_id.as_deref() == Some(resp.task_id.as_str());
+                    if was_selected {
+                        self.selected_task_id = None;
+                        self.detail = None;
+                        self.sessions.clear();
+                        self.selected_step_id = None;
+                        self.detail_error = None;
+                        self.pin_step_id = None;
+                        self.pin_agent_id = None;
+                    }
+                    self.confirm_action = None;
+                    self.action_error = None;
+                    self.input_choice = None;
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: was_selected,
+                        notice: Some(NoticeKind::Deleted),
+                    };
+                }
+                Ok(value) if pending.kind == ActionKind::PublishWorkflow => {
+                    let Ok(resp) = serde_json::from_value::<PublishWorkflowResponse>(value) else {
+                        self.action_error = Some("request_failed".into());
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: Some(NoticeKind::ActionFailed),
+                        };
+                    };
+                    if resp.revision >= self.last_revision {
+                        self.last_revision = resp.revision;
+                    }
+                    let _ = resp.task_id;
+                    self.action_error = None;
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: false,
+                        notice: Some(NoticeKind::WorkflowPublishAsked),
+                    };
+                }
                 Ok(value) => {
                     let Ok(resp) = serde_json::from_value::<TaskResponse>(value) else {
                         self.action_error = Some("request_failed".into());
@@ -1216,6 +1647,30 @@ impl State {
                             notice: Some(NoticeKind::ActionFailed),
                         };
                     };
+                    if pending.kind == ActionKind::Archive && !resp.task.summary.archived {
+                        self.action_error = Some("conflict".into());
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: Some(NoticeKind::ActionFailed),
+                        };
+                    }
+                    if pending.kind == ActionKind::Restore && resp.task.summary.archived {
+                        self.action_error = Some("conflict".into());
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: Some(NoticeKind::ActionFailed),
+                        };
+                    }
+                    let archived_undo_meta = (pending.kind == ActionKind::Archive).then(|| {
+                        (
+                            resp.task.summary.id.clone(),
+                            resp.task.summary.title.clone(),
+                        )
+                    });
+                    let restored_project = (pending.kind == ActionKind::Restore)
+                        .then(|| resp.task.summary.project_name.clone());
                     let saved_usable = resp
                         .task
                         .save_workflow
@@ -1229,9 +1684,30 @@ impl State {
                         pending.round_id.as_deref(),
                         pending.from_retry_input,
                     );
+                    let mut cleared_selected_archive = false;
                     if resp.revision >= self.last_revision {
                         self.last_revision = resp.revision;
                         self.apply_view(resp.task);
+                    }
+                    if let Some((tid, title)) = archived_undo_meta {
+                        self.pending_archive_undo = Some((tid.clone(), title));
+                        if self.selected_task_id.as_deref() == Some(tid.as_str()) {
+                            self.selected_task_id = None;
+                            self.detail = None;
+                            self.sessions.clear();
+                            self.selected_step_id = None;
+                            self.step_session = None;
+                            self.step_session_error = None;
+                            self.pending_step_session = None;
+                            self.detail_error = None;
+                            self.pin_step_id = None;
+                            self.pin_agent_id = None;
+                            cleared_selected_archive = true;
+                        }
+                    }
+                    if let Some(proj) = restored_project {
+                        self.archive_undo.dismiss_task_id(&pending.task_id);
+                        self.last_restored_project = Some(proj);
                     }
                     self.action_error = None;
                     self.confirm_action = None;
@@ -1247,13 +1723,22 @@ impl State {
                         ActionKind::Answer | ActionKind::TriggerInput => NoticeKind::Answered,
                         ActionKind::Retry => NoticeKind::Retried,
                         ActionKind::Cancel => NoticeKind::Cancelled,
+                        ActionKind::Delete => NoticeKind::Deleted,
                         ActionKind::Pin => NoticeKind::PinSaved,
                         ActionKind::Note => NoticeKind::NoteAdded,
                         ActionKind::Update => NoticeKind::Updated,
+                        ActionKind::Archive => NoticeKind::Archived,
+                        ActionKind::Restore => NoticeKind::Restored,
                         ActionKind::CompleteStep => NoticeKind::StepCompleted,
                         ActionKind::RetriggerStep => NoticeKind::StepRetriggered,
                         ActionKind::ClearAsking => NoticeKind::AskingCleared,
                         ActionKind::ReopenRound => NoticeKind::RoundReopened,
+                        ActionKind::RunLocal => NoticeKind::RunLocalStarted,
+                        ActionKind::ExtendSendBackLimit => NoticeKind::SendBackExtended,
+                        ActionKind::ExtendCircuitBreaker => NoticeKind::CircuitBreakerExtended,
+                        ActionKind::IgnorePlanLimits => NoticeKind::PlanLimitsIgnored,
+                        ActionKind::SetAutoPool => NoticeKind::AutoPoolUpdated,
+                        ActionKind::AllowSharedReview => NoticeKind::SharedReviewAllowed,
                         ActionKind::SaveWorkflow => {
                             if saved_usable {
                                 NoticeKind::WorkflowSavedApproved
@@ -1261,16 +1746,26 @@ impl State {
                                 NoticeKind::WorkflowSavedUnapproved
                             }
                         }
+                        ActionKind::PublishWorkflow => NoticeKind::WorkflowPublishAsked,
                     };
                     return ReceiveOutcome::Updated {
                         reload_detail: None,
-                        clear_inputs: !matches!(
-                            pending.kind,
-                            ActionKind::Pin
-                                | ActionKind::Update
-                                | ActionKind::ClearAsking
-                                | ActionKind::SaveWorkflow
-                        ),
+                        clear_inputs: cleared_selected_archive
+                            || !matches!(
+                                pending.kind,
+                                ActionKind::Pin
+                                    | ActionKind::Update
+                                    | ActionKind::Restore
+                                    | ActionKind::ClearAsking
+                                    | ActionKind::RunLocal
+                                    | ActionKind::ExtendSendBackLimit
+                                    | ActionKind::ExtendCircuitBreaker
+                                    | ActionKind::IgnorePlanLimits
+                                    | ActionKind::SetAutoPool
+                                    | ActionKind::AllowSharedReview
+                                    | ActionKind::SaveWorkflow
+                                    | ActionKind::PublishWorkflow
+                            ),
                         notice: Some(notice),
                     };
                 }
@@ -1433,8 +1928,8 @@ pub(super) fn step_mode_label(mode: StepMode, t: Theme) -> &'static str {
 pub(super) fn stuck_reason_text(reason: StuckReason, t: Theme) -> &'static str {
     match reason {
         StuckReason::SendBackLimit => t.tr(
-            "Send-back limit reached. Adjust the workflow or cancel the task; limits are not bypassed here.",
-            "已达到打回次数上限。请在工作流中调整或取消任务，此处不会绕过限额。",
+            "Send-back limit reached. Raise the limit to continue, or cancel the task.",
+            "已达到打回次数上限。可调高打回上限继续执行，或取消任务。",
         ),
         StuckReason::NoReport => t.tr(
             "The step session ended without submitting a report.",
@@ -1483,14 +1978,20 @@ pub(super) fn blocked_reason_text(need: &TaskNeed, t: Theme) -> String {
             if let Some(ts) = resets_at {
                 let at = format_timestamp(*ts, t.zh);
                 if t.zh {
-                    format!("{who} 达到套餐限额，预计 {at} 恢复（不绕过限额）。")
+                    format!(
+                        "{who} 达到套餐限额，预计 {at} 恢复。可等待恢复、忽略本次限额或切换步骤 Pin。"
+                    )
                 } else {
-                    format!("{who} reached its plan limit; resets around {at} (limits respected).")
+                    format!(
+                        "{who} reached its plan limit; resets around {at}. Wait, run anyway, or pin another agent."
+                    )
                 }
             } else if t.zh {
-                format!("{who} 达到套餐限额，等待恢复或切换其他步骤 Pin。")
+                format!("{who} 达到套餐限额，等待恢复、忽略本次限额或切换其他步骤 Pin。")
             } else {
-                format!("{who} reached its plan limit; wait for reset or pin another agent.")
+                format!(
+                    "{who} reached its plan limit; wait for reset, run anyway, or pin another agent."
+                )
             }
         }
         "unusable" => {
@@ -1545,6 +2046,45 @@ pub(super) fn blocked_reason_text(need: &TaskNeed, t: Theme) -> String {
             )
             .to_owned(),
     }
+}
+
+/// Groups workflow steps into sequential stages so parallel fan-out targets (`to.len() > 1`)
+/// render side-by-side in the same stage, ignoring backward (send-back) edges.
+pub(super) fn workflow_parallel_stages(steps: &[WorkflowStep]) -> Vec<Vec<usize>> {
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let idx_by_id: HashMap<&str, usize> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let mut depth = vec![0usize; steps.len()];
+    let mut has_forward_edge = false;
+    for (i, step) in steps.iter().enumerate() {
+        for outcome in &step.outcomes {
+            for target_id in &outcome.to {
+                if let Some(&j) = idx_by_id.get(target_id.as_str())
+                    && j > i
+                {
+                    has_forward_edge = true;
+                    depth[j] = depth[j].max(depth[i] + 1);
+                }
+            }
+        }
+    }
+    if !has_forward_edge {
+        return (0..steps.len()).map(|i| vec![i]).collect();
+    }
+    let max_depth = depth.iter().copied().max().unwrap_or(0);
+    let mut stages: Vec<Vec<usize>> = Vec::with_capacity(max_depth + 1);
+    for d in 0..=max_depth {
+        let group: Vec<usize> = (0..steps.len()).filter(|&i| depth[i] == d).collect();
+        if !group.is_empty() {
+            stages.push(group);
+        }
+    }
+    stages
 }
 
 pub(super) fn error_label(code: &str, t: Theme) -> &'static str {
@@ -1876,21 +2416,12 @@ mod tests {
     }
 
     #[test]
-    fn confirm_action_clears_when_round_changes_on_push() {
+    fn confirm_action_clears_when_task_status_changes_on_push() {
         let mut state = State {
             selected_task_id: Some("t1".into()),
             confirm_action: Some(ConfirmAction {
-                kind: ConfirmKind::ReopenRound,
+                kind: ConfirmKind::Cancel,
                 task_id: "t1".into(),
-                step_id: Some("plan".into()),
-                round_id: Some("r-old".into()),
-                round_n: Some(1),
-                outcome: None,
-                outcome_label: None,
-                text: None,
-                workflow_hash: None,
-                restarts_ended: false,
-                from_retry_input: false,
             }),
             ..Default::default()
         };
@@ -1898,7 +2429,7 @@ mod tests {
             0,
             0,
             0,
-            Ok(json!({ "event": "changed", "revision": 5, "task": sample_view("t1", "running") })),
+            Ok(json!({ "event": "changed", "revision": 5, "task": sample_view("t1", "done") })),
         );
         assert!(matches!(outcome, ReceiveOutcome::Updated { .. }));
         assert!(state.confirm_action.is_none());
@@ -1931,37 +2462,61 @@ mod tests {
     }
 
     #[test]
-    fn save_workflow_confirm_clears_on_hash_drift_or_saved() {
+    fn delete_and_recovery_actions_update_state_cleanly() {
         let mut state = State {
             selected_task_id: Some("t1".into()),
-            confirm_action: Some(ConfirmAction {
-                kind: ConfirmKind::SaveWorkflow,
+            tasks: vec![serde_json::from_value(sample_view("t1", "done")).unwrap()],
+            pending_action: Some(PendingAction {
+                id: 0,
+                token: 50,
                 task_id: "t1".into(),
                 step_id: None,
                 round_id: None,
-                round_n: None,
-                outcome: None,
-                outcome_label: None,
-                text: None,
-                workflow_hash: Some("a".repeat(64)),
-                restarts_ended: false,
                 from_retry_input: false,
+                kind: ActionKind::Delete,
             }),
             ..Default::default()
         };
-        let mut drifted = sample_view("t1", "done");
-        drifted["saveWorkflow"] = json!({
-            "eligible": true,
-            "workflowHash": "b".repeat(64)
-        });
-        let outcome = state.apply_response(
+        let deleted = state.apply_response(
             0,
+            50,
             0,
-            0,
-            Ok(json!({ "event": "changed", "revision": 8, "task": drifted })),
+            Ok(json!({ "action": "delete", "revision": 12, "taskId": "t1" })),
         );
-        assert!(matches!(outcome, ReceiveOutcome::Updated { .. }));
-        assert!(state.confirm_action.is_none());
+        assert_eq!(
+            deleted,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: true,
+                notice: Some(NoticeKind::Deleted),
+            }
+        );
+        assert!(state.tasks.is_empty());
+        assert!(state.selected_task_id.is_none());
+
+        state.pending_action = Some(PendingAction {
+            id: 0,
+            token: 51,
+            task_id: "t2".into(),
+            step_id: Some("plan".into()),
+            round_id: None,
+            from_retry_input: false,
+            kind: ActionKind::ExtendCircuitBreaker,
+        });
+        let extended = state.apply_response(
+            0,
+            51,
+            0,
+            Ok(json!({ "action": "extendCircuitBreaker", "revision": 13, "task": sample_view("t2", "running") })),
+        );
+        assert_eq!(
+            extended,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: false,
+                notice: Some(NoticeKind::CircuitBreakerExtended),
+            }
+        );
     }
 
     #[test]
@@ -2083,7 +2638,10 @@ mod tests {
                     branch: Some("main".into()),
                     pinned: id == "t-err",
                     archived,
+                    archived_at: archived.then_some(100),
                     unread: needs_you,
+                    manual_unread: false,
+                    from_session_id: None,
                     created_at: 100,
                     updated_at: 100,
                     steps: vec![
@@ -2137,15 +2695,6 @@ mod tests {
             confirm_action: Some(ConfirmAction {
                 kind: ConfirmKind::Cancel,
                 task_id: "t1".into(),
-                step_id: None,
-                round_id: None,
-                round_n: None,
-                outcome: None,
-                outcome_label: None,
-                text: None,
-                workflow_hash: None,
-                restarts_ended: false,
-                from_retry_input: false,
             }),
             ..Default::default()
         };
@@ -2410,5 +2959,97 @@ mod tests {
         );
         assert!(matches!(removed, ReceiveOutcome::Updated { .. }));
         assert!(state.sidebar_tasks().is_empty());
+    }
+
+    #[test]
+    fn running_workflows_for_sessions_matches_from_session_id_and_skips_archived_or_done() {
+        let mut state = State {
+            pending_list: Some(PendingList {
+                id: 0,
+                token: 1,
+                manual: false,
+            }),
+            ..State::default()
+        };
+        let res = state.apply_response(
+            0,
+            1,
+            0,
+            Ok(json!({
+                "action": "list",
+                "revision": 1,
+                "tasks": [
+                    {
+                        "id": "wf-bot-wait",
+                        "projectPath": "/work/app",
+                        "projectName": "app",
+                        "title": "Release gate",
+                        "workflowName": "Release",
+                        "status": "running",
+                        "stepTotal": 3,
+                        "stepDone": 1,
+                        "needsYou": true,
+                        "error": false,
+                        "running": true,
+                        "branch": "release/v2",
+                        "pinned": false,
+                        "archived": false,
+                        "unread": true,
+                        "fromSessionId": "sess-bot-main",
+                        "createdAt": 100,
+                        "updatedAt": 250,
+                        "steps": [
+                            { "id": "s1", "name": "Build", "state": "done", "rounds": 1 },
+                            { "id": "s2", "name": "Approve", "state": "needs_you", "rounds": 1 }
+                        ]
+                    },
+                    {
+                        "id": "wf-bot-done",
+                        "projectName": "app",
+                        "title": "Finished workflow",
+                        "workflowName": "Release",
+                        "status": "done",
+                        "stepTotal": 2,
+                        "stepDone": 2,
+                        "needsYou": false,
+                        "error": false,
+                        "running": false,
+                        "pinned": false,
+                        "archived": false,
+                        "unread": false,
+                        "fromSessionId": "sess-bot-main",
+                        "createdAt": 90,
+                        "updatedAt": 120
+                    },
+                    {
+                        "id": "wf-other-session",
+                        "projectName": "app",
+                        "title": "Unrelated workflow",
+                        "workflowName": "QA",
+                        "status": "running",
+                        "stepTotal": 2,
+                        "stepDone": 0,
+                        "needsYou": true,
+                        "error": false,
+                        "running": true,
+                        "pinned": false,
+                        "archived": false,
+                        "unread": false,
+                        "fromSessionId": "sess-user-other",
+                        "createdAt": 110,
+                        "updatedAt": 300
+                    }
+                ]
+            })),
+        );
+        assert!(matches!(res, ReceiveOutcome::Updated { .. }));
+        let bot_sessions = HashSet::from(["sess-bot-main"]);
+        let linked = state.running_workflows_for_sessions(&bot_sessions);
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].id, "wf-bot-wait");
+        assert_eq!(linked[0].active_step_name, Some("Approve"));
+        assert_eq!(linked[0].branch, Some("release/v2"));
+        assert!(linked[0].needs_you);
+        assert!(linked[0].running);
     }
 }

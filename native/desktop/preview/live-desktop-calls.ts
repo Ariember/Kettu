@@ -1,16 +1,19 @@
 // Internal AgentHost <-> live-service desktop call boundary for GPUI.
-// Never expose raw host errors, credentials, profile paths or out-of-domain
-// settings. Keep browser unavailable and enforce strict allowlists + exact-once
-// callId settlement across failures and disconnects.
+// Keep agent settings and theme calls inside the host. UI events use separate projections.
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
-import { BROWSER_UNAVAILABLE } from '@shared/browser'
+import { BROWSER_UNAVAILABLE, type BrowserCallAnswer } from '@shared/browser'
+import {
+  isFileAccessCopiedFile,
+  isFileAccessReopenItem,
+  type FileAccessStatus,
+} from '@shared/file-access'
 import type {
   HostToMain,
   SettingsCallAnswer,
   SettingsSnapshot,
   ThemeCallAnswer,
 } from '@shared/host-control'
-import type { MarketServer, MarketSkill } from '@shared/marketplace'
+import { validateSettingsPatch } from '../../../src/host-services/settings-schema'
 import { pluginItem } from '@shared/plugins'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import { BUILTIN_THEME_ID } from '@shared/themes'
@@ -28,6 +31,14 @@ import {
   trashLocalPaths,
   validateLocalActionPath,
 } from './live-file-actions'
+import type { DecisionRenderPngAnswer, DecisionRenderTarget } from './live-genui-render'
+import type { ExternalBrowserCallHandler } from './live-browser-external'
+import {
+  sanitizeFileAccessError,
+  type LiveFileAccessHandlers,
+  type PickAndCopyResult,
+} from './live-file-access'
+import { desktopFields as READABLE_FIELDS } from './live-settings-fields'
 import { PreviewError } from './protocol'
 
 export type DesktopCallHost = Pick<
@@ -56,6 +67,15 @@ export interface LiveDesktopCallsOptions {
   resolveSystemProxy?: (url: string) => Promise<string | null>
   trashPaths?: (paths: readonly string[], signal: AbortSignal) => Promise<string | null>
   revealPath?: (target: string, isDirectory: boolean, signal: AbortSignal) => Promise<boolean>
+  renderDecision?: (
+    callId: number,
+    target: DecisionRenderTarget,
+  ) => Promise<DecisionRenderPngAnswer | null>
+  browser?: ExternalBrowserCallHandler
+  fileAccess?: LiveFileAccessHandlers
+  fileAccessProbeTimeoutMs?: number
+  fileAccessCopyTimeoutMs?: number
+  fileAccessReopenTimeoutMs?: number
   trashTimeoutMs?: number
   revealTimeoutMs?: number
 }
@@ -65,138 +85,32 @@ const TERMINAL_UNAVAILABLE = 'Agent terminal tools are unavailable in this deskt
 const PLUGIN_REMOTE_UNAVAILABLE = 'Plugin remote data calls are unavailable in this desktop build.'
 const FILE_ACCESS_UNAVAILABLE =
   'Protected file access controls are unavailable in this desktop build.'
+const DEFAULT_FILE_ACCESS_PROBE_TIMEOUT_MS = 4_000
+const DEFAULT_FILE_ACCESS_COPY_TIMEOUT_MS = 10_000
+const DEFAULT_FILE_ACCESS_REOPEN_TIMEOUT_MS = 10_000
+const MAX_FILE_ACCESS_PATH_LENGTH = 4_096
+const MAX_FILE_ACCESS_SESSION_LENGTH = 128
 const MCP_INSTALL_UNAVAILABLE = 'MCP server import is unavailable in this desktop build.'
 const MAX_PROXY_URL_LENGTH = 2048
 const MAX_TRASH_ERROR_LENGTH = 240
 
 export interface LiveSettingsBridge {
-  themes?: { list(): Promise<ThemeCallAnswer> }
+  themes?: {
+    list(): Promise<ThemeCallAnswer>
+    answerCall?(call: unknown): Promise<ThemeCallAnswer>
+  }
   snapshot(): SettingsFile
   trustedSnapshot?(): SettingsFile
   readTrustedSnapshot?(): Promise<SettingsFile>
   handle(id: number, token: number, data: unknown): Promise<unknown>
+  applyAgentPatch?(patch: unknown): Promise<void>
   applyExternalPatch?(patch: unknown): Promise<unknown>
   applyPluginMarketplaceEdit?(edit: unknown): Promise<void>
+  applyHostMarketplaceEdit?(edit: unknown, copies: boolean): Promise<void>
+  addAgent?(harnessId: unknown, name: unknown, configDir: unknown): Promise<AgentId>
 }
 
-// Mirrors LiveSettings' owned sections so internal reads reflect the real GPUI
-// profile without ever projecting proxies, remote relays, MCP headers, binaries,
-// addedAgents configDir paths or other out-of-domain fields.
-const READABLE_FIELDS = {
-  general: [
-    'language',
-    'defaultAgent',
-    'sendKey',
-    'runningSend',
-    'restoreLastSession',
-    'confirmQuitWhileRunning',
-    'sessionTitles',
-    'promptSuggestions',
-    'lightModel',
-    'localizeUpstreamTitles',
-    'sessionTitleConstraints',
-    'thinkingTranslationModel',
-    'continueAfterLimit',
-    'autoSwitchAccountOnLimit',
-    'autoArchiveFinishedSessions',
-    'autoResumeAfterUpdate',
-    'strictPermissions',
-  ],
-  idleSessions: ['release', 'outOfView', 'inView', 'limit'],
-  startedSessions: ['working', 'reports', 'unarchived'],
-  appearance: [
-    'theme',
-    'textSize',
-    'codeSize',
-    'conversationWidth',
-    'codeBlockWrap',
-    'zoom',
-    'sidebarHover',
-    'sidebarAutoFollow',
-    'closeSidePanelWithLastTab',
-    'sidebarHidden',
-    'fonts',
-    'effortGlow',
-    'effortStyle',
-    'reduceMotion',
-  ],
-  thread: [
-    'restorePromptOnCancel',
-    'restoreAttachmentsOnCancel',
-    'guidedQuestions',
-    'autoExpandTools',
-    'autoCollapseAfterTurn',
-    'promptCacheExpiryNotice',
-    'confirmLinks',
-    'thoughtExpand',
-  ],
-  notifications: ['permission', 'turnEnded', 'error', 'sound', 'badge'],
-  shortcuts: ['overrides'],
-  git: ['backgroundFetch', 'newSessionWorkspace'],
-  terminal: ['fontSize', 'ctrlCopyPaste'],
-  usage: ['fromComputer', 'sidebar', 'limits', 'tokenUnit', 'indicators'],
-  cloud: ['enabled'],
-} as const satisfies { [K in keyof SettingsFile]?: readonly (keyof SettingsFile[K])[] }
-
-// Strict intersection of LiveSettings' editable domain and non-sensitive
-// catalog rows (`access: 'change'`). Excludes security-boundary rows (e.g.
-// general.strictPermissions), info/list-only rows (lightModel,
-// thinkingTranslationModel, shortcuts.overrides, usage.limits/indicators),
-// plugin/marketplace mutations, agents, proxies, remote, browser and paths.
-const CHANGEABLE_FIELDS = {
-  general: [
-    'language',
-    'defaultAgent',
-    'sendKey',
-    'runningSend',
-    'restoreLastSession',
-    'confirmQuitWhileRunning',
-    'sessionTitles',
-    'promptSuggestions',
-    'localizeUpstreamTitles',
-    'sessionTitleConstraints',
-    'continueAfterLimit',
-    'autoSwitchAccountOnLimit',
-    'autoArchiveFinishedSessions',
-    'autoResumeAfterUpdate',
-  ],
-  idleSessions: ['release', 'outOfView', 'inView', 'limit'],
-  startedSessions: ['working', 'reports', 'unarchived'],
-  appearance: [
-    'theme',
-    'textSize',
-    'codeSize',
-    'conversationWidth',
-    'codeBlockWrap',
-    'zoom',
-    'sidebarHover',
-    'sidebarAutoFollow',
-    'closeSidePanelWithLastTab',
-    'sidebarHidden',
-    'fonts',
-    'effortGlow',
-    'effortStyle',
-    'reduceMotion',
-  ],
-  thread: [
-    'restorePromptOnCancel',
-    'restoreAttachmentsOnCancel',
-    'guidedQuestions',
-    'autoExpandTools',
-    'autoCollapseAfterTurn',
-    'promptCacheExpiryNotice',
-    'confirmLinks',
-    'thoughtExpand',
-  ],
-  notifications: ['permission', 'turnEnded', 'error', 'sound', 'badge'],
-  git: ['backgroundFetch', 'newSessionWorkspace'],
-  terminal: ['fontSize', 'ctrlCopyPaste'],
-  usage: ['fromComputer', 'sidebar', 'tokenUnit'],
-  cloud: ['enabled'],
-} as const satisfies { [K in keyof SettingsFile]?: readonly (keyof SettingsFile[K])[] }
-
 type ReadableSection = keyof typeof READABLE_FIELDS
-type ChangeableSection = keyof typeof CHANGEABLE_FIELDS
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
@@ -204,8 +118,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
-function safeSettingsSnapshot(raw: SettingsFile): SettingsSnapshot {
+function safeSettingsSnapshot(raw: SettingsFile, trusted: boolean): SettingsSnapshot {
   if (!isPlainObject(raw)) throw new Error('invalid_snapshot')
+  if (trusted) return { file: structuredClone(raw), desktop: true, facts: {} }
   const file = structuredClone(DEFAULT_SETTINGS)
   for (const section of Object.keys(READABLE_FIELDS) as ReadableSection[]) {
     const source: unknown = raw[section]
@@ -240,83 +155,54 @@ function safeSettingsSnapshot(raw: SettingsFile): SettingsSnapshot {
     }
     file.startModes = modes
   }
-  // Project only plugin-owned marketplace items for trusted internal AgentHost
-  // PluginsService reads; never project user/registry/manual/local entries.
-  if (isPlainObject(raw.marketplace)) {
-    const rawSkills: unknown = raw.marketplace.skills
-    const rawMcp: unknown = raw.marketplace.mcp
-    file.marketplace = {
-      skills: Array.isArray(rawSkills)
-        ? rawSkills
-            .filter(
-              (item): item is MarketSkill =>
-                isPlainObject(item) &&
-                item.source === 'plugin' &&
-                typeof item.id === 'string' &&
-                pluginItem(item.id) !== null,
-            )
-            .map((item) => structuredClone(item))
-        : [],
-      mcp: Array.isArray(rawMcp)
-        ? rawMcp
-            .filter(
-              (item): item is MarketServer =>
-                isPlainObject(item) &&
-                item.source === 'plugin' &&
-                typeof item.id === 'string' &&
-                pluginItem(item.id) !== null,
-            )
-            .map((item) => structuredClone(item))
-        : [],
-    }
-  }
   return { file, desktop: true, facts: {} }
 }
 
-type SanitizedPatchResult =
-  | { ok: true; patch: Record<string, Record<string, unknown>> }
-  | { ok: false; error: 'invalid_settings_patch' | 'settings_change_unsupported' }
-
-function sanitizeSettingsCallPatch(patch: unknown): SanitizedPatchResult {
-  if (!isPlainObject(patch)) return { ok: false, error: 'invalid_settings_patch' }
-  const sections = Object.keys(patch)
-  if (sections.length === 0) return { ok: false, error: 'invalid_settings_patch' }
-
-  const sanitized: Record<string, Record<string, unknown>> = {}
-  for (const section of sections) {
-    if (!Object.hasOwn(CHANGEABLE_FIELDS, section)) {
+// The settings catalog can update host preferences missing from the GPUI payload.
+// Use the owner's validated schema for values, including host-specific lists.
+function checkAgentPatch(
+  raw: unknown,
+): { ok: true; patch: Record<string, unknown> } | { ok: false; error: string } {
+  if (!isPlainObject(raw) || !Object.keys(raw).length)
+    return { ok: false, error: 'invalid_settings_patch' }
+  for (const [key, value] of Object.entries(raw)) {
+    if (
+      !Object.hasOwn(READABLE_FIELDS, key) &&
+      ![
+        'agents',
+        'agentOrder',
+        'disabledAgents',
+        'startModes',
+        'agentProxies',
+        'proxy',
+        'mcp',
+        'remote',
+        'computerUse',
+      ].includes(key)
+    ) {
       return { ok: false, error: 'settings_change_unsupported' }
     }
-    const rawGroup = patch[section]
-    if (!isPlainObject(rawGroup)) return { ok: false, error: 'invalid_settings_patch' }
-    const keys = Object.keys(rawGroup)
-    if (keys.length === 0) return { ok: false, error: 'invalid_settings_patch' }
-
-    const allowed: readonly string[] = CHANGEABLE_FIELDS[section as ChangeableSection]
-    const cleanGroup: Record<string, unknown> = {}
-    for (const key of keys) {
-      if (!allowed.includes(key)) {
-        return { ok: false, error: 'settings_change_unsupported' }
-      }
-      const value = rawGroup[key]
-      if (value === undefined) return { ok: false, error: 'invalid_settings_patch' }
-      if (
-        section === 'general' &&
-        key === 'defaultAgent' &&
-        value !== null &&
-        (!isAgentId(value) || harnessOf(value) === 'fake-agent')
-      ) {
-        return { ok: false, error: 'settings_change_unsupported' }
-      }
-      try {
-        cleanGroup[key] = structuredClone(value)
-      } catch {
-        return { ok: false, error: 'invalid_settings_patch' }
-      }
-    }
-    sanitized[section] = cleanGroup
+    if (
+      isPlainObject(value) &&
+      !Object.keys(value).length &&
+      !['startModes', 'agentProxies', 'agents'].includes(key)
+    )
+      return { ok: false, error: 'invalid_settings_patch' }
+    if (
+      key === 'general' &&
+      isPlainObject(value) &&
+      value.defaultAgent != null &&
+      (!isAgentId(value.defaultAgent) || harnessOf(value.defaultAgent) === 'fake-agent')
+    )
+      return { ok: false, error: 'settings_change_unsupported' }
   }
-  return { ok: true, patch: sanitized }
+  try {
+    const patch = structuredClone(raw)
+    validateSettingsPatch(patch)
+    return { ok: true, patch }
+  } catch {
+    return { ok: false, error: 'invalid_settings_patch' }
+  }
 }
 
 type SanitizedPluginEditResult =
@@ -605,6 +491,15 @@ export class LiveDesktopCalls {
     isDirectory: boolean,
     signal: AbortSignal,
   ) => Promise<boolean>
+  private readonly renderDecision?: (
+    callId: number,
+    target: DecisionRenderTarget,
+  ) => Promise<DecisionRenderPngAnswer | null>
+  private readonly browser?: ExternalBrowserCallHandler
+  private readonly fileAccess?: LiveFileAccessHandlers
+  private readonly fileAccessProbeTimeoutMs: number
+  private readonly fileAccessCopyTimeoutMs: number
+  private readonly fileAccessReopenTimeoutMs: number
   private readonly trashTimeoutMs: number
   private readonly revealTimeoutMs: number
   private seq = 0
@@ -616,6 +511,18 @@ export class LiveDesktopCalls {
     this.resolveSystemProxy = options.resolveSystemProxy ?? ((url) => readOsSystemProxy(url))
     this.trashTimeoutMs = normalizeTimeoutMs(options.trashTimeoutMs, DEFAULT_TRASH_TIMEOUT_MS)
     this.revealTimeoutMs = normalizeTimeoutMs(options.revealTimeoutMs, DEFAULT_REVEAL_TIMEOUT_MS)
+    this.fileAccessProbeTimeoutMs = normalizeTimeoutMs(
+      options.fileAccessProbeTimeoutMs,
+      DEFAULT_FILE_ACCESS_PROBE_TIMEOUT_MS,
+    )
+    this.fileAccessCopyTimeoutMs = normalizeTimeoutMs(
+      options.fileAccessCopyTimeoutMs,
+      DEFAULT_FILE_ACCESS_COPY_TIMEOUT_MS,
+    )
+    this.fileAccessReopenTimeoutMs = normalizeTimeoutMs(
+      options.fileAccessReopenTimeoutMs,
+      DEFAULT_FILE_ACCESS_REOPEN_TIMEOUT_MS,
+    )
     this.trashPaths =
       options.trashPaths ??
       ((paths, signal) => trashLocalPaths(paths, { signal, timeoutMs: this.trashTimeoutMs }))
@@ -623,9 +530,64 @@ export class LiveDesktopCalls {
       options.revealPath ??
       ((target, isDirectory, signal) =>
         revealLocalPath(target, isDirectory, { signal, timeoutMs: this.revealTimeoutMs }))
+    this.renderDecision = options.renderDecision
+    this.browser = options.browser
+    this.fileAccess = options.fileAccess
   }
 
   handle(host: DesktopCallHost, message: HostToMain): void {
+    if (message.type === 'host:decision-render' && this.renderDecision) {
+      if (!Number.isSafeInteger(message.callId)) return
+      this.handleDecisionRender(host, message.callId, message.target)
+      return
+    }
+    if (this.browser) {
+      switch (message.type) {
+        case 'host:browser-call':
+          if (!Number.isSafeInteger(message.callId)) return
+          this.handleBrowserCall(host, message)
+          return
+        case 'host:browser-origin-decide':
+          this.browser.handleOriginDecide(message)
+          return
+        case 'host:browser-turn-ended':
+          this.browser.handleTurnEnded(message.sessionId)
+          return
+        case 'host:browser-ask-answer':
+          this.browser.handleAskAnswer(message.sessionId, message.outcome)
+          return
+      }
+    }
+    if (this.fileAccess) {
+      switch (message.type) {
+        case 'host:file-access-probe':
+          if (!Number.isSafeInteger(message.callId)) return
+          this.handleFileAccessProbe(host, message.callId)
+          return
+        case 'host:file-access-pick-copy':
+          if (!Number.isSafeInteger(message.callId)) return
+          this.handleFileAccessPickCopy(
+            host,
+            message.callId,
+            message.sessionId,
+            message.defaultPath,
+          )
+          return
+        case 'host:file-access-copy-protected':
+          if (!Number.isSafeInteger(message.callId)) return
+          this.handleFileAccessCopyProtected(
+            host,
+            message.callId,
+            message.sourcePath,
+            message.destDir,
+          )
+          return
+        case 'host:file-access-reopen':
+          if (!Number.isSafeInteger(message.callId)) return
+          this.handleFileAccessReopen(host, message.callId, message)
+          return
+      }
+    }
     if (answerUnsupportedDesktopCall(host, message)) return
     switch (message.type) {
       case 'host:settings-call':
@@ -734,6 +696,382 @@ export class LiveDesktopCalls {
     }
     this.pending.set(key, () => settle(false))
     return settle
+  }
+
+  private createBrowserSettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (answer: BrowserCallAnswer) => void {
+    const key = `browser:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (answer: BrowserCallAnswer): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => {
+        if ('error' in answer) host.browserResult(callId, undefined, answer.error)
+        else host.browserResult(callId, answer.result, undefined)
+      })
+    }
+    this.pending.set(key, () =>
+      settle({ error: { code: 'unavailable', message: BROWSER_UNAVAILABLE } }),
+    )
+    return settle
+  }
+
+  private handleBrowserCall(
+    host: DesktopCallHost,
+    message: Extract<HostToMain, { type: 'host:browser-call' }>,
+  ): void {
+    const settle = this.createBrowserSettler(host, message.callId)
+    const browser = this.browser
+    if (this.closed || !browser || this.shutdown.signal.aborted) {
+      settle({ error: { code: 'unavailable', message: BROWSER_UNAVAILABLE } })
+      return
+    }
+    const task = Promise.resolve()
+      .then(() => browser.handleCall(message))
+      .then(
+        (answer) => {
+          if (this.closed) {
+            settle({ error: { code: 'unavailable', message: BROWSER_UNAVAILABLE } })
+            return
+          }
+          settle(answer)
+        },
+        (error) => {
+          settle({
+            error: {
+              code: 'unavailable',
+              message:
+                error instanceof Error && error.message.trim()
+                  ? error.message
+                  : BROWSER_UNAVAILABLE,
+            },
+          })
+        },
+      )
+      .finally(() => {
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
+  }
+
+  private createDecisionRenderSettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (answer: DecisionRenderPngAnswer | null) => void {
+    const key = `decision-render:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (answer: DecisionRenderPngAnswer | null): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => {
+        if (answer) {
+          host.decisionRenderResult?.(callId, answer.pngBase64, answer.width, answer.height)
+        } else {
+          host.decisionRenderResult?.(callId, null)
+        }
+      })
+    }
+    this.pending.set(key, () => settle(null))
+    return settle
+  }
+
+  private createFileAccessProbeSettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (status: FileAccessStatus) => void {
+    const key = `file-access-probe:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (status: FileAccessStatus): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => host.fileAccessProbeResult?.(callId, status))
+    }
+    this.pending.set(key, () => settle('unknown'))
+    return settle
+  }
+
+  private createFileAccessPickCopySettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (res: PickAndCopyResult) => void {
+    const key = `file-access-pick:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (res: PickAndCopyResult): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => host.fileAccessPickCopyResult?.(callId, res))
+    }
+    this.pending.set(key, () => settle({ error: FILE_ACCESS_UNAVAILABLE }))
+    return settle
+  }
+
+  private createFileAccessCopyProtectedSettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (copiedPath: string | null, error?: string) => void {
+    const key = `file-access-copy:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (copiedPath: string | null, error?: string): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => host.fileAccessCopyProtectedResult?.(callId, copiedPath, error))
+    }
+    this.pending.set(key, () => settle(null, FILE_ACCESS_UNAVAILABLE))
+    return settle
+  }
+
+  private createFileAccessReopenSettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (ok: boolean, error?: string) => void {
+    const key = `file-access-reopen:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (ok: boolean, error?: string): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => host.fileAccessReopenResult?.(callId, ok, error))
+    }
+    this.pending.set(key, () => settle(false, FILE_ACCESS_UNAVAILABLE))
+    return settle
+  }
+
+  private handleFileAccessProbe(host: DesktopCallHost, callId: number): void {
+    const settle = this.createFileAccessProbeSettler(host, callId)
+    const fileAccess = this.fileAccess
+    if (this.closed || !fileAccess || this.shutdown.signal.aborted) {
+      settle('unknown')
+      return
+    }
+    const timer = setTimeout(() => {
+      settle('unknown')
+    }, this.fileAccessProbeTimeoutMs)
+    timer.unref?.()
+    const task = Promise.resolve()
+      .then(() => fileAccess.probe())
+      .then(
+        (status) => {
+          if (this.closed) return settle('unknown')
+          settle(status === 'granted' || status === 'denied' ? status : 'unknown')
+        },
+        () => settle('unknown'),
+      )
+      .finally(() => {
+        clearTimeout(timer)
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
+  }
+
+  private handleFileAccessPickCopy(
+    host: DesktopCallHost,
+    callId: number,
+    rawSessionId: unknown,
+    rawDefaultPath: unknown,
+  ): void {
+    const settle = this.createFileAccessPickCopySettler(host, callId)
+    const fileAccess = this.fileAccess
+    if (this.closed || !fileAccess || this.shutdown.signal.aborted) {
+      settle({ error: FILE_ACCESS_UNAVAILABLE })
+      return
+    }
+    if (
+      typeof rawSessionId !== 'string' ||
+      rawSessionId.length === 0 ||
+      rawSessionId.length > MAX_FILE_ACCESS_SESSION_LENGTH ||
+      hasControlChar(rawSessionId) ||
+      typeof rawDefaultPath !== 'string' ||
+      rawDefaultPath.length > MAX_FILE_ACCESS_PATH_LENGTH ||
+      hasControlChar(rawDefaultPath)
+    ) {
+      settle({ error: 'Invalid file access pick request.' })
+      return
+    }
+    const controller = new AbortController()
+    const onShutdown = (): void => controller.abort()
+    this.shutdown.signal.addEventListener('abort', onShutdown, { once: true })
+    const task = Promise.resolve()
+      .then(() =>
+        fileAccess.pickAndCopy({
+          sessionId: rawSessionId,
+          defaultPath: rawDefaultPath,
+          signal: controller.signal,
+        }),
+      )
+      .then(
+        (res) => {
+          if (this.closed) return settle({ error: FILE_ACCESS_UNAVAILABLE })
+          if (res && isFileAccessCopiedFile(res.copied)) {
+            return settle({ copied: res.copied })
+          }
+          if (res?.cancelled === true) {
+            return settle({ cancelled: true })
+          }
+          settle({
+            error: sanitizeFileAccessError(res?.error, FILE_ACCESS_UNAVAILABLE),
+          })
+        },
+        (error) => {
+          if (this.closed) return settle({ error: FILE_ACCESS_UNAVAILABLE })
+          settle({ error: sanitizeFileAccessError(error, FILE_ACCESS_UNAVAILABLE) })
+        },
+      )
+      .finally(() => {
+        this.shutdown.signal.removeEventListener('abort', onShutdown)
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
+  }
+
+  private handleFileAccessCopyProtected(
+    host: DesktopCallHost,
+    callId: number,
+    rawSourcePath: unknown,
+    rawDestDir: unknown,
+  ): void {
+    const settle = this.createFileAccessCopyProtectedSettler(host, callId)
+    const fileAccess = this.fileAccess
+    if (this.closed || !fileAccess || this.shutdown.signal.aborted) {
+      settle(null, FILE_ACCESS_UNAVAILABLE)
+      return
+    }
+    if (
+      typeof rawSourcePath !== 'string' ||
+      rawSourcePath.length === 0 ||
+      rawSourcePath.length > MAX_FILE_ACCESS_PATH_LENGTH ||
+      hasControlChar(rawSourcePath) ||
+      typeof rawDestDir !== 'string' ||
+      rawDestDir.length === 0 ||
+      rawDestDir.length > MAX_FILE_ACCESS_PATH_LENGTH ||
+      hasControlChar(rawDestDir)
+    ) {
+      settle(null, 'Invalid protected attachment copy request.')
+      return
+    }
+    const timer = setTimeout(() => {
+      settle(null, 'Timed out copying protected file.')
+    }, this.fileAccessCopyTimeoutMs)
+    timer.unref?.()
+    const task = Promise.resolve()
+      .then(() =>
+        fileAccess.copyProtected({
+          sourcePath: rawSourcePath,
+          destDir: rawDestDir,
+        }),
+      )
+      .then(
+        (res) => {
+          if (this.closed) return settle(null, FILE_ACCESS_UNAVAILABLE)
+          if (
+            typeof res?.copiedPath === 'string' &&
+            res.copiedPath.length > 0 &&
+            res.copiedPath.length <= MAX_FILE_ACCESS_PATH_LENGTH &&
+            !hasControlChar(res.copiedPath)
+          ) {
+            return settle(res.copiedPath)
+          }
+          settle(null, sanitizeFileAccessError(res?.error, 'Could not copy protected file.'))
+        },
+        (error) => {
+          if (this.closed) return settle(null, FILE_ACCESS_UNAVAILABLE)
+          settle(null, sanitizeFileAccessError(error, 'Could not copy protected file.'))
+        },
+      )
+      .finally(() => {
+        clearTimeout(timer)
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
+  }
+
+  private handleFileAccessReopen(
+    host: DesktopCallHost,
+    callId: number,
+    message: Extract<HostToMain, { type: 'host:file-access-reopen' }>,
+  ): void {
+    const settle = this.createFileAccessReopenSettler(host, callId)
+    const fileAccess = this.fileAccess
+    if (this.closed || !fileAccess || this.shutdown.signal.aborted) {
+      settle(false, FILE_ACCESS_UNAVAILABLE)
+      return
+    }
+    const item = {
+      sessionId: message.sessionId,
+      entryId: message.entryId,
+      paths: message.paths,
+      access: message.access,
+      source: message.source,
+    }
+    if (!isFileAccessReopenItem(item)) {
+      settle(false, 'Invalid reopen request.')
+      return
+    }
+    const timer = setTimeout(() => {
+      settle(false, 'Timed out waiting to reopen Kettu.')
+    }, this.fileAccessReopenTimeoutMs)
+    timer.unref?.()
+    const task = Promise.resolve()
+      .then(() => fileAccess.reopen(item))
+      .then(
+        (res) => {
+          if (this.closed) return settle(false, FILE_ACCESS_UNAVAILABLE)
+          if (res?.ok === true) return settle(true)
+          settle(false, sanitizeFileAccessError(res?.error, 'Could not reopen Kettu.'))
+        },
+        (error) => {
+          if (this.closed) return settle(false, FILE_ACCESS_UNAVAILABLE)
+          settle(false, sanitizeFileAccessError(error, 'Could not reopen Kettu.'))
+        },
+      )
+      .finally(() => {
+        clearTimeout(timer)
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
+  }
+
+  private handleDecisionRender(
+    host: DesktopCallHost,
+    callId: number,
+    target: DecisionRenderTarget,
+  ): void {
+    const settle = this.createDecisionRenderSettler(host, callId)
+    const render = this.renderDecision
+    if (this.closed || !render || this.shutdown.signal.aborted) {
+      settle(null)
+      return
+    }
+    const task = new Promise<DecisionRenderPngAnswer | null>((resolve) => {
+      let done = false
+      const onAbort = (): void => finish(null)
+      const finish = (answer: DecisionRenderPngAnswer | null): void => {
+        if (done) return
+        done = true
+        this.shutdown.signal.removeEventListener('abort', onAbort)
+        resolve(answer)
+      }
+      this.shutdown.signal.addEventListener('abort', onAbort, { once: true })
+      Promise.resolve()
+        .then(() => render(callId, target))
+        .then(
+          (answer) => finish(this.closed ? null : (answer ?? null)),
+          () => finish(null),
+        )
+    })
+      .then((answer) => {
+        settle(answer)
+      })
+      .finally(() => {
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
   }
 
   private handleTrashCall(host: DesktopCallHost, callId: number, rawPaths: unknown): void {
@@ -903,7 +1241,10 @@ export class LiveDesktopCalls {
       : this.settings.trustedSnapshot
         ? this.settings.trustedSnapshot()
         : this.settings.snapshot()
-    return safeSettingsSnapshot(raw)
+    return safeSettingsSnapshot(
+      raw,
+      !!(this.settings.readTrustedSnapshot || this.settings.trustedSnapshot),
+    )
   }
 
   private handleSettingsCall(host: DesktopCallHost, callId: number, call: unknown): void {
@@ -935,6 +1276,31 @@ export class LiveDesktopCalls {
           settle({ result: snapshot })
         } catch {
           settle({ error: 'settings_unavailable' })
+        }
+      })
+      return
+    }
+    if (call.kind === 'addAgent') {
+      const { harnessId, name, configDir } = call
+      if (
+        Object.keys(call).length !== 4 ||
+        typeof harnessId !== 'string' ||
+        typeof name !== 'string' ||
+        typeof configDir !== 'string'
+      ) {
+        settle({ error: 'invalid_settings_call' })
+        return
+      }
+      const add = this.settings.addAgent?.bind(this.settings)
+      if (!add) return settle({ error: 'settings_unavailable' })
+      this.enqueue(async () => {
+        if (this.closed) return settle({ error: 'settings_unavailable' })
+        try {
+          const addedAgentId = await add(harnessId, name, configDir)
+          const result = await this.readTrustedSnapshot()
+          settle(this.closed ? { error: 'settings_unavailable' } : { result, addedAgentId })
+        } catch (error) {
+          settle({ error: mapSettingsError(error) })
         }
       })
       return
@@ -983,11 +1349,57 @@ export class LiveDesktopCalls {
         })
         return
       }
+      if (isPlainObject(call.patch) && Object.hasOwn(call.patch, 'marketplace')) {
+        if (
+          Object.keys(call).some((key) => !['kind', 'patch', 'copies'].includes(key)) ||
+          (call.copies !== undefined && call.copies !== true) ||
+          Object.keys(call.patch).length !== 1 ||
+          !isPlainObject(call.patch.marketplace)
+        ) {
+          settle({ error: 'invalid_settings_call' })
+          return
+        }
+        const apply = this.settings.applyHostMarketplaceEdit?.bind(this.settings)
+        const copies = call.copies === true
+        const market = call.patch.marketplace
+        const keys = Object.keys(market)
+        if (
+          !apply ||
+          keys.length === 0 ||
+          keys.some(
+            (key) =>
+              key !== 'skillsEdit' &&
+              (copies || (key !== 'mcpEdit' && key !== 'disabledBuiltinSkills')),
+          )
+        ) {
+          settle({ error: 'settings_change_unsupported' })
+          return
+        }
+        let edit: unknown
+        try {
+          edit = structuredClone(market)
+          validateSettingsPatch({ marketplace: edit })
+        } catch {
+          settle({ error: 'invalid_settings_patch' })
+          return
+        }
+        this.enqueue(async () => {
+          if (this.closed) return settle({ error: 'settings_unavailable' })
+          try {
+            await apply(edit, copies)
+            const snapshot = await this.readTrustedSnapshot()
+            settle(this.closed ? { error: 'settings_unavailable' } : { result: snapshot })
+          } catch (error) {
+            settle({ error: mapSettingsError(error) })
+          }
+        })
+        return
+      }
       if (Object.keys(call).length !== 2 || !Object.hasOwn(call, 'patch')) {
         settle({ error: 'invalid_settings_call' })
         return
       }
-      const checked = sanitizeSettingsCallPatch(call.patch)
+      const checked = checkAgentPatch(call.patch)
       if (!checked.ok) {
         settle({ error: checked.error })
         return
@@ -999,7 +1411,9 @@ export class LiveDesktopCalls {
           return
         }
         try {
-          if (this.settings.applyExternalPatch) {
+          if (this.settings.applyAgentPatch) {
+            await this.settings.applyAgentPatch(patch)
+          } else if (this.settings.applyExternalPatch) {
             await this.settings.applyExternalPatch(patch)
           } else {
             await this.settings.handle(0, 1, { action: 'patch', patch })
@@ -1029,8 +1443,14 @@ export class LiveDesktopCalls {
       settle({ error: 'themes_unavailable' })
       return
     }
-    // A host can list installed themes without receiving local file paths.
-    // Choosing, installing and removing still require a native user action.
+    if (this.settings.themes?.answerCall) {
+      const task = this.settings.themes
+        .answerCall(call)
+        .then(settle, () => settle({ error: 'themes_unavailable' }))
+      this.inFlight.add(task)
+      void task.finally(() => this.inFlight.delete(task))
+      return
+    }
     if (isPlainObject(call) && call.kind === 'list' && Object.keys(call).length === 1) {
       if (this.settings.themes) {
         const task = this.settings.themes

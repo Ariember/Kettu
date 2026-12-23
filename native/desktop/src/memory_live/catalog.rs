@@ -226,6 +226,9 @@ impl State {
         self.confirm_remove = None;
         self.detail_pending = None;
         self.mutation_pending = None;
+        self.backend_status_pending.clear();
+        self.backend_status_error = None;
+        self.undo_pending = None;
         self.catalog.pending = None;
         self.catalog.scan_pending = None;
         self.catalog.close_import();
@@ -573,7 +576,7 @@ impl Workbench {
         }
         self.submit_memory_change(
             Change::Bot(enabled),
-            json!({"action":"setBotEnabled","enabled":enabled,"confirmed":true}),
+            json!({"action":"setBotEnabled","enabled":enabled}),
             cx,
         );
     }
@@ -599,7 +602,7 @@ impl Workbench {
                 reset: reset.then_some(layer),
             },
             json!({"action":"configureProvider","layer":layer,"backend":backend,
-                "reset":reset,"previous":overview.routing.providers,"confirmed":true}),
+                "reset":reset,"previous":overview.routing.providers}),
             cx,
         );
     }

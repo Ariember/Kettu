@@ -236,7 +236,8 @@
       "emptyText": "Commits on this branch show up here.",
       "toPull": "To pull",
       "notPushed": "Not pushed",
-      "pushed": "Pushed"
+      "pushed": "Pushed",
+      "recentLimit": "Latest {{count}} shown"
     },
     "pr": {
       "notGitHub": "This repository’s remote isn’t on a supported GitHub or GitLab host, so there is no pull or merge request page.",
@@ -278,6 +279,7 @@
   "prPart": {
     "installGh": "Install the <cli>GitHub CLI</cli> to see and create pull requests.",
     "signInGh": "Sign in to the GitHub CLI to see pull requests:",
+    "invalidToken": "The GitHub CLI has an account that works, but uses the invalid token in the {{variable}} environment variable instead. Remove {{variable}} from your system’s environment variables or your shell’s startup file, then choose Reload environment in Settings › Harnesses.",
     "copyCommand": "Copy command",
     "create": "Create pull request…",
     "blocked": {
@@ -409,6 +411,13 @@
       "draft": "Open as a draft",
       "action": "Create pull request",
       "notOnGitHub": "The branch isn’t on GitHub yet.",
+      "failure": {
+        "unknown": "Couldn’t create the pull request.",
+        "openPr": "Open pull request #{{number}}",
+        "openLink": "Open {{host}}",
+        "showOutput": "Show full output",
+        "hideOutput": "Hide full output"
+      },
       "pushesFirst": "Pushes first",
       "sameBranchNotice": "Base and head branches are both {{branch}}, so a pull request can’t be created. Choose a different base branch or switch to a feature branch first.",
       "sameBranchTitlePlaceholder": "Base and head branches are identical",
@@ -512,6 +521,9 @@
     "recent": "Recent",
     "default": "default",
     "inWorktree": "in a worktree",
+    "back": "Back",
+    "openWorktreeSession": "Open its session",
+    "newSessionInWorktree": "New session there",
     "newBranch": "New branch from here…",
     "create": "Create {{name}} from here",
     "checkedOutIn": "{{branch}} is checked out in {{folder}}"
@@ -551,6 +563,7 @@
     "stashedAndPulled": "Stashed changes and pulled",
     "pushRejected": "Push rejected · new commits on {{remote}}",
     "prCreated": "Pull request #{{number}} created",
+    "prExists": "This branch already has pull request #{{number}}",
     "createPr": "Create PR",
     "openPr": "Open",
     "pullAndRetry": "Pull and retry",
@@ -589,6 +602,8 @@
       "closed": "Closed",
       "open": "Open",
       "ready": "Ready",
+      "queue": "By queue",
+      "queued": "Queued",
       "ago": "{{when}}"
     }
   },
@@ -660,7 +675,8 @@
       }
     },
     "fixChecks": {
-      "title_one": "The {{name}} check failed",
+      "titleSingle": "The {{name}} check failed",
+      "title_one": "{{count}} check failed",
       "title_other": "{{count}} checks failed",
       "note": "Pull request #{{number}} can't merge until they pass.",
       "noteMr": "Merge request !{{number}} can't merge until they pass."
@@ -677,6 +693,10 @@
       "conflicts": {
         "title": "Conflicts with {{base}}",
         "note": "They need resolving before it can merge."
+      },
+      "failing": {
+        "title": "Checks failed",
+        "note": "It can merge once they pass."
       },
       "checks": {
         "title": "Waiting for checks",
@@ -733,16 +753,57 @@
       "push_one": "Push {{count}} commit",
       "push_other": "Push {{count}} commits",
       "publishBranch": "Publish branch",
-      "mergeOnGitHub": "Merge on GitHub",
-      "mergeOnGitLab": "Open on GitLab",
-      "openPr": "Open pull request",
-      "openMr": "Open merge request",
       "viewPr": "View pull request",
       "viewMr": "View merge request",
       "switchTo": "Switch to {{base}}"
     },
     "reason": {
       "pushFirst": "Push the branch first"
+    }
+  },
+  "merge": {
+    "action": "Merge",
+    "way": "Merge method: {{method}}",
+    "choose": "Merge method",
+    "method": {
+      "squash": "Squash and merge",
+      "merge": "Create a merge commit",
+      "rebase": "Rebase and merge",
+      "fastForward": "Fast-forward merge"
+    },
+    "methodNote": {
+      "squash": "All commits become one",
+      "merge": "Keeps every commit",
+      "rebase": "Adds each commit on top",
+      "fastForward": "Moves the branch forward"
+    },
+    "confirm": {
+      "title": "Merge {{number}} into {{base}}?",
+      "description": "{{method}}, with the changes up to commit {{oid}}."
+    },
+    "done": "Merged {{number}} into {{base}}",
+    "failed": "Couldn't merge {{number}}: {{reason}}",
+    "queueTitle": {
+      "queue": "Merges through a queue",
+      "queued": "Waiting its turn to merge"
+    },
+    "blocker": {
+      "notOpen": "It is no longer open.",
+      "draft": "It is still a draft.",
+      "conflicts": "It has conflicts to resolve first.",
+      "checksFailed": "A check failed.",
+      "checksPending": "Checks are still running.",
+      "checksUnknown": "The state of its checks isn't known.",
+      "changesRequested": "A reviewer asked for changes.",
+      "reviewRequired": "It still needs an approval.",
+      "discussions": "Some discussions are not resolved.",
+      "behind": "The branch is behind its target branch and needs updating.",
+      "permission": "Your account isn't allowed to merge in this repository.",
+      "queued": "It is already in the merge queue.",
+      "queue": "This repository merges through a queue. Add it to the queue on the web page.",
+      "methods": "The repository's rules leave no way to merge it here.",
+      "blocked": "A protection rule of the repository isn't met yet.",
+      "unknown": "The platform is still checking whether it can merge."
     }
   },
   "tree": {

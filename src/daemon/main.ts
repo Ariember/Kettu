@@ -56,7 +56,7 @@ import {
 } from './host-cli'
 import { NO_SYSTEM_ENCRYPTION, prepareDataFolder, privateFolder } from './key'
 import { followLogs, parseTime, readLogs, type LogFilter } from './logs'
-import { pairDevice } from './pair'
+import { forwardHost, pairDevice, sshTarget } from './pair'
 import { downloadVerifiedPackage, RESUME_CACHE_DIR_NAME } from './package-download'
 import { daemonPart, logsOnlyReport, reportsFolder, submitCliBundle } from './problem-report'
 import { runRequestCommand, watchRequests } from './requests'
@@ -64,8 +64,14 @@ import { DaemonSignIn } from './sign-in'
 import { ownRelayBypassUrls, proxiedFetch, type OwnRelayBypassInput } from './proxy'
 import { runProxyCommand, type ProxyCliCommand } from './proxy-cli'
 import { controlSocketPath, DATA_ENV, dataPath, logFolderPath } from './paths'
-import { terminalQuestions } from './questions'
-import { devicesReport, runningReport, stoppedReport, terminalReport } from './report'
+import { terminalQuestions, type ConfirmTerminal } from './questions'
+import {
+  devicesReport,
+  runningReport,
+  stoppedReport,
+  terminalReport,
+  webAdminReport,
+} from './report'
 import { syncInitReport, syncStatusReport } from './sync-cli'
 import { confirmDaemonRestart, type RestartGuardAction } from './restart-guard'
 import { resolveCliDaemonTarget, resolveServiceInstallTarget } from './runtime'
@@ -100,6 +106,12 @@ class Failure extends Error {
 const NOT_RUNNING = 3
 
 const out = (text: string): void => void process.stdout.write(text)
+/** How the commands that give access tell whether a person is at the terminal. */
+const confirmTerminal = (): ConfirmTerminal => ({
+  error: (message) => void process.stderr.write(`kettu: ${message}\n`),
+  stdinIsTTY: process.stdin.isTTY === true,
+  stdoutIsTTY: process.stdout.isTTY === true,
+})
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** The login name; none where the uid has no passwd entry, as in some containers. */
@@ -222,23 +234,43 @@ async function pair(
   process.once('SIGINT', abort)
   const questions = terminalQuestions(process.stdin, process.stdout)
   try {
+    const { status, web } = await client.call('direct.get', undefined)
     const relay = await waitForRelay(client, stop.signal)
     if (stop.signal.aborted) return 130
+    const own = relay.own
+    const directWeb = web === true
+    const ssh =
+      directWeb && status?.state === 'listening'
+        ? {
+            port: status.port,
+            host: forwardHost(status),
+            target: sshTarget(process.env, os.userInfo().username, os.hostname()),
+          }
+        : null
     const settings = await readSettings(data)
     const shortConfig = settings.cloud.enabled
       ? shortPairingConfig(settings.proxy, ownRelayBypassUrls(settings))
       : null
+    if (command.code && !shortConfig) {
+      out(
+        "8-character codes need Kettu's cloud services, which are off here. Use the link instead.\n\n",
+      )
+    }
     return await pairDevice(
       client,
-      { write: out, live: process.stdout.isTTY === true, ask: questions.ask },
+      { ...confirmTerminal(), write: out, ask: questions.ask },
       stop.signal,
       {
+        ssh,
+        ownRelayWeb: own?.web ? own.url : null,
+        directWeb,
         noQr: command.noQr,
         yes: command.yes,
         relayWarning: relayPairingWarning(relay),
         watchDiscovery: true,
         discoverable: relay.state === 'on',
-        ...(shortConfig
+        shortCodeOffered: shortConfig !== null && !command.code,
+        ...(command.code && shortConfig
           ? {
               createShortCode: async (link: string, expiresAt: number) =>
                 (
@@ -272,7 +304,13 @@ async function pair(
 /** A command of `kettu direct`, which goes through the running daemon's control socket. */
 async function direct(
   socket: string,
-  command: Extract<Command, { kind: 'direct' | 'direct-port' | 'direct-add' | 'direct-remove' }>,
+  command: Extract<
+    Command,
+    {
+      kind:
+        'direct' | 'direct-port' | 'direct-add' | 'direct-remove' | 'direct-listen' | 'direct-web'
+    }
+  >,
 ): Promise<number> {
   try {
     switch (command.kind) {
@@ -310,6 +348,16 @@ async function direct(
         await callControl(socket, 'direct.remove', command.address)
         out(`Removed ${addressText(command.address)}.\n`)
         return 0
+      case 'direct-listen': {
+        const report = await callControl(socket, 'direct.listen', { listen: command.listen })
+        out(directReport(report))
+        return report.status?.state === 'failed' ? 1 : 0
+      }
+      case 'direct-web': {
+        const report = await callControl(socket, 'direct.web', { enabled: command.enabled })
+        out(directReport(report))
+        return 0
+      }
     }
   } catch (error) {
     if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
@@ -360,6 +408,25 @@ async function externalMcp(
           ? await callControl(socket, 'mcp.external.set', command.patch)
           : await callControl(socket, 'mcp.external.rotateToken', undefined)
     out(externalMcpReport(status))
+    return 0
+  } catch (error) {
+    if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
+    if (error instanceof ControlError) throw new Failure(error.message)
+    throw error
+  }
+}
+
+/** `kettu web-admin`, with `on` or `off` to change it, through the running daemon. */
+async function webAdmin(
+  socket: string,
+  command: Extract<Command, { kind: 'web-admin' | 'web-admin-set' }>,
+): Promise<number> {
+  try {
+    const report =
+      command.kind === 'web-admin'
+        ? await callControl(socket, 'web-admin.get', undefined)
+        : await callControl(socket, 'web-admin.set', { enabled: command.enabled })
+    out(webAdminReport(report.enabled))
     return 0
   } catch (error) {
     if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
@@ -1160,7 +1227,13 @@ async function run(
     case 'direct-port':
     case 'direct-add':
     case 'direct-remove':
+    case 'direct-listen':
+    case 'direct-web':
       return direct(socket, command)
+
+    case 'web-admin':
+    case 'web-admin-set':
+      return webAdmin(socket, command)
 
     case 'terminal':
     case 'terminal-set':
@@ -1454,7 +1527,11 @@ async function requests(
     process.once('SIGINT', abort)
     const questions = terminalQuestions(process.stdin, process.stdout)
     try {
-      return await watchRequests(client, { write: out, ask: questions.ask }, stop.signal)
+      return await watchRequests(
+        client,
+        { ...confirmTerminal(), write: out, ask: questions.ask },
+        stop.signal,
+      )
     } catch (error) {
       if (error instanceof ControlError) throw new Failure(error.message)
       throw error
@@ -1685,7 +1762,7 @@ async function remoteHosts(
         const messages = {
           invalid: 'That is not a valid 8-character short pairing code.',
           not_found:
-            'That pairing code is invalid, expired, or has already been used. Run `kettu pair` on the host for a new code.',
+            'That pairing code is invalid, expired, or has already been used. Run `kettu pair --code` on the host for a new code.',
           rate_limited: 'Too many pairing code attempts; wait a moment and try again.',
           unreachable: 'Could not reach Kettu to look up that pairing code. Check your connection.',
         } as const
@@ -1698,7 +1775,7 @@ async function remoteHosts(
         client,
         command.relayId,
         command.reverse,
-        terminal,
+        { ...confirmTerminal(), ...terminal },
         stop.signal,
       )
     }

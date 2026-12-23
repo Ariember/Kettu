@@ -12,6 +12,7 @@ use crate::{
     },
     layout::{BAND, GAP, HEADER},
     ui::{Theme, col, icon, row},
+    workflows_live::{WireWorkflowItem, step_mode_label as live_step_mode_label},
 };
 
 use super::{ComposerMenu, LaunchMode, agent_mark_color, inset_ring};
@@ -57,6 +58,40 @@ pub(super) fn sort_workflow_indices(
     indices
 }
 
+fn live_step_chain_summary(wf: &WireWorkflowItem) -> String {
+    if wf.steps.is_empty() {
+        return wf.description.clone();
+    }
+    wf.steps
+        .iter()
+        .map(|step| step.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+fn live_pause_gate_count(wf: &WireWorkflowItem) -> usize {
+    wf.steps
+        .iter()
+        .filter(|step| step.you_review || step.mode == "input" || step.mode == "collab")
+        .count()
+}
+
+fn sort_live_workflow_indices(
+    workflows: &[&WireWorkflowItem],
+    recent_ids: &[String],
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..workflows.len()).collect();
+    indices.sort_by_key(|&idx| {
+        let wf_id = &workflows[idx].id;
+        let rank = recent_ids
+            .iter()
+            .position(|recent| recent == wf_id)
+            .unwrap_or(usize::MAX);
+        (rank, idx)
+    });
+    indices
+}
+
 pub(super) fn workflow_below_budget(viewport_h: f32, has_cap: bool, has_attachments: bool) -> f32 {
     let sheet_h = (viewport_h - BAND - GAP - HEADER - 2.).max(260.);
     let stage_top = (viewport_h * 0.22 - 8.).max(56.);
@@ -67,43 +102,12 @@ pub(super) fn workflow_below_budget(viewport_h: f32, has_cap: bool, has_attachme
 }
 
 impl Workbench {
-    pub(super) fn activate_workflow_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings.workflow.enabled {
-            return;
-        }
-        if self.live.is_none() {
-            self.select_workflow_mode(cx);
-            return;
-        }
-        if !self.is_new_session() {
-            return;
-        }
-        let project_path = self
-            .sessions
-            .get(self.active)
-            .map(|s| s.project.trim().to_owned())
-            .unwrap_or_default();
-        if project_path.is_empty() {
-            let msg = self.theme.tr(
-                "A workflow runs in a project: choose one first",
-                "工作流要在项目里运行，请先选一个项目",
-            );
-            self.composer.open_menu = Some(ComposerMenu::Project);
-            self.notice(msg, cx);
-            return;
-        }
-        let raw_draft = self.preserve_draft_for_navigation(cx);
-        self.composer.open_menu = None;
-        self.composer.drafts.current.launch_mode = LaunchMode::Chat;
-        self.open_live_workflows_from_session(project_path, raw_draft, window, cx);
+    pub(super) fn activate_workflow_mode(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.select_workflow_mode(cx);
     }
 
     pub(crate) fn select_workflow_mode(&mut self, cx: &mut Context<Self>) {
         if !self.settings.workflow.enabled {
-            return;
-        }
-        if self.live.is_some() {
-            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
             return;
         }
         if !self.is_new_session() {
@@ -124,6 +128,10 @@ impl Workbench {
         }
         self.composer.open_menu = None;
         self.composer.drafts.current.launch_mode = LaunchMode::Workflow;
+        if self.live.is_some() {
+            self.ensure_live_workflows_loaded(cx);
+            self.ensure_live_workflows_options_loaded(cx);
+        }
         cx.notify();
     }
 
@@ -142,6 +150,22 @@ impl Workbench {
             .iter()
             .find(|(proj, _)| proj == project)
             .and_then(|(_, sel)| sel.clone())?;
+        if self.live.is_some() {
+            return match &stored {
+                WorkflowSelection::Library(wf_id) => {
+                    if !self.live_workflows.is_loaded() {
+                        Some(stored)
+                    } else {
+                        self.live_workflows
+                            .workflow_by_id(wf_id)
+                            .is_some_and(|w| w.usable)
+                            .then_some(stored)
+                    }
+                }
+                WorkflowSelection::AiDraft => Some(stored),
+                WorkflowSelection::Market { .. } => None,
+            };
+        }
         match &stored {
             WorkflowSelection::Library(wf_id) => self
                 .catalog
@@ -320,7 +344,59 @@ impl Workbench {
         {
             return;
         }
-        if self.composer.value(cx).trim().is_empty() {
+        let raw = self.composer.value(cx);
+        let composed = super::draft_quotes::compose_draft_with_quotes(
+            &raw,
+            self.composer.drafts.current.quotes.items(),
+        );
+        if composed.trim().is_empty() {
+            return;
+        }
+
+        if self.live.is_some() {
+            let project_path = self
+                .sessions
+                .get(self.active)
+                .map(|s| s.project.trim().to_owned())
+                .unwrap_or_default();
+            let trimmed = composed.trim().to_owned();
+            let session_agent = self
+                .sessions
+                .get(self.active)
+                .map(|s| s.live.agent_id.trim().to_owned())
+                .unwrap_or_default();
+            let agent_id = if !session_agent.is_empty() {
+                session_agent
+            } else {
+                self.live_workflows.default_selectable_agent_id()
+            };
+            match self.active_workflow_selection() {
+                Some(WorkflowSelection::Library(wf_id)) => {
+                    if agent_id.is_empty() {
+                        self.open_live_workflows_from_session(project_path, trimmed, window, cx);
+                        self.open_live_workflow_start(wf_id, window, cx);
+                    } else if self.submit_workflow_from_composer(
+                        wf_id,
+                        project_path,
+                        agent_id,
+                        trimmed,
+                        cx,
+                    ) {
+                        self.composer.drafts.current.quotes.clear();
+                        self.composer
+                            .set_value_with_selection(String::new(), 0..0, window, cx);
+                        if let Some(session) = self.sessions.get_mut(self.active) {
+                            session.draft.clear();
+                        }
+                    }
+                }
+                None
+                | Some(WorkflowSelection::AiDraft)
+                | Some(WorkflowSelection::Market { .. }) => {
+                    self.set_workflow_selection(Some(WorkflowSelection::AiDraft));
+                    self.plan_workflow_from_composer(trimmed, Some(project_path), cx);
+                }
+            }
             return;
         }
 
@@ -365,6 +441,33 @@ impl Workbench {
 
     pub(super) fn workflow_placeholder(&self, index: usize) -> SharedString {
         let t = self.theme;
+        if self.live.is_some() {
+            return match self.workflow_selection_for(index) {
+                None | Some(WorkflowSelection::Market { .. }) => t
+                    .tr(
+                        "Describe your task to plan a workflow with AI, or pick a workflow below…",
+                        "描述你的需求让 AI 规划工作流，或从下方选一条工作流快速启动…",
+                    )
+                    .into(),
+                Some(WorkflowSelection::AiDraft) => t
+                    .tr(
+                        "Describe your goal and constraints for the AI workflow planner…",
+                        "描述你的目标与约束，由 AI 为你生成可编辑的工作流 YAML…",
+                    )
+                    .into(),
+                Some(WorkflowSelection::Library(wf_id)) => {
+                    let name = self
+                        .live_workflows
+                        .workflow_by_id(&wf_id)
+                        .map_or(wf_id.as_str(), |w| w.name.as_str());
+                    if t.zh {
+                        format!("描述你的需求，直接启动「{name}」任务…").into()
+                    } else {
+                        format!("Describe your task to start \"{name}\"…").into()
+                    }
+                }
+            };
+        }
         match self.workflow_selection_for(index) {
             None => t
                 .tr(
@@ -418,7 +521,42 @@ impl Workbench {
         let selection = self.workflow_selection_for(index);
         let draft_mode = matches!(selection, None | Some(WorkflowSelection::AiDraft));
         let compact = width < 380.;
-        let (icon_name, label) = if draft_mode {
+        let live_checking_roles =
+            self.live.is_some() && !draft_mode && self.live_workflows.is_checking_roles();
+        let live_busy = self.live.is_some()
+            && if draft_mode {
+                self.live_workflows.is_planning()
+            } else {
+                self.live_workflows.is_mutating() || live_checking_roles
+            };
+        let can_submit = can_submit && !live_busy && (self.live.is_none() || self.services_ready());
+        let (icon_name, label) = if self.live.is_some() {
+            if draft_mode {
+                (
+                    "SparklesIcon",
+                    if live_busy {
+                        t.tr("Planning…", "规划中…")
+                    } else if compact {
+                        t.tr("Plan", "规划")
+                    } else {
+                        t.tr("Plan with AI", "AI 规划")
+                    },
+                )
+            } else {
+                (
+                    "PlayIcon",
+                    if live_checking_roles {
+                        t.tr("Checking roles…", "检查角色中…")
+                    } else if live_busy {
+                        t.tr("Starting…", "启动中…")
+                    } else if compact {
+                        t.tr("Start", "启动")
+                    } else {
+                        t.tr("Start workflow", "启动工作流")
+                    },
+                )
+            }
+        } else if draft_mode {
             (
                 "SparklesIcon",
                 if compact {
@@ -493,42 +631,77 @@ impl Workbench {
         let switcher_open = focused && self.composer.open_menu == Some(ComposerMenu::Workflow);
         let wash = t.c("composer-hover-fill").opacity(0.65);
 
-        let (badge_bg, badge_fg, badge_icon, title, meta, edit_id) = match &selection {
-            WorkflowSelection::AiDraft => (
-                t.c("agent-violet").opacity(0.14),
-                t.c("agent-violet"),
-                "SparklesIcon",
-                t.tr("Draft from prompt", "按需求生成草稿").to_owned(),
-                t.tr("Local preview", "本地草稿预览").to_owned(),
-                None,
-            ),
-            WorkflowSelection::Library(wf_id) => {
-                let wf = self.catalog.workflows.iter().find(|w| &w.id == wf_id)?;
-                let count = wf.steps.len();
-                let meta = if t.zh {
-                    format!("{count} 步")
-                } else {
-                    format!("{count} steps")
-                };
-                (
-                    t.c("control-on").opacity(0.12),
-                    t.c("control-on"),
-                    "FlowIcon",
-                    wf.name(t).to_owned(),
-                    meta,
-                    Some(wf.id.clone()),
-                )
-            }
-            WorkflowSelection::Market { item_id, .. } => {
-                let item = self.catalog.market_items.iter().find(|m| m.id == item_id)?;
-                (
-                    t.c("control-on").opacity(0.12),
-                    t.c("control-on"),
-                    "Store01Icon",
-                    item.name(t).to_owned(),
-                    format!("@{}", item.publisher),
+        let (badge_bg, badge_fg, badge_icon, title, meta, edit_id) = if self.live.is_some() {
+            match &selection {
+                WorkflowSelection::AiDraft => (
+                    t.c("agent-violet").opacity(0.14),
+                    t.c("agent-violet"),
+                    "SparklesIcon",
+                    t.tr("Plan with AI", "AI 规划工作流").to_owned(),
+                    if self.live_workflows.is_planning() {
+                        t.tr("Planning…", "规划中…").to_owned()
+                    } else {
+                        t.tr("Live planner", "实时规划").to_owned()
+                    },
                     None,
-                )
+                ),
+                WorkflowSelection::Library(wf_id) => {
+                    let wf = self.live_workflows.workflow_by_id(wf_id)?;
+                    let count = wf.steps.len().max(wf.step_count);
+                    let meta = if t.zh {
+                        format!("{count} 步")
+                    } else {
+                        format!("{count} steps")
+                    };
+                    (
+                        t.c("control-on").opacity(0.12),
+                        t.c("control-on"),
+                        "FlowIcon",
+                        wf.name.clone(),
+                        meta,
+                        (!wf.read_only).then(|| wf.id.clone()),
+                    )
+                }
+                WorkflowSelection::Market { .. } => return None,
+            }
+        } else {
+            match &selection {
+                WorkflowSelection::AiDraft => (
+                    t.c("agent-violet").opacity(0.14),
+                    t.c("agent-violet"),
+                    "SparklesIcon",
+                    t.tr("Draft from prompt", "按需求生成草稿").to_owned(),
+                    t.tr("Local preview", "本地草稿预览").to_owned(),
+                    None,
+                ),
+                WorkflowSelection::Library(wf_id) => {
+                    let wf = self.catalog.workflows.iter().find(|w| &w.id == wf_id)?;
+                    let count = wf.steps.len();
+                    let meta = if t.zh {
+                        format!("{count} 步")
+                    } else {
+                        format!("{count} steps")
+                    };
+                    (
+                        t.c("control-on").opacity(0.12),
+                        t.c("control-on"),
+                        "FlowIcon",
+                        wf.name(t).to_owned(),
+                        meta,
+                        Some(wf.id.clone()),
+                    )
+                }
+                WorkflowSelection::Market { item_id, .. } => {
+                    let item = self.catalog.market_items.iter().find(|m| m.id == item_id)?;
+                    (
+                        t.c("control-on").opacity(0.12),
+                        t.c("control-on"),
+                        "Store01Icon",
+                        item.name(t).to_owned(),
+                        format!("@{}", item.publisher),
+                        None,
+                    )
+                }
             }
         };
 
@@ -630,9 +803,20 @@ impl Workbench {
                                     .hover(move |s| s.bg(wash))
                                     .when(focused, |d| {
                                         d.on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_existing_workflow_editor(
-                                                &wf_id, None, window, cx,
-                                            );
+                                            if this.live.is_some() {
+                                                this.preserve_draft_for_navigation(cx);
+                                                this.composer.open_menu = None;
+                                                this.open_live_workflows(window, cx);
+                                                this.open_live_workflow_edit(
+                                                    wf_id.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.open_existing_workflow_editor(
+                                                    &wf_id, None, window, cx,
+                                                );
+                                            }
                                         }))
                                     })
                                     .child(icon("PencilEdit02Icon", 11.5, t.c("text-tertiary")))
@@ -676,6 +860,11 @@ impl Workbench {
         width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.live.is_some() {
+            return self
+                .render_live_workflow_switcher_popover(width, cx)
+                .into_any_element();
+        }
         let t = self.theme;
         let pop_w = (width - 12.).clamp(236., 412.);
         let current = self.active_workflow_selection();
@@ -1128,6 +1317,368 @@ impl Workbench {
             panel,
             cx,
         )
+        .into_any_element()
+    }
+
+    fn render_live_workflow_switcher_popover(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let pop_w = (width - 12.).clamp(236., 412.);
+        let current = self.active_workflow_selection();
+        let query = self
+            .composer
+            .wf_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+
+        let usable = self.live_workflows.usable_workflows();
+        let ordered = sort_live_workflow_indices(&usable, &self.composer.wf_recent_ids);
+        let filtered: Vec<usize> = ordered
+            .into_iter()
+            .filter(|&idx| {
+                if query.is_empty() {
+                    return true;
+                }
+                let wf = usable[idx];
+                let chain = live_step_chain_summary(wf);
+                wf.name.to_lowercase().contains(&query)
+                    || wf.description.to_lowercase().contains(&query)
+                    || chain.to_lowercase().contains(&query)
+            })
+            .collect();
+
+        let show_ai = query.is_empty()
+            || ["ai", "draft", "auto", "plan", "草稿", "规划", "自动"]
+                .iter()
+                .any(|kw| kw.contains(query.as_str()) || query.contains(kw));
+
+        let mut list = col().gap(px(2.)).p(px(2.));
+
+        if !self.live_workflows.is_loaded() {
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("Loading workflows…", "正在加载工作流…")),
+            );
+        } else if !filtered.is_empty() {
+            list = list.child(
+                row()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .justify_between()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("My workflows", "我的工作流"))
+                    .child(filtered.len().to_string()),
+            );
+            for (row_i, wf_idx) in filtered.iter().copied().enumerate() {
+                let wf = usable[wf_idx];
+                let wf_id = wf.id.clone();
+                let wf_id_edit = wf.id.clone();
+                let wf_name = wf.name.clone();
+                let read_only = wf.read_only;
+                let selected =
+                    matches!(&current, Some(WorkflowSelection::Library(id)) if id == &wf.id);
+                let step_count = wf.steps.len().max(wf.step_count);
+                let chain = live_step_chain_summary(wf);
+
+                list = list.child(
+                    row()
+                        .id(("composer-wf-live-pick-row", row_i))
+                        .px(px(6.))
+                        .py(px(5.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .when(selected, |d| d.bg(t.c("control-on-tint")))
+                        .when(!selected, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                        .child(
+                            row()
+                                .id(("composer-wf-live-pick", row_i))
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_workflow_selection(Some(WorkflowSelection::Library(
+                                        wf_id.clone(),
+                                    )));
+                                    this.composer.open_menu = None;
+                                    this.composer.focus(window, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    row()
+                                        .size(px(26.))
+                                        .rounded(px(7.))
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .bg(if selected {
+                                            t.c("control-on").opacity(0.14)
+                                        } else {
+                                            t.c("bg-subtle")
+                                        })
+                                        .child(icon(
+                                            "FlowIcon",
+                                            13.,
+                                            if selected {
+                                                t.c("control-on")
+                                            } else {
+                                                t.c("text-secondary")
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .truncate()
+                                                .child(wf_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .truncate()
+                                                .child(chain),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .flex_shrink_0()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(if t.zh {
+                                                    format!("{step_count} 步")
+                                                } else {
+                                                    format!("{step_count} steps")
+                                                }),
+                                        )
+                                        .when(selected, |d| {
+                                            d.child(icon("Tick02Icon", 13., t.c("control-on")))
+                                        }),
+                                ),
+                        )
+                        .when(!read_only, |d| {
+                            d.child(
+                                row()
+                                    .id(("composer-wf-live-edit", row_i))
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .gap(px(3.))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.))
+                                    .bg(t.c("bg-subtle"))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.c("bg-selected")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.preserve_draft_for_navigation(cx);
+                                        this.composer.open_menu = None;
+                                        this.open_live_workflows(window, cx);
+                                        this.open_live_workflow_edit(
+                                            wf_id_edit.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon("PencilEdit02Icon", 11., t.c("text-secondary")))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-secondary"))
+                                            .child(t.tr("Edit", "编排")),
+                                    ),
+                            )
+                        }),
+                );
+            }
+        }
+
+        if show_ai {
+            let ai_active = matches!(current, Some(WorkflowSelection::AiDraft));
+            if !filtered.is_empty() {
+                list = list.child(div().my(px(2.)).h(px(1.)).bg(t.c("border-subtle")));
+            }
+            list = list.child(
+                row()
+                    .id("composer-wf-live-pick-ai")
+                    .px(px(6.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(ai_active, |d| d.bg(t.c("control-on-tint")))
+                    .when(!ai_active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_workflow_selection(Some(WorkflowSelection::AiDraft));
+                        this.composer.open_menu = None;
+                        this.composer.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        row()
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .justify_center()
+                            .flex_shrink_0()
+                            .bg(t.c("agent-violet").opacity(0.14))
+                            .child(icon("SparklesIcon", 13., t.c("agent-violet"))),
+                    )
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(t.tr("Plan with AI", "AI 规划工作流")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .truncate()
+                                    .child(t.tr(
+                                        "Generate an editable workflow YAML from your prompt",
+                                        "根据输入需求通过主机 AI 生成可编辑工作流 YAML",
+                                    )),
+                            ),
+                    )
+                    .when(ai_active, |d| {
+                        d.child(icon("Tick02Icon", 13., t.c("control-on")))
+                    }),
+            );
+        }
+
+        if self.live_workflows.is_loaded() && filtered.is_empty() && !show_ai {
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("No matching workflows.", "没有匹配的工作流。")),
+            );
+        }
+
+        let search_input = Input::new(&self.composer.wf_search)
+            .xsmall()
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .text_size(px(12.5))
+            .text_color(t.c("text-primary"));
+
+        let panel = col()
+            .gap(px(2.))
+            .child(
+                row()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .border_b_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(icon("Search01Icon", 13.5, t.c("text-tertiary")))
+                    .child(div().min_w_0().flex_1().child(search_input)),
+            )
+            .child(
+                div()
+                    .id("composer-wf-live-switcher-scroll")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .child(
+                row()
+                    .px(px(8.))
+                    .pt(px(6.))
+                    .pb(px(4.))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .justify_between()
+                    .child(
+                        row()
+                            .id("composer-wf-live-new")
+                            .h(px(24.))
+                            .px(px(6.))
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.preserve_draft_for_navigation(cx);
+                                this.composer.open_menu = None;
+                                this.open_live_workflow_new(window, cx);
+                            }))
+                            .child(icon("Add01Icon", 12.5, t.c("text-secondary")))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr("New workflow", "新建工作流")),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .id("composer-wf-live-library")
+                            .h(px(24.))
+                            .px(px(6.))
+                            .gap(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let raw = this.preserve_draft_for_navigation(cx);
+                                let proj = this
+                                    .sessions
+                                    .get(this.active)
+                                    .map(|s| s.project.trim().to_owned())
+                                    .unwrap_or_default();
+                                this.composer.open_menu = None;
+                                this.open_live_workflows_from_session(proj, raw, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("control-on"))
+                                    .child(t.tr("Workflow library", "工作流库")),
+                            )
+                            .child(icon("ArrowRight01Icon", 12., t.c("control-on"))),
+                    ),
+            );
+
+        self.render_popup_surface(
+            ComposerMenu::Workflow,
+            "composer-menu-workflow",
+            Anchor::BottomLeft,
+            pop_w,
+            panel,
+            cx,
+        )
     }
 
     pub(super) fn render_workflow_launch_area(
@@ -1147,82 +1698,98 @@ impl Workbench {
         let compact_v = avail_h < 185.;
         let two_cols = width >= 440.;
 
-        let content: Div = match selection {
-            None => self.render_workflow_gallery(width, two_cols, compact_v, cx),
-            Some(WorkflowSelection::AiDraft) => self.render_workflow_draft_card(compact_v, cx),
-            Some(WorkflowSelection::Library(wf_id)) => self.render_workflow_blueprint_card(
-                &wf_id,
-                None,
-                WorkflowEntryOrigin::MarketplaceDirectory,
-                compact_v,
-                cx,
-            )?,
-            Some(WorkflowSelection::Market {
-                item_id,
-                workflow_id,
-            }) => {
-                if let Some(wf_id) = workflow_id {
-                    self.render_workflow_blueprint_card(
-                        &wf_id,
-                        Some(&item_id),
-                        WorkflowEntryOrigin::MarketplaceItem(item_id.clone()),
-                        compact_v,
-                        cx,
-                    )?
-                } else {
-                    let item = self.catalog.market_items.iter().find(|m| m.id == item_id)?;
-                    let detail_id = item.id.to_owned();
-                    col()
-                        .w_full()
-                        .p(px(12.))
-                        .gap(px(8.))
-                        .rounded(px(14.))
-                        .bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .child(
-                            row()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.c("text-primary"))
-                                        .truncate()
-                                        .child(item.name(t)),
-                                )
-                                .child(
-                                    row()
-                                        .id("composer-wf-open-market-item")
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .rounded(px(6.))
-                                        .bg(t.c("bg-subtle"))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.c("bg-hover")))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_marketplace_workflows(
-                                                Some(&detail_id),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(t.c("control-on"))
-                                                .child(t.tr("View in Marketplace", "在市场中查看")),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.c("text-secondary"))
-                                .child(item.desc(t)),
-                        )
+        let content: Div = if self.live.is_some() {
+            match selection {
+                None | Some(WorkflowSelection::Market { .. }) => {
+                    self.render_live_workflow_gallery(width, two_cols, compact_v, cx)
+                }
+                Some(WorkflowSelection::AiDraft) => {
+                    self.render_live_workflow_draft_card(compact_v, cx)
+                }
+                Some(WorkflowSelection::Library(wf_id)) => {
+                    self.render_live_workflow_blueprint_card(&wf_id, compact_v, cx)?
+                }
+            }
+        } else {
+            match selection {
+                None => self.render_workflow_gallery(width, two_cols, compact_v, cx),
+                Some(WorkflowSelection::AiDraft) => self.render_workflow_draft_card(compact_v, cx),
+                Some(WorkflowSelection::Library(wf_id)) => self.render_workflow_blueprint_card(
+                    &wf_id,
+                    None,
+                    WorkflowEntryOrigin::MarketplaceDirectory,
+                    compact_v,
+                    cx,
+                )?,
+                Some(WorkflowSelection::Market {
+                    item_id,
+                    workflow_id,
+                }) => {
+                    if let Some(wf_id) = workflow_id {
+                        self.render_workflow_blueprint_card(
+                            &wf_id,
+                            Some(&item_id),
+                            WorkflowEntryOrigin::MarketplaceItem(item_id.clone()),
+                            compact_v,
+                            cx,
+                        )?
+                    } else {
+                        let item = self.catalog.market_items.iter().find(|m| m.id == item_id)?;
+                        let detail_id = item.id.to_owned();
+                        col()
+                            .w_full()
+                            .p(px(12.))
+                            .gap(px(8.))
+                            .rounded(px(14.))
+                            .bg(t.c("bg-surface"))
+                            .border_1()
+                            .border_color(t.c("border-subtle"))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .truncate()
+                                            .child(item.name(t)),
+                                    )
+                                    .child(
+                                        row()
+                                            .id("composer-wf-open-market-item")
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(t.c("bg-subtle"))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.c("bg-hover")))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_marketplace_workflows(
+                                                    Some(&detail_id),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.c("control-on"))
+                                                    .child(
+                                                        t.tr("View in Marketplace", "在市场中查看"),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(item.desc(t)),
+                            )
+                    }
                 }
             }
         };
@@ -1973,6 +2540,770 @@ impl Workbench {
                 .child(steps_col),
         )
     }
+
+    fn render_live_workflow_gallery(
+        &self,
+        width: f32,
+        two_cols: bool,
+        compact_v: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let usable = self.live_workflows.usable_workflows();
+        let ordered = sort_live_workflow_indices(&usable, &self.composer.wf_recent_ids);
+        let total = ordered.len();
+        let switcher_open = self.composer.open_menu == Some(ComposerMenu::Workflow);
+        let card_py = if compact_v { 8. } else { 10. };
+
+        let header = row()
+            .w_full()
+            .px(px(2.))
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-tertiary"))
+                    .truncate()
+                    .child(if !self.live_workflows.is_loaded() {
+                        t.tr("Loading workflows…", "正在加载工作流…")
+                    } else if total > 0 {
+                        t.tr("Start from a workflow", "从工作流开始")
+                    } else {
+                        t.tr("Get started with workflows", "开始使用工作流")
+                    }),
+            )
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .when(total > 0, |d| {
+                        d.child(
+                            div()
+                                .relative()
+                                .child(
+                                    row()
+                                        .id("composer-wf-live-all-btn")
+                                        .h(px(22.))
+                                        .px(px(6.))
+                                        .gap(px(4.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .when(switcher_open, |b| b.bg(t.c("bg-hover")))
+                                        .hover(|s| s.bg(t.c("bg-hover")))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                let opening = this.composer.open_menu
+                                                    != Some(ComposerMenu::Workflow);
+                                                this.toggle_composer_menu(
+                                                    ComposerMenu::Workflow,
+                                                    ev.position,
+                                                    cx,
+                                                );
+                                                if opening {
+                                                    this.composer.wf_search.update(
+                                                        cx,
+                                                        |state, cx| {
+                                                            state.set_value(
+                                                                String::new(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            }),
+                                        )
+                                        .child(icon("Search01Icon", 11.5, t.c("text-tertiary")))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(if t.zh {
+                                                    format!("全部 {total} 条")
+                                                } else {
+                                                    format!("All {total}")
+                                                }),
+                                        ),
+                                )
+                                .when(switcher_open, |b| {
+                                    b.child(div().absolute().top_0().right_0().child(
+                                        self.render_live_workflow_switcher_popover(width, cx),
+                                    ))
+                                }),
+                        )
+                    })
+                    .child(
+                        row()
+                            .id("composer-wf-live-go-library")
+                            .h(px(22.))
+                            .px(px(6.))
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let raw = this.preserve_draft_for_navigation(cx);
+                                let proj = this
+                                    .sessions
+                                    .get(this.active)
+                                    .map(|s| s.project.trim().to_owned())
+                                    .unwrap_or_default();
+                                this.composer.open_menu = None;
+                                this.open_live_workflows_from_session(proj, raw, window, cx);
+                            }))
+                            .child(icon("FlowIcon", 11.5, t.c("text-tertiary")))
+                            .when(width >= 360., |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(t.tr("Library", "工作流库")),
+                                )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .id("composer-wf-live-go-new")
+                            .h(px(22.))
+                            .px(px(6.))
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.preserve_draft_for_navigation(cx);
+                                this.composer.open_menu = None;
+                                this.open_live_workflow_new(window, cx);
+                            }))
+                            .child(icon("Add01Icon", 11.5, t.c("text-tertiary")))
+                            .when(width >= 340., |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(t.tr("New", "新建")),
+                                )
+                            }),
+                    ),
+            );
+
+        let ai_card = row()
+            .id("composer-wf-live-card-ai")
+            .flex_1()
+            .min_w_0()
+            .items_start()
+            .px(px(12.))
+            .py(px(card_py))
+            .gap(px(10.))
+            .rounded(px(13.))
+            .bg(t.c("bg-surface"))
+            .shadow(inset_ring(t.c("border-subtle")))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_workflow_selection(Some(WorkflowSelection::AiDraft));
+                this.composer.focus(window, cx);
+                cx.notify();
+            }))
+            .child(
+                row()
+                    .size(px(30.))
+                    .mt(px(1.))
+                    .rounded(px(8.))
+                    .justify_center()
+                    .flex_shrink_0()
+                    .bg(t.c("agent-violet").opacity(0.12))
+                    .child(icon("SparklesIcon", 14.5, t.c("agent-violet"))),
+            )
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(t.tr("Plan with AI", "AI 规划工作流")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(t.c("agent-violet").opacity(0.11))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("agent-violet"))
+                                    .child(t.tr("AI", "AI 规划")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(t.c("text-secondary"))
+                            .truncate()
+                            .child(t.tr(
+                                "Describe your task and generate an editable workflow YAML",
+                                "输入目标，由主机 AI 生成可编辑的工作流 YAML",
+                            )),
+                    ),
+            )
+            .into_any_element();
+
+        let tones = [t.c("control-on"), t.c("usage-green"), t.c("send")];
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(4);
+        cards.push(ai_card);
+
+        for (slot, wf_idx) in ordered.into_iter().take(3).enumerate() {
+            let wf = usable[wf_idx];
+            let wf_id = wf.id.clone();
+            let wf_name = wf.name.clone();
+            let count = wf.steps.len().max(wf.step_count);
+            let chain = live_step_chain_summary(wf);
+            let tone = tones[slot % tones.len()];
+
+            cards.push(
+                row()
+                    .id(("composer-wf-live-card", slot))
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .px(px(12.))
+                    .py(px(card_py))
+                    .gap(px(10.))
+                    .rounded(px(13.))
+                    .bg(t.c("bg-surface"))
+                    .shadow(inset_ring(t.c("border-subtle")))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_workflow_selection(Some(WorkflowSelection::Library(
+                            wf_id.clone(),
+                        )));
+                        this.composer.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        row()
+                            .size(px(30.))
+                            .mt(px(1.))
+                            .rounded(px(8.))
+                            .justify_center()
+                            .flex_shrink_0()
+                            .bg(tone.opacity(0.12))
+                            .child(icon("FlowIcon", 14.5, tone)),
+                    )
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .truncate()
+                                            .child(wf_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(t.c("bg-subtle"))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(if t.zh {
+                                                format!("{count} 步")
+                                            } else {
+                                                format!("{count} steps")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .text_color(t.c("text-secondary"))
+                                    .truncate()
+                                    .child(chain),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let grid = if two_cols {
+            let mut rows = col().w_full().gap(px(8.));
+            let mut iter = cards.into_iter();
+            while let Some(first) = iter.next() {
+                let mut pair = row().w_full().gap(px(8.)).child(first);
+                if let Some(second) = iter.next() {
+                    pair = pair.child(second);
+                } else {
+                    pair = pair.child(div().flex_1());
+                }
+                rows = rows.child(pair);
+            }
+            rows
+        } else {
+            col().w_full().gap(px(8.)).children(cards)
+        };
+
+        col().w_full().gap(px(8.)).child(header).child(grid)
+    }
+
+    fn render_live_workflow_draft_card(&self, compact_v: bool, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let planning = self.live_workflows.is_planning();
+        let has_plan_yaml = self.live_workflows.last_plan_yaml().is_some();
+        let plan_summary = self.live_workflows.last_plan_summary().map(str::to_owned);
+
+        let mut card = col()
+            .w_full()
+            .p(px(if compact_v { 10. } else { 14. }))
+            .gap(px(if compact_v { 8. } else { 10. }))
+            .rounded(px(14.))
+            .bg(t.c("bg-surface"))
+            .shadow(inset_ring(t.c("border-subtle")))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(icon("SparklesIcon", 13.5, t.c("agent-violet")))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(if planning {
+                                        t.tr("Planning workflow with AI…", "正在由 AI 规划工作流…")
+                                    } else {
+                                        t.tr("AI workflow planner", "AI 工作流规划")
+                                    }),
+                            ),
+                    )
+                    .when(planning, |d| {
+                        d.child(
+                            row()
+                                .id("composer-wf-live-plan-cancel")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(t.c("bg-subtle"))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_live_workflow_plan(cx);
+                                }))
+                                .child(icon("Cancel01Icon", 11.5, t.c("text-secondary")))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("text-secondary"))
+                                        .child(t.tr("Cancel", "取消")),
+                                ),
+                        )
+                    }),
+            );
+
+        if let Some(summary) = plan_summary {
+            card = card.child(
+                div()
+                    .w_full()
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.c("bg-subtle"))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-primary"))
+                    .child(summary),
+            );
+        }
+
+        card.child(
+            row()
+                .w_full()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(t.c("text-secondary"))
+                        .child(if has_plan_yaml {
+                            t.tr(
+                                "Draft YAML ready. Open it in the editor to review, tweak, and save/approve, or send another prompt to refine it.",
+                                "已生成工作流草稿 YAML。可打开编辑器审核、修改并保存审批，或继续发送要求迭代优化。",
+                            )
+                        } else {
+                            t.tr(
+                                "Submit your goal above to ask the local host AI planner to generate a workflow YAML draft.",
+                                "在上方输入目标并提交，由本机主机 AI 规划器生成工作流 YAML 草稿。",
+                            )
+                        }),
+                )
+                .child(
+                    row()
+                        .id("composer-wf-live-open-editor")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .gap(px(5.))
+                        .flex_shrink_0()
+                        .rounded(px(8.))
+                        .bg(t.c("bg-subtle"))
+                        .shadow(inset_ring(t.c("border-subtle")))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.preserve_draft_for_navigation(cx);
+                            this.composer.open_menu = None;
+                            if this.live_workflows.last_plan_yaml().is_some() {
+                                this.open_live_workflow_plan_in_editor(window, cx);
+                            } else {
+                                this.open_live_workflow_new(window, cx);
+                            }
+                        }))
+                        .child(icon("PencilEdit02Icon", 12., t.c("text-primary")))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-primary"))
+                                .child(if has_plan_yaml {
+                                    t.tr("Open generated YAML", "打开生成的 YAML")
+                                } else {
+                                    t.tr("Open YAML editor", "打开 YAML 编辑器")
+                                }),
+                        ),
+                ),
+        )
+    }
+
+    fn render_live_workflow_blueprint_card(
+        &self,
+        wf_id: &str,
+        compact_v: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let t = self.theme;
+        let wf = self.live_workflows.workflow_by_id(wf_id)?;
+        let step_count = wf.steps.len().max(wf.step_count);
+        let pauses = live_pause_gate_count(wf);
+        let read_only = wf.read_only;
+        let wf_id_edit = wf.id.clone();
+        let wf_id_opts = wf.id.clone();
+
+        let mut steps_col = col().w_full().gap(px(6.));
+        for (idx, step) in wf.steps.iter().enumerate() {
+            let is_gate = step.you_review || step.mode == "input" || step.mode == "collab";
+            let step_name = step.name.clone();
+            let mode_label = live_step_mode_label(&step.mode, &step.by, t);
+            let hand_in = step.hand_in.clone();
+
+            steps_col = steps_col.child(
+                row()
+                    .id(("composer-wf-live-step", idx))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(if compact_v { 6. } else { 8. }))
+                    .gap(px(10.))
+                    .rounded(px(10.))
+                    .bg(if is_gate {
+                        t.c("bg-subtle")
+                    } else {
+                        t.c("bg-app")
+                    })
+                    .shadow(inset_ring(if is_gate {
+                        t.c("border-default")
+                    } else {
+                        t.c("border-subtle")
+                    }))
+                    .child(
+                        row()
+                            .size(px(22.))
+                            .rounded_full()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .bg(if is_gate {
+                                t.c("fill-ink")
+                            } else {
+                                t.c("bg-subtle")
+                            })
+                            .child(if is_gate {
+                                icon("UserIcon", 11.5, t.c("shell-on-ink")).into_any_element()
+                            } else {
+                                icon("BotIcon", 12.5, t.c("control-on")).into_any_element()
+                            }),
+                    )
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(1.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .truncate()
+                                            .child(format!("{}. {}", idx + 1, step_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .flex_shrink_0()
+                                            .bg(t.c("bg-subtle"))
+                                            .text_size(px(10.5))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(mode_label),
+                                    ),
+                            )
+                            .when(is_gate, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("text-tertiary"))
+                                        .truncate()
+                                        .child(t.tr("Pauses for your review", "暂停等你确认")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(hand_in),
+                    ),
+            );
+        }
+
+        let summary_text = if t.zh {
+            if pauses > 0 {
+                format!("执行蓝图 · {step_count} 步 · {pauses} 处人工确认")
+            } else {
+                format!("执行蓝图 · {step_count} 步")
+            }
+        } else if pauses > 0 {
+            format!("Execution blueprint · {step_count} steps · {pauses} pause")
+        } else {
+            format!("Execution blueprint · {step_count} steps")
+        };
+
+        let role_check_box = self.live_workflows.composer_role_check(wf_id).map(|rc| {
+            let has_missing = !rc.missing.is_empty();
+            let mut box_el = col()
+                .w_full()
+                .p(px(10.))
+                .gap(px(4.))
+                .rounded(px(9.))
+                .bg(if has_missing {
+                    t.c("tone-red-fill")
+                } else {
+                    t.c("tone-amber-fill")
+                })
+                .border_1()
+                .border_color(if has_missing {
+                    t.c("tone-red-edge")
+                } else {
+                    t.c("tone-amber-edge")
+                });
+            for m in &rc.missing {
+                let step_ids: Vec<&str> = m.steps.iter().map(|s| s.id.as_str()).collect();
+                let mut detail = if t.zh {
+                    format!("缺少角色：{}", m.role)
+                } else {
+                    format!("Missing role: {}", m.role)
+                };
+                if !step_ids.is_empty() {
+                    detail.push_str(&format!(" ({})", step_ids.join(", ")));
+                }
+                if let Some(agent) = m.same_name_agent.as_deref() {
+                    if t.zh {
+                        detail.push_str(&format!(" — 存在同名智能体 {agent}"));
+                    } else {
+                        detail.push_str(&format!(" — same-name agent {agent} exists"));
+                    }
+                }
+                box_el = box_el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("tone-red"))
+                        .child(detail),
+                );
+            }
+            for u in &rc.unchecked {
+                let host = u.host.as_deref().unwrap_or("local");
+                let count = u.steps.len();
+                box_el = box_el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("tone-amber"))
+                        .child(if t.zh {
+                            format!(
+                                "未能检查主机 {host} 上的 {count} 个步骤角色（{}），再次点击启动可继续。",
+                                u.why
+                            )
+                        } else {
+                            format!(
+                                "Could not verify {count} step role(s) on {host} ({}); click Start again to continue.",
+                                u.why
+                            )
+                        }),
+                );
+            }
+            box_el
+        });
+
+        Some(
+            col()
+                .w_full()
+                .p(px(if compact_v { 10. } else { 12. }))
+                .gap(px(8.))
+                .rounded(px(14.))
+                .bg(t.c("bg-surface"))
+                .shadow(inset_ring(t.c("border-subtle")))
+                .when_some(role_check_box, |d, box_el| d.child(box_el))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(icon("FlowIcon", 13., t.c("control-on")))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-secondary"))
+                                        .truncate()
+                                        .child(summary_text),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_shrink_0()
+                                .gap(px(4.))
+                                .when(!read_only, |d| {
+                                    d.child(
+                                        row()
+                                            .id("composer-wf-live-blueprint-edit")
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .gap(px(4.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.c("bg-hover")))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.preserve_draft_for_navigation(cx);
+                                                this.composer.open_menu = None;
+                                                this.open_live_workflows(window, cx);
+                                                this.open_live_workflow_edit(
+                                                    wf_id_edit.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon(
+                                                "PencilEdit02Icon",
+                                                11.5,
+                                                t.c("text-secondary"),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.c("text-secondary"))
+                                                    .child(t.tr("Edit", "编排")),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    row()
+                                        .id("composer-wf-live-blueprint-options")
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .gap(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(t.c("bg-subtle"))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.c("bg-hover")))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let raw = this.preserve_draft_for_navigation(cx);
+                                            let proj = this
+                                                .sessions
+                                                .get(this.active)
+                                                .map(|s| s.project.trim().to_owned())
+                                                .unwrap_or_default();
+                                            this.composer.open_menu = None;
+                                            this.open_live_workflows_from_session(
+                                                proj, raw, window, cx,
+                                            );
+                                            this.open_live_workflow_start(
+                                                wf_id_opts.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon("Settings01Icon", 11.5, t.c("control-on")))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("control-on"))
+                                                .child(t.tr("Start options", "启动选项")),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(steps_col),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1997,5 +3328,65 @@ mod tests {
         let last_id = wfs.last().unwrap().id.clone();
         let sorted = sort_workflow_indices(&wfs, &[last_id]);
         assert_eq!(sorted[0], wfs.len() - 1);
+    }
+
+    #[test]
+    fn live_workflows_sort_chain_and_pause_counts_accurately() {
+        let a: WireWorkflowItem = serde_json::from_value(serde_json::json!({
+            "id": "wf-a",
+            "name": "Alpha",
+            "shortName": null,
+            "description": "First flow",
+            "when": null,
+            "format": 2,
+            "source": "user",
+            "readOnly": false,
+            "removable": true,
+            "pluginName": null,
+            "approval": "approved",
+            "enabled": true,
+            "usable": true,
+            "stepCount": 2,
+            "sendBackLimit": null,
+            "maxRounds": null,
+            "maxDurationMinutes": null,
+            "problems": [],
+            "steps": [
+                { "id": "s1", "name": "Plan", "mode": "review", "by": "agent", "handIn": "document", "youReview": true, "role": null, "hint": null, "outcomes": [], "pin": null },
+                { "id": "s2", "name": "Build", "mode": "auto", "by": "agent", "handIn": "code", "youReview": false, "role": null, "hint": null, "outcomes": [], "pin": null }
+            ]
+        }))
+        .unwrap();
+        let b: WireWorkflowItem = serde_json::from_value(serde_json::json!({
+            "id": "wf-b",
+            "name": "Beta",
+            "shortName": null,
+            "description": "Second flow",
+            "when": null,
+            "format": 2,
+            "source": "user",
+            "readOnly": false,
+            "removable": true,
+            "pluginName": null,
+            "approval": "approved",
+            "enabled": true,
+            "usable": true,
+            "stepCount": 0,
+            "sendBackLimit": null,
+            "maxRounds": null,
+            "maxDurationMinutes": null,
+            "problems": [],
+            "steps": []
+        }))
+        .unwrap();
+        let refs = vec![&a, &b];
+        assert_eq!(
+            sort_live_workflow_indices(&refs, &["wf-b".to_string()]),
+            vec![1, 0]
+        );
+        assert_eq!(live_step_chain_summary(&a), "Plan → Build");
+        assert_eq!(live_step_chain_summary(&b), "Second flow");
+        assert_eq!(live_pause_gate_count(&a), 1);
+        assert_eq!(live_pause_gate_count(&b), 0);
     }
 }

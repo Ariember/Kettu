@@ -2,7 +2,7 @@
 // is in a repository, and through a bounded walk of the folder when it is not.
 
 import type { Stats } from 'node:fs'
-import type { FileHandle } from 'node:fs/promises'
+import { realpath, stat, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 import {
   FILE_LIST_LIMIT,
@@ -12,7 +12,6 @@ import {
   HTML_PREVIEW_LIMIT,
   fileReadLimit,
   type DeviceFileContent,
-  type FileContent,
   type FileList,
   type FileSearch,
   type FileWritten,
@@ -22,6 +21,16 @@ import {
 import type { MediaFile, MediaGrant } from '@shared/media'
 import type { Platform } from '@shared/platform'
 import { HostError, invalidParams, notFound } from './errors'
+import {
+  DEFAULT_MACOS_XATTR_OPS,
+  KeyLock,
+  readContentWithEncoding,
+  replaceFileAtomically,
+  type EncodingChoiceOf,
+  type InPlaceHandle,
+  type MacosExtendedAttributesOps,
+  type VersionedFileContent,
+} from './files/io-helpers'
 import { commandFailureText, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './git/exec'
 import { t } from './i18n'
 import { mapLimit } from './map-limit'
@@ -54,13 +63,35 @@ import {
   prepareGitList,
   toNativeFsError,
   walkFilesStep,
+  type InternalFileList,
   type NestedRepoResult,
   type ResolvedNestedSummary,
   type WalkCursor,
   type WalkDelta,
-} from './native-file-list'
+} from './files/native-list'
 import { nativeTask } from './native-kernel'
-import { isAbsolutePath, pathKey } from './paths'
+import { canonicalizePath, isAbsolutePath, pathKey } from './paths'
+
+export {
+  answerFileList,
+  atomicWriteTempPathFor,
+  copyName,
+  createMacosExtendedAttributesOps,
+  isDirectoryRenameIntoItself,
+  oversizeVersionFromHandle,
+  parsePreservableMacosXattrs,
+  preserveFileMode,
+  readBytes,
+  readBytesAt,
+  versionOf,
+  writeAll,
+  writeHandleInPlace,
+  type EncodingChoiceOf,
+  type InPlaceHandle,
+  type MacosExtendedAttributesOps,
+  type RunSystemCommand,
+  type VersionedFileContent,
+} from './files/io-helpers'
 
 export interface FilesLimits {
   list: number
@@ -119,6 +150,12 @@ export interface FilesServiceDeps {
   trash(paths: string[]): Promise<void>
   /** Replaces the default limits, for tests. */
   limits?: Partial<FilesLimits>
+  /** Overrides temp-file fchmod during atomic replacement, for tests. */
+  chmodHandle?(handle: FileHandle, mode: number): Promise<void>
+  /** Wraps the open FileHandle used during in-place writes, for tests. */
+  wrapInPlaceHandle?(handle: FileHandle): InPlaceHandle
+  /** Overrides macOS extended-attribute detection and migration during atomic replacement, for tests. */
+  macosExtendedAttributes?: MacosExtendedAttributesOps
 }
 
 /**
@@ -132,57 +169,13 @@ function gitOutput(label: string, result: ExecResult): string | null {
   return result.code === 0 ? result.stdout : null
 }
 
-/** `FileContent` with a version token on `binary` and `too-large` results for conflict checks. */
-export type VersionedFileContent =
-  | Exclude<FileContent, { kind: 'binary' | 'too-large' }>
-  | (Extract<FileContent, { kind: 'binary' }> & { version: string })
-  | (Extract<FileContent, { kind: 'too-large' }> & { version: string })
-
-/** Bounded read from an already authorized media or artifact handle. */
-export async function readBytes(handle: Pick<FileHandle, 'read'>, length: number): Promise<Buffer> {
-  const buffer = Buffer.allocUnsafe(length)
-  let filled = 0
-  while (filled < length) {
-    const { bytesRead } = await handle.read(buffer, filled, length - filled, filled)
-    if (bytesRead === 0) break
-    filled += bytesRead
-  }
-  return buffer.subarray(0, filled)
+const isGone = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
 /** What `upload` puts in the project: bytes a window or device sent, or a path main granted. */
 export type UploadSource = { bytes: ArrayBuffer } | { path: string }
-
-class KeyLock {
-  private readonly tails = new Map<string, Promise<void>>()
-
-  async run<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
-    const ordered = [...new Set(keys)].sort()
-    return this.acquire(ordered, 0, fn)
-  }
-
-  private async acquire<T>(
-    keys: readonly string[],
-    index: number,
-    fn: () => Promise<T>,
-  ): Promise<T> {
-    if (index >= keys.length) return fn()
-    const key = keys[index]!
-    const prev = this.tails.get(key) ?? Promise.resolve()
-    let release!: () => void
-    const next = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    this.tails.set(key, next)
-    await prev
-    try {
-      return await this.acquire(keys, index + 1, fn)
-    } finally {
-      release()
-      if (this.tails.get(key) === next) this.tails.delete(key)
-    }
-  }
-}
 
 export class FilesService {
   private readonly limits: FilesLimits
@@ -199,9 +192,75 @@ export class FilesService {
     return this.deps.platform === 'darwin' ? key.toLowerCase() : key
   }
 
+  /**
+   * Runs `fn` while nothing else of the host writes, moves or renames the entries at the real paths
+   * `reals`, which are inside `top`. For a caller that has checked them itself.
+   */
+  exclusive<T>(top: string, reals: readonly string[], fn: () => Promise<T>): Promise<T> {
+    return this.locks.runLock(
+      {
+        exclusive: reals.map((real) => this.lockKey(real)),
+        shared: reals.flatMap((real) => this.ancestorLockKeys(top, real)),
+      },
+      fn,
+    )
+  }
+
+  /**
+   * Replaces the regular file at the real path `real` as `write` does, for a caller that has
+   * checked it and holds it with `exclusive`. `check` runs once the new bytes are beside the file
+   * and stops them from taking its place by throwing.
+   */
+  replaceAllowed(
+    real: string,
+    bytes: Buffer,
+    mode: number,
+    check: () => Promise<void>,
+  ): Promise<FileWritten> {
+    return replaceFileAtomically(real, bytes, mode, this.limits.read, {
+      platform: this.deps.platform,
+      macosXattrs: this.macosXattrs(),
+      chmodHandle: this.deps.chmodHandle,
+      wrapInPlaceHandle: this.deps.wrapInPlaceHandle,
+      check,
+    })
+  }
+
+  /** Canonical lock keys for every ancestor directory strictly between `top` and `real`. */
+  private ancestorLockKeys(top: string, real: string): string[] {
+    const topKey = this.lockKey(top)
+    const keys: string[] = []
+    let current = this.paths.dirname(real)
+    while (current !== real) {
+      const key = this.lockKey(current)
+      if (key === topKey || !this.within(top, current)) break
+      keys.push(key)
+      const parent = this.paths.dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+    return keys
+  }
+
+  /** Whether the real path `inner` is `outer` or inside it. */
+  private within(outer: string, inner: string): boolean {
+    const outerKey = pathKey(outer, this.deps.platform)
+    const innerKey = pathKey(inner, this.deps.platform)
+    const prefix = outerKey.endsWith(this.paths.sep) ? outerKey : outerKey + this.paths.sep
+    return innerKey === outerKey || innerKey.startsWith(prefix)
+  }
+
+  private macosXattrs(): MacosExtendedAttributesOps | null {
+    if (this.deps.platform !== 'darwin') return null
+    if (this.deps.macosExtendedAttributes) return this.deps.macosExtendedAttributes
+    return process.platform === 'darwin' ? DEFAULT_MACOS_XATTR_OPS : null
+  }
+
   /** The files under `root`, relative and sorted. `root` is a canonical project path. */
   async list(root: string): Promise<FileList> {
-    return (await this.listGit(root, this.limits.list, 0)) ?? this.walk(root, this.limits.list)
+    return (
+      (await this.listGit(root, this.limits.list, 0)) ?? (await this.walk(root, this.limits.list))
+    ).list
   }
 
   /**
@@ -209,7 +268,11 @@ export class FilesService {
    * reported with a trailing slash and tracked gitlink submodules) instead of dropping them.
    * Returns null when `root` is not in a git repository or git is unavailable.
    */
-  private async listGit(root: string, limit: number, depth: number): Promise<FileList | null> {
+  private async listGit(
+    root: string,
+    limit: number,
+    depth: number,
+  ): Promise<InternalFileList | null> {
     const [staged, others, deleted, untracked, excluded] = await Promise.all([
       this.git(root, ['ls-files', '-z', '--stage']),
       this.git(root, ['ls-files', '-z', '--others', '--exclude-standard']),
@@ -262,21 +325,29 @@ export class FilesService {
     // Git names the project's own folder when it ignores all of it, so nothing else is listed.
     if (prepared.kind === 'ignoredAll') {
       return {
-        paths: prepared.paths,
-        folders: empty,
-        ignored: prepared.own.files,
-        ignoredFolders: prepared.own.folders,
-        ...(prepared.own.externalSymlinks && { externalSymlinks: prepared.own.externalSymlinks }),
-        truncated: prepared.pathsTruncated || prepared.own.truncated,
+        list: {
+          paths: prepared.paths,
+          folders: empty,
+          ignored: prepared.own.files,
+          ignoredFolders: prepared.own.folders,
+          ...(prepared.partialFolders && { partialFolders: prepared.partialFolders }),
+          ...(prepared.own.externalSymlinks && { externalSymlinks: prepared.own.externalSymlinks }),
+          truncated: prepared.pathsTruncated || prepared.own.truncated,
+        },
+        rootTruncated: prepared.rootTruncated === true,
       }
     }
     if (prepared.kind === 'ready') {
       return {
-        paths: prepared.paths,
-        folders: empty,
-        ignored: prepared.ignored,
-        ignoredFolders: prepared.ignoredFolders,
-        truncated: prepared.truncated,
+        list: {
+          paths: prepared.paths,
+          folders: empty,
+          ignored: prepared.ignored,
+          ignoredFolders: prepared.ignoredFolders,
+          ...(prepared.partialFolders && { partialFolders: prepared.partialFolders }),
+          truncated: prepared.truncated,
+        },
+        rootTruncated: prepared.rootTruncated === true,
       }
     }
 
@@ -289,15 +360,13 @@ export class FilesService {
           const sub = hasGit
             ? await this.listGit(subRoot, prepared.subLimit, depth + 1)
             : await this.walk(subRoot, prepared.subLimit, depth + 1)
-          return sub ? { prefix, sub } : null
+          return sub ? { prefix, sub: sub.list, rootTruncated: sub.rootTruncated } : null
         } catch {
           return null
         }
       },
     )
-    const nestedResults: NestedRepoResult[] = results.filter(
-      (item): item is NestedRepoResult => item !== null,
-    )
+    const nestedResults: NestedRepoResult[] = results.filter((item) => item !== null)
     return finalizeGitList({
       limit,
       folderLimit: this.limits.folders,
@@ -374,8 +443,9 @@ export class FilesService {
   /**
    * A file's text, or its grant when it is media or a document, or why there is none.
    * `relativePath` uses `/` between segments. A file named as media is one only if its first
-   * bytes say so; `asText` reads
-   * it as any other file. A paired `device` gets media described instead of granted.
+   * bytes say so; `asText` reads it as any other file. A paired `device` gets media described
+   * instead of granted. With `choiceOf` the text is for showing: in the encoding chosen or
+   * recognized. Without it, as for agents, it is always read as UTF-8.
    */
   read(root: string, relativePath: string, asText?: boolean): Promise<VersionedFileContent>
   read(
@@ -383,14 +453,16 @@ export class FilesService {
     relativePath: string,
     asText: boolean | undefined,
     device: boolean,
+    choiceOf?: EncodingChoiceOf,
   ): Promise<VersionedFileContent | DeviceFileContent>
   async read(
     root: string,
     relativePath: string,
     asText = false,
     device = false,
+    choiceOf?: EncodingChoiceOf,
   ): Promise<VersionedFileContent | DeviceFileContent> {
-    if (asText) {
+    if (asText && !choiceOf) {
       return readProjectFileNative(
         root,
         relativePath,
@@ -404,13 +476,19 @@ export class FilesService {
       real,
       stat: nativeStat,
     } = await inspectFileNative(root, relativePath, this.deps.platform)
-    const info = { ...nativeStat, isFile: () => nativeStat.kind === 'file' }
-    if (device) {
-      const media = await this.deps.describeMedia(real, info)
-      if (media) return { kind: 'media', path: relative, media }
-    } else {
-      const grant = await this.deps.media(real, info)
-      if (grant) return { kind: 'media', path: relative, grant }
+    if (!asText) {
+      const info = { ...nativeStat, isFile: () => nativeStat.kind === 'file' }
+      if (device) {
+        const media = await this.deps.describeMedia(real, info)
+        if (media) return { kind: 'media', path: relative, media }
+      } else {
+        const grant = await this.deps.media(real, info)
+        if (grant) return { kind: 'media', path: relative, grant }
+      }
+    }
+    if (choiceOf) {
+      const choice = await choiceOf(this.paths.join(root, relative))
+      return readContentWithEncoding(real, relative, this.readLimit(relative), choice)
     }
     return readContentNative(real, relative, this.readLimit(relative))
   }
@@ -433,6 +511,43 @@ export class FilesService {
    */
   async stat(root: string, relativePath: string): Promise<ProjectPathStat | null> {
     return statProjectPathNative(root, relativePath, this.deps.platform)
+  }
+
+  /**
+   * Where the link at `relativePath`, or the first link above it that leaves the project, leads. It
+   * goes no further than that link, so nothing beyond it can be asked about, and reads nothing there.
+   */
+  async linkTarget(
+    root: string,
+    relativePath: string,
+  ): Promise<
+    | { kind: 'outside'; path: string; target: string }
+    | { kind: 'inside' | 'file' | 'missing' | 'loop' }
+  > {
+    const relative = this.editable(relativePath)
+    let top: string
+    try {
+      top = await canonicalizePath(root, this.deps.platform, (value) => realpath(value))
+    } catch (error) {
+      throw this.fsError(error, root)
+    }
+    const segments = relative.split('/')
+    let real = top
+    for (const [i, segment] of segments.entries()) {
+      try {
+        real = await canonicalizePath(this.paths.join(real, segment), this.deps.platform, (value) =>
+          realpath(value),
+        )
+        if (this.within(top, real)) continue
+        if (!(await stat(real)).isDirectory()) return { kind: 'file' }
+      } catch (error) {
+        if (isGone(error)) return { kind: 'missing' }
+        if ((error as NodeJS.ErrnoException).code === 'ELOOP') return { kind: 'loop' }
+        throw this.fsError(error, relative)
+      }
+      return { kind: 'outside', path: segments.slice(0, i + 1).join('/'), target: real }
+    }
+    return { kind: 'inside' }
   }
 
   /**
@@ -463,11 +578,12 @@ export class FilesService {
       throw invalidParams(t('files.textTooLarge', { bytes: limit }))
     }
     // Serialize version check and atomic commit per canonical file identity so concurrent saves
-    // against the same base version cannot both pass before either writes.
+    // against the same base version cannot both pass before either writes, and take shared locks
+    // on ancestor folders so a concurrent parent directory rename waits for the write.
     for (let attempt = 0; attempt < 4; attempt++) {
       const real = await resolveInsideNative(root, relative, this.deps.platform)
       const key = this.lockKey(real)
-      const written = await this.locks.run([key], async () => {
+      const written = await this.exclusive(root, [real], async () => {
         const result = await writeTextNative(
           {
             root,
@@ -499,8 +615,15 @@ export class FilesService {
   async rename(root: string, from: string, to: string): Promise<void> {
     const plan = await prepareRenameNative(root, from, to, this.deps.platform)
     if (plan === null) return
-    await this.locks.run([plan.realLockKey, plan.destLockKey], () =>
-      commitRenameNative(root, plan, this.deps.platform),
+    await this.locks.runLock(
+      {
+        exclusive: [plan.realLockKey, plan.destLockKey],
+        shared: [
+          ...this.ancestorLockKeys(root, plan.source),
+          ...this.ancestorLockKeys(root, plan.target),
+        ],
+      },
+      () => commitRenameNative(root, plan, this.deps.platform),
     )
   }
 
@@ -634,7 +757,7 @@ export class FilesService {
   }
 
   /** Lines that contain `query`, ignoring case. The query is literal text, not a pattern. */
-  async search(root: string, query: string): Promise<FileSearch> {
+  async search(root: string, query: string, limit = this.limits.search): Promise<FileSearch> {
     if (query === '') throw invalidParams('query must not be empty')
     // Matching is by line, and git would take a line break as two patterns.
     if (/[\r\n]/.test(query)) return EMPTY_SEARCH
@@ -654,24 +777,24 @@ export class FilesService {
     ])
     if (result.failure === 'max-buffer') {
       return {
-        ...(await this.parseGrepOutput(result.stdout, query)),
+        ...(await this.parseGrepOutput(result.stdout, query, limit)),
         truncated: true,
       }
     }
     // Without --full-name the paths are relative to `root`, which may be below the repository's top.
     if (result.failure === null && result.code === 1) return EMPTY_SEARCH
     const output = gitOutput('git grep', result)
-    if (output === null) return this.scan(root, query)
-    return this.parseGrepOutput(output, query)
+    if (output === null) return this.scan(root, query, limit)
+    return this.parseGrepOutput(output, query, limit)
   }
 
-  private async parseGrepOutput(output: string, query: string): Promise<FileSearch> {
+  private async parseGrepOutput(output: string, query: string, limit: number): Promise<FileSearch> {
     if (output === '') return EMPTY_SEARCH
     return nativeTask<FileSearch>(
       'files.parseGrep',
       {
         query,
-        limit: this.limits.search,
+        limit,
         matchChars: this.limits.matchChars,
       },
       output,
@@ -697,12 +820,13 @@ export class FilesService {
     limit: number,
     nestedDepth = 0,
     maxDepth = this.limits.depth,
-  ): Promise<FileList> {
+  ): Promise<InternalFileList> {
     const deltas: WalkDelta[] = []
     const nestedResults: NestedRepoResult[] = []
     let cursor: WalkCursor | undefined
     let resolvedNested: ResolvedNestedSummary[] | undefined
     let truncated: boolean
+    let walkRootTruncated: boolean
 
     for (;;) {
       const step = await walkFilesStep({
@@ -719,16 +843,18 @@ export class FilesService {
         throw this.fsError(toNativeFsError(step.error), root)
       }
       if (step.kind === 'done') {
-        return step.list
+        return { list: step.list, rootTruncated: step.rootTruncated === true }
       }
       if (step.kind === 'finished') {
         deltas.push(step.delta)
         truncated = step.truncated
+        walkRootTruncated = step.walkRootTruncated === true
         break
       }
 
       deltas.push(step.delta)
       truncated = step.cursor.truncated
+      walkRootTruncated = step.cursor.walkRootTruncated === true
       const results = await mapLimit(step.nestedRepos, NESTED_REPO_CONCURRENCY, async (prefix) => {
         const subRoot = this.paths.join(root, ...prefix.split('/'))
         const prefixDepth = prefix.split('/').length
@@ -741,7 +867,7 @@ export class FilesService {
               nestedDepth + 1,
               Math.max(0, maxDepth - prefixDepth),
             ))
-          return { prefix, sub }
+          return { prefix, sub: sub.list, rootTruncated: sub.rootTruncated }
         } catch {
           return null
         }
@@ -765,13 +891,16 @@ export class FilesService {
       folderLimit: this.limits.folders,
       deltas,
       truncated,
+      walkRootTruncated,
       nested: nestedResults,
     })
   }
 
   /** Search for a project that git cannot answer for: scans walked files in the host kernel. */
-  private async scan(root: string, query: string): Promise<FileSearch> {
-    const { paths, truncated: walkTruncated } = await this.walk(root, this.limits.scanFiles)
+  private async scan(root: string, query: string, limit: number): Promise<FileSearch> {
+    const {
+      list: { paths, truncated: walkTruncated },
+    } = await this.walk(root, this.limits.scanFiles)
     if (paths.length === 0) return { matches: [], truncated: walkTruncated }
     return nativeTask<FileSearch>('files.scanFiles', {
       root,
@@ -781,7 +910,7 @@ export class FilesService {
       walkTruncated,
       readLimit: this.limits.read,
       htmlReadLimit: this.limits.htmlRead,
-      searchLimit: this.limits.search,
+      searchLimit: limit,
       matchChars: this.limits.matchChars,
       scanBytes: this.limits.scanBytes,
     })
@@ -825,6 +954,9 @@ export class FilesService {
     const code = (error as NodeJS.ErrnoException | undefined)?.code
     if (code === 'ENOENT' || code === 'ENOTDIR')
       return notFound(t('files.notExist', { path: subject }))
+    if (code === 'EISDIR') {
+      return invalidParams(t('files.notFile', { path: subject }), { reason: 'is_directory' })
+    }
     return error instanceof Error ? error : new Error(String(error))
   }
 }

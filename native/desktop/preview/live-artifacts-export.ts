@@ -1,24 +1,67 @@
-// Bounded single-file artifact export over host `artifacts.export` (docx/md/pptx/xlsx/csv).
-// Enforces type/version/sheet validation, 6 MiB binary cap, and refuses multi-file silent drops.
+// Bounded single-file and multi-file artifact export over host `artifacts.export` and
+// `artifacts.file` (docx/md/pptx/xlsx/csv/html). Enforces type/version/sheet validation,
+// per-file and bundle size caps, path safety, and never drops attached images silently.
 import { Buffer } from 'node:buffer'
 import { isImagePath } from '@shared/artifact-document'
+import { ARTIFACT_ENTRY, artifactPathProblem } from '@shared/artifact-files'
 import { CONTENT_ENTRIES, type ArtifactTypeName } from '@shared/artifact-types'
 import { PreviewError } from './protocol'
 import type { HostRequester } from './replica'
 
 export const MAX_EXPORT_BYTES = 6 * 1024 * 1024
+export const MAX_EXPORT_BUNDLE_BYTES = 24 * 1024 * 1024
+export const MAX_EXPORT_BUNDLE_FILES = 128
 export const MAX_EXPORT_SHEET_INDEX = 255
 
-export type HostExportFormat = 'docx' | 'md' | 'pptx' | 'xlsx' | 'csv'
+export type HostExportFormat = 'docx' | 'md' | 'pptx' | 'xlsx' | 'csv' | 'html'
 
-const ALL_HOST_FORMATS: readonly HostExportFormat[] = ['docx', 'md', 'pptx', 'xlsx', 'csv']
+const ALL_HOST_FORMATS: readonly HostExportFormat[] = ['docx', 'md', 'pptx', 'xlsx', 'csv', 'html']
 
-export const HOST_EXPORT_FORMATS: Readonly<Record<ArtifactTypeName, readonly HostExportFormat[]>> =
-  {
-    document: ['docx', 'md'],
-    slides: ['pptx'],
-    sheet: ['xlsx', 'csv'],
-  }
+export const HOST_EXPORT_FORMATS: Readonly<
+  Record<ArtifactTypeName | 'web' | 'canvas', readonly HostExportFormat[]>
+> = {
+  document: ['docx', 'md'],
+  slides: ['pptx'],
+  sheet: ['xlsx', 'csv'],
+  web: ['html'],
+  canvas: ['html'],
+}
+
+const DISALLOWED_BUNDLE_EXTENSIONS = new Set([
+  'app',
+  'bash',
+  'bat',
+  'cmd',
+  'com',
+  'command',
+  'cpl',
+  'dll',
+  'dmg',
+  'exe',
+  'hta',
+  'inf',
+  'jar',
+  'jse',
+  'lnk',
+  'msi',
+  'msp',
+  'php',
+  'pif',
+  'pkg',
+  'pl',
+  'ps1',
+  'py',
+  'rb',
+  'reg',
+  'scr',
+  'sh',
+  'url',
+  'vbe',
+  'vbs',
+  'wsf',
+  'wsh',
+  'zsh',
+])
 
 const WINDOWS_RESERVED = new Set([
   'CON',
@@ -46,6 +89,12 @@ const WINDOWS_RESERVED = new Set([
   'LPT9',
 ])
 
+export interface WireExportBundleFile {
+  path: string
+  size: number
+  base64: string
+}
+
 export type WireExportResult =
   | {
       action: 'export'
@@ -57,6 +106,16 @@ export type WireExportResult =
       extension: HostExportFormat
       size: number
       base64: string
+    }
+  | {
+      action: 'export'
+      status: 'ready_bundle'
+      id: string
+      version: number
+      format: HostExportFormat
+      suggestedFolder: string
+      totalSize: number
+      files: WireExportBundleFile[]
     }
   | {
       action: 'export'
@@ -113,6 +172,10 @@ function fileExtensionLower(filePath: string): string | null {
 }
 
 export function safeExportFilename(rawTitle: unknown, format: HostExportFormat): string {
+  return `${safeExportFolderName(rawTitle)}.${format}`
+}
+
+export function safeExportFolderName(rawTitle: unknown): string {
   const base = typeof rawTitle === 'string' ? rawTitle : ''
   const cleaned = base
     .replace(/[\p{Cc}\ud800-\udfff]+/gu, ' ')
@@ -121,8 +184,106 @@ export function safeExportFilename(rawTitle: unknown, format: HostExportFormat):
     .slice(0, 76)
     .replace(/^[.\s]+|[.\s]+$/g, '')
   const stemHead = (cleaned.split('.')[0] ?? '').toUpperCase()
-  const stem = !cleaned || WINDOWS_RESERVED.has(stemHead) ? 'Artifact' : cleaned
-  return `${stem}.${format}`
+  return !cleaned || WINDOWS_RESERVED.has(stemHead) ? 'Artifact' : cleaned
+}
+
+function validateBundleEntryPath(filePath: string, format: HostExportFormat): string {
+  if (
+    typeof filePath !== 'string' ||
+    !filePath ||
+    filePath.length > 512 ||
+    hasControlChars(filePath) ||
+    filePath.includes('\\') ||
+    filePath.startsWith('/') ||
+    /^[a-zA-Z]:/.test(filePath) ||
+    artifactPathProblem(filePath) !== null
+  ) {
+    throw new PreviewError('request_failed')
+  }
+  const segments = filePath.split('/')
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes(':') || /[. ]$/.test(seg)) {
+      throw new PreviewError('request_failed')
+    }
+    const stemHead = (seg.split('.')[0] ?? '').toUpperCase()
+    if (WINDOWS_RESERVED.has(stemHead)) {
+      throw new PreviewError('request_failed')
+    }
+  }
+  const ext = fileExtensionLower(filePath)
+  if (ext && DISALLOWED_BUNDLE_EXTENSIONS.has(ext)) {
+    throw new PreviewError('request_failed')
+  }
+  if (format === 'md' && ext !== 'md' && !isImagePath(filePath)) {
+    throw new PreviewError('request_failed')
+  }
+  return filePath
+}
+
+function buildBundleExportResult(
+  id: string,
+  version: number,
+  format: HostExportFormat,
+  rawTitle: unknown,
+  rawFiles: readonly { path: string; bytes: Uint8Array }[],
+): WireExportResult {
+  if (rawFiles.length === 0 || rawFiles.length > MAX_EXPORT_BUNDLE_FILES) {
+    throw new PreviewError('request_failed')
+  }
+  const seenLower = new Set<string>()
+  let totalSize = 0
+  const files: WireExportBundleFile[] = []
+  for (const entry of rawFiles) {
+    const safePath = validateBundleEntryPath(entry.path, format)
+    const lower = safePath.toLowerCase()
+    if (seenLower.has(lower)) {
+      throw new PreviewError('request_failed')
+    }
+    seenLower.add(lower)
+    const size = entry.bytes.byteLength
+    if (size > MAX_EXPORT_BYTES) {
+      return {
+        action: 'export',
+        status: 'too_large',
+        id,
+        version,
+        format,
+        size,
+        maxBytes: MAX_EXPORT_BYTES,
+      }
+    }
+    totalSize += size
+    if (totalSize > MAX_EXPORT_BUNDLE_BYTES) {
+      return {
+        action: 'export',
+        status: 'too_large',
+        id,
+        version,
+        format,
+        size: totalSize,
+        maxBytes: MAX_EXPORT_BUNDLE_BYTES,
+      }
+    }
+    files.push({
+      path: safePath,
+      size,
+      base64: Buffer.from(
+        entry.bytes.buffer,
+        entry.bytes.byteOffset,
+        entry.bytes.byteLength,
+      ).toString('base64'),
+    })
+  }
+  return {
+    action: 'export',
+    status: 'ready_bundle',
+    id,
+    version,
+    format,
+    suggestedFolder: safeExportFolderName(rawTitle),
+    totalSize,
+    files,
+  }
 }
 
 export function parseHostExportFormat(value: unknown): HostExportFormat {
@@ -154,40 +315,113 @@ export async function exportSingleArtifact(
   sheet: number | undefined,
   maxStructuredBytes: number,
 ): Promise<WireExportResult> {
-  if (summary.kind !== 'document' && summary.kind !== 'slides' && summary.kind !== 'sheet') {
+  if (
+    summary.kind !== 'document' &&
+    summary.kind !== 'slides' &&
+    summary.kind !== 'sheet' &&
+    summary.kind !== 'web' &&
+    summary.kind !== 'canvas'
+  ) {
     throw new PreviewError('operation_restricted')
   }
-  const expectedType: ArtifactTypeName = summary.kind
-  if (!(HOST_EXPORT_FORMATS[expectedType] as readonly string[]).includes(format)) {
+  const allowedFormats = HOST_EXPORT_FORMATS[summary.kind]
+  if (!(allowedFormats as readonly string[]).includes(format)) {
     throw new PreviewError('operation_restricted')
   }
 
   const read: unknown = await port.request('artifacts.read', { id: summary.id, version })
-  if (
-    !isRecord(read) ||
-    read.version !== version ||
-    !Array.isArray(read.files) ||
-    !isRecord(read.type) ||
-    read.type.name !== expectedType
-  ) {
+  if (!isRecord(read) || read.version !== version || !Array.isArray(read.files)) {
     throw new PreviewError('conflict')
   }
 
-  // Markdown with images exports as a folder; never drop images silently.
-  if (format === 'md') {
-    const imageCount = read.files.filter(
-      (f) => isRecord(f) && typeof f.path === 'string' && isImagePath(f.path),
-    ).length
-    if (imageCount > 0) {
+  // Raw HTML/Canvas export reads the version's stored files (single .html or multi-file folder).
+  if (format === 'html') {
+    if (read.files.length === 0) {
+      throw new PreviewError('request_failed')
+    }
+    if (read.files.length > MAX_EXPORT_BUNDLE_FILES) {
       return {
         action: 'export',
-        status: 'multi_file',
+        status: 'too_large',
         id: summary.id,
         version,
         format,
-        fileCount: imageCount + 1,
+        size: read.files.length,
+        maxBytes: MAX_EXPORT_BUNDLE_FILES,
       }
     }
+    const collected: { path: string; bytes: Uint8Array }[] = []
+    let totalSize = 0
+    for (const fileInfo of read.files) {
+      if (!isRecord(fileInfo) || typeof fileInfo.path !== 'string') {
+        throw new PreviewError('request_failed')
+      }
+      const safePath = validateBundleEntryPath(fileInfo.path, 'html')
+      let bytes: Uint8Array | null
+      if (safePath === ARTIFACT_ENTRY && typeof read.html === 'string' && read.html.length > 0) {
+        bytes = new TextEncoder().encode(read.html)
+      } else {
+        const res: unknown = await port.request('artifacts.file', {
+          id: summary.id,
+          version,
+          path: safePath,
+        })
+        bytes = isRecord(res) ? toUint8Array(res.bytes) : null
+      }
+      if (!bytes) throw new PreviewError('request_failed')
+      if (bytes.byteLength > MAX_EXPORT_BYTES) {
+        return {
+          action: 'export',
+          status: 'too_large',
+          id: summary.id,
+          version,
+          format,
+          size: bytes.byteLength,
+          maxBytes: MAX_EXPORT_BYTES,
+        }
+      }
+      totalSize += bytes.byteLength
+      if (totalSize > MAX_EXPORT_BUNDLE_BYTES) {
+        return {
+          action: 'export',
+          status: 'too_large',
+          id: summary.id,
+          version,
+          format,
+          size: totalSize,
+          maxBytes: MAX_EXPORT_BUNDLE_BYTES,
+        }
+      }
+      collected.push({ path: safePath, bytes })
+    }
+    const title = typeof read.title === 'string' && read.title.trim() ? read.title : summary.title
+    if (collected.length === 1) {
+      const only = collected[0]!
+      const ext = fileExtensionLower(only.path)
+      if (ext === 'html' || ext === 'htm') {
+        return {
+          action: 'export',
+          status: 'ready',
+          id: summary.id,
+          version,
+          format: 'html',
+          suggestedName: safeExportFilename(title, 'html'),
+          extension: 'html',
+          size: only.bytes.byteLength,
+          base64: Buffer.from(
+            only.bytes.buffer,
+            only.bytes.byteOffset,
+            only.bytes.byteLength,
+          ).toString('base64'),
+        }
+      }
+    }
+    return buildBundleExportResult(summary.id, version, 'html', title, collected)
+  }
+
+  const expectedType = summary.kind as ArtifactTypeName
+  if (!isRecord(read.type) || read.type.name !== expectedType) {
+    throw new PreviewError('conflict')
   }
 
   // Validate CSV sheet index strictly against the requested version's workbook.
@@ -235,14 +469,22 @@ export async function exportSingleArtifact(
     throw new PreviewError('request_failed')
   }
   if (raw.files.length > 1) {
-    return {
-      action: 'export',
-      status: 'multi_file',
-      id: summary.id,
-      version,
-      format,
-      fileCount: raw.files.length,
+    const bundleFiles: { path: string; bytes: Uint8Array }[] = []
+    for (const item of raw.files) {
+      if (!isRecord(item) || typeof item.path !== 'string') {
+        throw new PreviewError('request_failed')
+      }
+      const bytes = toUint8Array(item.bytes)
+      if (!bytes) throw new PreviewError('request_failed')
+      bundleFiles.push({ path: item.path, bytes })
     }
+    const rawTitle =
+      typeof raw.title === 'string' && raw.title.trim()
+        ? raw.title
+        : typeof read.title === 'string' && read.title.trim()
+          ? read.title
+          : summary.title
+    return buildBundleExportResult(summary.id, version, format, rawTitle, bundleFiles)
   }
 
   const single = raw.files[0]

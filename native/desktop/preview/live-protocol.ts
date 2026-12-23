@@ -9,12 +9,19 @@ import {
 } from '@shared/agent-host'
 import { branchProblem } from '@shared/branch-name'
 import type { WorktreeState } from '@shared/git'
+import { MAX_WORKTREE_REPOSITORIES } from '../../../src/agent-host/storage'
 import type { Platform } from '@shared/platform'
 import { expiryOf, knownExpiry } from '@shared/prompt-cache'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { LiveAgent } from './live-agents'
 import type { SideRequest } from './side'
-import { parseAttachments, type LiveMessage } from './live-attachments'
+import {
+  parseAttachments,
+  parsePluginMentions,
+  parseTerminalRefs,
+  type LiveMessage,
+} from './live-attachments'
+import { sanitizeSessionPullRequests, type WireSessionPullRequest } from './live-git-pr'
 import {
   parseAdapterObject,
   parseEntryId,
@@ -27,7 +34,8 @@ import {
 } from './protocol'
 
 type SessionOp = 'cancel' | 'page' | 'choose' | 'unqueue' | 'sendnow' | 'resume'
-export type PanelRequest = SideRequest | Extract<AdapterRequest, { op: 'requests' | 'context' }>
+export type PanelRequest =
+  SideRequest | Extract<AdapterRequest, { op: 'requests' | 'context' | 'threadmedia' }>
 
 export const services = [
   'usage',
@@ -38,10 +46,13 @@ export const services = [
   'terminal',
   'projects',
   'sessions',
+  'insights',
+  'computer',
   'search',
   'options',
   'inbox',
   'artifacts',
+  'attachments',
   'routines',
   'market',
   'bots',
@@ -49,6 +60,7 @@ export const services = [
   'tasks',
   'roles',
   'memory',
+  'migration',
   'providers',
   'access',
   'worktrees',
@@ -66,6 +78,7 @@ export const services = [
   'drafts',
   'hosts',
   'hosting',
+  'tunnels',
   'remote',
   'rd',
   'ssh',
@@ -75,6 +88,28 @@ export const services = [
 ] as const
 export type ServiceName = (typeof services)[number]
 
+// Services owned strictly by the local desktop runtime (local settings, account, host
+// connections, local hosting, remote desktop/SSH/sharing management, link preview, drafts).
+// Every other service is backed by the connected host and authorized server-side.
+export const DESKTOP_LOCAL_SERVICES: ReadonlySet<ServiceName> = new Set<ServiceName>([
+  'settings',
+  'account',
+  'hosts',
+  'hosting',
+  'tunnels',
+  'remote',
+  'rd',
+  'ssh',
+  'sharing',
+  'devices',
+  'linkpreview',
+  'drafts',
+])
+
+export const ALLOWED_REMOTE_SERVICES: ReadonlySet<ServiceName> = new Set<ServiceName>(
+  services.filter((name) => !DESKTOP_LOCAL_SERVICES.has(name)),
+)
+
 export type ServiceRequest = {
   op: 'service'
   id: number
@@ -83,10 +118,15 @@ export type ServiceRequest = {
   data: unknown
 }
 
-export type CreateWorktree = {
-  base: string
-  branch?: string
-}
+export type CreateWorktree =
+  | {
+      base: string
+      branch?: string
+      repositories?: string[]
+    }
+  | {
+      path: string
+    }
 
 export type LiveRequest =
   | ServiceRequest
@@ -246,6 +286,13 @@ type LiveSummary = Pick<
   | 'pinScope'
   | 'archivedAt'
 > & {
+  origin?: SessionSummary['origin']
+  taskId?: string
+  stepName?: string
+  botId?: string
+  botName?: string
+  botVisibility?: 'bot_private' | 'project'
+  routineId?: string
   child: boolean
   parentId?: string
   background: boolean
@@ -254,6 +301,7 @@ type LiveSummary = Pick<
   handle?: string
   worktree?: LiveWorktree
   cache?: LiveSummaryCache
+  prs?: WireSessionPullRequest[]
 }
 
 export const LIVE_BINARY_MAGIC = new Uint8Array([0x00, 0x4b, 0x42, 0x01])
@@ -272,6 +320,7 @@ export type LiveBinaryFrame = {
 }
 
 export type LiveResponse =
+  | { v: 1; op: 'showwindow' }
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
   | LiveBinaryFrame
   | { v: 1; op: 'accepted'; id: number }
@@ -291,7 +340,10 @@ export type LiveResponse =
       epoch?: number
       entry?: string
     }
-  | (Extract<AdapterResponse, { op: 'thread' | 'side' | 'sideack' | 'context' | 'requests' }> & {
+  | (Extract<
+      AdapterResponse,
+      { op: 'thread' | 'side' | 'sideack' | 'context' | 'requests' | 'threadmedia' }
+    > & {
       epoch: number
     })
   | (Extract<AdapterResponse, { op: 'queued' }> & { entry?: string })
@@ -384,6 +436,7 @@ export function liveSummary(
   const scratch = session.scratch === true
   const worktree = projectLiveWorktree(session.worktree)
   const cache = projectLiveSummaryCache(session, accountKind)
+  const prs = sanitizeSessionPullRequests(session)
   return {
     id,
     agentId,
@@ -396,6 +449,19 @@ export function liveSummary(
     pinnedAt: session.pinnedAt,
     ...(session.pinScope === 'project' && { pinScope: session.pinScope }),
     archivedAt: session.archivedAt,
+    ...(session.origin !== 'user' && { origin: session.origin }),
+    ...(session.task && {
+      taskId: session.task.taskId,
+      stepName: session.task.stepName ?? session.task.stepPrefix ?? session.task.stepId,
+    }),
+    ...(session.bot && {
+      botId: session.bot.botId,
+      ...(session.bot.botName ? { botName: session.bot.botName } : {}),
+      ...(session.bot.visibility === 'bot_private' || session.bot.visibility === 'project'
+        ? { botVisibility: session.bot.visibility }
+        : {}),
+    }),
+    ...(session.routine && { routineId: session.routine.routineId }),
     child: session.parentId != null,
     ...(parentId !== undefined && { parentId }),
     background: hasActiveBackgroundWork(session) || session.workPending === true,
@@ -403,6 +469,7 @@ export function liveSummary(
     ...(scratch && { scratch: true as const }),
     ...(worktree !== undefined && { worktree }),
     ...(cache !== undefined && { cache }),
+    ...(prs !== undefined && { prs }),
   }
 }
 
@@ -433,13 +500,26 @@ function numberKey(value: unknown): number {
   return key
 }
 
-function parseCreateWorktree(value: unknown): CreateWorktree {
+function parseCreateWorktree(value: unknown, hostPlatform: Platform = platform): CreateWorktree {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     throw new PreviewError('invalid_request')
   const raw = value as Record<string, unknown>
-  if (Object.keys(raw).some((key) => key !== 'base' && key !== 'branch'))
+  if ('path' in raw) {
+    if (Object.keys(raw).some((key) => key !== 'path')) throw new PreviewError('unexpected_field')
+    const wtPath = raw.path
+    if (
+      typeof wtPath !== 'string' ||
+      wtPath.length === 0 ||
+      wtPath.length > 32_768 ||
+      !isAbsolutePath(wtPath, hostPlatform) ||
+      /[\p{Cc}\ud800-\udfff]/u.test(wtPath)
+    )
+      throw new PreviewError('invalid_request')
+    return { path: wtPath }
+  }
+  if (Object.keys(raw).some((key) => key !== 'base' && key !== 'branch' && key !== 'repositories'))
     throw new PreviewError('unexpected_field')
-  const { base, branch } = raw
+  const { base, branch, repositories: rawRepositories } = raw
   if (
     typeof base !== 'string' ||
     !base ||
@@ -457,20 +537,58 @@ function parseCreateWorktree(value: unknown): CreateWorktree {
   if (branch !== undefined) {
     if (typeof branch !== 'string' || branchProblem(branch) !== null)
       throw new PreviewError('invalid_request')
-    return { base, branch }
   }
-  return { base }
+  let repositories: string[] | undefined
+  if (rawRepositories !== undefined) {
+    if (
+      !Array.isArray(rawRepositories) ||
+      rawRepositories.length === 0 ||
+      rawRepositories.length > MAX_WORKTREE_REPOSITORIES
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const seen = new Set<string>()
+    repositories = []
+    for (const item of rawRepositories) {
+      const checked = projectPath(item, hostPlatform)
+      if (!seen.has(checked)) {
+        seen.add(checked)
+        repositories.push(checked)
+      }
+    }
+  }
+  return {
+    base,
+    ...(branch !== undefined ? { branch } : {}),
+    ...(repositories !== undefined ? { repositories } : {}),
+  }
 }
 
 function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
   const attachments =
     data.attachments === undefined ? undefined : parseAttachments(data.attachments)
-  if (attachments && data.text === '') return { text: '', attachments }
+  const pluginMentions =
+    data.pluginMentions === undefined ? undefined : parsePluginMentions(data.pluginMentions)
+  const terminalRefs =
+    data.terminalRefs === undefined ? undefined : parseTerminalRefs(data.terminalRefs)
+  if ((attachments || pluginMentions || terminalRefs) && data.text === '') {
+    return {
+      text: '',
+      ...(attachments && { attachments }),
+      ...(pluginMentions && { pluginMentions }),
+      ...(terminalRefs && { terminalRefs }),
+    }
+  }
   const prompt = parseAdapterObject({ v: 1, id, op: 'prompt', text: data.text })
   if (!prompt.ok) throw new PreviewError(prompt.error)
   if (prompt.request.op !== 'prompt' || /[\ud800-\udfff]/u.test(prompt.request.text))
     throw new PreviewError('invalid_request')
-  return { text: prompt.request.text, ...(attachments && { attachments }) }
+  return {
+    text: prompt.request.text,
+    ...(attachments && { attachments }),
+    ...(pluginMentions && { pluginMentions }),
+    ...(terminalRefs && { terminalRefs }),
+  }
 }
 
 export function parseLiveRequest(line: string, hostPlatform: Platform = platform): LiveRequest {
@@ -531,9 +649,21 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
       fields('epoch')
       return { op, id, epoch: numberKey(data.epoch) }
     case 'create': {
-      fields('epoch', 'project', 'agent', 'model', 'mode', 'worktree', 'text', 'attachments')
+      fields(
+        'epoch',
+        'project',
+        'agent',
+        'model',
+        'mode',
+        'worktree',
+        'text',
+        'attachments',
+        'pluginMentions',
+        'terminalRefs',
+      )
       const project = optionalProjectPath(data.project, hostPlatform)
-      const worktree = data.worktree === undefined ? undefined : parseCreateWorktree(data.worktree)
+      const worktree =
+        data.worktree === undefined ? undefined : parseCreateWorktree(data.worktree, hostPlatform)
       if (worktree && project === '') throw new PreviewError('invalid_request')
       return {
         op,
@@ -548,10 +678,10 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
       }
     }
     case 'prompt':
-      fields('text', 'attachments')
+      fields('text', 'attachments', 'pluginMentions', 'terminalRefs')
       return { v, op, id, ...liveMessage(id, data) }
     case 'queue': {
-      fields('text', 'now', 'token', 'attachments')
+      fields('text', 'now', 'token', 'attachments', 'pluginMentions', 'terminalRefs')
       const token = numberKey(data.token)
       if (typeof data.now !== 'boolean') throw new PreviewError('invalid_now')
       return { v, op, id, token, now: data.now, ...liveMessage(id, data) }
@@ -567,6 +697,7 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
         case 'sideclear':
         case 'context':
         case 'requests':
+        case 'threadmedia':
         case 'choose':
           return req
         case 'page':

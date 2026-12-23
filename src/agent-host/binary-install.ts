@@ -80,6 +80,13 @@ export interface BinaryInstalls {
    * installs the exact detected target version rather than drifting to a different channel.
    */
   selfUpdateVersion?(version: string): string[]
+  /**
+   * The update command only replaces the copy in the script's own folder, so a program found
+   * anywhere else gets no update command rather than a second copy.
+   */
+  selfUpdateScriptOnly?: true
+  /** What the update command prints when it fails, for one that exits with 0 even then; global. */
+  selfUpdateFailure?: RegExp
   /** Official release version endpoint for standalone/script installs. */
   versionCheck?: ProgramVersionCheck
   /** Direct release-manifest download/update spec for standalone single-binary CLIs. */
@@ -527,6 +534,10 @@ export function installMethodOf(
     const base = ctx.platform === 'win32' ? folder.toLowerCase().replaceAll('\\', '/') : folder
     return file.startsWith(base.endsWith('/') ? base : `${base}/`)
   }
+  // A formula's keg is named for it, which tells OpenCode 2's formula from OpenCode 1's. One that
+  // bundles the npm package keeps it in its own `lib/node_modules`, which npm must not touch.
+  const formula = installs.brew?.split('/').pop()
+  if (formula && file.includes(`/Cellar/${formula}/`)) return 'brew'
   const global = packageGlobalInstallOf(installs, realPath, ctx.platform)
   // A package manager's global store (pnpm/yarn/bun, or Unix npm `<prefix>/lib/node_modules`)
   // always beats script folders, including a pnpm global store nested under ~/.local/bin.
@@ -556,9 +567,6 @@ export function installMethodOf(
   ) {
     return 'script'
   }
-  // A formula's keg is named for it, which tells OpenCode 2's formula from OpenCode 1's.
-  const formula = installs.brew?.split('/').pop()
-  if (formula && file.includes(`/Cellar/${formula}/`)) return 'brew'
   if (brewCaskOf(installs, file, ctx.platform)) return 'brew'
   if (installs.winget && file.includes('/winget/')) return 'winget'
   if (global) return global.manager
@@ -575,8 +583,8 @@ export type PackageManager = Extract<ProgramMethod, 'npm' | 'pnpm' | 'bun' | 'ya
 export interface GlobalInstall {
   manager: PackageManager
   /**
-   * npm's prefix, pnpm's global dir or yarn's global folder; null for bun, which takes its folder
-   * from `BUN_INSTALL`, and for a copy npm installed outside a global prefix, as into a project.
+   * npm's prefix, pnpm's global dir, yarn's global folder or bun's `BUN_INSTALL` folder; null for
+   * a copy installed outside a global folder Kettu recognizes, as into a project.
    */
   dir: string | null
 }
@@ -600,15 +608,58 @@ export function globalInstallOf(
   const above = folded.slice(0, at)
   // The original spelling, with the platform's own separators.
   const original = (end: number): string => file.slice(0, end)
-  if (above.endsWith('/install/global')) return { manager: 'bun', dir: null }
+  if (above.endsWith('/install/global')) {
+    return { manager: 'bun', dir: original(at - '/install/global'.length) }
+  }
   // `~/.config/yarn/global`, or `%LOCALAPPDATA%\Yarn\Data\global` on Windows.
   if (/\/yarn(?:\/data)?\/global$/i.test(above)) return { manager: 'yarn', dir: original(at) }
+  // pnpm keeps global packages under `<global-dir>/5` until pnpm 10 and `<global-dir>/v11/<hash>`
+  // since pnpm 11 (including pnpm 12). Also recognize custom global dirs whose folder is not named
+  // `global` via pnpm's versioned 64-hex group hash layout (`<global-dir>/v11/<sha256>`).
+  const pnpm =
+    /^(.*\/global)\/(?:5|v\d+)(?:\/|$)/.exec(above) ??
+    /^(.+)\/v\d+\/[0-9a-f]{64}(?:\/|$)/.exec(above)
+  if (pnpm?.[1]) return { manager: 'pnpm', dir: original(pnpm[1].length) }
+  // pnpm's shared virtual store tells pnpm, but not the global dir that links to it.
+  if (/\/store\/v\d+\/links\//.test(above)) return { manager: 'pnpm', dir: null }
   // npm keeps global packages in `<prefix>/lib/node_modules` off Windows.
   if (!windows && above.endsWith('/lib')) return { manager: 'npm', dir: original(at - 4) }
-  // pnpm keeps them under `<global-dir>/5` until pnpm 10 and `<global-dir>/v11` since.
-  const pnpm = /^(.*\/global)\/(?:5|v\d+)(?:\/|$)/.exec(above)
-  if (pnpm?.[1]) return { manager: 'pnpm', dir: original(pnpm[1].length) }
-  return { manager: 'npm', dir: windows ? npmPrefixOf(file, npmPackage, platform) : null }
+  // On Windows the prefix itself holds `node_modules`; a tree nested in another is no prefix.
+  const nested = above.includes('/node_modules/')
+  return {
+    manager: 'npm',
+    dir: windows && !nested ? npmPrefixOf(file, npmPackage, platform) : null,
+  }
+}
+
+/** Folders of managers whose installs Kettu cannot update, by the part of the path that tells. */
+const OTHER_MANAGERS: readonly { name: string; at: RegExp }[] = [
+  { name: 'Volta', at: /\/\.volta\/|\/volta\/(?:bin|tools\/image\/packages)\// },
+  // mise's npm backend keeps each package in a folder of its own; its Node.js is npm's as usual.
+  { name: 'mise', at: /\/mise\/(?:shims|installs\/npm-[^/]+)\// },
+  { name: 'asdf', at: /\/\.asdf\/shims\// },
+  { name: 'proto', at: /\/\.proto\/(?:shims|bin)\// },
+  { name: 'Nix', at: /^\/nix\/store\/|\/\.nix-profile\// },
+  { name: 'Deno', at: /\/\.deno\/bin\// },
+  { name: 'Snap', at: /^\/snap\// },
+  { name: 'Scoop', at: /\/scoop\/(?:shims|apps\/(?!.*\/node_modules\/))/ },
+  { name: 'Chocolatey', at: /\/chocolatey\/(?:bin|lib)\// },
+]
+
+/**
+ * The manager that owns `file` when Kettu has no update command for its installs: npm or the
+ * program's own updater would put a second copy beside it. A Homebrew formula's bundled
+ * `node_modules` counts, unless it is the harness's own formula. Null for any other file.
+ */
+export function otherManagerOf(
+  installs: Pick<BinaryInstalls, 'brew'>,
+  file: string,
+  platform: Platform,
+): string | null {
+  const slashed = platform === 'win32' ? file.replaceAll('\\', '/').toLowerCase() : file
+  const keg = /\/Cellar\/([^/]+)\/[^/]+\/libexec\//.exec(slashed)?.[1]
+  if (keg) return keg === installs.brew?.split('/').pop() ? null : 'Homebrew'
+  return OTHER_MANAGERS.find((manager) => manager.at.test(slashed))?.name ?? null
 }
 
 /**
@@ -652,16 +703,137 @@ export function isAppManagedBinaryPath(file: string, platform: Platform): boolea
   return false
 }
 
+const SHELL_RUNTIME_BIN_RE = /^(?:node|bun|deno|sh|bash|dash|zsh|pwsh|cmd)(?:\.exe)?$/i
+
+const SHELL_SHIM_ANCHOR_RE =
+  /"\$(?:basedir_abs|basedir_win|basedir|\{(?:basedir_abs|basedir_win|basedir)\})(?:\/([^"$]+)"|"\/'([^']*(?:'\\''[^']*)*)')/g
+
 /**
- * The file a shell shim starts, as pnpm writes one for each global command: the last path it
- * quotes after `$basedir/`, other than Node.js itself, taken from the shim's folder. Null for any
- * other file.
+ * The file a POSIX shell shim starts, as npm and pnpm (including pnpm 12's `$basedir_abs` and
+ * `# cmd-shim-target=` shims) write one for each global command. Null for any other file.
  */
 export function shellShimTarget(text: string, shim: string): string | null {
-  if (!text.startsWith('#!/bin/sh')) return null
-  const quoted = [...text.matchAll(/"\$basedir\/([^"$]+)"/g)].map((match) => match[1] ?? '')
-  const target = quoted.filter((file) => path.posix.basename(file) !== 'node').at(-1)
+  if (!/^#!\/bin\/sh(?:\s|$)/.test(text)) return null
+  const lines = text.split(/\r?\n/)
+  let lastNonEmpty = ''
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!
+    if (line.trim().length > 0) {
+      lastNonEmpty = line
+      break
+    }
+  }
+  if (lastNonEmpty.startsWith('# cmd-shim-target=')) {
+    const raw = lastNonEmpty.slice('# cmd-shim-target='.length)
+    if (!raw || raw.startsWith('pkg:')) return null
+    // A Windows-host sh shim opened from WSL/POSIX carries a drive-letter marker (`C:/...`);
+    // fall through to `$basedir*` resolution so it resolves against the POSIX shim folder.
+    if (!/^[a-z]:[\\/]/i.test(raw)) {
+      return path.posix.resolve(path.posix.dirname(shim), raw)
+    }
+  }
+  // Legacy pnpm context-aware shims dispatch through `.pnpm-shim-v1`; without a usable
+  // `# cmd-shim-target=` marker above, there is no package target in the `exec` line.
+  if (lines.some((line) => line === '# pnpm-shim-style=context-aware')) return null
+
+  const execLines = lines.filter((line) => /^\s*exec\s+/.test(line))
+  const searchText =
+    execLines.length > 0
+      ? execLines.join('\n')
+      : lines.filter((line) => !/^\s*(?:export\s+)?NODE_PATH=/.test(line)).join('\n')
+
+  const targets: string[] = []
+  for (const match of searchText.matchAll(SHELL_SHIM_ANCHOR_RE)) {
+    const rel =
+      match[1] !== undefined
+        ? match[1]
+        : match[2] !== undefined
+          ? match[2].replaceAll("'\\''", "'")
+          : ''
+    if (!rel) continue
+    if (SHELL_RUNTIME_BIN_RE.test(path.posix.basename(rel))) continue
+    targets.push(rel)
+  }
+  const target = targets.at(-1)
   return target ? path.posix.resolve(path.posix.dirname(shim), target) : null
+}
+
+/** Sidecar paths pnpm 12 writes beside a native executable shim or hard-linked Windows `.exe`. */
+export interface PnpmNativeShimSidecars {
+  /** `.pnpm-shim-v1-<name>-target` holding the encoded target path. */
+  targetSidecar: string
+  /** Windows-only `.pnpm-exe-link-v1-<name>` marker beside a hard-linked single-file `.exe`. */
+  exeLinkRecord: string | null
+  /** Windows-only `<name>.cmd` sibling shim paired with `exeLinkRecord`. */
+  cmdSibling: string | null
+}
+
+/**
+ * Sidecar metadata paths pnpm 12 creates beside a native shim executable (on all platforms) or
+ * beside a hard-linked `.exe` bin on Windows. Null when `file` cannot carry pnpm 12 sidecars.
+ */
+export function pnpmNativeShimSidecars(
+  file: string,
+  platform: Platform,
+): PnpmNativeShimSidecars | null {
+  const p = platformPath(platform)
+  const dir = p.dirname(file)
+  const base = p.basename(file)
+  if (!base || base.startsWith('.')) return null
+  if (platform === 'win32') {
+    if (!/\.exe$/i.test(base)) return null
+    const name = base.slice(0, -4)
+    if (!name || name.startsWith('.')) return null
+    return {
+      targetSidecar: p.join(dir, `.pnpm-shim-v1-${name}-target`),
+      exeLinkRecord: p.join(dir, `.pnpm-exe-link-v1-${name}`),
+      cmdSibling: p.join(dir, `${name}.cmd`),
+    }
+  }
+  return {
+    targetSidecar: p.join(dir, `.pnpm-shim-v1-${base}-target`),
+    exeLinkRecord: null,
+    cmdSibling: null,
+  }
+}
+
+/**
+ * Decodes pnpm 12's `.pnpm-shim-v1-<name>-target` sidecar payload (UTF-8 on POSIX, UTF-16LE on
+ * Windows) and resolves the target path relative to `shim`'s directory. Returns null for empty,
+ * malformed, or virtual (`pkg:<name>`) targets.
+ */
+export function decodePnpmNativeShimTarget(
+  bytes: Uint8Array,
+  shim: string,
+  platform: Platform,
+): string | null {
+  if (bytes.byteLength === 0) return null
+  const windows = platform === 'win32'
+  if (windows && bytes.byteLength % 2 !== 0) return null
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const raw = windows ? buf.toString('utf16le') : buf.toString('utf8')
+  if (!raw) return null
+
+  let target: string
+  if (raw.startsWith('rustup:')) {
+    const rest = raw.slice('rustup:'.length)
+    const nul = rest.indexOf('\0')
+    if (nul < 0) return null
+    target = rest.slice(nul + 1)
+  } else if (raw.startsWith('exe:')) {
+    target = raw.slice('exe:'.length)
+  } else if (raw.startsWith('pkg:')) {
+    return null
+  } else {
+    target = raw
+  }
+  if (!target || target.includes('\0')) return null
+
+  const normalized = windows
+    ? target.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\([a-z]:\\)/i, '$1')
+    : target
+  const p = platformPath(platform)
+  return p.resolve(p.dirname(shim), normalized)
 }
 
 /**
@@ -687,8 +859,16 @@ export function npmPrefixOf(
 /** How a program is updated: the command shown, and what runs it, or a direct manifest update. */
 export interface UpdatePlan {
   command: string
-  run: { program: string; args: string[] } | null
+  run: { program: string; args: string[]; env?: Env } | null
   manifest?: { spec: ManifestBinarySpec; targetPath: string }
+  /** What the run prints when it fails, for a command whose exit code does not tell. */
+  failure?: RegExp
+}
+
+/** The failure a finished update printed although it exited with 0; null when it printed none. */
+export function printedFailure(plan: UpdatePlan, output: string): string | null {
+  // The last match says the most: a summary line comes before the reason.
+  return plan.failure ? (output.match(plan.failure)?.at(-1) ?? null) : null
 }
 
 /**
@@ -697,12 +877,16 @@ export interface UpdatePlan {
  * so a copy-pasted command targets the exact active binary.
  */
 export function selfUpdatePlan(
-  installs: Pick<BinaryInstalls, 'selfUpdate' | 'selfUpdateVersion'>,
+  installs: Pick<
+    BinaryInstalls,
+    'selfUpdate' | 'selfUpdateVersion' | 'selfUpdateScriptOnly' | 'selfUpdateFailure'
+  >,
   program: string,
   platform: Platform,
   fullPath = false,
   version?: string | null,
 ): UpdatePlan | null {
+  if (fullPath && installs.selfUpdateScriptOnly) return null
   const args =
     version && isVersion(version) && installs.selfUpdateVersion
       ? installs.selfUpdateVersion(version)
@@ -715,6 +899,7 @@ export function selfUpdatePlan(
   return {
     command: formatCommand(words, platform),
     run: { program, args },
+    ...(installs.selfUpdateFailure ? { failure: installs.selfUpdateFailure } : {}),
   }
 }
 
@@ -730,7 +915,7 @@ export async function updatePlan(
     program: string
     /** The npm prefix the program was installed under, which may not be the PATH npm's own. */
     npmPrefix?: string | null
-    /** pnpm's global dir or yarn's global folder the program was installed under. */
+    /** pnpm's global dir, yarn's global folder or bun's folder the program was installed under. */
     globalDir?: string | null
     /** The installed Homebrew cask token (e.g. `claude-code@latest`), when detected from Caskroom. */
     brewCask?: string | null
@@ -809,14 +994,31 @@ export async function updatePlan(
         npmSpec(installs, ctx.version ?? installs.npmTag ?? 'latest'),
       ]
       const tool = await findCommand(method, ctx)
+      // bun has no flag for its folder. One other than the environment's own is named, or bun would
+      // install a second copy.
+      const env =
+        method === 'bun' && ctx.globalDir && !isBunFolder(ctx.globalDir, ctx.env, platform)
+          ? { BUN_INSTALL: ctx.globalDir }
+          : null
       return {
-        command: formatCommand({ command: method, args }, platform),
-        run: tool ? { program: tool, args } : null,
+        command: formatCommand({ command: method, args, ...(env ? { env } : {}) }, platform),
+        run: tool ? { program: tool, args, ...(env ? { env } : {}) } : null,
       }
     }
     case 'archive':
       return null
   }
+}
+
+/** Whether bun installs global packages under `folder` in `env`: `BUN_INSTALL`, else `~/.bun`. */
+function isBunFolder(folder: string, env: Env, platform: Platform): boolean {
+  const p = platformPath(platform)
+  const own =
+    getEnv(env, 'BUN_INSTALL', platform)?.trim() ||
+    p.join(getEnv(env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? '', '.bun')
+  const fold = (value: string): string =>
+    platform === 'win32' ? p.resolve(value).toLowerCase() : p.resolve(value)
+  return fold(own) === fold(folder)
 }
 
 /** How pnpm, bun and yarn add and remove a global package. */
@@ -832,8 +1034,8 @@ const DIR_FLAG = { npm: '--prefix', pnpm: '--global-dir', yarn: '--global-folder
 
 /**
  * What removes a global package, with the tool that installed it, from the folder it was found
- * in; `tool` is the tool's name, looked up when it runs. Null for npm without its prefix, since
- * the PATH npm's own prefix may hold another copy.
+ * in; `tool` is the tool's name, looked up when it runs. Null for npm or pnpm without its folder,
+ * since the one on PATH may hold another copy.
  */
 export function uninstallPlan(
   manager: PackageManager,
@@ -841,7 +1043,7 @@ export function uninstallPlan(
   dir: string | null,
   platform: Platform,
 ): { command: string; tool: PackageManager; args: string[] } | null {
-  if (manager === 'npm' && !dir) return null
+  if ((manager === 'npm' || manager === 'pnpm') && !dir) return null
   const args = [
     ...GLOBAL_REMOVE[manager],
     ...(dir && manager !== 'bun' ? [DIR_FLAG[manager], dir] : []),

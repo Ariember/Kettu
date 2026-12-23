@@ -1,4 +1,4 @@
-use gpui::{Context, Div, FontWeight, SharedString, div, img, prelude::*, px};
+use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, img, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
 
 use crate::{
@@ -243,7 +243,8 @@ fn sound_controls(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
 fn sound_choices(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let settings = &this.settings;
-    let narrow = settings.row_state().narrow;
+    let row_state = settings.row_state();
+    let narrow = row_state.narrow;
     let options = Preset::ALL.map(|tone| (tone, tone.label(t), None));
     let mut list = col().gap(px(6.)).pt(px(2.)).pb(px(4.));
     if settings.open_menu == Some(TIMING_MENU) {
@@ -358,6 +359,7 @@ fn sound_choices(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         } else {
             row().justify_between()
         }
+        .id(scenario.row_id())
         .gap(px(10.))
         .py(px(7.))
         .px(px(10.))
@@ -366,27 +368,34 @@ fn sound_choices(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .border_color(t.c("border-subtle"))
         .bg(t.c("bg-subtle"))
         .child(
-            div()
+            col()
+                .flex_1()
                 .min_w_0()
-                .text_color(t.c("text-primary"))
-                .text_size(px(t.ui - 0.5))
-                .line_height(px(18.))
-                .font_weight(FontWeight(450.))
-                .child(label),
+                .gap(px(2.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_color(t.c("text-primary"))
+                        .text_size(px(t.ui - 0.5))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(450.))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_color(t.c("shell-muted"))
+                        .text_size(px(t.ui - 2.))
+                        .line_height(px(15.))
+                        .child(scenario.description(t)),
+                ),
         )
         .child(controls);
-        list = list.child(line);
+        list = list.child(row_state.apply(line, scenario.row_id(), t, true, label));
         if settings.open_menu == Some(scenario.menu()) {
-            let menu_id = match scenario {
-                Scenario::Approval => "notify-sound-approval-opt",
-                Scenario::TurnEnded => "notify-sound-turn-ended-opt",
-                Scenario::Bot => "notify-sound-bot-opt",
-                Scenario::Subtask => "notify-sound-subtask-opt",
-                Scenario::Error => "notify-sound-error-opt",
-            };
             list = list.child(inline_select_menu(
                 t,
-                menu_id,
+                scenario.menu_option_id(),
                 preset,
                 &options,
                 cx,
@@ -410,6 +419,60 @@ fn sound_choices(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         }
     }
     list
+}
+
+fn island_row(this: &Workbench, cx: &mut Context<Workbench>) -> Stateful<Div> {
+    let t = this.theme;
+    let flashed = this.settings.row_state();
+    let enabled = this.settings.notification_island;
+    let desc = if cfg!(target_os = "macos") {
+        if enabled {
+            t.setting("notifications.island.description")
+        } else {
+            t.setting("notifications.island.status.off")
+        }
+    } else if enabled {
+        t.tr(
+            "Show the floating in-window activity island for background sessions while Kettu is focused.",
+            "窗口位于前台时，以悬浮活动岛显示后台会话与任务提醒。",
+        )
+    } else {
+        t.setting("notifications.island.status.off")
+    };
+    let toggle = switch_btn(t, "sw-notify-island", enabled, false, cx, |this, _, cx| {
+        this.settings.notification_island = !this.settings.notification_island;
+        if !this.settings.notification_island {
+            this.clear_foreground_notice();
+        }
+        this.sync_live_settings(cx);
+        cx.notify();
+    });
+    let controls = row()
+        .gap(px(8.))
+        .when(cfg!(target_os = "macos"), |controls| {
+            controls.child(secondary_btn(
+                t,
+                "btn-island-market",
+                t.setting("notifications.island.manage"),
+                Some("ArrowUpRight01Icon"),
+                cx,
+                |this, window, cx| {
+                    this.close_settings(window, cx);
+                    this.navigate(Page::Marketplace, window, cx);
+                    this.open_market_nativeext_plugin("sh.kettu.dynamic-island", window, cx);
+                },
+            ))
+        })
+        .child(toggle);
+    setting_row(
+        t,
+        "notify-island",
+        flashed,
+        false,
+        t.setting("notifications.island.name"),
+        Some(desc),
+        controls,
+    )
 }
 
 pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
@@ -470,6 +533,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         cx,
                         |this, _, cx| {
                             this.settings.notify_permission = !this.settings.notify_permission;
+                            this.sync_live_settings(cx);
                             cx.notify();
                         },
                     ),
@@ -489,6 +553,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         cx,
                         |this, _, cx| {
                             this.settings.notify_turn_done = !this.settings.notify_turn_done;
+                            this.sync_live_settings(cx);
                             cx.notify();
                         },
                     ),
@@ -508,6 +573,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         cx,
                         |this, _, cx| {
                             this.settings.notify_routines = !this.settings.notify_routines;
+                            this.sync_live_settings(cx);
                             cx.notify();
                         },
                     ),
@@ -527,6 +593,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         cx,
                         |this, _, cx| {
                             this.settings.notify_failure = !this.settings.notify_failure;
+                            this.sync_live_settings(cx);
                             cx.notify();
                         },
                     ),
@@ -546,6 +613,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         cx,
                         |this, _, cx| {
                             this.settings.notify_bot_work = !this.settings.notify_bot_work;
+                            this.sync_live_settings(cx);
                             cx.notify();
                         },
                     ),
@@ -565,6 +633,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         cx,
                         |this, _, cx| {
                             this.settings.notify_updates = !this.settings.notify_updates;
+                            this.sync_live_settings(cx);
                             cx.notify();
                         },
                     ),
@@ -584,6 +653,27 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         cx,
                         |this, _, cx| {
                             this.settings.notify_plan_limits = !this.settings.notify_plan_limits;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(setting_row(
+                    t,
+                    "notify-plugins",
+                    flashed,
+                    false,
+                    t.setting("notifications.plugins.name"),
+                    Some(t.setting("notifications.plugins.description")),
+                    switch_btn(
+                        t,
+                        "sw-notify-plugins",
+                        this.settings.notify_plugins,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.notify_plugins = !this.settings.notify_plugins;
+                            this.sync_live_settings(cx);
                             cx.notify();
                         },
                     ),
@@ -599,27 +689,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
         .child(
             card(t, false)
                 .child(sound)
-                .when(cfg!(target_os = "macos"), |card| {
-                    card.child(setting_row(
-                        t,
-                        "notify-island",
-                        flashed,
-                        false,
-                        t.setting("notifications.island.name"),
-                        Some(t.setting("notifications.island.status.notInstalled")),
-                        secondary_btn(
-                            t,
-                            "btn-island-market",
-                            t.setting("notifications.island.install"),
-                            Some("ArrowUpRight01Icon"),
-                            cx,
-                            |this, window, cx| {
-                                this.close_settings(window, cx);
-                                this.navigate(Page::Marketplace, window, cx);
-                            },
-                        ),
-                    ))
-                })
+                .child(island_row(this, cx))
                 .when(!cfg!(target_os = "linux"), |card| {
                     let name = if cfg!(target_os = "macos") {
                         t.setting("notifications.badge.nameDock")
@@ -641,6 +711,7 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                             cx,
                             |this, _, cx| {
                                 this.settings.dock_badge = !this.settings.dock_badge;
+                                this.sync_live_settings(cx);
                                 cx.notify();
                             },
                         ),

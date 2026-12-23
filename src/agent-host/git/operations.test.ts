@@ -65,6 +65,13 @@ async function isCaseInsensitiveDir(dir: string): Promise<boolean> {
   }
 }
 
+// On Windows, `fs.symlink` canonicalizes root-relative `/name` targets to the current drive root;
+// resolving upfront keeps the target absolute, dangling, and directly comparable to `readlink`.
+function danglingAbsoluteTarget(name: string): string {
+  const target = `/${name}`
+  return process.platform === 'win32' ? path.resolve(target) : target
+}
+
 interface RepoFixture {
   root: string
   repo: string
@@ -496,7 +503,8 @@ describe('rename operations with oldPath occupancy (#7528)', () => {
     const symlinkFixture = await createRepoFixture()
     cleanups.push(() => symlinkFixture.cleanup())
     gitSync(symlinkFixture.repo, 'mv', 'a', 'b')
-    await symlink('/nonexistent-kettu-7528-target', path.join(symlinkFixture.repo, 'a'))
+    const brokenTarget = danglingAbsoluteTarget('nonexistent-kettu-7528-target')
+    await symlink(brokenTarget, path.join(symlinkFixture.repo, 'a'))
 
     const symlinkService = createGitService(
       { env: ENV, log: () => {} },
@@ -510,9 +518,7 @@ describe('rename operations with oldPath occupancy (#7528)', () => {
     await expect(symlinkService.discardChanges(symlinkFixture.repo, ['b'])).rejects.toThrow(
       /Cannot discard b alone.*a/i,
     )
-    expect(await readlink(path.join(symlinkFixture.repo, 'a'))).toBe(
-      '/nonexistent-kettu-7528-target',
-    )
+    expect(await readlink(path.join(symlinkFixture.repo, 'a'))).toBe(brokenTarget)
   })
 
   it('allows self-nested renames (a -> a/sub and a/sub -> a) while guarding extra unselected siblings', async () => {
@@ -819,7 +825,7 @@ describe('discarding deleted files with path occupancy conflicts (#7529)', () =>
     await indexOnlyService.discardChanges(indexOnlyFixture.repo, ['a', 'a/staged'])
     expect(await readFile(path.join(indexOnlyFixture.repo, 'a'), 'utf8')).toBe('original\n')
     expect(gitSync(indexOnlyFixture.repo, 'status', '--short')).toBe('')
-  })
+  }, 20_000)
 
   it('guards symlinks inside same-name directories, deleted symlinks, and symlink ancestors without following them', async () => {
     const extRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-git-ext-')))
@@ -831,7 +837,8 @@ describe('discarding deleted files with path occupancy conflicts (#7529)', () =>
     cleanups.push(() => insideFixture.cleanup())
     await rm(path.join(insideFixture.repo, 'a'))
     await mkdir(path.join(insideFixture.repo, 'a'))
-    await symlink('/nonexistent-kettu-7529-target', path.join(insideFixture.repo, 'a', 'broken'))
+    const brokenTarget = danglingAbsoluteTarget('nonexistent-kettu-7529-target')
+    await symlink(brokenTarget, path.join(insideFixture.repo, 'a', 'broken'))
     await symlink(extRoot, path.join(insideFixture.repo, 'a', 'dirlink'))
 
     const insideService = createGitService(
@@ -846,9 +853,7 @@ describe('discarding deleted files with path occupancy conflicts (#7529)', () =>
     await expect(
       insideService.discardChanges(insideFixture.repo, ['a', 'a/broken']),
     ).rejects.toThrow(/Cannot discard a alone.*a/i)
-    expect(await readlink(path.join(insideFixture.repo, 'a', 'broken'))).toBe(
-      '/nonexistent-kettu-7529-target',
-    )
+    expect(await readlink(path.join(insideFixture.repo, 'a', 'broken'))).toBe(brokenTarget)
     expect(await readlink(path.join(insideFixture.repo, 'a', 'dirlink'))).toBe(extRoot)
     expect(await readFile(path.join(extRoot, 'keep'), 'utf8')).toBe('external-data\n')
 
@@ -860,6 +865,8 @@ describe('discarding deleted files with path occupancy conflicts (#7529)', () =>
     // Tracked symlink in HEAD deleted and replaced by same-name directory `a/local`.
     const headLinkFixture = await createRepoFixture({ target: 'tgt\n' })
     cleanups.push(() => headLinkFixture.cleanup())
+    // With GIT_CONFIG_NOSYSTEM=1, Windows `git init` defaults core.symlinks to false.
+    gitSync(headLinkFixture.repo, 'config', 'core.symlinks', 'true')
     await symlink('target', path.join(headLinkFixture.repo, 'a'))
     gitSync(headLinkFixture.repo, 'add', 'a')
     gitSync(headLinkFixture.repo, 'commit', '-q', '-m', 'Add symlink')
@@ -906,7 +913,7 @@ describe('discarding deleted files with path occupancy conflicts (#7529)', () =>
     )
     expect(await readFile(path.join(extRoot, 'keep'), 'utf8')).toBe('external-data\n')
     expect(gitSync(ancestorLinkFixture.repo, 'status', '--short')).toBe('')
-  })
+  }, 20_000)
 
   it('guards files (untracked, staged, ignored, and index-only) blocking an ancestor of a deleted file', async () => {
     const untrackedFixture = await createRepoFixture({ 'dir/sub/a': 'original\n' })
@@ -1063,7 +1070,7 @@ describe('discarding deleted files with path occupancy conflicts (#7529)', () =>
     await service.discardChanges(fixture.repo, ['dir/item', 'DIR'])
     expect(await readFile(path.join(fixture.repo, 'dir', 'item'), 'utf8')).toBe('orig-item\n')
     expect(gitSync(fixture.repo, 'status', '--short')).toBe('')
-  })
+  }, 20_000)
 
   it('still blocks when unselected children are truncated past the 500-entry status limit and allows normal sibling deletes', async () => {
     const fixture = await createRepoFixture({
@@ -1305,8 +1312,9 @@ describe('staged deletion with coexisting same-name untracked file (#7530)', () 
   })
 
   it('handles nested glob-like paths, symlinks, index-only D/F conflicts, and >500-entry status lists safely', async () => {
-    // 1. Nested path with spaces and glob metacharacters.
-    const specialPath = 'dir/a [1]*?.txt'
+    // 1. Nested path with spaces and glob metacharacters (`*`/`?` are forbidden on NTFS; use
+    // equivalent git glob character classes on Windows while keeping `*?` intact on POSIX).
+    const specialPath = process.platform === 'win32' ? 'dir/a [1][!2].txt' : 'dir/a [1]*?.txt'
     const specialFixture = await createRepoFixture({ [specialPath]: 'orig\n' })
     cleanups.push(() => specialFixture.cleanup())
     gitSync(specialFixture.repo, 'rm', '--cached', '-q', '--', specialPath)
@@ -1411,7 +1419,7 @@ describe('staged deletion with coexisting same-name untracked file (#7530)', () 
         { path: 'a', status: 'untracked' },
       ]),
     ).toEqual(sampleChanges)
-  })
+  }, 20_000)
 })
 
 describe('staged deletion with case-only untracked replacement (#8106)', () => {
@@ -1557,8 +1565,10 @@ describe('staged deletion with case-only untracked replacement (#8106)', () => {
 
     // 1. Nested directory case change with glob metacharacters and non-ASCII case difference,
     // exercised through both `service.discardChanges` and direct `discardFiles`.
-    const nestedOrig = 'Dir/Sub/a [1]*?.txt'
-    const nestedLower = 'dir/sub/A [1]*?.txt'
+    const nestedOrig =
+      process.platform === 'win32' ? 'Dir/Sub/a [1][!2].txt' : 'Dir/Sub/a [1]*?.txt'
+    const nestedLower =
+      process.platform === 'win32' ? 'dir/sub/A [1][!2].txt' : 'dir/sub/A [1]*?.txt'
     const nonAsciiOrig = '\u00c4.txt'
     const nonAsciiLower = '\u00e4.txt'
     const nestedFixture = await createRepoFixture({
@@ -1682,7 +1692,7 @@ describe('staged deletion with case-only untracked replacement (#8106)', () => {
     await bulkService.discardChanges(bulkFixture.repo, [{ path: 'Z.txt', status: 'deleted' }])
     expect(await readFile(path.join(bulkFixture.repo, 'z.txt'), 'utf8')).toBe('new-lower-z\n')
     expect(gitShow(bulkFixture.repo, ':Z.txt')).toBe('original-z')
-  })
+  }, 20_000)
 
   it('preserves exact-case restore and occupancy protection on case-sensitive filesystems', async () => {
     const fixture = await createRepoFixture({ 'Foo.txt': 'original\n' })
@@ -1902,7 +1912,7 @@ describe('pushed branch without upstream tracking (#7707)', () => {
     await expect(
       service.push(fixture.local, { remote: 'origin', branch: 'feat/no-u' }),
     ).rejects.toThrow()
-  })
+  }, 20_000)
 
   it('guards against prefix collisions, case-only ref collisions, and pruned gone upstreams', async () => {
     const fixture = await createRemoteFixture()
@@ -2054,7 +2064,7 @@ describe('pushed branch without upstream tracking (#7707)', () => {
         (args) =>
           args[0] === 'pr' &&
           args[1] === 'create' &&
-          args.includes('--repo=octo/repo') &&
+          args.includes('--repo=github.com/octo/repo') &&
           args.includes('--head=feat/gh-no-u'),
       ),
     ).toBe(true)

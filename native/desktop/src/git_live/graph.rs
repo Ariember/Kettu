@@ -19,6 +19,7 @@ pub(crate) struct GraphRef {
     pub current: bool,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GraphCommit {
@@ -29,13 +30,28 @@ pub(crate) struct GraphCommit {
     pub subject: String,
     pub author: String,
     #[serde(default)]
+    pub author_initials: String,
+    #[serde(default)]
+    pub author_palette: usize,
+    #[serde(default)]
+    pub avatar_key: Option<String>,
+    #[serde(default)]
+    pub authored_at: u64,
+    #[serde(default)]
     pub refs: Vec<GraphRef>,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GraphPage {
     pub commits: Vec<GraphCommit>,
+    #[serde(default)]
+    pub head_oid: Option<String>,
+    #[serde(default)]
+    pub current_branch: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
     pub has_more: bool,
     pub next_skip: usize,
     #[serde(default)]
@@ -263,6 +279,10 @@ mod tests {
             parents: parents.iter().map(|p| (*p).to_owned()).collect(),
             subject: format!("commit {oid}"),
             author: "Dev".to_owned(),
+            author_initials: "D".to_owned(),
+            author_palette: 0,
+            avatar_key: None,
+            authored_at: 0,
             refs: Vec::new(),
         }
     }
@@ -291,6 +311,9 @@ mod tests {
         let mut state = GraphState::default();
         state.append_page(GraphPage {
             commits: vec![commit("c2", &["c1"])],
+            head_oid: None,
+            current_branch: None,
+            detached: false,
             has_more: true,
             next_skip: 1,
             omitted: 0,
@@ -299,6 +322,9 @@ mod tests {
         assert!(state.has_more);
         state.append_page(GraphPage {
             commits: vec![commit("c2", &["c1"]), commit("c1", &[])],
+            head_oid: None,
+            current_branch: None,
+            detached: false,
             has_more: false,
             next_skip: 2,
             omitted: 0,

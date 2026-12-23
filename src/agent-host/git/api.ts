@@ -14,6 +14,7 @@ import type {
   GitTools,
   IssueLookup,
   LogCommit,
+  MergeOptions,
   PullRequest,
   PullRequestStackLookup,
   PullRequestState,
@@ -25,7 +26,9 @@ import type {
   StashEntry,
 } from '@shared/git'
 import type { GitEntry, ToolEntry, ToolKind } from '@shared/thread'
+import type { EncodingChoice } from '../text-encoding/decode'
 import type { CommitContext } from './commit-context'
+import type { MergeRequest } from './merge'
 import type { PullRequestContext, PullRequestContextOptions } from './pull-request-context'
 import type { RepositoryTarget } from './repositories'
 import type { StarCheck } from './star'
@@ -118,6 +121,7 @@ export interface GitServiceApi {
   stashPop(projectPath: string, ref: string, oid?: string): Promise<GitOperation>
   /** Permanently removes a stash entry from the stack. */
   stashDrop(projectPath: string, ref: string, oid?: string): Promise<GitOperation>
+  /** Opens a pull request, or finds the open one that stands in its way, with `existing` set. */
   createPullRequest(
     projectPath: string,
     draft: {
@@ -127,7 +131,14 @@ export interface GitServiceApi {
       draft: boolean
       expected?: PullRequestExpectedTarget
     },
-  ): Promise<PullRequest>
+  ): Promise<PullRequest & { existing?: boolean }>
+  /** How the current branch's pull request at `url` can be merged now, or what is missing. */
+  mergeOptions(projectPath: string, url: string): Promise<MergeOptions>
+  /**
+   * Merges the current branch's pull request, only while its head and base are the ones given.
+   * Asked again while it runs, it answers with the same merge.
+   */
+  mergePullRequest(projectPath: string, request: MergeRequest): Promise<PullRequest>
   commit(projectPath: string, oid: string): Promise<CommitDetails>
   changes(projectPath: string): Promise<ChangedFile[]>
   /**
@@ -150,11 +161,21 @@ export interface GitServiceApi {
     path: string,
     oldPath: string | null,
     ref: string | null,
+    /** The encoding the user chose for a file, by its absolute path. */
+    choiceOf?: (file: string) => Promise<EncodingChoice>,
   ): Promise<FileDiff>
+  /** The root of the repository `projectPath` is in, or null outside one. */
+  repositoryRoot(projectPath: string): Promise<string | null>
   /** The local branches and the remotes; rejects outside a repository. */
   branches(projectPath: string): Promise<BranchList>
-  /** Read-only paginated commit history graph across branches, tags, and HEAD. */
-  graph(projectPath: string, options?: { limit?: number; skip?: number }): Promise<BranchGraphPage>
+  /**
+   * Read-only paginated commit history graph across branches, tags, and HEAD; with `head`, only
+   * of what HEAD reaches.
+   */
+  graph(
+    projectPath: string,
+    options?: { limit?: number; skip?: number; head?: boolean },
+  ): Promise<BranchGraphPage>
   /** Details for a pull request chip; `url` matches GITHUB_PULL_REQUEST_URL. */
   pullRequest(url: string, fresh?: boolean): Promise<PullRequest>
   /** Details for an issue reference; `url` matches GITHUB_ISSUE_URL. */

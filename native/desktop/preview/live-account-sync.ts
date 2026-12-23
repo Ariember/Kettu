@@ -22,13 +22,19 @@ import {
   SyncBackendError,
   type SyncBackendErrorCode,
 } from '../../../src/host-services/sync/cloud-backend'
+import {
+  parseBotTakeoverFallback,
+  parseTakeoverBotId,
+} from '../../../src/host-services/sync/validation'
 import type {
   LiveConfigSync,
   LiveConfigSyncDeps,
+  TakeoverBotRequest,
   WireSyncAction as SyncAction,
   WireSyncProblem,
   WireSyncSnapshot,
   WireSyncState,
+  WireTakeoverBotResult,
 } from './live-config-sync'
 import { parseBackupIndex, parseSyncExtras, parseSyncPreferences } from './live-sync-options'
 import { parseReviewRequest, projectWorkspace } from './live-sync-review'
@@ -38,10 +44,31 @@ import { PreviewError } from './protocol'
 import { registerReset } from './live-sync-reset'
 import { parseStarter } from './live-sync-start'
 
-export type { LiveConfigSyncDeps, SyncAction, WireSyncProblem, WireSyncSnapshot, WireSyncState }
+export type {
+  LiveConfigSyncDeps,
+  SyncAction,
+  TakeoverBotRequest,
+  WireSyncProblem,
+  WireSyncSnapshot,
+  WireSyncState,
+  WireTakeoverBotResult,
+}
 
 export type LiveConfigSyncHandle = Pick<LiveConfigSync, 'handle' | 'invalidate' | 'close'> &
-  Partial<Pick<LiveConfigSync, 'resume' | 'running' | 'compare'>>
+  Partial<
+    Pick<
+      LiveConfigSync,
+      | 'resume'
+      | 'running'
+      | 'compare'
+      | 'takeoverBot'
+      | 'startAutomatic'
+      | 'localChanged'
+      | 'resumed'
+      | 'onAccountChanged'
+      | 'flushAutomatic'
+    >
+  >
 
 export const OFFICIAL_SYNC_ORIGIN = new URL(ACCOUNT_URL).origin
 export const OFFICIAL_SYNC_BASE_PATH = '/api/v1/sync'
@@ -128,6 +155,70 @@ function hasExactKeys(obj: Record<string, unknown>, expected: readonly string[])
     if (!Object.hasOwn(obj, key)) return false
   }
   return true
+}
+
+/**
+ * Recognizes an explicit offline-remote Bot takeover request on the `account`
+ * service and validates its `botId` and optional fallback persona snapshot
+ * against the upstream sync validation contract.
+ * Returns `null` when `data` is not targeting `takeoverBot`.
+ */
+export function parseTakeoverBotRequest(data: unknown): TakeoverBotRequest | null {
+  if (!isPlainObject(data) || !Object.hasOwn(data, 'action') || data.action !== 'takeoverBot') {
+    return null
+  }
+  const hasFallback = Object.hasOwn(data, 'fallback')
+  const expectedKeys = hasFallback ? ['action', 'botId', 'fallback'] : ['action', 'botId']
+  if (!hasExactKeys(data, expectedKeys)) {
+    throw new PreviewError('invalid_request')
+  }
+  if (
+    hasFallback &&
+    data.fallback !== undefined &&
+    data.fallback !== null &&
+    !isPlainObject(data.fallback)
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  try {
+    const botId = parseTakeoverBotId(data.botId)
+    const fallback = hasFallback ? parseBotTakeoverFallback(data.fallback) : undefined
+    return {
+      action: 'takeoverBot',
+      botId,
+      ...(fallback ? { fallback } : {}),
+    }
+  } catch {
+    throw new PreviewError('invalid_request')
+  }
+}
+
+/**
+ * Projects a `takeoverBot` handler response onto the fixed allowlisted wire shape.
+ */
+export function projectWireTakeoverBotResult(raw: unknown): WireTakeoverBotResult {
+  if (!isPlainObject(raw) || raw.action !== 'takeoverBot') {
+    throw new PreviewError('request_failed')
+  }
+  let botId: string
+  try {
+    botId = parseTakeoverBotId(raw.botId)
+  } catch {
+    throw new PreviewError('request_failed')
+  }
+  if ((raw.source !== 'backup' && raw.source !== 'fallback') || typeof raw.synced !== 'boolean') {
+    throw new PreviewError('request_failed')
+  }
+  const out: WireTakeoverBotResult = {
+    action: 'takeoverBot',
+    botId,
+    source: raw.source,
+    synced: raw.synced,
+  }
+  if (raw.sync !== undefined) {
+    out.sync = projectWireSyncSnapshot(raw.sync)
+  }
+  return out
 }
 
 /**
@@ -334,7 +425,7 @@ export function projectWireSyncSnapshot(raw: unknown): WireSyncSnapshot {
       raw.resetReview !== true ||
       snapshot.state !== 'ready' ||
       !snapshot.hasKey ||
-      !snapshot.preferences?.enabled ||
+      !snapshot.preferences ||
       snapshot.problem
     )
       throw new PreviewError('request_failed')
@@ -364,7 +455,14 @@ export function projectWireSyncSnapshot(raw: unknown): WireSyncSnapshot {
       throw new PreviewError('request_failed')
   }
   if (raw.handoffPeers !== undefined) {
-    if (snapshot.hasKey || !['no-key', 'error'].includes(snapshot.state))
+    if (
+      (snapshot.hasKey &&
+        !(
+          snapshot.state === 'error' &&
+          (snapshot.problem === 'key' || snapshot.problem === 'generation')
+        )) ||
+      !['no-key', 'error'].includes(snapshot.state)
+    )
       throw new PreviewError('request_failed')
     snapshot.handoffPeers = projectPeers(raw.handoffPeers)
   }

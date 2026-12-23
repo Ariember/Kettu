@@ -18,31 +18,9 @@ const TINY_PNG = Buffer.from(
 )
 
 const DISALLOWED_REMOTE_SERVICES = [
-  'usage',
   'settings',
   'account',
   'terminal',
-  'inbox',
-  'artifacts',
-  'routines',
-  'market',
-  'bots',
-  'workflows',
-  'tasks',
-  'roles',
-  'memory',
-  'providers',
-  'access',
-  'worktrees',
-  'recovery',
-  'handoff',
-  'turnundo',
-  'sideagents',
-  'admin',
-  'commands',
-  'rewind',
-  'queueundo',
-  'board',
   'linkpreview',
   'drafts',
   'hosts',
@@ -51,7 +29,6 @@ const DISALLOWED_REMOTE_SERVICES = [
   'rd',
   'ssh',
   'sharing',
-  'providerBridge',
   'devices',
 ]
 
@@ -84,7 +61,16 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   let restoreSubCalls = 0
   let externalHubClosed = 0
   const fakeRuntime = {
+    onShowWindow: () => assert.fail('remote window bound local focus listener'),
     profile: path.join(tmpdir(), 'should-never-be-read'),
+    decisionRenderer: {
+      bindEmitter() {
+        assert.fail('remote bound the local decision renderer')
+      },
+      unbindEmitter() {
+        assert.fail('remote closed the local decision renderer')
+      },
+    },
     settings: {
       locale: () => 'zh-CN',
       cloud: () => true,
@@ -97,6 +83,11 @@ export async function verifyLiveServicesIsolation(LiveServices) {
     remoteHub: {
       async close() {
         externalHubClosed += 1
+      },
+    },
+    remoteCalls: {
+      bindAccountContext() {
+        assert.fail('remote workspace bound a local account')
       },
     },
     marketCalls: {
@@ -177,6 +168,133 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   assert.equal(deviceHostRequests, 0)
   assert.equal(deviceHostCloses, 0)
 
+  const marketFrames = []
+  let remoteCloud = { enabled: false, marketplaceCatalog: false }
+  let directoryReads = 0
+  const remoteMarket = new LiveServices(
+    makeBindings({
+      port: {
+        async request(method) {
+          if (method === 'market.community') {
+            directoryReads++
+            return { items: [], total: 0, next: null, yours: [] }
+          }
+          throw new Error('Unexpected market call')
+        },
+      },
+    }),
+    (frame) => marketFrames.push(frame),
+    fakeRuntime,
+    true,
+    undefined,
+    { getSettings: async () => ({ cloud: remoteCloud, marketplace: { mcp: [], skills: [] } }) },
+  )
+  for (const catalog of [false, true, false]) {
+    remoteCloud = { enabled: false, marketplaceCatalog: catalog }
+    const current = token++
+    remoteMarket.process({
+      op: 'service',
+      id: 0,
+      token: current,
+      service: 'market',
+      data: { action: 'communityPage' },
+    })
+    await remoteMarket.drain()
+    const answer = marketFrames.find((frame) => frame.token === current)
+    if (catalog) assert.equal(answer?.data?.action, 'communityPage')
+    else assert.equal(answer?.error, 'operation_restricted')
+  }
+  assert.equal(directoryReads, 1)
+  await remoteMarket.close()
+
+  const bridgeCalls = []
+  const bridgeFrames = []
+  const bridgeRemote = new LiveServices(
+    makeBindings({
+      port: {
+        async request(method) {
+          bridgeCalls.push(method)
+          return { state: 'ready' }
+        },
+      },
+    }),
+    (frame) => bridgeFrames.push(frame),
+    undefined,
+    true,
+  )
+  bridgeRemote.process({
+    op: 'service',
+    id: 0,
+    service: 'providerBridge',
+    token: 15,
+    data: { action: 'ensure' },
+  })
+  await bridgeRemote.drain()
+  assert.deepEqual(bridgeCalls, ['protocolBridge.ensure'])
+  assert.equal(bridgeFrames.find((frame) => frame.token === 15)?.data?.state, 'ready')
+  await bridgeRemote.close()
+
+  const migrations = []
+  const imported = []
+  const remoteImport = new LiveServices(
+    makeBindings({
+      port: {
+        async request(method) {
+          migrations.push(method)
+          if (method === 'migration.detect') return { sources: [], cache: { cached: false } }
+          throw new Error('Unexpected migration RPC')
+        },
+      },
+    }),
+    (frame) => imported.push(frame),
+    undefined,
+    true,
+  )
+  remoteImport.process({
+    op: 'service',
+    id: 0,
+    service: 'migration',
+    token: 27,
+    data: { action: 'migration.detect' },
+  })
+  await remoteImport.drain()
+  assert.deepEqual(migrations, ['migration.detect'])
+  assert.equal(imported.find((frame) => frame.token === 27)?.data?.action, 'migration.detect')
+  await remoteImport.close()
+
+  const avatarCalls = []
+  const avatarPort = (who) => ({
+    async request(method) {
+      assert.equal(method, 'avatarPacks.list')
+      avatarCalls.push(who)
+      return { packs: [] }
+    },
+  })
+  const avatarFrames = []
+  const remoteAvatars = new LiveServices(
+    makeBindings({
+      port: avatarPort('studio'),
+      avatarSource: { targetHostId: 'studio', localPort: avatarPort('desktop') },
+    }),
+    (frame) => avatarFrames.push(frame),
+    undefined,
+    true,
+  )
+  remoteAvatars.process({
+    op: 'service',
+    id: 0,
+    service: 'bots',
+    token: 28,
+    data: { action: 'listAvatarPacks' },
+  })
+  await remoteAvatars.drain()
+  assert.deepEqual(avatarCalls, ['studio', 'desktop'])
+  assert.deepEqual(avatarFrames.find((frame) => frame.token === 28)?.data, {
+    action: 'listAvatarPacks',
+    packs: [],
+  })
+  await remoteAvatars.close()
+
   // 2. Remote FilesService never reads local disk bytes even when a matching PNG exists locally,
   //    while text reads and Git/Search/Review/Options/Sessions/Projects route strictly via port.
   const dir = await mkdtemp(path.join(tmpdir(), 'kettu-live-services-remote-'))
@@ -224,6 +342,9 @@ export async function verifyLiveServicesIsolation(LiveServices) {
             if (method === 'genui.dismiss') {
               return undefined
             }
+            if (method === 'market.community')
+              return { items: [], next: 'remote-page', yours: [], signedIn: false, error: null }
+            if (method === 'bots.list') return { bots: [], requests: [], channels: [] }
             if (method === 'projects.list') {
               return []
             }
@@ -321,9 +442,27 @@ export async function verifyLiveServicesIsolation(LiveServices) {
       token: 17,
       data: { action: 'set', option: 'model', value: 'x' },
     })
+    remoteAllowed.process({
+      op: 'service',
+      id: 0,
+      token: 18,
+      service: 'market',
+      data: { action: 'communityPage', kind: 'agent-plugin' },
+    })
+    remoteAllowed.process({
+      op: 'service',
+      id: 0,
+      token: 19,
+      service: 'bots',
+      data: { action: 'list' },
+    })
     await remoteAllowed.drain()
 
     const byToken = new Map(frames.map((f) => [f.token, f]))
+    assert.equal(byToken.get(18)?.data?.next, 'remote-page')
+    assert.deepEqual(byToken.get(19)?.data?.bots, [])
+    assert.ok(calledMethods.includes('market.community'))
+    assert.ok(calledMethods.includes('bots.list'))
     const preview = byToken.get(10)
     assert.equal(preview?.error, undefined)
     assert.equal(preview?.data?.kind, 'media')
@@ -368,6 +507,7 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   const remoteTermCalls = []
   const remoteTermFrames = []
   const remoteTermPortCalls = []
+  const projectLookups = []
   const fakeRemoteTerminalPort = {
     allowed: () => remoteTermAllowed,
     onAllowedChange: () => () => {},
@@ -383,7 +523,13 @@ export async function verifyLiveServicesIsolation(LiveServices) {
       port: {
         async request(method) {
           remoteTermPortCalls.push(method)
-          throw new Error(`remote terminal must not call host port: ${method}`)
+          throw new Error('The cached project must be enough to open the terminal menu')
+        },
+      },
+      projectDirectory: {
+        get(path) {
+          projectLookups.push(path)
+          return { path, name: 'repo', folders: ['/home/alice/repo', '/home/alice/server'] }
         },
       },
       project: () => '/home/alice/repo',
@@ -413,6 +559,7 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   assert.deepEqual(remoteTermCalls, [])
   assert.deepEqual(remoteTermPortCalls, [])
 
+  assert.deepEqual(projectLookups, [])
   remoteTermAllowed = true
   remoteWithTerminal.process({
     op: 'service',
@@ -429,10 +576,22 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   )
   assert.ok(remoteTermCalls.some((c) => c.method === 'terminals.list'))
   assert.deepEqual(remoteTermPortCalls, [])
+  assert.deepEqual(projectLookups, ['/home/alice/repo'])
+  const choices = remoteTermFrames.find((f) => f.token === 31).data.folderOptions
+  assert.deepEqual(
+    choices.map((row) => row.name),
+    ['repo', 'server'],
+  )
+  assert.deepEqual(
+    choices.map((row) => row.isCurrent),
+    [true, false],
+  )
   await remoteWithTerminal.close()
 
   // 3. Local mode keeps bindAccount lazy/unique, respects external remoteHub ownership,
   //    blocks post-close callbacks, and keeps repeat close() idempotent.
+  let boundRemoteAccount = null
+  let unbindCount = 0
   let boundGetter = null
   let accountCreations = 0
   let accountCloses = 0
@@ -443,11 +602,26 @@ export async function verifyLiveServicesIsolation(LiveServices) {
     },
   }
   const localFrames = []
+  let showWindow
   const localServices = new LiveServices(makeBindings(), (frame) => localFrames.push(frame), {
     profile: path.join(tmpdir(), 'kettu-local-profile'),
+    onShowWindow(listener) {
+      showWindow = listener
+      return () => {
+        showWindow = undefined
+      }
+    },
     settings: { locale: () => 'en', cloud: () => false },
     agentsReady: async () => {},
     remoteHub: externalHub,
+    remoteCalls: {
+      bindAccountContext(deps) {
+        boundRemoteAccount = deps
+        return () => {
+          unbindCount++
+        }
+      },
+    },
     marketCalls: {
       bindAccount(getter) {
         boundGetter = getter
@@ -475,6 +649,8 @@ export async function verifyLiveServicesIsolation(LiveServices) {
 
   const accA = boundGetter()
   const accB = boundGetter()
+  assert.equal(boundRemoteAccount.account(), accA)
+  assert.equal(typeof boundRemoteAccount.ownRelayKeys, 'function')
   assert.equal(accA, accB)
   assert.equal(accountCreations, 1)
   localServices.process({
@@ -545,6 +721,142 @@ export async function verifyLiveServicesIsolation(LiveServices) {
     'operation_restricted',
     'devices must require local runtime.deviceHost',
   )
+
+  const renderFrames = []
+  let renderPush
+  const answers = []
+  const render = new LiveServices(makeBindings(), (frame) => renderFrames.push(frame), {
+    profile: path.join(tmpdir(), 'kettu-decision-render'),
+    settings: { locale: () => 'en', cloud: () => false },
+    decisionRenderer: {
+      bindEmitter(fn) {
+        renderPush = fn
+      },
+      unbindEmitter() {
+        renderPush = undefined
+      },
+      handleDecisionRenderAnswer(data) {
+        answers.push(data)
+        return { ok: true, matched: data.callId === 17 }
+      },
+    },
+  })
+  const document = { callId: 17, document: '<p>Choose</p>', width: 440, height: 320 }
+  renderPush(document)
+  assert.deepEqual(renderFrames.shift(), {
+    v: 1,
+    op: 'service',
+    service: 'review',
+    id: 0,
+    token: 0,
+    data: { event: 'decisionRenderRequest', ...document },
+  })
+  const answer = { action: 'decisionRenderAnswer', callId: 17, pngBase64: null }
+  render.process({ op: 'service', id: 0, service: 'review', token: 19, data: answer })
+  await render.drain()
+  assert.deepEqual(answers, [answer])
+  assert.deepEqual(renderFrames.shift().data, { ok: true, matched: true })
+  await render.close()
+  assert.equal(renderPush, undefined)
+
+  const sshFrames = []
+  const methods = []
+  const probe = Promise.withResolvers()
+  const ssh = new LiveServices(
+    makeBindings({
+      port: {
+        async request(method) {
+          methods.push(method)
+          switch (method) {
+            case 'ssh.probeDraft':
+              await probe.promise
+              return { status: 'cancelled' }
+            case 'ssh.claimSignIn':
+              return { claimed: true }
+            case 'ssh.answerSignIn':
+              return { accepted: true }
+            case 'ssh.cancelDraftProbe':
+              return
+            default:
+              throw new Error('Unexpected SSH call')
+          }
+        },
+      },
+    }),
+    (frame) => sshFrames.push(frame),
+    {
+      profile: path.join(tmpdir(), 'kettu-ssh-request'),
+      settings: { locale: () => 'en', cloud: () => false },
+      agentsReady: async () => {},
+      ssh: { credentialIds: async () => new Set(['worker-login']) },
+    },
+  )
+  // An agent may request an interactive SSH prompt before the SSH settings page was opened.
+  ssh.receive({ type: 'ssh.signInOffer', askId: 'login-01' })
+  assert.ok(sshFrames.some((frame) => frame.token === 0 && frame.data?.event === 'signInOffer'))
+  const sendSsh = (token, data) =>
+    ssh.process({ op: 'service', id: 0, service: 'ssh', token, data })
+  sendSsh(1, {
+    action: 'probeDraft',
+    requestId: 'check',
+    host: 'server.example',
+    port: 22,
+    username: 'ops',
+    login: { kind: 'saved', credentialId: 'worker-login' },
+    signIn: true,
+  })
+  await setImmediate()
+  try {
+    assert.deepEqual(methods, ['ssh.probeDraft'])
+    sendSsh(2, { action: 'claimSignIn', askId: 'login-01' })
+    sendSsh(3, { action: 'answerSignIn', askId: 'login-01', round: 1, answers: null })
+    sendSsh(4, { action: 'cancelDraftProbe', requestId: 'check' })
+    await setImmediate()
+    assert.deepEqual(
+      sshFrames
+        .filter((f) => f.token)
+        .map((f) => f.token)
+        .sort(),
+      [2, 3, 4],
+    )
+    assert.ok(sshFrames.every((f) => !f.error))
+  } finally {
+    probe.resolve()
+    await ssh.drain()
+    await ssh.close()
+  }
+  assert.equal(sshFrames.at(-1)?.token, 1)
+
+  // projects.add waits for the user inside the action, so its answer must run independently.
+  const projectGate = Promise.withResolvers()
+  const projectFrames = []
+  const plugin = new LiveServices(makeBindings(), (frame) => projectFrames.push(frame), {
+    profile: path.join(tmpdir(), 'kettu-local-project-add'),
+    settings: { locale: () => 'en', cloud: () => false },
+    agentsReady: async () => {},
+  })
+  plugin.create = () => ({
+    async handle(_id, _token, data) {
+      if (data.action === 'controls.runAction') await projectGate.promise
+      return { action: data.action }
+    },
+    async close() {},
+  })
+  const askProject = (token, action) =>
+    plugin.process({ op: 'service', service: 'market', id: 0, token, data: { action } })
+  askProject(1, 'controls.runAction')
+  askProject(2, 'views.pendingProjectAdds')
+  askProject(3, 'views.answerProjectAdd')
+  await setImmediate()
+  try {
+    assert.deepEqual(projectFrames.map((frame) => frame.token).sort(), [2, 3])
+    assert.ok(projectFrames.every((frame) => !frame.error))
+  } finally {
+    projectGate.resolve()
+    await plugin.drain()
+    await plugin.close()
+  }
+  assert.equal(projectFrames.at(-1)?.token, 1)
 
   // providerBridge install and cancel use separate lanes, and close() must never block
   // waiting for in-flight providerBridge or sharing downloads to finish on their own.
@@ -840,13 +1152,17 @@ export async function verifyLiveServicesIsolation(LiveServices) {
     'post-close relay account resolver must refuse access',
   )
 
+  showWindow()
+  assert.deepEqual(localFrames.at(-1), { v: 1, op: 'showwindow' })
   const closeA = localServices.close()
   const closeB = localServices.close()
   assert.equal(closeA, closeB)
   await Promise.all([closeA, closeB])
   await localServices.close()
+  assert.equal(showWindow, undefined)
   assert.equal(accountCloses, 1)
   assert.equal(localExternalHubCloses, 0)
+  assert.equal(unbindCount, 1)
   assert.throws(() => boundGetter(), /operation_restricted/)
   assert.throws(() => localServices.ensureRemoteHub(), /operation_restricted/)
 }
@@ -1113,6 +1429,154 @@ export async function verifyLocalTerminalBindingIntegration(LiveServices, LiveTe
   )
 }
 
+export async function verifyAccountSyncLifecycleWiring(LiveServices) {
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const profile = await mkdtemp(path.join(tmpdir(), 'kettu-local-sync-lifecycle-'))
+  const events = []
+  let localSyncCb = null
+  let syncedDataCb = null
+  let resumeCb = null
+  let privacyCb = null
+  let cloudChangeCb = null
+  let hostReady = true
+  let hideAccount = false
+
+  const frames = []
+  const services = new LiveServices(makeBindings(), (frame) => frames.push(frame), {
+    profile,
+    hostId: async () => 'host-lifecycle-01',
+    hostReady: () => hostReady,
+    onSyncedDataChanged(listener) {
+      syncedDataCb = listener
+      return () => {
+        if (syncedDataCb === listener) syncedDataCb = null
+      }
+    },
+    onSystemResume(listener) {
+      resumeCb = listener
+      return () => {
+        if (resumeCb === listener) resumeCb = null
+      }
+    },
+    settings: {
+      locale: () => 'en',
+      cloud: () => false,
+      snapshot: () => ({
+        appearance: { thisComputerName: 'Lifecycle PC' },
+        privacy: { hideAccount },
+      }),
+      onLocalSyncChange(listener) {
+        localSyncCb = listener
+        return () => {
+          if (localSyncCb === listener) localSyncCb = null
+        }
+      },
+      onPrivacyChange(listener) {
+        privacyCb = listener
+        return () => {
+          if (privacyCb === listener) privacyCb = null
+        }
+      },
+      onCloudChange(listener) {
+        cloudChangeCb = listener
+        return () => {
+          if (cloudChangeCb === listener) cloudChangeCb = null
+        }
+      },
+    },
+    agentsReady: async () => {},
+  })
+
+  try {
+    // Before account is created, local change & resume notifications must not lazily spawn AccountService.
+    assert.ok(localSyncCb && syncedDataCb && resumeCb)
+    localSyncCb()
+    syncedDataCb()
+    resumeCb()
+    assert.equal(services.instances.has('account'), false)
+
+    const origCreate = services.create.bind(services)
+    let createdAccount = null
+    services.create = (name) => {
+      if (name === 'account') {
+        const account = origCreate('account')
+        createdAccount = account
+        account.resumeSync = async () => {
+          events.push('resumeSync')
+        }
+        account.notifyLocalSyncChange = () => {
+          events.push('notifyLocal')
+        }
+        account.resumeAutomaticSync = () => {
+          events.push('resumeAuto')
+        }
+        account.flushAutomaticSync = async () => {
+          const ready = account.runtime.autoSync?.hostReady?.() ?? false
+          events.push(`flush:hostReady=${ready}`)
+        }
+        const origClose = account.close.bind(account)
+        account.close = async () => {
+          events.push('close:account')
+          await origClose()
+        }
+        return account
+      }
+      if (name === 'workflows') {
+        return {
+          async handle() {
+            events.push('handle:workflows')
+            return { ok: true }
+          },
+        }
+      }
+      return origCreate(name)
+    }
+
+    // Trigger AccountService instantiation via resumeSync (no syncRelay needed when hostReady is wired).
+    services.resumeSync()
+    assert.equal(services.instances.has('account'), true)
+    assert.ok(createdAccount)
+    assert.ok(privacyCb && cloudChangeCb)
+    assert.equal(await createdAccount.runtime.hostId(), 'host-lifecycle-01')
+    assert.equal(createdAccount.runtime.autoSync?.hostReady?.(), true)
+
+    localSyncCb()
+    syncedDataCb()
+    resumeCb()
+    services.process({
+      op: 'service',
+      id: 0,
+      service: 'workflows',
+      token: 88,
+      data: { action: 'save' },
+    })
+    await services.drain()
+    assert.deepEqual(events, [
+      'resumeSync',
+      'notifyLocal',
+      'notifyLocal',
+      'resumeAuto',
+      'handle:workflows',
+      'notifyLocal',
+    ])
+
+    // Close flushes automatic sync while host is still ready, then closes account and unsubscribes hooks.
+    await services.close()
+    assert.equal(createdAccount.runtime.autoSync?.hostReady?.(), false)
+    assert.equal(events.indexOf('flush:hostReady=true') >= 0, true)
+    assert.ok(
+      events.indexOf('flush:hostReady=true') < events.indexOf('close:account'),
+      'flushAutomaticSync must run before AccountService.close()',
+    )
+    assert.equal(localSyncCb, null)
+    assert.equal(syncedDataCb, null)
+    assert.equal(resumeCb, null)
+    hostReady = false
+  } finally {
+    await rm(profile, { recursive: true, force: true })
+  }
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const opts = {
@@ -1128,5 +1592,6 @@ if (import.meta.main) {
     servicesMod.LiveServices,
     bindingMod.LiveTerminalBinding,
   )
+  await verifyAccountSyncLifecycleWiring(servicesMod.LiveServices)
   console.log('Live services isolation checks passed.')
 }

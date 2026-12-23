@@ -1,7 +1,4 @@
-//! Isolated native Tier-2 GenUI HTML/SVG/Canvas card window.
-//!
-//! Only available on Windows via an isolated InPrivate WebView2 window; other
-//! platforms return `Err("unsupported_op")` so callers retain text fallback.
+//! An isolated HTML window for interactive GenUI cards.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod protocol;
@@ -11,16 +8,18 @@ mod win;
 #[cfg(windows)]
 pub(super) use win::{WindowGuard, open};
 
-#[cfg(not(windows))]
-#[derive(Debug)]
-pub(super) struct WindowGuard {
-    _private: (),
+/// Renders an isolated decision-card HTML document to a validated PNG offscreen.
+pub(crate) fn render_decision_html_png(
+    document: String,
+    width: u32,
+    height: u32,
+    zh: bool,
+) -> Result<crate::artifacts_live::frame_window::CapturedPng, &'static str> {
+    crate::artifacts_live::frame_window::capture_png(document, width, height, zh)
 }
 
 #[cfg(not(windows))]
-impl Drop for WindowGuard {
-    fn drop(&mut self) {}
-}
+pub(super) use crate::web_surface::WindowGuard;
 
 #[cfg(not(windows))]
 type EventRx = async_channel::Receiver<Result<String, &'static str>>;
@@ -31,6 +30,23 @@ pub(super) fn open(
     bridge_token: String,
     zh: bool,
 ) -> Result<(WindowGuard, EventRx), &'static str> {
-    let _ = (document, bridge_token, zh);
-    Err(protocol::ERR_UNSUPPORTED_OP)
+    crate::web_surface::open(
+        if zh {
+            "Kettu · 交互卡片"
+        } else {
+            "Kettu · Interactive card"
+        }
+        .into(),
+        document,
+        bridge_token,
+        crate::web_surface::Protocol {
+            validate: protocol::validate_open_inputs,
+            parse: |source, current, wire, token| {
+                protocol::parse_web_message(source, current, wire, token).map(Ok)
+            },
+            encode: None,
+            closed: || Ok(protocol::CANCEL_JSON.to_owned()),
+            error: Err,
+        },
+    )
 }

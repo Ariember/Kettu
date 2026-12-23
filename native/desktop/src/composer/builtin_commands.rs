@@ -248,7 +248,7 @@ impl Workbench {
                     );
                     return true;
                 }
-                self.clear_main_draft_after_local_command(id, window, cx);
+                self.clear_main_draft_after_local_command(id, false, window, cx);
                 self.show_pane(Some(Pane::Swarm), cx);
                 self.notice(t.tr("Swarm board opened.", "已打开 Swarm 面板。"), cx);
                 true
@@ -264,8 +264,16 @@ impl Workbench {
                     );
                     return true;
                 }
-                if self.dispatch_btw_to_side(id, raw, question, cx) {
-                    self.clear_main_draft_after_local_command(id, window, cx);
+                let composed_question = if self.composer.drafts.current.quotes.is_empty() {
+                    question.to_owned()
+                } else {
+                    super::draft_quotes::compose_draft_with_quotes(
+                        question,
+                        self.composer.drafts.current.quotes.items(),
+                    )
+                };
+                if self.dispatch_btw_to_side(id, raw, &composed_question, cx) {
+                    self.clear_main_draft_after_local_command(id, false, window, cx);
                 }
                 true
             }
@@ -296,7 +304,7 @@ impl Workbench {
                 raw_draft,
                 has_attachments,
             ) {
-                self.clear_main_draft_after_local_command(id, window, cx);
+                self.clear_main_draft_after_local_command(id, true, window, cx);
             }
             self.notice(self.theme.tr("Sent to side chat.", "已发送至侧聊。"), cx);
             cx.notify();
@@ -315,6 +323,7 @@ impl Workbench {
                 has_attachments,
             ) {
                 self.sessions[id].draft.clear();
+                self.composer.drafts.get_mut(self.active, id).quotes.clear();
                 cx.notify();
             }
         }
@@ -323,6 +332,7 @@ impl Workbench {
     fn clear_main_draft_after_local_command(
         &mut self,
         id: usize,
+        clear_quotes: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -331,6 +341,9 @@ impl Workbench {
         }
         self.composer.input_history.clear();
         self.composer.drafts.current.dismissed_suggestion = None;
+        if clear_quotes {
+            self.composer.drafts.current.quotes.clear();
+        }
         self.composer.open_menu = None;
         self.composer.set_value(String::new(), window, cx);
         cx.notify();

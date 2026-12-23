@@ -43,6 +43,51 @@ export async function verifyArchivedSettings({
   let block
   let family = []
   let projectSaved = true
+  let failTaskRestore = false
+  const taskStore = new Map([
+    [
+      'task-active',
+      {
+        id: 'task-active',
+        title: 'Active task',
+        workflowName: 'Ship',
+        status: 'running',
+        projectPath: project,
+        archivedAt: null,
+        updatedAt: 90,
+        steps: [{ id: 's1', state: 'running' }],
+      },
+    ],
+    [
+      'task-arch-old',
+      {
+        id: 'task-arch-old',
+        title: 'Older archived task',
+        workflowName: 'Ship',
+        status: 'done',
+        projectPath: project,
+        archivedAt: 100,
+        updatedAt: 100,
+        steps: [{ id: 's1', state: 'done' }],
+      },
+    ],
+    [
+      'task-arch-new',
+      {
+        id: 'task-arch-new',
+        title: `Newer archived task`,
+        workflowName: 'Audit',
+        status: 'cancelled',
+        projectPath: project,
+        archivedAt: 200,
+        updatedAt: 200,
+        steps: [
+          { id: 's1', state: 'done' },
+          { id: 's2', state: 'error' },
+        ],
+      },
+    ],
+  ])
   const removed = []
   const context = {
     profile,
@@ -57,6 +102,14 @@ export async function verifyArchivedSettings({
       async request(method, params) {
         if (method === 'projects.list')
           return projectSaved ? [{ name: 'Test', path: project, archivedAt: 42 }] : []
+        if (method === 'tasks.list') return [...taskStore.values()]
+        if (method === 'tasks.update') {
+          const item = taskStore.get(params.taskId)
+          if (!item) throw Error('not_found')
+          if (failTaskRestore) return { ...item }
+          item.archivedAt = params.archived ? 300 : null
+          return { ...item }
+        }
         if (method === 'sessions.list') return [...records.values()]
         if (method === 'bots.list')
           return { bots: [{ id: 'work-owner', privateValue: secret }, { id: 'unrelated-owner' }] }
@@ -530,6 +583,39 @@ export async function verifyArchivedSettings({
     await run(projectRemove(reviewProject.nonce))
     await bad(projectRemove(reviewProject.nonce), 'conflict')
     assert.deepEqual(removed, [project])
+
+    // Archived tasks listing and one-click restore with strict verification.
+    const listedTasks = await run({ request: 'listTasks' })
+    assert.equal(listedTasks.request, 'listTasks')
+    assert.deepEqual(
+      listedTasks.tasks.map((t) => t.id),
+      ['task-arch-new', 'task-arch-old'],
+    )
+    assert.equal(listedTasks.tasks[0].stepDone, 1)
+    assert.equal(listedTasks.tasks[0].stepTotal, 2)
+    await bad(
+      { request: 'restoreTask', taskId: 'task-active', confirmed: true },
+      'operation_restricted',
+    )
+    await bad(
+      { request: 'restoreTask', taskId: 'task-arch-new', confirmed: false },
+      'operation_restricted',
+    )
+    failTaskRestore = true
+    await bad({ request: 'restoreTask', taskId: 'task-arch-new', confirmed: true }, 'conflict')
+    failTaskRestore = false
+    const restoredTask = await run({
+      request: 'restoreTask',
+      taskId: 'task-arch-new',
+      confirmed: true,
+    })
+    assert.equal(restoredTask.request, 'restoreTask')
+    assert.equal(restoredTask.taskId, 'task-arch-new')
+    assert.deepEqual(
+      restoredTask.tasks.map((t) => t.id),
+      ['task-arch-old'],
+    )
+
     page = await run(query)
     check = await review()
     block = Promise.withResolvers()

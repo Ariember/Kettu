@@ -5,7 +5,9 @@
 import type { AgentOptions, AgentStatus } from '@shared/agent-host'
 import {
   decodeProviderModelChoice,
+  effectiveDefaultSelection,
   encodeProviderModelChoice,
+  isKettuManagedModelChoice,
   providerEffortOptionId,
   providerModelEffortLevels,
   resolveProviderRoute,
@@ -16,7 +18,12 @@ import { harnessOf } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import { limitsForModel, modelOptionForValue } from '@shared/plan-limits'
-import type { ModelProvider } from '@shared/providers'
+import {
+  defaultProviderModelId,
+  offeredProviderModels,
+  providerModelsCleared,
+  type ModelProvider,
+} from '@shared/providers'
 import { findSpeedOption, modelHasNoSpeeds, speedValueForOption } from '@shared/speed-option'
 import type { CustomModelTier, StepPick } from '@shared/workflow'
 import {
@@ -123,7 +130,7 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
       const listedModels: WorkflowModel[] =
         !officialDisabled && model?.choices?.length
           ? model.choices
-              .filter((choice) => !choice.value.startsWith('kettu_'))
+              .filter((choice) => !isKettuManagedModelChoice(choice))
               .map((choice) => {
                 const tier = tiers[`${status.id}:${choice.value}`]
                 return {
@@ -141,16 +148,17 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
 
       const providerModels: WorkflowModel[] = []
       const seenProviderChoices = new Set<string>()
+      // Signed in to its own account, the agent has models to pick from without paying by the token.
+      const hasOwnModels =
+        listedModels.length > 0 && status.signIn !== 'required' && status.account?.kind !== 'none'
       if (providerCapable && providerCfg?.bindings.length) {
         for (const binding of providerCfg.bindings) {
           const provider = providersById.get(binding.providerId)
-          if (!provider) continue
+          if (!provider || providerModelsCleared(provider)) continue
           if (resolveProviderRoute(status.harnessId, provider, binding).kind === 'unavailable') {
             continue
           }
-          const available = provider.models.filter((m) => !m.missingUpstream)
-          const enabled = available.filter((m) => m.enabled)
-          const candidates = enabled.length > 0 ? enabled : available
+          const candidates = offeredProviderModels(provider)
           const list =
             candidates.length > 0
               ? candidates
@@ -179,6 +187,7 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
               note: null,
               efforts: levels,
               ...(tier ? { tier } : {}),
+              ...(binding.auto && hasOwnModels ? { byDefault: true } : {}),
             })
           }
         }
@@ -209,8 +218,8 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
       const combined = [...listedModels, ...providerModels, ...customEntries]
       const models: WorkflowModel[] | null = combined.length > 0 ? combined : null
 
+      const def = effectiveDefaultSelection(providerCfg, sources.providers ?? [])
       const resolveDefaultProviderModel = (): string | null => {
-        const def = providerCfg?.defaultSelection
         if (def?.kind === 'provider') {
           const binding = providerCfg?.bindings.find((b) => b.providerId === def.providerId)
           const provider = binding ? providersById.get(binding.providerId) : undefined
@@ -220,11 +229,7 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
             resolveProviderRoute(status.harnessId, provider, binding).kind !== 'unavailable'
           ) {
             const preferred =
-              def.model?.trim() ||
-              binding.mainModel?.trim() ||
-              provider.models.find((m) => m.enabled && !m.missingUpstream)?.id ||
-              provider.models.find((m) => !m.missingUpstream)?.id ||
-              ''
+              def.model?.trim() || binding.mainModel?.trim() || defaultProviderModelId(provider)
             if (preferred) {
               const encoded = encodeProviderModelChoice(provider.id, preferred)
               if (seenProviderChoices.has(encoded)) return encoded
@@ -249,7 +254,7 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
       const defaultProviderModel = resolveDefaultProviderModel()
       const defaultModel = officialDisabled
         ? defaultProviderModel
-        : providerCfg?.defaultSelection?.kind === 'provider' && defaultProviderModel
+        : def?.kind === 'provider' && defaultProviderModel
           ? defaultProviderModel
           : (validRememberedModel ??
             (typeof model?.value === 'string' ? model.value : null) ??

@@ -1,13 +1,12 @@
 // The daemon, its hosts and workers load the Rust kernel and node-datachannel
 // beside the CommonJS entries in out/daemon/.
 
-import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
 import { buildHostKernel } from './native/host-kernel/build.mjs'
 import { csstreeInlineData } from './tools/build/csstree-inline-data'
 import { pageRuntime } from './tools/build/page-runtime'
+import { pluginEngine } from './tools/build/plugin-engine'
 import { ssh2PureJs } from './tools/build/ssh2-pure-js'
 import {
   protocolBridgeNotice,
@@ -27,17 +26,6 @@ function noElectron(): Plugin {
         this.error(`${importer ?? 'An entry'} imports ${id}, which the daemon runs without`)
       }
       return null
-    },
-  }
-}
-
-// The plugin host's script engine, which it reads as a file from beside the bundles.
-function pluginEngine(): Plugin {
-  const file = createRequire(import.meta.url).resolve('@jitl/quickjs-wasmfile-release-sync/wasm')
-  return {
-    name: 'kettu:plugin-engine',
-    generateBundle() {
-      this.emitFile({ type: 'asset', fileName: 'quickjs.wasm', source: readFileSync(file) })
     },
   }
 }

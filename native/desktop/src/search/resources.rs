@@ -77,6 +77,7 @@ pub(super) enum ResourceBanner {
     Offline(ResourceKind),
     Loading(ResourceKind),
     LoadingMore,
+    Unsupported(ResourceKind),
     Failed(Vec<ResourceKind>),
     Truncated(ResourceKind),
 }
@@ -89,18 +90,32 @@ impl ResourceBanner {
     pub(super) fn replaces_empty(&self) -> bool {
         matches!(
             self,
-            Self::Connecting(_) | Self::Offline(_) | Self::Loading(_) | Self::Failed(_)
+            Self::Connecting(_)
+                | Self::Offline(_)
+                | Self::Loading(_)
+                | Self::Unsupported(_)
+                | Self::Failed(_)
         )
     }
 
-    pub(super) fn label(&self, t: Theme) -> String {
+    pub(super) fn label_for(&self, t: Theme, remote: bool) -> String {
         match self {
-            Self::Connecting(_) => t
-                .tr("Connecting to local services…", "正在连接本机服务…")
-                .to_owned(),
+            Self::Connecting(_) => {
+                if remote {
+                    t.tr("Connecting to remote computer…", "正在连接远程电脑…")
+                        .to_owned()
+                } else {
+                    t.tr("Connecting to local services…", "正在连接本机服务…")
+                        .to_owned()
+                }
+            }
             Self::Offline(kind) => {
                 if t.zh {
-                    format!("请重新连接本机服务后再搜索{}。", kind.label(t))
+                    if remote {
+                        format!("请先重新连接远程电脑后再搜索{}。", kind.label(t))
+                    } else {
+                        format!("请重新连接本机服务后再搜索{}。", kind.label(t))
+                    }
                 } else {
                     format!("Reconnect to search {}.", kind.label(t))
                 }
@@ -115,6 +130,13 @@ impl ResourceBanner {
             Self::LoadingMore => t
                 .tr("Loading more workspace results…", "正在加载更多工作区结果…")
                 .to_owned(),
+            Self::Unsupported(kind) => {
+                if t.zh {
+                    format!("此主机暂不支持{}。", kind.label(t))
+                } else {
+                    format!("{} are not available on this host.", kind.label(t))
+                }
+            }
             Self::Failed(kinds) => {
                 if kinds.len() == 1 {
                     let name = kinds[0].label(t);
@@ -141,6 +163,11 @@ impl ResourceBanner {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn label(&self, t: Theme) -> String {
+        self.label_for(t, false)
     }
 }
 
@@ -312,6 +339,7 @@ struct PendingResources {
 #[derive(Default)]
 pub(super) struct LiveResources {
     bound_row: Option<usize>,
+    last_zh: Option<bool>,
     pending: Option<PendingResources>,
     pub(super) tasks: ResourceSlot<TaskResource>,
     pub(super) workflows: ResourceSlot<WorkflowResource>,
@@ -351,6 +379,19 @@ impl LiveResources {
         self.tasks = ResourceSlot::default();
         self.workflows = ResourceSlot::default();
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn sync_locale(&mut self, zh: bool) {
+        if self.last_zh == Some(zh) {
+            return;
+        }
+        let changed = self.last_zh.is_some();
+        self.last_zh = Some(zh);
+        if changed && (self.workflows.loaded || self.workflows.error.is_some()) {
+            self.workflows.dirty = true;
+            self.workflows.error = None;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub(super) fn is_tasks_loading(&self) -> bool {
@@ -612,13 +653,14 @@ impl Workbench {
             let need_artifacts = kinds.contains(&ResourceKind::Artifacts);
             let need_routines = kinds.contains(&ResourceKind::Routines);
 
-            // Guard already-loaded bots so Ctrl+K does not trigger invisible chatHistory reads.
+            // Guard already-loaded bots so Ctrl+K does not trigger invisible chatHistory reads
+            // or unnecessary agentOptions/listResources fetches.
             if need_bots
                 && !self.live_bots.is_loading()
                 && (self.live_bots.dirty
                     || (!self.live_bots.is_loaded_for(active) && self.live_bots.error.is_none()))
             {
-                self.ensure_live_bots_loaded(cx);
+                self.ensure_live_bots_list(cx);
             }
             if need_artifacts {
                 self.ensure_live_artifacts_loaded(cx);
@@ -628,6 +670,7 @@ impl Workbench {
             }
             if need_tasks || need_workflows {
                 self.finder.resources.switch_row(active);
+                self.finder.resources.sync_locale(self.theme.zh);
                 let (fetch_tasks, fetch_workflows) = self
                     .finder
                     .resources
@@ -664,14 +707,20 @@ impl Workbench {
         }
 
         let mut failed = Vec::new();
+        let mut unsupported_single = None;
         let mut any_initial_loading = false;
         let mut truncated_single = None;
 
         for &kind in kinds {
             let loaded = self.resource_loaded(kind);
             let loading = self.resource_loading(kind);
+            let unsupported = self.resource_unsupported(kind);
             let error = self.resource_failed(kind);
-            if error {
+            if unsupported {
+                if kinds.len() == 1 {
+                    unsupported_single = Some(kind);
+                }
+            } else if error {
                 failed.push(kind);
             } else if loading && !loaded {
                 any_initial_loading = true;
@@ -681,6 +730,9 @@ impl Workbench {
             }
         }
 
+        if let Some(kind) = unsupported_single {
+            return Some(ResourceBanner::Unsupported(kind));
+        }
         if !failed.is_empty() {
             return Some(ResourceBanner::Failed(failed));
         }
@@ -714,7 +766,19 @@ impl Workbench {
         }
     }
 
+    fn resource_unsupported(&self, kind: ResourceKind) -> bool {
+        let code = match kind {
+            ResourceKind::Tasks => self.finder.resources.tasks.error.as_deref(),
+            ResourceKind::Workflows => self.finder.resources.workflows.error.as_deref(),
+            ResourceKind::Bots | ResourceKind::Artifacts | ResourceKind::Routines => None,
+        };
+        matches!(code, Some("unsupported_op" | "operation_restricted"))
+    }
+
     fn resource_failed(&self, kind: ResourceKind) -> bool {
+        if self.resource_unsupported(kind) {
+            return false;
+        }
         match kind {
             ResourceKind::Bots => self.live_bots.error.is_some(),
             ResourceKind::Tasks => self.finder.resources.tasks.error.is_some(),
@@ -795,7 +859,7 @@ impl Workbench {
         if retry_bots {
             self.live_bots.error = None;
             self.live_bots.dirty = true;
-            self.ensure_live_bots_loaded(cx);
+            self.ensure_live_bots_list(cx);
         }
         if retry_artifacts {
             self.request_live_artifacts_list(cx);
@@ -1215,10 +1279,17 @@ impl Workbench {
     ) {
         if !self.services_ready() {
             self.notice(
-                self.theme.tr(
-                    "Reconnect to open this Bot.",
-                    "请先重新连接本机服务后再打开该 Bot。",
-                ),
+                if self.is_remote_workspace() {
+                    self.theme.tr(
+                        "Reconnect to open this Bot.",
+                        "请先重新连接后再打开该 Bot。",
+                    )
+                } else {
+                    self.theme.tr(
+                        "Reconnect to open this Bot.",
+                        "请先重新连接本机服务后再打开该 Bot。",
+                    )
+                },
                 cx,
             );
             return;
@@ -1254,10 +1325,17 @@ impl Workbench {
     ) {
         if !self.services_ready() {
             self.notice(
-                self.theme.tr(
-                    "Reconnect to open this task.",
-                    "请先重新连接本机服务后再打开该需求。",
-                ),
+                if self.is_remote_workspace() {
+                    self.theme.tr(
+                        "Reconnect to open this task.",
+                        "请先重新连接后再打开该需求。",
+                    )
+                } else {
+                    self.theme.tr(
+                        "Reconnect to open this task.",
+                        "请先重新连接本机服务后再打开该需求。",
+                    )
+                },
                 cx,
             );
             return;
@@ -1285,10 +1363,17 @@ impl Workbench {
     ) {
         if !self.services_ready() {
             self.notice(
-                self.theme.tr(
-                    "Reconnect to open this workflow.",
-                    "请先重新连接本机服务后再打开该工作流。",
-                ),
+                if self.is_remote_workspace() {
+                    self.theme.tr(
+                        "Reconnect to open this workflow.",
+                        "请先重新连接后再打开该工作流。",
+                    )
+                } else {
+                    self.theme.tr(
+                        "Reconnect to open this workflow.",
+                        "请先重新连接本机服务后再打开该工作流。",
+                    )
+                },
                 cx,
             );
             return;
@@ -1322,10 +1407,17 @@ impl Workbench {
     ) {
         if !self.services_ready() {
             self.notice(
-                self.theme.tr(
-                    "Reconnect to open this artifact.",
-                    "请先重新连接本机服务后再打开该产物。",
-                ),
+                if self.is_remote_workspace() {
+                    self.theme.tr(
+                        "Reconnect to open this artifact.",
+                        "请先重新连接后再打开该产物。",
+                    )
+                } else {
+                    self.theme.tr(
+                        "Reconnect to open this artifact.",
+                        "请先重新连接本机服务后再打开该产物。",
+                    )
+                },
                 cx,
             );
             return;
@@ -1364,10 +1456,17 @@ impl Workbench {
     ) {
         if !self.services_ready() {
             self.notice(
-                self.theme.tr(
-                    "Reconnect to open this routine.",
-                    "请先重新连接本机服务后再打开该定时任务。",
-                ),
+                if self.is_remote_workspace() {
+                    self.theme.tr(
+                        "Reconnect to open this routine.",
+                        "请先重新连接后再打开该定时任务。",
+                    )
+                } else {
+                    self.theme.tr(
+                        "Reconnect to open this routine.",
+                        "请先重新连接本机服务后再打开该定时任务。",
+                    )
+                },
                 cx,
             );
             return;
@@ -1473,6 +1572,15 @@ mod tests {
             Ok(json!({ "event": "resourcesDirty", "kind": "workflows" }))
         ));
         assert_eq!(res.needs_fetch(false, true), (false, true));
+
+        // Switching UI language marks cached workflows dirty without disturbing tasks.
+        res.workflows.dirty = false;
+        res.tasks.loaded = true;
+        res.tasks.error = None;
+        res.sync_locale(false);
+        assert_eq!(res.needs_fetch(true, true), (false, false));
+        res.sync_locale(true);
+        assert_eq!(res.needs_fetch(true, true), (false, true));
     }
 
     #[test]
@@ -1530,6 +1638,18 @@ mod tests {
                 !ResourceBanner::Loading(ResourceKind::Bots)
                     .label(t)
                     .is_empty()
+            );
+            assert!(
+                !ResourceBanner::Unsupported(ResourceKind::Tasks)
+                    .label_for(t, true)
+                    .is_empty()
+            );
+            assert!(!ResourceBanner::Unsupported(ResourceKind::Tasks).retryable());
+            assert!(ResourceBanner::Unsupported(ResourceKind::Tasks).replaces_empty());
+            assert!(
+                !ResourceBanner::Connecting(ResourceKind::Bots)
+                    .label_for(t, true)
+                    .contains("local")
             );
         }
     }

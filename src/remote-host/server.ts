@@ -9,7 +9,11 @@
 import { addLogSecret, logLevel, writeLog } from '@shared/log/process-log'
 import { randomBytes } from 'node:crypto'
 import path from 'node:path'
+import type { ArtifactTypeInfo } from '@shared/artifact-types'
 import type { HostMethod, HostResult } from '@shared/agent-host'
+import { errorAnswer, messageHeader } from '@shared/artifact-capabilities'
+import { isHtmlPath } from '@shared/artifact-files'
+import { ARTIFACT_ID } from '@shared/artifacts'
 import type { AdminAnswer } from '@shared/host-control'
 import { loggedPortError, t } from '@shared/hosts-text'
 import type { PortChannel } from '@shared/port-channel'
@@ -81,6 +85,11 @@ import {
   RESUME_MS,
   RESUME_VERSION,
   SESSION_AUTHORIZED_ROOT_FEATURE,
+  SESSION_EXISTING_WORKTREE_FEATURE,
+  MANUAL_UNREAD_FEATURE,
+  PLUGIN_AGENTS_FEATURE,
+  PLUGIN_FRAMES_FEATURE,
+  PLUGIN_PAGES_FEATURE,
   SESSION_LIST_DELTA_FEATURE,
   SESSION_SCOPE_FEATURE,
   STANDBY_FEATURE,
@@ -108,7 +117,14 @@ import {
   PUSH_VERSION,
   parseNotificationsUpdate,
 } from '@shared/remote/push'
+import { WEB_PUSH_FEATURE, type NotificationsWithdrawn } from '@shared/remote/web-push'
 import { removalAt } from '@shared/remote/status'
+import {
+  privateAddress,
+  type DeviceSessionReport,
+  type SessionPath,
+  type SessionVia,
+} from '@shared/remote/sessions'
 import { sanitizeInboxFilename } from '@shared/remote/inbox'
 import {
   BYTES_FEATURE,
@@ -126,7 +142,12 @@ import {
   type StreamCancel,
   type StreamRef,
 } from '@shared/remote/streams'
-import { decodeRelayBytes, encodeRelayBytes, type HostRelay } from '@shared/remote/relay'
+import {
+  decodeRelayBytes,
+  encodeRelayBytes,
+  relayOrigin,
+  type HostRelay,
+} from '@shared/remote/relay'
 import {
   REGIONS_CHANNEL_FEATURE,
   type RelayOwnMessage,
@@ -162,6 +183,7 @@ import {
   type ArchiveTargetSource,
 } from './zip-stream'
 import { HostForwards } from './forwards'
+import { ArtifactFrames, FRAME_PATH } from './frames'
 import { deflateRaw } from './native-codec'
 import type { DeviceNotifications } from './notifications'
 import { isReadMethod, logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
@@ -207,6 +229,9 @@ const REMOTE_HOST_ONLY: ReadonlySet<string> = new Set<HostMethod>([
   'artifacts.content',
   'artifacts.runtime',
 ])
+
+/** The longest name a device may give a frame's stream. */
+const STREAM_CHARS = 128
 
 /** A device hears the host's round trips again at most this often when nothing else changed. */
 const REGIONS_RTT_MS = 60_000
@@ -288,6 +313,8 @@ export interface RemoteServerOptions {
   helloTimeoutMs?: number
   /** When a quiet device is pinged and given up, HOST_KEEPALIVE unless a test shortens it. */
   keepalive?: KeepaliveTimings
+  /** How long a device the owner disconnected is turned away; 30 s when absent. */
+  disconnectHoldMs?: number
   /** How long a session waits for its device to resume it, RESUME_MS unless a test shortens it. */
   resumeMs?: number
   /** The same for a device in the background, BACKGROUND_RESUME_MS unless a test changes it. */
@@ -301,16 +328,55 @@ export interface RemoteServerOptions {
   now?: () => number
 }
 
-/** Authoritative 7-way inbound transport classification for a device connection. */
-export type AcceptVia =
-  | 'lan-direct'
-  | 'direct'
-  | 'ssh'
-  | 'p2p'
-  | 'own-relay'
-  | 'official-relay'
-  | 'community-relay'
-  | 'main-relay'
+/** Authoritative inbound transport classification for a device connection. */
+export type AcceptVia = SessionVia
+
+/** What the listener that accepted a connection knows of where it came from. */
+export interface AcceptInfo {
+  /** The relay's origin, for a connection a relay joined. */
+  relay?: string
+  /** The peer's address, for a direct connection; reported only when it is private. */
+  address?: string
+}
+
+/** How often the host times a round trip on each device's connection. */
+const PROBE_MS = 60_000
+
+/** A ping not answered in this long is given up for timing; the keepalive judges the connection. */
+const PROBE_TIMEOUT_MS = 15_000
+
+/**
+ * How long a device the owner disconnected is turned away. An open app tries again after a second,
+ * which would look as if nothing had happened.
+ */
+const DISCONNECT_HOLD_MS = 30_000
+
+/** Bytes a connection carried, which its session adds up over the connections it moves across. */
+interface ByteCounts {
+  in: number
+  out: number
+}
+
+/** `transport`, counting the bytes it carries into `counts`. */
+function countedTransport(transport: Transport, counts: ByteCounts): Transport {
+  return {
+    send: (message) => {
+      counts.out += message.byteLength
+      transport.send(message)
+    },
+    onMessage: (listener) =>
+      transport.onMessage((message) => {
+        counts.in += message.byteLength
+        listener(message)
+      }),
+    onClose: (listener) => transport.onClose(listener),
+    close: () => transport.close(),
+    buffered: () => transport.buffered(),
+    drained: () => transport.drained(),
+    pause: () => transport.pause(),
+    resume: () => transport.resume(),
+  }
+}
 
 /** True when a connection arrived through any relay (self-hosted or cloud). */
 export function isViaRelay(via: AcceptVia): boolean {
@@ -349,6 +415,8 @@ export class RemoteServer {
   private readonly tokens = new Map<string, DeviceSession>()
   /** Most recent `sessions.show` ids per device, retained across backgrounding and disconnects. */
   private readonly focusedByDevice = new Map<string, string[]>()
+  /** Until when each device the owner disconnected is turned away. */
+  private readonly held = new Map<string, number>()
   private refusedCount = 0
   private refusedTimer: ReturnType<typeof setTimeout> | null = null
   private refusedUnreported = false
@@ -356,9 +424,13 @@ export class RemoteServer {
   private terminalAllowed: boolean
   private stopped = false
   private sweeper: ReturnType<typeof setInterval> | null = null
+  private prober: ReturnType<typeof setInterval> | null = null
+  private timedTimer: ReturnType<typeof setTimeout> | null = null
   private readonly now: () => number
   /** Each device's uploads in flight and their bytes not yet written, over all its connections. */
   readonly uploads: UploadCounts
+  /** The artifact frames devices' sessions opened, which the direct port serves. */
+  readonly frames = new ArtifactFrames<DeviceSession>()
 
   constructor(readonly options: RemoteServerOptions) {
     this.now = options.now ?? Date.now
@@ -372,9 +444,12 @@ export class RemoteServer {
    * Takes a device's connection, which ends at its first message unless that names a device.
    * Only one the relay joined, and so signed in to the host's account, may ask to be added.
    */
-  accept(transport: Transport, via: AcceptVia = 'direct'): void {
+  accept(transport: Transport, via: AcceptVia = 'direct', info: AcceptInfo = {}): void {
     if (this.stopped) return transport.close()
-    this.connections.add(new DeviceConnection(transport, this, via))
+    const bytes: ByteCounts = { in: 0, out: 0 }
+    this.connections.add(
+      new DeviceConnection(countedTransport(transport, bytes), this, via, info, bytes),
+    )
   }
 
   /** The host's Kettu account now, null while it is signed in to none. */
@@ -487,6 +562,42 @@ export class RemoteServer {
     this.setFocusedSessions(deviceId, [...active])
   }
 
+  /** Tells the device's sessions that go on which notifications it should close. */
+  withdrawn(deviceId: string, message: NotificationsWithdrawn): void {
+    for (const session of this.sessions) {
+      if (session.device.id === deviceId) session.withdrawn(message)
+    }
+  }
+
+  /**
+   * Each connected device's session as its owner sees it: the path, the relay, the round trip and
+   * the standby. A device with two sessions open reports the newest.
+   */
+  sessionReports(): DeviceSessionReport[] {
+    const byDevice = new Map<string, DeviceSessionReport>()
+    for (const session of this.sessions) {
+      const report = session.report()
+      if (!report) continue
+      const before = byDevice.get(report.device)
+      if (!before || before.since < report.since) byDevice.set(report.device, report)
+    }
+    return [...byDevice.values()]
+  }
+
+  /** Times a round trip on every device's connection now, as Test all asks. */
+  probeSessions(): void {
+    for (const session of this.sessions) session.probe()
+  }
+
+  /** A round trip was timed: the owner hears it with the next report. */
+  sessionTimed(): void {
+    if (this.timedTimer || this.stopped) return
+    this.timedTimer = setTimeout(() => {
+      this.timedTimer = null
+      if (!this.stopped) this.options.changed()
+    }, 1_000)
+  }
+
   /** The ids of the devices connected to a session now. */
   online(): string[] {
     const ids = new Set<string>()
@@ -503,6 +614,7 @@ export class RemoteServer {
     const before = key.length === 32 ? this.options.devices.withKey(key) : null
     const added = await this.options.devices.add(device)
     if (added) {
+      this.held.delete(added.id)
       this.options.activity.record(
         added.id,
         via === 'code' ? { kind: 'paired' } : { kind: 'paired', via },
@@ -516,21 +628,51 @@ export class RemoteServer {
     return added
   }
 
+  /** Tells a device why and ends all it has open here: sessions, standbys and data lanes. */
+  private closeDevice(id: string, reason: ClosingReason): Promise<void>[] {
+    return [
+      ...[...this.connections]
+        .filter((connection) => connection.device?.id === id)
+        .map((connection) => connection.close(reason)),
+      ...[...this.sessions]
+        .filter((session) => session.device.id === id)
+        .map((session) => session.close(reason)),
+      ...[...this.dataLanes]
+        .filter((lane) => lane.device.id === id)
+        .map((lane) => lane.close(reason)),
+    ]
+  }
+
+  /**
+   * Ends all of a device's connections and turns it away for a moment. It stays paired, so it
+   * connects again after that. False when no such device is paired.
+   */
+  async disconnectDevice(id: string): Promise<boolean> {
+    if (!this.options.devices.get(id)) return false
+    this.held.set(id, this.now() + (this.options.disconnectHoldMs ?? DISCONNECT_HOLD_MS))
+    // Clients of every version take this reason as a host to try again.
+    const closing = this.closeDevice(id, 'unavailable')
+    // The owner sees it gone now, not once a slow connection took the closing message.
+    this.options.changed()
+    await Promise.all(closing)
+    return true
+  }
+
+  /** Whether the owner disconnected the device a moment ago. */
+  holds(id: string): boolean {
+    const until = this.held.get(id)
+    if (until === undefined) return false
+    if (this.now() < until) return true
+    this.held.delete(id)
+    return false
+  }
+
   /** Forgets a device and ends its sessions at once. */
   async removeDevice(id: string, by: 'owner' | 'unseen' | 'reset' = 'owner'): Promise<boolean> {
     // The store forgets the device before its write, so a handshake meanwhile finds it removed.
     const removing = this.options.devices.remove(id)
-    const closing = [
-      ...[...this.connections]
-        .filter((connection) => connection.device?.id === id)
-        .map((connection) => connection.close('removed')),
-      ...[...this.sessions]
-        .filter((session) => session.device.id === id)
-        .map((session) => session.close('removed')),
-      ...[...this.dataLanes]
-        .filter((lane) => lane.device.id === id)
-        .map((lane) => lane.close('removed')),
-    ]
+    this.held.delete(id)
+    const closing = this.closeDevice(id, 'removed')
     const removed = await removing
     await Promise.all(closing)
     if (removed) {
@@ -610,6 +752,8 @@ export class RemoteServer {
     if (this.sweeper || this.stopped) return
     void this.sweep()
     this.sweeper = setInterval(() => void this.sweep(), SWEEP_MS)
+    this.prober = setInterval(() => this.probeSessions(), PROBE_MS)
+    this.prober.unref?.()
   }
 
   /** Removes the devices not seen for 90 days; one with a session open now is seen. */
@@ -639,6 +783,10 @@ export class RemoteServer {
     this.refusedTimer = null
     if (this.sweeper) clearInterval(this.sweeper)
     this.sweeper = null
+    if (this.prober) clearInterval(this.prober)
+    this.prober = null
+    if (this.timedTimer) clearTimeout(this.timedTimer)
+    this.timedTimer = null
     this.options.pairing.stop()
     this.options.discovery?.stop()
     await Promise.all([
@@ -739,8 +887,39 @@ export class RemoteServer {
     this.connections.delete(connection)
   }
 
+  /**
+   * Where the file a frame's request names lies: the frame's artifact, the version it asks for
+   * or the latest, as the agent host answers its session. Null when there is no such frame, or
+   * the version has no such file.
+   */
+  async frameFile(
+    token: string,
+    version: number | null,
+    path: string,
+  ): Promise<{ file: string; size: number; strict: boolean } | null> {
+    const frame = this.frames.find(token)
+    if (!frame) return null
+    const content = await frame.session.artifactContent(frame.artifactId, version)
+    const found = content?.files.find((file) => file.path === path)
+    if (!content || !found) return null
+    if (isHtmlPath(path) && !content.strict) frame.lax = true
+    return { file: found.file, size: found.size, strict: content.strict }
+  }
+
+  /** The type of the version a frame's token names, or null for a plain artifact or none. */
+  async frameType(
+    token: string,
+    version: number | null,
+  ): Promise<{ type: ArtifactTypeInfo; version: number } | null> {
+    const frame = this.frames.find(token)
+    if (!frame) return null
+    const content = await frame.session.artifactContent(frame.artifactId, version)
+    return content?.type ? { type: content.type, version: content.version } : null
+  }
+
   sessionEnded(session: DeviceSession): void {
     this.sessions.delete(session)
+    this.frames.closeAll(session)
     // Last connected is when the session ended, so a device online for months is not unseen.
     this.options.devices.connected(session.device.id)
     this.options.activity.closed(session.device.id)
@@ -810,13 +989,30 @@ class DeviceConnection {
   readonly viaCommunityRelay: boolean
   readonly viaMainRelay: boolean
   readonly viaBlockedRdRelay: boolean
+  /** The origin of the relay that joined it, for a relayed connection. */
+  readonly relay: string | null
+  /** The peer's address, only when it is private, for a direct connection. */
+  readonly address: string | null
+  /** The last round trip the host timed on it, in milliseconds. */
+  rtt: number | null = null
+  /** When the host's ping went out, while it waits for the pong. */
+  private probedAt: number | null = null
+  /** What the session already counted of `bytes`. */
+  private readonly counted: ByteCounts = { in: 0, out: 0 }
 
   constructor(
     readonly transport: Transport,
     private readonly server: RemoteServer,
     via: AcceptVia,
+    info: AcceptInfo = {},
+    readonly bytes: ByteCounts = { in: 0, out: 0 },
   ) {
     this.acceptVia = via
+    this.relay = isViaRelay(via) && info.relay ? relayOrigin(info.relay) : null
+    this.address =
+      (via === 'lan-direct' || via === 'direct') && info.address
+        ? privateAddress(info.address)
+        : null
     this.viaRelay = isViaRelay(via)
     this.viaOfficialRelay = isViaOfficialRelay(via)
     this.viaCommunityRelay = via === 'community-relay'
@@ -1056,6 +1252,7 @@ class DeviceConnection {
     if (this.keepalive && message.kind === 'json') {
       const keepalive = keepaliveMessage(message.value)
       if (keepalive === 'ping') this.sendNow({ type: 'pong' } satisfies Pong)
+      if (keepalive === 'pong') this.timed()
       if (keepalive) return
     }
     if (this.session) return this.session.receive(this, message)
@@ -1108,6 +1305,7 @@ class DeviceConnection {
       this.server.options.log('info', `Told device ${known?.id} that it was removed`)
       return this.close('removed')
     }
+    if (!joining && this.server.holds(device.id)) return this.close('unavailable')
     this.device = device
     if (!joining) {
       this.server.options.devices.noteAccount(device.id, account)
@@ -1175,6 +1373,9 @@ class DeviceConnection {
       ...(hello.features?.includes(STRUCTURED_DIFF_FEATURE)
         ? { structuredDiff: true as const }
         : {}),
+      ...(hello.features?.includes(PLUGIN_PAGES_FEATURE) ? { pluginPages: true as const } : {}),
+      ...(hello.features?.includes(PLUGIN_FRAMES_FEATURE) ? { pluginFrames: true as const } : {}),
+      ...(hello.features?.includes(PLUGIN_AGENTS_FEATURE) ? { pluginAgents: true as const } : {}),
     })
     if (this.state !== 'opening') return port?.close()
     if (!port) return this.close('unavailable')
@@ -1309,12 +1510,55 @@ class DeviceConnection {
     if (version < KEEPALIVE_VERSION) return
     this.keepalive = new Keepalive({
       ...(this.server.options.keepalive ?? HOST_KEEPALIVE),
-      ping: () => this.sendNow({ type: 'ping' } satisfies Ping),
+      ping: () => {
+        this.probedAt = Date.now()
+        this.sendNow({ type: 'ping' } satisfies Ping)
+      },
       silent: () => {
         this.server.options.log('info', `Device ${this.device?.id} stopped answering`)
         this.end()
       },
     })
+  }
+
+  /**
+   * Pings the device to time a round trip, unless a ping is out; devices before the keepalive do
+   * not answer one.
+   */
+  probe(): void {
+    if (!this.keepalive || this.state === 'closed') return
+    const now = Date.now()
+    if (this.probedAt !== null && now - this.probedAt < PROBE_TIMEOUT_MS) return
+    this.probedAt = now
+    this.sendNow({ type: 'ping' } satisfies Ping)
+  }
+
+  /** A pong came: the round trip since the ping. */
+  private timed(): void {
+    if (this.probedAt === null) return
+    const rtt = Date.now() - this.probedAt
+    this.probedAt = null
+    if (rtt > PROBE_TIMEOUT_MS) return
+    this.rtt = rtt
+    this.server.sessionTimed()
+  }
+
+  /** The bytes carried since the session last took them, which it now counts as its own. */
+  takeBytes(): ByteCounts {
+    const taken = { in: this.bytes.in - this.counted.in, out: this.bytes.out - this.counted.out }
+    this.counted.in = this.bytes.in
+    this.counted.out = this.bytes.out
+    return taken
+  }
+
+  /** The bytes carried that the session did not take yet. */
+  peekBytes(): ByteCounts {
+    return { in: this.bytes.in - this.counted.in, out: this.bytes.out - this.counted.out }
+  }
+
+  /** Where this connection came in, as its session's report names it. */
+  path(): SessionPath {
+    return this.relay ? { via: this.acceptVia, relay: this.relay } : { via: this.acceptVia }
   }
 
   /** Sends on this connection, outside the session's numbered messages. */
@@ -1405,6 +1649,9 @@ class DeviceSession {
   private shownBot: { botId: string; chatSessionId?: string | null } | null = null
   /** Whether a non-null `bots.show` selection is currently active on the agent host port. */
   private hostShownBot = false
+  /** Sessions the device opened while in the background, which the agent host has not heard of. */
+  private openedAway: string[] = []
+  private openedBotAway = false
   private paceMs = 0
   /** Whether the last welcome named the regions, and whether the device reads them. */
   private regionsOffered = false
@@ -1423,6 +1670,10 @@ class DeviceSession {
   /** Whether the latest welcome advertised P2P signaling, and this session's responder state. */
   private offersP2p = false
   private p2p: PeerAnswers | null = null
+  /** When the session opened, which its owner's report says. */
+  private readonly openedAt: number = Date.now()
+  /** Bytes of the connections the session moved off. */
+  private readonly moved: ByteCounts = { in: 0, out: 0 }
 
   constructor(
     private readonly server: RemoteServer,
@@ -1488,6 +1739,36 @@ class DeviceSession {
   /** Whether the session runs on a connection now. */
   get connected(): boolean {
     return this.state === 'open'
+  }
+
+  private countBytes(connection: DeviceConnection): void {
+    const taken = connection.takeBytes()
+    this.moved.in += taken.in
+    this.moved.out += taken.out
+  }
+
+  /** The session as its owner's report shows it, while it runs on a connection. */
+  report(): DeviceSessionReport | null {
+    const connection = this.connection
+    if (!connection || this.state !== 'open') return null
+    const live = connection.peekBytes()
+    return {
+      device: this.device.id,
+      ...connection.path(),
+      ...(connection.address ? { address: connection.address } : {}),
+      rtt: connection.rtt,
+      since: this.openedAt,
+      bytesIn: this.moved.in + live.in,
+      bytesOut: this.moved.out + live.out,
+      ...(this.standby ? { standby: this.standby.path() } : {}),
+    }
+  }
+
+  /** Times a round trip on the session's connection, and its standby's. */
+  probe(): void {
+    if (this.state !== 'open') return
+    this.connection?.probe()
+    this.standby?.probe()
   }
 
   /** Whether the device is connected and in the foreground, not asking for the background pace. */
@@ -1565,6 +1846,7 @@ class DeviceSession {
     if (this.awayTimer) clearTimeout(this.awayTimer)
     this.awayTimer = null
     const previous = this.connection
+    if (previous && previous !== connection) this.countBytes(previous)
     this.connection = connection
     this.state = 'open'
     if (this.standby === connection) this.standby = null
@@ -1717,6 +1999,7 @@ class DeviceSession {
     }
     if (connection !== this.connection) return
     const wasForeground = this.foreground
+    this.countBytes(connection)
     this.connection = null
     this.outbox.detach()
     if (this.state !== 'open') return
@@ -1840,6 +2123,10 @@ class DeviceSession {
     if (this.live) this.send({ type: 'host.renamed', name } satisfies HostRenamed)
   }
 
+  withdrawn(message: NotificationsWithdrawn): void {
+    if (this.live) this.send(message)
+  }
+
   /** The device's name changed: its sessions hear the new one. */
   renamed(name: string): void {
     this.device = { ...this.device, name }
@@ -1897,12 +2184,14 @@ class DeviceSession {
         DEVICE_LIST_WATCH_FEATURE,
         SESSION_SCOPE_FEATURE,
         SESSION_AUTHORIZED_ROOT_FEATURE,
+        SESSION_EXISTING_WORKTREE_FEATURE,
+        MANUAL_UNREAD_FEATURE,
         RESPONSE_STREAM_FEATURE,
         DATA_LANE_FEATURE,
         FILE_TRANSFER_FEATURE,
         HOST_FS_FEATURE,
         ...(this.version >= PUSH_VERSION && this.server.options.notifications?.()
-          ? [PUSH_FEATURE]
+          ? [PUSH_FEATURE, WEB_PUSH_FEATURE]
           : []),
         ...(this.regionsOffered ? [REGIONS_CHANNEL_FEATURE] : []),
         ...(this.standbys ? [STANDBY_FEATURE] : []),
@@ -2084,6 +2373,9 @@ class DeviceSession {
     if (method === 'media.read') return void this.readMedia(id, params)
     if (method === 'file.read') return void this.readFile(id, params)
     if (method === 'file.archive') return void this.archiveFiles(id, params)
+    if (method === 'artifacts.openFrame') return void this.openFrame(id, params)
+    if (method === 'artifacts.closeFrame') return this.closeFrame(id, params)
+    if (method === 'artifacts.frameRuntime') return this.frameRuntime(id, params)
     const named = findPlaces(value as Record<string, unknown>, 'params', isUploadRef)
     if (named.length === 0) return this.forward(value)
     void this.withUploads(value, id, named)
@@ -2110,6 +2402,7 @@ class DeviceSession {
     const update = parseNotificationsUpdate(params)
     if (!update) return fail('invalid_params', 'The target or the choices are not ones')
     const state = await notifications.update(this.device.id, update)
+    if (state === 'invalid') return fail('invalid_params', 'The subscription keys are not ones')
     if (!state) return fail('not_found', t('remote.notPaired'))
     reply({ type: 'response', id, result: state })
   }
@@ -2129,11 +2422,34 @@ class DeviceSession {
       const message = t('remote.deviceMayNotCall', { method })
       return reply({ type: 'error', id, error: { code: 'forbidden', message } })
     }
-    const answer = await run(this.device.id, method, params).catch((): AdminAnswer => ({
-      error: { code: 'internal', message: t('remote.hostCouldNotAnswer') },
-    }))
-    if ('error' in answer) reply({ type: 'error', id, error: answer.error })
-    else reply({ type: 'response', id, result: answer.result })
+    const answer = await run(this.device.id, method, params).catch(
+      (error: unknown): AdminAnswer => {
+        const detail = (error instanceof Error ? error.message : String(error))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 240)
+        this.server.options.log(
+          'warn',
+          `Device ${this.device.id}'s ${method} failed before answering: ${detail || 'unknown error'}`,
+        )
+        return {
+          error: { code: 'internal', message: t('remote.hostCouldNotAnswer') },
+        }
+      },
+    )
+    if ('error' in answer) {
+      const detail = (answer.error.log ?? answer.error.message)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240)
+      this.server.options.log(
+        'warn',
+        `Device ${this.device.id}'s ${method} failed (${answer.error.code}): ${detail}`,
+      )
+      reply({ type: 'error', id, error: onWire(answer.error) })
+    } else {
+      reply({ type: 'response', id, result: answer.result })
+    }
   }
 
   /** Puts the bytes of the uploads a request names in their places, then passes it on. */
@@ -2177,11 +2493,15 @@ class DeviceSession {
         void this.ask('sessions.show', {
           sessionIds: [...this.shown],
           ...(this.shownFocused !== undefined ? { focused: this.shownFocused } : {}),
+          // Back in the foreground is no opening, but what it asked for while away is one.
+          opened: this.openedAway,
         }).catch(() => {})
+        this.openedAway = []
       }
       if (!this.hostShownBot && this.shownBot !== null) {
         this.hostShownBot = true
-        void this.ask('bots.show', this.shownBot).catch(() => {})
+        void this.ask('bots.show', { ...this.shownBot, opened: this.openedBotAway }).catch(() => {})
+        this.openedBotAway = false
       }
       return
     }
@@ -2205,6 +2525,13 @@ class DeviceSession {
       const list = Array.isArray(ids)
         ? [...new Set(ids.filter((value): value is string => typeof value === 'string'))]
         : []
+      const told = (params as { opened?: unknown } | null)?.opened
+      const opened = Array.isArray(told)
+        ? list.filter((id) => told.includes(id))
+        : list.filter((id) => !this.shown.has(id))
+      this.openedAway = this.foreground
+        ? []
+        : list.filter((id) => opened.includes(id) || this.openedAway.includes(id))
       // The agent host refuses a list that is not one, and the device then shows nothing.
       this.shown = new Set(list)
       this.shownFocused = typeof focused === 'boolean' ? focused : undefined
@@ -2226,8 +2553,17 @@ class DeviceSession {
           : botParams?.chatSessionId === null
             ? null
             : undefined
+      const before = this.shownBot
       this.shownBot =
         botId !== null ? { botId, ...(chatSessionId !== undefined ? { chatSessionId } : {}) } : null
+      const told = (params as { opened?: unknown } | null)?.opened
+      const same =
+        before?.botId === this.shownBot?.botId &&
+        before?.chatSessionId === this.shownBot?.chatSessionId
+      this.openedBotAway =
+        !this.foreground &&
+        this.shownBot !== null &&
+        ((typeof told === 'boolean' ? told : !same) || (same && this.openedBotAway))
       if (!this.foreground) {
         this.hostShownBot = false
         if (this.shownBot !== null) outgoing = { ...request, params: { botId: null } }
@@ -2352,6 +2688,17 @@ class DeviceSession {
     if (!resolved) {
       return fail({ code: 'invalid_params', message: 'Invalid file path' })
     }
+    const scoped = await verifyProjectScopedRealPath(resolved, rawPath, projectPath)
+    if (!scoped.ok) {
+      if (scoped.reason === 'outside') {
+        return fail({ code: 'invalid_params', message: 'File path escapes project root' })
+      }
+      return reply({
+        type: 'response',
+        id,
+        result: { kind: 'not_found' } satisfies FileReadResult,
+      })
+    }
     if (this.fileReads >= MAX_FILE_STREAMS) {
       const message = t('remote.mediaBusy')
       return fail({ code: 'busy', message })
@@ -2361,7 +2708,7 @@ class DeviceSession {
     let reader: NativeTransferReaderHandle | null = null
     try {
       try {
-        reader = await openTransferDownload(resolved, {
+        reader = await openTransferDownload(scoped.fsPath, {
           offset: range.offset,
           ...(range.length === null ? {} : { length: range.length }),
           ...(projectPath ? { projectPath, rawPath } : {}),
@@ -2525,6 +2872,101 @@ class DeviceSession {
       }
     } finally {
       if (!streaming) this.fileReads--
+    }
+  }
+
+  /**
+   * A device's `artifacts.openFrame`: the path under which the direct port serves its frame the
+   * artifact's files, once the agent host finds the artifact for this session.
+   */
+  private async openFrame(id: unknown, params: unknown): Promise<void> {
+    if (typeof id !== 'number') return
+    const reply = (message: unknown): void => {
+      if (this.live) this.send(message)
+    }
+    const artifactId = (params as { id?: unknown } | null)?.id
+    if (typeof artifactId !== 'string' || !ARTIFACT_ID.test(artifactId)) {
+      const error = { code: 'invalid_params', message: 'id must be an artifact id' }
+      return reply({ type: 'error', id, error })
+    }
+    try {
+      await this.ask('artifacts.content', { id: artifactId })
+    } catch (error) {
+      const failed = isPortError(error) ? error : ended()
+      return reply({ type: 'error', id, error: onWire(failed) })
+    }
+    if (!this.live) return
+    const token = this.server.frames.open(this, artifactId)
+    reply({ type: 'response', id, result: { path: `${FRAME_PATH}${token}/` } })
+  }
+
+  /** A device's `artifacts.closeFrame`: the frame at `path` is gone, and its token with it. */
+  private closeFrame(id: unknown, params: unknown): void {
+    const path = (params as { path?: unknown } | null)?.path
+    if (typeof path === 'string' && path.startsWith(FRAME_PATH) && path.endsWith('/')) {
+      this.server.frames.close(this, path.slice(FRAME_PATH.length, -1))
+    }
+    if (typeof id === 'number') this.send({ type: 'response', id, result: null })
+  }
+
+  /**
+   * A device's `artifacts.frameRuntime`: a page's message from the frame at `path`, which goes to
+   * the agent host as the runtime request of the frame's artifact, untouched. A stream's events
+   * come back as the agent host's `artifacts.runtime` events under `stream`.
+   */
+  private frameRuntime(id: unknown, params: unknown): void {
+    if (typeof id !== 'number') return
+    const fail = (error: PortError): void => this.send({ type: 'error', id, error })
+    const { path, message, stream } = (params ?? {}) as Record<string, unknown>
+    const token =
+      typeof path === 'string' && path.startsWith(FRAME_PATH) && path.endsWith('/')
+        ? path.slice(FRAME_PATH.length, -1)
+        : ''
+    const frame = this.server.frames.find(token)
+    if (!frame || frame.session !== this) {
+      return fail({ code: 'not_found', message: t('remote.noFrame') })
+    }
+    if (stream !== undefined && (typeof stream !== 'string' || stream.length > STREAM_CHARS)) {
+      return fail({ code: 'invalid_params', message: 'stream must be a short name' })
+    }
+    const { kind, cap } = (typeof message === 'object' && message !== null ? message : {}) as {
+      kind?: unknown
+      cap?: unknown
+    }
+    if (frame.lax && (cap === 'files' || cap === 'sample')) {
+      const header = messageHeader(message)
+      const result =
+        kind === 'use'
+          ? { ...header, ok: true, value: null }
+          : errorAnswer(header, 'not_allowed', t('remote.reopenArtifact'))
+      return this.send({ type: 'response', id, result })
+    }
+    this.forward({
+      type: 'request',
+      id,
+      method: 'artifacts.runtime',
+      params: {
+        artifactId: frame.artifactId,
+        message,
+        ...(stream === undefined ? {} : { stream }),
+      },
+    })
+  }
+
+  /** Where the files of a version of the artifact lie, or null when the agent host has none. */
+  async artifactContent(
+    artifactId: string,
+    version: number | null,
+  ): Promise<HostResult<'artifacts.content'> | null> {
+    if (!this.live) return null
+    try {
+      return await this.ask('artifacts.content', {
+        id: artifactId,
+        ...(version === null ? {} : { version }),
+      })
+    } catch (error) {
+      if (isPortError(error) && error.code === 'not_found') return null
+      throw error
     }
   }
 

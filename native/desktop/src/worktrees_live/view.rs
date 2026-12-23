@@ -1,8 +1,9 @@
-//! GPUI rendering for the live session worktree detail & setup recovery view
-//! hosted inside `Pane::Git` with an explicit Back-to-Git control.
+//! GPUI rendering for the live session worktree detail, direct setup recovery,
+//! upstream-matching remove confirmation, and task-folder repository additions
+//! hosted inside `Pane::Git`.
 use super::{
-    ConfirmTarget, FailureStage, SetupAction, Snapshot, State, WorktreeFailure, WorktreePhase,
-    WorktreeRepo, WorktreeSnapshot, error_label,
+    FailureStage, RemovalChoice, RemoveConfirmState, Snapshot, State, WorktreeFailure,
+    WorktreePhase, WorktreeRepo, WorktreeSnapshot, error_label,
 };
 use crate::{
     Workbench,
@@ -12,9 +13,11 @@ use gpui::{
     AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla, SharedString, Stateful,
     div, prelude::*, px,
 };
-use gpui_component::{scroll::ScrollableElement as _, tooltip::Tooltip};
+use gpui_component::{
+    Disableable as _, checkbox::Checkbox, scroll::ScrollableElement as _, tooltip::Tooltip,
+};
 
-const MONO_FONT: &str = "JetBrains Mono";
+pub(super) const MONO_FONT: &str = "JetBrains Mono";
 
 pub(super) fn render(
     this: &Workbench,
@@ -25,6 +28,12 @@ pub(super) fn render(
     let t = this.theme;
     let narrow = width < 360.;
     let state = &this.live_worktrees;
+
+    let project_path = this
+        .sessions
+        .get(this.active)
+        .map(|s| s.project.clone())
+        .filter(|p| !p.trim().is_empty());
 
     let body: AnyElement = if this.live.is_none() {
         empty_state(
@@ -118,12 +127,26 @@ pub(super) fn render(
         .text_color(t.c("text-primary"))
         .text_size(px(t.ui))
         .overflow_hidden()
-        .child(header(state, narrow, this.services_ready(), t, cx))
+        .child(header(
+            state,
+            project_path,
+            narrow,
+            this.services_ready(),
+            t,
+            cx,
+        ))
         .child(body)
         .into_any_element()
 }
 
-fn header(state: &State, narrow: bool, ready: bool, t: Theme, cx: &Context<Workbench>) -> Div {
+fn header(
+    state: &State,
+    project_path: Option<String>,
+    narrow: bool,
+    ready: bool,
+    t: Theme,
+    cx: &Context<Workbench>,
+) -> Div {
     let busy = state.loading || state.action_pending.is_some();
     let back_label = if narrow {
         t.tr("Git", "Git")
@@ -131,6 +154,7 @@ fn header(state: &State, narrow: bool, ready: bool, t: Theme, cx: &Context<Workb
         t.tr("Back to Git", "返回 Git")
     };
     let refresh_tip: SharedString = t.tr("Refresh worktree status", "刷新工作树状态").into();
+    let settings_tip: SharedString = t.tr("Worktree settings", "工作树设置").into();
 
     row()
         .flex_none()
@@ -176,13 +200,33 @@ fn header(state: &State, narrow: bool, ready: bool, t: Theme, cx: &Context<Workb
                 ),
         )
         .child(
-            icon_btn("worktrees-refresh", "RefreshIcon", busy || !ready, t)
-                .tooltip(move |window, cx| Tooltip::new(refresh_tip.clone()).build(window, cx))
-                .when(!busy && ready, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| {
-                        this.request_worktree_inspect(cx);
-                    }))
-                }),
+            row()
+                .flex_none()
+                .gap(px(4.))
+                .when_some(project_path, |r, proj| {
+                    r.child(
+                        icon_btn("worktrees-open-settings", "Settings02Icon", !ready, t)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(settings_tip.clone()).build(window, cx)
+                            })
+                            .when(ready, |d| {
+                                d.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_project_worktree_settings(proj.clone(), window, cx);
+                                }))
+                            }),
+                    )
+                })
+                .child(
+                    icon_btn("worktrees-refresh", "RefreshIcon", busy || !ready, t)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(refresh_tip.clone()).build(window, cx)
+                        })
+                        .when(!busy && ready, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                this.request_worktree_inspect(cx);
+                            }))
+                        }),
+                ),
         )
 }
 
@@ -283,7 +327,7 @@ fn content(
         inner = inner.child(error_banner(
             "worktrees-action-error",
             error_label(code, t),
-            false,
+            code == "conflict",
             t,
             cx,
         ));
@@ -291,41 +335,21 @@ fn content(
 
     inner = inner.child(status_card(wt, t));
 
-    if let Some(confirm) = &state.confirm {
-        inner = inner.child(confirm_card(state, wt, confirm, narrow, t, cx));
-    } else if wt.can_retry_setup || wt.can_skip_setup || wt.can_view_setup_log {
+    if let Some(confirm) = &state.remove_confirm {
+        inner = inner.child(remove_confirm_card(state, wt, confirm, narrow, t, cx));
+    } else if wt.can_retry_setup || wt.can_skip_setup || wt.can_view_setup_log || wt.can_remove {
         inner = inner.child(actions_row(state, wt, t, cx));
     }
 
     inner = inner.child(details_card(wt, narrow, t, cx));
 
-    if !wt.repositories.is_empty() {
-        inner = inner.child(repos_card(wt, t));
+    if !wt.repositories.is_empty() || !wt.addable_repositories.is_empty() {
+        inner = inner.child(repos_card(state, wt, t, cx));
     }
 
     if state.log_open && wt.can_view_setup_log {
         inner = inner.child(setup_log_card(state, t, cx));
     }
-
-    inner = inner.child(
-        row()
-            .w_full()
-            .gap(px(6.))
-            .px(px(4.))
-            .pt(px(2.))
-            .child(icon("Shield01Icon", 12., t.c("text-disabled")))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .text_color(t.c("text-tertiary"))
-                    .child(t.tr(
-                        "Scoped to this session's bound worktree. Branch deletion and reset are disabled here.",
-                        "仅作用于当前会话绑定的工作树；此处不支持删除工作树或重置分支。",
-                    )),
-            ),
-    );
 
     div()
         .id("worktrees-scroll")
@@ -367,7 +391,7 @@ fn error_banner(
                 action_btn(
                     id,
                     Some("RefreshIcon"),
-                    t.tr("Retry", "重试"),
+                    t.tr("Check again", "重新检查"),
                     BtnTone::Outline,
                     false,
                     t,
@@ -577,16 +601,16 @@ fn actions_row(state: &State, wt: &WorktreeSnapshot, t: Theme, cx: &Context<Work
         .when(wt.can_retry_setup, |r| {
             r.child(
                 action_btn(
-                    "worktrees-ask-retry",
+                    "worktrees-retry-setup",
                     Some("RefreshIcon"),
-                    t.tr("Retry setup…", "重试初始化…"),
+                    t.tr("Retry", "重试初始化"),
                     BtnTone::Primary,
                     busy,
                     t,
                 )
                 .when(!busy, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| {
-                        this.begin_worktree_confirm(SetupAction::Retry, cx);
+                        this.retry_worktree_setup(cx);
                     }))
                 }),
             )
@@ -594,16 +618,16 @@ fn actions_row(state: &State, wt: &WorktreeSnapshot, t: Theme, cx: &Context<Work
         .when(wt.can_skip_setup, |r| {
             r.child(
                 action_btn(
-                    "worktrees-ask-skip",
+                    "worktrees-skip-setup",
                     None,
-                    t.tr("Skip and continue…", "跳过并继续…"),
+                    t.tr("Skip", "跳过初始化"),
                     BtnTone::Outline,
                     busy,
                     t,
                 )
                 .when(!busy, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| {
-                        this.begin_worktree_confirm(SetupAction::Skip, cx);
+                        this.skip_worktree_setup(cx);
                     }))
                 }),
             )
@@ -628,47 +652,62 @@ fn actions_row(state: &State, wt: &WorktreeSnapshot, t: Theme, cx: &Context<Work
                 })),
             )
         })
+        .when(wt.can_remove, |r| {
+            r.child(
+                action_btn(
+                    "worktrees-ask-remove",
+                    Some("Delete02Icon"),
+                    t.tr("Remove worktree…", "删除工作树…"),
+                    BtnTone::Danger,
+                    busy,
+                    t,
+                )
+                .when(!busy, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.open_remove_worktree_confirm(cx);
+                    }))
+                }),
+            )
+        })
 }
 
-fn confirm_card(
+/// Upstream-matching `RemoveWorktreeDialog` confirmation card.
+fn remove_confirm_card(
     state: &State,
     wt: &WorktreeSnapshot,
-    confirm: &ConfirmTarget,
+    confirm: &RemoveConfirmState,
     narrow: bool,
     t: Theme,
     cx: &Context<Workbench>,
 ) -> Div {
-    let busy = state.action_pending.is_some();
-    let (title, note, confirm_label, tone) = match confirm.action {
-        SetupAction::Retry => (
-            t.tr("Confirm retry setup", "确认重试工作树初始化"),
-            t.tr(
-                "Kettu will re-verify this session's bound worktree and run setup again.",
-                "执行前会重新核对当前会话绑定的工作树状态，然后重新运行初始化准备。",
-            ),
-            if busy {
-                t.tr("Retrying…", "正在重试…")
-            } else {
-                t.tr("Confirm retry", "确认重试")
-            },
-            BtnTone::Primary,
-        ),
-        SetupAction::Skip => (
-            t.tr("Confirm skip setup", "确认跳过工作树初始化"),
-            t.tr(
-                "Kettu will re-verify this session's bound worktree, stop setup, and let waiting messages continue as is.",
-                "执行前会重新核对当前会话绑定的工作树状态，停止初始化并让等待中的消息直接继续。",
-            ),
-            if busy {
-                t.tr("Skipping…", "正在跳过…")
-            } else {
-                t.tr("Confirm skip", "确认跳过")
-            },
-            BtnTone::Danger,
-        ),
+    let busy = state.action_pending.is_some() || state.remove_killing_terminals;
+    let shared = wt.other_sessions > 0;
+    let ready = !busy && !confirm.conflict && (!shared || confirm.stop_others);
+    let choice = wt.removal_choice;
+
+    let branch_meta = match choice {
+        RemovalChoice::Branch => Some(if t.zh {
+            format!("已合并到 {}", wt.base)
+        } else {
+            format!("Merged into {}", wt.base)
+        }),
+        RemovalChoice::Worktree if wt.branch_exists => Some(if t.zh {
+            format!("尚未合并到 {}", wt.base)
+        } else {
+            format!("Not merged into {}", wt.base)
+        }),
+        _ => None,
     };
 
-    col()
+    let primary_label = match choice {
+        RemovalChoice::Branch => t.tr("Remove worktree & branch", "删除工作树和分支"),
+        RemovalChoice::Worktree => {
+            t.tr("Remove worktree (keep branch)", "仅删除工作树（保留分支）")
+        }
+        RemovalChoice::AtStake => t.tr("Remove anyway", "仍然删除"),
+    };
+
+    let mut card = col()
         .w_full()
         .min_w_0()
         .p(px(11.))
@@ -676,23 +715,26 @@ fn confirm_card(
         .rounded(px(9.))
         .bg(t.c("bg-surface"))
         .border_1()
-        .border_color(t.c("border-strong"))
+        .border_color(t.c("danger-border"))
         .child(
             row()
                 .gap(px(6.))
-                .child(icon("Alert02Icon", 14., t.c("warning")))
+                .child(icon("Delete02Icon", 14., t.c("danger")))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(12.5))
-                        .child(title),
+                        .child(t.tr("Remove worktree?", "删除此工作树？")),
                 ),
         )
         .child(
             div()
                 .text_size(px(11.5))
                 .text_color(t.c("text-secondary"))
-                .child(note),
+                .child(t.tr(
+                    "The conversation stays in Kettu; only the worktree folder (and merged branch if chosen) is removed.",
+                    "会话记录会保留在 Kettu 中；仅删除工作树目录（及所选的已合并分支）。",
+                )),
         )
         .child(
             col()
@@ -703,13 +745,6 @@ fn confirm_card(
                 .rounded(px(7.))
                 .bg(t.c("bg-subtle"))
                 .child(kv_line(
-                    t.tr("Branch", "分支"),
-                    confirm.branch.clone(),
-                    true,
-                    narrow,
-                    t,
-                ))
-                .child(kv_line(
                     t.tr("Folder", "目录"),
                     wt.path_display.clone(),
                     true,
@@ -717,50 +752,278 @@ fn confirm_card(
                     t,
                 ))
                 .child(kv_line(
-                    t.tr("Current state", "当前状态"),
-                    phase_badge_label(confirm.phase, t).to_owned(),
-                    false,
+                    t.tr("Branch", "分支"),
+                    match branch_meta {
+                        Some(meta) => format!("{} · {meta}", wt.branch),
+                        None => wt.branch.clone(),
+                    },
+                    true,
                     narrow,
                     t,
                 )),
-        )
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .gap(px(7.))
-                .child(
-                    action_btn(
-                        "worktrees-confirm-cancel",
-                        None,
-                        t.tr("Cancel", "取消"),
-                        BtnTone::Outline,
-                        busy,
-                        t,
-                    )
-                    .when(!busy, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_worktree_confirm(cx);
-                        }))
-                    }),
+        );
+
+    if shared {
+        let header_msg = if t.zh {
+            format!("还有 {} 个会话正在使用此工作树：", wt.other_sessions)
+        } else {
+            format!(
+                "{} other session(s) are using this worktree:",
+                wt.other_sessions
+            )
+        };
+        let mut warn = col()
+            .w_full()
+            .p(px(8.))
+            .gap(px(4.))
+            .rounded(px(7.))
+            .bg(t.c("warning-tint"))
+            .border_1()
+            .border_color(t.c("warning").opacity(0.32))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("warning"))
+                    .child(header_msg),
+            );
+        for title in &wt.other_session_titles {
+            warn = warn.child(
+                div()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-primary"))
+                    .child(format!("• {title}")),
+            );
+        }
+        card = card.child(warn).child(
+            Checkbox::new("worktrees-remove-stop-others")
+                .label(t.tr(
+                    "Stop other sessions using this worktree",
+                    "停止正在使用此工作树的其他会话",
+                ))
+                .checked(confirm.stop_others)
+                .disabled(busy)
+                .on_change(cx.listener(|this, &checked, _, cx| {
+                    this.toggle_remove_stop_others(checked, cx);
+                })),
+        );
+    }
+
+    if choice == RemovalChoice::AtStake {
+        let mut risk_lines: Vec<String> = Vec::new();
+        if wt.uncommitted > 0 {
+            risk_lines.push(if t.zh {
+                format!("{} 个未提交文件将会丢失。", wt.uncommitted)
+            } else {
+                format!("{} uncommitted file(s) will be lost.", wt.uncommitted)
+            });
+        }
+        if wt.unpushed > 0 && !wt.merged {
+            risk_lines.push(if t.zh {
+                format!("{} 个未推送提交尚未合并。", wt.unpushed)
+            } else {
+                format!("{} unpushed commit(s) are not merged.", wt.unpushed)
+            });
+        }
+        if wt.unsaved_head {
+            risk_lines.push(
+                t.tr(
+                    "The checked-out commit is not on the branch and is not pushed or merged.",
+                    "当前检出的提交不在该分支上，且尚未推送或合并。",
                 )
+                .to_owned(),
+            );
+        }
+        if wt.unlisted {
+            risk_lines.push(
+                t.tr(
+                    "Git no longer lists this folder as a worktree, so its files could not be checked.",
+                    "Git 已不再将此目录列为工作树，因此无法检查其中的文件变更。",
+                )
+                .to_owned(),
+            );
+        }
+        let mut risk = col()
+            .w_full()
+            .p(px(8.))
+            .gap(px(3.))
+            .rounded(px(7.))
+            .bg(t.c("danger-tint"))
+            .border_1()
+            .border_color(t.c("danger-border"));
+        for line in risk_lines {
+            risk = risk.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("danger"))
+                    .child(line),
+            );
+        }
+        card = card.child(risk);
+    }
+
+    if confirm.conflict {
+        card = card.child(
+            div()
+                .w_full()
+                .p(px(8.))
+                .rounded(px(7.))
+                .bg(t.c("danger-tint"))
+                .border_1()
+                .border_color(t.c("danger-border"))
+                .text_size(px(11.5))
+                .text_color(t.c("danger"))
+                .child(t.tr(
+                    "The worktree changed while this dialog was open. Check again before removing.",
+                    "确认期间工作树内容已变化，请重新检查后再删除。",
+                )),
+        );
+    }
+
+    if let Some(refused) = &confirm.git_refused {
+        let detail = last_lines(&refused.message, 8);
+        card = card.child(
+            col()
+                .w_full()
+                .min_w_0()
+                .p(px(8.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .bg(t.c("danger-tint"))
+                .border_1()
+                .border_color(t.c("danger-border"))
                 .child(
-                    action_btn(
-                        "worktrees-confirm-submit",
-                        None,
-                        confirm_label,
-                        tone,
-                        busy,
-                        t,
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("danger"))
+                        .child(t.tr(
+                            "Git refused to remove this worktree:",
+                            "Git 拒绝删除此工作树：",
+                        )),
+                )
+                .when(!detail.is_empty(), |c| {
+                    c.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(7.))
+                            .rounded(px(6.))
+                            .bg(t.c("bg-code-block"))
+                            .border_1()
+                            .border_color(t.c("border-subtle"))
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .text_color(t.c("text-primary"))
+                            .child(detail),
                     )
-                    .when(!busy, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_worktree_action(cx);
-                        }))
-                    }),
+                })
+                .when(refused.truncated, |c| {
+                    c.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Output redacted and truncated.", "输出已脱敏并截断。")),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("danger"))
+                        .child(t.tr(
+                            "Close any terminal or program using this folder, then try again.",
+                            "请关闭占用此目录的终端或程序后重试。",
+                        )),
                 ),
+        );
+    }
+
+    let mut footer = row().w_full().flex_wrap().justify_end().gap(px(7.));
+
+    if choice == RemovalChoice::Branch && !confirm.conflict {
+        footer = footer.child(
+            action_btn(
+                "worktrees-remove-keep-branch",
+                None,
+                t.tr("Keep branch", "保留分支"),
+                BtnTone::Outline,
+                !ready,
+                t,
+            )
+            .when(ready, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_remove_worktree(false, cx);
+                }))
+            }),
+        );
+    }
+
+    footer = footer.child(
+        action_btn(
+            "worktrees-remove-cancel",
+            None,
+            t.tr("Cancel", "取消"),
+            BtnTone::Outline,
+            busy,
+            t,
         )
+        .when(!busy, |d| {
+            d.on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_remove_worktree_confirm(cx);
+            }))
+        }),
+    );
+
+    if confirm.conflict || confirm.git_refused.is_some() {
+        footer = footer.child(
+            action_btn(
+                "worktrees-remove-recheck",
+                Some("RefreshIcon"),
+                t.tr("Check again", "重新检查"),
+                if confirm.conflict {
+                    BtnTone::Primary
+                } else {
+                    BtnTone::Outline
+                },
+                busy,
+                t,
+            )
+            .when(!busy, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.request_worktree_inspect(cx);
+                }))
+            }),
+        );
+    }
+
+    if !confirm.conflict {
+        let delete_branch = choice == RemovalChoice::Branch;
+        let submit_label = if busy {
+            t.tr("Removing…", "正在删除…")
+        } else if confirm.git_refused.is_some() {
+            t.tr("Retry", "重试删除")
+        } else {
+            primary_label
+        };
+        footer = footer.child(
+            action_btn(
+                "worktrees-remove-submit",
+                Some("Delete02Icon"),
+                submit_label,
+                BtnTone::Danger,
+                !ready,
+                t,
+            )
+            .when(ready, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.submit_remove_worktree(delete_branch, cx);
+                }))
+            }),
+        );
+    }
+
+    card.child(footer)
 }
 
 fn details_card(wt: &WorktreeSnapshot, narrow: bool, t: Theme, cx: &Context<Workbench>) -> Div {
@@ -933,7 +1196,8 @@ fn details_card(wt: &WorktreeSnapshot, narrow: bool, t: Theme, cx: &Context<Work
         .child(chips)
 }
 
-fn repos_card(wt: &WorktreeSnapshot, t: Theme) -> Div {
+fn repos_card(state: &State, wt: &WorktreeSnapshot, t: Theme, cx: &Context<Workbench>) -> Div {
+    let busy = state.loading || state.action_pending.is_some();
     let mut card = col()
         .w_full()
         .min_w_0()
@@ -973,6 +1237,74 @@ fn repos_card(wt: &WorktreeSnapshot, t: Theme) -> Div {
                 .text_color(t.c("text-tertiary"))
                 .child(note),
         );
+    }
+
+    if !wt.addable_repositories.is_empty() {
+        card = card
+            .child(div().w_full().h(px(1.)).bg(t.c("border-subtle")))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "Add another project repository to this worktree",
+                        "添加项目中的其他仓库到此工作树",
+                    )),
+            );
+        for (idx, repo) in wt.addable_repositories.iter().enumerate() {
+            let handle = repo.handle.clone();
+            card = card.child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .bg(t.c("bg-subtle"))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(repo.name.clone()),
+                            )
+                            .when_some(repo.location.clone(), |c, loc| {
+                                c.child(
+                                    div()
+                                        .truncate()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(loc),
+                                )
+                            }),
+                    )
+                    .child(
+                        action_btn(
+                            ("worktrees-add-repo", idx),
+                            Some("Add01Icon"),
+                            t.tr("Add", "添加"),
+                            BtnTone::Outline,
+                            busy,
+                            t,
+                        )
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.add_worktree_repository(handle.clone(), cx);
+                            }))
+                        }),
+                    ),
+            );
+        }
     }
 
     card
@@ -1217,14 +1549,14 @@ fn setup_log_card(state: &State, t: Theme, cx: &Context<Workbench>) -> Div {
 }
 
 #[derive(Clone, Copy)]
-enum BtnTone {
+pub(super) enum BtnTone {
     Primary,
     Outline,
     Subtle,
     Danger,
 }
 
-fn action_btn(
+pub(super) fn action_btn(
     id: impl Into<ElementId>,
     icon_name: Option<&'static str>,
     label: impl Into<SharedString>,
@@ -1279,7 +1611,7 @@ fn action_btn(
         .child(label.into())
 }
 
-fn icon_btn(
+pub(super) fn icon_btn(
     id: impl Into<ElementId>,
     icon_name: &'static str,
     disabled: bool,
@@ -1358,18 +1690,6 @@ fn metric_chip(
                 .text_color(value_color)
                 .child(value.into()),
         )
-}
-
-fn phase_badge_label(phase: WorktreePhase, t: Theme) -> &'static str {
-    match phase {
-        WorktreePhase::Creating => t.tr("Creating", "创建中"),
-        WorktreePhase::Setup => t.tr("Preparing", "初始化中"),
-        WorktreePhase::SetupFailed => t.tr("Setup failed", "初始化失败"),
-        WorktreePhase::Ready => t.tr("Ready", "已就绪"),
-        WorktreePhase::Missing => t.tr("Folder missing", "目录缺失"),
-        WorktreePhase::Removed => t.tr("Folder removed", "目录已删"),
-        WorktreePhase::Gone => t.tr("Removed", "已移除"),
-    }
 }
 
 fn short_oid(oid: &str) -> &str {

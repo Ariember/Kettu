@@ -5,6 +5,7 @@ import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { askingModeForScope, type PermissionScope } from '@shared/routines'
 import type { PermissionKind, ToolKind } from '@shared/thread'
+import { matchesStepAllowedPath } from '@shared/workflow'
 import { isAbsolutePath, normalizeLocalPath, pathKey } from '../paths'
 
 export { askingModeForScope }
@@ -36,7 +37,7 @@ export interface ScopeCheckOptions {
 /** Filesystem operations used when canonicalizing scope roots and locations. */
 export interface ScopeFs {
   realpath(target: string): string
-  lstat(target: string): { isSymbolicLink(): boolean }
+  lstat(target: string): { isSymbolicLink(): boolean; isDirectory?(): boolean }
 }
 
 export interface PreparedScopeCheck {
@@ -247,10 +248,7 @@ export function isOutsideStepAllowedPaths(
     const rel = p.relative(prepared.projectPath, resolved)
     if (!rel || rel === '..' || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel)) return true
     const target = fold(rel.replace(/\\/g, '/'))
-    return !allowedPaths.some((pattern) => {
-      const clean = fold(pattern.replace(/\/+$/, ''))
-      return target === clean || target.startsWith(`${clean}/`)
-    })
+    return !allowedPaths.some((entry) => matchesStepAllowedPath(fold(entry), target))
   })
 }
 
@@ -340,6 +338,15 @@ function resolveScopeLocation(
   return canonicalizeWithMissingTail(rawAbsolute, platform, fsOps)
 }
 
+function ensureDirectory(target: string, fsOps: ScopeFs): boolean {
+  try {
+    const stat = fsOps.lstat(target)
+    return typeof stat.isDirectory === 'function' ? stat.isDirectory() : true
+  } catch {
+    return false
+  }
+}
+
 function canonicalizeWithMissingTail(
   rawAbsolute: string,
   platform: Platform,
@@ -374,6 +381,7 @@ function canonicalizeWithMissingTail(
     for (const seg of rawSegments) {
       if (seg === '..') {
         if (missing) return null
+        if (!ensureDirectory(current, fsOps)) return null
         try {
           current = trimTrailingSeparators(
             stripWindowsPrefix(fsOps.realpath(p.dirname(current)), platform),
@@ -388,6 +396,7 @@ function canonicalizeWithMissingTail(
         tail.push(seg)
         continue
       }
+      if (!ensureDirectory(current, fsOps)) return null
       const next = p.join(current, seg)
       try {
         current = trimTrailingSeparators(
@@ -433,6 +442,7 @@ function canonicalizeWithMissingTail(
   for (let depth = 0; depth < 256; depth++) {
     try {
       const resolved = stripWindowsPrefix(fsOps.realpath(current), platform)
+      if (tail.length > 0 && !ensureDirectory(resolved, fsOps)) return null
       const joined = tail.length > 0 ? p.join(resolved, ...tail.reverse()) : resolved
       return isAbsolutePath(joined, platform) ? trimTrailingSeparators(joined, platform) : null
     } catch (error) {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  antigravityCatalogEffortLevels,
   buildProviderEffortOption,
   carrySideChatEffortOverride,
   classifyProviderSwitch,
@@ -7,6 +8,8 @@ import {
   hasUsableBoundProvider,
   hasUsableEffortChoices,
   hasUsableEffortLevels,
+  isKettuManagedModelChoice,
+  isKettuManagedModelValue,
   isProviderConversionEnabled,
   isProviderKeyQuota,
   providerEffortOptionId,
@@ -2376,5 +2379,439 @@ describe('Claude Code provider default effort and resolveSideChatEffort (#7481)'
     })
     expect(unloaded.option).toBeNull()
     expect(unloaded.effectiveOverride).toBe('low')
+  })
+
+  it('resolves Hermes effort option id, model effort levels, custom:kettu: knownLevels lookup, and synthetic filters (#8383)', () => {
+    expect(providerEffortOptionId('hermes')).toBe('reasoning_effort')
+
+    expect(
+      providerModelEffortLevels('hermes', {
+        id: 'gemini-4-hydrogen',
+        reasoning: true,
+      }),
+    ).toEqual(['low', 'medium', 'high'])
+
+    expect(
+      providerModelEffortLevels('hermes', {
+        id: 'gpt-5.2',
+        reasoning: true,
+        reasoningLevels: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+      }),
+    ).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+    expect(
+      providerModelEffortLevels('hermes', {
+        id: 'plain-model',
+        reasoning: false,
+        reasoningLevels: ['low', 'high'],
+      }),
+    ).toEqual([])
+
+    expect(providerModelEffortLevels('hermes', { id: 'unspecified-model' })).toEqual([])
+
+    const built = buildProviderEffortOption(
+      'hermes',
+      { id: 'gemini-4-hydrogen', reasoning: true },
+      'high',
+    )
+    expect(built).toEqual({
+      id: 'reasoning_effort',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    })
+
+    const cachedPrefixed: Record<string, ConfigOption> = {
+      'custom:kettu:gemini-helium': {
+        id: 'reasoning_effort',
+        name: 'Reasoning effort',
+        category: 'thought_level',
+        type: 'select',
+        value: 'default',
+        choices: [
+          { value: 'default', name: 'default' },
+          { value: 'none', name: 'none' },
+          { value: 'low', name: 'low' },
+          { value: 'medium', name: 'medium' },
+          { value: 'high', name: 'high' },
+        ],
+      },
+    }
+    const cachedBare: Record<string, ConfigOption> = {
+      'gemini-helium': cachedPrefixed['custom:kettu:gemini-helium']!,
+    }
+    const geminiProvider = {
+      models: [
+        {
+          id: 'gemini-helium',
+          name: 'Gemini Helium',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          price: null,
+          enabled: true,
+          source: 'preset' as const,
+        },
+        {
+          id: 'gemini-explicit',
+          name: 'Gemini Explicit',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'high'] as const,
+          price: null,
+          enabled: true,
+          source: 'preset' as const,
+        },
+        {
+          id: 'plain-model',
+          name: 'Plain',
+          contextWindow: 128_000,
+          reasoning: false,
+          price: null,
+          enabled: true,
+          source: 'custom' as const,
+        },
+      ],
+    }
+
+    // Matches cached `custom:kettu:<model>` key when providerView.model is bare.
+    const fromPrefixedCache = resolveProviderEffortOption({
+      harnessId: 'hermes',
+      providerView: { providerId: 'gemini', protocol: 'chat', model: 'gemini-helium' },
+      providerRecord: geminiProvider,
+      knownLevels: cachedPrefixed,
+      fallbackOption: undefined,
+      pickedValue: 'high',
+    })
+    expect(fromPrefixedCache?.id).toBe('reasoning_effort')
+    expect(fromPrefixedCache?.value).toBe('high')
+    expect(fromPrefixedCache?.choices.map((c) => c.value)).toEqual([
+      'default',
+      'none',
+      'low',
+      'medium',
+      'high',
+    ])
+
+    // Matches bare cached key even if providerView.model carries `custom:kettu:`.
+    const fromBareCache = resolveProviderEffortOption({
+      harnessId: 'hermes',
+      providerView: {
+        providerId: 'gemini',
+        protocol: 'chat',
+        model: 'custom:kettu:gemini-helium',
+      },
+      providerRecord: geminiProvider,
+      knownLevels: cachedBare,
+      fallbackOption: undefined,
+      pickedValue: 'medium',
+    })
+    expect(fromBareCache?.id).toBe('reasoning_effort')
+    expect(fromBareCache?.value).toBe('medium')
+
+    // Falls back to synthesized Hermes levels when knownLevels has no entry.
+    const synthesized = resolveProviderEffortOption({
+      harnessId: 'hermes',
+      providerView: { providerId: 'gemini', protocol: 'chat', model: 'gemini-helium' },
+      providerRecord: geminiProvider,
+      knownLevels: undefined,
+      fallbackOption: undefined,
+      pickedValue: undefined,
+    })
+    expect(synthesized?.id).toBe('reasoning_effort')
+    expect(synthesized?.value).toBe('medium')
+    expect(synthesized?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high'])
+
+    // Explicit reasoningLevels always win over cached knownLevels.
+    const explicit = resolveProviderEffortOption({
+      harnessId: 'hermes',
+      providerView: { providerId: 'gemini', protocol: 'chat', model: 'gemini-explicit' },
+      providerRecord: geminiProvider,
+      knownLevels: {
+        'custom:kettu:gemini-explicit': cachedPrefixed['custom:kettu:gemini-helium']!,
+      },
+      fallbackOption: undefined,
+      pickedValue: 'high',
+    })
+    expect(explicit?.choices.map((c) => c.value)).toEqual(['low', 'high'])
+
+    // reasoning: false hides effort option.
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'hermes',
+        providerView: { providerId: 'gemini', protocol: 'chat', model: 'plain-model' },
+        providerRecord: geminiProvider,
+        knownLevels: {
+          'custom:kettu:plain-model': cachedPrefixed['custom:kettu:gemini-helium']!,
+        },
+        fallbackOption: undefined,
+        pickedValue: 'high',
+      }),
+    ).toBeUndefined()
+
+    // Synthetic Kettu model value & choice classifiers.
+    expect(isKettuManagedModelValue('kettu_gemini/gemini-4-hydrogen')).toBe(true)
+    expect(isKettuManagedModelValue('custom:kettu:gemini-4-hydrogen')).toBe(true)
+    expect(isKettuManagedModelValue('custom:kettu')).toBe(true)
+    expect(isKettuManagedModelValue('custom:kettu-a1b2c3d4')).toBe(true)
+    expect(isKettuManagedModelValue('kettu-model')).toBe(true)
+    expect(isKettuManagedModelValue('kimi-code/k3.1-pro')).toBe(false)
+    expect(isKettuManagedModelValue('custom:my-gateway:claude-opus-4-6')).toBe(false)
+    expect(isKettuManagedModelChoice({ value: 'gemini-4-hydrogen', group: 'kettu' })).toBe(true)
+    expect(isKettuManagedModelChoice({ value: 'gemini-4-hydrogen', group: 'OpenRouter' })).toBe(
+      false,
+    )
+  })
+
+  it('resolves Antigravity effort option id, catalog-backed effort levels, and isolated resolveProviderEffortOption (#8546)', () => {
+    expect(providerEffortOptionId('antigravity')).toBe('thought_level')
+
+    expect(antigravityCatalogEffortLevels('gemini-4-neon')).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ])
+    expect(antigravityCatalogEffortLevels('gemini-4-hydrogen')).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ])
+    expect(antigravityCatalogEffortLevels('gemini-4-carbon')).toEqual(['low', 'medium', 'high'])
+    expect(antigravityCatalogEffortLevels('gemini-4-argon')).toEqual(['low', 'medium', 'high'])
+    expect(antigravityCatalogEffortLevels('gemini-3.8-flash')).toEqual(['low', 'medium', 'high'])
+    // agy's stripped variant catalog is case-sensitive and excludes non-catalog models.
+    expect(antigravityCatalogEffortLevels('Gemini-4-Neon')).toEqual([])
+    expect(antigravityCatalogEffortLevels('gemini-3.1-pro-preview')).toEqual([])
+    expect(antigravityCatalogEffortLevels('gpt-5.2')).toEqual([])
+    expect(antigravityCatalogEffortLevels(null)).toEqual([])
+
+    // Normalizes configured reasoningLevels against agy's stripped catalog (dropping unsupported max/none).
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-4-neon',
+        reasoning: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+      }),
+    ).toEqual(['low', 'medium', 'high', 'xhigh'])
+
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-4-neon',
+        reasoning: true,
+        reasoningLevels: ['low', 'high'],
+      }),
+    ).toEqual(['low', 'high'])
+
+    // Fewer than 2 supported levels cannot form a grouped thought_level option in agy.
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-4-neon',
+        reasoning: true,
+        reasoningLevels: ['high'],
+      }),
+    ).toEqual([])
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-4-neon',
+        reasoning: true,
+        reasoningLevels: ['none', 'max'],
+      }),
+    ).toEqual([])
+
+    // Catalog models without explicit reasoningLevels (including models synced without reasoning flag)
+    // expose their full catalog ladder unless reasoning is explicitly disabled.
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-4-neon',
+        reasoning: true,
+      }),
+    ).toEqual(['low', 'medium', 'high', 'xhigh'])
+    expect(providerModelEffortLevels('antigravity', { id: 'gemini-4-neon' })).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ])
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-4-neon',
+        reasoning: false,
+        reasoningLevels: ['low', 'medium', 'high'],
+      }),
+    ).toEqual([])
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-4-carbon',
+        reasoning: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+      }),
+    ).toEqual(['low', 'medium', 'high'])
+
+    // Non-catalog models stay bare so agy never sends literal `<id>-<level>` to upstream APIs.
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gpt-5.2',
+        reasoning: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+      }),
+    ).toEqual([])
+    expect(
+      providerModelEffortLevels('antigravity', {
+        id: 'gemini-3.1-pro-preview',
+        reasoning: true,
+      }),
+    ).toEqual([])
+    expect(providerModelEffortLevels('antigravity', null)).toEqual([])
+
+    // buildProviderEffortOption carries down unsupported levels (max -> xhigh) and defaults to medium.
+    expect(
+      buildProviderEffortOption(
+        'antigravity',
+        {
+          id: 'gemini-4-neon',
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+        },
+        'max',
+      ),
+    ).toEqual({
+      id: 'thought_level',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'xhigh',
+      choices: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Xhigh' },
+      ],
+    })
+
+    const relayProvider = {
+      models: [
+        {
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'] as const,
+          price: null,
+          enabled: true,
+          source: 'custom' as const,
+        },
+        {
+          id: 'gemini-4-hydrogen',
+          name: 'Gemini 4 Hydrogen',
+          contextWindow: 1_000_000,
+          reasoning: false,
+          price: null,
+          enabled: true,
+          source: 'custom' as const,
+        },
+        {
+          id: 'claude-opus-5-5',
+          name: 'Claude Opus 5.5',
+          contextWindow: 200_000,
+          reasoning: true,
+          price: null,
+          enabled: true,
+          source: 'custom' as const,
+        },
+      ],
+    }
+    const officialCachedLevels: Record<string, ConfigOption> = {
+      'claude-opus-5-5': {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        category: 'thought_level',
+        type: 'select',
+        value: 'high',
+        choices: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+          { value: 'max', name: 'Max' },
+        ],
+      },
+    }
+
+    const neonResolved = resolveProviderEffortOption({
+      harnessId: 'antigravity',
+      providerView: { providerId: 'relay', protocol: 'gemini', model: 'gemini-4-neon' },
+      providerRecord: relayProvider,
+      knownLevels: officialCachedLevels,
+      fallbackOption: undefined,
+      pickedValue: 'xhigh',
+    })
+    expect(neonResolved?.id).toBe('thought_level')
+    expect(neonResolved?.value).toBe('xhigh')
+    expect(neonResolved?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'xhigh'])
+
+    // Resolves catalog model even before providerRecord is loaded.
+    const adHocNeon = resolveProviderEffortOption({
+      harnessId: 'antigravity',
+      providerView: { providerId: 'relay', protocol: 'gemini', model: 'gemini-4-neon' },
+      providerRecord: undefined,
+      knownLevels: undefined,
+      fallbackOption: undefined,
+      pickedValue: undefined,
+    })
+    expect(adHocNeon?.value).toBe('medium')
+    expect(adHocNeon?.choices.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'xhigh'])
+
+    // reasoning: false hides effort option.
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'antigravity',
+        providerView: { providerId: 'relay', protocol: 'gemini', model: 'gemini-4-hydrogen' },
+        providerRecord: relayProvider,
+        knownLevels: officialCachedLevels,
+        fallbackOption: undefined,
+        pickedValue: 'high',
+      }),
+    ).toBeUndefined()
+
+    // Official cached levels never leak onto non-catalog custom provider models.
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'antigravity',
+        providerView: { providerId: 'relay', protocol: 'gemini', model: 'claude-opus-5-5' },
+        providerRecord: relayProvider,
+        knownLevels: officialCachedLevels,
+        fallbackOption: undefined,
+        pickedValue: 'high',
+      }),
+    ).toBeUndefined()
+
+    // Official Antigravity sessions (`providerView: null`) keep fallbackOption untouched.
+    const officialFallback: SelectConfigOption = {
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+      ],
+    }
+    expect(
+      resolveProviderEffortOption({
+        harnessId: 'antigravity',
+        providerView: null,
+        providerRecord: undefined,
+        knownLevels: officialCachedLevels,
+        fallbackOption: officialFallback,
+        pickedValue: undefined,
+      }),
+    ).toBe(officialFallback)
   })
 })

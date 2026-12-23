@@ -29,6 +29,7 @@
     "controlling": "Controlling",
     "captureShortcuts": "Capture shortcuts",
     "captureShortcutsHint": "Forward system shortcuts such as Cmd/Ctrl+W, Tab, and Escape to the remote computer",
+    "more": "More",
     "display": "Display",
     "displayIndex": "Display {{index}}",
     "quality": {
@@ -90,6 +91,20 @@
     "uipiBanner": "An elevated administrator window is in focus on Windows; remote mouse and keyboard input is temporarily blocked by Windows UIPI.",
     "jpegFallbackBanner": "Plain HTTP context detected: WebCodecs hardware decoding is unavailable, so streaming automatically fell back to JPEG frames.",
     "permissionLostBanner": "Screen Recording or Accessibility permission was revoked on the host computer.",
+    "noActiveDisplay": {
+      "title": "No active display",
+      "summary": "The host computer has no active display to show. Connect a display to it, and the picture appears here by itself."
+    },
+    "displayAsleep": {
+      "title": "The other computer’s display is asleep",
+      "wakeHint": "Move the mouse or press any key to wake it."
+    },
+    "screenSaver": {
+      "title": "The other computer’s screen saver is on",
+      "viewOnly": "This connection is read-only, so Kettu leaves it on. Turn off Read-only to close it, or wait: the picture appears by itself when it ends.",
+      "protected": "It asks for a sign-in on that computer, so Kettu can’t close it. The picture appears by itself once someone signs in there.",
+      "active": "Kettu couldn’t close it. The picture appears by itself when it ends."
+    },
     "closed": {
       "host_disconnected": "The remote desktop session was disconnected from the host computer.",
       "kicked_by_owner": "Disconnected by the computer owner.",

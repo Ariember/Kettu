@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
-import type { ChangedFile, GitStatus, RepositorySummary } from '@shared/git'
+import type { ChangedFile, GitHubRepository, GitStatus, RepositorySummary } from '@shared/git'
 import { redactLogText as redact } from '@shared/log/process-log'
+import { createPrViewState, sanitizeGitHubRepo, type PrViewState } from './live-git-pr'
 import type { ProjectDirectory } from './live-projects'
 import { PreviewError } from './protocol'
 
@@ -23,7 +24,32 @@ export interface ActiveSubRepo {
   location: string | null
   status: GitStatus
   files: ChangedFile[]
+  branches: Set<string>
+  remotes: Set<string>
+  graphOids: Set<string>
+  stashes: Map<string, string>
+  pushTags: Set<string>
+  commitAvatarUrls: Map<string, string>
+  pr: PrViewState
   revision?: { oid: string; files: ChangedFile[] }
+}
+
+export function createActiveSubRepo(entry: RepoHandleEntry, status: GitStatus): ActiveSubRepo {
+  return {
+    handle: entry.handle,
+    root: entry.root,
+    name: entry.name,
+    location: entry.location,
+    status,
+    files: [],
+    branches: new Set(),
+    remotes: new Set(),
+    graphOids: new Set(),
+    stashes: new Map(),
+    pushTags: new Set(),
+    commitAvatarUrls: new Map(),
+    pr: createPrViewState(),
+  }
 }
 
 export interface RepoScope {
@@ -33,6 +59,7 @@ export interface RepoScope {
   rootIsRepo: boolean
   rootRepoRoot: string | null
   handles: Map<string, RepoHandleEntry>
+  githubRepos: GitHubRepository[]
   activeSubrepo?: ActiveSubRepo
 }
 
@@ -49,6 +76,7 @@ export interface SafeRepositoryEntry {
   changed: number
   unborn: boolean
   failed: boolean
+  github: GitHubRepository | null
 }
 
 export interface SafeRepositoriesPayload {
@@ -124,6 +152,7 @@ export function createRepoScope(
     rootIsRepo,
     rootRepoRoot,
     handles: new Map(),
+    githubRepos: [],
   }
 }
 
@@ -234,6 +263,18 @@ export function projectRepositoriesForPane(
   }
 
   const nextHandles = new Map<string, RepoHandleEntry>()
+  const nextGithubRepos: GitHubRepository[] = []
+  const seenGithub = new Set<string>()
+  const recordGithub = (raw: RepositorySummary['github']) => {
+    const safe = sanitizeGitHubRepo(raw)
+    if (!safe) return null
+    const key = `${safe.owner.toLowerCase()}/${safe.repo.toLowerCase()}`
+    if (!seenGithub.has(key)) {
+      seenGithub.add(key)
+      nextGithubRepos.push(safe)
+    }
+    return safe
+  }
   const seen = new Set<string>()
   const repositories: SafeRepositoryEntry[] = []
   let budget = REPOSITORY_BUDGET
@@ -285,6 +326,7 @@ export function projectRepositoriesForPane(
       if (repositories.length >= MAX_REPOSITORIES || budget < 0) continue
 
       const handle = existingByKey.get(key) ?? randomBytes(16).toString('hex')
+      const github = recordGithub(item.github)
       nextHandles.set(handle, {
         handle,
         root: item.root,
@@ -305,6 +347,7 @@ export function projectRepositoriesForPane(
         changed: safeCount(item.changed),
         unborn: Boolean(item.unborn),
         failed: Boolean(item.failed),
+        github,
       })
       continue
     }
@@ -315,6 +358,7 @@ export function projectRepositoriesForPane(
     const branch = typeof item.branch === 'string' && item.branch ? redact(item.branch) : null
     const upstream =
       typeof item.upstream === 'string' && item.upstream ? redact(item.upstream) : null
+    const github = recordGithub(item.github)
 
     budget -= name.length + (branch?.length ?? 0) + (upstream?.length ?? 0) + 128
     if (repositories.length >= MAX_REPOSITORIES || budget < 0) continue
@@ -332,10 +376,12 @@ export function projectRepositoriesForPane(
       changed: safeCount(item.changed),
       unborn: Boolean(item.unborn),
       failed: Boolean(item.failed),
+      github,
     })
   }
 
   scope.handles = nextHandles
+  scope.githubRepos = nextGithubRepos
   if (scope.activeSubrepo && !nextHandles.has(scope.activeSubrepo.handle)) {
     scope.activeSubrepo = undefined
   }
@@ -354,14 +400,24 @@ export function subrepoStatusForPane(
   entry: RepoHandleEntry,
   status: GitStatus,
   list: { files: ChangedFile[]; omitted: number },
+  extras: {
+    remote: {
+      name: string
+      provider: 'github' | 'gitlab' | null
+      webUrl?: string
+      github?: GitHubRepository
+    } | null
+    push: unknown
+  },
 ) {
-  const { head, operation, upstream, changes, commits } = status
+  const { head, operation, upstream, base, changes, commits } = status
   return {
     kind: 'repo' as const,
     handle: entry.handle,
     name: entry.name,
     location: entry.location,
     branch: head.branch === null ? null : redact(head.branch),
+    defaultBranch: status.defaultBranch === null ? null : redact(status.defaultBranch),
     oid: head.oid,
     detached: head.detached,
     upstream: upstream && {
@@ -369,8 +425,18 @@ export function subrepoStatusForPane(
       ahead: upstream.ahead,
       behind: upstream.behind,
     },
+    base: base && {
+      name: redact(base.name),
+      ahead: base.ahead,
+      behind: base.behind,
+    },
+    remote: extras.remote,
+    push: extras.push,
+    lastFetchedAt: typeof status.lastFetchedAt === 'number' ? status.lastFetchedAt : null,
     operation: operation?.kind ?? null,
     conflicts: changes.conflicted,
+    tracked: (changes.staged ?? 0) + (changes.unstaged ?? 0),
+    untracked: changes.untracked ?? 0,
     insertions: changes.insertions,
     deletions: changes.deletions,
     commits: commits.map(({ subject, oid, pushed }) => ({

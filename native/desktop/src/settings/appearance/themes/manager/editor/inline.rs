@@ -63,7 +63,10 @@ impl Swatch {
                     .w(px(156.))
                     .min_w_0()
                     .aria_label(hint)
-                    .font_family("JetBrains Mono")
+                    .font(gpui::Font {
+                        features: gpui::FontFeatures::disable_ligatures(),
+                        ..gpui::font("JetBrains Mono")
+                    })
                     .child(Input::new(&self.text).disabled(locked)),
             )
     }

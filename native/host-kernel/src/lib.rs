@@ -18,6 +18,8 @@ mod js_text;
 mod mcp_config;
 mod message_diff;
 mod network;
+#[cfg(windows)]
+mod power;
 mod process_status;
 mod process_tree;
 mod profile;
@@ -70,6 +72,8 @@ pub use mcp_config::{
     read_mcp_config_names, resolve_mcp_watch_targets, scan_mcp_configs,
 };
 pub use message_diff::{extract_message_diff_lines, extract_structured_message_diff_lines};
+#[cfg(windows)]
+pub use power::{NativePowerMonitor, monitor_power, set_idle_sleep_blocked};
 pub use process_tree::*;
 pub use profile::lock_profile;
 pub use remote::{NativeStreamFramer, encode_stream_frame};

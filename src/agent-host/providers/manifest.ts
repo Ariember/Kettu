@@ -23,10 +23,12 @@ import {
   type ProviderPresetModel,
   type ProviderPresetRoute,
 } from '@shared/providers'
+import { ticksNewModel } from '@shared/provider-new-models'
 import { verifySignature } from '../../host-services/update-sources'
 import KEYS from '../../host-services/update-keys.json'
 import type { Fetch } from '../proxy-fetch'
 import { readLimited } from '../registry'
+import { withPublicContext } from './model-facts'
 import bundledPresets from './presets.json'
 
 export const PROVIDERS_MANIFEST_URL = 'https://download.kettu.sh/providers.json'
@@ -631,7 +633,7 @@ export function inferPresetRoute(
 export function mergePresetIntoProvider(
   provider: ModelProvider,
   preset: ProviderPreset,
-  options?: { endpointsModified?: boolean },
+  options?: { endpointsModified?: boolean; now?: number },
 ): {
   changed: boolean
   endpoints: ProviderEndpoints
@@ -651,8 +653,11 @@ export function mergePresetIntoProvider(
     (provider.isLocal || options?.endpointsModified === true) &&
     !hasLegacyYuyuEndpoints(provider.endpoints)
 
+  // Addresses of the user's own stay as they are: the preset's would point the rest elsewhere.
   const endpoints: ProviderEndpoints = preserveExistingEndpoints
-    ? { ...targetBaseEndpoints, ...provider.endpoints }
+    ? options?.endpointsModified === true
+      ? { ...provider.endpoints }
+      : { ...targetBaseEndpoints, ...provider.endpoints }
     : { ...targetBaseEndpoints }
 
   const existingById = new Map(provider.models.map((model) => [model.id, model]))
@@ -663,22 +668,30 @@ export function mergePresetIntoProvider(
     handled.add(presetModel.id)
     const current = existingById.get(presetModel.id)
     if (!current) {
-      merged.push({
-        ...presetModel,
-        enabled: false,
-        source: 'preset',
-      })
+      merged.push(
+        withPublicContext({
+          ...presetModel,
+          enabled: ticksNewModel(provider, presetModel.id),
+          source: 'preset',
+          isNew: true,
+          newSince: options?.now ?? Date.now(),
+        }),
+      )
     } else if (current.userModified) {
       merged.push(current)
     } else {
-      merged.push({
-        ...presetModel,
-        enabled: current.enabled,
-        source: current.source,
-        ...(current.missingUpstream !== undefined
-          ? { missingUpstream: current.missingUpstream }
-          : {}),
-      })
+      const { isNew, newSince, missingUpstream, missingSince } = current
+      merged.push(
+        withPublicContext({
+          ...presetModel,
+          enabled: current.enabled,
+          source: current.source,
+          ...(isNew !== undefined ? { isNew } : {}),
+          ...(newSince !== undefined ? { newSince } : {}),
+          ...(missingUpstream !== undefined ? { missingUpstream } : {}),
+          ...(missingSince !== undefined ? { missingSince } : {}),
+        }),
+      )
     }
   }
   for (const model of provider.models) {

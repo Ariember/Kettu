@@ -11,6 +11,7 @@
 // folder other than out/.
 
 import { execFile } from 'node:child_process'
+import { copyInstalledWeb } from '../../native/desktop/preview/package-web.mjs'
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, readFileSync, realpathSync } from 'node:fs'
 import { chmod, copyFile, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -137,6 +138,7 @@ export async function packageDaemon({
   try {
     const dir = path.join(stage, name)
     await cp(path.join(build, 'daemon'), path.join(dir, 'daemon'), { recursive: true })
+    await copyInstalledWeb(dir, build)
 
     // The device host runs agent-device and serve-sim as programs, so they ship with what they
     // load; serve-sim only where it runs, macOS on Apple silicon.

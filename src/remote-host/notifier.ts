@@ -140,6 +140,11 @@ export interface NotifierOptions {
   devices(): NotifierDevice[]
   /** Whether the device shows the session in front now. */
   showing(deviceId: string, sessionId: string): boolean
+  /**
+   * Whether the device shows the host's notifications itself now, as a browser's page does while
+   * it is connected: it is pushed nothing meanwhile.
+   */
+  notifiesItself?(deviceId: string): boolean
   /** Whether the device is connected and in front, so it shows a notice in the app instead. */
   foreground?(deviceId: string): boolean
   /** Sessions the device last showed in front (retained while backgrounded) to prefer on its Live Activity. */
@@ -242,6 +247,9 @@ interface Activity {
   pendingEnd?: boolean
   pendingEndAt?: number
 }
+
+/** Whether a push reaches the device: through APNs or Web Push. */
+const reachable = (push: DevicePush): boolean => push.target !== null || push.web !== undefined
 
 const subjectOf = (attention: Attention): string => {
   if (attention.kind === 'routine-paused') return `routines:${attention.agentId}`
@@ -476,7 +484,7 @@ export class Notifier {
   /** Re-validates a push right before sending to the gateway so stale or resolved notices are dropped. */
   isJobValid(job: PushJob): boolean {
     const device = this.options.devices().find((entry) => entry.id === job.deviceId)
-    if (!device || !device.push.target) return false
+    if (!device || !reachable(device.push)) return false
     // Withdrawals and Live Activity ends are cleanup actions and are always allowed through.
     if (job.type === 'background') return true
     if (job.type === 'activity' && job.action === 'end') return true
@@ -545,7 +553,8 @@ export class Notifier {
     for (const device of this.options.devices()) {
       if (device.id === except) continue
       const { push } = device
-      if (!push.target || !push.choices.device || this.held(push.choices)) continue
+      if (!reachable(push) || !push.choices.device || this.held(push.choices)) continue
+      if (this.options.notifiesItself?.(device.id)) continue
       if (this.options.foreground?.(device.id)) continue
       const { subject, event, title, body } = notice
       // Only a request is withdrawn later; a device that joined stays told.
@@ -668,7 +677,8 @@ export class Notifier {
     occurredAt: number,
   ): void {
     const { choices } = device.push
-    if (!device.push.target || !wants(choices, attention.kind) || this.held(choices)) return
+    if (!reachable(device.push) || !wants(choices, attention.kind) || this.held(choices)) return
+    if (this.options.notifiesItself?.(device.id)) return
     const { sessionId } = attention
     if (sessionId !== undefined) {
       if (choices.muted.includes(sessionId)) return
@@ -695,7 +705,8 @@ export class Notifier {
     occurredAt: number,
   ): void {
     const device = this.options.devices().find((entry) => entry.id === deviceId)
-    if (!device || !device.push.target || this.held(device.push.choices)) return
+    if (!device || !reachable(device.push) || this.held(device.push.choices)) return
+    if (this.options.notifiesItself?.(deviceId)) return
     if (attention.sessionId !== undefined && this.options.showing(deviceId, attention.sessionId)) {
       return
     }

@@ -1,13 +1,16 @@
 mod cards;
 mod changes;
 pub(crate) use changes::working::WorkingDiff;
+pub(crate) mod find;
 mod markdown;
 pub(crate) use markdown::command as reply_command;
-mod quote;
+mod plugin_actions;
+pub(crate) mod quote;
 mod selection;
 mod sticky;
 #[cfg(test)]
 mod tests;
+mod turn_usage;
 mod waiting;
 
 use std::{
@@ -36,9 +39,9 @@ use self::{
         render_assistant_footer, render_deck_message, render_jump_to_latest,
         render_permission_message, render_review_message, render_tool_group_open_header,
         render_tool_group_summary, render_tool_message, render_turn_progress, render_user_message,
-        summarize_tool_group, tool_has_real_body,
+        summarize_tool_group, tool_has_expandable_body, tool_has_real_body, tool_selectable_texts,
     },
-    markdown::{CachedMarkdown, MarkdownRenderCtx, render_markdown_doc_with_reply_commands},
+    markdown::{CachedMarkdown, MarkdownRenderCtx, render_markdown_doc_with_slots},
     selection::{SelectableId, SelectionState, SourceSegment, TextPoint},
 };
 
@@ -48,6 +51,7 @@ pub(super) enum CopiedTarget {
     Message(usize, usize),
     CodeBlock((usize, usize, usize)),
     ToolBody(usize, usize),
+    ToolSection(usize, usize, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +189,7 @@ pub(crate) struct ThreadState {
     waiting: waiting::Painted,
     sticky: sticky::Header,
     changes: changes::Changes,
+    pub(crate) find: find::ThreadFind,
     sessions: Vec<SessionTrack>,
     selection: Rc<RefCell<SelectionState>>,
     focus_handle: Option<FocusHandle>,
@@ -201,6 +206,8 @@ pub(crate) struct ThreadState {
     copied: Option<(CopiedTarget, u64)>,
     copy_seq: u64,
     quote_mark_seq: u64,
+    plugin_menu: Option<plugin_actions::ThreadPluginMenu>,
+    turn_usage_popover: Option<turn_usage::TurnUsagePopover>,
 }
 
 pub(crate) fn turn_changes(before_reply: &[Message]) -> Vec<crate::session::FileChange> {
@@ -258,6 +265,9 @@ impl ThreadState {
                 .resize_with(session_ix + 1, SessionTrack::default);
         }
         self.sessions[session_ix].reveal = Some(msg_ix);
+        if self.find.is_open_for(session_ix) {
+            self.find.select_message(msg_ix);
+        }
     }
 
     pub(crate) fn changed(&mut self, session_ix: usize, from: usize, prepended: usize) {
@@ -265,6 +275,7 @@ impl ThreadState {
             self.sessions
                 .resize_with(session_ix + 1, SessionTrack::default);
         }
+        self.find.on_messages_changed(session_ix, from, prepended);
         let track = &mut self.sessions[session_ix];
 
         self.changes.changed(session_ix, from, prepended);
@@ -555,7 +566,8 @@ impl ThreadState {
         if info.as_deref().is_some_and(|i| i.review.is_some()) {
             return false;
         }
-        if !tool_has_real_body(body) {
+        let is_live_tail = running && msg_ix + 1 == messages.len();
+        if !tool_has_expandable_body(title, body, info.as_deref(), is_live_tail) {
             return false;
         }
         if let Some(&manual) = self.manual_tools.get(&(session_ix, msg_ix)) {
@@ -566,7 +578,6 @@ impl ThreadState {
         }
         let turn_start = active_turn_start(messages, running);
         let in_active_turn = turn_start.is_some_and(|ts| msg_ix >= ts);
-        let is_live_tail = running && msg_ix + 1 == messages.len();
 
         if is_thought_title(title) {
             match settings.thinking_mode {
@@ -634,7 +645,15 @@ impl ThreadState {
             if let Some(&choice) = self.manual_tools.get(&(session_ix, ix)) {
                 choice
             } else {
-                matches!(messages.get(ix), Some(Message::Tool { expanded: true, body, .. }) if tool_has_real_body(body))
+                matches!(
+                    messages.get(ix),
+                    Some(Message::Tool {
+                        expanded: true,
+                        title,
+                        body,
+                        info,
+                    }) if tool_has_expandable_body(title, body, info.as_deref(), false)
+                )
             }
         };
         let any_pinned = (run_start..=run_end).any(pinned);
@@ -704,24 +723,33 @@ impl ThreadState {
                     }
                     let plan =
                         self.resolve_tool_row(session_ix, messages, msg_ix, running, settings);
-                    let is_open = matches!(
-                        plan,
-                        ToolRowPlan::Standalone { expanded: true, .. }
-                            | ToolRowPlan::UnfoldedGroupItem { expanded: true, .. }
-                    );
-                    if is_open && tool_has_real_body(body) {
-                        let raw_text: gpui::SharedString = if is_thought_title(title) {
-                            body.trim().to_string().into()
-                        } else {
-                            let (formatted, _) = format_tool_body(body);
-                            formatted.into()
-                        };
-                        if !raw_text.is_empty() {
-                            catalog.push(SourceSegment {
-                                node: SelectableId { msg_ix, seg_ix: 0 },
-                                raw_text,
-                                pad_bytes: Arc::from([]),
-                            });
+                    let (is_open, is_running_step) = match plan {
+                        ToolRowPlan::Standalone {
+                            expanded,
+                            is_running_step,
+                        }
+                        | ToolRowPlan::UnfoldedGroupItem {
+                            expanded,
+                            is_running_step,
+                            ..
+                        } => (expanded, is_running_step),
+                        _ => (false, false),
+                    };
+                    if is_open
+                        && tool_has_expandable_body(title, body, info.as_deref(), is_running_step)
+                    {
+                        for (seg_ix, raw_text) in
+                            tool_selectable_texts(title, body, info.as_deref(), is_running_step)
+                                .into_iter()
+                                .enumerate()
+                        {
+                            if !raw_text.is_empty() {
+                                catalog.push(SourceSegment {
+                                    node: SelectableId { msg_ix, seg_ix },
+                                    raw_text,
+                                    pad_bytes: Arc::from([]),
+                                });
+                            }
                         }
                     }
                 }
@@ -972,6 +1000,30 @@ fn reveal_adjustment(offset: Pixels) -> Option<Pixels> {
     (offset >= px(0.) && offset < header).then_some(offset - header)
 }
 
+fn adjust_find_occurrence_scroll(
+    list: &ListState,
+    selection: &Rc<RefCell<SelectionState>>,
+    item_ix: usize,
+    occurrence: usize,
+    words: &[String],
+) -> Option<bool> {
+    let viewport = list.viewport_bounds();
+    if viewport.size.height <= px(0.) {
+        return None;
+    }
+    let (top, bottom) = selection
+        .borrow()
+        .find_occurrence_vertical_bounds(item_ix, occurrence, words)?;
+    let safe_top = viewport.top() + px(68.);
+    let safe_bottom = viewport.bottom() - px(48.);
+    if top < safe_top || bottom > safe_bottom {
+        let target_y = viewport.top() + (viewport.size.height * 0.34).max(px(72.));
+        list.scroll_by(top - target_y);
+        return Some(true);
+    }
+    Some(false)
+}
+
 fn sticky_offset(remaining: Option<Pixels>) -> Option<Pixels> {
     let height = px(cards::TOOL_GROUP_STICKY_HEIGHT);
     // Off-screen rows need not be measured just to position the header.
@@ -1045,6 +1097,7 @@ impl Workbench {
             self.thread.quote_mark_seq = self.thread.quote_mark_seq.wrapping_add(1);
             self.thread.jump_hovered = false;
             self.thread.deck_hovered = None;
+            self.thread.find.clear_if_not_session(session_ix);
         }
 
         let pref_changes = if let Some(session) = self.sessions.get_mut(session_ix) {
@@ -1085,7 +1138,9 @@ impl Workbench {
 
         if msg_count == 0 {
             if focused {
-                self.thread.selection.borrow_mut().begin_frame();
+                let mut sel = self.thread.selection.borrow_mut();
+                sel.begin_frame();
+                sel.find_marks = None;
             }
             return div()
                 .size_full()
@@ -1107,6 +1162,17 @@ impl Workbench {
         }
 
         let list_state = session.list.clone();
+        let find_reveal = if focused {
+            if self.thread.find.is_open_for(session_ix) {
+                let raw_query = self.thread.find.input_value(cx);
+                self.thread.find.sync(session_ix, session, &raw_query);
+            }
+            self.thread.selection.borrow_mut().find_marks =
+                self.thread.find.build_find_marks(session_ix, t);
+            self.thread.find.take_pending_scroll_reveal(session_ix)
+        } else {
+            None
+        };
         let tail_is_user = matches!(session.messages.last(), Some(Message::User(_)));
         let finished_turn_start = self
             .thread
@@ -1131,6 +1197,12 @@ impl Workbench {
             .and_then(|track| track.reveal.take())
             .filter(|&ix| ix < msg_count)
             .or_else(|| {
+                find_reveal
+                    .as_ref()
+                    .map(|r| r.msg_ix)
+                    .filter(|&ix| ix < msg_count)
+            })
+            .or_else(|| {
                 let previous = self.thread.sessions.get(session_ix);
                 if !waiting
                     || self.live.is_none()
@@ -1145,7 +1217,9 @@ impl Workbench {
         let mut reserve_header = None;
         if let Some(ix) = reveal
             && is_groupable_tool(&session.messages[ix])
-            && let Message::Tool { body, .. } = &session.messages[ix]
+            && let Message::Tool {
+                title, body, info, ..
+            } = &session.messages[ix]
         {
             let grouped = !matches!(
                 self.thread.resolve_tool_row(
@@ -1168,11 +1242,66 @@ impl Workbench {
                     reserve_header = Some(ix);
                 }
             }
-            if tool_has_real_body(body) {
+            if tool_has_expandable_body(
+                title,
+                body,
+                info.as_deref(),
+                running && ix + 1 == session.messages.len(),
+            ) {
                 self.thread.manual_tools.insert((session_ix, ix), true);
             }
             if end < list_state.item_count() {
                 list_state.remeasure_items(start..end + 1);
+            }
+        }
+        let mut unfolded_for_find = false;
+        if let Some(fr) = find_reveal.as_ref()
+            && fr.msg_ix < msg_count
+        {
+            let ix = fr.msg_ix;
+            match &session.messages[ix] {
+                Message::Tool { body, .. } => {
+                    if tool_has_real_body(body) {
+                        let prev_open = self.thread.manual_tools.insert((session_ix, ix), true);
+                        let prev_all = self.thread.tool_show_all.insert((session_ix, ix), true);
+                        if prev_open != Some(true) || prev_all != Some(true) {
+                            unfolded_for_find = true;
+                        }
+                        if ix < list_state.item_count() {
+                            list_state.remeasure_items(ix..ix + 1);
+                        }
+                    }
+                }
+                Message::Assistant(raw_md) => {
+                    if self.thread.sessions.len() <= session_ix {
+                        self.thread
+                            .sessions
+                            .resize_with(session_ix + 1, SessionTrack::default);
+                    }
+                    let docs = &mut self.thread.sessions[session_ix].docs;
+                    if docs.len() <= ix {
+                        docs.resize_with(ix + 1, || None);
+                    }
+                    let doc = docs[ix].get_or_insert_with(CachedMarkdown::default);
+                    doc.sync(raw_md);
+                    let code_indices = doc.folded_code_indices_matching(&fr.words);
+                    if !code_indices.is_empty() {
+                        for code_ix in code_indices {
+                            if self
+                                .thread
+                                .code_fold_overrides
+                                .insert((session_ix, ix, code_ix), false)
+                                != Some(false)
+                            {
+                                unfolded_for_find = true;
+                            }
+                        }
+                        if ix < list_state.item_count() {
+                            list_state.remeasure_items(ix..ix + 1);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1274,25 +1403,77 @@ impl Workbench {
         // Initial tail following and any newly loaded rows must be bound first.
         if let Some(item_ix) = reveal {
             list_state.pause_following_tail();
-            list_state.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: px(0.),
-            });
-            if reserve_header == Some(item_ix) {
-                // Wait until the list has measured the preceding variable-height
-                // steps. Requesting autoscroll during prepaint would prepaint
-                // the same accessible rows twice in one frame.
-                let list = list_state.clone();
-                let owner = cx.entity_id();
-                window.on_next_frame(move |_, cx| {
-                    if let Some(row) = list.bounds_for_item(item_ix)
-                        && let Some(adjustment) =
-                            reveal_adjustment(row.top() - list.viewport_bounds().top())
-                    {
-                        list.scroll_by(adjustment);
-                        cx.notify(owner);
-                    }
+            if let Some(fr) = find_reveal.filter(|r| r.msg_ix == item_ix) {
+                let already_visible = !unfolded_for_find
+                    && adjust_find_occurrence_scroll(
+                        &list_state,
+                        &self.thread.selection,
+                        item_ix,
+                        fr.occurrence,
+                        &fr.words,
+                    )
+                    .is_some();
+                if !already_visible {
+                    list_state.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.),
+                    });
+                    let list = list_state.clone();
+                    let selection = self.thread.selection.clone();
+                    let owner = cx.entity_id();
+                    let words = fr.words;
+                    let occurrence = fr.occurrence;
+                    window.on_next_frame(move |window, cx| {
+                        if adjust_find_occurrence_scroll(
+                            &list, &selection, item_ix, occurrence, &words,
+                        ) == Some(true)
+                        {
+                            cx.notify(owner);
+                        } else if let Some(row) = list.bounds_for_item(item_ix)
+                            && let Some(adjustment) =
+                                reveal_adjustment(row.top() - list.viewport_bounds().top())
+                        {
+                            list.scroll_by(adjustment);
+                            cx.notify(owner);
+                            let list2 = list.clone();
+                            let selection2 = selection.clone();
+                            let words2 = words.clone();
+                            window.on_next_frame(move |_, cx| {
+                                if adjust_find_occurrence_scroll(
+                                    &list2,
+                                    &selection2,
+                                    item_ix,
+                                    occurrence,
+                                    &words2,
+                                ) == Some(true)
+                                {
+                                    cx.notify(owner);
+                                }
+                            });
+                        }
+                    });
+                }
+            } else {
+                list_state.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
                 });
+                if reserve_header == Some(item_ix) {
+                    // Wait until the list has measured the preceding variable-height
+                    // steps. Requesting autoscroll during prepaint would prepaint
+                    // the same accessible rows twice in one frame.
+                    let list = list_state.clone();
+                    let owner = cx.entity_id();
+                    window.on_next_frame(move |_, cx| {
+                        if let Some(row) = list.bounds_for_item(item_ix)
+                            && let Some(adjustment) =
+                                reveal_adjustment(row.top() - list.viewport_bounds().top())
+                        {
+                            list.scroll_by(adjustment);
+                            cx.notify(owner);
+                        }
+                    });
+                }
             }
         }
 
@@ -1390,6 +1571,8 @@ impl Workbench {
             .child(fade_layer)
             .child(sticky)
             .child(selection_overlay)
+            .children(self.render_thread_plugin_menu(session_ix, cx))
+            .children(self.render_turn_usage_popover(session_ix, cx))
             .when(scrolled_up, |d| {
                 d.child(render_jump_to_latest(
                     running,
@@ -1436,6 +1619,27 @@ impl Workbench {
         tail_viewport: Option<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let assistant_links_md = if self.live.is_some() {
+            self.sessions.get(session_ix).and_then(|s| {
+                let is_last = msg_ix + 1 == s.messages.len();
+                let streaming_tail = s.running && !s.waiting && is_last;
+                if streaming_tail {
+                    return None;
+                }
+                match s.messages.get(msg_ix) {
+                    Some(Message::Assistant(raw_md)) if raw_md.contains("https://") => {
+                        Some(raw_md.clone())
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        let plugin_link_cards = assistant_links_md.as_deref().and_then(|md| {
+            let scope = session_ix.saturating_mul(100_000).saturating_add(msg_ix);
+            self.render_market_contributions_reply_links(scope, md, cx)
+        });
         let Some(session) = self.sessions.get(session_ix) else {
             return div().into_any_element();
         };
@@ -1567,6 +1771,60 @@ impl Workbench {
             None
         };
 
+        let copied_msg = self.thread.copied.map(|(target, _)| target)
+            == Some(CopiedTarget::Message(session_ix, msg_ix));
+        let turn_meta = self
+            .host
+            .as_ref()
+            .and_then(|host| host.message_turn_meta(session_ix, msg_ix))
+            .cloned();
+        let turn_usage_open = self
+            .thread
+            .turn_usage_popover
+            .as_ref()
+            .is_some_and(|p| p.session_ix == session_ix && p.msg_ix == msg_ix);
+        let turn_subscription = turn_meta
+            .as_ref()
+            .and_then(|m| m.turn_end.as_ref())
+            .and_then(|e| e.usage.as_ref())
+            .is_some_and(|u| {
+                turn_usage::resolve_turn_subscription(
+                    u,
+                    &session.live.agent_id,
+                    self.live_settings.agents_overview.as_ref(),
+                )
+            });
+        let user_plugin_actions = match msg {
+            Message::User(text) => self.render_message_plugin_actions(
+                "user",
+                session_ix,
+                msg_ix,
+                focused,
+                "user-row",
+                copied_msg,
+                || gpui::SharedString::from(text.clone()),
+                cx,
+            ),
+            _ => Vec::new(),
+        };
+        let assistant_plugin_actions = match (msg, &reply_text) {
+            (Message::Assistant(_), Some(reply_markdown)) => self.render_message_plugin_actions(
+                "agent",
+                session_ix,
+                msg_ix,
+                focused,
+                "assistant-row",
+                copied_msg || turn_usage_open,
+                || reply_markdown.clone(),
+                cx,
+            ),
+            _ => Vec::new(),
+        };
+
+        let fence_slots = matches!(msg, Message::Assistant(_))
+            .then(|| markdown::CodeFenceSlots::from_workbench(self));
+        let tool_slots = matches!(msg, Message::Tool { .. })
+            .then(|| cards::ToolCardSlots::from_workbench(self, session_ix, msg_ix));
         let thread = &mut self.thread;
         if thread.sessions.len() <= session_ix {
             thread
@@ -1644,8 +1902,21 @@ impl Workbench {
                         )
                     })
                     .flatten();
-                render_user_message(text, card, &thread.user_edits, edit_mode, rewind_panel, cx)
-                    .into_any_element()
+                let user_end_tag = turn_meta
+                    .as_ref()
+                    .and_then(|m| m.turn_end.as_ref())
+                    .and_then(|end| turn_usage::render_turn_end_tag(end, t));
+                render_user_message(
+                    text,
+                    card,
+                    &thread.user_edits,
+                    edit_mode,
+                    rewind_panel,
+                    user_plugin_actions,
+                    cx,
+                )
+                .when_some(user_end_tag, |el, tag| el.child(tag))
+                .into_any_element()
             }
 
             Message::Assistant(raw_md) => {
@@ -1670,10 +1941,11 @@ impl Workbench {
                     copied,
                 };
 
-                let md_view = render_markdown_doc_with_reply_commands(
+                let md_view = render_markdown_doc_with_slots(
                     doc,
                     &rctx,
                     reply_commands.as_ref(),
+                    fence_slots.as_ref(),
                     cx,
                 );
                 let mut wrapper = col()
@@ -1681,6 +1953,9 @@ impl Workbench {
                     .min_w_0()
                     .group("assistant-row")
                     .child(md_view);
+                if let Some(cards) = plugin_link_cards {
+                    wrapper = wrapper.child(cards);
+                }
                 if let Some(reply_markdown) = reply_text {
                     let change_end = turn_end_ix.unwrap_or(msg_ix);
                     let files = track
@@ -1698,11 +1973,37 @@ impl Workbench {
                             cx,
                         ));
                     }
+                    if let Some(end_tag) = turn_meta
+                        .as_ref()
+                        .and_then(|m| m.turn_end.as_ref())
+                        .and_then(|end| turn_usage::render_turn_end_tag(end, t))
+                    {
+                        footer = footer.child(end_tag);
+                    }
+                    let turn_meta_tail = turn_meta
+                        .as_ref()
+                        .and_then(|m| {
+                            turn_usage::render_footer_tail(
+                                m,
+                                session_ix,
+                                msg_ix,
+                                focused,
+                                copied_msg,
+                                turn_usage_open,
+                                turn_subscription,
+                                self.settings.usage_token_unit,
+                                t,
+                                cx,
+                            )
+                        })
+                        .map(|el| (turn_usage_open, el));
                     wrapper = wrapper.child(footer.child(render_assistant_footer(
                         reply_markdown,
                         archived,
                         fork_anchor,
                         card,
+                        assistant_plugin_actions,
+                        turn_meta_tail,
                         cx,
                     )));
                 }
@@ -1756,6 +2057,7 @@ impl Workbench {
                                     show_all,
                                 },
                                 card,
+                                tool_slots.as_ref(),
                                 cx,
                             );
                             if show_header {
@@ -1794,6 +2096,7 @@ impl Workbench {
                                 show_all,
                             },
                             card,
+                            tool_slots.as_ref(),
                             cx,
                         )
                         .into_any_element(),
@@ -1894,8 +2197,17 @@ impl Workbench {
                 .thread
                 .copied
                 .is_some_and(|(target, _)| target == CopiedTarget::Selection);
-            cards::render_selection_toolbar(session_ix, archived, max_width, this.theme, copied, cx)
-                .into_any_element()
+            let plugin_pills = this.render_selection_plugin_actions(session_ix, cx);
+            cards::render_selection_toolbar(
+                session_ix,
+                archived,
+                max_width,
+                this.theme,
+                copied,
+                plugin_pills,
+                cx,
+            )
+            .into_any_element()
         });
         canvas(
             move |viewport: Bounds<Pixels>, window, cx| -> Option<AnyElement> {
@@ -2162,6 +2474,16 @@ impl Workbench {
 
         match ks.key.as_str() {
             "escape" => {
+                if self.thread.turn_usage_popover.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.thread.plugin_menu.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.thread.selection.borrow().has_selection() {
                     self.thread.clear_selection();
                     cx.notify();
@@ -2432,7 +2754,19 @@ impl Workbench {
         if selected.trim().is_empty() {
             return false;
         }
-        if self.quote_into_composer(session_ix, &selected, window, cx) {
+        let turn_number = self
+            .sessions
+            .get(session_ix)
+            .and_then(|session| turn_number_for_message(&session.messages, start.node.msg_ix));
+        let input = crate::composer::draft_quotes::DraftQuoteInput {
+            text: selected,
+            entry_id: None,
+            start: Some(start.byte_ix),
+            end: Some(end.byte_ix),
+            turn_number,
+        };
+        if self.add_draft_quote(session_ix, input, window, cx) {
+            self.thread.clear_selection();
             self.thread.mark_quoted((start, end), cx);
             true
         } else {
@@ -2440,6 +2774,34 @@ impl Workbench {
         }
     }
 
+    pub(super) fn quote_message_into_composer(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        passage: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let turn_number = self
+            .sessions
+            .get(session_ix)
+            .and_then(|session| turn_number_for_message(&session.messages, msg_ix));
+        let input = crate::composer::draft_quotes::DraftQuoteInput {
+            text: passage.to_owned(),
+            entry_id: None,
+            start: None,
+            end: None,
+            turn_number,
+        };
+        if self.add_draft_quote(session_ix, input, window, cx) {
+            self.thread.clear_selection();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn quote_into_composer(
         &mut self,
         session_ix: usize,
@@ -2447,46 +2809,13 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.page != crate::Page::Chat
-            || self.overlay.is_some()
-            || (session_ix != self.active && !self.split.contains(session_ix))
-        {
-            return false;
+        let input = crate::composer::draft_quotes::DraftQuoteInput::from_text(passage);
+        if self.add_draft_quote(session_ix, input, window, cx) {
+            self.thread.clear_selection();
+            true
+        } else {
+            false
         }
-        let t = self.theme;
-        if !self
-            .sessions
-            .get(session_ix)
-            .is_some_and(|session| !session.archived)
-        {
-            return false;
-        }
-        if self.composer.is_composing(cx) {
-            self.notice(t.tr("Finish composing first.", "请先完成输入法组字。"), cx);
-            return false;
-        }
-        if quote::format_quote_block(passage).is_none() {
-            return false;
-        }
-        self.focus_split(session_ix, window, cx);
-        if self.active != session_ix {
-            return false;
-        }
-        let existing = self.composer.value(cx);
-        let max_units = self.host.is_some().then_some(crate::host::MAX_PROMPT_UNITS);
-        let draft = match quote::merge_quote_into_draft(&existing, passage, max_units) {
-            quote::QuoteDraftResult::Merged(draft) => draft,
-            quote::QuoteDraftResult::TooLong => {
-                self.notice(crate::host::draft_limit_notice(t), cx);
-                return false;
-            }
-            quote::QuoteDraftResult::Empty => return false,
-        };
-        self.sessions[session_ix].draft = draft.clone();
-        self.composer.set_value(draft, window, cx);
-        self.thread.clear_selection();
-        self.reveal_composer(window, cx);
-        true
     }
 
     pub(super) fn copy_thread_selection(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2618,4 +2947,16 @@ fn build_scroll_fade_canvas(list_state: ListState, bg_app: Hsla) -> AnyElement {
     .absolute()
     .inset_0()
     .into_any_element()
+}
+
+fn turn_number_for_message(messages: &[crate::Message], msg_ix: usize) -> Option<usize> {
+    if messages.is_empty() {
+        return None;
+    }
+    let end = msg_ix.min(messages.len() - 1);
+    let turns = messages[..=end]
+        .iter()
+        .filter(|message| matches!(message, crate::Message::User(_)))
+        .count();
+    (turns >= 1).then_some(turns)
 }

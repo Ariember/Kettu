@@ -457,7 +457,7 @@ pub(super) fn should_query_live_git(
         && (git.status.is_some()
             || git.pending_status()
             || git.failure.is_some()
-            || git.confirmation.is_some())
+            || git.dialog.is_some())
     {
         return false;
     }
@@ -568,7 +568,7 @@ impl Workbench {
         }
         self.board.git_query_key = None;
         if self.live_git.matches_target(active, &workspace) {
-            if self.live_git.writing() || self.live_git.confirmation.is_some() {
+            if self.live_git.writing() || self.live_git.dialog.is_some() {
                 return;
             }
             if self.live_git.failure.is_some() {
@@ -587,7 +587,7 @@ impl Workbench {
 mod tests {
     use super::*;
     use crate::composer::worktree::SessionWorktree;
-    use crate::git_live::{Confirmation, Page};
+    use crate::git_live::{GitDialog, Page};
     use serde_json::json;
 
     fn test_theme(zh: bool) -> Theme {
@@ -794,15 +794,29 @@ mod tests {
     }
 
     #[test]
-    fn protects_other_session_confirmation_navigation_and_staging_state() {
+    fn protects_other_session_dialog_navigation_and_staging_state() {
         let mut git = git_live::State::default();
         assert!(!git.has_protected_other_state(1, "/repo/b"));
 
-        // Simulate bound state on session 0 via status + confirmation / page / stash.
+        // Simulate unbound state via dialog / page: empty workspace does not block session 1.
         git.page = Page::Graph;
         assert!(!git.has_protected_other_state(0, ""));
-        git.confirmation = Some(Confirmation::Switch("main".into()));
-        // While workspace is empty, unbound state does not block session 1.
+        git.dialog = Some(GitDialog::NewBranch);
         assert!(!git.has_protected_other_state(1, "/repo/b"));
+
+        // An open dialog on the bound workspace suppresses board auto-queries and protects other sessions.
+        let ws = LiveWorkspace::MainReady {
+            folder: "/repo/a".into(),
+        };
+        assert!(should_query_live_git(
+            true, false, &ws, 0, &git, false, None
+        ));
+        git.bind_for_board_test(0, "/repo/a");
+        assert!(git.dialog.is_none());
+        git.dialog = Some(GitDialog::NewBranch);
+        assert!(!should_query_live_git(
+            true, false, &ws, 0, &git, false, None
+        ));
+        assert!(git.has_protected_other_state(1, "/repo/b"));
     }
 }

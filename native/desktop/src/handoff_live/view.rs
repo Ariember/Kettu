@@ -1,8 +1,11 @@
-//! GPUI modal dialog for live session handoff (switch agent), delegation, and
-//! native conversation branches (Pi).
+//! GPUI modal dialog for live session handoff (switch agent), local &
+//! cross-host delegation, and native conversation branches (Pi).
 use super::{
-    ActionKind, BranchNode, ConfirmPlan, DelegateTarget, HandoffSnapshot, HandoffTab, State,
-    SwitchTarget, error_label, session_eligible,
+    ActionKind, DelegateTarget, HandoffSnapshot, HandoffTab, State, SwitchBackgroundConfirm,
+    SwitchTarget,
+    branch_bar::{self, BranchTreeSpec},
+    cross_host::{self, DelegateScope},
+    error_label, session_bindable,
 };
 use crate::{
     Workbench,
@@ -59,18 +62,18 @@ pub(super) fn render(this: &Workbench, w: f32, h: f32, cx: &mut Context<Workbenc
     } else if this
         .sessions
         .get(this.active)
-        .is_none_or(|session| !session_eligible(session))
+        .is_none_or(|session| !session_bindable(session))
     {
         notice_panel(
             "AlertCircleIcon",
             t.c("tone-amber"),
             t.tr(
-                "This session must be saved and idle before handing off.",
-                "请等待当前已保存会话处于静止状态后再交接或切换分支。",
+                "Open a saved, active session before handing off.",
+                "请先打开已保存且未归档的活动会话后再交接或委派。",
             ),
             Some(t.tr(
-                "Finish active turns, clear queued prompts, or open a saved session first.",
-                "请先等待运行中的轮次完成、清空排队消息，或切换到已保存的非草稿会话。",
+                "Draft or archived sessions cannot start handoffs, delegations, or branch switches.",
+                "草稿或已归档会话无法执行交接、委派或分支切换。",
             )),
             false,
             t,
@@ -160,7 +163,7 @@ fn render_header(
         && this
             .sessions
             .get(this.active)
-            .is_some_and(|s| session_eligible(s) && s.live.current());
+            .is_some_and(|s| session_bindable(s) && s.live.current());
     let current_mark = state
         .snapshot
         .as_ref()
@@ -290,7 +293,7 @@ fn render_loaded(
                 content = content.child(render_delegate_tab(this, state, snap, narrow, t, cx));
             }
             HandoffTab::Branches => {
-                content = content.child(render_branches_tab(state, snap, t, cx));
+                content = content.child(render_branches_tab(this, state, snap, t, cx));
             }
         }
     }
@@ -459,6 +462,20 @@ fn render_switch_tab(
         ));
     }
 
+    if !snap.session.idle {
+        wrap = wrap.child(banner(
+            "AlertCircleIcon",
+            t.c("tone-amber"),
+            t.c("tray-warn-bg"),
+            t.c("tone-amber-edge"),
+            t.tr(
+                "Wait for this session to become idle before switching agents.",
+                "请等待当前会话静止后再切换智能体。",
+            ),
+            t,
+        ));
+    }
+
     if snap.session.rewound {
         wrap = wrap.child(banner(
             "AlertCircleIcon",
@@ -543,18 +560,42 @@ fn render_switch_tab(
             ),
     );
 
-    let can_review = snap.switch_agent.can_switch
-        && state.selected_switch_agent.is_some()
+    let selected_target = state.selected_switch_agent.as_deref().and_then(|id| {
+        snap.switch_agent
+            .targets
+            .iter()
+            .find(|t| t.id == id && t.selectable())
+    });
+    let can_submit = snap.switch_agent.can_switch
+        && selected_target.is_some()
         && !state.current_draft().trim().is_empty()
         && state.action_pending.is_none();
+    let submitting = matches!(
+        state.action_pending.as_ref(),
+        Some(p) if p.kind == ActionKind::SwitchAgent
+    );
+    let cta = if submitting {
+        t.tr("Switching…", "正在切换…").to_owned()
+    } else if snap.session.has_background_work {
+        t.tr("Review handoff", "预览并确认交接").to_owned()
+    } else if let Some(target) = selected_target {
+        if t.zh {
+            format!("切换给 {}", target.name)
+        } else {
+            format!("Switch to {}", target.name)
+        }
+    } else {
+        t.tr("Switch agent", "切换智能体").to_owned()
+    };
 
     wrap = wrap.child(render_message_editor(
         this,
         MessageEditorSpec {
             label: t.tr("First message for the new agent", "发给新智能体的首条指令"),
-            cta: t.tr("Review handoff", "预览并确认交接"),
-            can_review,
+            cta,
+            can_submit,
             narrow,
+            action: MessageEditorAction::SwitchAgent,
         },
         cx,
     ));
@@ -653,7 +694,66 @@ fn render_delegate_tab(
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let mut wrap = col().w_full().gap(px(10.));
+    let busy = state.action_pending.is_some();
+    let menu_state = this.cross_host_delegation_menu_state(this.active);
+    let online_hosts = snap
+        .cross_host
+        .hosts
+        .iter()
+        .filter(|h| h.selectable)
+        .count()
+        .max(menu_state.online_count);
+    let cross_host_label = if online_hosts > 0 {
+        if t.zh {
+            format!("其他电脑 ({online_hosts} 在线)")
+        } else {
+            format!("Another computer ({online_hosts} online)")
+        }
+    } else if menu_state.all_offline {
+        t.tr("Another computer (offline)", "其他电脑（离线）")
+            .to_owned()
+    } else {
+        t.tr("Another computer", "其他电脑").to_owned()
+    };
+
+    let scope_bar = row()
+        .w_full()
+        .p(px(3.))
+        .gap(px(4.))
+        .rounded(px(8.))
+        .bg(t.c("bg-subtle"))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .child(scope_button(
+            "handoff-delegate-scope-local",
+            "Share08Icon",
+            t.tr("This computer", "本机同项目").to_owned(),
+            state.cross_host.scope == DelegateScope::Local,
+            busy,
+            t,
+            cx.listener(|this, _, _, cx| {
+                this.set_delegate_scope(DelegateScope::Local, cx);
+            }),
+        ))
+        .child(scope_button(
+            "handoff-delegate-scope-remote",
+            "ComputerIcon",
+            cross_host_label,
+            state.cross_host.scope == DelegateScope::CrossHost,
+            busy,
+            t,
+            cx.listener(|this, _, _, cx| {
+                this.set_delegate_scope(DelegateScope::CrossHost, cx);
+            }),
+        ));
+
+    if state.cross_host.scope == DelegateScope::CrossHost {
+        return col().w_full().gap(px(10.)).child(scope_bar).child(
+            cross_host::render_cross_host_panel(this, snap, narrow, t, cx),
+        );
+    }
+
+    let mut wrap = col().w_full().gap(px(10.)).child(scope_bar);
     wrap = wrap.child(
         div()
             .text_size(px(t.ui - 1.))
@@ -663,6 +763,54 @@ fn render_delegate_tab(
                 "在当前项目下启动委派子会话，权限上限由本机服务自动继承并校验，完成后向当前会话回报。",
             )),
     );
+
+    if menu_state.visible {
+        let active_id = this.active;
+        let hint = if menu_state.all_offline {
+            t.tr("No paired computers online", "暂无在线的已配对电脑")
+        } else {
+            t.tr(
+                "Delegate to another paired computer…",
+                "派发到其他已配对电脑…",
+            )
+        };
+        wrap = wrap.child(
+            row()
+                .id("handoff-open-cross-host-shortcut")
+                .role(Role::Button)
+                .aria_label(hint)
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .gap(px(8.))
+                .rounded(px(8.))
+                .bg(t.c("bg-surface"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .when(menu_state.disabled || busy, |d| d.opacity(0.55))
+                .when(!menu_state.disabled && !busy, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_cross_host_delegation(active_id, window, cx);
+                        }))
+                })
+                .child(icon("ComputerIcon", 14.5, t.c("text-secondary")))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-primary"))
+                        .child(hint),
+                )
+                .when(!menu_state.disabled, |r| {
+                    r.child(icon("ArrowUpRight01Icon", 13., t.c("text-tertiary")))
+                }),
+        );
+    }
 
     if let Some(err) = snap.delegate.error.as_deref() {
         return wrap
@@ -675,6 +823,20 @@ fn render_delegate_tab(
                 t,
             ))
             .child(retry_row(t, cx));
+    }
+
+    if !snap.session.idle {
+        wrap = wrap.child(banner(
+            "AlertCircleIcon",
+            t.c("tone-amber"),
+            t.c("tray-warn-bg"),
+            t.c("tone-amber-edge"),
+            t.tr(
+                "Wait for this session to become idle before delegating locally.",
+                "请等待当前会话静止后再发起本机委派。",
+            ),
+            t,
+        ));
     }
 
     if snap.session.rewound {
@@ -737,10 +899,45 @@ fn render_delegate_tab(
     }
     wrap = wrap.child(list);
 
-    let can_review = snap.delegate.can_delegate
-        && state.selected_delegate_agent.is_some()
+    let selected_target = state.selected_delegate_agent.as_deref().and_then(|id| {
+        snap.delegate
+            .targets
+            .iter()
+            .find(|t| t.id == id && t.selectable())
+    });
+    if selected_target.is_some_and(|target| target.inherited_mode_full_access) {
+        wrap = wrap.child(banner(
+            "AlertCircleIcon",
+            t.c("danger"),
+            t.c("bg-subtle"),
+            t.c("danger"),
+            t.tr(
+                "The delegated child session inherits Full Access from this session.",
+                "受委派子会话将继承当前会话的完全访问权限模式。",
+            ),
+            t,
+        ));
+    }
+
+    let can_submit = snap.delegate.can_delegate
+        && selected_target.is_some()
         && !state.current_draft().trim().is_empty()
         && state.action_pending.is_none();
+    let submitting = matches!(
+        state.action_pending.as_ref(),
+        Some(p) if p.kind == ActionKind::Delegate
+    );
+    let cta = if submitting {
+        t.tr("Delegating…", "正在委派…").to_owned()
+    } else if let Some(target) = selected_target {
+        if t.zh {
+            format!("委派给 {}", target.name)
+        } else {
+            format!("Delegate to {}", target.name)
+        }
+    } else {
+        t.tr("Delegate", "发起委派").to_owned()
+    };
 
     wrap = wrap.child(render_message_editor(
         this,
@@ -749,9 +946,10 @@ fn render_delegate_tab(
                 "Task prompt for the delegated agent",
                 "发给受委派智能体的任务说明",
             ),
-            cta: t.tr("Review delegation", "预览并确认委派"),
-            can_review,
+            cta,
+            can_submit,
             narrow,
+            action: MessageEditorAction::LocalDelegate,
         },
         cx,
     ));
@@ -876,28 +1074,70 @@ fn delegate_target_row(
         })
 }
 
+fn scope_button(
+    id: &'static str,
+    glyph: &'static str,
+    label: String,
+    active: bool,
+    busy: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
+        .flex_1()
+        .min_w_0()
+        .h(px(26.))
+        .px(px(8.))
+        .gap(px(6.))
+        .justify_center()
+        .rounded(px(6.))
+        .text_size(px(t.ui - 1.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            t.c("text-primary")
+        } else {
+            t.c("text-secondary")
+        })
+        .when(active, |d| {
+            d.bg(t.c("bg-surface"))
+                .border_1()
+                .border_color(t.c("border-default"))
+        })
+        .when(!active && !busy, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .on_click(on_click)
+        })
+        .child(icon(
+            glyph,
+            13.,
+            if active {
+                t.c("text-primary")
+            } else {
+                t.c("text-tertiary")
+            },
+        ))
+        .child(div().min_w_0().truncate().child(label))
+}
+
 fn render_branches_tab(
+    this: &Workbench,
     state: &State,
     snap: &HandoffSnapshot,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let mut wrap = col().w_full().gap(px(10.));
+    let wrap = col().w_full().gap(px(10.));
 
-    if let Some(err) = snap.branches.error.as_deref() {
-        return wrap
-            .child(banner(
-                "Alert02Icon",
-                t.c("danger"),
-                t.c("bg-subtle"),
-                t.c("danger"),
-                error_label(err, t),
-                t,
-            ))
-            .child(retry_row(t, cx));
-    }
-
-    if !snap.branches.supported {
+    if !snap.branches.supported && snap.branches.error.is_none() {
         let msg = if snap.branches.reason.as_deref() == Some("subagent") {
             t.tr(
                 "Subagent sessions do not expose native branches.",
@@ -912,152 +1152,37 @@ fn render_branches_tab(
         return wrap.child(inline_empty(msg, t));
     }
 
-    if snap.session.rewound {
-        wrap = wrap.child(banner(
-            "AlertCircleIcon",
-            t.c("tone-amber"),
-            t.c("tray-warn-bg"),
-            t.c("tone-amber-edge"),
-            t.tr(
-                "Branch switching is disabled while this session has a pending rewind.",
-                "会话处于回退待继续状态时无法切换分支。",
-            ),
-            t,
-        ));
-    }
-
-    if snap.branches.nodes.is_empty() {
-        return wrap.child(inline_empty(
-            t.tr(
-                "No native branches are recorded for this session yet.",
-                "此会话尚未记录原生分支。",
-            ),
-            t,
-        ));
-    }
-
-    let can_switch = snap.session.idle && !snap.session.rewound && state.action_pending.is_none();
-    let mut list = col().w_full().gap(px(5.));
-    for (idx, node) in snap.branches.nodes.iter().enumerate() {
-        list = list.child(branch_node_row(node, idx, can_switch, t, cx));
-    }
-    wrap.child(list)
+    let blocked = this
+        .sessions
+        .get(this.active)
+        .and_then(|session| branch_bar::block_reason(session, &snap.branches));
+    let switching_id = state.branch_bar.switching_id.as_deref();
+    wrap.child(branch_bar::render_branch_tree_list(
+        BranchTreeSpec {
+            index: this.active,
+            branches: &snap.branches,
+            blocked,
+            switching_id,
+            load_error: snap.branches.error.as_deref(),
+            id_prefix: "handoff-branch-node",
+        },
+        t,
+        cx,
+    ))
 }
 
-fn branch_node_row(
-    node: &BranchNode,
-    idx: usize,
-    can_switch: bool,
-    t: Theme,
-    cx: &mut Context<Workbench>,
-) -> Stateful<Div> {
-    let indent = (node.depth.min(5) as f32) * 14.;
-    let interactive = can_switch && !node.is_current;
-    let title = node
-        .label
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if !node.preview.is_empty() {
-                node.preview.clone()
-            } else {
-                t.tr("Branch segment", "分支节点").to_owned()
-            }
-        });
-    let show_preview =
-        node.label.as_deref().is_some_and(|l| !l.is_empty()) && !node.preview.is_empty();
-    let turns = if t.zh {
-        format!("{} 轮", node.turn_count)
-    } else if node.turn_count == 1 {
-        "1 turn".to_owned()
-    } else {
-        format!("{} turns", node.turn_count)
-    };
-    let branch_id = node.id.clone();
-
-    row()
-        .id(("handoff-branch-node", idx))
-        .role(Role::Button)
-        .aria_label(title.clone())
-        .w_full()
-        .pl(px(10. + indent))
-        .pr(px(10.))
-        .py(px(7.))
-        .gap(px(8.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(if node.is_current {
-            t.c("control-on")
-        } else {
-            t.c("border-subtle")
-        })
-        .bg(if node.is_current {
-            t.c("bg-selected")
-        } else {
-            t.c("bg-surface")
-        })
-        .when(interactive, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(t.c("bg-hover")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.preview_branch_switch(branch_id.clone(), cx);
-                }))
-        })
-        .child(icon(
-            "GitBranchIcon",
-            14.,
-            if node.is_current || node.on_active_path {
-                t.c("control-on")
-            } else {
-                t.c("text-tertiary")
-            },
-        ))
-        .child(
-            col()
-                .min_w_0()
-                .flex_1()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(if node.is_current {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .child(title),
-                )
-                .when(show_preview, |c| {
-                    c.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(t.ui - 1.5))
-                            .text_color(t.c("text-tertiary"))
-                            .child(node.preview.clone()),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(t.ui - 1.5))
-                .text_color(t.c("text-tertiary"))
-                .child(if node.is_current {
-                    t.tr("Active", "当前").to_owned()
-                } else {
-                    turns
-                }),
-        )
+#[derive(Clone, Copy)]
+enum MessageEditorAction {
+    SwitchAgent,
+    LocalDelegate,
 }
 
 struct MessageEditorSpec {
     label: &'static str,
-    cta: &'static str,
-    can_review: bool,
+    cta: String,
+    can_submit: bool,
     narrow: bool,
+    action: MessageEditorAction,
 }
 
 fn render_message_editor(
@@ -1116,6 +1241,7 @@ fn render_message_editor(
             )
     });
 
+    let action = spec.action;
     let footer = row()
         .w_full()
         .when(spec.narrow, |r| r.flex_wrap())
@@ -1133,10 +1259,15 @@ fn render_message_editor(
                 )),
         )
         .child(
-            button("handoff-review-btn", spec.cta, true, !spec.can_review, t)
-                .when(spec.can_review, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| this.preview_handoff_action(cx)))
-                }),
+            button("handoff-review-btn", spec.cta, true, !spec.can_submit, t).when(
+                spec.can_submit,
+                |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| match action {
+                        MessageEditorAction::SwitchAgent => this.submit_switch_agent(cx),
+                        MessageEditorAction::LocalDelegate => this.submit_local_delegation(cx),
+                    }))
+                },
+            ),
         );
 
     col()
@@ -1150,161 +1281,37 @@ fn render_message_editor(
 
 fn render_confirm_card(
     state: &State,
-    plan: &ConfirmPlan,
+    plan: &SwitchBackgroundConfirm,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let busy = state.action_pending.is_some();
-    let (heading, target_line, impact_line, preview_text, confirm_label) = match plan {
-        ConfirmPlan::SwitchAgent {
-            agent_name,
-            text,
-            summarize,
-            has_background_work,
-            ..
-        } => {
-            let target = if t.zh {
-                format!("目标智能体：{agent_name}")
-            } else {
-                format!("Target agent: {agent_name}")
-            };
-            let impact = match (t.zh, *has_background_work, *summarize) {
-                (true, true, true) => {
-                    "将先总结上下文并由目标智能体接管当前会话；当前后台任务会被停止；权限与外部模型路由不变。"
-                }
-                (true, true, false) => {
-                    "将由目标智能体接管当前会话；当前后台任务会被停止；权限与外部模型路由不变。"
-                }
-                (true, false, true) => {
-                    "将先总结上下文并由目标智能体接管当前会话；权限与外部模型路由保持不变。"
-                }
-                (true, false, false) => {
-                    "将由目标智能体接管当前会话并发送下方消息；权限与外部模型路由保持不变。"
-                }
-                (false, true, true) => {
-                    "Summarizes prior context and hands this session to the target agent. Active background work will stop. Permissions and model routing stay unchanged."
-                }
-                (false, true, false) => {
-                    "Hands this session to the target agent and sends the message below. Active background work will stop. Permissions and model routing stay unchanged."
-                }
-                (false, false, true) => {
-                    "Summarizes prior context and hands this session to the target agent. Permissions and model routing stay unchanged."
-                }
-                (false, false, false) => {
-                    "Hands this session to the target agent and sends the message below. Permissions and model routing stay unchanged."
-                }
-            };
-            let cta = if matches!(
-                state.action_pending.as_ref(),
-                Some(p) if p.kind == ActionKind::SwitchAgent
-            ) {
-                t.tr("Switching…", "正在切换…")
-            } else {
-                t.tr("Confirm switch", "确认切换")
-            };
-            (
-                t.tr("Confirm agent handoff", "确认会话交接"),
-                target,
-                impact.to_owned(),
-                Some(text.clone()),
-                cta,
-            )
+    let target_line = if t.zh {
+        format!("目标智能体：{}", plan.agent_name)
+    } else {
+        format!("Target agent: {}", plan.agent_name)
+    };
+    let impact_line = match (t.zh, plan.summarize) {
+        (true, true) => {
+            "当前会话仍有后台任务在运行。切换将先总结上下文并由目标智能体接管，同时停止后台任务；权限与外部模型路由不变。"
         }
-        ConfirmPlan::Delegate {
-            agent_name,
-            text,
-            inherited_mode_name,
-            inherited_mode_full_access,
-            ..
-        } => {
-            let target = if t.zh {
-                format!("受委派智能体：{agent_name}")
-            } else {
-                format!("Delegated agent: {agent_name}")
-            };
-            let mode_note = match (t.zh, inherited_mode_name.as_deref(), *inherited_mode_full_access)
-            {
-                (true, Some(mode), true) => {
-                    format!(
-                        "将在同项目下新建子会话（继承高权限模式：{mode}），请确认指令安全；完成后汇报给当前会话。"
-                    )
-                }
-                (true, Some(mode), false) => {
-                    format!("将在同项目下新建子会话（继承权限：{mode}），完成后汇报给当前会话。")
-                }
-                (true, None, _) => {
-                    "将在同项目下新建子会话并由主机自动继承权限上限，完成后汇报给当前会话。"
-                        .to_owned()
-                }
-                (false, Some(mode), true) => {
-                    format!(
-                        "Starts a child session in this project inheriting full-access mode ({mode}). Verify the prompt before confirming."
-                    )
-                }
-                (false, Some(mode), false) => {
-                    format!(
-                        "Starts a child session in this project (inherited mode: {mode}) and reports back on completion."
-                    )
-                }
-                (false, None, _) => {
-                    "Starts a child session in this project with host-enforced permission inheritance and reports back."
-                        .to_owned()
-                }
-            };
-            let cta = if matches!(
-                state.action_pending.as_ref(),
-                Some(p) if p.kind == ActionKind::Delegate
-            ) {
-                t.tr("Delegating…", "正在委派…")
-            } else {
-                t.tr("Confirm delegate", "确认委派")
-            };
-            (
-                t.tr("Confirm task delegation", "确认任务委派"),
-                target,
-                mode_note,
-                Some(text.clone()),
-                cta,
-            )
+        (true, false) => {
+            "当前会话仍有后台任务在运行。切换将由目标智能体接管并发送下方消息，同时停止后台任务；权限与外部模型路由不变。"
         }
-        ConfirmPlan::SwitchBranch { label, preview, .. } => {
-            let name = label
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    if !preview.is_empty() {
-                        preview.as_str()
-                    } else {
-                        t.tr("Selected branch", "所选分支")
-                    }
-                });
-            let target = if t.zh {
-                format!("目标分支：{name}")
-            } else {
-                format!("Target branch: {name}")
-            };
-            let impact = t
-                .tr(
-                    "Switches the active native branch on the host and reloads thread history. Your draft text is preserved.",
-                    "将在主机上切换此会话的活动原生分支并同步历史记录，输入草稿不会丢失。",
-                )
-                .to_owned();
-            let cta = if matches!(
-                state.action_pending.as_ref(),
-                Some(p) if p.kind == ActionKind::SwitchBranch
-            ) {
-                t.tr("Switching branch…", "正在切换分支…")
-            } else {
-                t.tr("Confirm switch branch", "确认切换分支")
-            };
-            (
-                t.tr("Confirm branch switch", "确认切换分支"),
-                target,
-                impact,
-                (!preview.is_empty()).then(|| preview.clone()),
-                cta,
-            )
+        (false, true) => {
+            "Active background work is still running in this session. Switching summarizes prior context and stops background work. Permissions and model routing stay unchanged."
         }
+        (false, false) => {
+            "Active background work is still running in this session. Switching hands the session to the target agent and stops background work. Permissions and model routing stay unchanged."
+        }
+    };
+    let confirm_label = if matches!(
+        state.action_pending.as_ref(),
+        Some(p) if p.kind == ActionKind::SwitchAgent
+    ) {
+        t.tr("Switching…", "正在切换…")
+    } else {
+        t.tr("Stop background work & switch", "停止后台任务并切换")
     };
 
     col()
@@ -1319,7 +1326,10 @@ fn render_confirm_card(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(t.ui + 0.5))
-                .child(heading),
+                .child(t.tr(
+                    "Stop background work to switch agent?",
+                    "停止后台任务并切换智能体？",
+                )),
         )
         .child(
             div()
@@ -1333,31 +1343,29 @@ fn render_confirm_card(
                 .text_color(t.c("text-secondary"))
                 .child(impact_line),
         )
-        .when_some(preview_text, |c, text| {
-            c.child(
-                col()
-                    .w_full()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(t.ui - 1.5))
-                            .text_color(t.c("text-tertiary"))
-                            .child(t.tr("Message preview", "本次发送内容预览")),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .p(px(10.))
-                            .rounded(px(8.))
-                            .bg(t.c("bg-app"))
-                            .border_1()
-                            .border_color(t.c("border-subtle"))
-                            .text_size(px(t.ui - 0.5))
-                            .text_color(t.c("text-primary"))
-                            .child(text),
-                    ),
-            )
-        })
+        .child(
+            col()
+                .w_full()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr("Message preview", "本次发送内容预览")),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(t.c("bg-app"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .text_size(px(t.ui - 0.5))
+                        .text_color(t.c("text-primary"))
+                        .child(plan.text.clone()),
+                ),
+        )
         .child(
             row()
                 .w_full()
@@ -1507,15 +1515,16 @@ fn icon_button(
 
 fn button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<String>,
     primary: bool,
     disabled: bool,
     t: Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
     row()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .h(px(28.))
         .px(px(11.))
         .rounded(px(7.))

@@ -18,7 +18,8 @@ import { Diagnostics } from './diagnostics'
 import type { ProcessDriver } from './driver'
 import type { Projects } from './projects'
 import type { ScratchFolders } from './scratch'
-import { SessionManager, type SessionEvents } from './sessions'
+import { SessionManager } from './sessions'
+import type { SessionEvents } from './sessions/deps'
 import { EnvironmentService } from './shell-env'
 import { returnedFile, sessionsFile } from './storage'
 import { FakeAppServer, FakeRpcError } from './testing/fake-app-server'
@@ -50,6 +51,14 @@ const INIT: AgentInit = {
     { id: 'gemini-api-key', name: 'Use Gemini API key', type: 'agent', args: [], env: {} },
   ],
   raw: {},
+}
+
+// The manager's own reads go straight to its limits part, past AgentManager.refreshLimits.
+function limitsSpy(agents: AgentManager) {
+  const { usageLimits } = agents as unknown as {
+    usageLimits: Pick<AgentManager, 'refreshLimits'>
+  }
+  return vi.spyOn(usageLimits, 'refreshLimits').mockResolvedValue(undefined)
 }
 
 function settings(program: string): HostSettings {
@@ -109,7 +118,7 @@ async function manager(
   { opensPage = false, tier }: { opensPage?: boolean; tier?: { name: string; id: string } } = {},
 ) {
   const root = await tempFolder('kettu-agy-sign-in-')
-  const program = path.join(root, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+  const program = path.join(root, process.platform === 'win32' ? 'agy.exe' : 'agy')
   await writeFile(program, '')
   await chmod(program, 0o755)
   const platform = process.platform === 'win32' ? 'win32' : process.platform
@@ -288,7 +297,7 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
     const setup = await manager(true)
     const { agents, opened, root } = setup
     const { sessions, ready } = await newSession(setup)
-    const limits = vi.spyOn(agents, 'refreshLimits').mockResolvedValue()
+    const limits = limitsSpy(agents)
 
     await expect(
       sessions.prepare({ agentId: 'antigravity', projectPath: root }, 'window'),
@@ -310,7 +319,7 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
     const setup = await manager(holds, { opensPage })
     const { agents, checks, opened, root, signIn } = setup
     const { sessions, ready } = await newSession(setup)
-    const limits = vi.spyOn(agents, 'refreshLimits').mockResolvedValue()
+    const limits = limitsSpy(agents)
 
     await expect(
       sessions.prepare({ agentId: 'antigravity', projectPath: root }, 'window'),
@@ -325,9 +334,14 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
 
   it('checks once for each agy process', async () => {
     const { agents, checks, signIn } = await manager(true)
+    const limits = limitsSpy(agents)
     await agents.ensureReady('antigravity')
+    limits.mockClear()
     agents.authRequired('antigravity')
-    await vi.waitFor(async () => expect(await signIn()).toBe('signed-in'))
+    // The status shows before the check is over, and a refusal until then is ignored. Reading the
+    // limits is the last thing the check does.
+    await vi.waitFor(() => expect(limits).toHaveBeenCalledWith('antigravity', { force: true }))
+    expect(await signIn()).toBe('signed-in')
 
     agents.authRequired('antigravity')
 
@@ -353,7 +367,7 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
       }),
     )
 
-    const program = path.join(root, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(root, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const platform = process.platform === 'win32' ? 'win32' : process.platform

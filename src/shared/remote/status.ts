@@ -4,6 +4,7 @@
 import type { AccountRefreshProblem } from '../account'
 import type { DirectStatus } from '../host-control'
 import type { PairedDevice } from './device'
+import type { DeviceSessionReport } from './sessions'
 import type { RelayRoutingMode } from './relay'
 import type { RelayConnection, RelayRegionStatus, RelayStatus } from './relay-host'
 
@@ -35,6 +36,11 @@ export interface RemoteStatus {
   devices: PairedDevice[]
   /** The ids of the devices with a session open now. */
   online: string[]
+  /**
+   * Each connected device's session: its path, relay, round trip and standby. Only the host's
+   * owner reads it; absent from older hosts, which report `online` alone.
+   */
+  sessions?: DeviceSessionReport[]
   /** The key is kept in a file only the user can read, without the system's encryption. */
   plainTextKey: boolean
   /**
@@ -113,11 +119,13 @@ export interface OwnRelayReport {
   version: string | null
   /** The host's round trip to it in milliseconds, null before the first. */
   rtt: number | null
+  /** It serves the web client, which a browser pairs on. */
+  web: boolean
   /** The access key's last four characters, for telling keys apart; never the key. */
   keyEnd: string | null
   /** Independent connection state of the own relay socket. */
   connection?: RelayConnection
-  /** Optional discovered feature flags (e.g. `['sync', 'webhooks']`). */
+  /** Optional discovered feature flags (e.g. `['web', 'sync', 'webhooks']`). */
   features?: string[]
 }
 
@@ -143,6 +151,7 @@ export function relayReport(options: {
   ownStatus: {
     version: string | null
     rtt: number | null
+    web?: boolean
     connection?: RelayConnection
     features?: string[]
   } | null
@@ -161,6 +170,7 @@ export function relayReport(options: {
           pinned: own.pin !== null,
           version: options.ownStatus?.version ?? null,
           rtt: options.ownStatus?.rtt ?? null,
+          web: options.ownStatus?.web ?? false,
           keyEnd: options.keyEnd,
           ...(options.ownStatus?.connection ? { connection: options.ownStatus.connection } : {}),
           ...(options.ownStatus?.features ? { features: options.ownStatus.features } : {}),

@@ -68,12 +68,12 @@
   },
   "figures": {
     "label": "Figures",
+    "shared": "{{accounts}} are used through the same agent, so their usage can’t be told apart. These figures are for all of them.",
     "cost": "Est. cost",
     "unpriced": "{{tokens}} tokens of models without a price are not counted",
     "none": "No usage",
     "tokens": "Tokens",
     "cache": "From cache",
-    "mix": "Token mix",
     "since": "Since {{date}}",
     "noneYesterday": "None by this time yesterday",
     "noneBefore_one": "None the day before",
@@ -104,17 +104,17 @@
     },
     "unpricedShort": "{{tokens}} not priced",
     "noPrice": "No model used had a price",
-    "saved": "<ok>{{cost}} saved</ok> at API prices",
+    "saved": "{{cost}} saved",
     "savedNone": "Nothing saved at API prices",
     "cacheNone": "Nothing was read from the cache",
     "cacheParts": "<b>{{read}}</b> read · <b>{{written}}</b> written",
-    "bars": {
-      "day_one": "{{count}} day",
-      "day_other": "{{count}} days",
-      "week_one": "{{count}} week",
-      "week_other": "{{count}} weeks",
-      "month_one": "{{count}} month",
-      "month_other": "{{count}} months"
+    "savedAt": "At API prices",
+    "parts": {
+      "cacheRead": "Read",
+      "cacheWrite": "Write",
+      "input": "Input",
+      "output": "Output",
+      "reasoning": "Reasoning"
     }
   },
   "cache": {
@@ -249,7 +249,11 @@
     "todayTokens": "today’s tokens",
     "last30": "Last 30d <b>{{tokens}}</b>",
     "last30Cost": "Last 30d <b>{{tokens}}</b> · est. <b>{{cost}}</b>",
-    "noRecentUsage": "No usage in last 30 days"
+    "noRecentUsage": "No usage in last 30 days",
+    "day_one": "<b>{{requests}}</b> request",
+    "day_other": "<b>{{requests}}</b> requests",
+    "dayCost_one": "<b>{{requests}}</b> request · est. <b>{{cost}}</b>",
+    "dayCost_other": "<b>{{requests}}</b> requests · est. <b>{{cost}}</b>"
   },
   "quota": {
     "title": "Plan quota",
@@ -257,7 +261,7 @@
     "readingTime": "Reading…",
     "allModels": "All models",
     "thisMonth": "Month",
-    "hoverHint": "Hover a row to see how much of the window has passed",
+    "tickHint": "The line on a bar shows how much of the window has passed",
     "viewAccountUsage": "View account usage",
     "usingCredits": "Using credits",
     "usingExtraUsage": "Using extra usage",
@@ -281,7 +285,11 @@
       "outShort_other": "<b>{{count}}</b> running out early",
       "nextReset": "Resets in <b>{{time}}</b>",
       "ok": "All good",
-      "tightest": "Tightest window <b>{{percent}}%</b>"
+      "tightest": "Tightest window <b>{{percent}}%</b>",
+      "outIn": "Runs out in {{time}}",
+      "more": "More",
+      "moreWindows_one": "{{count}} more window",
+      "moreWindows_other": "{{count}} more windows"
     },
     "sort": {
       "label": "Sort",
@@ -298,9 +306,21 @@
       "windowLeft": "Window left",
       "atPace": "At this pace",
       "runsOutAt": "Runs out ~{{time}}",
-      "projectedAtReset": "~{{percent}}% at reset",
+      "projectedUsedAtReset": "~{{percent}}% used at reset",
+      "projectedLeftAtReset": "~{{percent}}% left at reset",
       "status": "Status",
       "resets": "Resets"
+    },
+    "failure": {
+      "networkHost": "Network or proxy error reaching {{host}}",
+      "network": "Network or proxy error",
+      "proxyHint": "Set a per-agent proxy in <link>Settings › Agents</link>",
+      "verifyAccount": "Account verification required",
+      "verifyAction": "Verify account",
+      "learnMore": "Learn more",
+      "auth": "Sign-in expired; sign in again",
+      "openAgentSettings": "Open Settings › Agents",
+      "detail": "Couldn’t read plan usage: {{detail}}"
     },
     "empty": {
       "title": "No subscription agents signed in yet",
@@ -426,6 +446,29 @@
     "clearAgent": "Clear agent filter",
     "clearAll": "Clear filters"
   },
+  "window": {
+    "label": "Plan window",
+    "names": {
+      "five_hour": "5h window",
+      "daily": "Daily window",
+      "seven_day": "Weekly window",
+      "monthly": "Monthly window",
+      "annual": "Annual window",
+      "minutes": "{{count}}m window",
+      "hours": "{{count}}h window",
+      "days": "{{count}}d window",
+      "other": "{{window}} window"
+    },
+    "span": "{{from}} – {{to}} (reset)",
+    "spanEstimated": "About {{from}} – {{to}} (reset); the start is not reported, so it is worked out from the calendar",
+    "counted_one": "Usage is stored in 15-minute steps: counted from {{time}}, so up to {{count}} minute before the window may be included",
+    "counted_other": "Usage is stored in 15-minute steps: counted from {{time}}, so up to {{count}} minutes before the window may be included",
+    "wholeAccount": "Counts every model used, not only {{pool}}",
+    "read": "Quota read {{ago}}",
+    "notStarted": "{{window}}: the next one has not started. Showing {{range}} until it does.",
+    "over": "{{window}}: reset {{time}}, and the next one has not been read yet. Showing {{range}} until it is.",
+    "open": "View usage in this window"
+  },
   "export": {
     "button": "Export",
     "csv": "Export CSV (details)",
@@ -453,6 +496,8 @@
     "title": "No usage yet",
     "description": "Kettu counts the tokens of every turn it runs from now on. To include what the agents used before, and in a terminal, count from their logs on this computer.",
     "fromComputer": "Count usage on this computer",
+    "fromComputer_web": "Count usage on {{host}}",
+    "openSettings": "Open Settings",
     "waiting": "Kettu counts the tokens of every turn it runs from now on."
   },
   "error": {
@@ -503,8 +548,8 @@
     "fromComputer": {
       "name": "Usage on this computer",
       "name_web": "Usage on {{host}}",
-      "description": "Also count Claude Code, Codex, opencode, Pi, Google Antigravity, Grok, and ZCode logs from outside Kettu. Token counts, models and times only, never content.",
-      "description_web": "Also count Claude Code, Codex, opencode, Pi, Google Antigravity, Grok, and ZCode logs on {{host}} from outside Kettu. Token counts, models and times only, never content.",
+      "description": "Also count local CLI logs from outside Kettu (Claude Code, Codex, opencode, Pi, Oh My Pi, Google Antigravity, Gemini CLI, GitHub Copilot, CodeBuddy, DeepSeek, Kimi Code, MiniMax, Grok, Qoder, Qoder CN, ZCode, Cline, Qwen Code, Kilo Code, goose, Hermes Agent, Mistral Vibe, and Devin), including auto-discovered profile folders. Token counts, models and times only, never content.",
+      "description_web": "Also count local CLI logs on {{host}} from outside Kettu (Claude Code, Codex, opencode, Pi, Oh My Pi, Google Antigravity, Gemini CLI, GitHub Copilot, CodeBuddy, DeepSeek, Kimi Code, MiniMax, Grok, Qoder, Qoder CN, ZCode, Cline, Qwen Code, Kilo Code, goose, Hermes Agent, Mistral Vibe, and Devin), including auto-discovered profile folders. Token counts, models and times only, never content.",
       "keywords": "logs history import tokens statistics"
     },
     "logToggle": "Scan local logs for {{agent}}",
@@ -539,10 +584,11 @@
     "indicators": {
       "name": "Composer usage indicators",
       "description": "Choose which live indicators appear on the session composer bar.",
-      "keywords": "usage indicators composer bar context window model quota reset time status bar",
+      "keywords": "usage indicators composer bar context window model quota reset time cache hit rate status bar",
       "context": "Context window",
       "quota": "Model quota",
-      "reset": "Quota reset"
+      "reset": "Quota reset",
+      "cacheHit": "Cache hit rate"
     },
     "tokenUnit": {
       "name": "Token unit",

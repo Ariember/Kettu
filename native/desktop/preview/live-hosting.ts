@@ -1,25 +1,29 @@
 // Inbound access starts only on explicit confirmation. Direct and relay connections
 // use the same encrypted sessions, device store, approval flow and restricted agent port.
-import { randomInt } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import { chmod, lstat, mkdir, stat } from 'node:fs/promises'
-import { hostname } from 'node:os'
+import { hostname, networkInterfaces } from 'node:os'
 import { basename, isAbsolute, join } from 'node:path'
 import process from 'node:process'
 import { isDeepStrictEqual } from 'node:util'
 import { MessageChannel, type MessagePort } from 'node:worker_threads'
-import type { DirectStatus } from '@shared/host-control'
+import type { DirectStatus, DirectUnavailable } from '@shared/host-control'
 import { redactLogText, writeLog, type LogLevel } from '@shared/log/process-log'
 import type { Platform } from '@shared/platform'
+import type { AdminStorage } from '../../../src/host-services/host-admin'
 import type { PortChannel } from '@shared/port-channel'
 import { addressText, isPort, MIN_OWN_PORT } from '@shared/remote/address'
 import {
   DEVICE_ID,
   normalizeDeviceName,
+  otherAccount,
   parsePortDevice,
   type PairedDevice,
   type PortDevice,
 } from '@shared/remote/device'
+import type { DirectListen, ListenChoice } from '@shared/remote/listen'
 import { importKeyPair } from '@shared/remote/noise'
+import type { DeviceSessionReport, SessionPath } from '@shared/remote/sessions'
 import { HostingData, type WireHostingData } from './live-hosting-data'
 import { HostingWeb } from './live-hosting-web'
 import type { DiscoveryRequestEvent } from '@shared/remote/discovery'
@@ -31,6 +35,8 @@ import {
 } from '@shared/remote/pairing'
 import { browserLinks } from '@shared/remote/pair-links'
 import type { DirectAddress } from '@shared/remote/protocol'
+import { PUSH_URL } from '@shared/remote/push'
+import type { RemoteStatus } from '@shared/remote/status'
 import {
   DEFAULT_SETTINGS,
   type DirectSettings,
@@ -43,6 +49,12 @@ import type { LogFn } from '../../../src/agent-host/storage'
 import { privateFolder } from '../../../src/daemon/key'
 import { readJsonFile } from '../../../src/host-services/json-file'
 import {
+  addOwnRelay,
+  removeOwnRelay,
+  updateOwnRelay,
+  useOwnRelay,
+} from '../../../src/host-services/own-relay'
+import {
   deleteAccessKeyFor,
   loadAccessKeys,
   saveAccessKeys,
@@ -52,18 +64,34 @@ import {
   type IdentityCipher,
   type RemoteIdentity,
 } from '../../../src/host-services/remote-identity'
+import {
+  mergeSettings,
+  withAddedOwnRelay,
+  withRelayMode,
+  withRelayOrder,
+  withUpdatedOwnRelay,
+  withoutOwnRelay,
+} from '../../../src/host-services/settings-schema'
 import { nodeSystemNameForRun } from '../../../src/host-services/system-name'
 import { ActivityLog } from '../../../src/remote-host/activity'
+import { listenChoices, type Interfaces } from '../../../src/remote-host/addresses'
 import { DeviceStore } from '../../../src/remote-host/devices'
 import { DirectListener, type DirectListenerOptions } from '../../../src/remote-host/direct'
 import { DiscoveryRequests } from '../../../src/remote-host/discovery'
-import type { checkRelayHere } from '../../../src/remote-host/relay-net'
+import { DeviceNotifications } from '../../../src/remote-host/notifications'
+import { checkRelayHere } from '../../../src/remote-host/relay-net'
 import { installNodeRemoteRuntime } from '../../../src/remote-host/node-channel'
 import { PairingCodes } from '../../../src/remote-host/pairing'
 import { RemoteServer } from '../../../src/remote-host/server'
 import { clearUploads } from '../../../src/remote-host/uploads'
+import { webPushStoreKey } from '../../../src/remote-host/web-push'
 import { liveIdentityCipher } from './live-identity-cipher'
 import type { AccountService } from './live-account'
+import { HostingAdminBridge } from './live-hosting-admin'
+import {
+  parseHostingPresenceRequest,
+  type HostingNotificationFeed,
+} from './live-hosting-notifications'
 import {
   HostingRelays,
   idleRelay,
@@ -183,7 +211,7 @@ function createServerLog(writer: HostingLogWriter): LogFn {
 }
 
 export type WireHostingState = 'off' | 'listening' | 'failed'
-export type WireHostingFailureReason = 'port_in_use' | 'not_permitted' | 'other'
+export type WireHostingFailureReason = 'port_in_use' | 'not_permitted' | 'address_missing' | 'other'
 export type WireHostingPairingState = 'waiting' | 'confirm' | 'added' | 'void'
 
 export interface WireHostingDevice {
@@ -191,10 +219,28 @@ export interface WireHostingDevice {
   name: string
   platform: string
   online: boolean
+  otherAccount?: boolean
   kind?: string
   model?: string
   lastConnectedAt?: number
   addedAt?: number
+}
+
+interface StoredOffDevice {
+  device: WireHostingDevice
+  account: string | null
+}
+
+export interface WireHostingSession {
+  device: string
+  via: DeviceSessionReport['via']
+  relay?: string
+  address?: string
+  rtt: number | null
+  since: number
+  bytesIn: number
+  bytesOut: number
+  standby?: SessionPath
 }
 
 export interface WireHostingPairing {
@@ -223,6 +269,7 @@ export interface WireHostingSnapshot {
   webAvailable: boolean
   webEnabled: boolean
   webError: boolean
+  webPushReady: boolean
   allowUserForwards: boolean
   allowLanForwards: boolean
   inboxConfirm: boolean
@@ -248,6 +295,10 @@ export interface WireHostingSnapshot {
   plainTextKey: boolean
   addresses: string[]
   ownAddresses?: string[]
+  listen?: DirectListen
+  listenOn?: string[]
+  unavailable?: DirectUnavailable[]
+  sessions?: WireHostingSession[]
   devices: WireHostingDevice[]
   pairing: WireHostingPairing | null
 }
@@ -277,10 +328,27 @@ export interface HostingNativeBridge {
   attach(router: RemoteServer['dataLaneRouter']): () => void
 }
 
+export interface HostingPluginRemoteBridge {
+  attach(
+    router: RemoteServer['dataLaneRouter'],
+    context?: import('./live-plugin-remote').PluginRemoteHostingContext,
+  ): () => void
+  closeAllTunnels?(reason?: string): number
+}
+
 /** Optional runtime native bridge (`native`) and dependency overrides for isolated unit tests. */
 export interface HostingServiceOptions extends HostingRelayOptions {
   webRoot?: string
+  notificationFeed?: HostingNotificationFeed
+  pushUrl?: string
+  pushFetch?: typeof fetch
+  pushMergeMs?: number
+  allowWebRemoteAdmin?: boolean
+  remotePair?: boolean
+  storage?: AdminStorage | null
+  onOwnRelaysChanged?: () => void
   syncRelay?: Pick<import('./live-sync-relay').LiveSyncRelay, 'attach'>
+  pluginRemote?: HostingPluginRemoteBridge | undefined
   probeListeningPorts?: import('../../../src/remote-host/user-forwards').ProbeListeningPortsFn
   shortCodes?: () => Pick<AccountService, 'issuePairingCode' | 'revokePairingCode'>
   settings?: HostingSettings
@@ -291,6 +359,7 @@ export interface HostingServiceOptions extends HostingRelayOptions {
   createListener?: (options: DirectListenerOptions) => HostingDirectListener
   writeLog?: HostingLogWriter
   pickPort?: () => number
+  interfaces?: () => Interfaces
   hostName?: () => string
   platform?: Platform
   systemName?: () => Promise<string>
@@ -306,10 +375,11 @@ type SnapshotBody = Omit<WireHostingSnapshot, 'revision'>
 type ParsedRequest =
   | { action: 'status' }
   | { action: 'configure'; edit: HostingEdit; revision?: number }
-  | { action: 'retryRelay' | 'measure' | 'refreshPorts' }
+  | { action: 'retryRelay' | 'measure' | 'refreshPorts' | 'listenChoices' }
   | { action: 'discovery'; requestId: number; accept: boolean }
   | { action: 'answerInbox'; requestId: number; accept: boolean }
   | { action: 'disconnectForwards'; revision: number }
+  | { action: 'disconnectDevice'; deviceId: string; revision: number }
   | { action: 'start'; port?: number }
   | { action: 'stop' }
   | { action: 'invite' }
@@ -322,12 +392,19 @@ type ParsedRequest =
   | { action: 'directWeb'; enabled: boolean; revision: number }
   | { action: 'copy' | 'display'; codeId: number; browserIndex?: number; linkRevision?: number }
   | { action: 'shortCode'; codeId: number }
+  | { action: 'presence'; present: boolean }
 
 interface ActiveHosting {
   readonly generation: number
+  readonly hostId: string
   readonly server: RemoteServer
   data: HostingData | null
+  notifications: DeviceNotifications | null
+  detachNotifications: (() => void) | null
+  admin: HostingAdminBridge | null
+  readonly remotePairCodes: Map<number, (pairing: PairingState) => void>
   detachSync?: () => void
+  detachPluginRemote: (() => void) | null
   readonly relays: HostingRelays
   readonly discovery: DiscoveryRequests
   readonly pairing: PairingCodes
@@ -413,12 +490,23 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'measure':
     case 'retryRelay':
     case 'refreshPorts':
+    case 'listenChoices':
       checkAllowedKeys(data, STATUS_KEYS)
       return { action: data.action }
     case 'disconnectForwards':
       checkAllowedKeys(data, DISCONNECT_KEYS)
       if (data.confirmed !== true) throw new PreviewError('invalid_request')
       return { action: data.action, revision: requirePositiveInt(data.revision) }
+    case 'disconnectDevice':
+      checkAllowedKeys(data, REVOKE_KEYS)
+      if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'disconnectDevice',
+        deviceId: parseDeviceIdParam(data.deviceId),
+        revision: requirePositiveInt(data.revision),
+      }
     case 'answerInbox':
     case 'discovery':
       checkAllowedKeys(data, DISCOVERY_KEYS)
@@ -431,6 +519,8 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'status':
       checkAllowedKeys(data, STATUS_KEYS)
       return { action: 'status' }
+    case 'presence':
+      return { action: 'presence', present: parseHostingPresenceRequest(data) }
     case 'start':
       checkAllowedKeys(data, START_KEYS)
       if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
@@ -695,7 +785,7 @@ async function verifyDeviceRemovalPersisted(
 async function peekStoredDevices(
   profile: string,
   writer: HostingLogWriter,
-): Promise<WireHostingDevice[]> {
+): Promise<StoredOffDevice[]> {
   const file = join(profile, ...DEVICES_FILE)
   const read = await readJsonFile(file)
   if (read.kind !== 'ok' || !isRecord(read.value)) {
@@ -709,17 +799,20 @@ async function peekStoredDevices(
     return []
   }
   const seen = new Set<string>()
-  const out: WireHostingDevice[] = []
+  const out: StoredOffDevice[] = []
   for (const raw of read.value.devices) {
     if (!isRecord(raw) || typeof raw.id !== 'string' || !DEVICE_ID.test(raw.id)) continue
     if (seen.has(raw.id)) continue
     seen.add(raw.id)
     out.push({
-      id: raw.id,
-      name: sanitizeText(raw.name, MAX_LABEL_CHARS) ?? raw.id,
-      platform: sanitizeText(raw.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
-      online: false,
-      ...deviceDetails(raw),
+      device: {
+        id: raw.id,
+        name: sanitizeText(raw.name, MAX_LABEL_CHARS) ?? raw.id,
+        platform: sanitizeText(raw.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
+        online: false,
+        ...deviceDetails(raw),
+      },
+      account: typeof raw.account === 'string' && raw.account.length > 0 ? raw.account : null,
     })
     if (out.length >= MAX_DEVICES_SHOWN) break
   }
@@ -744,13 +837,25 @@ function deviceDetails(raw: {
   }
 }
 
-function projectDevice(device: PairedDevice, onlineIds: ReadonlySet<string>): WireHostingDevice {
+function projectDevice(
+  device: PairedDevice,
+  onlineIds: ReadonlySet<string>,
+  hostAccount: string | null = null,
+): WireHostingDevice {
   return {
     id: device.id,
     name: sanitizeText(device.name, MAX_LABEL_CHARS) ?? device.id,
     platform: sanitizeText(device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
     online: onlineIds.has(device.id),
+    ...(otherAccount(device, hostAccount) ? { otherAccount: true } : {}),
     ...deviceDetails(device),
+  }
+}
+
+function toStoredOffDevice(device: PairedDevice): StoredOffDevice {
+  return {
+    device: projectDevice(device, new Set(), null),
+    account: device.account,
   }
 }
 
@@ -763,6 +868,36 @@ function projectAddresses(addresses: readonly DirectAddress[]): string[] {
     seen.add(formatted)
     out.push(formatted)
     if (out.length >= MAX_ADDRESSES_SHOWN) break
+  }
+  return out
+}
+
+function projectSessionPath(path: SessionPath): SessionPath {
+  const relay = path.relay ? sanitizeText(path.relay, MAX_ADDRESS_CHARS) : null
+  return {
+    via: path.via,
+    ...(relay ? { relay } : {}),
+  }
+}
+
+function projectSessions(reports: readonly DeviceSessionReport[]): WireHostingSession[] {
+  const out: WireHostingSession[] = []
+  for (const report of reports) {
+    if (!DEVICE_ID.test(report.device)) continue
+    const relay = report.relay ? sanitizeText(report.relay, MAX_ADDRESS_CHARS) : null
+    const address = report.address ? sanitizeText(report.address, MAX_ADDRESS_CHARS) : null
+    out.push({
+      device: report.device,
+      via: report.via,
+      ...(relay ? { relay } : {}),
+      ...(address ? { address } : {}),
+      rtt: report.rtt,
+      since: report.since,
+      bytesIn: report.bytesIn,
+      bytesOut: report.bytesOut,
+      ...(report.standby ? { standby: projectSessionPath(report.standby) } : {}),
+    })
+    if (out.length >= MAX_DEVICES_SHOWN) break
   }
   return out
 }
@@ -858,7 +993,7 @@ export class HostingService {
   private unsubscribeCloud?: () => void
   private lastPort: number | null = null
   private plainTextKey = false
-  private offDevices: WireHostingDevice[] = []
+  private offDevices: StoredOffDevice[] = []
   private activePairing: WireHostingPairing | null = null
   private lastAddedDeviceId: string | null = null
   private pendingLink: PendingInviteLink | null = null
@@ -1014,12 +1149,14 @@ export class HostingService {
     const remote = this.remote
     const port = remote.direct.port ?? this.lastPort
     const online = new Set(active?.server.online())
+    const sessions = active ? projectSessions(active.server.sessionReports()) : []
     return {
       enabled: active !== null,
       name: this.computerName,
       named: remote.name !== null,
       directEnabled: remote.direct.enabled,
       ...this.web.snapshot(),
+      webPushReady: active?.notifications !== null && active?.notifications !== undefined,
       allowUserForwards: remote.allowUserForwards,
       allowLanForwards: remote.allowLanForwards,
       inboxConfirm: remote.inbox.requireConfirm,
@@ -1029,7 +1166,9 @@ export class HostingService {
       ...(port !== null ? { configuredPort: port } : {}),
       preventSleep: remote.preventSleep,
       cloud: this.ctx.cloud(),
-      relay: active?.relays.snapshot() ?? idleRelay(remote),
+      relay: active
+        ? { ...active.relays.snapshot(), webhookRelayId: remote.webhookRelayId ?? null }
+        : idleRelay(remote),
       ...(active && this.discovery ? { discovery: { ...this.discovery } } : {}),
       state: direct?.state ?? 'off',
       ...(direct && direct.state !== 'off' ? { port: direct.port } : {}),
@@ -1039,12 +1178,27 @@ export class HostingService {
       ...(remote.direct.addresses.length
         ? { ownAddresses: projectAddresses(remote.direct.addresses) }
         : {}),
-      devices: active
-        ? active.devices
-            .list()
-            .slice(0, MAX_DEVICES_SHOWN)
-            .map((device) => projectDevice(device, online))
-        : this.offDevices.map((device) => ({ ...device, online: false })),
+      ...(remote.direct.listen !== null ? { listen: remote.direct.listen } : {}),
+      ...(direct?.state === 'listening' && direct.on ? { listenOn: [...direct.on] } : {}),
+      ...(direct && direct.state !== 'off' && direct.unavailable?.length
+        ? { unavailable: direct.unavailable }
+        : {}),
+      ...(sessions.length ? { sessions } : {}),
+      devices: (() => {
+        const currentAccount = this.ctx.cloud()
+          ? (active?.relays.accountId ?? this.options.account?.().relayAccountId() ?? null)
+          : null
+        return active
+          ? active.devices
+              .list()
+              .slice(0, MAX_DEVICES_SHOWN)
+              .map((device) => projectDevice(device, online, currentAccount))
+          : this.offDevices.map(({ device, account }) => ({
+              ...device,
+              online: false,
+              ...(otherAccount({ account }, currentAccount) ? { otherAccount: true } : {}),
+            }))
+      })(),
       pairing: this.activePairing ? { ...this.activePairing } : null,
     }
   }
@@ -1066,6 +1220,8 @@ export class HostingService {
         code: request.code,
       }
     }
+    this.active?.notifications?.discoveryChanged(event)
+    this.active?.admin?.discoveryChanged(event)
     this.emitIfChanged()
   }
 
@@ -1150,6 +1306,14 @@ export class HostingService {
 
   private applyPairingState(generation: number, codeId: number, state: PairingState): void {
     if (this.closed || this.active?.generation !== generation) return
+    const remoteListener = this.active.remotePairCodes.get(codeId)
+    if (remoteListener) {
+      if (state.state === 'added' || state.state === 'void') {
+        this.active.remotePairCodes.delete(codeId)
+      }
+      remoteListener(state)
+      return
+    }
     if (this.activePairing && codeId < this.activePairing.codeId) return
     this.clearShortCode()
     switch (state.state) {
@@ -1293,12 +1457,31 @@ export class HostingService {
     this.attachNativeSync(active, directPort)
   }
 
+  private detachPluginRemoteSync(active: ActiveHosting): void {
+    const detach = active.detachPluginRemote
+    active.detachPluginRemote = null
+    if (!detach) return
+    try {
+      detach()
+    } catch {
+      this.logWriter('warn', 'hosting', 'hosting_server_warn')
+    }
+  }
+
   private async teardownActive(
     current: ActiveHosting,
     reason: 'remote_off' | 'stopping',
   ): Promise<void> {
     this.unbindNativeSync(current)
+    this.detachPluginRemoteSync(current)
     this.discovery = undefined
+    current.detachNotifications?.()
+    current.detachNotifications = null
+    current.notifications?.stop()
+    current.notifications = null
+    current.admin?.closeAllPairing()
+    current.admin = null
+    current.remotePairCodes.clear()
     current.detachSync?.()
     current.data?.close()
     const stopping = current.relays.stop()
@@ -1320,8 +1503,45 @@ export class HostingService {
       this.offDevices = current.devices
         .list()
         .slice(0, MAX_DEVICES_SHOWN)
-        .map((device) => projectDevice(device, new Set()))
+        .map((device) => toStoredOffDevice(device))
       await stopping
+    }
+  }
+
+  private async loadWebPreference(): Promise<void> {
+    const settingWeb = this.options.settings ? this.remote.direct.web === true : undefined
+    const { migrateToSettings } = await this.web.load(checkProfilePath, settingWeb)
+    if (migrateToSettings && this.options.settings && !this.closed) {
+      try {
+        await this.saveEdit({ field: 'directWeb', value: true })
+      } catch {
+        // Keep legacy gpui-web.json opt-in active even if settings persistence is temporarily unavailable.
+      }
+    }
+  }
+
+  private async applyDirectWeb(enabled: boolean): Promise<void> {
+    if (enabled && (!this.options.webRoot || !this.remote.direct.enabled)) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (!this.active) await this.loadWebPreference()
+    const previous = this.web.snapshot().webEnabled
+    await prepareHostingFolder(this.ctx.profile)
+    if (this.options.webRoot) {
+      await this.web.set(enabled, checkProfilePath)
+    }
+    if (this.options.settings) {
+      try {
+        await this.saveEdit({ field: 'directWeb', value: enabled })
+      } catch (error) {
+        if (this.options.webRoot) await this.web.set(previous, checkProfilePath).catch(() => {})
+        throw error
+      }
+    }
+    if (this.active) {
+      await this.active.listener.apply({ ...this.remote.direct, port: this.active.port })
+      this.active.pairing.stop()
+      this.active.admin?.settingsChanged(this.options.settings?.snapshot() ?? DEFAULT_SETTINGS)
     }
   }
 
@@ -1330,7 +1550,7 @@ export class HostingService {
       const profile = validateProfileRoot(this.ctx.profile)
       await checkHostingPaths(profile)
       this.plainTextKey = await peekPlainTextKey(profile)
-      await this.web.load(checkProfilePath)
+      await this.loadWebPreference()
       this.offDevices = await peekStoredDevices(profile, this.logWriter)
     }
     return this.commitSnapshot(this.buildBody(), true)!
@@ -1458,6 +1678,11 @@ export class HostingService {
   }
 
   private async handleConfigure(edit: HostingEdit): Promise<WireHostingSnapshot> {
+    if (edit.field === 'directWeb') {
+      await checkHostingPaths(this.ctx.profile)
+      await this.applyDirectWeb(edit.value)
+      return this.commitSnapshot(this.buildBody(), true)!
+    }
     const current = this.active
     if (edit.field === 'addRelay' || edit.field === 'updateRelay')
       await prepareHostingFolder(this.ctx.profile)
@@ -1476,6 +1701,7 @@ export class HostingService {
           [
             'pool',
             'direct',
+            'listen',
             'move',
             'relayMode',
             'addRelay',
@@ -1485,7 +1711,7 @@ export class HostingService {
         ) {
           current.pairing.stop()
         }
-        if (edit.field === 'direct' || addressesChanged) {
+        if (edit.field === 'direct' || addressesChanged || edit.field === 'listen') {
           if (!this.remote.direct.enabled) this.unbindNativeSync(current)
           await current.listener.apply({ ...this.remote.direct, port: current.port })
           this.syncNativeAttachment(current)
@@ -1502,12 +1728,33 @@ export class HostingService {
           current.data?.changed(edit.field)
         } else if (
           !addressesChanged &&
+          edit.field !== 'listen' &&
           edit.field !== 'preventSleep' &&
           edit.field !== 'direct' &&
-          edit.field !== 'port'
+          edit.field !== 'port' &&
+          edit.field !== 'webhookRelayId'
         ) {
           await current.relays.apply(this.remote)
         }
+        if (
+          [
+            'pool',
+            'move',
+            'relayMode',
+            'addRelay',
+            'updateRelay',
+            'removeRelay',
+            'webhookRelayId',
+          ].includes(edit.field)
+        ) {
+          this.options.onOwnRelaysChanged?.()
+        }
+        current.admin?.settingsChanged(this.options.settings?.snapshot() ?? DEFAULT_SETTINGS)
+        current.admin?.remoteChanged(this.buildRemoteStatus(current))
+      } else if (
+        ['pool', 'addRelay', 'updateRelay', 'removeRelay', 'webhookRelayId'].includes(edit.field)
+      ) {
+        this.options.onOwnRelaysChanged?.()
       }
     } finally {
       if (edit.field === 'removeRelay') {
@@ -1519,6 +1766,386 @@ export class HostingService {
       }
     }
     return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private buildRemoteStatus(current: ActiveHosting): RemoteStatus {
+    const relay = current.relays.relayReport()
+    return {
+      state: 'on',
+      hostName: current.server.options.host.name,
+      systemName: current.server.options.host.systemName ?? current.server.options.host.name,
+      plainTextKey: this.plainTextKey || current.relays.plainTextKey,
+      account: current.relays.accountId,
+      devices: current.devices.list(),
+      online: current.server.online(),
+      sessions: current.server.sessionReports(),
+      direct: current.listener.status,
+      relay,
+      ownRelayKeyEnd: relay.own?.keyEnd ?? null,
+    }
+  }
+
+  private createAdminBridge(
+    current: ActiveHosting,
+    profile: string,
+    cipher: IdentityCipher,
+  ): HostingAdminBridge {
+    const check = this.options.checkOwnRelay ?? checkRelayHere
+    const settingsStore = this.options.settings
+    const probe = async (opts: Parameters<typeof checkRelayHere>[0]) => {
+      const checked = await check(opts)
+      if (checked.ok && checked.features) {
+        this.options.onOwnRelayFeatures?.(checked.url, checked.pin, checked.features)
+      }
+      return checked
+    }
+    const notifyRelays = async (): Promise<void> => {
+      this.options.onOwnRelaysChanged?.()
+      if (!this.closed && this.active === current) {
+        current.pairing.stop()
+        await current.relays.apply(this.remote)
+        current.admin?.settingsChanged(settingsStore?.snapshot() ?? DEFAULT_SETTINGS)
+        current.admin?.remoteChanged(this.buildRemoteStatus(current))
+        this.emitIfChanged()
+      }
+    }
+    const loadKeys = async (): Promise<Record<string, string>> => {
+      await checkRelayFiles(profile)
+      return loadAccessKeys(profile, cipher, { encryptedOnly: true })
+    }
+    const saveKeyFor = async (id: string, key: string): Promise<void> => {
+      if (!(await cipher.available()) || cipher.plainText()) {
+        throw new PreviewError('operation_restricted')
+      }
+      await prepareHostingFolder(profile)
+      const before = await loadKeys()
+      await saveAccessKeys(profile, cipher, { ...before, [id]: key }, { encryptedOnly: true })
+    }
+    const deleteKeyFor = async (id: string): Promise<void> => {
+      await checkRelayFiles(profile)
+      await deleteAccessKeyFor(profile, cipher, id)
+    }
+    const ownRelayDeps = () => {
+      let cachedKeys: Record<string, string> = {}
+      return {
+        keys: () => cachedKeys,
+        loadKeys: async () => {
+          cachedKeys = await loadKeys()
+          return cachedKeys
+        },
+        keyOf: (id: string) => cachedKeys[id] ?? null,
+        saveKeyFor: async (id: string, key: string) => {
+          await saveKeyFor(id, key)
+          cachedKeys[id] = key
+        },
+        deleteKeyFor: async (id: string) => {
+          await deleteKeyFor(id)
+          delete cachedKeys[id]
+        },
+        list: () => this.remote.ownRelays,
+        add: (entry: Parameters<typeof withAddedOwnRelay>[1]) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          return withAddedOwnRelay(settingsStore.snapshot(), entry).added
+        },
+        update: (patch: Parameters<typeof withUpdatedOwnRelay>[1]) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          return withUpdatedOwnRelay(settingsStore.snapshot(), patch).updated
+        },
+        remove: (id: string) => {
+          if (!settingsStore) return null
+          return settingsStore.snapshot().remote.ownRelays.find((entry) => entry.id === id) ?? null
+        },
+        flush: async () => {},
+        changed: () => {
+          void notifyRelays()
+        },
+        check: probe,
+      }
+    }
+    return new HostingAdminBridge({
+      dataPath: profile,
+      settings: () => settingsStore?.snapshot() ?? DEFAULT_SETTINGS,
+      updateSettings: async (patch) => {
+        if (!settingsStore) throw new PreviewError('operation_restricted')
+        let saved = settingsStore.snapshot()
+        await settingsStore.mutate((latest) => {
+          saved = mergeSettings(latest, patch)
+          return saved
+        })
+        if (!this.closed && this.active === current) {
+          if (patch.remote?.name !== undefined) {
+            current.server.setHostName(this.computerName)
+          }
+          if (
+            patch.remote?.discoverable !== undefined ||
+            patch.remote?.relay !== undefined ||
+            patch.remote?.officialRelay !== undefined ||
+            patch.remote?.communityRelay !== undefined ||
+            patch.remote?.ownRelayEnabled !== undefined ||
+            patch.remote?.relayRegions !== undefined ||
+            patch.remote?.relayOrder !== undefined ||
+            patch.remote?.relayMode !== undefined
+          ) {
+            await current.relays.apply(this.remote)
+          }
+          if (
+            patch.remote?.allowUserForwards !== undefined ||
+            patch.remote?.allowLanForwards !== undefined ||
+            patch.remote?.inbox !== undefined
+          ) {
+            current.data?.changed('inboxConfirm')
+          }
+          current.admin?.remoteChanged(this.buildRemoteStatus(current))
+          this.emitIfChanged()
+        }
+        return saved
+      },
+      remote: {
+        status: () => this.buildRemoteStatus(current),
+        device: (id) => current.devices.get(id) ?? undefined,
+        pair: (onChange) => {
+          const codeId = ++this.nextCodeId
+          current.remotePairCodes.set(codeId, onChange)
+          current.pairing.open(codeId)
+          return codeId
+        },
+        closePairing: (codeId) => {
+          current.remotePairCodes.delete(codeId)
+          current.pairing.close(codeId)
+        },
+        answerPairing: (codeId, add, name) => {
+          current.pairing.answer(codeId, { add, name })
+        },
+        pendingDiscovery: () => current.discovery.pending(),
+        answerDiscovery: async (requestId, add, name) => {
+          const ok = current.discovery.answer(requestId, add, name)
+          if (ok) this.emitIfChanged()
+          return ok
+        },
+        renameDevice: async (id, name) => {
+          const renamed = await current.server.renameDevice(id, name, 'device')
+          if (renamed) this.emitIfChanged()
+          return renamed !== null
+        },
+        removeDevice: async (id) => {
+          const ok = await current.server.removeDevice(id, 'owner')
+          if (ok) {
+            current.data?.revoke(id)
+            this.emitIfChanged()
+          }
+          return ok
+        },
+        activity: (id) => current.activity.list(id),
+        retryDirect: async () => {
+          await current.listener.apply({ ...this.remote.direct, port: current.port })
+        },
+        retryRelay: async () => {
+          await current.relays.apply(this.remote, true)
+        },
+        measureRelays: () => {
+          current.relays.measure()
+        },
+        useOwnRelay: async (input) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          const keys = await loadKeys().catch(() => ({}) as Record<string, string>)
+          const existingByUrl = (url: string) =>
+            settingsStore.snapshot().remote.ownRelays.find((entry) => entry.url === url)
+          const currentKey = (): string | null => {
+            const list = settingsStore.snapshot().remote.ownRelays
+            const normalizedUrl = input.url.trim().replace(/\/+$/, '')
+            const matched = list.find((entry) => entry.url === normalizedUrl)
+            const id =
+              matched?.id ?? list.find((entry) => entry.enabled)?.id ?? list[0]?.id ?? 'default'
+            return keys[id] ?? keys.default ?? null
+          }
+          let appliedOwn: { url: string; pin: string | null } | null = null
+          let savedKey: string | null = null
+          const result = await useOwnRelay(input, {
+            key: currentKey,
+            saveKey: async (key) => {
+              savedKey = key
+            },
+            current: () => settingsStore.snapshot().remote.ownRelay,
+            apply: (own) => {
+              appliedOwn = own
+            },
+            changed: () => {},
+            check: probe,
+          })
+          if (result.ok && appliedOwn) {
+            const own = appliedOwn as { url: string; pin: string | null }
+            const existing = existingByUrl(own.url)
+            const targetId =
+              existing?.id ??
+              withAddedOwnRelay(settingsStore.snapshot(), {
+                url: own.url,
+                pin: own.pin,
+                name: null,
+                enabled: true,
+              }).added.id
+            const effectiveKey = savedKey ?? currentKey()
+            const previousKey = keys[targetId] ?? null
+            const wroteKey = effectiveKey !== null && effectiveKey !== previousKey
+            if (wroteKey) {
+              await saveKeyFor(targetId, effectiveKey)
+            }
+            try {
+              await settingsStore.mutate((latest) => {
+                const match = latest.remote.ownRelays.find((entry) => entry.url === own.url)
+                if (match) {
+                  return withUpdatedOwnRelay(latest, {
+                    id: match.id,
+                    url: own.url,
+                    pin: own.pin,
+                    enabled: true,
+                  }).settings
+                }
+                return withAddedOwnRelay(latest, {
+                  id: targetId,
+                  url: own.url,
+                  pin: own.pin,
+                  name: null,
+                  enabled: true,
+                }).settings
+              })
+            } catch (error) {
+              if (wroteKey) {
+                if (previousKey !== null) await saveKeyFor(targetId, previousKey).catch(() => {})
+                else await deleteKeyFor(targetId).catch(() => {})
+              }
+              throw error
+            }
+            await notifyRelays()
+          }
+          return result
+        },
+        addOwnRelay: async (input) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          const deps = ownRelayDeps()
+          await deps.loadKeys().catch(() => {})
+          let addedEntry: (Parameters<typeof withAddedOwnRelay>[1] & { id: string }) | null = null
+          const result = await addOwnRelay(input, {
+            ...deps,
+            add: (entry) => {
+              const { added } = withAddedOwnRelay(settingsStore.snapshot(), entry)
+              addedEntry = { ...entry, id: added.id }
+              return added
+            },
+            changed: () => {},
+          })
+          if (result.ok && addedEntry) {
+            const entryToPersist = addedEntry as Parameters<typeof withAddedOwnRelay>[1] & {
+              id: string
+            }
+            try {
+              await settingsStore.mutate(
+                (latest) => withAddedOwnRelay(latest, entryToPersist).settings,
+              )
+            } catch (error) {
+              await deleteKeyFor(entryToPersist.id).catch(() => {})
+              throw error
+            }
+            await notifyRelays()
+          }
+          return result
+        },
+        updateOwnRelay: async (input) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          const deps = ownRelayDeps()
+          await deps.loadKeys().catch(() => {})
+          const previousKey = deps.keyOf(input.id)
+          let keyMutated = false
+          let updatedPatch: Parameters<typeof withUpdatedOwnRelay>[1] | null = null
+          const result = await updateOwnRelay(input, {
+            ...deps,
+            saveKeyFor: async (id, key) => {
+              await deps.saveKeyFor(id, key)
+              keyMutated = true
+            },
+            update: (patch) => {
+              updatedPatch = patch
+              return withUpdatedOwnRelay(settingsStore.snapshot(), patch).updated
+            },
+            changed: () => {},
+          })
+          if (result.ok && updatedPatch) {
+            const patchToPersist = updatedPatch
+            try {
+              await settingsStore.mutate(
+                (latest) => withUpdatedOwnRelay(latest, patchToPersist).settings,
+              )
+            } catch (error) {
+              if (keyMutated) {
+                if (previousKey !== null) await saveKeyFor(input.id, previousKey).catch(() => {})
+                else await deleteKeyFor(input.id).catch(() => {})
+              }
+              throw error
+            }
+            await notifyRelays()
+          }
+          return result
+        },
+        removeOwnRelay: async (id) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          const deps = ownRelayDeps()
+          await deps.loadKeys().catch(() => {})
+          const previousKey = deps.keyOf(id)
+          const removed = await removeOwnRelay(id, {
+            ...deps,
+            changed: () => {},
+          })
+          if (removed) {
+            try {
+              await settingsStore.mutate((latest) => withoutOwnRelay(latest, id).settings)
+            } catch (error) {
+              if (previousKey !== null) await saveKeyFor(id, previousKey).catch(() => {})
+              throw error
+            }
+            await notifyRelays()
+          }
+        },
+        reorderRelays: async (order) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          await settingsStore.mutate((latest) => withRelayOrder(latest, order))
+          await notifyRelays()
+        },
+        setRelayMode: async (mode) => {
+          if (!settingsStore) throw new PreviewError('operation_restricted')
+          await settingsStore.mutate((latest) => withRelayMode(latest, mode))
+          await notifyRelays()
+        },
+      },
+      info: () => ({
+        name: 'Kettu',
+        version: current.server.options.host.version,
+        system:
+          current.server.options.host.systemName ||
+          `${current.server.options.host.platform} ${process.arch}`,
+        userDataPath: profile,
+        isPackaged: true,
+        sharing: false,
+        updates: false,
+        thumbnails: false,
+        remoteSwitch: true,
+        remotePair: this.options.remotePair === true,
+        webRemoteAdmin: this.options.allowWebRemoteAdmin === true && this.remote.webRemoteAdmin,
+        remoteReset: true,
+        ownRelay: true,
+        dualRelay: true,
+        multiRelay: true,
+        relayMeasure: true,
+        storage: Boolean(this.options.storage),
+      }),
+      remoteAlwaysOn: false,
+      remotePair: this.options.remotePair === true,
+      allowWebRemoteAdmin: this.options.allowWebRemoteAdmin === true,
+      storage: this.options.storage ?? null,
+      send: (event, deviceId, except) => {
+        if (!this.closed && this.active === current) {
+          current.server.adminEvent(event, deviceId, except)
+        }
+      },
+    })
   }
 
   private async handleStart(requestedPort?: number): Promise<WireHostingSnapshot> {
@@ -1599,12 +2226,14 @@ export class HostingService {
     if (aborted()) throw new PreviewError('operation_restricted')
 
     let staticKey: Awaited<ReturnType<typeof importKeyPair>>
+    let hostId: string
     let devices: DeviceStore
     let activity: ActivityLog
     let systemName: string
     const uploads = join(profile, ...UPLOADS_DIR)
     try {
       staticKey = await importKeyPair(Buffer.from(identity.privateKey, 'base64'))
+      hostId = createHash('sha256').update(staticKey.publicKey).digest('hex').slice(0, 32)
       const [loadedDevices, loadedActivity, resolvedSystemName] = await Promise.all([
         DeviceStore.load(profile, this.storageLog, this.now),
         ActivityLog.load(profile, this.storageLog, this.now),
@@ -1656,12 +2285,14 @@ export class HostingService {
       if (!this.suppressEmit) {
         this.syncNativeAttachment(current)
       }
+      current.admin?.remoteChanged(this.buildRemoteStatus(current))
       this.emitIfChanged()
     }
 
     // Sharing still requires its own explicit approval. The remote desktop service
     // checks each lane's actual transport and refuses main and community relays.
     const hostPlatform: Platform = this.options.platform ?? process.platform
+    let activeRef: ActiveHosting | null = null
     const server = new RemoteServer({
       staticKey,
       devices,
@@ -1672,6 +2303,13 @@ export class HostingService {
       clientId: () => relays.clientId,
       relay: () => relays.payload(),
       relayId: () => relays.relayId,
+      notifications: () => activeRef?.notifications ?? null,
+      admin: (deviceId, method, params) =>
+        activeRef?.admin
+          ? activeRef.admin.answer(deviceId, method, params)
+          : Promise.resolve({
+              error: { code: 'unavailable', message: 'Host admin is unavailable' },
+            }),
       host: {
         name: hostName,
         platform: hostPlatform,
@@ -1683,15 +2321,16 @@ export class HostingService {
       reverseHosts: () => false,
       openAgentPort: (device) => this.openAgentPortForDevice(generation, device),
       changed: onChanged,
-      joined: (device) => {
+      joined: (device, via) => {
         // RemoteServer publishes the current device snapshot first. Tie the
         // one-shot notice to that revision, never to an inferred list delta.
-        if (
-          this.closed ||
-          this.active?.generation !== generation ||
-          !this.shownDeviceIds.has(device.id)
+        if (this.closed || this.active?.generation !== generation) return
+        activeRef?.notifications?.deviceJoined(device)
+        activeRef?.admin?.deviceJoined(
+          { id: device.id, name: device.name, platform: device.platform },
+          via,
         )
-          return
+        if (!this.shownDeviceIds.has(device.id)) return
         this.ctx.emit(0, { event: 'deviceJoined', revision: this.revision, deviceId: device.id })
       },
       log: this.serverLog,
@@ -1717,15 +2356,43 @@ export class HostingService {
       changed: onChanged,
       log: this.listenerLog,
     }
-    await this.web.load(checkProfilePath)
+    await this.loadWebPreference()
     if (this.options.webRoot) listenerOptions.web = this.web.listener(listenerOptions)
     const listener = this.options.createListener
       ? this.options.createListener(listenerOptions)
       : new DirectListener(listenerOptions)
 
+    const signing = await relays.ensureSigningKey()
+    const notifications = signing
+      ? new DeviceNotifications({
+          devices,
+          key: signing.key,
+          hostId: signing.id,
+          url: this.options.pushUrl ?? PUSH_URL,
+          hostName: () => server.options.host.name,
+          token: () => relays.relayToken,
+          showing: (deviceId, sessionId) => server.showing(deviceId, sessionId),
+          foreground: (deviceId) => server.foreground(deviceId),
+          focusedSessions: (deviceId) => server.focusedSessions(deviceId),
+          tell: (deviceId, message) => server.withdrawn(deviceId, message),
+          storeKey: webPushStoreKey(Buffer.from(identity.privateKey, 'base64')),
+          log: this.serverLog,
+          ...(this.options.pushFetch ? { fetch: this.options.pushFetch } : {}),
+          ...(this.options.pushMergeMs !== undefined ? { mergeMs: this.options.pushMergeMs } : {}),
+        })
+      : null
+
     const active: ActiveHosting = {
       generation,
+      hostId,
       data: null,
+      notifications,
+      detachNotifications: notifications
+        ? (this.options.notificationFeed?.attach(notifications) ?? null)
+        : null,
+      admin: null,
+      remotePairCodes: new Map(),
+      detachPluginRemote: null,
       server,
       relays,
       discovery,
@@ -1738,6 +2405,8 @@ export class HostingService {
       boundPort: null,
       unbindNative: null,
     }
+    activeRef = active
+    active.admin = this.createAdminBridge(active, profile, cipher)
 
     this.plainTextKey = identity.plainText
     this.lastPort = port
@@ -1764,6 +2433,20 @@ export class HostingService {
           server.dataLaneRouter,
           (deviceId) => !this.closed && this.active === active && !!devices.get(deviceId),
         )
+      }
+      if (this.options.pluginRemote) {
+        active.detachPluginRemote = this.options.pluginRemote.attach(server.dataLaneRouter, {
+          ownHostIdentity: () =>
+            !this.closed && this.active === active
+              ? { hostId: active.hostId, keyPair: staticKey }
+              : null,
+          inboxSnapshot: () =>
+            !this.closed && this.active === active && active.data
+              ? active.data.inboxSnapshot()
+              : null,
+          isDeviceActive: (deviceId) =>
+            !this.closed && this.active === active && !!devices.get(deviceId),
+        })
       }
       await listener.apply({ ...this.remote.direct, port })
       if (this.options.settings && this.remote.direct.port !== port) {
@@ -1795,6 +2478,7 @@ export class HostingService {
     this.lastAddedDeviceId = null
     if (this.active) {
       this.unbindNativeSync(this.active)
+      this.detachPluginRemoteSync(this.active)
       this.suppressEmit = true
       try {
         await this.teardownActive(this.active, 'remote_off')
@@ -1977,7 +2661,7 @@ export class HostingService {
           this.offDevices = devices
             .list()
             .slice(0, MAX_DEVICES_SHOWN)
-            .map((device) => projectDevice(device, new Set()))
+            .map((device) => toStoredOffDevice(device))
         }
         return this.commitSnapshot(this.buildBody(), true)!
       } finally {
@@ -2021,8 +2705,41 @@ export class HostingService {
     this.offDevices = devices
       .list()
       .slice(0, MAX_DEVICES_SHOWN)
-      .map((device) => projectDevice(device, new Set()))
+      .map((device) => toStoredOffDevice(device))
     return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async handleDisconnectDevice(
+    deviceId: string,
+    revision: number,
+  ): Promise<WireHostingSnapshot> {
+    const active = this.active
+    if (!active) throw new PreviewError('session_not_started')
+    if (this.revision === 0 || revision !== this.revision) {
+      throw new PreviewError('conflict')
+    }
+    if (!this.shownDeviceIds.has(deviceId) || !active.devices.get(deviceId)) {
+      throw new PreviewError('not_found')
+    }
+    this.suppressEmit = true
+    try {
+      active.data?.revoke(deviceId)
+      await active.server.disconnectDevice(deviceId)
+    } finally {
+      this.suppressEmit = false
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private handleListenChoices(): { choices: ListenChoice[] } {
+    const raw = listenChoices((this.options.interfaces ?? networkInterfaces)())
+    return {
+      choices: raw.flatMap((choice) => {
+        const name = sanitizeText(choice.name, 256)
+        if (!name || choice.addresses.length === 0) return []
+        return [{ name, addresses: choice.addresses.slice(0, MAX_ADDRESSES_SHOWN) }]
+      }),
+    }
   }
 
   private async deviceActivity(deviceId: string) {
@@ -2104,6 +2821,15 @@ export class HostingService {
     const request = parseRequest(data)
     // Generating a short code is optional and may be cancelled while the request is in flight.
     if (request.action === 'shortCode') return this.issueShortCode(request.codeId)
+    // Window presence updates must never queue behind slow relay probes or host startup.
+    if (request.action === 'presence') {
+      if (this.options.notificationFeed) {
+        this.options.notificationFeed.setPresent(request.present)
+      } else {
+        this.active?.notifications?.setPresent(request.present)
+      }
+      return { ok: true, present: request.present }
+    }
     return this.enqueue(async () => {
       if (this.closed) throw new PreviewError('operation_restricted')
       try {
@@ -2133,16 +2859,35 @@ export class HostingService {
             else {
               if (request.revision !== this.revision) throw new PreviewError('conflict')
               data.disconnectAll()
+              this.options.pluginRemote?.closeAllTunnels?.('User disconnected all forwards')
             }
             return this.commitSnapshot(this.buildBody(), true)!
           }
           case 'discovery':
             return this.answerDiscovery(request.requestId, request.accept)
+          case 'listenChoices':
+            return this.handleListenChoices()
+          case 'disconnectDevice':
+            return await this.handleDisconnectDevice(request.deviceId, request.revision)
           case 'retryRelay':
           case 'measure':
             if (!this.active) throw new PreviewError('session_not_started')
             if (request.action === 'retryRelay') await this.active.relays.apply(this.remote, true)
-            else this.active.relays.measure()
+            else {
+              const hasSessions = this.active.server.sessionReports().length > 0
+              this.active.server.probeSessions()
+              try {
+                this.active.relays.measure()
+              } catch (error) {
+                if (
+                  !hasSessions ||
+                  !(error instanceof PreviewError) ||
+                  error.code !== 'operation_restricted'
+                ) {
+                  throw error
+                }
+              }
+            }
             return this.commitSnapshot(this.buildBody(), true)!
           case 'start': {
             const started = await this.handleStart(request.port)
@@ -2169,13 +2914,12 @@ export class HostingService {
           case 'reset':
             return await this.resetHosting(request.revision)
           case 'directWeb': {
-            if (!this.active || !this.remote.direct.enabled || !this.options.webRoot)
+            if (request.enabled && (!this.options.webRoot || !this.remote.direct.enabled))
               throw new PreviewError('operation_restricted')
             await checkHostingPaths(this.ctx.profile)
             if (this.closed || request.revision !== this.revision)
               throw new PreviewError('conflict')
-            await this.web.set(request.enabled, checkProfilePath)
-            this.active?.pairing.stop()
+            await this.applyDirectWeb(request.enabled)
             return this.commitSnapshot(this.buildBody(), true)!
           }
           case 'display':
@@ -2201,6 +2945,7 @@ export class HostingService {
     this.lastAddedDeviceId = null
     if (this.active) {
       this.unbindNativeSync(this.active)
+      this.detachPluginRemoteSync(this.active)
       this.active.pairing.stop()
       this.active.listener.stop()
     }

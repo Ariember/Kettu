@@ -6,7 +6,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionSummary } from '@shared/agent-host'
 import type { ContextBreakdown } from '@shared/context'
-import type { AgentId, SlashCommand } from '@shared/thread'
+import type { AgentId, PatchBatch, SlashCommand } from '@shared/thread'
 import type { AgentManager } from '../agents'
 import {
   AgentRequestError,
@@ -18,8 +18,9 @@ import {
 import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
-import { returnedFile, sessionsFile } from '../storage'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
+import { returnedFile, sessionsFile, type SessionRecord } from '../storage'
 
 interface Deferred<T> {
   promise: Promise<T>
@@ -49,6 +50,9 @@ interface FakeAgentOptions {
   commands?: SlashCommand[]
   supportsCompact?: boolean
   hasContext?: boolean
+  promptSuggestions?: boolean
+  allowsKettuTools?: boolean
+  mode?: string
   readContext?: (sessionId: string) => Promise<ContextBreakdown | null>
   onPrompt: (ctx: PromptContext) => Promise<PromptResult>
   onCancel?: (sessionId: string) => Promise<void> | void
@@ -146,15 +150,43 @@ function setupHarness(options: FakeAgentOptions) {
   const targets = new Map<string, SessionTarget>()
   const sentPrompts: string[] = []
   const cancelCalls: string[] = []
+  const forkCalls: string[] = []
   let activePromptCalls = 0
   let maxConcurrentPrompts = 0
   let seq = 0
+
+  const defaultConfig = () => [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model' as const,
+      type: 'select' as const,
+      value: 'gemini-3-pro',
+      choices: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+    },
+    ...(options.mode
+      ? [
+          {
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode' as const,
+            type: 'select' as const,
+            value: options.mode,
+            choices: [
+              { value: 'default', name: 'Default' },
+              { value: 'plan', name: 'Plan' },
+            ],
+          },
+        ]
+      : []),
+  ]
 
   const connection = {
     isClosed: false,
     closed: new Promise<void>(() => {}),
     hiddenSessions: false,
     unpromptedSessions: true,
+    ...(options.allowsKettuTools ? { allowsKettuTools: true } : {}),
     ...(options.supportsCompact !== undefined ? { supportsCompact: options.supportsCompact } : {}),
     ...(options.readContext ? { readContext: options.readContext } : {}),
     register(sessionId: string, target: SessionTarget) {
@@ -175,36 +207,19 @@ function setupHarness(options: FakeAgentOptions) {
     async newSession() {
       return {
         sessionId: `acp-${++seq}`,
-        config: [
-          {
-            id: 'model',
-            name: 'Model',
-            category: 'model' as const,
-            type: 'select' as const,
-            value: 'gemini-3-pro',
-            choices: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
-          },
-        ],
+        config: defaultConfig(),
       }
     },
     async resumeSession() {
       return {
-        config: [
-          {
-            id: 'model',
-            name: 'Model',
-            category: 'model' as const,
-            type: 'select' as const,
-            value: 'gemini-3-pro',
-            choices: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
-          },
-        ],
+        config: defaultConfig(),
       }
     },
     async loadSession() {
       return { config: [] }
     },
-    async forkSession() {
+    async forkSession(sessionId: string) {
+      forkCalls.push(sessionId)
       return { sessionId: `acp-fork-${++seq}`, config: [] }
     },
     async closeSession() {},
@@ -276,12 +291,16 @@ function setupHarness(options: FakeAgentOptions) {
   const completedEvents: string[] = []
   const attentionEvents: { sessionId: string; kind: string; title: string; body: string }[] = []
   const summaryEvents: SessionSummary[] = []
+  const patchBatches: PatchBatch[] = []
   const botWorkActivities: { sessionId: string; kind: 'activity' | 'state' }[] = []
 
   const events = new Proxy(
     {
       summary: (summary: SessionSummary) => {
         summaryEvents.push(summary)
+      },
+      patches: (batch: PatchBatch) => {
+        patchBatches.push(batch)
       },
       attention: (sessionId: string, kind: string, title: string, body: string) => {
         attentionEvents.push({ sessionId, kind, title, body })
@@ -337,8 +356,9 @@ function setupHarness(options: FakeAgentOptions) {
     removeIfEmpty: async () => {},
   } as unknown as ScratchFolders
 
+  const file = sessionsFile(dir, log)
   const sessions = new SessionManager({
-    file: sessionsFile(dir, log),
+    file,
     returned: returnedFile(dir, log),
     agents,
     projects,
@@ -362,20 +382,23 @@ function setupHarness(options: FakeAgentOptions) {
       ({
         startModes: {},
         sessionTitles: false,
-        promptSuggestions: false,
+        promptSuggestions: options.promptSuggestions === true,
         startedSessions: { working: 5, reports: 10, unarchived: null },
       }) as never,
   })
   managers.push(sessions)
 
   return {
+    file,
     sessions,
     agentId,
     sentPrompts,
     cancelCalls,
+    forkCalls,
     completedEvents,
     attentionEvents,
     summaryEvents,
+    patchBatches,
     botWorkActivities,
     getMaxConcurrentPrompts: () => maxConcurrentPrompts,
   }
@@ -897,23 +920,29 @@ describe('Antigravity host-side idle-boundary proactive /compact (#7339)', () =>
     })
 
     await h.sessions.load()
-    // 1. Bot work session: proactive /compact must not re-enter running or emit bot_work activity.
+    // 1. Bot work someone went on in: proactive /compact must not re-enter running or emit
+    // bot_work activity.
     const botWork = await h.sessions.create({
       agentId: 'antigravity',
       projectPath: repo,
       bot: { botId: 'bot-1', role: 'work', visibility: 'bot_private' },
     })
 
+    await h.sessions.prompt(botWork.id, [{ type: 'text', text: 'start work' }])
+    await vi.waitFor(() => expect(h.sessions.summary(botWork.id).status).toBe('ready'))
+    const runningBefore = h.summaryEvents.filter(
+      (s) => s.id === botWork.id && s.status === 'running',
+    ).length
     await h.sessions.prompt(botWork.id, [{ type: 'text', text: 'do work' }])
     await vi.waitFor(() => {
-      expect(h.sentPrompts).toEqual(['do work', '/compact'])
+      expect(h.sentPrompts).toEqual(['start work', 'do work', '/compact'])
     })
     await new Promise((resolve) => setTimeout(resolve, 40))
 
     const botWorkRunningSummaries = h.summaryEvents.filter(
       (s) => s.id === botWork.id && s.status === 'running',
     )
-    expect(botWorkRunningSummaries).toHaveLength(1)
+    expect(botWorkRunningSummaries).toHaveLength(runningBefore + 1)
     const botWorkActivitiesAfterRealTurn = h.botWorkActivities.length
     expect(botWorkActivitiesAfterRealTurn).toBeGreaterThan(0)
 
@@ -947,5 +976,570 @@ describe('Antigravity host-side idle-boundary proactive /compact (#7339)', () =>
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(h.sentPrompts.filter((p) => p.includes(child.id))).toHaveLength(1)
+  })
+
+  it('preserves turn marker suggestion while proactive /compact runs and after it completes (#8549)', async () => {
+    const compactGate = deferred<PromptResult>()
+    let compactTarget: SessionTarget | undefined
+    const suggestion = 'Review the rollout checklist next?'
+
+    const h = setupHarness({
+      agentId: 'antigravity~work',
+      version: '1.5.18',
+      commands: [{ name: 'compact', description: 'Compact conversation history' }],
+      promptSuggestions: true,
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          compactTarget = target
+          return compactGate.promise
+        }
+        if (text === 'second turn') {
+          emitReply(target, 'Second answer')
+          emitUsage(target, 200_000, 1_000_000)
+          return {
+            stopReason: 'end_turn',
+            tokens: null,
+            models: [],
+            markerSuggestion: { text: null, status: 'miss' },
+          }
+        }
+        emitReply(target, 'First answer')
+        emitUsage(target, 902_000, 1_000_000)
+        return {
+          stopReason: 'end_turn',
+          tokens: null,
+          models: [],
+          markerSuggestion: { text: suggestion, status: 'hit' },
+        }
+      },
+    })
+
+    await h.sessions.load()
+    const created = await h.sessions.create({ agentId: h.agentId, projectPath: repo })
+    h.sessions.watch(created.id, 'port-1')
+
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'first turn' }])
+
+    // Proactive /compact has started and is still in flight: suggestion must already be live.
+    await vi.waitFor(() => {
+      expect(h.sentPrompts).toEqual(['first turn', '/compact'])
+    })
+    await vi.waitFor(async () => {
+      expect((await h.sessions.snapshot(created.id)).session.suggestion).toBe(suggestion)
+    })
+    await vi.waitFor(() => {
+      const suggestionPatches = h.patchBatches
+        .filter((batch) => batch.sessionId === created.id)
+        .flatMap((batch) => batch.patches)
+        .filter((patch) => patch.op === 'session.update' && 'suggestion' in patch.changes)
+      expect(suggestionPatches.at(-1)).toMatchObject({
+        op: 'session.update',
+        changes: { suggestion },
+      })
+    })
+    expect(h.sessions.markerSuggestionCounts).toEqual({ hit: 1, miss: 0, malformed: 0 })
+    expect(h.forkCalls).toEqual([])
+    expect(h.getMaxConcurrentPrompts()).toBe(1)
+
+    // Complete proactive /compact: compaction divider lands, suggestion stays intact and never wipes.
+    const patchesBeforeComplete = h.patchBatches.length
+    emitCompactionCompleted(compactTarget, 1_000_000)
+    compactGate.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+
+    await vi.waitFor(async () => {
+      const snap = await h.sessions.open(created.id)
+      expect(snap.entries.filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+      expect(snap.session.usage?.pending).toBe(true)
+      expect(snap.session.status).toBe('ready')
+      expect(snap.session.suggestion).toBe(suggestion)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    const clearedDuringCompact = h.patchBatches
+      .slice(patchesBeforeComplete)
+      .filter((batch) => batch.sessionId === created.id)
+      .flatMap((batch) => batch.patches)
+      .some((patch) => patch.op === 'session.update' && patch.changes.suggestion === null)
+    expect(clearedDuringCompact).toBe(false)
+    expect(h.sessions.markerSuggestionCounts).toEqual({ hit: 1, miss: 0, malformed: 0 })
+    expect(h.forkCalls).toEqual([])
+
+    // Sending a follow-up turn clears the previous suggestion normally.
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'second turn' }])
+    await vi.waitFor(async () => {
+      expect(h.sessions.markerSuggestionCounts).toEqual({ hit: 1, miss: 1, malformed: 0 })
+      expect((await h.sessions.snapshot(created.id)).session.suggestion).toBeNull()
+    })
+  })
+
+  it('preserves tool-route turn suggestion during proactive /compact, including legacy sessions (#8549)', async () => {
+    // Case A: explicitly pinned tool route (`suggestRoute: 'tool'`), /compact stays in flight.
+    const compactGate = deferred<PromptResult>()
+    let compactTarget: SessionTarget | undefined
+    const pinnedSuggestion = 'Run the full regression suite'
+    let pinnedSessionId = ''
+
+    const pinned = setupHarness({
+      agentId: 'antigravity',
+      version: '1.5.18',
+      commands: [{ name: 'compact', description: 'Compact conversation history' }],
+      promptSuggestions: true,
+      allowsKettuTools: true,
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          compactTarget = target
+          return compactGate.promise
+        }
+        expect(pinned.sessions.noteSuggestion(pinnedSessionId, pinnedSuggestion)).toBe(true)
+        emitReply(target, 'Tool-route answer')
+        emitUsage(target, 860_000, 1_000_000)
+        return { stopReason: 'end_turn', tokens: null, models: [] }
+      },
+    })
+
+    const seededPinned: SessionRecord = {
+      id: 'agy-tool-pinned',
+      agentId: 'antigravity',
+      acpSessionId: 'acp-pinned-tool',
+      projectPath: repo,
+      title: 'Pinned tool route',
+      createdAt: 1,
+      updatedAt: 1,
+      lastViewedAt: 1,
+      parentId: null,
+      origin: 'user',
+      description: null,
+      branch: null,
+      suggestRoute: 'tool',
+    }
+    pinnedSessionId = seededPinned.id
+    pinned.file.save({ version: 1, sessions: [seededPinned] })
+    await pinned.file.flush()
+    await pinned.sessions.load()
+    pinned.sessions.watch(pinnedSessionId, 'port-tool')
+
+    await pinned.sessions.prompt(pinnedSessionId, [{ type: 'text', text: 'pinned turn' }])
+    await vi.waitFor(() => {
+      expect(pinned.sentPrompts).toEqual(['pinned turn', '/compact'])
+    })
+    await vi.waitFor(async () => {
+      expect((await pinned.sessions.snapshot(pinnedSessionId)).session.suggestion).toBe(
+        pinnedSuggestion,
+      )
+    })
+
+    emitCompactionCompleted(compactTarget, 1_000_000)
+    compactGate.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+
+    await vi.waitFor(async () => {
+      const snap = await pinned.sessions.open(pinnedSessionId)
+      expect(snap.entries.filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+      expect(snap.session.suggestion).toBe(pinnedSuggestion)
+    })
+
+    // Case B: legacy Antigravity session without `suggestRoute` whose tool route comes from
+    // `memorySentTo === acpSessionId`, even when `/compact` synchronously completes and clears it.
+    const legacySuggestion = 'Check deployment logs next'
+    let legacySessionId = ''
+    const legacy = setupHarness({
+      agentId: 'antigravity',
+      version: '1.5.18',
+      commands: [{ name: 'compact', description: 'Compact conversation history' }],
+      promptSuggestions: true,
+      allowsKettuTools: true,
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          emitCompactionCompleted(target, 1_000_000)
+          return { stopReason: 'end_turn', tokens: null, models: [] }
+        }
+        expect(legacy.sessions.noteSuggestion(legacySessionId, legacySuggestion)).toBe(true)
+        emitReply(target, 'Legacy tool-route answer')
+        emitUsage(target, 870_000, 1_000_000)
+        return { stopReason: 'end_turn', tokens: null, models: [] }
+      },
+    })
+
+    const seededLegacy: SessionRecord = {
+      id: 'agy-tool-legacy',
+      agentId: 'antigravity',
+      acpSessionId: 'acp-legacy-tool',
+      projectPath: repo,
+      title: 'Legacy tool route',
+      createdAt: 1,
+      updatedAt: 1,
+      lastViewedAt: 1,
+      parentId: null,
+      origin: 'user',
+      description: null,
+      branch: null,
+      memorySentTo: 'acp-legacy-tool',
+    }
+    legacySessionId = seededLegacy.id
+    legacy.file.save({ version: 1, sessions: [seededLegacy] })
+    await legacy.file.flush()
+    await legacy.sessions.load()
+
+    await legacy.sessions.prompt(legacySessionId, [{ type: 'text', text: 'legacy turn' }])
+    await vi.waitFor(async () => {
+      const snap = await legacy.sessions.open(legacySessionId)
+      expect(snap.entries.filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+      expect(snap.session.suggestion).toBe(legacySuggestion)
+    })
+  })
+
+  it('records marker metrics, respects plan mode, and preserves personal Bot chat suggestions across proactive /compact (#8549)', async () => {
+    // 1. Marker miss & malformed still increment counters when proactive /compact triggers.
+    const metrics = setupHarness({
+      agentId: 'antigravity',
+      version: '1.5.18',
+      commands: [{ name: 'compact', description: 'Compact' }],
+      promptSuggestions: true,
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          emitCompactionCompleted(target, 1_000_000)
+          return { stopReason: 'end_turn', tokens: null, models: [] }
+        }
+        emitReply(target)
+        emitUsage(target, 880_000, 1_000_000)
+        return {
+          stopReason: 'end_turn',
+          tokens: null,
+          models: [],
+          markerSuggestion:
+            text === 'miss turn'
+              ? { text: null, status: 'miss' }
+              : { text: null, status: 'malformed' },
+        }
+      },
+    })
+    await metrics.sessions.load()
+    const sMiss = await metrics.sessions.create({ agentId: 'antigravity', projectPath: repo })
+    await metrics.sessions.prompt(sMiss.id, [{ type: 'text', text: 'miss turn' }])
+    await vi.waitFor(() => expect(metrics.sentPrompts).toEqual(['miss turn', '/compact']))
+    expect(metrics.sessions.markerSuggestionCounts).toEqual({ hit: 0, miss: 1, malformed: 0 })
+    expect((await metrics.sessions.snapshot(sMiss.id)).session.suggestion).toBeNull()
+
+    const sBad = await metrics.sessions.create({ agentId: 'antigravity', projectPath: repo })
+    await metrics.sessions.prompt(sBad.id, [{ type: 'text', text: 'malformed turn' }])
+    await vi.waitFor(() =>
+      expect(metrics.sentPrompts).toEqual(['miss turn', '/compact', 'malformed turn', '/compact']),
+    )
+    expect(metrics.sessions.markerSuggestionCounts).toEqual({ hit: 0, miss: 1, malformed: 1 })
+    expect((await metrics.sessions.snapshot(sBad.id)).session.suggestion).toBeNull()
+
+    // 2. Plan mode suppresses suggestion delivery and marker metrics even at >= 85%.
+    const plan = setupHarness({
+      agentId: 'antigravity',
+      version: '1.5.18',
+      commands: [{ name: 'compact', description: 'Compact' }],
+      promptSuggestions: true,
+      mode: 'plan',
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          emitCompactionCompleted(target, 1_000_000)
+          return { stopReason: 'end_turn', tokens: null, models: [] }
+        }
+        emitReply(target, 'Plan draft')
+        emitUsage(target, 900_000, 1_000_000)
+        return {
+          stopReason: 'end_turn',
+          tokens: null,
+          models: [],
+          markerSuggestion: { text: 'Ignored in plan mode', status: 'hit' },
+        }
+      },
+    })
+    await plan.sessions.load()
+    const sPlan = await plan.sessions.create({ agentId: 'antigravity', projectPath: repo })
+    await plan.sessions.prompt(sPlan.id, [{ type: 'text', text: 'draft plan' }])
+    await vi.waitFor(() => expect(plan.sentPrompts).toEqual(['draft plan', '/compact']))
+    expect(plan.sessions.markerSuggestionCounts).toEqual({ hit: 0, miss: 0, malformed: 0 })
+    expect((await plan.sessions.snapshot(sPlan.id)).session.suggestion).toBeNull()
+
+    // 3. Personal Bot main chat preserves its marker suggestion across proactive /compact.
+    const botCompactGate = deferred<PromptResult>()
+    let botCompactTarget: SessionTarget | undefined
+    const botSuggestion = 'Check the next release milestone?'
+    const bot = setupHarness({
+      agentId: 'antigravity',
+      version: '1.5.18',
+      commands: [{ name: 'compact', description: 'Compact' }],
+      promptSuggestions: true,
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          botCompactTarget = target
+          return botCompactGate.promise
+        }
+        emitReply(target, 'Bot reply')
+        emitUsage(target, 905_000, 1_000_000)
+        return {
+          stopReason: 'end_turn',
+          tokens: null,
+          models: [],
+          markerSuggestion: { text: botSuggestion, status: 'hit' },
+        }
+      },
+    })
+    const seededBotMain: SessionRecord = {
+      id: 'agy-bot-main-1',
+      agentId: 'antigravity',
+      acpSessionId: 'acp-bot-main-1',
+      projectPath: repo,
+      title: 'Personal Bot chat',
+      createdAt: 1,
+      updatedAt: 1,
+      lastViewedAt: 1,
+      parentId: null,
+      origin: 'bot_main',
+      bot: { botId: 'bot-1', role: 'main' },
+      description: null,
+      branch: null,
+    }
+    bot.file.save({ version: 1, sessions: [seededBotMain] })
+    await bot.file.flush()
+    await bot.sessions.load()
+    await bot.sessions.prompt(seededBotMain.id, [{ type: 'text', text: 'bot turn' }])
+    await vi.waitFor(() => expect(bot.sentPrompts).toEqual(['bot turn', '/compact']))
+    await vi.waitFor(async () => {
+      expect((await bot.sessions.snapshot(seededBotMain.id)).session.suggestion).toBe(botSuggestion)
+    })
+
+    emitCompactionCompleted(botCompactTarget, 1_000_000)
+    botCompactGate.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(async () => {
+      const snap = await bot.sessions.open(seededBotMain.id)
+      expect(snap.entries.filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+      expect(snap.session.suggestion).toBe(botSuggestion)
+    })
+  })
+
+  it('preserves turn marker suggestion across delayed readContext proactive /compact and compact failures (#8549)', async () => {
+    // 1. Delayed readContext crosses >= 85% after endTurn() already published the marker suggestion.
+    const delayedSuggestion = 'Inspect the benchmark breakdown next'
+    const delayed = setupHarness({
+      agentId: 'antigravity',
+      version: null,
+      commands: [{ name: 'compact', description: 'Compact' }],
+      promptSuggestions: true,
+      hasContext: true,
+      readContext: async () => ({
+        model: 'gemini-3-pro',
+        used: 880_000,
+        size: 1_000_000,
+        categories: [{ name: 'Messages', tokens: 880_000, share: 88 }],
+        lists: [],
+        observedAt: Date.now(),
+      }),
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          emitCompactionCompleted(target, 1_000_000)
+          return { stopReason: 'end_turn', tokens: null, models: [] }
+        }
+        emitReply(target, 'Turn without inline usage')
+        return {
+          stopReason: 'end_turn',
+          tokens: null,
+          models: [],
+          markerSuggestion: { text: delayedSuggestion, status: 'hit' },
+        }
+      },
+    })
+    await delayed.sessions.load()
+    const sDelayed = await delayed.sessions.create({ agentId: 'antigravity', projectPath: repo })
+    await delayed.sessions.prompt(sDelayed.id, [{ type: 'text', text: 'delayed turn' }])
+    await vi.waitFor(async () => {
+      expect(delayed.sentPrompts).toEqual(['delayed turn', '/compact'])
+      const snap = await delayed.sessions.open(sDelayed.id)
+      expect(snap.entries.filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+      expect(snap.session.suggestion).toBe(delayedSuggestion)
+    })
+
+    // 2. Proactive /compact throws an error: the published marker suggestion still survives.
+    const failSuggestion = 'Retry after checking quota'
+    const failing = setupHarness({
+      agentId: 'antigravity',
+      version: '1.5.18',
+      commands: [{ name: 'compact', description: 'Compact' }],
+      promptSuggestions: true,
+      onPrompt: async ({ text, target }) => {
+        if (text === '/compact') {
+          throw new AgentRequestError('agent_error', 'compact RPC failed')
+        }
+        emitReply(target, 'Answer before failing compact')
+        emitUsage(target, 890_000, 1_000_000)
+        return {
+          stopReason: 'end_turn',
+          tokens: null,
+          models: [],
+          markerSuggestion: { text: failSuggestion, status: 'hit' },
+        }
+      },
+    })
+    await failing.sessions.load()
+    const sFail = await failing.sessions.create({ agentId: 'antigravity', projectPath: repo })
+    await failing.sessions.prompt(sFail.id, [{ type: 'text', text: 'fail compact turn' }])
+    await vi.waitFor(() => expect(failing.sentPrompts).toEqual(['fail compact turn', '/compact']))
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    const snap = await failing.sessions.open(sFail.id)
+    expect(snap.session.status).toBe('ready')
+    expect(snap.session.error).toBeNull()
+    expect(snap.session.suggestion).toBe(failSuggestion)
+  })
+})
+
+describe('one-off work sessions and what set a compaction off (#8550)', () => {
+  const FULL = 900_000
+  const SIZE = 1_000_000
+  const say = (text: string) => [{ type: 'text' as const, text }]
+
+  /** An agent whose every turn leaves the context at 90%, and that compacts when told to. */
+  function fullHarness() {
+    return setupHarness({
+      version: '1.5.16',
+      mode: 'default',
+      commands: [{ name: 'compact', description: 'Compact' }],
+      onPrompt: async ({ text, target }) => {
+        if (text.startsWith('/compact')) emitCompactionCompleted(target, SIZE)
+        else {
+          emitReply(target)
+          emitUsage(target, FULL, SIZE)
+        }
+        return { stopReason: 'end_turn', tokens: null, models: [] }
+      },
+    })
+  }
+  type Harness = ReturnType<typeof fullHarness>
+
+  const starts: Record<string, (h: Harness) => Promise<string>> = {
+    'Bot work': async (h) =>
+      (
+        await h.sessions.createBotWorkSession({
+          agentId: 'antigravity',
+          projectPath: repo,
+          model: null,
+          title: 'Work',
+          prompt: 'the work',
+          level: 'read',
+          bot: { botId: 'bot-1', role: 'work', visibility: 'project' },
+          from: { sessionId: 'bot-chat', title: 'Bot' },
+        })
+      ).sessionId,
+    'a routine run': async (h) =>
+      (
+        await h.sessions.createRun({
+          agentId: 'antigravity',
+          projectPath: repo,
+          options: {},
+          prompt: 'the work',
+          routine: {
+            routineId: 'r-000000000001',
+            runId: 'run-1',
+            trigger: 'manual',
+            scheduledFor: null,
+          },
+          scope: { level: 'read', web: false },
+          mode: null,
+        })
+      ).id,
+    'a workflow step': async (h) =>
+      (
+        await h.sessions.createStep({
+          agentId: 'antigravity',
+          projectPath: repo,
+          worktree: null,
+          prepare: false,
+          title: 'Step',
+          prompt: 'the work',
+          options: {},
+          task: { taskId: 'task-1', stepId: 'step-1', roundId: 'round-1' },
+        })
+      ).id,
+  }
+
+  const settled = async (h: Harness, id: string, turns: number) => {
+    await vi.waitFor(() => {
+      expect(h.sentPrompts.filter((text) => text !== '/compact')).toHaveLength(turns)
+      expect(h.sessions.summary(id).status).toBe('ready')
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  const compacts = (h: Harness) => h.sentPrompts.filter((text) => text === '/compact').length
+
+  for (const [name, start] of Object.entries(starts)) {
+    it(`leaves ${name} alone until someone goes on in it, also after a restart`, async () => {
+      const h = fullHarness()
+      await h.sessions.load()
+      const id = await start(h)
+      await settled(h, id, 1)
+      expect(compacts(h)).toBe(0)
+
+      // Kettu's own reminder is nobody going on in it.
+      await h.sessions.sendFromKettu(id, 'reminder')
+      await settled(h, id, 2)
+      expect(compacts(h)).toBe(0)
+      h.sessions.shutdown()
+      await h.sessions.flush()
+
+      const restarted = fullHarness()
+      await restarted.sessions.load()
+      await restarted.sessions.sendFromKettu(id, 'another reminder')
+      await settled(restarted, id, 1)
+      expect(compacts(restarted)).toBe(0)
+      await restarted.sessions.prompt(id, say('one more thing'))
+      await vi.waitFor(() => expect(compacts(restarted)).toBe(1))
+      await vi.waitFor(() => expect(restarted.sessions.summary(id).status).toBe('ready'))
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      restarted.sessions.shutdown()
+      await restarted.sessions.flush()
+
+      // That someone went on in it outlives a restart too.
+      const again = fullHarness()
+      await again.sessions.load()
+      await again.sessions.sendFromKettu(id, 'last reminder')
+      await vi.waitFor(() => expect(compacts(again)).toBe(1))
+    })
+  }
+
+  it('counts a message of the session that started it, and not a report it gets', async () => {
+    const h = fullHarness()
+    await h.sessions.load()
+    const id = await starts['Bot work']!(h)
+    await settled(h, id, 1)
+
+    await h.sessions.queue(id, say('a child is done'), undefined, undefined, undefined, {
+      kettu: true,
+      from: {
+        sessionId: 'child',
+        title: 'Child',
+        ended: { agent: 'Antigravity', stopReason: 'end_turn' },
+      },
+    })
+    await settled(h, id, 2)
+    expect(compacts(h)).toBe(0)
+
+    await h.sessions.sendFromTool(id, 'go on', { sessionId: 'bot-chat', title: 'Bot' }, false)
+    await vi.waitFor(() => expect(compacts(h)).toBe(1))
+  })
+
+  it('tells a compaction while idle from one the user asked for', async () => {
+    const h = fullHarness()
+    await h.sessions.load()
+    const { id } = await h.sessions.create({ agentId: 'antigravity', projectPath: repo })
+    const triggers = async () =>
+      (await h.sessions.open(id)).entries.flatMap((entry) =>
+        entry.kind === 'compaction' ? [entry.trigger] : [],
+      )
+    await h.sessions.prompt(id, say('a long turn'))
+    await vi.waitFor(async () => expect(await triggers()).toEqual(['idle']))
+    await vi.waitFor(() => expect(h.sessions.summary(id).status).toBe('ready'))
+
+    await h.sessions.prompt(id, say('/compact keep the plan'))
+    await vi.waitFor(async () => expect(await triggers()).toEqual(['idle', 'user']))
+    await settled(h, id, 2)
+
+    // Another session's agent asked for this one, so it is neither.
+    await h.sessions.sendFromTool(id, '/compact', { sessionId: 'other', title: 'Other' }, false)
+    await vi.waitFor(async () => expect(await triggers()).toEqual(['idle', 'user', undefined]))
   })
 })

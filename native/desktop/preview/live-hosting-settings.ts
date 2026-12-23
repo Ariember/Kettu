@@ -10,6 +10,7 @@ import {
   parseAddress,
 } from '@shared/remote/address'
 import { isDeviceName } from '@shared/remote/device'
+import { checkListen, type DirectListen } from '@shared/remote/listen'
 import { isAccessKey, ownRelayProblem, parseRelayLink } from '@shared/remote/own-relay'
 import {
   isOwnRelayId,
@@ -50,9 +51,10 @@ export type HostingEdit =
   | { field: 'relayMode'; value: RelayRoutingMode }
   | { field: 'name'; value: string | null }
   | { field: 'preventSleep'; value: RemotePreventSleep }
-  | { field: 'direct' | 'discoverable'; value: boolean }
+  | { field: 'direct' | 'directWeb' | 'discoverable'; value: boolean }
   | { field: 'port' | 'inboxMinFree'; value: number }
   | { field: 'addAddress' | 'removeAddress'; value: NonNullable<ReturnType<typeof parseAddress>> }
+  | { field: 'listen'; value: DirectListen }
   | { field: 'inboxDir'; value: string | null }
   | { field: 'allowUserForwards' | 'allowLanForwards' | 'inboxConfirm'; value: boolean }
   | { field: 'pool'; slot: string; value: boolean }
@@ -60,6 +62,7 @@ export type HostingEdit =
   | { field: 'addRelay'; value: RelayDraft }
   | { field: 'updateRelay'; value: RelayDraft }
   | { field: 'removeRelay'; value: string }
+  | { field: 'webhookRelayId'; value: string | null }
 
 type RelayDraft = {
   id?: string
@@ -198,6 +201,7 @@ export function parseHostingEdit(data: Record<string, unknown>): HostingEdit {
       if (isRemotePreventSleep(value)) return { field, value }
       break
     case 'direct':
+    case 'directWeb':
     case 'allowUserForwards':
     case 'allowLanForwards':
     case 'inboxConfirm':
@@ -208,6 +212,11 @@ export function parseHostingEdit(data: Record<string, unknown>): HostingEdit {
     case 'removeAddress': {
       const address = typeof value === 'string' && value.length <= 300 ? parseAddress(value) : null
       if (address) return { field, value: address }
+      break
+    }
+    case 'listen': {
+      const listen = checkListen(value)
+      if (typeof listen !== 'string') return { field, value: listen }
       break
     }
     case 'inboxDir':
@@ -240,6 +249,9 @@ export function parseHostingEdit(data: Record<string, unknown>): HostingEdit {
       return { field, value: relayDraft(field, value) }
     case 'removeRelay':
       if (isOwnRelayId(value)) return { field, value }
+      break
+    case 'webhookRelayId':
+      if (value === null || isOwnRelayId(value)) return { field, value }
       break
   }
   throw new PreviewError('invalid_request')
@@ -299,6 +311,16 @@ function applyEdit(
       return mergeSettings(
         current,
         validateSettingsPatch({ remote: { [edit.slot + 'Relay']: edit.value } }),
+      )
+    case 'listen':
+      return mergeSettings(
+        current,
+        validateSettingsPatch({ remote: { direct: { listen: edit.value } } }),
+      )
+    case 'directWeb':
+      return mergeSettings(
+        current,
+        validateSettingsPatch({ remote: { direct: { web: edit.value } } }),
       )
     case 'port':
     case 'direct':

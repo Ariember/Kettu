@@ -17,7 +17,7 @@ export async function verifyLiveTerminal(TerminalService, signInMethods) {
   const wtSub = path.join(wtRoot, 'packages', 'app')
   const missingWt = path.join(scratchRoot, 'wt-missing')
   const other = dirname(scratchRoot)
-  await mkdir(project, { recursive: true })
+  await mkdir(path.join(project, 'packages'), { recursive: true })
   await mkdir(otherProject, { recursive: true })
   await mkdir(wtSub, { recursive: true })
   const frames = []
@@ -41,10 +41,12 @@ export async function verifyLiveTerminal(TerminalService, signInMethods) {
     id: 'trae~testing',
     name: 'Testing',
     registered: true,
+    signIn: 'required',
     authMethods: [
       { type: 'terminal', id: 'personal', name: 'Personal', command: 'traecli login --personal' },
     ],
   }
+  let agentCheckCalls = 0
   let broken = false
   let delaySummary = null
   class TestService extends TerminalService {
@@ -118,6 +120,20 @@ export async function verifyLiveTerminal(TerminalService, signInMethods) {
       port: {
         async request(method, params) {
           if (method === 'agents.list') return [login]
+          if (method === 'agents.check') {
+            agentCheckCalls++
+            return [{ ...login, signIn: 'signed-in' }]
+          }
+          if (method === 'projects.list') {
+            return [
+              {
+                path: project,
+                name: 'main-repo',
+                missing: false,
+                scripts: [{ id: 'dev', name: 'Dev', command: 'pnpm dev', icon: 'play' }],
+              },
+            ]
+          }
           if (method === 'agentProviders.get') return { officialDisabled }
           assert.equal(method, 'sessions.summary')
           if (delaySummary) {
@@ -949,8 +965,57 @@ export async function verifyLiveTerminal(TerminalService, signInMethods) {
     await assert.rejects(send(1, { ...create, signIn: fresh }), { code: 'create_failed' })
     assert.equal(ptys.length, beforeLogin)
     officialDisabled = false
+
+    // list returns sanitized project scripts and visible subfolders.
+    const metaList = await send(1, { action: 'list' })
+    assert.deepEqual(metaList.scripts, [
+      { id: 'dev', name: 'Dev', command: 'pnpm dev', icon: 'play' },
+    ])
+    assert.deepEqual(metaList.folders, ['packages'])
+
+    // Home-folder terminals.signIn works with no project workspace and pushes signInStatus on exit.
+    frames.length = 0
+    const checksBefore = agentCheckCalls
+    const homeSignInRes = await service.handle(1, ++token, {
+      action: 'signIn',
+      project: '__kettu_home_sign_in__',
+      cols: 80,
+      rows: 24,
+      signIn: fresh,
+    })
+    assert.equal(homeSignInRes.action, 'signIn')
+    assert.equal(homeSignInRes.project, '__kettu_home_sign_in__')
+    assert.equal(homeSignInRes.agentId, 'trae~testing')
+    assert.equal(homeSignInRes.tab.signIn, true)
+    assert(
+      frames.some(
+        (f) =>
+          f.action === 'signInStatus' &&
+          f.terminal === homeSignInRes.tab.terminal &&
+          f.phase === 'running',
+      ),
+    )
+    const homePty = ptys.at(-1)
+    homePty.data('$ ')
+    for (let i = 0; i < 200 && homePty.input.length === 0; i++) await delay(10)
+    assert.equal(homePty.input.join('').trim(), 'traecli login --from-app')
+    homePty.exit({ exitCode: 0 })
+    const checkedStatus = await waitFor(
+      (f) =>
+        f.action === 'signInStatus' &&
+        f.terminal === homeSignInRes.tab.terminal &&
+        f.phase === 'checked',
+    )
+    assert.equal(checkedStatus.state, 'signed-in')
+    assert(agentCheckCalls > checksBefore)
+    await service.handle(1, ++token, {
+      action: 'kill',
+      project: '__kettu_home_sign_in__',
+      terminal: homeSignInRes.tab.terminal,
+    })
+
     const loginTab = await send(1, { ...create, signIn: fresh })
-    assert.equal(ptys.length, beforeLogin + 1)
+    assert.equal(ptys.length, beforeLogin + 2)
     const pty = ptys.at(-1)
     pty.data('$ ')
     for (let i = 0; i < 200 && pty.input.length === 0; i++) await delay(10)
@@ -964,6 +1029,275 @@ export async function verifyLiveTerminal(TerminalService, signInMethods) {
   await assert.rejects(send(1, create), { code: 'session_closed' })
 
   await verifyLiveTerminalAgentFlow(TerminalService)
+  await verifyLiveTerminalMultiFolder(TerminalService)
+}
+
+async function verifyLiveTerminalMultiFolder(TerminalService) {
+  const scratchRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-term-multi-')))
+  const project = path.join(scratchRoot, 'main-app')
+  const discoveredApi = path.join(project, 'packages', 'api')
+  const addedLib = path.join(scratchRoot, 'shared-lib')
+  const missingAdded = path.join(scratchRoot, 'missing-lib')
+  const externalWorktree = path.join(scratchRoot, 'wt-branch')
+  await mkdir(discoveredApi, { recursive: true })
+  await mkdir(addedLib, { recursive: true })
+  await mkdir(externalWorktree, { recursive: true })
+
+  const frames = []
+  const ptys = []
+  let projectsList = [
+    {
+      path: project,
+      name: 'main-app',
+      missing: false,
+      folders: [project, addedLib, missingAdded],
+      missingFolders: [missingAdded],
+      repositories: [
+        { path: project, name: 'main-app', source: 'root', git: true },
+        { path: discoveredApi, name: 'api', source: 'discovered', git: true },
+        {
+          path: path.join(project, 'gone'),
+          name: 'gone',
+          source: 'discovered',
+          git: true,
+          missing: true,
+        },
+      ],
+      scripts: [{ id: 'dev', name: 'Dev', command: 'pnpm dev', icon: 'play' }],
+    },
+  ]
+
+  const bindings = new Map([
+    [0, 'sess-multi'],
+    [1, 'sess-wt'],
+  ])
+  const rowWorkspaces = new Map([
+    [0, project],
+    [1, externalWorktree],
+  ])
+  const summaries = new Map([
+    ['sess-multi', { id: 'sess-multi', projectPath: project, archivedAt: null }],
+    [
+      'sess-wt',
+      {
+        id: 'sess-wt',
+        projectPath: project,
+        archivedAt: null,
+        worktree: { path: externalWorktree, branch: 'feat/x', state: 'ready' },
+      },
+    ],
+  ])
+
+  class FakeMultiTerminalService extends TerminalService {
+    async loadPty() {
+      return (file, _args, { cols, rows, cwd }) => {
+        const pty = {
+          file,
+          pid: 0,
+          process: 'shell',
+          cols,
+          rows,
+          cwd,
+          input: [],
+          stopped: false,
+          onData(listener) {
+            this.data = listener
+            return { dispose() {} }
+          },
+          onExit(listener) {
+            this.exit = listener
+            return { dispose() {} }
+          },
+          write(text) {
+            this.input.push(text)
+          },
+          resize(nextCols, nextRows) {
+            this.cols = nextCols
+            this.rows = nextRows
+          },
+          kill() {
+            this.stopped = true
+          },
+        }
+        ptys.push(pty)
+        return pty
+      }
+    }
+  }
+
+  let projectsListCalls = 0
+  let projectsListFail = null
+  const service = new FakeMultiTerminalService({
+    port: {
+      async request(method, params) {
+        if (method === 'projects.list') {
+          projectsListCalls += 1
+          if (projectsListFail) throw projectsListFail
+          return projectsList
+        }
+        if (method === 'sessions.summary') {
+          return { summary: summaries.get(params.sessionId) ?? null }
+        }
+        throw new Error(`unexpected port request: ${method}`)
+      },
+    },
+    projectDirectory: {
+      get(targetPath) {
+        return projectsList.find((p) => p.path === targetPath)
+      },
+    },
+    project: (candidate) => candidate,
+    workspace(id, candidate) {
+      const expected = rowWorkspaces.get(id)
+      if (!expected || candidate !== expected) throw new Error('workspace mismatch')
+      return expected
+    },
+    session(id) {
+      return bindings.get(id) ?? null
+    },
+    emit(id, data) {
+      frames.push({ id, ...data })
+    },
+  })
+
+  let tok = 0
+  try {
+    // 1. Multi-folder + discovered sub-repo project reuses projectDirectory (zero projects.list RPC)
+    //    and exposes grouped folderOptions (skipping missing).
+    const listed = await service.handle(0, ++tok, { action: 'list', project })
+    assert.equal(projectsListCalls, 0)
+    assert.deepEqual(listed.folders, ['packages'])
+    assert.equal(listed.folderOptions.length, 3)
+    const [rootOpt, apiOpt, addedOpt] = listed.folderOptions
+    assert.equal(rootOpt.source, 'root')
+    assert.equal(rootOpt.isCurrent, true)
+    assert.equal(apiOpt.source, 'discovered')
+    assert.equal(apiOpt.name, 'api')
+    assert.equal(apiOpt.hint, 'packages/api')
+    assert.equal(apiOpt.isCurrent, false)
+    assert.equal(addedOpt.source, 'added')
+    assert.equal(addedOpt.name, 'shared-lib')
+    assert.equal(addedOpt.isCurrent, false)
+
+    // 2. Creating with discovered repo folderKey launches PTY inside packages/api.
+    const apiTab = await service.handle(0, ++tok, {
+      action: 'create',
+      project,
+      cols: 80,
+      rows: 24,
+      folderKey: apiOpt.key,
+    })
+    assert.equal(ptys.at(-1).cwd, discoveredApi)
+
+    // 3. Creating with added folderKey launches PTY inside external addedLib while staying in the panel.
+    const addedTab = await service.handle(0, ++tok, {
+      action: 'create',
+      project,
+      cols: 80,
+      rows: 24,
+      folderKey: addedOpt.key,
+    })
+    const addedPty = ptys.at(-1)
+    assert.equal(addedPty.cwd, addedLib)
+
+    // Restarting the added-folder terminal re-validates its added cwdRoot cleanly.
+    addedPty.exit({ exitCode: 0 })
+    const restarted = await service.handle(0, ++tok, {
+      action: 'restart',
+      project,
+      terminal: addedTab.tab.terminal,
+    })
+    assert.equal(restarted.tab.terminal, addedTab.tab.terminal)
+    assert.equal(ptys.at(-1).cwd, addedLib)
+
+    // Invalid / conflicting / forged folderKey requests are rejected.
+    await assert.rejects(
+      service.handle(0, ++tok, {
+        action: 'create',
+        project,
+        cols: 80,
+        rows: 24,
+        folderKey: 'not-hex',
+      }),
+      { code: 'invalid_request' },
+    )
+    await assert.rejects(
+      service.handle(0, ++tok, {
+        action: 'create',
+        project,
+        cols: 80,
+        rows: 24,
+        folder: 'packages',
+        folderKey: apiOpt.key,
+      }),
+      { code: 'invalid_request' },
+    )
+    // Cache-miss projects.list error propagates instead of silently masking as empty.
+    const permErr = new Error('forbidden')
+    permErr.code = 'forbidden'
+    projectsListFail = permErr
+    await assert.rejects(
+      service.handle(0, ++tok, {
+        action: 'create',
+        project,
+        cols: 80,
+        rows: 24,
+        folderKey: 'deadbeefdeadbeef',
+      }),
+      { code: 'operation_restricted' },
+    )
+    projectsListFail = null
+
+    await assert.rejects(
+      service.handle(0, ++tok, {
+        action: 'create',
+        project,
+        cols: 80,
+        rows: 24,
+        folderKey: 'deadbeefdeadbeef',
+      }),
+      { code: 'create_failed' },
+    )
+
+    // 4. Linked worktree outside project roots stays strictly single-root (`folderOptions: []`).
+    const wtList = await service.handle(1, ++tok, { action: 'list', project: externalWorktree })
+    assert.deepEqual(wtList.folderOptions, [])
+
+    // 5. projects.changed removing addedLib closes added-folder terminal and pushes updated folderOptions.
+    frames.length = 0
+    projectsList = [
+      {
+        path: project,
+        name: 'main-app',
+        missing: false,
+        folders: [project],
+        repositories: [
+          { path: project, name: 'main-app', source: 'root', git: true },
+          { path: discoveredApi, name: 'api', source: 'discovered', git: true },
+        ],
+        scripts: [{ id: 'dev', name: 'Dev', command: 'pnpm dev', icon: 'play' }],
+      },
+    ]
+    service.receive({ type: 'projects.changed', projects: projectsList })
+    assert(
+      frames.some(
+        (f) => f.id === 0 && f.action === 'removed' && f.terminal === addedTab.tab.terminal,
+      ),
+      'removing an added folder must stop terminals opened in it',
+    )
+    assert(
+      !frames.some(
+        (f) => f.id === 0 && f.action === 'removed' && f.terminal === apiTab.tab.terminal,
+      ),
+      'terminals in remaining project folders must stay open',
+    )
+    const pushedFolders = frames.find((f) => f.id === 0 && f.action === 'folders')
+    assert(pushedFolders, 'projects.changed should push updated folderOptions')
+    assert.equal(pushedFolders.folderOptions.length, 2)
+  } finally {
+    await service.close()
+    await rm(scratchRoot, { recursive: true, force: true })
+  }
 }
 
 async function verifyLiveTerminalAgentFlow(TerminalService) {
@@ -1004,6 +1338,26 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
   let fakeNow = 10_000
 
   class AgentTestService extends TerminalService {
+    setBusy(terminalId, busy) {
+      this.onTabInfo({
+        id: terminalId,
+        projectPath: project,
+        sessionId: 'sess-b',
+        shell: 'shell',
+        title: 'shell',
+        name: null,
+        namedBy: null,
+        busy,
+        exitCode: null,
+        createdAt: 1,
+        owner: null,
+        agentAllowed: false,
+        control: { kind: 'idle' },
+        waiting: null,
+        localUrl: null,
+      })
+    }
+
     now() {
       return fakeNow
     }
@@ -1085,6 +1439,22 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
             notified: params.notify ? notifyOutcome : false,
           }
         }
+        if (method === 'sessions.runProjectScript') {
+          const answer = await service.agentCall({
+            kind: 'script',
+            sessionId: params.sessionId,
+            folder: summaries.get(params.sessionId)?.projectPath ?? project,
+            command: `npm run ${params.scriptId}`,
+            name: params.scriptId,
+            fromDevice: false,
+          })
+          if ('error' in answer) {
+            const err = new Error('script_failed')
+            err.code = answer.error.code
+            throw err
+          }
+          return { terminalId: answer.result.terminal.id }
+        }
         if (method === 'terminals.revokeAccess') {
           revokeCalls.push(params)
           const answer = await service.agentCall({
@@ -1141,18 +1511,12 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
 
   try {
     // 1. UI must NEVER expose generic agentCall, script, allow, asking, or turnEnded actions.
-    for (const badAction of [
-      'agentCall',
-      'script',
-      'runProjectScript',
-      'allow',
-      'asking',
-      'turnEnded',
-    ]) {
+    for (const badAction of ['agentCall', 'script', 'allow', 'asking', 'turnEnded']) {
       await assert.rejects(send(0, { action: badAction }), { code: 'invalid_request' })
     }
+    await assert.rejects(send(0, { action: 'runProjectScript' }), { code: 'invalid_request' })
 
-    // 1b. Unstarted draft row (session === null) rejects runReply, takeOver, handBack, revokeAccess.
+    // 1b. Unstarted draft row (session === null) rejects runReply, runProjectScript, takeOver, handBack, revokeAccess.
     const draftTab = await send(2, { action: 'create', cols: 80, rows: 24 })
     allowedReply.set('2:draft-msg', 'echo hi')
     await assert.rejects(
@@ -1161,10 +1525,12 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
         anchor: 'draft-msg',
         command: 'echo hi',
         notify: true,
-        confirmed: true,
       }),
       { code: 'session_not_started' },
     )
+    await assert.rejects(send(2, { action: 'runProjectScript', scriptId: 'dev' }), {
+      code: 'session_not_started',
+    })
     for (const action of ['takeOver', 'handBack', 'revokeAccess']) {
       await assert.rejects(send(2, { action, terminal: draftTab.tab.terminal }), {
         code: 'session_not_started',
@@ -1434,7 +1800,7 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
     })
     assert('error' in unsolicitedReply && unsolicitedReply.error.code === 'restricted')
 
-    // Reject missing confirmed, bad notify, unsafe command, missing replyCommand, false replyCommand.
+    // Reject explicit confirmed:false, bad notify, unsafe command, missing replyCommand, false replyCommand.
     allowedReply.set('0:msg-1', 'echo hello')
     for (const bad of [
       {
@@ -1444,34 +1810,36 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
         notify: true,
         confirmed: false,
       },
-      { action: 'runReply', anchor: 'msg-1', command: 'echo hello', notify: true },
+      {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo hello',
+        notify: true,
+        confirmed: 'yes',
+      },
       {
         action: 'runReply',
         anchor: 'msg-1',
         command: 'echo hello',
         notify: 'yes',
-        confirmed: true,
       },
       {
         action: 'runReply',
         anchor: 'msg-1',
         command: 'echo\u202ehello',
         notify: true,
-        confirmed: true,
       },
       {
         action: 'runReply',
         anchor: 'msg-1',
         command: 'echo\rhello',
         notify: true,
-        confirmed: true,
       },
       {
         action: 'runReply',
         anchor: 'msg-1',
         command: 'echo hello',
         notify: true,
-        confirmed: true,
         extra: 1,
       },
     ]) {
@@ -1563,7 +1931,7 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
     const multiPty = ptys.at(-1)
     assert(multiPty.input.some((chunk) => chunk === '\x1b[200~echo line-1\recho line-2\x1b[201~\r'))
 
-    // Single-line runReply with notify:true returns notified:true and allows immediate user typing.
+    // Single-line direct runReply (without extra confirmed flag) returns notified:true and allows immediate user typing.
     allowedReply.set('0:msg-one', 'echo single')
     nextPtyInit = (pty) => {
       setTimeout(() => pty.data('$ '), 5)
@@ -1574,12 +1942,74 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
       anchor: 'msg-one',
       command: 'echo single\n',
       notify: true,
-      confirmed: true,
     })
     assert.equal(oneReply.notified, true)
     assert.equal(oneReply.tab.opener, 'reply')
+    assert.equal(oneReply.tab.ownerAgentId, 'codex')
     assert.equal(oneReply.tab.control, 'idle')
     await send(0, { action: 'input', terminal: oneReply.tab.terminal, text: 'y\r' })
+
+    // 8b. Put-in-terminal (create with command { text, run: false }), clear, runProjectScript, and closeAll.
+    await assert.rejects(
+      send(0, {
+        action: 'create',
+        cols: 80,
+        rows: 24,
+        command: { text: 'echo nope', run: true },
+      }),
+      { code: 'invalid_request' },
+    )
+    nextPtyInit = (pty) => {
+      setTimeout(() => pty.data('$ '), 5)
+    }
+    const putTab = await send(0, {
+      action: 'create',
+      cols: 80,
+      rows: 24,
+      command: { text: 'echo draft-only', run: false },
+    })
+    const putPty = ptys.at(-1)
+    for (
+      let i = 0;
+      i < 80 && !putPty.input.some((chunk) => chunk.includes('echo draft-only'));
+      i++
+    ) {
+      await delay(10)
+    }
+    assert(putPty.input.some((chunk) => chunk.includes('echo draft-only') && !chunk.endsWith('\r')))
+    putPty.data('\r\nbefore-clear\r\n')
+    await waitFor(
+      (f) =>
+        f.action === 'screen' &&
+        f.terminal === putTab.tab.terminal &&
+        f.lines?.some((l) => l.includes('before-clear')),
+    )
+    frames.length = 0
+    await send(0, { action: 'clear', terminal: putTab.tab.terminal })
+    const clearedScreen = await waitFor(
+      (f) =>
+        f.action === 'screen' &&
+        f.terminal === putTab.tab.terminal &&
+        !f.lines?.some((l) => l.includes('before-clear')),
+    )
+    assert(!clearedScreen.lines.some((l) => l.includes('before-clear')))
+
+    nextPtyInit = (pty) => {
+      setTimeout(() => pty.data('$ '), 5)
+    }
+    const uiScript = await send(0, { action: 'runProjectScript', scriptId: 'dev' })
+    assert.equal(uiScript.action, 'runProjectScript')
+    assert.equal(uiScript.tab.opener, 'user')
+
+    const closedBatch = await send(0, {
+      action: 'closeAll',
+      terminals: [putTab.tab.terminal, uiScript.tab.terminal],
+    })
+    assert.equal(closedBatch.action, 'closeAll')
+    assert.deepEqual(
+      [...closedBatch.closed].sort(),
+      [putTab.tab.terminal, uiScript.tab.terminal].sort(),
+    )
 
     // 9. script call: rejects fromDevice:true, accepts trusted local fromDevice:false and emits opened.
     const badScript = await service.agentCall({
@@ -1758,14 +2188,38 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
     await assert.rejects(abortingReply)
     assert(ptys.length > ptyCountBeforeAbort)
     assert.equal(ptys.at(-1).stopped, true)
+
+    // 13. busyTerminals reports live busy tabs for update idle checks and fails closed after close().
+    const busyTab = await service.agentCall({
+      kind: 'run',
+      sessionId: 'sess-a',
+      agentId: 'codex',
+      folder: project,
+      command: 'echo idle-check',
+    })
+    assert('result' in busyTab && busyTab.result.kind === 'terminal')
+    const busyTabId = busyTab.result.terminal.id
+    const idleCheck = await service.busyTerminals(500)
+    assert.equal(idleCheck.ok, true)
+    assert.equal(idleCheck.items.length, 0)
+    service.setBusy(busyTabId, true)
+    const busyCheck = await service.busyTerminals(500)
+    assert.equal(busyCheck.ok, true)
+    assert(busyCheck.items.some((item) => item.id === busyTabId))
+    service.setBusy(busyTabId, false)
+    const afterIdleCheck = await service.busyTerminals(500)
+    assert.equal(afterIdleCheck.ok, true)
+    assert.equal(afterIdleCheck.items.length, 0)
   } finally {
     await service.close()
     await rm(scratchRoot, { recursive: true, force: true })
   }
 
-  // After close(), agentCall cleanly returns unavailable.
+  // After close(), agentCall cleanly returns unavailable and busyTerminals fails closed.
   const closedAns = await service.agentCall({ kind: 'list', sessionId: 'sess-a' })
   assert('error' in closedAns && closedAns.error.code === 'unavailable')
+  const closedBusy = await service.busyTerminals(500)
+  assert.deepEqual(closedBusy, { ok: false, items: [] })
 }
 
 if (import.meta.main) {

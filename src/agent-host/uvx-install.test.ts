@@ -50,8 +50,9 @@ function makeUvxDetectContext(
   version: string,
   overrides: Partial<DetectContext> = {},
 ): DetectContext {
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin'
   return {
-    platform: 'darwin',
+    platform,
     env: { PATH: path.dirname(uvxPath) },
     nodeRuntime: NODE_RUNTIME,
     binaryOverride: null,
@@ -130,7 +131,7 @@ describe('uvxLaunchArgs and uvxFetchArgs', () => {
 describe('Minion Code and uvx harness launch detection', () => {
   it('constrains agent-client-protocol<1 for Minion Code in displayCommand and detectAgent', async () => {
     const dir = await tempFolder('kettu-uvx-minion-')
-    const uvxPath = path.join(dir, 'bin', 'uvx')
+    const uvxPath = path.join(dir, 'bin', process.platform === 'win32' ? 'uvx.exe' : 'uvx')
     const adaptersDir = path.join(dir, 'harnesses')
 
     expect(displayCommand(MINION, NODE_RUNTIME, null, adaptersDir, null, '0.1.45')).toEqual({
@@ -209,7 +210,7 @@ describe('Minion Code and uvx harness launch detection', () => {
 
   it('leaves other uvx harnesses such as fast-agent unchanged', async () => {
     const dir = await tempFolder('kettu-uvx-fast-agent-')
-    const uvxPath = path.join(dir, 'bin', 'uvx')
+    const uvxPath = path.join(dir, 'bin', process.platform === 'win32' ? 'uvx.exe' : 'uvx')
     const adaptersDir = path.join(dir, 'harnesses')
 
     expect(displayCommand(FAST_AGENT, NODE_RUNTIME, null, adaptersDir, null, '0.10.1')).toEqual({

@@ -1,15 +1,30 @@
-//! Local Bots form a collapsible group before Pinned, independent of the
-//! six reorderable page shortcuts. A remote thread never receives this data.
-use super::{HoveredItem, Metrics, icon_btn};
+//! Bots belong to the connected host and form a collapsible group before Pinned.
+use super::{HoveredItem, Metrics, agent_mark_color, icon_btn};
 use crate::{
     Page, Workbench,
-    pages::kit::bot_avatar_box,
-    ui::{col, row},
+    bots_live::LiveDetailTab,
+    host::live as host_live,
+    ui::{col, icon, row},
 };
-use gpui::{Context, Div, FontWeight, Stateful, Window, div, prelude::*, px};
+use gpui::{
+    Context, Div, FontWeight, MouseButton, SharedString, Stateful, Window, div, prelude::*, px,
+};
 
-pub(super) fn show_group(live: bool, remote: bool, loaded: bool, failed: bool) -> bool {
-    live && !remote && (loaded || failed)
+const MAX_EXPANDED_CHATS: usize = 6;
+const MAX_FOLDED_AVATARS: usize = 4;
+const MAX_IDLE_STACK_AVATARS: usize = 3;
+const BOT_HEAD_MENU_KEY: &str = "__kettu_bot_head_menu__";
+
+pub(super) fn show_group(live: bool, loaded: bool, failed: bool) -> bool {
+    live && (loaded || failed)
+}
+
+pub(super) fn show_idle_bots_card(live: bool, idle_count: usize, away: bool) -> bool {
+    live && idle_count > 0 && !away
+}
+
+pub(super) fn bot_menu_action_enabled(away: bool, requires_online: bool) -> bool {
+    !away || !requires_online
 }
 
 impl Workbench {
@@ -21,12 +36,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        if self.services_ready() && !self.sessions.is_empty() && self.live_bots.needs_sidebar_load()
-        {
+        if self.services_ready() && self.live_bots.needs_sidebar_load() {
             let view = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = view.update(cx, |this, cx| {
-                    if !this.is_remote_workspace() && this.live_bots.needs_sidebar_load() {
+                    if this.live_bots.needs_sidebar_load() {
                         this.ensure_live_bots_list(cx);
                     }
                 });
@@ -34,7 +48,6 @@ impl Workbench {
         }
         if !show_group(
             self.live.is_some(),
-            self.is_remote_workspace(),
             self.live_bots.is_loaded_for(self.active),
             self.live_bots.error.is_some(),
         ) {
@@ -45,9 +58,21 @@ impl Workbench {
         let open = !self.sidebar.bots_collapsed;
         let dense = self.sidebar.compact_bots;
         let active = self.page == Page::Bots;
+        let head_menu_open = self.live_bots.sidebar_menu_bot.as_deref() == Some(BOT_HEAD_MENU_KEY);
+        let can_import = self.services_ready();
+        let away = self.is_live_bot_home_offline();
         let bots = self.live_bots.sorted_bots();
-        let count = bots.iter().filter(|b| b.status == "running").count();
+        let total_count = bots.len();
+        let running_count = bots.iter().filter(|b| b.status == "running").count();
         let title = t.tr("Bots", "Bot");
+
+        let mut folded_avatars = row().gap(px(2.0)).items_center();
+        if !open && !bots.is_empty() {
+            for bot in bots.iter().take(MAX_FOLDED_AVATARS) {
+                folded_avatars = folded_avatars.child(self.render_live_bot_avatar_quiet(bot, 16.));
+            }
+        }
+
         let head = row()
             .id("live-bot-group")
             .w_full()
@@ -58,6 +83,15 @@ impl Workbench {
             .on_hover(
                 cx.listener(|this, &hov, _, cx| this.set_hovered(HoveredItem::BotsHead, hov, cx)),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.sidebar.close_popups();
+                    this.live_bots.sidebar_menu_bot = Some(BOT_HEAD_MENU_KEY.to_owned());
+                    cx.notify();
+                }),
+            )
             .child(
                 row()
                     .id("live-bot-toggle")
@@ -66,12 +100,13 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .cursor_pointer()
                     .focusable()
                     .tab_stop(true)
                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.live_bots.sidebar_menu_bot = None;
                         this.sidebar.bots_collapsed = !this.sidebar.bots_collapsed;
                         cx.notify();
                     }))
@@ -86,12 +121,20 @@ impl Workbench {
                             }))
                             .child(title),
                     )
-                    .when(!open && count > 0, |el| {
+                    .when(total_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.c("shell-faint"))
+                                .child(total_count.to_string()),
+                        )
+                    })
+                    .when(!open && running_count > 0, |el| {
                         el.child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(t.c("control-on"))
-                                .child(count.to_string()),
+                                .child(format!("· {running_count}")),
                         )
                     })
                     .when(hovered || !open, |el| {
@@ -102,7 +145,8 @@ impl Workbench {
                             t.c("shell-faint"),
                             t,
                         ))
-                    }),
+                    })
+                    .when(!open && total_count > 0, |el| el.child(folded_avatars)),
             )
             .when(!bots.is_empty() && hovered, |el| {
                 el.child(
@@ -130,14 +174,20 @@ impl Workbench {
                     6.,
                     "MoreHorizontalIcon",
                     14.,
-                    t.setting("agents.bots.manage.name"),
+                    t.tr("Bot menu", "Bot 菜单"),
                     t.c("shell-muted"),
                     t.c("shell-chip"),
                     t,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.sidebar.close_popups();
-                    this.navigate(Page::Bots, window, cx);
+                .when(head_menu_open, |el| el.bg(t.c("shell-chip")))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.live_bots.sidebar_menu_bot.as_deref() == Some(BOT_HEAD_MENU_KEY) {
+                        this.live_bots.sidebar_menu_bot = None;
+                    } else {
+                        this.sidebar.close_popups();
+                        this.live_bots.sidebar_menu_bot = Some(BOT_HEAD_MENU_KEY.to_owned());
+                    }
+                    cx.notify();
                 })),
             )
             .child(
@@ -154,33 +204,110 @@ impl Workbench {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.sidebar.close_popups();
+                    this.live_bots.sidebar_menu_bot = None;
                     this.navigate(Page::Bots, window, cx);
                     this.open_live_bot_create(window, cx);
                 })),
             );
         scroller = scroller.child(head);
         *child_ix += 1;
+        if head_menu_open {
+            let head_menu = col()
+                .id("live-bot-head-menu")
+                .w_full()
+                .px(m.row_pad)
+                .py(px(3.))
+                .flex_shrink_0()
+                .child(
+                    col()
+                        .w_full()
+                        .p(px(4.))
+                        .gap(px(2.))
+                        .rounded(px(8.))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .shadow(super::popover_shadows(t))
+                        .when(can_import, |el| {
+                            el.child(bot_head_menu_row(
+                                "live-bot-head-import",
+                                "InboxDownloadIcon",
+                                t.tr("Import Bot…", "导入 Bot…"),
+                                t,
+                                cx.listener(|this, _, window, cx| {
+                                    this.sidebar.close_popups();
+                                    this.live_bots.sidebar_menu_bot = None;
+                                    this.open_migration_bot_import_entry(window, cx);
+                                }),
+                            ))
+                        })
+                        .child(bot_head_menu_row(
+                            "live-bot-head-open",
+                            "RoboticIcon",
+                            t.tr("Open Bot page", "打开 Bot 页"),
+                            t,
+                            cx.listener(|this, _, window, cx| {
+                                this.sidebar.close_popups();
+                                this.live_bots.sidebar_menu_bot = None;
+                                this.navigate(Page::Bots, window, cx);
+                            }),
+                        )),
+                );
+            scroller = scroller.child(head_menu);
+            *child_ix += 1;
+        }
         if let Some(body) =
             crate::ui::disclosure_opt("live-bot-group-body", open, t, window, cx, |_, cx| {
                 let mut list = col().w_full();
+                if bots.is_empty() && self.live_bots.error.is_some() {
+                    list = list.child(
+                        row()
+                            .id("live-sidebar-bots-retry")
+                            .h(px(28.))
+                            .px(m.row_pad)
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("shell-hover")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_live_bots(cx);
+                            }))
+                            .child(icon("Alert02Icon", 13., t.c("danger")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(t.ui - 1.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(t.tr("Failed to load · Retry", "载入失败 · 点击重试")),
+                            ),
+                    );
+                }
+
                 for (index, bot) in bots.into_iter().enumerate() {
                     let selected =
                         active && self.live_bots.selected_bot_id.as_ref() == Some(&bot.id);
+                    let active_chats: Vec<_> = bot.active_chats().collect();
+                    let has_multiple_chats = active_chats.len() > 1;
+                    let expanded = has_multiple_chats
+                        && self.live_bots.sidebar_expanded_bots.contains(&bot.id);
+                    let menu_open =
+                        self.live_bots.sidebar_menu_bot.as_deref() == Some(bot.id.as_str());
                     let id = bot.id.clone();
                     let new_id = bot.id.clone();
-                    let badge = bot_avatar_box(
-                        bot.avatar.palette(),
-                        bot.avatar.badge_name(&bot.name),
-                        if dense { 20. } else { 28. },
-                        t,
-                    );
+                    let expand_id = bot.id.clone();
+                    let menu_id = bot.id.clone();
+                    let badge =
+                        self.render_live_bot_avatar_quiet(bot, if dense { 20. } else { 28. });
+                    let mark = host_live::mark(&bot.agent_id);
+                    let needs_total = bot.needs_you_count;
                     let subtitle = if bot.paused {
                         t.tr("Paused", "已暂停").to_owned()
-                    } else if bot.needs_you_count > 0 {
+                    } else if needs_total > 0 {
                         if t.zh {
-                            format!("{} 项需要你处理", bot.needs_you_count)
+                            format!("{needs_total} 项需要你处理")
                         } else {
-                            format!("{} need your attention", bot.needs_you_count)
+                            format!("{needs_total} need your attention")
                         }
                     } else if bot.active_count > 0 {
                         if t.zh {
@@ -188,6 +315,8 @@ impl Workbench {
                         } else {
                             format!("{} running", bot.active_count)
                         }
+                    } else if !bot.grant_holds.is_empty() {
+                        t.tr("Grant awaits confirmation", "有待确认授权").to_owned()
                     } else {
                         format!("@{}", bot.handle)
                     };
@@ -196,11 +325,13 @@ impl Workbench {
                         .h(px(if dense { 30. } else { 46. }))
                         .px(m.row_pad)
                         .w_full()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .flex_shrink_0()
                         .rounded(px(7.))
-                        .when(selected, |el| el.bg(t.c("shell-select")))
-                        .when(!selected, |el| el.hover(|s| s.bg(t.c("shell-hover"))))
+                        .when(selected && !expanded, |el| el.bg(t.c("shell-select")))
+                        .when(!(selected && !expanded), |el| {
+                            el.hover(|s| s.bg(t.c("shell-hover")))
+                        })
                         .child(
                             row()
                                 .id(("live-sidebar-bot-detail", index))
@@ -215,6 +346,7 @@ impl Workbench {
                                 .focus_visible(|s| s.bg(t.c("control-on-tint")))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.sidebar.close_popups();
+                                    this.live_bots.sidebar_menu_bot = None;
                                     this.navigate(Page::Bots, window, cx);
                                     this.select_live_bot(id.clone(), window, cx);
                                 }))
@@ -224,17 +356,33 @@ impl Workbench {
                                         .flex_1()
                                         .min_w_0()
                                         .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(t.ui))
-                                                .line_height(px(18.))
-                                                .child(bot.name.clone()),
+                                            row()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(t.ui))
+                                                        .line_height(px(18.))
+                                                        .child(bot.name.clone()),
+                                                )
+                                                .child(icon(mark, 11.5, agent_mark_color(mark, t)))
+                                                .when(bot.collab.private, |el| {
+                                                    el.child(icon(
+                                                        "SquareLock02Icon",
+                                                        11.,
+                                                        t.c("shell-faint"),
+                                                    ))
+                                                }),
                                         )
                                         .when(!dense, |el| {
                                             el.child(
                                                 div()
                                                     .truncate()
-                                                    .text_color(t.c("shell-muted"))
+                                                    .text_color(if needs_total > 0 {
+                                                        t.c("warning")
+                                                    } else {
+                                                        t.c("shell-muted")
+                                                    })
                                                     .line_height(px(15.))
                                                     .text_size(px(t.ui - 2.))
                                                     .child(subtitle),
@@ -242,17 +390,70 @@ impl Workbench {
                                         }),
                                 ),
                         )
-                        .when(bot.unread, |el| {
+                        .when(needs_total > 0, |el| {
+                            el.child(div().size(px(6.)).rounded_full().bg(t.c("warning")))
+                        })
+                        .when(needs_total == 0 && bot.unread, |el| {
                             el.child(div().size(px(6.)).rounded_full().bg(t.c("control-on")))
                         })
-                        .when(!bot.paused, |el| {
+                        .when(has_multiple_chats, |el| {
+                            el.child(
+                                row()
+                                    .id(("live-sidebar-bot-expand", index))
+                                    .h(px(20.))
+                                    .px(px(5.))
+                                    .gap(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .when(expanded, |el| el.bg(t.c("shell-chip")))
+                                    .hover(|s| s.bg(t.c("shell-chip")))
+                                    .text_size(px(10.5))
+                                    .text_color(t.c("shell-muted"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.live_bots.sidebar_expanded_bots.remove(&expand_id)
+                                        {
+                                            this.live_bots
+                                                .sidebar_expanded_bots
+                                                .insert(expand_id.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(active_chats.len().to_string()),
+                            )
+                        })
+                        .child(
+                            icon_btn(
+                                ("live-sidebar-bot-more", index),
+                                (22., 22.),
+                                6.,
+                                "MoreHorizontalIcon",
+                                13.,
+                                t.tr("More actions", "更多操作"),
+                                t.c("shell-muted"),
+                                t.c("shell-chip"),
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if this.live_bots.sidebar_menu_bot.as_deref()
+                                        == Some(menu_id.as_str())
+                                    {
+                                        this.live_bots.sidebar_menu_bot = None;
+                                    } else {
+                                        this.live_bots.sidebar_menu_bot = Some(menu_id.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .when(!bot.paused && bot_menu_action_enabled(away, true), |el| {
                             el.child(
                                 icon_btn(
                                     ("live-sidebar-bot-chat", index),
-                                    (24., 24.),
+                                    (22., 22.),
                                     6.,
                                     "Add01Icon",
-                                    14.,
+                                    13.5,
                                     t.tr("New chat", "新建对话"),
                                     t.c("shell-muted"),
                                     t.c("shell-chip"),
@@ -261,6 +462,7 @@ impl Workbench {
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.sidebar.close_popups();
+                                        this.live_bots.sidebar_menu_bot = None;
                                         this.navigate(Page::Bots, window, cx);
                                         this.select_live_bot(new_id.clone(), window, cx);
                                         this.start_live_bot_new_chat(new_id.clone(), cx);
@@ -269,6 +471,329 @@ impl Workbench {
                             )
                         });
                     list = list.child(item);
+
+                    if menu_open {
+                        let bid_edit = bot.id.clone();
+                        let bid_set = bot.id.clone();
+                        let bid_ws = bot.id.clone();
+                        let bid_exp = bot.id.clone();
+                        let bid_pause = bot.id.clone();
+                        let bid_del = bot.id.clone();
+                        let next_paused = !bot.paused;
+                        let revealable = !self.is_remote_workspace();
+                        let online_ok = bot_menu_action_enabled(away, true);
+                        list = list.child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .pl(m.indent_pad)
+                                .pr(m.row_pad)
+                                .py(px(3.))
+                                .child(sidebar_mini_action(
+                                    ("sb-bot-act-edit", index),
+                                    t.tr("Edit", "编辑"),
+                                    false,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.live_bots.sidebar_menu_bot = None;
+                                        this.navigate(Page::Bots, window, cx);
+                                        this.select_live_bot(bid_edit.clone(), window, cx);
+                                        this.open_live_bot_edit(&bid_edit, window, cx);
+                                    }),
+                                ))
+                                .child(sidebar_mini_action(
+                                    ("sb-bot-act-settings", index),
+                                    t.tr("Settings", "设置"),
+                                    false,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.live_bots.sidebar_menu_bot = None;
+                                        this.navigate(Page::Bots, window, cx);
+                                        this.select_live_bot(bid_set.clone(), window, cx);
+                                        this.live_bots.detail_tab = LiveDetailTab::Overview;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .when(revealable && online_ok, |el| {
+                                    el.child(sidebar_mini_action(
+                                        ("sb-bot-act-workspace", index),
+                                        t.tr("Workspace", "工作区"),
+                                        false,
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.live_bots.sidebar_menu_bot = None;
+                                            this.reveal_live_bot_workspace(bid_ws.clone(), cx);
+                                        }),
+                                    ))
+                                })
+                                .when(online_ok, |el| {
+                                    el.child(sidebar_mini_action(
+                                        ("sb-bot-act-export", index),
+                                        t.tr("Export…", "导出…"),
+                                        false,
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.live_bots.sidebar_menu_bot = None;
+                                            this.export_live_bot(bid_exp.clone(), cx);
+                                        }),
+                                    ))
+                                    .child(sidebar_mini_action(
+                                        ("sb-bot-act-pause", index),
+                                        if bot.paused {
+                                            t.tr("Resume", "恢复")
+                                        } else {
+                                            t.tr("Pause", "暂停")
+                                        },
+                                        false,
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.live_bots.sidebar_menu_bot = None;
+                                            this.toggle_live_bot_paused(
+                                                bid_pause.clone(),
+                                                next_paused,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(
+                                        sidebar_mini_action(
+                                            ("sb-bot-act-del", index),
+                                            t.tr("Delete", "删除"),
+                                            true,
+                                            t,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.live_bots.sidebar_menu_bot = None;
+                                                this.navigate(Page::Bots, window, cx);
+                                                this.select_live_bot(bid_del.clone(), window, cx);
+                                                this.begin_delete_live_bot(bid_del.clone(), cx);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        );
+                    }
+
+                    if expanded {
+                        let active_chat_id = bot
+                            .active_chat(self.live_bots.selected_chat_id.as_deref())
+                            .map(|c| c.id.as_str());
+                        let open_chat_total = bot
+                            .chat_page
+                            .as_ref()
+                            .map(|p| p.open_total)
+                            .unwrap_or(active_chats.len())
+                            .max(active_chats.len());
+                        for (ci, chat) in active_chats.iter().take(MAX_EXPANDED_CHATS).enumerate() {
+                            let chat_sel = selected && active_chat_id == Some(chat.id.as_str());
+                            let chat_menu_open = self
+                                .live_bots
+                                .sidebar_menu_chat
+                                .as_ref()
+                                .is_some_and(|(b, c)| b == &bot.id && c == &chat.id);
+                            let bid_c = bot.id.clone();
+                            let cid_c = chat.id.clone();
+                            let bid_cm = bot.id.clone();
+                            let cid_cm = chat.id.clone();
+                            let chat_title: SharedString = if !chat.title.is_empty() {
+                                chat.title.clone().into()
+                            } else if chat.is_default || chat.kind == "main" {
+                                t.tr("Main chat", "主对话").into()
+                            } else if t.zh {
+                                format!("对话 {}", ci + 1).into()
+                            } else {
+                                format!("Chat {}", ci + 1).into()
+                            };
+                            let row_idx = index * 16 + ci;
+                            list = list.child(
+                                row()
+                                    .id(("live-sidebar-bot-subchat", row_idx))
+                                    .h(px(26.))
+                                    .pl(m.indent_pad)
+                                    .pr(m.row_pad)
+                                    .w_full()
+                                    .gap(px(4.))
+                                    .rounded(px(6.))
+                                    .when(chat_sel, |el| el.bg(t.c("shell-select")))
+                                    .when(!chat_sel, |el| el.hover(|s| s.bg(t.c("shell-hover"))))
+                                    .child(
+                                        row()
+                                            .id(("live-sidebar-bot-subchat-open", row_idx))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .gap(px(5.))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.sidebar.close_popups();
+                                                this.live_bots.sidebar_menu_bot = None;
+                                                this.live_bots.sidebar_menu_chat = None;
+                                                this.navigate(Page::Bots, window, cx);
+                                                this.select_live_bot(bid_c.clone(), window, cx);
+                                                this.live_bots.detail_tab = LiveDetailTab::Chat;
+                                                this.select_live_bot_chat(
+                                                    cid_c.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .when(chat.is_default, |el| {
+                                                el.child(icon("StarIcon", 11., t.c("shell-faint")))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(px(t.ui - 1.))
+                                                    .text_color(if chat_sel {
+                                                        t.c("shell-ink")
+                                                    } else {
+                                                        t.c("shell-muted")
+                                                    })
+                                                    .child(chat_title.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        icon_btn(
+                                            ("live-sidebar-bot-subchat-more", row_idx),
+                                            (20., 20.),
+                                            5.,
+                                            "MoreHorizontalIcon",
+                                            12.,
+                                            t.tr("Chat actions", "对话操作"),
+                                            t.c("shell-muted"),
+                                            t.c("shell-chip"),
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let key = (bid_cm.clone(), cid_cm.clone());
+                                                if this.live_bots.sidebar_menu_chat.as_ref()
+                                                    == Some(&key)
+                                                {
+                                                    this.live_bots.sidebar_menu_chat = None;
+                                                } else {
+                                                    this.live_bots.sidebar_menu_bot = None;
+                                                    this.live_bots.sidebar_menu_chat = Some(key);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            );
+                            if chat_menu_open && bot_menu_action_enabled(away, true) {
+                                let is_empty = chat.session_id.is_none();
+                                let can_set_default = !chat.is_default && chat.kind != "channel";
+                                let can_archive = !is_empty || open_chat_total > 1;
+                                let mut sub_acts = row()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .pl(m.indent_pad + px(8.))
+                                    .pr(m.row_pad)
+                                    .py(px(2.));
+                                if is_empty {
+                                    if open_chat_total > 1 {
+                                        let bid_cl = bot.id.clone();
+                                        let cid_cl = chat.id.clone();
+                                        sub_acts = sub_acts.child(sidebar_mini_action(
+                                            ("sb-subchat-close", row_idx),
+                                            t.tr("Close", "关闭"),
+                                            false,
+                                            t,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.live_bots.sidebar_menu_chat = None;
+                                                this.archive_live_bot_chat(
+                                                    bid_cl.clone(),
+                                                    cid_cl.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ));
+                                    }
+                                } else {
+                                    let bid_ren = bot.id.clone();
+                                    let cid_ren = chat.id.clone();
+                                    let title_ren = chat_title.to_string();
+                                    sub_acts = sub_acts.child(sidebar_mini_action(
+                                        ("sb-subchat-ren", row_idx),
+                                        t.tr("Rename", "改名"),
+                                        false,
+                                        t,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.live_bots.sidebar_menu_chat = None;
+                                            this.navigate(Page::Bots, window, cx);
+                                            this.select_live_bot(bid_ren.clone(), window, cx);
+                                            this.live_bots.detail_tab = LiveDetailTab::Chat;
+                                            this.select_live_bot_chat(cid_ren.clone(), window, cx);
+                                            this.begin_rename_live_bot_chat(
+                                                bid_ren.clone(),
+                                                cid_ren.clone(),
+                                                title_ren.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ));
+                                    if can_set_default {
+                                        let bid_def = bot.id.clone();
+                                        let cid_def = chat.id.clone();
+                                        sub_acts = sub_acts.child(sidebar_mini_action(
+                                            ("sb-subchat-def", row_idx),
+                                            t.tr("Default", "设为默认"),
+                                            false,
+                                            t,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.live_bots.sidebar_menu_chat = None;
+                                                this.set_default_live_bot_chat(
+                                                    bid_def.clone(),
+                                                    cid_def.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ));
+                                    }
+                                    if can_archive {
+                                        let bid_ar = bot.id.clone();
+                                        let cid_ar = chat.id.clone();
+                                        sub_acts = sub_acts.child(sidebar_mini_action(
+                                            ("sb-subchat-arch", row_idx),
+                                            t.tr("Archive", "归档"),
+                                            false,
+                                            t,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.live_bots.sidebar_menu_chat = None;
+                                                this.archive_live_bot_chat(
+                                                    bid_ar.clone(),
+                                                    cid_ar.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ));
+                                    }
+                                    let bid_dc = bot.id.clone();
+                                    let cid_dc = chat.id.clone();
+                                    sub_acts = sub_acts.child(sidebar_mini_action(
+                                        ("sb-subchat-del", row_idx),
+                                        t.tr("Delete", "删除"),
+                                        true,
+                                        t,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.live_bots.sidebar_menu_chat = None;
+                                            this.navigate(Page::Bots, window, cx);
+                                            this.select_live_bot(bid_dc.clone(), window, cx);
+                                            this.live_bots.detail_tab = LiveDetailTab::Chat;
+                                            this.select_live_bot_chat(cid_dc.clone(), window, cx);
+                                            this.live_bots.confirm_delete_chat =
+                                                Some((bid_dc.clone(), cid_dc.clone()));
+                                            cx.notify();
+                                        }),
+                                    ));
+                                }
+                                list = list.child(sub_acts);
+                            }
+                        }
+                    }
                 }
                 list.into_any_element()
             })
@@ -277,5 +802,225 @@ impl Workbench {
             *child_ix += 1;
         }
         scroller
+    }
+
+    /// Standalone sidebar-footer card for Bots idle 30+ days with no active entries,
+    /// matching upstream `IdleBotsCard` (`idle-bots-card.tsx`).
+    /// Ready for the global sidebar footer in `sidebar.rs` to stack alongside `star_card`.
+    #[allow(dead_code)]
+    pub(crate) fn render_sidebar_idle_bots_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let away = self.is_live_bot_home_offline();
+        let idle_bots = self.idle_eligible_live_bots();
+        if !show_idle_bots_card(self.live.is_some(), idle_bots.len(), away) {
+            return None;
+        }
+        let t = self.theme;
+        let count = idle_bots.len();
+        let idle_ids: Vec<String> = idle_bots.iter().map(|b| b.id.clone()).collect();
+        let shown_count = if count > MAX_IDLE_STACK_AVATARS {
+            MAX_IDLE_STACK_AVATARS - 1
+        } else {
+            count
+        };
+        let hidden = count.saturating_sub(shown_count);
+        let mut avatars = row().items_center().flex_shrink_0();
+        for (idx, bot) in idle_bots.iter().take(shown_count).enumerate() {
+            avatars = avatars.child(
+                div()
+                    .when(idx > 0, |el| el.ml(px(-6.0)))
+                    .p(px(1.5))
+                    .rounded_full()
+                    .bg(t.c("shell-card"))
+                    .child(self.render_live_bot_avatar_quiet(bot, 20.0)),
+            );
+        }
+        if hidden > 0 {
+            avatars = avatars.child(
+                div()
+                    .ml(px(3.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("shell-muted"))
+                    .child(format!("+{hidden}")),
+            );
+        }
+
+        let title: SharedString = if t.zh {
+            format!("{count} 个闲置 Bot").into()
+        } else if count == 1 {
+            "1 idle Bot".into()
+        } else {
+            format!("{count} idle Bots").into()
+        };
+        let note = t.tr("No work for 30+ days", "超过 30 天未活动");
+
+        Some(
+            col()
+                .w_full()
+                .p(px(10.0))
+                .gap(px(8.0))
+                .rounded(px(11.0))
+                .bg(t.c("shell-card"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(avatars)
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(t.ui - 0.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("shell-ink"))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(t.ui - 2.0))
+                                        .text_color(t.c("shell-muted"))
+                                        .child(note),
+                                ),
+                        )
+                        .child(
+                            icon_btn(
+                                "sidebar-idle-bots-dismiss",
+                                (20., 20.),
+                                10.,
+                                "Cancel01Icon",
+                                11.5,
+                                t.tr("Dismiss reminder", "忽略此提醒"),
+                                t.c("shell-faint"),
+                                t.c("shell-chip"),
+                                t,
+                            )
+                            .when(self.live_bots.is_mutating(), |el| el.opacity(0.5))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dismiss_idle_live_bots(idle_ids.clone(), cx);
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    row()
+                        .id("sidebar-idle-bots-review")
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .gap(px(5.0))
+                        .justify_center()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .bg(t.c("primary-from"))
+                        .text_size(px(t.ui - 1.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("primary-foreground"))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("primary-hover-from")))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.sidebar.close_popups();
+                            this.live_bots.sidebar_menu_bot = None;
+                            this.live_bots.idle_review_open = true;
+                            this.live_bots.idle_review_selected.clear();
+                            this.navigate(Page::Bots, window, cx);
+                            cx.notify();
+                        }))
+                        .child(t.tr("Review", "整理清理"))
+                        .child(icon("ArrowRight01Icon", 12.5, t.c("primary-foreground"))),
+                ),
+        )
+    }
+}
+
+fn sidebar_mini_action(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    danger: bool,
+    t: crate::ui::Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(22.))
+        .px(px(7.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .bg(t.c("shell-chip"))
+        .hover(|s| s.bg(t.c("shell-hover")))
+        .text_size(px(11.))
+        .text_color(if danger {
+            t.c("danger")
+        } else {
+            t.c("shell-ink")
+        })
+        .on_click(on_click)
+        .child(label)
+}
+
+fn bot_head_menu_row(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    t: crate::ui::Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .w_full()
+        .h(px(28.))
+        .px(px(8.))
+        .gap(px(8.))
+        .rounded(px(6.))
+        .items_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(t.c("shell-hover")))
+        .active(|s| s.bg(t.c("shell-select")))
+        .on_click(on_click)
+        .child(icon(icon_name, 13.5, t.c("shell-muted")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(t.ui - 0.5))
+                .text_color(t.c("shell-ink"))
+                .child(label),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_group_requires_live_and_loaded_or_failed() {
+        assert!(!show_group(false, true, false));
+        assert!(!show_group(true, false, false));
+        assert!(show_group(true, true, false));
+        assert!(show_group(true, false, true));
+    }
+
+    #[test]
+    fn idle_bots_card_requires_live_non_empty_and_online() {
+        assert!(show_idle_bots_card(true, 2, false));
+        assert!(!show_idle_bots_card(false, 2, false));
+        assert!(!show_idle_bots_card(true, 0, false));
+        assert!(!show_idle_bots_card(true, 2, true));
+    }
+
+    #[test]
+    fn offline_bot_menu_disables_mutating_actions_only() {
+        assert!(bot_menu_action_enabled(false, true));
+        assert!(bot_menu_action_enabled(false, false));
+        assert!(bot_menu_action_enabled(true, false));
+        assert!(!bot_menu_action_enabled(true, true));
     }
 }

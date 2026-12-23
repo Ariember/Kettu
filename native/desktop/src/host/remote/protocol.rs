@@ -67,7 +67,40 @@ pub(crate) fn format_sidebar_host_name(name: &str, host_id: &str, zh: bool) -> S
 pub(crate) fn is_allowed_remote_service(service: &str) -> bool {
     matches!(
         service,
-        "options" | "sessions" | "projects" | "files" | "git" | "review" | "search" | "terminal"
+        "options"
+            | "sessions"
+            | "insights"
+            | "computer"
+            | "projects"
+            | "files"
+            | "git"
+            | "review"
+            | "search"
+            | "terminal"
+            | "usage"
+            | "inbox"
+            | "artifacts"
+            | "routines"
+            | "market"
+            | "bots"
+            | "workflows"
+            | "tasks"
+            | "roles"
+            | "memory"
+            | "migration"
+            | "providers"
+            | "providerBridge"
+            | "access"
+            | "worktrees"
+            | "recovery"
+            | "handoff"
+            | "turnundo"
+            | "sideagents"
+            | "admin"
+            | "commands"
+            | "rewind"
+            | "queueundo"
+            | "board"
     )
 }
 
@@ -76,18 +109,13 @@ pub(crate) fn is_allowed_remote_service(service: &str) -> bool {
 /// these are dropped silently so they never touch local settings/credentials
 /// and never spam error toasts.
 pub(crate) fn is_silent_local_service(service: &str) -> bool {
-    matches!(
-        service,
-        "settings" | "inbox" | "tasks" | "drafts" | "usage" | "account"
-    )
+    matches!(service, "settings" | "drafts" | "account" | "linkpreview")
 }
 
 pub(crate) fn remote_restricted_notice(service: &str, zh: bool) -> &'static str {
     match (service, zh) {
         ("terminal", true) => "远端终端当前不可用或未获对端授权。",
         ("terminal", false) => "Remote terminal is unavailable or not permitted by the host.",
-        ("worktrees", true) => "远端主机窗口暂不支持工作树操作。",
-        ("worktrees", false) => "Worktree actions are unavailable in a remote host window.",
         (_, true) => "远端主机窗口暂不支持此功能。",
         (_, false) => "This feature is unavailable in a remote host window.",
     }
@@ -120,6 +148,83 @@ pub(crate) struct RemoteHostMeta {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct HostLoadCpu {
+    pub percent: f32,
+    pub cores: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct HostLoadMemory {
+    pub used: u64,
+    pub total: u64,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct HostLoadDisk {
+    pub name: String,
+    pub free: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLoadIo {
+    pub read_per_second: u64,
+    pub write_per_second: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLoadNetwork {
+    pub receive_per_second: u64,
+    pub send_per_second: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLoadBattery {
+    #[serde(default)]
+    pub percent: Option<f32>,
+    pub charging: bool,
+    pub on_battery: bool,
+    #[serde(default)]
+    pub minutes_left: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLoadPower {
+    #[serde(default)]
+    pub system_watts: Option<f32>,
+    #[serde(default)]
+    pub cpu_watts: Option<f32>,
+    #[serde(default)]
+    pub battery_watts: Option<f32>,
+    #[serde(default)]
+    pub battery_state: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct HostLoad {
+    pub at: i64,
+    pub cpu: HostLoadCpu,
+    pub memory: HostLoadMemory,
+    #[serde(default)]
+    pub disk: Option<HostLoadDisk>,
+    #[serde(default)]
+    pub io: Option<HostLoadIo>,
+    #[serde(default)]
+    pub network: Option<HostLoadNetwork>,
+    #[serde(default)]
+    pub battery: Option<HostLoadBattery>,
+    #[serde(default)]
+    pub power: Option<HostLoadPower>,
+    #[serde(default)]
+    pub container: Option<bool>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub(super) enum RemoteReply {
@@ -134,6 +239,10 @@ pub(super) enum RemoteReply {
         ok: bool,
     },
     Close {},
+    LoadWatch {
+        load: HostLoad,
+    },
+    LoadUnwatch {},
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,6 +271,12 @@ pub(super) enum RemotePush {
         workspace_id: String,
         generation: u64,
         host: RemoteHostMeta,
+    },
+    HostLoad {
+        #[serde(rename = "workspaceId")]
+        workspace_id: String,
+        generation: u64,
+        load: HostLoad,
     },
 }
 
@@ -197,6 +312,13 @@ pub(super) enum SendOutcome {
     },
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum LoadWatchOutcome {
+    Loaded { client_id: u64, load: HostLoad },
+    Unsupported { client_id: u64 },
+    Failed { client_id: u64, code: String },
+}
+
 #[derive(Debug)]
 pub(super) struct SlotRecord {
     pub client_id: u64,
@@ -206,6 +328,7 @@ pub(super) struct SlotRecord {
     pub open_token: Option<u32>,
     pub workspace_id: Option<String>,
     pub pending_sends: HashSet<u32>,
+    pub pending_load_watches: HashSet<u32>,
     pub connected: bool,
 }
 
@@ -251,6 +374,7 @@ impl Registry {
                 open_token: None,
                 workspace_id: None,
                 pending_sends: HashSet::new(),
+                pending_load_watches: HashSet::new(),
                 connected: false,
             },
         );
@@ -262,6 +386,7 @@ impl Registry {
             slot.open_token = Some(token);
             slot.workspace_id = None;
             slot.pending_sends.clear();
+            slot.pending_load_watches.clear();
             slot.connected = false;
         }
     }
@@ -280,6 +405,7 @@ impl Registry {
         slot.generation = next_gen;
         slot.open_token = None;
         slot.pending_sends.clear();
+        slot.pending_load_watches.clear();
         slot.connected = false;
         Some((host_id, next_gen, old))
     }
@@ -353,6 +479,54 @@ impl Registry {
         }
     }
 
+    pub(super) fn track_load_watch(&mut self, client_id: u64, generation: u64, token: u32) {
+        if let Some(slot) = self.slots.get_mut(&client_id)
+            && slot.connected
+            && slot.generation == generation
+        {
+            slot.pending_load_watches.insert(token);
+        }
+    }
+
+    pub(super) fn confirm_load_watch(
+        &mut self,
+        token: u32,
+        reply: &Result<RemoteReply, String>,
+    ) -> Option<LoadWatchOutcome> {
+        let client_id = self
+            .slots
+            .values()
+            .find(|slot| slot.pending_load_watches.contains(&token))
+            .map(|slot| slot.client_id)?;
+        let slot = self.slots.get_mut(&client_id)?;
+        slot.pending_load_watches.remove(&token);
+        if !slot.connected {
+            return None;
+        }
+        match reply {
+            Ok(RemoteReply::LoadWatch { load }) => Some(LoadWatchOutcome::Loaded {
+                client_id,
+                load: load.clone(),
+            }),
+            Err(code)
+                if matches!(
+                    code.as_str(),
+                    "unsupported_op" | "unknown_method" | "unsupported_version"
+                ) =>
+            {
+                Some(LoadWatchOutcome::Unsupported { client_id })
+            }
+            Err(code) => Some(LoadWatchOutcome::Failed {
+                client_id,
+                code: code.clone(),
+            }),
+            Ok(_) => Some(LoadWatchOutcome::Failed {
+                client_id,
+                code: "request_failed".into(),
+            }),
+        }
+    }
+
     pub(super) fn track_send(
         &mut self,
         client_id: u64,
@@ -423,6 +597,7 @@ impl Registry {
         slot.workspace_id = None;
         slot.open_token = None;
         slot.pending_sends.clear();
+        slot.pending_load_watches.clear();
         Some(client_id)
     }
 
@@ -451,6 +626,7 @@ impl Registry {
         slot.connected = false;
         slot.open_token = None;
         slot.pending_sends.clear();
+        slot.pending_load_watches.clear();
         slot.workspace_id.take().map(|workspace_id| CloseTarget {
             workspace_id,
             generation,
@@ -472,6 +648,7 @@ impl Registry {
             slot.open_token = None;
             slot.workspace_id = None;
             slot.pending_sends.clear();
+            slot.pending_load_watches.clear();
             ids.push(slot.client_id);
         }
         ids
@@ -507,21 +684,168 @@ mod tests {
     }
 
     #[test]
-    fn remote_service_whitelist_allows_remote_terminal_and_blocks_local_services() {
+    fn remote_service_whitelist_allows_host_services_and_isolates_desktop_local_services() {
         for allowed in [
-            "options", "sessions", "projects", "files", "git", "review", "search", "terminal",
+            "options",
+            "sessions",
+            "insights",
+            "computer",
+            "projects",
+            "files",
+            "git",
+            "review",
+            "search",
+            "terminal",
+            "usage",
+            "inbox",
+            "artifacts",
+            "routines",
+            "market",
+            "bots",
+            "workflows",
+            "tasks",
+            "roles",
+            "memory",
+            "migration",
+            "providers",
+            "providerBridge",
+            "access",
+            "worktrees",
+            "recovery",
+            "handoff",
+            "turnundo",
+            "sideagents",
+            "admin",
+            "commands",
+            "rewind",
+            "queueundo",
+            "board",
         ] {
-            assert!(is_allowed_remote_service(allowed));
+            assert!(
+                is_allowed_remote_service(allowed),
+                "expected {allowed} allowed"
+            );
             assert!(!is_silent_local_service(allowed));
         }
-        for silent in ["settings", "inbox", "tasks", "drafts", "usage", "account"] {
+        for silent in ["settings", "drafts", "account", "linkpreview"] {
             assert!(!is_allowed_remote_service(silent));
             assert!(is_silent_local_service(silent));
         }
-        for blocked in ["worktrees", "access", "admin", "remote", "hosting", "rd"] {
+        for blocked in [
+            "hosts", "hosting", "tunnels", "remote", "rd", "ssh", "sharing", "devices",
+        ] {
             assert!(!is_allowed_remote_service(blocked));
             assert!(!is_silent_local_service(blocked));
         }
+    }
+
+    #[test]
+    fn host_load_push_and_reply_deserialize_cleanly() {
+        let reply: RemoteReply = serde_json::from_value(serde_json::json!({
+            "action": "loadWatch",
+            "load": {
+                "at": 10_000,
+                "cpu": { "percent": 32.5, "cores": 8 },
+                "memory": { "used": 4_000_000_000u64, "total": 16_000_000_000u64, "state": "normal" }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(reply, RemoteReply::LoadWatch { load } if load.cpu.cores == 8));
+
+        let push: RemotePush = serde_json::from_value(serde_json::json!({
+            "event": "hostLoad",
+            "workspaceId": "ws-1",
+            "generation": 2,
+            "load": {
+                "at": 12_000,
+                "cpu": { "percent": 41.0, "cores": 8 },
+                "memory": { "used": 4_200_000_000u64, "total": 16_000_000_000u64, "state": "normal" }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            push,
+            RemotePush::HostLoad { workspace_id, generation: 2, .. } if workspace_id == "ws-1"
+        ));
+
+        let unwatch_ok: RemoteReply = serde_json::from_value(serde_json::json!({
+            "action": "loadUnwatch",
+            "ok": true
+        }))
+        .unwrap();
+        assert!(matches!(unwatch_ok, RemoteReply::LoadUnwatch {}));
+        let unwatch_false: RemoteReply = serde_json::from_value(serde_json::json!({
+            "action": "loadUnwatch",
+            "ok": false
+        }))
+        .unwrap();
+        assert!(matches!(unwatch_false, RemoteReply::LoadUnwatch {}));
+    }
+
+    #[test]
+    fn confirm_load_watch_distinguishes_loaded_unsupported_failed_and_disconnected() {
+        let mut reg = Registry::default();
+        let (cid, gen1) = reg.allocate_slot("host-load".into(), "Load Host".into());
+        reg.begin_open(cid, 1);
+        let _ = reg.confirm_open(
+            1,
+            Ok(RemoteReply::Open {
+                workspace_id: "ws-load".into(),
+                generation: gen1,
+                host: None,
+            }),
+        );
+
+        let load = HostLoad {
+            at: 5_000,
+            cpu: HostLoadCpu {
+                percent: 25.0,
+                cores: 4,
+            },
+            memory: HostLoadMemory {
+                used: 2_000_000_000,
+                total: 8_000_000_000,
+                state: "normal".into(),
+            },
+            disk: None,
+            io: None,
+            network: None,
+            battery: None,
+            power: None,
+            container: None,
+        };
+
+        reg.track_load_watch(cid, gen1, 10);
+        assert_eq!(
+            reg.confirm_load_watch(10, &Ok(RemoteReply::LoadWatch { load: load.clone() })),
+            Some(LoadWatchOutcome::Loaded {
+                client_id: cid,
+                load,
+            })
+        );
+
+        reg.track_load_watch(cid, gen1, 11);
+        assert_eq!(
+            reg.confirm_load_watch(11, &Err("unsupported_op".into())),
+            Some(LoadWatchOutcome::Unsupported { client_id: cid })
+        );
+
+        reg.track_load_watch(cid, gen1, 12);
+        assert_eq!(
+            reg.confirm_load_watch(12, &Err("request_failed".into())),
+            Some(LoadWatchOutcome::Failed {
+                client_id: cid,
+                code: "request_failed".into(),
+            })
+        );
+
+        // Disconnecting clears pending load watches.
+        reg.track_load_watch(cid, gen1, 13);
+        let _ = reg.mark_disconnected(cid, gen1);
+        assert_eq!(
+            reg.confirm_load_watch(13, &Err("request_failed".into())),
+            None
+        );
     }
 
     #[test]

@@ -207,6 +207,22 @@ export async function verifyHandoff({ root, settings, vault, cipher }) {
     await assert.rejects(decide(destination, await status(destination), 'request'), {
       code: 'conflict',
     })
+
+    // Vault generation reset -> destination hits 'generation', exposes handoffPeers, and recovers via peer handoff.
+    const syncedDest = await run(destination, await status(destination), 'syncNow')
+    assert.equal(syncedDest.state, 'ready')
+    vault.vaultGeneration += 1
+    const genErr = await run(destination, syncedDest, 'syncNow')
+    assert.equal(genErr.state, 'error')
+    assert.equal(genErr.hasKey, true)
+    assert.equal(genErr.problem, 'generation')
+    assert.deepEqual(genErr.handoffPeers, ['Old workstation'])
+    const recoveredViaHandoff = await decide(destination, genErr, 'request')
+    assert.equal(recoveredViaHandoff.hasKey, true)
+    assert.equal(recoveredViaHandoff.handoff.status, 'completed')
+    const resyncedDest = await run(destination, recoveredViaHandoff, 'syncNow')
+    assert.equal(resyncedDest.state, 'ready')
+    assert.equal(resyncedDest.hasKey, true)
   } finally {
     await Promise.all([source.close(), destination.close(), fallback.close()])
     detach()

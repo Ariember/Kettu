@@ -87,7 +87,7 @@
     "edit": "Edit",
     "copyPath": "Copy path",
     "showChanges": "Show changes",
-    "reference": "Reference in conversation",
+    "reference": "Mention in conversation",
     "quoteLine": "Quote line {{line}} in conversation",
     "quoteLines": "Quote lines {{start}}–{{end}} in conversation",
     "quoteSelection": "Quote the selection in conversation",
@@ -146,12 +146,16 @@
     "changedOnDiskUnverifiable": "This file changed on disk and its version can't be verified for overwrite. Reload it or save a copy of your edits.",
     "changedOnDiskBinaryUnverifiable": "This file became binary on disk and its version can't be verified for overwrite. Reload it or save a copy of your edits.",
     "changedOnDiskTooLargeUnverifiable": "This file exceeds the size limit on disk and its version can't be verified for overwrite. Reload it or save a copy of your edits.",
+    "changedOnDiskDirectory": "This file was replaced by a folder on disk. Save a copy of your edits or discard them.",
     "reload": "Reload",
+    "discardEdits": "Discard",
     "keepMine": "Keep mine",
     "saveCopy": "Save a copy",
     "saveCopyTooMany": "Too many copies already exist in this folder.",
+    "saveCopyTooLong": "Filename is too long to save a copy; shorten it first.",
     "saveFailed": "Couldn't save: {{message}}",
     "readOnly": "Read-only: this file isn't valid UTF-8, so saving it could change its bytes.",
+    "readOnlyEncoding": "Read-only: this file is shown as {{encoding}}, and saving would convert it to UTF-8.",
     "agentFile": "Read-only: {{agent}} keeps this file for the session. It isn't part of the project."
   },
   "tabs": {
@@ -190,7 +194,8 @@
     }
   },
   "link": {
-    "open": "Open {{target}}"
+    "open": "Open {{target}}",
+    "outside": "Outside the project"
   },
   "hoverPreview": {
     "openInFiles": "Open in Files",
@@ -255,6 +260,10 @@
     "controlCharacter": "Control character",
     "completions": "Completions"
   },
+  "encoding": {
+    "title": "Encoding",
+    "automatic": "Automatic"
+  },
   "diff": {
     "failed": "Couldn't show this change",
     "binaryDescription": "A binary file's change is not shown.",
@@ -267,6 +276,7 @@
     "partialPatchNotice": "File exceeds 1 MB — showing changed hunks only.",
     "sameTitle": "No changes to show",
     "sameDescription": "Both sides of this file are the same now.",
+    "sameEncoding": "The text is the same. Only its encoding changed, from {{before}} to {{after}}.",
     "mentionLine": "Mention line {{line}}",
     "mentionLines": "Mention lines {{start}}–{{end}}",
     "selectHint": "Click line numbers to mention them",
@@ -318,6 +328,22 @@
     "discardFile": "Discard the changes to {{name}}",
     "discardPick": "Pick a file to discard its changes"
   },
+  "folderLink": {
+    "title": "“{{name}}” leads outside the project",
+    "description": "It is a link to this folder:",
+    "descriptionHost": "It is a link to this folder on {{host}}:",
+    "changed": "The link changed and now leads to another folder. Check it before you add it:",
+    "addHint": "Kettu reads nothing in it until you add it. Agents working in the project can then use it too.",
+    "added": "This folder is already in the project.",
+    "otherProject": "This folder already belongs to the project “{{name}}”.",
+    "restricted": "Disk roots, home folders, system folders and folders that hold credentials can't be added from a link.",
+    "noProject": "This session's folder is not part of a project, so the folder can't be added here.",
+    "unavailable": "This folder can't be added to the project.",
+    "missing": "{{path}} leads to something that no longer exists.",
+    "loop": "{{path}} is a link that leads back to itself.",
+    "add": "Add this folder to the project",
+    "show": "Show in Files"
+  },
   "tree": {
     "newFile": "New file",
     "newFolder": "New folder",
@@ -326,7 +352,7 @@
     "newFolderLabel": "Name of the new folder",
     "renameLabel": "New name for {{name}}",
     "openTerminal": "Open in terminal",
-    "mention": "Mention in the conversation",
+    "mention": "Mention in conversation",
     "noComposer": "Open the session to mention files in its message",
     "cut": "Cut",
     "copy": "Copy",
@@ -348,11 +374,14 @@
     "readFailed": "Couldn't read {{name}}: {{message}}",
     "readTruncated_one": "Showing the first item in {{name}}.",
     "readTruncated_other": "Showing the first {{count, number}} items in {{name}}.",
+    "truncatedTitle": "List truncated at {{limit, number}} files",
+    "truncatedHint": "Filtering and @ mentions cover only loaded files. Expand truncated folders to load them on demand, or exclude build outputs, dependencies, or datasets in .gitignore.",
+    "truncatedRoots": "Truncated in: {{roots}}",
     "externalSymlinkBadge": "External",
-    "externalSymlinkTooltip": "Symlinked folder outside this workspace. Not expanded for security — open it as a separate project or add it as an extra folder in project settings.",
+    "externalSymlinkTooltip": "Linked folder outside this workspace. Open it to see where it leads and add that folder to the project.",
     "externalSymlinkCount_one": "1 external symlink folder not expanded",
     "externalSymlinkCount_other": "{{count, number}} external symlink folders not expanded",
-    "externalSymlinkHint": "Symlinked folders pointing outside this workspace are not expanded for security. Open them as a separate project or add them as extra folders in project settings.",
+    "externalSymlinkHint": "Linked folders outside this workspace are not expanded for security. Open one to see where it leads and add that folder to the project, or open it as a separate project.",
     "externalSymlinkMore_one": "+1 more",
     "externalSymlinkMore_other": "+{{count, number}} more",
     "trash": {
@@ -534,6 +563,14 @@
     "cancel": "Cancel",
     "dismiss": "Dismiss",
     "reveal": "Show in folder"
+  },
+  "inboxAsk": {
+    "title": "<b>{{device}}</b> wants to send you a file",
+    "file": "File",
+    "waiting_one": "{{count}} more file is waiting for your answer.",
+    "waiting_other": "{{count}} more files are waiting for your answer.",
+    "receive": "Receive",
+    "decline": "Decline"
   },
   "hostBrowser": {
     "title": "Files on {{host}}",

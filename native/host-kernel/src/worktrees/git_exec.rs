@@ -24,6 +24,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 pub(crate) const GIT_TIMEOUT_MS: u32 = 10_000;
 pub(crate) const WORKTREE_ADD_TIMEOUT_MS: u32 = 300_000;
 pub(crate) const WORKTREE_REMOVE_TIMEOUT_MS: u32 = 120_000;
+pub(crate) const DEFAULT_ADD_RETRY_DELAYS_MS: &[u64] = &[100, 200, 400, 800];
 pub(crate) const DEFAULT_REMOVE_RETRY_DELAYS_MS: &[u64] = &[100, 200, 400, 800];
 
 const DEFAULT_MAX_BUFFER: u32 = 32 * 1024 * 1024;
@@ -252,9 +253,11 @@ pub(crate) enum GitExecutor {
 pub(crate) struct HostBridge {
     pub(crate) platform: PlatformKind,
     pub(crate) home_dir: String,
+    pub(crate) add_retry_delays_ms: Vec<u64>,
     pub(crate) remove_retry_delays_ms: Vec<u64>,
     pub(crate) git_executor: GitExecutor,
     pub(crate) has_taken_by_pr: bool,
+    pub(crate) has_still_wanted: bool,
     pub(crate) has_custom_realpath: bool,
     pub(crate) has_custom_read_dot_git_pointer: bool,
     call_tx: Option<mpsc::Sender<WorktreeHostCall>>,
@@ -268,6 +271,12 @@ pub(crate) struct HostBridge {
 #[serde(rename_all = "camelCase")]
 struct TakenByPrResponse {
     taken: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StillWantedResponse {
+    wanted: bool,
 }
 
 #[derive(Deserialize)]
@@ -290,9 +299,11 @@ impl HostBridge {
     pub(crate) fn new(
         platform: PlatformKind,
         home_dir: String,
+        add_retry_delays_ms: Vec<u64>,
         remove_retry_delays_ms: Vec<u64>,
         git_executor: GitExecutor,
         has_taken_by_pr: bool,
+        has_still_wanted: bool,
         has_custom_realpath: bool,
         has_custom_read_dot_git_pointer: bool,
         call_tx: Option<mpsc::Sender<WorktreeHostCall>>,
@@ -302,9 +313,11 @@ impl HostBridge {
         Self {
             platform,
             home_dir,
+            add_retry_delays_ms,
             remove_retry_delays_ms,
             git_executor,
             has_taken_by_pr,
+            has_still_wanted,
             has_custom_realpath,
             has_custom_read_dot_git_pointer,
             call_tx,
@@ -333,6 +346,25 @@ impl HostBridge {
             Err(WorktreeOpError::Cancelled)
         } else {
             Ok(())
+        }
+    }
+
+    pub(crate) fn cancel_receiver(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+
+    pub(crate) async fn sleep_cancellable(&self, ms: u64) -> Result<(), WorktreeOpError> {
+        if *self.cancel_rx.borrow() {
+            return Err(WorktreeOpError::Cancelled);
+        }
+        if ms == 0 {
+            return Ok(());
+        }
+        let mut rx = self.cancel_rx.clone();
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut rx) => Err(WorktreeOpError::Cancelled),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => Ok(()),
         }
     }
 
@@ -464,6 +496,27 @@ impl HostBridge {
             .map(|r| r.taken)
             .map_err(|_| WorktreeOpError::RawGitError {
                 message: "Invalid takenByPullRequest callback response".to_owned(),
+            })
+    }
+
+    pub(crate) async fn still_wanted(&self) -> Result<bool, WorktreeOpError> {
+        if !self.has_still_wanted {
+            return Ok(true);
+        }
+        let raw = self
+            .call_host(WorktreeHostCall {
+                id: 0,
+                kind: "stillWanted".to_owned(),
+                cwd: None,
+                args: None,
+                timeout_ms: None,
+                value: None,
+            })
+            .await?;
+        serde_json::from_str::<StillWantedResponse>(&raw)
+            .map(|r| r.wanted)
+            .map_err(|_| WorktreeOpError::RawGitError {
+                message: "Invalid stillWanted callback response".to_owned(),
             })
     }
 
@@ -772,6 +825,82 @@ impl HostBridge {
             return Err(WorktreeOpError::git_error("git worktree prune", result));
         }
         Ok(())
+    }
+
+    /// Resolves the shared Git common directory for `repo`, using a fast `.git` metadata read for
+    /// repository roots and linked worktrees before falling back to `git rev-parse --git-common-dir`.
+    pub(crate) async fn common_git_dir(
+        &self,
+        repo: &str,
+    ) -> Result<Option<String>, WorktreeOpError> {
+        let is_windows = self.is_windows();
+        if !self.has_custom_read_dot_git_pointer {
+            let repo_owned = repo.to_owned();
+            let fast = tokio::task::spawn_blocking(move || {
+                let dot_git = join_path(&repo_owned, ".git", is_windows);
+                let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+                if meta.is_dir() {
+                    return Some(dot_git);
+                }
+                if !meta.is_file() {
+                    return None;
+                }
+                let pointer = verify::read_dot_git_pointer(&repo_owned, is_windows)?;
+                let git_dir = resolve_git_path(&repo_owned, &pointer, is_windows);
+                let commondir_path = join_path(&git_dir, "commondir", is_windows);
+                match std::fs::read_to_string(&commondir_path) {
+                    Ok(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(resolve_git_path(&git_dir, trimmed, is_windows))
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Some(git_dir),
+                    Err(_) => None,
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(dir) = fast {
+                return Ok(Some(self.canonical_or_resolved(&dir).await));
+            }
+        }
+
+        let result = self
+            .git_default(repo, &["rev-parse", "--git-common-dir"])
+            .await?;
+        if matches!(result.failure.as_deref(), Some("timeout" | "killed")) {
+            return Err(WorktreeOpError::git_error("git rev-parse", result));
+        }
+        let raw = if result.ok() {
+            result.stdout.trim()
+        } else {
+            ""
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let resolved = resolve_git_path(repo, raw, is_windows);
+        Ok(Some(self.canonical_or_resolved(&resolved).await))
+    }
+
+    pub(crate) async fn turn_key(&self, repo: &str) -> Result<String, WorktreeOpError> {
+        let target = match self.common_git_dir(repo).await? {
+            Some(common) => common,
+            None => self.canonical_or_resolved(repo).await,
+        };
+        Ok(crate::host_paths::path_key(&target, self.is_windows()))
+    }
+
+    /// Folders Git currently lists as linked worktrees, which Git refuses to reuse even if missing on disk.
+    pub(crate) async fn registered_folders(&self, repo: &str) -> Vec<String> {
+        match self.list_worktrees(repo).await {
+            Ok(listed) => listed.into_iter().skip(1).map(|entry| entry.path).collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     pub(crate) fn same_path(&self, a: &str, b: &str) -> bool {

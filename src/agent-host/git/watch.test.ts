@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { NativeWatchKernel } from '../native-watch'
 import { createFakeNativeKernel } from '../testing/native-watch'
@@ -247,6 +248,83 @@ describe('watchGitDir native integration', () => {
     expect(pool.size()).toBe(1)
     b.close()
     expect(fake.handles[0]!.closed).toBe(true)
+    expect(pool.size()).toBe(0)
+  })
+
+  it('uses commonDir for linked-worktree fallback targets and keeps refs/remotes optional', async () => {
+    const commonDir = '/mock/wt-repo/.git'
+    const gitDir = join(commonDir, 'worktrees', 'wt1')
+    const fallbackFake = createFakeNativeKernel((call) => {
+      if (call === 1) throw new Error('recursive watch unsupported')
+    })
+
+    const watch = await watchGitDir({
+      gitDir,
+      commonDir,
+      nativeWatch: fallbackFake.kernel,
+      onChange: () => {},
+      onError: () => {},
+    })
+
+    expect(watch.mode).toBe('fallback')
+    expect(watch.alive).toBe(true)
+    const targets = fallbackFake.handles[0]!.options.targets
+    expect(
+      targets.map((t) => ({ path: t.path, required: t.required, watchMissing: t.watchMissing })),
+    ).toEqual([
+      { path: gitDir, required: true, watchMissing: false },
+      { path: commonDir, required: true, watchMissing: false },
+      { path: join(commonDir, 'refs', 'heads'), required: true, watchMissing: false },
+      { path: join(commonDir, 'refs', 'remotes'), required: false, watchMissing: true },
+    ])
+
+    watch.close()
+    expect(watch.alive).toBe(false)
+  })
+
+  it('evicts dead watchers from the pool on fatal error and recovers on next acquire', async () => {
+    const fake = createFakeNativeKernel()
+    const pool = createGitDirWatchPool()
+    const errors: Error[] = []
+
+    const first = await pool.acquire({
+      gitDir: '/repo/.git',
+      commonDir: '/repo/.git',
+      nativeWatch: fake.kernel,
+      onChange: () => {},
+      onError: (error) => errors.push(error),
+    })
+    expect(pool.size()).toBe(1)
+
+    fake.handles[0]!.emit({
+      kind: 'error',
+      entries: [],
+      truncated: false,
+      rescan: true,
+      fatal: true,
+      message: 'ENOSPC: watch limit reached',
+    })
+    expect(first.alive).toBe(false)
+    expect(errors).toHaveLength(1)
+    expect(pool.size()).toBe(0)
+
+    const second = await pool.acquire({
+      gitDir: '/repo/.git',
+      commonDir: '/repo/.git',
+      nativeWatch: fake.kernel,
+      onChange: () => {},
+      onError: (error) => errors.push(error),
+    })
+    expect(second.alive).toBe(true)
+    expect(fake.handles).toHaveLength(2)
+    expect(pool.size()).toBe(1)
+
+    first.close()
+    expect(second.alive).toBe(true)
+    expect(pool.size()).toBe(1)
+
+    second.close()
+    expect(second.alive).toBe(false)
     expect(pool.size()).toBe(0)
   })
 })

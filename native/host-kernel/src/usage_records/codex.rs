@@ -663,6 +663,7 @@ fn to_row(
         cache_write_hour: 0.0,
         turn: 0,
         cost: None,
+        copied: None,
     }
 }
 

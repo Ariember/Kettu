@@ -1,5 +1,42 @@
 use super::*;
-use gpui::{KeyDownEvent, ScrollStrategy};
+impl Workbench {
+    fn focused_code_editor(&self, window: &Window, cx: &gpui::App) -> Option<Entity<EditorState>> {
+        self.live_files.projects.values().find_map(|ws| {
+            ws.documents.values().find_map(|doc| match doc {
+                Document::Text(text)
+                    if text.editor.read(cx).focus_handle(cx).is_focused(window) =>
+                {
+                    Some(text.editor.clone())
+                }
+                _ => None,
+            })
+        })
+    }
+
+    pub(crate) fn code_editor_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focused_code_editor(window, cx).is_some()
+    }
+
+    pub(crate) fn close_focused_code_editor_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.focused_code_editor(window, cx) else {
+            return false;
+        };
+        if !editor.read(cx).search_session().is_active() {
+            return false;
+        }
+        editor.update(cx, |state, cx| {
+            state.close_search(cx);
+            state.focus(window, cx);
+        });
+        true
+    }
+}
+
+use gpui::{Focusable as _, KeyDownEvent, ScrollStrategy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::panes::files) enum BatchCloseKind {
@@ -137,7 +174,23 @@ pub(in crate::panes::files) fn close_tabs_batch(
         }
     }
     let mut skipped = plan.skipped_saving;
-    skipped.extend(plan.skipped_dirty);
+    let dirty_to_prompt = plan.skipped_dirty;
+    if !dirty_to_prompt.is_empty() {
+        let ws = this.live_files.projects.entry(index).or_default();
+        if let Some(first) = ws
+            .operations
+            .unsaved_close
+            .enqueue_batch(dirty_to_prompt.clone())
+            && let Some(first_idx) = this.panes.files.per_project[index]
+                .tabs
+                .iter()
+                .position(|t| t.path == first)
+        {
+            this.panes.files.per_project[index].active_tab = Some(first_idx);
+            this.panes.files.per_project[index].selected_path = Some(first);
+        }
+    }
+    skipped.extend(dirty_to_prompt);
     if !skipped.is_empty() {
         let msg = format_skipped_notice(&skipped, this.theme.zh);
         this.notice(msg, cx);
@@ -317,6 +370,295 @@ pub(super) fn handle_draft_keydown(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::panes::files) enum CodeEditorSearchKey {
+    Find,
+    Replace,
+}
+
+/// Maps keyboard chords to embedded code editor Find (`Mod+F`) or Replace
+/// (`Ctrl+H` on Windows/Linux, `Mod+Alt+F` on all platforms).
+pub(in crate::panes::files) fn code_editor_search_key(
+    stroke: &gpui::Keystroke,
+    is_macos: bool,
+) -> Option<CodeEditorSearchKey> {
+    if crate::keys::matches_binding(stroke, "Mod+F") {
+        return Some(CodeEditorSearchKey::Find);
+    }
+    if crate::keys::matches_binding(stroke, "Mod+Alt+F")
+        || (!is_macos && crate::keys::matches_binding(stroke, "Mod+H"))
+    {
+        return Some(CodeEditorSearchKey::Replace);
+    }
+    None
+}
+
+/// Handles in-file Find/Replace (`Mod+F`, `Mod+H`, `Mod+Alt+F`) and `Esc` close directly against
+/// `EditorState`'s built-in search & replace session.
+pub(in crate::panes::files) fn handle_code_editor_search_keydown(
+    editor: &Entity<EditorState>,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> bool {
+    let stroke = &event.keystroke;
+    if let Some(action) = code_editor_search_key(stroke, cfg!(target_os = "macos")) {
+        let replace_mode = action == CodeEditorSearchKey::Replace;
+        editor.update(cx, |state, cx| {
+            state.open_search(replace_mode, cx);
+        });
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        return true;
+    }
+    if crate::keys::matches_binding(stroke, "Esc") && editor.read(cx).search_session().is_active() {
+        editor.update(cx, |state, cx| {
+            state.close_search(cx);
+            state.focus(window, cx);
+        });
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        return true;
+    }
+    false
+}
+
+pub(super) fn handle_stage_keydown(
+    this: &mut Workbench,
+    index: usize,
+    path: &str,
+    preview: bool,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    let stroke = &event.keystroke;
+    if !preview
+        && let Some(editor) = this
+            .live_files
+            .projects
+            .get(&index)
+            .and_then(|ws| ws.documents.get(path))
+            .and_then(|doc| match doc {
+                Document::Text(text) => Some(text.editor.clone()),
+                _ => None,
+            })
+        && handle_code_editor_search_keydown(&editor, event, window, cx)
+    {
+        return;
+    }
+    if crate::keys::matches_binding(stroke, "Mod+S") {
+        cx.stop_propagation();
+        save(this, index, path, cx);
+        return;
+    }
+    if crate::keys::matches_binding(stroke, "Mod+L")
+        && let Some((owner, ws_root)) = can_reference_in_chat(this, index)
+    {
+        let lines = if !preview {
+            this.live_files
+                .projects
+                .get(&index)
+                .and_then(|ws| ws.documents.get(path))
+                .and_then(|doc| match doc {
+                    Document::Text(text) => active_editor_line_range(&text.editor, cx),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        if reference_in_chat(
+            this,
+            index,
+            crate::composer::mentions::FileMentionRequest {
+                session: owner,
+                workspace: &ws_root,
+                path,
+                folder: false,
+                lines,
+            },
+            window,
+            cx,
+        ) {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+        return;
+    }
+    let is_image = this
+        .live_files
+        .projects
+        .get(&index)
+        .is_some_and(|ws| matches!(ws.documents.get(path), Some(Document::Image(_))));
+    if is_image {
+        if crate::keys::matches_binding(stroke, "Mod+=")
+            || crate::keys::matches_binding(stroke, "Mod++")
+        {
+            if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                if let Some(Document::Image(img)) = ws.documents.get_mut(path) {
+                    img.step_zoom(true);
+                }
+                ws.image_viewports
+                    .entry(path.to_owned())
+                    .or_default()
+                    .step_zoom(true);
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if crate::keys::matches_binding(stroke, "Mod+-") {
+            if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                if let Some(Document::Image(img)) = ws.documents.get_mut(path) {
+                    img.step_zoom(false);
+                }
+                ws.image_viewports
+                    .entry(path.to_owned())
+                    .or_default()
+                    .step_zoom(false);
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if crate::keys::matches_binding(stroke, "Mod+0") {
+            if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                if let Some(Document::Image(img)) = ws.documents.get_mut(path) {
+                    img.reset_zoom();
+                }
+                if let Some(vp) = ws.image_viewports.get_mut(path) {
+                    vp.zoom_pct = None;
+                    vp.pan_x = 0.0;
+                    vp.pan_y = 0.0;
+                }
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+    }
+    if crate::keys::matches_binding(stroke, "Esc")
+        && let Some(ws) = this.live_files.projects.get_mut(&index)
+        && (ws.stage_menu_open
+            || ws.encoding_menu_open
+            || ws.preview_menu_open
+            || ws.history.open
+            || ws.hover.active.is_some())
+    {
+        ws.stage_menu_open = false;
+        ws.encoding_menu_open = false;
+        ws.preview_menu_open = false;
+        ws.history.open = false;
+        ws.hover.dismiss();
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+pub(super) fn handle_rail_keydown(
+    this: &mut Workbench,
+    index: usize,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    let ui = &this.panes.files.per_project[index];
+    // Never hijack typing inside search or rename/new-entry inputs.
+    if ui.tree_edit.is_some()
+        || ui
+            .search_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    {
+        return;
+    }
+    let stroke = &event.keystroke;
+    if crate::keys::matches_binding(stroke, "Esc") {
+        if let Some(ws) = this.live_files.projects.get_mut(&index) {
+            let had = !ws.operations.selection.is_empty()
+                || ws.operations.direct_delete.is_some()
+                || ws.operations.link_target.is_some()
+                || ws.hover.active.is_some();
+            if had {
+                ws.hover.dismiss();
+            }
+            ws.operations.selection.clear();
+            ws.operations.direct_delete = None;
+            ws.operations.link_target = None;
+            ws.cancel_delete();
+            if had {
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }
+        return;
+    }
+    let targets = actions::active_selection_paths(this, index);
+    if crate::keys::matches_binding(stroke, "Mod+C") && !targets.is_empty() {
+        actions::set_batch_clipboard(this, index, targets, false, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        return;
+    }
+    if crate::keys::matches_binding(stroke, "Mod+X") && !targets.is_empty() {
+        actions::set_batch_clipboard(this, index, targets, true, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        return;
+    }
+    if crate::keys::matches_binding(stroke, "Mod+V") {
+        let target_folder = target_folder_for_selection(this, index);
+        actions::paste_batch_clipboard(this, index, target_folder, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        return;
+    }
+    if crate::keys::matches_binding(stroke, "F2") && targets.len() == 1 {
+        view::start_rename(this, index, targets[0].clone(), window, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        return;
+    }
+    if (crate::keys::matches_binding(stroke, "Delete")
+        || crate::keys::matches_binding(stroke, "Backspace"))
+        && !targets.is_empty()
+    {
+        actions::prompt_direct_delete(this, index, targets, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+}
+
+fn target_folder_for_selection(this: &Workbench, index: usize) -> String {
+    let selected = this.panes.files.per_project[index]
+        .selected_path
+        .as_deref()
+        .unwrap_or_default();
+    let kind = this
+        .live_files
+        .projects
+        .get(&index)
+        .and_then(|ws| ws.tree.as_ref()?.kind(selected));
+    match kind {
+        Some(Kind::Folder) => selected.to_owned(),
+        Some(Kind::File) => parent_folder(selected).to_owned(),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +704,49 @@ mod tests {
         assert_eq!(step_filter_cursor(3, 2, true), 0);
         assert_eq!(step_filter_cursor(3, 0, false), 2);
         assert_eq!(step_filter_cursor(3, 9, true), 0);
+    }
+
+    #[test]
+    fn code_editor_search_shortcuts_match_find_and_replace_per_platform() {
+        let mod_key = |key: &str, alt: bool, shift: bool| gpui::Keystroke {
+            key: key.into(),
+            modifiers: gpui::Modifiers {
+                platform: cfg!(target_os = "macos"),
+                control: !cfg!(target_os = "macos"),
+                alt,
+                shift,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            code_editor_search_key(&mod_key("f", false, false), false),
+            Some(CodeEditorSearchKey::Find)
+        );
+        assert_eq!(
+            code_editor_search_key(&mod_key("f", false, false), true),
+            Some(CodeEditorSearchKey::Find)
+        );
+        assert_eq!(
+            code_editor_search_key(&mod_key("h", false, false), false),
+            Some(CodeEditorSearchKey::Replace)
+        );
+        assert_eq!(
+            code_editor_search_key(&mod_key("h", false, false), true),
+            None
+        );
+        assert_eq!(
+            code_editor_search_key(&mod_key("f", true, false), true),
+            Some(CodeEditorSearchKey::Replace)
+        );
+        assert_eq!(
+            code_editor_search_key(&mod_key("f", true, false), false),
+            Some(CodeEditorSearchKey::Replace)
+        );
+        assert_eq!(
+            code_editor_search_key(&mod_key("f", false, true), false),
+            None
+        );
     }
 }

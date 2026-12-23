@@ -20,14 +20,18 @@ use crate::{
     sidebar::agent_mark_color,
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row},
     usage_live::{
-        DayAggregate, FiguresSummary, LiveBreakdownDim, LiveMetric, LiveRange, LiveScope, PlanCard,
-        ResetAheadEntry, ScanProgress, TrendBucket, TrendUnit, UsagePicker, UsageSnapshot,
-        UsageStatus, aggregate_days, compute_breakdown, compute_figures, compute_heatmap,
+        CardProvenanceMeta, DayAggregate, ExternalQuotaCard, ExternalQuotaGroup, ExternalQuotas,
+        FiguresSummary, LiveBreakdownDim, LiveMetric, LiveRange, LiveScope, LiveUsageView,
+        PlanCard, PlanLimit, QuotaProvenance, QuotaSortMode, ResetAheadEntry, ScanProgress,
+        TrendBucket, TrendUnit, UsagePicker, UsageSnapshot, UsageStatus, aggregate_days,
+        calendar_month_days, compute_breakdown, compute_figures, compute_heatmap,
         compute_hourly_figures_so_far, compute_resets_ahead, compute_time_of_day, compute_trend,
         compute_window_pace, display_agent_name, format_bytes_compact, format_cost,
-        format_count_compact, format_delta_pct, format_local_date, format_local_month_day,
-        format_relative_ago, format_reset_relative, format_reset_short, format_tokens_unit,
-        live_agent_mark, local_date_parts, local_utc_offset_label, usage_error_label,
+        format_count_compact, format_custom_range_label, format_delta_pct, format_local_date,
+        format_local_month_day, format_relative_ago, format_reset_relative, format_reset_short,
+        format_tokens_unit, live_agent_mark, local_add_days_ms, local_date_parts,
+        local_day_start_ms, local_utc_offset_label, reorder_card_keys, shift_year_month,
+        sort_plan_cards, usage_error_label,
     },
 };
 
@@ -65,6 +69,9 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         self.ensure_live_usage_loaded(cx);
+        if self.live_usage.view == LiveUsageView::Usage {
+            self.sync_usage_plugin_cards(cx);
+        }
 
         let t = self.theme;
         let container_width = width - SCROLLBAR_WIDTH;
@@ -124,14 +131,15 @@ impl Workbench {
         }
 
         if unavailable {
-            let content = col()
-                .w_full()
-                .max_w(px(1200.0))
-                .mx_auto()
-                .gap(px(12.0))
-                .child(self.render_live_bare_header(false, cx))
-                .child(self.render_live_plan_limits(&[], &[], inner, cx))
-                .child(self.render_live_notice_card(
+            let now = now_ms();
+            let view = self.live_usage.view;
+            let plan_cards = self.live_usage.plan_cards().to_vec();
+            let external = self.live_usage.external_quotas().clone();
+            let tiles = self.render_live_usage_tiles(None, &plan_cards, &external, narrow, now, cx);
+            let body = if view == LiveUsageView::Quota {
+                self.render_live_quota_view(&plan_cards, &external, &[], inner, now, cx)
+            } else {
+                self.render_live_notice_card(
                     t.tr("The usage could not be read", "无法读取用量"),
                     t.tr(
                         "The usage database cannot be read. Restart Kettu to recover.",
@@ -139,11 +147,22 @@ impl Workbench {
                     ),
                     Some(("live-usage-retry-unavail", t.tr("Retry", "重试"), false)),
                     cx,
-                ));
+                )
+            };
+            let content = col()
+                .w_full()
+                .max_w(px(1200.0))
+                .mx_auto()
+                .gap(px(12.0))
+                .child(self.render_live_bare_header(false, cx))
+                .child(tiles)
+                .child(body);
+            let menu = self.render_usage_picker(None, cx);
             return page
                 .id("live-usage-unavailable")
                 .overflow_y_scrollbar()
                 .child(content)
+                .when_some(menu, |el, m| el.child(m))
                 .into_any_element();
         }
 
@@ -178,45 +197,66 @@ impl Workbench {
             .as_ref()
             .filter(|s| s.bytes >= IMPORT_SHOWN_BYTES);
         let empty = snapshot.summary.first.is_none() && !self.live_usage.is_narrowed();
+        let now = now_ms();
+        let active_view = self.live_usage.view;
 
         if empty {
-            let empty_body = if let Some(scan) = status.scanning.as_ref() {
-                render_live_import_progress(
-                    scan,
-                    &status.found_agents,
-                    status.log_earliest,
-                    &snapshot.agent_names,
-                    true,
-                    t,
-                )
-            } else {
-                self.render_live_first_run(status.from_computer, cx)
-            };
-            let content = col()
+            let tiles = self.render_live_usage_tiles(
+                None,
+                &snapshot.limits,
+                &snapshot.external_quotas,
+                narrow,
+                now,
+                cx,
+            );
+            let mut content = col()
                 .w_full()
                 .max_w(px(1200.0))
                 .mx_auto()
                 .gap(px(12.0))
                 .child(self.render_live_bare_header(self.live_usage.is_loading(), cx))
-                .when_some(self.live_usage.error.as_deref(), |el, code| {
-                    el.child(self.render_live_notice_card(
-                        t.tr("The usage could not be read", "无法读取用量"),
-                        usage_error_label(code, t),
-                        Some(("live-usage-retry-empty", t.tr("Retry", "重试"), false)),
-                        cx,
-                    ))
-                })
-                .child(self.render_live_plan_limits(
+                .child(tiles);
+            if active_view == LiveUsageView::Quota {
+                content = content.child(self.render_live_quota_view(
                     &snapshot.limits,
+                    &snapshot.external_quotas,
                     &snapshot.unreported_agents,
                     inner,
+                    now,
                     cx,
-                ))
-                .child(empty_body);
+                ));
+            } else {
+                let empty_body = if let Some(scan) = status.scanning.as_ref() {
+                    render_live_import_progress(
+                        scan,
+                        &status.found_agents,
+                        status.log_earliest,
+                        &snapshot.agent_names,
+                        true,
+                        t,
+                    )
+                } else {
+                    self.render_live_first_run(status.from_computer, cx)
+                };
+                let plugin_cards = self.render_usage_plugin_cards(inner, cx);
+                content = content
+                    .when_some(self.live_usage.error.as_deref(), |el, code| {
+                        el.child(self.render_live_notice_card(
+                            t.tr("The usage could not be read", "无法读取用量"),
+                            usage_error_label(code, t),
+                            Some(("live-usage-retry-empty", t.tr("Retry", "重试"), false)),
+                            cx,
+                        ))
+                    })
+                    .child(empty_body)
+                    .when_some(plugin_cards, |el, cards| el.child(cards));
+            }
+            let menu = self.render_usage_picker(Some(snapshot), cx);
             return page
                 .id("live-usage-empty")
                 .overflow_y_scrollbar()
                 .child(content)
+                .when_some(menu, |el, m| el.child(m))
                 .into_any_element();
         }
 
@@ -224,17 +264,50 @@ impl Workbench {
         let metric = self.live_usage.metric;
         let scope = self.live_usage.scope;
         let unit = self.settings.usage_token_unit;
-        let now = now_ms();
         let days = aggregate_days(&snapshot.summary, &snapshot.starts, agent_flt);
         let figures = compute_figures(&days, snapshot.range_from, snapshot.range_to);
+
+        let top_bar = self.render_live_top_bar(snapshot, status, now, cx);
+        let tiles = self.render_live_usage_tiles(
+            Some(&figures),
+            &snapshot.limits,
+            &snapshot.external_quotas,
+            narrow,
+            now,
+            cx,
+        );
+
+        let mut stack = col()
+            .w_full()
+            .max_w(px(1200.0))
+            .mx_auto()
+            .gap(px(12.0))
+            .child(top_bar)
+            .child(tiles);
+
+        if active_view == LiveUsageView::Quota {
+            stack = stack.child(self.render_live_quota_view(
+                &snapshot.limits,
+                &snapshot.external_quotas,
+                &snapshot.unreported_agents,
+                inner,
+                now,
+                cx,
+            ));
+            let menu = self.render_usage_picker(Some(snapshot), cx);
+            return page
+                .id("live-usage-quota-scroll")
+                .overflow_y_scrollbar()
+                .child(stack)
+                .when_some(menu, |el, m| el.child(m))
+                .into_any_element();
+        }
+
         let hourly_span = compute_hourly_figures_so_far(snapshot, agent_flt, now);
         let before_figures = compute_previous_figures(snapshot, &days, agent_flt);
         let (trend_unit, trend_bars, trend_avg) =
             compute_trend(snapshot, &days, agent_flt, metric, scope, now);
-
-        let header = self.render_live_header(snapshot, status, now, cx);
-        let plan_limits =
-            self.render_live_plan_limits(&snapshot.limits, &snapshot.unreported_agents, inner, cx);
+        let usage_toolbar = self.render_live_usage_toolbar(snapshot, cx);
         let figures_grid = render_live_figures(
             snapshot,
             &figures,
@@ -283,15 +356,10 @@ impl Workbench {
                 .child(div().w(px(side_w)).flex_none().child(tod_card))
         };
 
+        let plugin_cards = self.render_usage_plugin_cards(inner, cx);
         let footnote = render_live_footnote(snapshot, &figures, unit, t);
 
-        let mut stack = col()
-            .w_full()
-            .max_w(px(1200.0))
-            .mx_auto()
-            .gap(px(12.0))
-            .child(header);
-
+        stack = stack.child(usage_toolbar);
         if self.live_usage.error.is_some() {
             stack = stack.child(self.render_live_notice_card(
                 t.tr("The usage could not be read", "无法读取用量"),
@@ -318,13 +386,13 @@ impl Workbench {
         }
 
         stack = stack
-            .child(plan_limits)
             .child(figures_grid)
             .child(charts_row)
             .child(activity_row)
+            .when_some(plugin_cards, |el, cards| el.child(cards))
             .child(footnote);
 
-        let menu = self.render_usage_picker(snapshot, cx);
+        let menu = self.render_usage_picker(Some(snapshot), cx);
         page.id("live-usage-main-scroll")
             .overflow_y_scrollbar()
             .child(stack)
@@ -518,14 +586,17 @@ impl Workbench {
         cx.notify();
     }
 
-    /// The agent or source menu under its header button.
+    /// The agent, source, quota-sort or custom date-range popover under its trigger button.
     fn render_usage_picker(
         &self,
-        snapshot: &UsageSnapshot,
+        snapshot: Option<&UsageSnapshot>,
         cx: &mut gpui::Context<Self>,
     ) -> Option<AnyElement> {
         let t = self.theme;
         let (kind, at) = self.live_usage.picker?;
+        if kind == UsagePicker::DateRange {
+            return Some(self.render_date_range_popover(snapshot, at, cx));
+        }
         struct PickerItem {
             label: SharedString,
             desc: Option<&'static str>,
@@ -535,6 +606,7 @@ impl Workbench {
         }
         let items: Vec<PickerItem> = match kind {
             UsagePicker::Agent => {
+                let snapshot = snapshot?;
                 let current = self.live_usage.agent_filter.as_deref();
                 std::iter::once(PickerItem {
                     label: t.tr("All agents", "全部智能体").into(),
@@ -574,15 +646,34 @@ impl Workbench {
                     },
                 ]
             }
+            UsagePicker::QuotaSort => {
+                let current = self.live_usage.quota_sort;
+                QuotaSortMode::ALL
+                    .into_iter()
+                    .map(|mode| PickerItem {
+                        label: mode.label(t).into(),
+                        desc: (mode == QuotaSortMode::Custom).then_some(t.tr(
+                            "Reorder cards with arrow buttons",
+                            "使用卡片右上角箭头自定义顺序",
+                        )),
+                        mark: None,
+                        selected: current == mode,
+                        value: Some(mode.as_wire().into()),
+                    })
+                    .collect()
+            }
+            UsagePicker::DateRange => unreachable!(),
         };
         let mut panel = col()
             .id("live-usg-picker")
             .occlude()
-            .min_w(px(if kind == UsagePicker::Source {
-                232.0
-            } else {
-                180.0
-            }))
+            .min_w(px(
+                if matches!(kind, UsagePicker::Source | UsagePicker::QuotaSort) {
+                    232.0
+                } else {
+                    180.0
+                },
+            ))
             .p(px(4.0))
             .gap(px(2.0))
             .rounded(px(10.0))
@@ -665,6 +756,39 @@ impl Workbench {
                                     cx.notify();
                                 }
                             }
+                            UsagePicker::QuotaSort => {
+                                let next = match value.as_deref() {
+                                    Some("reset") => QuotaSortMode::Reset,
+                                    Some("name") => QuotaSortMode::Name,
+                                    Some("custom") => QuotaSortMode::Custom,
+                                    _ => QuotaSortMode::Risk,
+                                };
+                                if next == QuotaSortMode::Custom
+                                    && this.live_usage.card_order.is_empty()
+                                {
+                                    let now = now_ms();
+                                    let valid: Vec<&PlanCard> = this
+                                        .live_usage
+                                        .plan_cards()
+                                        .iter()
+                                        .filter(|c| !c.limits.is_empty())
+                                        .collect();
+                                    let ordered = sort_plan_cards(
+                                        &valid,
+                                        this.live_usage.quota_sort,
+                                        now,
+                                        &[],
+                                    );
+                                    this.live_usage.card_order = ordered
+                                        .into_iter()
+                                        .map(|c| c.card_key().to_owned())
+                                        .collect();
+                                }
+                                this.live_usage.quota_sort = next;
+                                this.save_live_quota_prefs(cx);
+                                cx.notify();
+                            }
+                            UsagePicker::DateRange => {}
                         }
                     })),
             );
@@ -682,7 +806,331 @@ impl Workbench {
         )
     }
 
-    fn render_live_header(
+    fn render_date_range_popover(
+        &self,
+        snapshot: Option<&UsageSnapshot>,
+        at: gpui::Point<gpui::Pixels>,
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let now = now_ms();
+        let (today_y, today_m, today_d) = local_date_parts(now);
+        let today_ms = local_day_start_ms(today_y, today_m, today_d).unwrap_or(now);
+        let (view_y, view_m) = self
+            .live_usage
+            .custom_calendar_ym
+            .unwrap_or((today_y, today_m));
+        let (lead_cells, days_in_month) = calendar_month_days(view_y, view_m);
+
+        let mut active_days_set = std::collections::BTreeSet::<i64>::new();
+        if let Some(snap) = snapshot {
+            for d in aggregate_days(
+                &snap.summary,
+                &snap.starts,
+                self.live_usage.agent_filter.as_deref(),
+            ) {
+                if d.total_tokens > 0.0 {
+                    active_days_set.insert(d.day_ms);
+                }
+            }
+        }
+
+        let draft = self.live_usage.custom_draft_from_ms;
+        let active_from = draft.or(self.live_usage.custom_from_ms);
+        let active_to = if draft.is_some() {
+            draft
+        } else {
+            self.live_usage.custom_to_ms
+        };
+
+        let yesterday_ms = local_add_days_ms(today_ms, -1);
+        let last14_from = local_add_days_ms(today_ms, -13);
+        let this_month_from = local_day_start_ms(today_y, today_m, 1).unwrap_or(today_ms);
+        let (prev_y, prev_m) = shift_year_month(today_y, today_m, -1);
+        let (_, prev_days) = calendar_month_days(prev_y, prev_m);
+        let last_month_from = local_day_start_ms(prev_y, prev_m, 1).unwrap_or(today_ms);
+        let last_month_to = local_day_start_ms(prev_y, prev_m, prev_days).unwrap_or(today_ms);
+
+        let presets: [(&str, i64, i64); 4] = [
+            (t.tr("Yesterday", "昨天"), yesterday_ms, yesterday_ms),
+            (t.tr("Last 14d", "近 14 天"), last14_from, today_ms),
+            (t.tr("This month", "本月"), this_month_from, today_ms),
+            (t.tr("Last month", "上月"), last_month_from, last_month_to),
+        ];
+
+        let preset_row =
+            row()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(
+                    presets
+                        .into_iter()
+                        .enumerate()
+                        .map(|(pi, (lbl, p_from, p_to))| {
+                            div()
+                                .id(("live-usg-cal-preset", pi))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.0))
+                                .bg(t.c("bg-subtle"))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.live_usage.range = LiveRange::Custom;
+                                    this.live_usage.custom_from_ms = Some(p_from);
+                                    this.live_usage.custom_to_ms = Some(p_to);
+                                    this.live_usage.custom_draft_from_ms = None;
+                                    this.live_usage.picker = None;
+                                    this.live_usage.selected_day_ms = None;
+                                    this.live_usage.breakdown_expanded = false;
+                                    this.request_live_usage(false, cx);
+                                }))
+                        }),
+                );
+
+        let month_title: SharedString = if t.zh {
+            format!("{view_y} 年 {view_m} 月").into()
+        } else {
+            format!("{} {view_y}", month_label(view_m, t)).into()
+        };
+        let can_next_month = (view_y, view_m) < (today_y, today_m);
+        let nav_bar = row()
+            .justify_between()
+            .items_center()
+            .child(
+                row()
+                    .id("live-usg-cal-prev")
+                    .size(px(24.0))
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .child(icon("ArrowLeft01Icon", 13.0, t.c("text-secondary")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.live_usage.custom_calendar_ym =
+                            Some(shift_year_month(view_y, view_m, -1));
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-primary"))
+                    .child(month_title),
+            )
+            .child(
+                row()
+                    .id("live-usg-cal-next")
+                    .size(px(24.0))
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .when(can_next_month, |el| {
+                        el.cursor_pointer().hover(|s| s.bg(t.c("bg-hover")))
+                    })
+                    .opacity(if can_next_month { 1.0 } else { 0.35 })
+                    .child(icon("ArrowRight01Icon", 13.0, t.c("text-secondary")))
+                    .when(can_next_month, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_usage.custom_calendar_ym =
+                                Some(shift_year_month(view_y, view_m, 1));
+                            cx.notify();
+                        }))
+                    }),
+            );
+
+        let weekdays = [
+            t.tr("Mo", "一"),
+            t.tr("Tu", "二"),
+            t.tr("We", "三"),
+            t.tr("Th", "四"),
+            t.tr("Fr", "五"),
+            t.tr("Sa", "六"),
+            t.tr("Su", "日"),
+        ];
+        let weekday_row =
+            div()
+                .grid()
+                .grid_cols(7)
+                .gap(px(2.0))
+                .children(weekdays.into_iter().map(|wd| {
+                    div()
+                        .h(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(wd)
+                }));
+
+        let mut grid = div().grid().grid_cols(7).gap(px(2.0));
+        for _ in 0..lead_cells {
+            grid = grid.child(div().size(px(30.0)));
+        }
+        for day in 1..=days_in_month {
+            let Some(day_ms) = local_day_start_ms(view_y, view_m, day) else {
+                continue;
+            };
+            let future = day_ms > today_ms;
+            let is_end = active_from == Some(day_ms) || active_to == Some(day_ms);
+            let in_span = match (active_from, active_to) {
+                (Some(a), Some(b)) => day_ms >= a.min(b) && day_ms <= a.max(b),
+                _ => false,
+            };
+            let has_usage = active_days_set.contains(&day_ms);
+            grid = grid.child(
+                col()
+                    .id(("live-usg-cal-day", usize::from(day)))
+                    .size(px(30.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .when(is_end, |el| el.bg(t.c("accent")))
+                    .when(!is_end && in_span, |el| el.bg(t.c("bg-selected")))
+                    .when(!future && !is_end, |el| {
+                        el.cursor_pointer().hover(|s| s.bg(t.c("bg-hover")))
+                    })
+                    .when(!future && is_end, |el| el.cursor_pointer())
+                    .opacity(if future { 0.35 } else { 1.0 })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(14.0))
+                            .font_weight(if is_end || day_ms == today_ms {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_end {
+                                t.c("on-fill")
+                            } else {
+                                t.c("text-primary")
+                            })
+                            .child(day.to_string()),
+                    )
+                    .child(div().size(px(3.5)).rounded(px(2.0)).bg(if has_usage {
+                        if is_end {
+                            t.c("on-fill")
+                        } else {
+                            t.c("accent")
+                        }
+                    } else {
+                        Hsla::transparent_black()
+                    }))
+                    .when(!future, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(first_ms) = this.live_usage.custom_draft_from_ms.take() {
+                                let (from_ms, to_ms) = if day_ms < first_ms {
+                                    (day_ms, first_ms)
+                                } else {
+                                    (first_ms, day_ms)
+                                };
+                                this.live_usage.range = LiveRange::Custom;
+                                this.live_usage.custom_from_ms = Some(from_ms);
+                                this.live_usage.custom_to_ms = Some(to_ms);
+                                this.live_usage.picker = None;
+                                this.live_usage.selected_day_ms = None;
+                                this.live_usage.breakdown_expanded = false;
+                                this.request_live_usage(false, cx);
+                            } else {
+                                this.live_usage.custom_draft_from_ms = Some(day_ms);
+                                cx.notify();
+                            }
+                        }))
+                    }),
+            );
+        }
+
+        let hint: SharedString = match draft {
+            Some(start) => {
+                let d = format_local_month_day(start, t);
+                if t.zh {
+                    format!("起点：{d}，点击结束日期").into()
+                } else {
+                    format!("Start: {d} · pick end date").into()
+                }
+            }
+            None => t.tr("Pick a start and end date", "依次点击起止日期").into(),
+        };
+
+        let footer = row()
+            .justify_between()
+            .items_center()
+            .gap(px(8.0))
+            .pt(px(6.0))
+            .border_t_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(hint),
+            )
+            .when_some(draft, |el, single_ms| {
+                el.child(
+                    action_btn(
+                        "live-usg-cal-single",
+                        None,
+                        t.tr("Only this day", "仅看当天"),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.live_usage.range = LiveRange::Custom;
+                        this.live_usage.custom_from_ms = Some(single_ms);
+                        this.live_usage.custom_to_ms = Some(single_ms);
+                        this.live_usage.custom_draft_from_ms = None;
+                        this.live_usage.picker = None;
+                        this.live_usage.selected_day_ms = None;
+                        this.live_usage.breakdown_expanded = false;
+                        this.request_live_usage(false, cx);
+                    })),
+                )
+            });
+
+        let panel = col()
+            .id("live-usg-date-picker")
+            .occlude()
+            .w(px(252.0))
+            .p(px(10.0))
+            .gap(px(8.0))
+            .rounded(px(10.0))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.live_usage.picker = None;
+                this.live_usage.custom_draft_from_ms = None;
+                cx.notify();
+            }))
+            .child(preset_row)
+            .child(nav_bar)
+            .child(weekday_row)
+            .child(grid)
+            .child(footer);
+
+        gpui::deferred(
+            gpui::anchored()
+                .position(at + gpui::point(px(-140.0), px(14.0)))
+                .anchor(gpui::Anchor::TopLeft)
+                .snap_to_window_with_margin(px(8.0))
+                .child(panel),
+        )
+        .with_priority(100)
+        .into_any_element()
+    }
+
+    fn render_live_top_bar(
         &self,
         snapshot: &UsageSnapshot,
         status: &UsageStatus,
@@ -691,48 +1139,54 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         let from_computer = status.from_computer;
-        let range = self.live_usage.range;
-        let metric = self.live_usage.metric;
         let scope = self.live_usage.scope;
+        let view = self.live_usage.view;
         let loading = self.live_usage.is_loading();
         let syncing = self.live_usage.is_syncing() || status.scanning.is_some();
+        let refreshing_quotas = self.live_usage.is_refreshing_quotas();
         let agent_flt = self.live_usage.agent_filter.as_deref();
-        let model_flt = self.live_usage.model_filter.as_deref();
-        let proj_flt = self.live_usage.project_filter.as_deref();
 
         let mut top_right = row().flex_wrap().gap(px(8.0));
-        if snapshot.summary.agents.len() > 1 || agent_flt.is_some() {
-            let agent_label: SharedString = match agent_flt {
-                Some(a) => display_agent_name(a, &snapshot.agent_names).into(),
-                None => t.tr("All agents", "全部智能体").into(),
-            };
-            top_right = top_right.child(
-                picker_btn("live-usg-pick-agent", "FilterIcon", agent_label, t).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.toggle_usage_picker(UsagePicker::Agent, window, cx)
-                    }),
-                ),
-            );
-        }
-        if from_computer {
-            let source_label = match scope {
-                LiveScope::Computer => t.tr("Logs + Kettu", "日志 + Kettu"),
-                LiveScope::Kettu => t.tr("Kettu only", "仅 Kettu"),
-            };
-            top_right = top_right.child(
-                picker_btn(
-                    "live-usg-pick-source",
-                    "DatabaseIcon",
-                    source_label.into(),
-                    t,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_usage_picker(UsagePicker::Source, window, cx)
-                })),
-            );
+        if view == LiveUsageView::Usage {
+            if snapshot.summary.agents.len() > 1 || agent_flt.is_some() {
+                let agent_label: SharedString = match agent_flt {
+                    Some(a) => display_agent_name(a, &snapshot.agent_names).into(),
+                    None => t.tr("All agents", "全部智能体").into(),
+                };
+                top_right = top_right.child(
+                    picker_btn("live-usg-pick-agent", "FilterIcon", agent_label, t).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_usage_picker(UsagePicker::Agent, window, cx)
+                        }),
+                    ),
+                );
+            }
+            if from_computer {
+                let source_label = match scope {
+                    LiveScope::Computer => t.tr("Logs + Kettu", "日志 + Kettu"),
+                    LiveScope::Kettu => t.tr("Kettu only", "仅 Kettu"),
+                };
+                top_right = top_right.child(
+                    picker_btn(
+                        "live-usg-pick-source",
+                        "DatabaseIcon",
+                        source_label.into(),
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_usage_picker(UsagePicker::Source, window, cx)
+                    })),
+                );
+            }
         }
 
-        let sync_tip: SharedString = if syncing {
+        let sync_tip: SharedString = if view == LiveUsageView::Quota {
+            if refreshing_quotas {
+                t.tr("Reading plan quotas…", "正在读取套餐额度…").into()
+            } else {
+                t.tr("Refresh all quotas", "刷新全部额度").into()
+            }
+        } else if syncing {
             t.tr("Reading logs…", "正在读取日志…").into()
         } else if let Some(synced) = status.latest_synced_at {
             let ago = format_relative_ago(synced, now, t);
@@ -746,43 +1200,59 @@ impl Workbench {
         } else {
             t.tr("Refresh", "刷新").into()
         };
-        top_right = top_right
-            .child(
+        if view == LiveUsageView::Usage {
+            top_right = top_right.child(
                 div()
                     .w(px(1.0))
                     .h(px(16.0))
                     .mx(px(4.0))
                     .bg(t.c("border-strong")),
-            )
-            .child(
-                row()
-                    .id("live-usg-refresh")
-                    .size(px(28.0))
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .tooltip(move |w, cx| Tooltip::new(sync_tip.clone()).build(w, cx))
-                    .child(icon(
-                        "RefreshIcon",
-                        15.0,
-                        if syncing {
-                            t.c("text-primary")
-                        } else {
-                            t.c("text-secondary")
-                        },
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.live_usage.is_loading() {
-                            this.request_live_usage(true, cx);
-                        }
-                    })),
             );
+        }
+        top_right = top_right.child(
+            row()
+                .id("live-usg-refresh")
+                .size(px(28.0))
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .tooltip(move |w, cx| Tooltip::new(sync_tip.clone()).build(w, cx))
+                .child(icon(
+                    "RefreshIcon",
+                    15.0,
+                    if syncing || refreshing_quotas {
+                        t.c("text-primary")
+                    } else {
+                        t.c("text-secondary")
+                    },
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.live_usage.view == LiveUsageView::Quota {
+                        if !this.live_usage.is_refreshing_quotas() {
+                            this.refresh_live_plan_limits(None, cx);
+                            this.refresh_live_external_quotas(None, true, cx);
+                        }
+                    } else if !this.live_usage.is_loading() {
+                        this.request_live_usage(true, cx);
+                    }
+                })),
+        );
 
-        let top_bar = row()
+        let busy_label = if view == LiveUsageView::Quota {
+            refreshing_quotas.then_some(t.tr("Reading quotas…", "正在读取额度…"))
+        } else if syncing {
+            Some(t.tr("Reading logs…", "正在读取日志…"))
+        } else if loading {
+            Some(t.tr("Updating…", "更新中…"))
+        } else {
+            None
+        };
+
+        row()
             .flex_wrap()
             .justify_between()
-            .min_h(px(52.0))
+            .min_h(px(46.0))
             .gap(px(12.0))
             .child(
                 row()
@@ -795,20 +1265,30 @@ impl Workbench {
                             .text_color(t.c("fill-ink"))
                             .child(t.tr("Usage", "用量")),
                     )
-                    .when(loading || syncing, |el| {
+                    .when_some(busy_label, |el, lbl| {
                         el.child(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(t.c("text-tertiary"))
-                                .child(if syncing {
-                                    t.tr("Reading logs…", "正在读取日志…")
-                                } else {
-                                    t.tr("Updating…", "更新中…")
-                                }),
+                                .child(lbl),
                         )
                     }),
             )
-            .child(top_right);
+            .child(top_right)
+    }
+
+    fn render_live_usage_toolbar(
+        &self,
+        snapshot: &UsageSnapshot,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let range = self.live_usage.range;
+        let metric = self.live_usage.metric;
+        let scope = self.live_usage.scope;
+        let agent_flt = self.live_usage.agent_filter.as_deref();
+        let model_flt = self.live_usage.model_filter.as_deref();
+        let proj_flt = self.live_usage.project_filter.as_deref();
 
         let req_label = if scope == LiveScope::Kettu {
             t.tr("Turns", "轮数")
@@ -872,19 +1352,73 @@ impl Workbench {
             );
         }
 
+        let custom_label: SharedString = match (
+            range == LiveRange::Custom,
+            self.live_usage.custom_from_ms,
+            self.live_usage.custom_to_ms,
+        ) {
+            (true, Some(from), Some(to)) => format_custom_range_label(from, to, t).into(),
+            _ => LiveRange::Custom.label(t).into(),
+        };
+        let custom_btn = row()
+            .id("live-usg-rng-custom")
+            .h(px(28.0))
+            .px(px(9.0))
+            .gap(px(5.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if range == LiveRange::Custom {
+                t.c("accent")
+            } else {
+                t.c("segment-track-border")
+            })
+            .bg(if range == LiveRange::Custom {
+                t.c("bg-surface")
+            } else {
+                t.c("segment-track")
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .text_size(px(12.0))
+            .font_weight(if range == LiveRange::Custom {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if range == LiveRange::Custom {
+                t.c("text-primary")
+            } else {
+                t.c("text-secondary")
+            })
+            .child(icon("Calendar03Icon", 13.0, t.c("text-secondary")))
+            .child(custom_label)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.live_usage.custom_draft_from_ms = None;
+                let anchor_ms = this.live_usage.custom_to_ms.unwrap_or_else(now_ms);
+                let (y, m, _) = local_date_parts(anchor_ms);
+                this.live_usage.custom_calendar_ym = Some((y, m));
+                this.toggle_usage_picker(UsagePicker::DateRange, window, cx);
+            }));
+
         let toolbar = row()
             .flex_wrap()
             .justify_between()
             .gap_x(px(12.0))
             .gap_y(px(8.0))
-            .pb(px(10.0))
+            .pb(px(4.0))
             .child(metric_seg)
-            .child(range_seg);
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(range_seg)
+                    .child(custom_btn),
+            );
 
-        let mut wrap = col().child(top_bar).child(toolbar);
+        let mut wrap = col().child(toolbar);
 
         if agent_flt.is_some() || model_flt.is_some() || proj_flt.is_some() {
-            let mut tags = row().flex_wrap().gap(px(6.0)).pb(px(10.0));
+            let mut tags = row().flex_wrap().gap(px(6.0)).pt(px(6.0)).pb(px(4.0));
 
             if let Some(ag) = agent_flt {
                 let name = display_agent_name(ag, &snapshot.agent_names);
@@ -967,68 +1501,453 @@ impl Workbench {
         wrap
     }
 
-    fn render_live_plan_limits(
+    fn render_live_usage_tiles(
         &self,
+        figures: Option<&FiguresSummary>,
         cards: &[PlanCard],
-        unreported_agents: &[String],
-        width: f32,
+        external: &ExternalQuotas,
+        narrow: bool,
+        now: i64,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let narrow = width <= 600.0;
-        let valid_cards: Vec<&PlanCard> = cards.iter().filter(|c| !c.limits.is_empty()).collect();
-        if valid_cards.is_empty() {
-            return col()
-                .w_full()
-                .gap(px(8.0))
-                .child(
-                    row()
-                        .mt(px(2.0))
-                        .h(px(24.0))
-                        .text_size(px(t.ui))
-                        .line_height(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("shell-ink"))
-                        .child(t.tr("Plan limits", "套餐限额")),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(16.0))
-                        .py(px(14.0))
-                        .rounded(px(12.0))
-                        .bg(t.c("usage-well"))
-                        .text_size(px(t.ui))
-                        .line_height(px(t.ui * 1.4))
-                        .text_color(t.c("shell-muted"))
-                        .whitespace_normal()
-                        .child(t.tr(
-                            "No agent has reported plan limits yet. Accounts signed in with a Claude or ChatGPT subscription show here.",
-                            "还没有智能体报告套餐限额。用 Claude 或 ChatGPT 订阅登录的账号会显示在这里。",
-                        )),
-                );
+        let view = self.live_usage.view;
+        let unit = self.settings.usage_token_unit;
+        let scope = self.live_usage.scope;
+        let limit_view = if self.settings.usage_show_left {
+            LimitView::Left
+        } else {
+            LimitView::Used
+        };
+
+        let usage_num: SharedString = match figures {
+            Some(f) if f.total_tokens > 0.0 => {
+                format_tokens_unit(f.total_tokens, t.zh, unit).into()
+            }
+            _ => "0".into(),
+        };
+        let range_lbl: String = match (
+            self.live_usage.range,
+            self.live_usage.custom_from_ms,
+            self.live_usage.custom_to_ms,
+        ) {
+            (LiveRange::Custom, Some(from), Some(to)) => format_custom_range_label(from, to, t),
+            (other, _, _) => other.label(t).to_owned(),
+        };
+        let usage_sub: SharedString = if t.zh {
+            format!("{range_lbl} Token").into()
+        } else {
+            format!("tokens · {range_lbl}").into()
+        };
+        let usage_foot: SharedString = match figures {
+            Some(f) if f.total_tokens > 0.0 => {
+                let count = if scope == LiveScope::Kettu {
+                    f.parts.turns
+                } else {
+                    f.parts.requests
+                };
+                let count_txt = if scope == LiveScope::Kettu {
+                    if t.zh {
+                        format!("{} 轮", format_count_compact(count))
+                    } else {
+                        format!("{} turns", format_count_compact(count))
+                    }
+                } else if t.zh {
+                    format!("{} 次请求", format_count_compact(count))
+                } else {
+                    format!("{} requests", format_count_compact(count))
+                };
+                if let Some(cost) = f.parts.cost.filter(|c| *c > 0.0) {
+                    format!("{count_txt} · {}", format_cost(cost)).into()
+                } else {
+                    count_txt.into()
+                }
+            }
+            _ => t.tr("No recent usage", "最近暂无用量").into(),
+        };
+
+        let usage_selected = view == LiveUsageView::Usage;
+        let usage_tile = row()
+            .id("live-usg-tile-usage")
+            .role(gpui::Role::Tab)
+            .flex_1()
+            .min_w_0()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(if usage_selected {
+                t.c("accent")
+            } else {
+                t.c("border-subtle")
+            })
+            .bg(if usage_selected {
+                t.c("bg-surface")
+            } else {
+                t.c("usage-well")
+            })
+            .when(usage_selected, |el| el.shadow(card_shadow(t)))
+            .cursor_pointer()
+            .hover(|s| {
+                s.border_color(if usage_selected {
+                    t.c("accent")
+                } else {
+                    t.c("border-strong")
+                })
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.live_usage.view != LiveUsageView::Usage {
+                    this.live_usage.view = LiveUsageView::Usage;
+                    cx.notify();
+                }
+            }))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.0))
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .child(icon("ChartLineData01Icon", 14.0, t.c("text-secondary")))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr("Usage", "用量统计")),
+                            )
+                            .when(!usage_selected, |el| {
+                                el.child(icon("ArrowRight01Icon", 13.0, t.c("text-tertiary")))
+                            }),
+                    )
+                    .child(
+                        row()
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(20.0))
+                                    .line_height(px(24.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(usage_num),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(usage_sub),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(usage_foot),
+                    ),
+            );
+
+        // Compute Quota summary across native cards + opted-in/auto-included external cards.
+        let valid_native: Vec<&PlanCard> = cards.iter().filter(|c| !c.limits.is_empty()).collect();
+        let auto_include_ext = valid_native.is_empty();
+        let visible_ext_groups: Vec<&ExternalQuotaGroup> = external
+            .groups
+            .iter()
+            .filter(|g| !g.hidden_because_all_merged)
+            .collect();
+        let included_ext_cards: Vec<&ExternalQuotaCard> = visible_ext_groups
+            .iter()
+            .filter(|g| {
+                auto_include_ext
+                    || self
+                        .live_usage
+                        .ring_external_sources
+                        .contains(&g.source.source_key)
+            })
+            .flat_map(|g| g.cards.iter().filter(|c| !c.limits.is_empty()))
+            .collect();
+
+        let total_accounts = valid_native.len() + included_ext_cards.len();
+        let mut reached_count: usize = 0;
+        let mut tightest_used: Option<f64> = None;
+        let mut worst_level: u8 = 0;
+        let mut next_reset: Option<i64> = None;
+
+        let mut scan_limits = |limits: &[PlanLimit]| {
+            let mut card_reached = false;
+            for lim in limits {
+                let expired = lim.resets_at.is_some_and(|r| r <= now);
+                let used = if expired {
+                    0.0
+                } else {
+                    lim.used_percent.unwrap_or(0.0).clamp(0.0, 100.0)
+                };
+                if !expired && (lim.state == "reached" || used.round() >= 100.0) {
+                    card_reached = true;
+                    worst_level = worst_level.max(2);
+                } else if !expired && (lim.state == "warning" || used >= 70.0) {
+                    worst_level = worst_level.max(1);
+                }
+                tightest_used = Some(tightest_used.map_or(used, |cur| cur.max(used)));
+                if let Some(r) = lim.resets_at.filter(|r| *r > now) {
+                    next_reset = Some(next_reset.map_or(r, |cur| cur.min(r)));
+                }
+            }
+            if card_reached {
+                reached_count += 1;
+            }
+        };
+        for card in &valid_native {
+            scan_limits(&card.limits);
+        }
+        for card in &included_ext_cards {
+            scan_limits(&card.limits);
         }
 
+        let (quota_num, quota_num_color, quota_sub): (SharedString, Hsla, Option<SharedString>) =
+            if total_accounts == 0 {
+                (t.tr("None", "暂无").into(), t.c("text-tertiary"), None)
+            } else if reached_count > 0 {
+                (
+                    reached_count.to_string().into(),
+                    t.c("danger"),
+                    Some(t.tr("reached", "已达上限").into()),
+                )
+            } else {
+                (
+                    t.tr("All clear", "额度充足").into(),
+                    t.c("text-primary"),
+                    tightest_used.map(|u| {
+                        let shown = if limit_view == LimitView::Used {
+                            u
+                        } else {
+                            (100.0 - u).max(0.0)
+                        };
+                        if t.zh {
+                            if limit_view == LimitView::Used {
+                                format!("最高已用 {:.0}%", shown).into()
+                            } else {
+                                format!("最低剩余 {:.0}%", shown).into()
+                            }
+                        } else if limit_view == LimitView::Used {
+                            format!("{:.0}% highest used", shown).into()
+                        } else {
+                            format!("{:.0}% lowest left", shown).into()
+                        }
+                    }),
+                )
+            };
+
+        let quota_foot: SharedString = if total_accounts == 0 {
+            if !visible_ext_groups.is_empty() {
+                if t.zh {
+                    format!("{} 个外部来源可查看", visible_ext_groups.len()).into()
+                } else {
+                    format!("{} external sources", visible_ext_groups.len()).into()
+                }
+            } else {
+                t.tr(
+                    "Subscriptions and quota providers",
+                    "订阅账号与模型 API 额度",
+                )
+                .into()
+            }
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            parts.push(if t.zh {
+                format!("{total_accounts} 个账号")
+            } else if total_accounts == 1 {
+                "1 account".into()
+            } else {
+                format!("{total_accounts} accounts")
+            });
+            if let Some(r) = next_reset {
+                let short = format_reset_short(r, now, t);
+                if t.zh {
+                    parts.push(format!("{short}后重置"));
+                } else {
+                    parts.push(format!("resets in {short}"));
+                }
+            }
+            parts.join(" · ").into()
+        };
+
+        let quota_ring = tightest_used.map(|u| {
+            let share = (u / 100.0).clamp(0.0, 1.0) as f32;
+            let shown = if limit_view == LimitView::Used {
+                share
+            } else {
+                1.0 - share
+            };
+            plan_ring_with_pace(&[(shown, worst_level, None)], 42.0, t)
+        });
+
+        let quota_selected = view == LiveUsageView::Quota;
+        let quota_tile = row()
+            .id("live-usg-tile-quota")
+            .role(gpui::Role::Tab)
+            .flex_1()
+            .min_w_0()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(if quota_selected {
+                t.c("accent")
+            } else {
+                t.c("border-subtle")
+            })
+            .bg(if quota_selected {
+                t.c("bg-surface")
+            } else {
+                t.c("usage-well")
+            })
+            .when(quota_selected, |el| el.shadow(card_shadow(t)))
+            .cursor_pointer()
+            .hover(|s| {
+                s.border_color(if quota_selected {
+                    t.c("accent")
+                } else {
+                    t.c("border-strong")
+                })
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.live_usage.view != LiveUsageView::Quota {
+                    this.live_usage.view = LiveUsageView::Quota;
+                    this.refresh_live_plan_limits(None, cx);
+                    this.refresh_live_external_quotas(None, false, cx);
+                    cx.notify();
+                }
+            }))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.0))
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .child(icon("PieChartIcon", 14.0, t.c("text-secondary")))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr("Plan quota", "套餐额度")),
+                            )
+                            .when(!quota_selected, |el| {
+                                el.child(icon("ArrowRight01Icon", 13.0, t.c("text-tertiary")))
+                            }),
+                    )
+                    .child(
+                        row()
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(20.0))
+                                    .line_height(px(24.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(quota_num_color)
+                                    .child(quota_num),
+                            )
+                            .when_some(quota_sub, |el, sub| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(sub),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(quota_foot),
+                    ),
+            )
+            .when_some(quota_ring, |el, ring| el.child(ring));
+
+        if narrow {
+            col().gap(px(10.0)).child(usage_tile).child(quota_tile)
+        } else {
+            row()
+                .items_stretch()
+                .gap(px(12.0))
+                .child(usage_tile)
+                .child(quota_tile)
+        }
+    }
+
+    fn render_live_quota_view(
+        &self,
+        cards: &[PlanCard],
+        external: &ExternalQuotas,
+        unreported_agents: &[String],
+        width: f32,
+        now: i64,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let narrow = width <= 640.0;
+        let raw_valid_cards: Vec<&PlanCard> =
+            cards.iter().filter(|c| !c.limits.is_empty()).collect();
+        let valid_cards: Vec<&PlanCard> = sort_plan_cards(
+            &raw_valid_cards,
+            self.live_usage.quota_sort,
+            now,
+            &self.live_usage.card_order,
+        );
+        let sort_mode = self.live_usage.quota_sort;
+        let visible_external: Vec<(usize, &ExternalQuotaGroup)> = external
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.hidden_because_all_merged)
+            .collect();
+        let has_external = !visible_external.is_empty();
         let view = if self.settings.usage_show_left {
             LimitView::Left
         } else {
             LimitView::Used
         };
-        let now = now_ms();
+        let refreshing = self.live_usage.is_refreshing_quotas();
+
         let latest_read = valid_cards
             .iter()
             .flat_map(|c| c.limits.iter().map(|l| l.observed_at))
+            .chain(
+                visible_external
+                    .iter()
+                    .filter_map(|(_, g)| g.source.read_at),
+            )
             .filter(|&ts| ts > 0)
             .max();
+        let total_shown_cards = valid_cards.len()
+            + visible_external
+                .iter()
+                .map(|(_, g)| g.cards.len())
+                .sum::<usize>();
         let mut meta_parts: Vec<String> = Vec::new();
-        meta_parts.push(if t.zh {
-            format!("{} 个账号", valid_cards.len())
-        } else if valid_cards.len() == 1 {
-            "1 account".into()
-        } else {
-            format!("{} accounts", valid_cards.len())
-        });
+        if total_shown_cards > 0 {
+            meta_parts.push(if t.zh {
+                format!("{total_shown_cards} 个账号")
+            } else if total_shown_cards == 1 {
+                "1 account".into()
+            } else {
+                format!("{total_shown_cards} accounts")
+            });
+        }
         if let Some(read_at) = latest_read {
             let ago = format_relative_ago(read_at, now, t);
             if t.zh {
@@ -1040,14 +1959,341 @@ impl Workbench {
         let count_note: SharedString = meta_parts.join(" · ").into();
 
         let paced = view == LimitView::Used
-            && valid_cards.iter().any(|c| {
+            && (valid_cards.iter().any(|c| {
                 c.limits
                     .iter()
                     .any(|l| compute_window_pace(l, now).is_some())
-            });
+            }) || visible_external.iter().any(|(_, g)| {
+                g.cards.iter().any(|c| {
+                    c.limits
+                        .iter()
+                        .any(|l| compute_window_pace(l, now).is_some())
+                })
+            }));
+
+        let toolbar = row()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(
+                        seg_track(t)
+                            .child(
+                                seg_btn(
+                                    "live-usg-lim-used",
+                                    t.tr("Used", "已用"),
+                                    None,
+                                    view == LimitView::Used,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_limit_display(false);
+                                        this.sync_live_settings(cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_btn(
+                                    "live-usg-lim-left",
+                                    t.tr("Left", "剩余"),
+                                    None,
+                                    view == LimitView::Left,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_limit_display(true);
+                                        this.sync_live_settings(cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .when(!valid_cards.is_empty(), |el| {
+                        el.child(
+                            picker_btn(
+                                "live-usg-quota-sort",
+                                "FilterIcon",
+                                sort_mode.label(t).into(),
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_usage_picker(UsagePicker::QuotaSort, window, cx)
+                                },
+                            )),
+                        )
+                    })
+                    .when(paced, |el| {
+                        el.child(
+                            row()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(plan_ring_with_pace(&[(0.25, 0, Some(0.62))], 13.0, t))
+                                .child(
+                                    t.tr("Darker track: time elapsed", "较深的轨道：已过去的时间"),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .when(!count_note.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(count_note),
+                        )
+                    })
+                    .child(
+                        action_btn(
+                            "live-usg-quota-refresh",
+                            Some("RefreshIcon"),
+                            if refreshing {
+                                t.tr("Refreshing…", "刷新中…")
+                            } else {
+                                t.tr("Refresh quotas", "刷新额度")
+                            },
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.live_usage.is_refreshing_quotas() {
+                                this.refresh_live_plan_limits(None, cx);
+                                this.refresh_live_external_quotas(None, true, cx);
+                            }
+                        })),
+                    ),
+            );
+
+        if valid_cards.is_empty() && !has_external {
+            return col()
+                .w_full()
+                .gap(px(12.0))
+                .child(toolbar)
+                .child(
+                    col()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(20.0))
+                        .py(px(28.0))
+                        .rounded(px(12.0))
+                        .bg(t.c("usage-well"))
+                        .child(icon("PieChartIcon", 22.0, t.c("text-tertiary")))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("text-primary"))
+                                .child(t.tr("No plan quotas yet", "还没有套餐额度记录")),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(480.0))
+                                .text_center()
+                                .whitespace_normal()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(t.c("text-secondary"))
+                                .child(t.tr(
+                                    "Accounts signed in with a subscription and model providers with a quota endpoint appear here.",
+                                    "用订阅登录的智能体账号，以及支持额度查询的模型 API 服务商，都会显示在这里。",
+                                )),
+                        )
+                        .child(
+                            action_btn(
+                                "live-usg-quota-open-providers",
+                                Some("PlugSocketIcon"),
+                                t.tr("Open Model Providers", "打开模型 API 设置"),
+                                false,
+                                t,
+                            )
+                            .mt(px(4.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings.open_section(crate::settings::SectionId::Providers);
+                                this.navigate(crate::Page::Settings, window, cx);
+                            })),
+                        ),
+                );
+        }
+
+        let mut root = col().w_full().gap(px(14.0)).child(toolbar);
+
+        if !valid_cards.is_empty() {
+            let resets = compute_resets_ahead(&valid_cards, now);
+            let total_cards = valid_cards.len() + 1;
+            let cols: usize = if narrow {
+                1
+            } else if total_cards <= 2 || width <= 1080.0 {
+                2
+            } else if total_cards <= 4 {
+                total_cards
+            } else {
+                let empty = |c: usize| (c - (total_cards % c)) % c;
+                if empty(3) < empty(4) { 3 } else { 4 }
+            };
+            let fold = (cols * 2).saturating_sub(1).max(1);
+            let expanded = self.live_usage.plan_limits_expanded;
+            let hidden_count = valid_cards.len().saturating_sub(fold);
+            let shown_cards: Vec<&PlanCard> = if expanded || hidden_count == 0 {
+                valid_cards.clone()
+            } else {
+                valid_cards.iter().take(fold).copied().collect()
+            };
+
+            let all_visible_keys: Vec<String> = valid_cards
+                .iter()
+                .map(|c| c.card_key().to_owned())
+                .collect();
+            let reorderable = sort_mode == QuotaSortMode::Custom && all_visible_keys.len() > 1;
+            let mut grid = div().grid().grid_cols(cols as u16).gap(px(12.0));
+            for (card_idx, card) in shown_cards.into_iter().enumerate() {
+                let prov = self.live_usage.card_provenance(card.card_key());
+                let reorder_controls = reorderable.then(|| {
+                    let keys_prev = all_visible_keys.clone();
+                    let keys_next = all_visible_keys.clone();
+                    let can_prev = card_idx > 0;
+                    let can_next = card_idx + 1 < all_visible_keys.len();
+                    row()
+                        .ml_auto()
+                        .flex_none()
+                        .gap(px(2.0))
+                        .child(
+                            row()
+                                .id(("live-usg-card-prev", card_idx))
+                                .size(px(20.0))
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .opacity(if can_prev { 1.0 } else { 0.3 })
+                                .when(can_prev, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(t.c("bg-hover")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.live_usage.card_order = reorder_card_keys(
+                                                &keys_prev,
+                                                &this.live_usage.card_order,
+                                                card_idx,
+                                                card_idx - 1,
+                                            );
+                                            this.save_live_quota_prefs(cx);
+                                            cx.notify();
+                                        }))
+                                })
+                                .child(icon("ArrowLeft01Icon", 11.0, t.c("text-secondary"))),
+                        )
+                        .child(
+                            row()
+                                .id(("live-usg-card-next", card_idx))
+                                .size(px(20.0))
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .opacity(if can_next { 1.0 } else { 0.3 })
+                                .when(can_next, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(t.c("bg-hover")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.live_usage.card_order = reorder_card_keys(
+                                                &keys_next,
+                                                &this.live_usage.card_order,
+                                                card_idx,
+                                                card_idx + 1,
+                                            );
+                                            this.save_live_quota_prefs(cx);
+                                            cx.notify();
+                                        }))
+                                })
+                                .child(icon("ArrowRight01Icon", 11.0, t.c("text-secondary"))),
+                        )
+                });
+                grid = grid.child(render_live_plan_card(
+                    card_idx,
+                    card,
+                    prov,
+                    reorder_controls,
+                    view,
+                    now,
+                    t,
+                ));
+            }
+            grid = grid.child(render_resets_ahead_card(&resets, view, now, t));
+
+            let mut native_sec = col().w_full().gap(px(8.0));
+            if has_external {
+                native_sec = native_sec.child(
+                    row()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("fill-ink"))
+                                .child(t.tr("Subscriptions", "智能体订阅")),
+                        )
+                        .child(pill_badge(
+                            valid_cards.len().to_string(),
+                            t.c("bg-subtle"),
+                            t.c("text-secondary"),
+                        )),
+                );
+            }
+            native_sec = native_sec.child(grid);
+            if hidden_count > 0 {
+                let toggle_label: SharedString = if expanded {
+                    t.tr("Show fewer", "收起").into()
+                } else if t.zh {
+                    format!("再显示 {hidden_count} 个").into()
+                } else {
+                    format!("Show {hidden_count} more").into()
+                };
+                native_sec = native_sec.child(
+                    row()
+                        .id("live-usg-lim-more")
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .gap(px(6.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .text_size(px(12.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(toggle_label)
+                        .child(icon("ArrowDown01Icon", 13.0, t.c("text-tertiary")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_usage.plan_limits_expanded =
+                                !this.live_usage.plan_limits_expanded;
+                            cx.notify();
+                        })),
+                );
+            }
+            root = root.child(native_sec);
+        }
+
+        let auto_in_ring = valid_cards.is_empty();
+        for (group_idx, group) in visible_external {
+            root = root.child(self.render_external_quota_section(
+                group_idx,
+                group,
+                auto_in_ring,
+                view,
+                width,
+                now,
+                cx,
+            ));
+        }
 
         let agent_names = self.live_usage.snapshot.as_ref().map(|s| &s.agent_names);
-        let unreported_note: Option<SharedString> = (!unreported_agents.is_empty()).then(|| {
+        let mut footer_parts: Vec<String> = Vec::new();
+        if !unreported_agents.is_empty() {
             let names: Vec<String> = unreported_agents
                 .iter()
                 .map(|id| match agent_names {
@@ -1056,154 +2302,435 @@ impl Workbench {
                 })
                 .collect();
             let joined = names.join(if t.zh { "、" } else { ", " });
-            if t.zh {
-                format!("{joined} 不提供套餐用量。").into()
+            footer_parts.push(if t.zh {
+                format!("{joined} 不提供套餐额度。")
             } else {
-                format!("{joined} doesn’t report plan limits.").into()
+                format!("{joined} doesn’t report plan limits.")
+            });
+        }
+        if external.hidden_merged_count > 0 {
+            footer_parts.push(if t.zh {
+                format!(
+                    "已自动合并并隐藏 {} 个完全重复的外部来源（共合并 {} 个账号）。",
+                    external.hidden_merged_count, external.total_merged_count
+                )
+            } else {
+                format!(
+                    "{} duplicate external sources hidden after merging {} accounts into matching cards.",
+                    external.hidden_merged_count, external.total_merged_count
+                )
+            });
+        } else if external.total_merged_count > 0 {
+            footer_parts.push(if t.zh {
+                format!(
+                    "已将 {} 个重复外部账号合并到对应卡片中。",
+                    external.total_merged_count
+                )
+            } else {
+                format!(
+                    "Merged {} matching external accounts into existing cards.",
+                    external.total_merged_count
+                )
+            });
+        }
+        if !footer_parts.is_empty() {
+            root = root.child(
+                row()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("InformationCircleIcon", 13.0, t.c("text-tertiary")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(footer_parts.join(" ")),
+                    ),
+            );
+        }
+
+        root
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_external_quota_section(
+        &self,
+        group_idx: usize,
+        group: &ExternalQuotaGroup,
+        auto_in_ring: bool,
+        view: LimitView,
+        width: f32,
+        now: i64,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let source = &group.source;
+        let is_plugin = source.kind == "plugin";
+        let collapsed = self
+            .live_usage
+            .collapsed_external_sources
+            .contains(&source.source_key);
+        let in_ring = auto_in_ring
+            || self
+                .live_usage
+                .ring_external_sources
+                .contains(&source.source_key);
+        let source_key_toggle = source.source_key.clone();
+        let source_key_ring = source.source_key.clone();
+        let source_key_refresh = source.source_key.clone();
+        let source_key_retry = source.source_key.clone();
+        let provider_id_manage = source.provider_id.clone();
+        let provider_id_setup = source.provider_id.clone();
+
+        let kind_label = if is_plugin {
+            t.tr("Plugin", "插件")
+        } else {
+            t.tr("Provider", "模型 API")
+        };
+        let merged_note: Option<SharedString> = (group.merged_count > 0).then(|| {
+            if t.zh {
+                format!("已合并 {} 个重复", group.merged_count).into()
+            } else {
+                format!("{} merged", group.merged_count).into()
+            }
+        });
+        let read_note: Option<SharedString> = source.read_at.filter(|&ts| ts > 0).map(|ts| {
+            let ago = format_relative_ago(ts, now, t);
+            if t.zh {
+                format!("{ago}读取").into()
+            } else {
+                format!("read {ago}").into()
             }
         });
 
-        let mut right_keys = row().flex_wrap().gap(px(10.0));
-        if paced {
-            right_keys = right_keys.child(
-                row()
-                    .gap(px(5.0))
-                    .text_size(px(11.5))
-                    .text_color(t.c("text-tertiary"))
-                    .child(plan_ring_with_pace(&[(0.25, 0, Some(0.62))], 13.0, t))
-                    .child(t.tr("Darker track: time elapsed", "较深的轨道：已过去的时间")),
-            );
-        }
-        if let Some(note) = unreported_note {
-            right_keys = right_keys.child(
-                row()
-                    .gap(px(4.0))
-                    .text_size(px(11.5))
-                    .text_color(t.c("text-tertiary"))
-                    .child(icon("InformationCircleIcon", 13.0, t.c("text-tertiary")))
-                    .child(div().max_w(px(220.0)).truncate().child(note)),
-            );
-        }
-        right_keys = right_keys.child(
-            seg_track(t)
-                .child(
-                    seg_btn(
-                        "live-usg-lim-used",
-                        t.tr("Used", "已用"),
-                        None,
-                        view == LimitView::Used,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_limit_display(false);
-                        this.sync_live_settings(cx);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    seg_btn(
-                        "live-usg-lim-left",
-                        t.tr("Left", "剩余"),
-                        None,
-                        view == LimitView::Left,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_limit_display(true);
-                        this.sync_live_settings(cx);
-                        cx.notify();
-                    })),
-                ),
-        );
-
-        let head = row()
+        let header = row()
             .flex_wrap()
             .justify_between()
             .gap(px(8.0))
             .child(
                 row()
+                    .id(("live-usg-ext-toggle", group_idx))
                     .flex_wrap()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this
+                            .live_usage
+                            .collapsed_external_sources
+                            .remove(&source_key_toggle)
+                        {
+                            this.live_usage
+                                .collapsed_external_sources
+                                .insert(source_key_toggle.clone());
+                        }
+                        this.save_live_quota_prefs(cx);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if collapsed {
+                            "ArrowRight01Icon"
+                        } else {
+                            "ArrowDown01Icon"
+                        },
+                        13.0,
+                        t.c("text-tertiary"),
+                    ))
+                    .child(icon(
+                        if is_plugin {
+                            "PlugSocketIcon"
+                        } else {
+                            "DatabaseIcon"
+                        },
+                        14.0,
+                        t.c("text-secondary"),
+                    ))
                     .child(
                         div()
                             .text_size(px(13.0))
-                            .line_height(px(18.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.c("fill-ink"))
-                            .child(t.tr("Plan limits", "套餐限额")),
+                            .child(source.title.clone()),
+                    )
+                    .child(pill_badge(
+                        kind_label,
+                        t.c("bg-subtle"),
+                        t.c("text-secondary"),
+                    ))
+                    .when(!group.cards.is_empty(), |el| {
+                        el.child(pill_badge(
+                            group.cards.len().to_string(),
+                            t.c("bg-subtle"),
+                            t.c("text-tertiary"),
+                        ))
+                    })
+                    .when_some(merged_note, |el, note| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(note),
+                        )
+                    })
+                    .when_some(read_note, |el, note| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(note),
+                        )
+                    }),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(if auto_in_ring {
+                        div()
+                            .px(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Included in summary", "已计入概览"))
+                            .into_any_element()
+                    } else {
+                        row()
+                            .id(("live-usg-ext-ring", group_idx))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .gap(px(5.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(if in_ring {
+                                t.c("accent")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if in_ring {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .text_size(px(11.5))
+                            .text_color(if in_ring {
+                                t.c("text-primary")
+                            } else {
+                                t.c("text-secondary")
+                            })
+                            .when(in_ring, |el| {
+                                el.child(icon("Tick02Icon", 12.0, t.c("control-on")))
+                            })
+                            .child(t.tr("In summary", "计入概览"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this
+                                    .live_usage
+                                    .ring_external_sources
+                                    .remove(&source_key_ring)
+                                {
+                                    this.live_usage
+                                        .ring_external_sources
+                                        .insert(source_key_ring.clone());
+                                }
+                                this.save_live_quota_prefs(cx);
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .child(
+                        action_btn(
+                            ("live-usg-ext-refresh", group_idx),
+                            Some("RefreshIcon"),
+                            t.tr("Refresh", "刷新"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_live_external_quotas(Some(&source_key_refresh), true, cx);
+                        })),
                     )
                     .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.0))
-                            .text_color(t.c("text-tertiary"))
-                            .child(count_note),
+                        action_btn(
+                            ("live-usg-ext-manage", group_idx),
+                            None,
+                            t.tr("Manage", "管理"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.settings
+                                    .open_section(crate::settings::SectionId::Providers);
+                                if let Some(pid) = provider_id_manage.clone() {
+                                    this.select_live_provider(pid, cx);
+                                }
+                                this.navigate(crate::Page::Settings, window, cx);
+                            },
+                        )),
                     ),
-            )
-            .child(right_keys);
+            );
 
-        let resets = compute_resets_ahead(&valid_cards, now);
-        let total_cards = valid_cards.len() + 1;
-        let cols: usize = if narrow {
-            1
-        } else if total_cards <= 2 || width <= 1080.0 {
-            2
-        } else if total_cards <= 4 {
-            total_cards
-        } else {
-            let empty = |c: usize| (c - (total_cards % c)) % c;
-            if empty(3) < empty(4) { 3 } else { 4 }
-        };
-        let fold = (cols * 2).saturating_sub(1).max(1);
-        let expanded = self.live_usage.plan_limits_expanded;
-        let hidden_count = valid_cards.len().saturating_sub(fold);
-        let shown_cards: Vec<&PlanCard> = if expanded || hidden_count == 0 {
-            valid_cards.clone()
-        } else {
-            valid_cards.iter().take(fold).copied().collect()
-        };
-
-        let mut grid = div().grid().grid_cols(cols as u16).gap(px(12.0));
-        for card in shown_cards {
-            grid = grid.child(render_live_plan_card(card, view, now, t));
+        let mut sec = col().w_full().gap(px(8.0)).child(header);
+        if collapsed {
+            return sec;
         }
-        grid = grid.child(render_resets_ahead_card(&resets, view, now, t));
 
-        let mut section = col()
-            .w_full()
-            .child(head.min_h(px(24.0)).mt(px(2.0)).mb(px(8.0)))
-            .child(grid);
-
-        if hidden_count > 0 {
-            let toggle_label: SharedString = if expanded {
-                t.tr("Show fewer", "收起").into()
-            } else if t.zh {
-                format!("再显示 {hidden_count} 个").into()
+        if !group.cards.is_empty() {
+            let narrow = width <= 640.0;
+            let cols: usize = if narrow {
+                1
+            } else if group.cards.len() <= 2 || width <= 1080.0 {
+                2
             } else {
-                format!("Show {hidden_count} more").into()
+                3
             };
-            section = section.child(
+            let mut grid = div().grid().grid_cols(cols as u16).gap(px(12.0));
+            for (card_idx, card) in group.cards.iter().enumerate() {
+                grid = grid.child(render_external_quota_card(
+                    group_idx * 1000 + card_idx,
+                    card,
+                    view,
+                    now,
+                    t,
+                ));
+            }
+            sec = sec.child(grid);
+        }
+
+        if source.state == "error" || source.has_error {
+            sec = sec.child(
                 row()
-                    .id("live-usg-lim-more")
-                    .mt(px(8.0))
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .gap(px(6.0))
-                    .rounded(px(7.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .w_full()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.c("danger-border"))
+                    .bg(t.c("danger-tint"))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .child(icon("Alert02Icon", 14.0, t.c("danger")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr(
+                                        "Could not read quota from this source.",
+                                        "无法从该来源读取额度数据。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        action_btn(
+                            ("live-usg-ext-retry", group_idx),
+                            Some("RefreshIcon"),
+                            t.tr("Retry", "重试"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_live_external_quotas(Some(&source_key_retry), true, cx);
+                        })),
+                    ),
+            );
+        } else if group.cards.is_empty() && source.state == "needs_setup" {
+            sec = sec.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(t.c("usage-well"))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .child(icon("InformationCircleIcon", 14.0, t.c("text-tertiary")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr(
+                                        "Finish configuring this source to read its quota.",
+                                        "完成该来源的配置后即可读取额度。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        action_btn(
+                            ("live-usg-ext-configure", group_idx),
+                            None,
+                            t.tr("Configure", "去配置"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.settings
+                                    .open_section(crate::settings::SectionId::Providers);
+                                if let Some(pid) = provider_id_setup.clone() {
+                                    this.select_live_provider(pid, cx);
+                                }
+                                this.navigate(crate::Page::Settings, window, cx);
+                            },
+                        )),
+                    ),
+            );
+        } else if group.cards.is_empty() && source.state == "reading" {
+            sec = sec.child(
+                row()
+                    .w_full()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(t.c("usage-well"))
                     .text_size(px(12.0))
-                    .text_color(t.c("text-secondary"))
-                    .child(toggle_label)
-                    .child(icon("ArrowDown01Icon", 13.0, t.c("text-tertiary")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_usage.plan_limits_expanded =
-                            !this.live_usage.plan_limits_expanded;
-                        cx.notify();
-                    })),
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("RefreshIcon", 13.0, t.c("text-tertiary")))
+                    .child(t.tr("Reading quota…", "正在读取额度…")),
+            );
+        } else if group.cards.is_empty() && source.state == "ready" {
+            sec = sec.child(
+                row()
+                    .w_full()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(t.c("usage-well"))
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("InformationCircleIcon", 13.0, t.c("text-tertiary")))
+                    .child(t.tr(
+                        "No quota cards reported by this source.",
+                        "该来源当前没有返回额度卡片。",
+                    )),
             );
         }
-        section
+
+        sec
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2060,6 +3587,7 @@ impl Workbench {
             LiveRange::Days90 => t.tr("last 90 days", "近 90 天"),
             LiveRange::Year => t.tr("last year", "近一年"),
             LiveRange::All => t.tr("all time", "全部时间"),
+            LiveRange::Custom => t.tr("selected range", "所选日期"),
         };
         let meta: SharedString = selected_info.unwrap_or_else(|| {
             if heat.has_out_of_range {
@@ -2287,8 +3815,8 @@ fn compute_previous_figures(
 }
 
 /// Each limit's shown share (used or left) and its level: 0 ok, 1 warning, 2 reached.
-fn plan_windows(card: &PlanCard, view: LimitView, now: i64) -> Vec<(f32, u8)> {
-    card.limits
+fn limit_windows(limits: &[PlanLimit], view: LimitView, now: i64) -> Vec<(f32, u8)> {
+    limits
         .iter()
         .map(|lim| {
             let used = if lim.resets_at.is_some_and(|r| r <= now) {
@@ -2410,10 +3938,64 @@ fn format_plan_balance(balance: &crate::usage_live::PlanBalance, t: Theme) -> St
     }
 }
 
-fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -> Div {
-    let windows = plan_windows(card, view, now);
-    let paces: Vec<Option<crate::usage_live::WindowPace>> = card
-        .limits
+fn render_provenance_badge(
+    id: impl Into<gpui::ElementId>,
+    provenance: &[QuotaProvenance],
+    merged_extra: usize,
+    t: Theme,
+) -> Option<AnyElement> {
+    let total = provenance.len().max(merged_extra.saturating_add(1));
+    if provenance.len() <= 1 && merged_extra == 0 {
+        return None;
+    }
+    let label: SharedString = if t.zh {
+        format!("{total} 个来源").into()
+    } else {
+        format!("{total} sources").into()
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for entry in provenance {
+        let kind_label = match entry.kind.as_str() {
+            "native" => t.tr("Subscription", "订阅"),
+            "plugin" => t.tr("Plugin", "插件"),
+            _ => t.tr("Provider", "模型 API"),
+        };
+        let suffix = if entry.winner {
+            if t.zh { " · 最新" } else { " · latest" }
+        } else {
+            ""
+        };
+        lines.push(format!("{} ({kind_label}){suffix}", entry.title));
+    }
+    let tip: SharedString = if lines.is_empty() {
+        label.clone()
+    } else {
+        lines.join("\n").into()
+    };
+    Some(
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .bg(t.c("bg-selected"))
+            .text_size(px(10.5))
+            .line_height(px(18.0))
+            .text_color(t.c("text-secondary"))
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .child(label)
+            .into_any_element(),
+    )
+}
+
+fn render_limits_ring_and_lines(
+    limits: &[PlanLimit],
+    view: LimitView,
+    now: i64,
+    t: Theme,
+) -> (Div, Vec<i64>) {
+    let windows = limit_windows(limits, view, now);
+    let paces: Vec<Option<crate::usage_live::WindowPace>> = limits
         .iter()
         .map(|lim| compute_window_pace(lim, now))
         .collect();
@@ -2428,16 +4010,19 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
         })
         .collect();
     let ring = plan_ring_with_pace(&ring_specs, 80.0, t);
-    let show_all_below = card.limits.len() <= 2;
+    let show_all_below = limits.len() <= 2;
 
     let mut shown_below_resets: Vec<i64> = Vec::new();
-    let lines =
-        col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(if windows.len() <= 2 { 6.0 } else { 3.0 }))
-            .children(card.limits.iter().zip(&windows).zip(&paces).map(
-                |((lim, &(v, l)), pace)| {
+    let lines = col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(if windows.len() <= 2 { 6.0 } else { 3.0 }))
+        .children(
+            limits
+                .iter()
+                .zip(&windows)
+                .zip(&paces)
+                .map(|((lim, &(v, l)), pace)| {
                     let has_future_reset = lim.resets_at.is_some_and(|r| r > now);
                     let reached = has_future_reset
                         && (lim.state == "reached"
@@ -2523,11 +4108,22 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
                                     .child(txt),
                             )
                         })
-                },
-            ));
+                }),
+        );
+    (
+        row().gap(px(14.0)).child(ring).child(lines),
+        shown_below_resets,
+    )
+}
 
-    let next_reset = card
-        .limits
+fn render_quota_card_footer(
+    limits: &[PlanLimit],
+    balances: &[crate::usage_live::PlanBalance],
+    shown_below_resets: &[i64],
+    now: i64,
+    t: Theme,
+) -> Option<Div> {
+    let next_reset = limits
         .iter()
         .filter_map(|lim| lim.resets_at.filter(|r| *r > now).map(|r| (r, lim)))
         .min_by_key(|(r, _)| *r);
@@ -2538,10 +4134,10 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
     });
     let show_footer_reset = match next_reset {
         Some(_) => !earliest_already_shown,
-        None => true,
+        None => !limits.is_empty(),
     };
-    let has_balances = !card.balances.is_empty();
-    let end_line = (show_footer_reset || has_balances).then(|| {
+    let has_balances = !balances.is_empty();
+    (show_footer_reset || has_balances).then(|| {
         let mut foot = row()
             .flex_wrap()
             .min_h(px(30.0))
@@ -2574,7 +4170,7 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
         }
         if has_balances {
             foot = foot.child(row().ml_auto().flex_wrap().gap(px(8.0)).children(
-                card.balances.iter().map(|b| {
+                balances.iter().map(|b| {
                     row().gap(px(4.0)).child(b.label.clone()).child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -2585,6 +4181,28 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
             ));
         }
         foot
+    })
+}
+
+fn render_live_plan_card(
+    card_idx: usize,
+    card: &PlanCard,
+    provenance: Option<&CardProvenanceMeta>,
+    reorder_controls: Option<Div>,
+    view: LimitView,
+    now: i64,
+    t: Theme,
+) -> Div {
+    let (body_row, shown_below_resets) = render_limits_ring_and_lines(&card.limits, view, now, t);
+    let end_line =
+        render_quota_card_footer(&card.limits, &card.balances, &shown_below_resets, now, t);
+    let prov_badge = provenance.and_then(|meta| {
+        render_provenance_badge(
+            ("live-usg-plan-prov", card_idx),
+            &meta.provenance,
+            meta.merged_external_count,
+            t,
+        )
     });
 
     let mark = live_agent_mark(&card.harness_id);
@@ -2598,8 +4216,9 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
         .bg(t.c("usage-well"))
         .child(
             row()
-                .h(px(22.0))
-                .gap(px(8.0))
+                .flex_wrap()
+                .min_h(px(22.0))
+                .gap(px(6.0))
                 .child(icon(mark, 16.0, agent_mark_color(mark, t)))
                 .child(
                     div()
@@ -2622,9 +4241,118 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
                             .text_color(t.c("text-secondary"))
                             .child(tier),
                     )
-                }),
+                })
+                .when_some(prov_badge, |el, badge| el.child(badge))
+                .when_some(reorder_controls, |el, ctrls| el.child(ctrls)),
         )
-        .child(row().gap(px(14.0)).child(ring).child(lines))
+        .child(body_row)
+        .when_some(end_line, |el, foot| el.child(foot))
+}
+
+fn render_external_quota_card(
+    card_idx: usize,
+    card: &ExternalQuotaCard,
+    view: LimitView,
+    now: i64,
+    t: Theme,
+) -> Div {
+    let (body_el, shown_below_resets) = if !card.limits.is_empty() {
+        render_limits_ring_and_lines(&card.limits, view, now, t)
+    } else if card.has_error || card.state == "error" {
+        (
+            row()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .text_color(t.c("danger"))
+                .child(icon("Alert02Icon", 14.0, t.c("danger")))
+                .child(t.tr("Failed to read quota", "读取额度失败")),
+            Vec::new(),
+        )
+    } else if card.state == "reading" {
+        (
+            row()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .text_color(t.c("text-tertiary"))
+                .child(icon("RefreshIcon", 13.0, t.c("text-tertiary")))
+                .child(t.tr("Reading…", "读取中…")),
+            Vec::new(),
+        )
+    } else {
+        (
+            row()
+                .text_size(px(12.0))
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr("No quota windows reported", "未返回额度窗口")),
+            Vec::new(),
+        )
+    };
+    let end_line =
+        render_quota_card_footer(&card.limits, &card.balances, &shown_below_resets, now, t);
+    let prov_badge =
+        render_provenance_badge(("live-usg-ext-prov", card_idx), &card.provenance, 0, t);
+    let pooled_badge: Option<SharedString> = card.pooled_count.filter(|&n| n > 1).map(|n| {
+        if t.zh {
+            format!("{n} 个账号池").into()
+        } else {
+            format!("Pool of {n}").into()
+        }
+    });
+    let mark = card
+        .brand
+        .as_deref()
+        .map(live_agent_mark)
+        .unwrap_or("PlugSocketIcon");
+
+    col()
+        .min_w_0()
+        .pt(px(12.0))
+        .px(px(14.0))
+        .pb(px(10.0))
+        .gap(px(12.0))
+        .rounded(px(12.0))
+        .bg(t.c("usage-well"))
+        .when(card.active_route, |el| {
+            el.border_1().border_color(t.c("accent"))
+        })
+        .child(
+            row()
+                .flex_wrap()
+                .min_h(px(22.0))
+                .gap(px(6.0))
+                .child(icon(mark, 16.0, agent_mark_color(mark, t)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-primary"))
+                        .child(card.title.clone()),
+                )
+                .when_some(card.tier.clone(), |el, tier| {
+                    el.child(pill_badge(tier, t.c("bg-hover"), t.c("text-secondary")))
+                })
+                .when_some(pooled_badge, |el, pooled| {
+                    el.child(pill_badge(pooled, t.c("bg-subtle"), t.c("text-tertiary")))
+                })
+                .when(card.active_route, |el| {
+                    el.child(pill_badge(
+                        t.tr("Active", "当前路由"),
+                        t.c("bg-selected"),
+                        t.c("accent"),
+                    ))
+                })
+                .when(card.has_error || card.state == "error", |el| {
+                    el.child(pill_badge(
+                        t.tr("Error", "错误"),
+                        t.c("danger-tint"),
+                        t.c("danger"),
+                    ))
+                })
+                .when_some(prov_badge, |el, badge| el.child(badge)),
+        )
+        .child(body_el)
         .when_some(end_line, |el, foot| el.child(foot))
 }
 
@@ -2760,7 +4488,29 @@ impl Workbench {
         } else {
             &[]
         };
-        let cards = crate::sidebar::plan_ring::popover_cards(raw_cards, current_key, now);
+        let mut cards = crate::sidebar::plan_ring::popover_cards(raw_cards, current_key, now);
+        if self.live.is_some() && cards.len() > 1 {
+            let pin_first = current_key.is_some_and(|k| cards[0].card_key() == k);
+            if pin_first {
+                let first = cards[0];
+                let mut rest = sort_plan_cards(
+                    &cards[1..],
+                    self.live_usage.quota_sort,
+                    now,
+                    &self.live_usage.card_order,
+                );
+                cards.clear();
+                cards.push(first);
+                cards.append(&mut rest);
+            } else {
+                cards = sort_plan_cards(
+                    &cards,
+                    self.live_usage.quota_sort,
+                    now,
+                    &self.live_usage.card_order,
+                );
+            }
+        }
         // Shell padding and border, then the well's padding.
         let inner = Self::PLAN_POPOVER_W - 12.0 - 8.0;
         let half = (inner - 4.0) / 2.0;
@@ -2849,6 +4599,7 @@ impl Workbench {
                         .w(px(if full { inner } else { half }))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.sidebar.close_popups();
+                            this.live_usage.view = LiveUsageView::Quota;
                             this.navigate(crate::Page::Usage, window, cx);
                         }))
                 }),

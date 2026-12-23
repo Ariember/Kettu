@@ -44,6 +44,7 @@ import {
   type SessionTarget,
 } from '../connection'
 import type { HostedContext } from '../driver'
+import { guideBlock } from '../guide/guide'
 import { t } from '../i18n'
 import type { OpenCodeSessions } from '../model-requests/opencode'
 import { pathKey } from '../paths'
@@ -258,6 +259,7 @@ function dataUrl(mimeType: string, base64: string): string {
 export async function promptInput(
   blocks: readonly PromptBlock[],
   size: (file: string) => Promise<number | null> = fileSize,
+  platform: Platform = process.platform as Platform,
 ): Promise<{ text: string; files: PromptFile[] }> {
   let text = ''
   const files: PromptFile[] = []
@@ -294,7 +296,7 @@ export async function promptInput(
         })
         break
       case 'resource_link': {
-        const file = block.uri.startsWith('file:') ? localPath(block.uri) : null
+        const file = block.uri.startsWith('file:') ? localPath(block.uri, platform) : null
         const bytes = file ? await size(file) : null
         if (file && bytes !== null && bytes <= ATTACH_BYTES) {
           files.push({ uri: block.uri, name: block.name })
@@ -314,9 +316,9 @@ function withNamed(text: string, named: readonly string[]): string {
   return text === '' ? list : `${text}\n\n${list}`
 }
 
-function localPath(uri: string): string | null {
+function localPath(uri: string, platform: Platform = process.platform as Platform): string | null {
   try {
-    return fileURLToPath(uri)
+    return fileURLToPath(uri, { windows: platform === 'win32' })
   } catch {
     return null
   }
@@ -412,7 +414,7 @@ export function formQuestions(form: FormInfo): PendingQuestion[] | null {
 
 /** The question card's answers as the form's: each answered field by its key. */
 export function questionAnswer(form: FormInfo, answer: PermissionAnswer): FormAnswer | null {
-  if (answer === 'cancelled' || 'values' in answer) return null
+  if (answer === 'cancelled' || 'values' in answer || 'unsupported' in answer) return null
   const result: FormAnswer = {}
   if ('optionId' in answer) {
     const first = form.fields[0]
@@ -1857,7 +1859,7 @@ export class OpenCodeConnection implements AgentConnection {
     prompt: readonly PromptBlock[],
     delivery: 'steer' | null,
   ): Promise<Sent> {
-    const input = await promptInput(prompt)
+    const input = await promptInput(prompt, fileSize, this.platform)
     if (this.done || this.sessions.get(session.id) !== session) return CANCELLED
     if (delivery === null && session.stopping) return CANCELLED
     const route = `/api/session/${session.id}`
@@ -1888,7 +1890,7 @@ export class OpenCodeConnection implements AgentConnection {
       !session.hidden && offer ? mentionedSkillIds(input.text, offer.skills, offer.commands) : []
     const ahead = session.ahead
     session.ahead = null
-    const text = ahead ? `<kettu-guide>\n${ahead}\n</kettu-guide>\n\n${input.text}` : input.text
+    const text = ahead ? `${guideBlock(ahead)}\n\n${input.text}` : input.text
     const body = (
       files: PromptFile[],
       said: string,

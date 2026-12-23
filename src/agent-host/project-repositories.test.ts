@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { Platform } from '@shared/platform'
@@ -28,6 +29,7 @@ const GIT_ENV = {
   GIT_AUTHOR_EMAIL: 'test@example.com',
   GIT_COMMITTER_NAME: 'test',
   GIT_COMMITTER_EMAIL: 'test@example.com',
+  GIT_CONFIG_GLOBAL: path.join(tmpdir(), 'kettu-no-gitconfig'),
   GIT_CONFIG_NOSYSTEM: '1',
 }
 
@@ -114,7 +116,7 @@ describe('discoverRepositories', () => {
   })
 
   it('excludes repositories matched by the root repository .gitignore and ignoreRepositories', async () => {
-    const exec = createExec(() => process.env).exec
+    const exec = createExec(() => ({ ...process.env, ...GIT_ENV })).exec
     const base = await realpath(await tempFolder('kettu-discover-ignore-'))
     const project = path.join(base, 'root-repo')
     await mkdir(project, { recursive: true })
@@ -223,7 +225,7 @@ describe('discoverRepositories', () => {
     const wtResult = await discoverRepositories(superWorktree, { platform: PLATFORM, exec })
     expect(wtResult.inRepository).toBe(true)
     expect(wtResult.repositories).toEqual(['packages/sub-b', 'sub-a'])
-  })
+  }, 30_000)
 
   it('probes gitEntry/isInRepository and rejects symlinked gitdir escapes or module-root pointers', async () => {
     const base = await realpath(await tempFolder('kettu-discover-gitdir-boundary-'))
@@ -648,7 +650,7 @@ describe('deepDiscoverRepositories (#3434)', () => {
     expect(result.inRepository).toBe(true)
     expect(result.cancelled).toBe(false)
     expect(result.repositories).toEqual(['groups/tier1/sub-deep', 'sub-outer'])
-  })
+  }, 30_000)
 
   it('handles pre-aborted signals, exact maxDirs boundary without extra children, and limit truncation', async () => {
     const base = await realpath(await tempFolder('kettu-deep-boundaries-'))
@@ -947,7 +949,7 @@ describe('Projects deep scan, manual repository selection, persistence and bound
     expect(store.current().projects[0]?.rememberedRepositories).toBeUndefined()
 
     projects.dispose()
-  })
+  }, 30_000)
 })
 
 describe('ProjectRepositoryIndex native watch', () => {

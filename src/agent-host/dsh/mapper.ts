@@ -2,7 +2,6 @@
 // produces. dsh commits a step's whole message at once, so replies, thoughts and tool calls arrive
 // complete rather than as deltas.
 
-import path from 'node:path'
 import type {
   BackgroundTaskView,
   PlanItem,
@@ -15,7 +14,7 @@ import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
 import { patchFiles } from '../cline/mapper'
 import { fenced } from '../codex/mapper'
 import { t } from '../i18n'
-import { extractPatchInputPaths } from '../patch-paths'
+import { extractPatchInputPaths, pathApiForCwd } from '../patch-paths'
 import { isClaudeRowlessCall, isClaudeRowWhenFailed } from '../plan-tool'
 import {
   addEntry,
@@ -69,13 +68,15 @@ function str(value: unknown): string | null {
 }
 
 function absolute(cwd: string, file: string): string {
-  return path.isAbsolute(file) ? file : path.resolve(cwd, file)
+  const p = pathApiForCwd(cwd)
+  return p.isAbsolute(file) ? file : p.resolve(cwd, file)
 }
 
 /** A file as a title names it: within the session's folder, by its path from there. */
 function shown(cwd: string, file: string): string {
-  const inside = path.relative(cwd, absolute(cwd, file))
-  return inside === '' || inside.startsWith('..') || path.isAbsolute(inside) ? file : inside
+  const p = pathApiForCwd(cwd)
+  const inside = p.relative(cwd, absolute(cwd, file))
+  return inside === '' || inside.startsWith('..') || p.isAbsolute(inside) ? file : inside
 }
 
 function fileLocationsOf(args: Record<string, unknown>, cwd: string): ToolEntry['locations'] {
@@ -484,14 +485,14 @@ export class SessionMapper {
     const thought = blockText(message.content, 'reasoning')
     if (thought) {
       // Both come in one event, so each gets an id of its own up front.
-      const id = messageEntryId(ctx, 'thought', message.id, { preferSuffix: true })!
+      const id = messageEntryId(ctx, 'thought', message.id, { preferSuffix: true }) ?? ctx.nextId()
       if (!ctx.thread.byId[id]) {
         addEntry(ctx, out, { kind: 'thought', id, markdown: thought, streaming: false })
       }
     }
     const text = blockText(message.content, 'text')
     if (text) {
-      const id = messageEntryId(ctx, 'agent', message.id)!
+      const id = messageEntryId(ctx, 'agent', message.id) ?? ctx.nextId()
       if (!ctx.thread.byId[id]) {
         addEntry(ctx, out, {
           kind: 'agent',

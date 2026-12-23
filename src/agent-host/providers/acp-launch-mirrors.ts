@@ -4,7 +4,6 @@
 // the user's file is never the one it writes.
 
 import { randomBytes } from 'node:crypto'
-import path from 'node:path'
 import { splitGeminiEndpoint } from '@shared/providers'
 import { parse } from 'jsonc-parser'
 import { isMap, parseDocument } from 'yaml'
@@ -18,6 +17,7 @@ import {
   requireUser,
   trimSlashes,
   unsupported,
+  userPaths,
   withoutVersion,
 } from './acp-launch-common'
 import { PRIVATE_DIR_TOKEN } from './private-run'
@@ -119,7 +119,7 @@ function qoder(
     },
     mirrors: [
       {
-        source: user.configDir ?? path.join(user.home, edition.folder),
+        source: user.configDir ?? userPaths(user).join(user.home, edition.folder),
         at: QODER_HOME_FOLDER,
         overlay: {
           // Replacing the file drops the user's own providers from the session; the rest of what
@@ -188,7 +188,7 @@ function crowCli(input: AcpProviderLaunchInput): AcpProviderLaunch {
     args: ['--config-dir', `${PRIVATE_DIR_TOKEN}/${CROW_HOME_FOLDER}`],
     mirrors: [
       {
-        source: user.configDir ?? path.join(user.home, '.agents', 'crow'),
+        source: user.configDir ?? userPaths(user).join(user.home, '.agents', 'crow'),
         at: CROW_HOME_FOLDER,
         overlay: { 'config.yaml': (current) => crowConfig(current, input) },
       },
@@ -255,7 +255,8 @@ function dimcode(input: AcpProviderLaunchInput): AcpProviderLaunch {
     ...(Object.keys(input.headers).length > 0 ? { headers: { ...input.headers } } : {}),
     metadata: { name: 'Kettu', adapter, activeModelId: input.model, models: [model] },
   }
-  const root = user.configDir ?? path.join(user.home, '.dimcode', 'v2')
+  const paths = userPaths(user)
+  const root = user.configDir ?? paths.join(user.home, '.dimcode', 'v2')
   return {
     env: {
       // A folder named `v2` is the data folder itself.
@@ -264,7 +265,7 @@ function dimcode(input: AcpProviderLaunchInput): AcpProviderLaunch {
     },
     mirrors: [
       {
-        source: path.basename(root) === 'v2' ? root : path.join(root, 'v2'),
+        source: paths.basename(root) === 'v2' ? root : paths.join(root, 'v2'),
         at: DIMCODE_DATA_FOLDER,
         overlay: {
           'providers.json': `${JSON.stringify({ providers: [provider], updatedAt: new Date().toISOString() }, null, 2)}\n`,
@@ -361,12 +362,13 @@ function kimchi(input: AcpProviderLaunchInput): AcpProviderLaunch {
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
     models: [model],
   }
+  const paths = userPaths(user)
   const moved = user.env.KIMCHI_CODING_AGENT_DIR?.trim()
   const source = moved
     ? moved.startsWith('~')
-      ? path.join(user.home, moved.slice(1))
+      ? paths.join(user.home, moved.slice(1))
       : moved
-    : path.join(user.home, '.config', 'kimchi', 'harness')
+    : paths.join(user.home, '.config', 'kimchi', 'harness')
   const modelName = `${KIMCHI_PROVIDER}/${input.model}`
   return {
     env: {

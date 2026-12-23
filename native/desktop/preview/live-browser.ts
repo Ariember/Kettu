@@ -23,7 +23,22 @@ import {
   type NativeHostEnv,
 } from '../../../src/host-services/browser/native-messaging'
 import { PreviewError } from './protocol'
+import {
+  ExternalBrowserHost,
+  LiveSessionBrowserService,
+  getExternalBrowserHost,
+  registerExternalBrowserHost,
+  unregisterExternalBrowserHost,
+} from './live-browser-external'
 import { BrowserReleases, type UpdateOptions } from './live-browser-updates'
+
+export {
+  ExternalBrowserHost,
+  LiveSessionBrowserService,
+  getExternalBrowserHost,
+  registerExternalBrowserHost,
+  unregisterExternalBrowserHost,
+}
 
 type Command =
   | 'status'
@@ -112,6 +127,8 @@ export class BrowserConnections {
   private readonly file: string
   private readonly probe: BrowserConnectionTest
   private readonly server: ExtensionServer
+  private readonly sharedHost?: ExternalBrowserHost
+  private readonly unsubscribeShared?: () => void
   private readonly releases?: BrowserReleases
   private closed = false
   private revision = 0
@@ -141,24 +158,34 @@ export class BrowserConnections {
       if (!this.closed) this.opts.changed()
     }
     this.probe = new BrowserConnectionTest(this.auto, changed)
-    this.server = new ExtensionServer({
-      env,
-      appVersion: version,
-      transport: opts.transport,
-      events: {
-        onConnect: () => {
-          this.releases?.change('connect')
-          changed()
+    const shared = getExternalBrowserHost(opts.profile)
+    if (shared) {
+      this.sharedHost = shared
+      this.server = shared.extensionServer
+      this.unsubscribeShared = shared.subscribeConnectionEvents((event) => {
+        if (event === 'connect' || event === 'disconnect') this.releases?.change(event)
+        changed()
+      })
+    } else {
+      this.server = new ExtensionServer({
+        env,
+        appVersion: version,
+        transport: opts.transport,
+        events: {
+          onConnect: () => {
+            this.releases?.change('connect')
+            changed()
+          },
+          onDisconnect: () => {
+            this.releases?.change('disconnect')
+            changed()
+          },
+          onUserAction: (_, action) => {
+            if (action === 'renameProfile') changed()
+          },
         },
-        onDisconnect: () => {
-          this.releases?.change('disconnect')
-          changed()
-        },
-        onUserAction: (_, action) => {
-          if (action === 'renameProfile') changed()
-        },
-      },
-    })
+      })
+    }
     if (opts.releases) {
       this.releases = new BrowserReleases(
         opts.releases,
@@ -204,10 +231,14 @@ export class BrowserConnections {
 
   private async listen(register: boolean) {
     if (this.closed) return
+    let startedHere = false
     try {
       await localFile(stableNativeHostDir(this.env), true)
       await localFile(connectDescriptorPath(this.env))
-      await this.server.start()
+      if (!this.server.isListening) {
+        await this.server.start()
+        startedHere = true
+      }
       if (this.closed) return
       if (register) {
         if (!(await localFile(this.opts.binary))) throw new Error('Missing native messaging helper')
@@ -219,6 +250,7 @@ export class BrowserConnections {
         if (!result.hostPath || !result.registeredBrowsers.length || result.error)
           throw new Error('Registration failed')
         this.registrations = result.registeredBrowsers
+        this.sharedHost?.setNativeHostRegistrations(result.hostPath, result.registeredBrowsers)
         await localFile(this.file)
         await localFile(this.file + '.tmp')
         await writeFileAtomic(this.file, JSON.stringify({ enabled: true }), 0o600)
@@ -227,18 +259,23 @@ export class BrowserConnections {
     } catch (error) {
       this.issue =
         (error as NodeJS.ErrnoException)?.code === 'EADDRINUSE' ? 'occupied' : 'registration'
-      await this.server.close()
+      if (startedHere || !this.sharedHost) {
+        await this.server.close()
+      }
     }
   }
 
   async close() {
     this.closed = true
     this.reviewed = []
+    this.unsubscribeShared?.()
     this.probe.close()
     await this.releases?.close()
     await this.ready
     await this.pending
-    await this.server.close()
+    if (!this.sharedHost) {
+      await this.server.close()
+    }
   }
 
   async handle(data: Record<string, unknown>) {
@@ -272,7 +309,10 @@ export class BrowserConnections {
       await this.releases.action(command, data.target)
     }
     if (command === 'register') await this.listen(true)
-    if (command === 'disconnect') this.probe.disconnect()
+    if (command === 'disconnect') {
+      this.probe.disconnect()
+      this.sharedHost?.disconnectDirect()
+    }
     if (command === 'test') await this.probe.test()
     if (command === 'prefer' || command === 'ping') {
       const index = Number(data.index)

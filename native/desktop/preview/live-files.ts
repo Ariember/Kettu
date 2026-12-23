@@ -4,25 +4,66 @@ import { constants as fsConstants, type Stats } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import nodePath from 'node:path'
 import { platform, stderr } from 'node:process'
-import type { HostEvent } from '@shared/agent-host'
+import type { HostEvent, Project } from '@shared/agent-host'
+import { ATTACHMENT_BYTES, EMBED_BYTES, MEDIA_EMBED_BYTES } from '@shared/attachments'
+import { diffLinesMyers } from '@shared/diff-hunks'
 import {
   FILE_MATCH_CHARS,
   FILE_READ_LIMIT,
   FILE_SEARCH_LIMIT,
+  copyFileName,
+  fileReadLimit,
+  findDuplicateBatchMoveTarget,
+  findSelfContainedBatchTarget,
+  isDirectoryReadError,
+  isHtmlPath,
   type FileContent,
   type FileList,
   type FileSearch,
+  type ProjectLinkTarget,
 } from '@shared/files'
+import { isChangeStatus, type ChangedFile, type FileDiff } from '@shared/git'
 import { redactLogText } from '@shared/log/process-log'
 import { REDACTED } from '@shared/log/redact'
-import { isMediaType, type MediaGrant, type MediaKind } from '@shared/media'
+import {
+  DOCX_TYPE,
+  OFFICE_PREVIEW_LIMIT,
+  PPTX_TYPE,
+  XLSX_TYPE,
+  isMediaType,
+  type MediaGrant,
+  type MediaKind,
+} from '@shared/media'
 import { portErrorCode } from '@shared/port-rpc'
+import {
+  TEXT_ENCODINGS,
+  isTextEncoding,
+  type ShownDiffEncoding,
+  type ShownEncoding,
+  type TextEncoding,
+} from '@shared/text-encoding'
 import { modelImageType } from '../../../src/agent-host/attachments'
 import { isInside, samePath } from '../../../src/agent-host/paths'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { workingPath } from './working'
-import { revealLocalPath } from './live-file-actions'
+import { openLocalPath, revealLocalPath, validateLocalActionPath } from './live-file-actions'
+import type { LiveEditors } from './live-editors'
+import {
+  handleAttachmentHeld,
+  handleAttachmentRead,
+  handleAttachmentUpdate,
+} from './live-attachments'
+import {
+  AUDIO_PREVIEW_LIMIT,
+  PDF_PREVIEW_LIMIT,
+  PLAYABLE_AUDIO_TYPES,
+  VIDEO_PROBE_CHUNK_BYTES,
+  buildAudioPreview,
+  extractOfficePreview,
+  extractPdfPreview,
+  inspectVideoMetadata,
+} from './live-files-media'
 
 export const IMAGE_PREVIEW_LIMIT = 4 * 1024 * 1024
 export const MAX_IMAGE_DIMENSION = 8_192
@@ -32,12 +73,116 @@ const SEARCH_QUERY_MAX_CHARS = 256
 const SEARCH_QUERY_MAX_BYTES = 512
 const SEARCH_RESPONSE_MAX_BYTES = 256 * 1024
 const MAX_COPY_PATHS = 50
+const MAX_DELETE_PATHS = 256
+const MAX_SAVE_COPY_ATTEMPTS = 100
+const MAX_DIFF_HUNKS = 200
+const MAX_DIFF_LINES = 2_000
+const MAX_DIFF_BYTES = 512 * 1024
+const DIFF_CONTEXT_LINES = 3
+const MAX_CHANGES_ENTRIES = 5_000
+const EMPTY_FILE_VERSION = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/
+const DIGEST_RE = /^[A-Za-z0-9._:-]{1,128}$/
+const GIT_REF_RE = /^[a-f0-9]{4,64}$/i
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
+const LOOPBACK_PREVIEW_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/[^\s<>"']*$/i
 const MAX_INSPECT_CHUNKS = 128
 const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const MEDIA_KINDS = new Set<MediaKind>(['image', 'audio', 'video', 'document'])
 const GRANT_VERSION_RE = /^(\d+):([^:]+):([^:]+):([a-f0-9]{16})$/
 
+export { TEXT_ENCODINGS, copyFileName }
+export type WireTextEncoding = TextEncoding
+export type WireShownEncoding = ShownEncoding
+export type WireShownDiffEncoding = ShownDiffEncoding
+
+function projectShownEncoding(value: unknown): ShownEncoding | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const rec = value as Record<string, unknown>
+  const used = rec.used === null ? null : isTextEncoding(rec.used) ? rec.used : undefined
+  const chosen = rec.chosen === null ? null : isTextEncoding(rec.chosen) ? rec.chosen : undefined
+  if (used === undefined || chosen === undefined) return undefined
+  return { used, chosen }
+}
+
+function projectShownDiffEncoding(value: unknown): ShownDiffEncoding | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const rec = value as Record<string, unknown>
+  const before = rec.before === null ? null : isTextEncoding(rec.before) ? rec.before : undefined
+  const after = rec.after === null ? null : isTextEncoding(rec.after) ? rec.after : undefined
+  const chosen = rec.chosen === null ? null : isTextEncoding(rec.chosen) ? rec.chosen : undefined
+  if (before === undefined || after === undefined || chosen === undefined) return undefined
+  return { before, after, chosen }
+}
+
+function safeOutsidePath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 4096) return false
+  if (/[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u.test(value)) return false
+  if (value.startsWith('//') || value.startsWith('\\\\') || value.startsWith('\\??\\')) {
+    return false
+  }
+  return (
+    value === '~' ||
+    value.startsWith('~/') ||
+    value.startsWith('~\\') ||
+    value.startsWith('/') ||
+    /^[a-z]:[\\/]/i.test(value)
+  )
+}
+
+function safeDisplayText(value: unknown, maxLen = 4096): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLen) return null
+  if (/[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u.test(value)) return null
+  return value
+}
+
+function projectLinkTarget(raw: ProjectLinkTarget): ProjectLinkTarget {
+  if (!raw || typeof raw !== 'object') throw new PreviewError('request_failed')
+  if (
+    raw.kind === 'inside' ||
+    raw.kind === 'file' ||
+    raw.kind === 'missing' ||
+    raw.kind === 'loop'
+  ) {
+    return { kind: raw.kind }
+  }
+  if (raw.kind !== 'outside') throw new PreviewError('request_failed')
+  if (!safePath(raw.path)) throw new PreviewError('request_failed')
+  const target = safeDisplayText(raw.target)
+  if (target === null || !raw.add || typeof raw.add !== 'object') {
+    throw new PreviewError('request_failed')
+  }
+  const addRec = raw.add
+  let add: Extract<ProjectLinkTarget, { kind: 'outside' }>['add']
+  if (addRec.state === 'ok' || addRec.state === 'restricted' || addRec.state === 'no-project') {
+    add = { state: addRec.state }
+  } else if (addRec.state === 'added') {
+    const within = safeDisplayText(addRec.within)
+    if (within === null) throw new PreviewError('request_failed')
+    add = { state: 'added', within }
+  } else if (addRec.state === 'other-project') {
+    const name = safeDisplayText(addRec.name, 256)
+    if (name === null) throw new PreviewError('request_failed')
+    add = { state: 'other-project', name }
+  } else {
+    throw new PreviewError('request_failed')
+  }
+  return { kind: 'outside', path: raw.path, target, add }
+}
+
 export type PreviewReason = 'too-large' | 'animated' | 'unsupported'
+
+export type OpenLocalPath = (target: string) => Promise<boolean>
+
+export type UploadFileReader = (localPath: string, limit: number) => Promise<Buffer>
+
+export interface UploadPathGrant {
+  grantId: string
+  size: number
+  isDirectory: boolean
+}
+
+export type UploadPathGranter = (localPath: string) => Promise<UploadPathGrant>
 
 // Use the same narrow path vocabulary as the changes pane. Never translate an
 // ambiguous name from a listing into a different writable path.
@@ -63,9 +208,37 @@ function fields(data: Record<string, unknown>, ...keys: string[]): void {
     throw new PreviewError('invalid_request')
 }
 
+function optionalFields(
+  data: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): void {
+  const allowed = new Set(['action', 'project', ...required, ...optional])
+  for (const key of ['action', 'project', ...required]) {
+    if (!Object.hasOwn(data, key)) throw new PreviewError('invalid_request')
+  }
+  for (const key of Object.keys(data)) {
+    if (!allowed.has(key)) throw new PreviewError('invalid_request')
+  }
+}
+
 // The host enforces the canonical root, including symlink targets. Omit unsafe
 // names altogether, since redacting a file name can alias another file.
 function listing(list: FileList) {
+  const digest =
+    typeof list.digest === 'string' && DIGEST_RE.test(list.digest) ? list.digest : undefined
+  if (list.unchanged === true) {
+    return {
+      paths: [] as string[],
+      folders: [] as string[],
+      ignored: [] as string[],
+      ignoredFolders: [] as string[],
+      externalSymlinks: [] as string[],
+      truncated: Boolean(list.truncated),
+      unchanged: true as const,
+      ...(digest !== undefined ? { digest } : {}),
+    }
+  }
   let truncated = list.truncated
   let remaining = 4 * 1024 * 1024
   function keep(paths: string[] = []) {
@@ -83,21 +256,376 @@ function listing(list: FileList) {
     folders: keep(list.folders),
     ignored: keep(list.ignored),
     ignoredFolders: keep(list.ignoredFolders),
+    ...(Array.isArray(list.partialFolders) ? { partialFolders: keep(list.partialFolders) } : {}),
     externalSymlinks: keep(list.externalSymlinks),
     truncated,
+    ...(digest !== undefined ? { digest } : {}),
   }
 }
 
 export const sensitiveFile =
   /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.ssh\/.*|\.aws\/credentials|id_(?:rsa|dsa|ecdsa|ed25519)|credentials\.json|[^/]+\.(?:pem|key|p12|pfx))$/i
 
-export function checkedText(value: unknown): string {
+export function checkedText(value: unknown, limit = FILE_READ_LIMIT): string {
   if (typeof value !== 'string' || /[\0\p{Cs}]/u.test(value))
     throw new PreviewError('invalid_request')
-  if (Buffer.byteLength(value) > FILE_READ_LIMIT) throw new PreviewError('text_too_long')
+  if (Buffer.byteLength(value) > limit) throw new PreviewError('text_too_long')
   if (value.includes(REDACTED) || redactLogText(value) !== value)
     throw new PreviewError('operation_restricted')
   return value
+}
+
+function decodeBoundedBase64(raw: unknown, maxBytes: number): Buffer {
+  if (typeof raw !== 'string') throw new PreviewError('invalid_request')
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return Buffer.alloc(0)
+  const maxEncoded = Math.ceil(maxBytes / 3) * 4
+  if (trimmed.length > maxEncoded) throw new PreviewError('text_too_long')
+  if (trimmed.length % 4 !== 0 || !BASE64_RE.test(trimmed)) {
+    throw new PreviewError('invalid_request')
+  }
+  const bytes = Buffer.from(trimmed, 'base64')
+  if (bytes.length > maxBytes) throw new PreviewError('text_too_long')
+  return bytes
+}
+
+interface WireDiffLine {
+  kind: 'context' | 'add' | 'remove'
+  oldLine: number | null
+  newLine: number | null
+  text: string
+}
+
+interface WireDiffHunk {
+  oldStart: number
+  oldLines: number
+  newStart: number
+  newLines: number
+  lines: WireDiffLine[]
+}
+
+function sanitizeDiffLineText(raw: string): string {
+  return redactLogText(
+    raw
+      .replace(/\r$/, '')
+      .replace(/[\0\r\n]/g, ' ')
+      .replace(/[\u202a-\u202e\u2066-\u2069]/gu, '')
+      .replace(/\p{Cs}/gu, '\uFFFD'),
+  )
+}
+
+function splitDiffLines(text: string): string[] {
+  if (text.length === 0) return []
+  const normalized = text.replace(/\r\n/g, '\n')
+  const lines = normalized.split('\n')
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  return lines
+}
+
+function parseUnifiedPatch(patch: string): {
+  hunks: WireDiffHunk[]
+  additions: number
+  deletions: number
+  truncated: boolean
+} {
+  const hunks: WireDiffHunk[] = []
+  let additions = 0
+  let deletions = 0
+  let totalLines = 0
+  let totalBytes = 0
+  let truncated = false
+  let current: WireDiffHunk | null = null
+  let oldLine = 0
+  let newLine = 0
+  const hunkHeaderRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
+
+  for (const rawLine of patch.split('\n')) {
+    const match = hunkHeaderRe.exec(rawLine)
+    if (match) {
+      if (hunks.length >= MAX_DIFF_HUNKS) {
+        truncated = true
+        break
+      }
+      oldLine = Number(match[1])
+      newLine = Number(match[3])
+      current = {
+        oldStart: oldLine,
+        oldLines: match[2] !== undefined ? Number(match[2]) : 1,
+        newStart: newLine,
+        newLines: match[4] !== undefined ? Number(match[4]) : 1,
+        lines: [],
+      }
+      hunks.push(current)
+      continue
+    }
+    if (!current || rawLine.startsWith('\\')) continue
+    const prefix = rawLine[0]
+    if (prefix !== ' ' && prefix !== '+' && prefix !== '-') continue
+    const text = sanitizeDiffLineText(rawLine.slice(1))
+    const cost = Buffer.byteLength(text, 'utf8') + 24
+    if (totalLines >= MAX_DIFF_LINES || totalBytes + cost > MAX_DIFF_BYTES) {
+      truncated = true
+      break
+    }
+    totalLines += 1
+    totalBytes += cost
+    if (prefix === '+') {
+      additions += 1
+      current.lines.push({ kind: 'add', oldLine: null, newLine, text })
+      newLine += 1
+    } else if (prefix === '-') {
+      deletions += 1
+      current.lines.push({ kind: 'remove', oldLine, newLine: null, text })
+      oldLine += 1
+    } else {
+      current.lines.push({ kind: 'context', oldLine, newLine, text })
+      oldLine += 1
+      newLine += 1
+    }
+  }
+  return { hunks, additions, deletions, truncated }
+}
+
+function buildFileDiffView(
+  diff: FileDiff,
+  path: string,
+  oldPath: string | null,
+  ref: string | null,
+) {
+  const encoding = projectShownDiffEncoding(diff.encoding)
+  const encodingPart = encoding !== undefined ? { encoding } : {}
+  if (diff.binary) {
+    return { kind: 'binary' as const, path, ...encodingPart }
+  }
+  if (diff.tooLarge) {
+    if (typeof diff.patch === 'string' && diff.patch.length > 0) {
+      const parsed = parseUnifiedPatch(diff.patch)
+      return {
+        kind: 'text' as const,
+        path,
+        oldPath,
+        ref,
+        partial: true,
+        additions: parsed.additions,
+        deletions: parsed.deletions,
+        hunks: parsed.hunks,
+        truncated: parsed.truncated,
+        ...encodingPart,
+      }
+    }
+    const reason =
+      diff.tooLargeReason === 'diff-too-large' || diff.tooLargeReason === 'long-lines'
+        ? diff.tooLargeReason
+        : 'file-too-large'
+    return { kind: 'too-large' as const, path, reason }
+  }
+  const before = diff.oldText ?? ''
+  const after = diff.newText ?? ''
+  if (diff.oldText !== null && diff.newText !== null && before === after) {
+    return { kind: 'same' as const, path, ...encodingPart }
+  }
+  const oldLines = splitDiffLines(before)
+  const newLines = splitDiffLines(after)
+  const ops = diffLinesMyers(oldLines, newLines)
+  if (ops === null) {
+    return { kind: 'too-large' as const, path, reason: 'diff-too-large' as const }
+  }
+  const entries: WireDiffLine[] = []
+  let oldNum = 1
+  let newNum = 1
+  let additions = 0
+  let deletions = 0
+  for (const op of ops) {
+    if (op.type === 'equal') {
+      entries.push({
+        kind: 'context',
+        oldLine: oldNum,
+        newLine: newNum,
+        text: sanitizeDiffLineText(op.line),
+      })
+      oldNum += 1
+      newNum += 1
+    } else if (op.type === 'delete') {
+      deletions += 1
+      entries.push({
+        kind: 'remove',
+        oldLine: oldNum,
+        newLine: null,
+        text: sanitizeDiffLineText(op.line),
+      })
+      oldNum += 1
+    } else {
+      additions += 1
+      entries.push({
+        kind: 'add',
+        oldLine: null,
+        newLine: newNum,
+        text: sanitizeDiffLineText(op.line),
+      })
+      newNum += 1
+    }
+  }
+  const changedIndices: number[] = []
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entries[i]!.kind !== 'context') changedIndices.push(i)
+  }
+  if (changedIndices.length === 0) {
+    return { kind: 'same' as const, path }
+  }
+  const ranges: Array<[number, number]> = []
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - DIFF_CONTEXT_LINES)
+    const end = Math.min(entries.length - 1, idx + DIFF_CONTEXT_LINES)
+    const prev = ranges[ranges.length - 1]
+    if (prev && start <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], end)
+    } else {
+      ranges.push([start, end])
+    }
+  }
+  const hunks: WireDiffHunk[] = []
+  let totalLines = 0
+  let totalBytes = 0
+  let truncated = false
+  for (const [start, end] of ranges) {
+    if (hunks.length >= MAX_DIFF_HUNKS) {
+      truncated = true
+      break
+    }
+    const slice = entries.slice(start, end + 1)
+    const kept: WireDiffLine[] = []
+    for (const line of slice) {
+      const cost = Buffer.byteLength(line.text, 'utf8') + 24
+      if (totalLines >= MAX_DIFF_LINES || totalBytes + cost > MAX_DIFF_BYTES) {
+        truncated = true
+        break
+      }
+      totalLines += 1
+      totalBytes += cost
+      kept.push(line)
+    }
+    if (kept.length === 0) break
+    let hunkOldStart = 0
+    let hunkOldLines = 0
+    let hunkNewStart = 0
+    let hunkNewLines = 0
+    for (const line of kept) {
+      if (line.oldLine !== null) {
+        if (hunkOldStart === 0) hunkOldStart = line.oldLine
+        hunkOldLines += 1
+      }
+      if (line.newLine !== null) {
+        if (hunkNewStart === 0) hunkNewStart = line.newLine
+        hunkNewLines += 1
+      }
+    }
+    hunks.push({
+      oldStart: hunkOldStart,
+      oldLines: hunkOldLines,
+      newStart: hunkNewStart,
+      newLines: hunkNewLines,
+      lines: kept,
+    })
+    if (truncated) break
+  }
+  return {
+    kind: 'text' as const,
+    path,
+    oldPath,
+    ref,
+    partial: false,
+    additions,
+    deletions,
+    hunks,
+    truncated,
+    ...encodingPart,
+  }
+}
+
+function projectChanges(raw: unknown) {
+  if (!Array.isArray(raw)) throw new PreviewError('request_failed')
+  const files: Array<{
+    path: string
+    oldPath: string | null
+    status: ChangedFile['status']
+    insertions: number | null
+    deletions: number | null
+  }> = []
+  let truncated = false
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    if (!safePath(rec.path) || !isChangeStatus(rec.status)) continue
+    if (files.length >= MAX_CHANGES_ENTRIES) {
+      truncated = true
+      break
+    }
+    const oldPath =
+      rec.oldPath === null || rec.oldPath === undefined
+        ? null
+        : safePath(rec.oldPath)
+          ? rec.oldPath
+          : null
+    const insertions =
+      typeof rec.insertions === 'number' &&
+      Number.isSafeInteger(rec.insertions) &&
+      rec.insertions >= 0
+        ? rec.insertions
+        : null
+    const deletions =
+      typeof rec.deletions === 'number' && Number.isSafeInteger(rec.deletions) && rec.deletions >= 0
+        ? rec.deletions
+        : null
+    files.push({ path: rec.path, oldPath, status: rec.status, insertions, deletions })
+  }
+  return { files, truncated }
+}
+
+async function readLocalUploadBytes(localPath: string, limit: number): Promise<Buffer> {
+  const validPath = validateLocalActionPath(localPath, platform)
+  if (!validPath) throw new PreviewError('invalid_path')
+  let info: Stats
+  try {
+    info = await lstat(validPath)
+  } catch (error) {
+    if (isFsErrorCode(error, 'ENOENT', 'ENOTDIR')) throw new PreviewError('not_found')
+    throw error
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new PreviewError('operation_restricted')
+  }
+  if (info.size > limit) {
+    throw new PreviewError('text_too_long')
+  }
+  const flags =
+    fsConstants.O_RDONLY |
+    (platform !== 'win32' && typeof fsConstants.O_NOFOLLOW === 'number'
+      ? fsConstants.O_NOFOLLOW
+      : 0)
+  const handle = await open(validPath, flags)
+  try {
+    const fdInfo = await handle.stat()
+    if (!fdInfo.isFile() || fdInfo.dev !== info.dev) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (info.ino !== 0 && fdInfo.ino !== info.ino) {
+      throw new PreviewError('conflict')
+    }
+    if (fdInfo.size > limit) {
+      throw new PreviewError('text_too_long')
+    }
+    const buf = Buffer.allocUnsafe(Math.min(fdInfo.size + 1, limit + 1))
+    let offset = 0
+    while (offset < buf.length) {
+      const { bytesRead } = await handle.read(buf, offset, buf.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset > limit) throw new PreviewError('text_too_long')
+    return buf.subarray(0, offset)
+  } finally {
+    await handle.close()
+  }
 }
 
 function checkedSearchQuery(value: unknown): string {
@@ -421,11 +949,9 @@ export function inspectImageBytes(mimeType: string, bytes: Buffer): InspectedIma
   }
 }
 
-function matchesGrantFingerprint(
-  bytes: Buffer,
-  grant: Pick<MediaGrant, 'size' | 'mtimeMs' | 'version'>,
-  mtimeMs?: number,
-): boolean {
+export type PreviewGrantRef = Pick<MediaGrant, 'size' | 'mtimeMs' | 'version'>
+
+function matchesGrantFingerprint(bytes: Buffer, grant: PreviewGrantRef, mtimeMs?: number): boolean {
   if (bytes.length !== grant.size) return false
   if (
     mtimeMs !== undefined &&
@@ -458,8 +984,18 @@ export type PreviewBytesReader = (
   projectPath: string,
   relativePath: string,
   limit: number,
-  grant: Pick<MediaGrant, 'size' | 'mtimeMs' | 'version'>,
+  grant: PreviewGrantRef,
 ) => Promise<PreviewBytesResult>
+
+export type PreviewHeadTailResult =
+  { kind: 'chunks'; head: Buffer; tail: Buffer; size: number } | { kind: 'unavailable' }
+
+export type PreviewHeadTailReader = (
+  projectPath: string,
+  relativePath: string,
+  chunkBytes: number,
+  grant: PreviewGrantRef,
+) => Promise<PreviewHeadTailResult>
 
 export type RevealLocalPath = (target: string, isDirectory: boolean) => Promise<boolean>
 
@@ -587,7 +1123,7 @@ async function readProjectPreviewBytes(
   projectPath: string,
   relativePath: string,
   limit: number,
-  grant: Pick<MediaGrant, 'size' | 'mtimeMs' | 'version'>,
+  grant: PreviewGrantRef,
 ): Promise<PreviewBytesResult> {
   const { target: canonicalTarget, stat: currentStat } = await resolveProjectEntry(
     projectPath,
@@ -633,6 +1169,162 @@ async function readProjectPreviewBytes(
   }
 }
 
+async function readProjectHeadTail(
+  projectPath: string,
+  relativePath: string,
+  chunkBytes: number,
+  grant: PreviewGrantRef,
+): Promise<PreviewHeadTailResult> {
+  const { target: canonicalTarget, stat: currentStat } = await resolveProjectEntry(
+    projectPath,
+    relativePath,
+    { allowDirectory: false, blockSensitive: true },
+  )
+  const flags =
+    fsConstants.O_RDONLY |
+    (platform !== 'win32' && typeof fsConstants.O_NOFOLLOW === 'number'
+      ? fsConstants.O_NOFOLLOW
+      : 0)
+  const handle = await open(canonicalTarget, flags)
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.dev !== currentStat.dev) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (currentStat.ino !== 0 && info.ino !== currentStat.ino) {
+      return { kind: 'unavailable' }
+    }
+    if (info.size <= 0 || info.size !== grant.size) return { kind: 'unavailable' }
+    if (typeof grant.mtimeMs === 'number' && Math.abs(info.mtimeMs - grant.mtimeMs) > 1) {
+      return { kind: 'unavailable' }
+    }
+    const headLen = Math.min(info.size, chunkBytes)
+    const head = Buffer.allocUnsafe(headLen)
+    let headOff = 0
+    while (headOff < headLen) {
+      const { bytesRead } = await handle.read(head, headOff, headLen - headOff, headOff)
+      if (bytesRead === 0) break
+      headOff += bytesRead
+    }
+    const headBuf = head.subarray(0, headOff)
+    if (info.size <= chunkBytes) {
+      return { kind: 'chunks', head: headBuf, tail: headBuf, size: info.size }
+    }
+    const tailLen = Math.min(info.size, chunkBytes)
+    const tailStart = info.size - tailLen
+    const tail = Buffer.allocUnsafe(tailLen)
+    let tailOff = 0
+    while (tailOff < tailLen) {
+      const { bytesRead } = await handle.read(tail, tailOff, tailLen - tailOff, tailStart + tailOff)
+      if (bytesRead === 0) break
+      tailOff += bytesRead
+    }
+    return { kind: 'chunks', head: headBuf, tail: tail.subarray(0, tailOff), size: info.size }
+  } finally {
+    await handle.close()
+  }
+}
+
+function guessAttachmentMime(filePath: string): string | null {
+  const dot = filePath.lastIndexOf('.')
+  if (dot < 0) return null
+  switch (filePath.slice(dot + 1).toLowerCase()) {
+    case 'png':
+      return 'image/png'
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg'
+    case 'gif':
+      return 'image/gif'
+    case 'webp':
+      return 'image/webp'
+    case 'svg':
+      return 'image/svg+xml'
+    case 'pdf':
+      return 'application/pdf'
+    case 'docx':
+      return DOCX_TYPE
+    case 'xlsx':
+      return XLSX_TYPE
+    case 'pptx':
+      return PPTX_TYPE
+    case 'mp3':
+      return 'audio/mpeg'
+    case 'wav':
+      return 'audio/wav'
+    case 'm4a':
+      return 'audio/mp4'
+    case 'ogg':
+    case 'oga':
+    case 'opus':
+      return 'audio/ogg'
+    case 'flac':
+      return 'audio/flac'
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4'
+    case 'mov':
+      return 'video/quicktime'
+    case 'webm':
+      return 'video/webm'
+    case 'mkv':
+      return 'video/x-matroska'
+    case 'md':
+    case 'markdown':
+      return 'text/markdown'
+    case 'csv':
+      return 'text/csv'
+    case 'json':
+      return 'application/json'
+    case 'html':
+    case 'htm':
+      return 'text/html'
+    case 'txt':
+    case 'rs':
+    case 'ts':
+    case 'tsx':
+    case 'js':
+    case 'jsx':
+    case 'py':
+    case 'go':
+    case 'css':
+    case 'toml':
+    case 'yaml':
+    case 'yml':
+      return 'text/plain'
+    default:
+      return null
+  }
+}
+
+function attachmentEmbedMode(
+  isDirectory: boolean,
+  mimeType: string | null,
+  size: number,
+): 'link' | 'inline-text' | 'inline-media' {
+  if (isDirectory) return 'link'
+  if (mimeType) {
+    if (
+      (mimeType.startsWith('text/') ||
+        mimeType === 'application/json' ||
+        mimeType === 'image/svg+xml') &&
+      size <= EMBED_BYTES
+    ) {
+      return 'inline-text'
+    }
+    if (
+      (mimeType.startsWith('image/') ||
+        mimeType.startsWith('audio/') ||
+        mimeType.startsWith('video/') ||
+        mimeType === 'application/pdf') &&
+      size <= MEDIA_EMBED_BYTES
+    ) {
+      return 'inline-media'
+    }
+  }
+  return 'link'
+}
+
 interface Confirmation {
   projectPath: string
   path: string
@@ -641,10 +1333,141 @@ interface Confirmation {
   expires: number
 }
 
+const MAX_FILE_HISTORY_LIMIT = 30
+const DEFAULT_FILE_HISTORY_LIMIT = 15
+const MAX_FILE_HISTORY_SKIP = 500
+const FILE_HISTORY_BATCH_CONCURRENCY = 6
+const REMOTE_MEDIA_PART_BYTES = 1024 * 1024
+const HOST_PREFIX_RE = /^kettu-host:[0-9a-f]{32}:([\s\S]*)$/
+const HOST_QUALIFIED_RE = /^(kettu-host:[0-9a-f]{32}:)([\s\S]*)$/
+const WINDOWS_ROOT_PATH_RE = /^(?:[a-z]:(?:[\\/]|$)|\\\\)/i
+
+function stripHostPrefix(projectPath: string): string {
+  const match = HOST_PREFIX_RE.exec(projectPath)
+  return match ? match[1]! : projectPath
+}
+
+function splitHostPrefix(projectPath: string): { hostPrefix: string; bare: string } {
+  const match = HOST_QUALIFIED_RE.exec(projectPath)
+  return match ? { hostPrefix: match[1]!, bare: match[2]! } : { hostPrefix: '', bare: projectPath }
+}
+
+function normalizeRootForCompare(raw: string): string {
+  const { hostPrefix, bare } = splitHostPrefix(raw)
+  const trimmed = bare.replace(/[\\/]+$/, '')
+  const normalized = trimmed.length === 0 ? bare : trimmed
+  const isWin = WINDOWS_ROOT_PATH_RE.test(normalized)
+  const canonical = isWin ? normalized.replace(/\\/g, '/').toLowerCase() : normalized
+  return `${hostPrefix}${canonical}`
+}
+
+function sameWorkspaceRoot(a: string, b: string): boolean {
+  return normalizeRootForCompare(a) === normalizeRootForCompare(b)
+}
+
+function rootBasename(folderPath: string): string {
+  const bare = stripHostPrefix(folderPath).replace(/[\\/]+$/, '')
+  const slash = Math.max(bare.lastIndexOf('/'), bare.lastIndexOf('\\'))
+  return slash >= 0 ? bare.slice(slash + 1) || bare : bare
+}
+
+function rootParentSegment(folderPath: string): string | null {
+  const bare = stripHostPrefix(folderPath).replace(/[\\/]+$/, '')
+  const slash = Math.max(bare.lastIndexOf('/'), bare.lastIndexOf('\\'))
+  if (slash <= 0) return null
+  const parent = bare.slice(0, slash)
+  const parentSlash = Math.max(parent.lastIndexOf('/'), parent.lastIndexOf('\\'))
+  const segment = parentSlash >= 0 ? parent.slice(parentSlash + 1) : parent
+  return segment || null
+}
+
+export interface WireWorkspaceRoot {
+  path: string
+  name: string
+  hint: string | null
+  label: string
+  isPrimary: boolean
+}
+
+export function resolveWorkspaceRoots(
+  projectPath: string,
+  projects: readonly Project[],
+): WireWorkspaceRoot[] {
+  const fallbackName = rootBasename(projectPath)
+  const single: WireWorkspaceRoot[] = [
+    { path: projectPath, name: fallbackName, hint: null, label: fallbackName, isPrimary: true },
+  ]
+  const owner = projects.find((project) => {
+    const folders =
+      Array.isArray(project.folders) && project.folders.length > 0
+        ? project.folders
+        : [project.path]
+    return folders.some((folder) => sameWorkspaceRoot(folder, projectPath))
+  })
+  if (!owner) return single
+  const rawFolders =
+    Array.isArray(owner.folders) && owner.folders.length > 0 ? owner.folders : [owner.path]
+  const missingSet = new Set(
+    (owner.missingFolders ?? []).map((folder) => normalizeRootForCompare(folder)),
+  )
+  const available: string[] = []
+  const seen = new Set<string>()
+  for (const folder of rawFolders) {
+    if (typeof folder !== 'string' || folder.length === 0 || folder.includes('\0')) continue
+    const key = normalizeRootForCompare(folder)
+    if (seen.has(key)) continue
+    if (owner.missing && sameWorkspaceRoot(folder, owner.path)) continue
+    if (missingSet.has(key)) continue
+    seen.add(key)
+    available.push(folder)
+  }
+  if (available.length <= 1) return single
+  const counts = new Map<string, number>()
+  for (const folder of available) {
+    const key = rootBasename(folder).toLowerCase()
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return available.map((folder) => {
+    const name = rootBasename(folder)
+    const duplicate = (counts.get(name.toLowerCase()) ?? 0) > 1
+    const hint = duplicate ? rootParentSegment(folder) : null
+    return {
+      path: folder,
+      name,
+      hint,
+      label: hint ? `${hint}/${name}` : name,
+      isPrimary: sameWorkspaceRoot(folder, owner.path),
+    }
+  })
+}
+
+function extractRemoteMediaBytes(value: unknown): Buffer | null {
+  if (value instanceof ArrayBuffer) {
+    return Buffer.from(value)
+  }
+  if (ArrayBuffer.isView(value)) {
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  }
+  return null
+}
+
+function inferTargetPlatform(projectPath: string, allowLocal: boolean): NodeJS.Platform {
+  const bare = stripHostPrefix(projectPath)
+  if (WINDOWS_ROOT_PATH_RE.test(bare)) return 'win32'
+  if (!allowLocal) return 'linux'
+  return platform
+}
+
 export interface FilesServiceOptions {
+  remote?: boolean
   readBytes?: PreviewBytesReader
+  readHeadTail?: PreviewHeadTailReader
   allowLocalFileActions?: boolean
   revealPath?: RevealLocalPath
+  openPath?: OpenLocalPath
+  readUploadFile?: UploadFileReader
+  grantUploadPath?: UploadPathGranter
+  editors?: LiveEditors
   onUnwatchError?: (code: SafeErrorCode) => void
 }
 
@@ -655,11 +1478,19 @@ function defaultReportUnwatchError(code: SafeErrorCode): void {
 export class FilesService {
   private readonly confirmations = new Map<number, Confirmation>()
   private readonly watches = new Map<string, Set<number>>()
+  private readonly watchOwners = new Map<string, Map<number, string>>()
+  private readonly allowedRoots = new Map<string, Set<string>>()
   private readonly pendingUnwatch = new Set<string>()
   private readonly unwatching = new Map<string, Promise<void>>()
   private readonly readBytes: PreviewBytesReader
+  private readonly readHeadTail: PreviewHeadTailReader
   private readonly allowLocalFileActions: boolean
+  private readonly remoteMode: boolean
   private readonly revealPath: RevealLocalPath
+  private readonly openPath: OpenLocalPath
+  private readonly readUploadFile: UploadFileReader
+  private readonly grantUploadPath?: UploadPathGranter
+  private readonly editors?: LiveEditors
   private readonly reportUnwatchError: (code: SafeErrorCode) => void
   private closed = false
 
@@ -667,9 +1498,20 @@ export class FilesService {
     private readonly ctx: ServiceContext,
     options: FilesServiceOptions = {},
   ) {
-    this.readBytes = options.readBytes ?? readProjectPreviewBytes
-    this.allowLocalFileActions = options.allowLocalFileActions === true
+    this.allowLocalFileActions = options.allowLocalFileActions === true && options.remote !== true
+    this.remoteMode =
+      options.remote === true || (options.readBytes !== undefined && !this.allowLocalFileActions)
+    this.readBytes =
+      options.readBytes ??
+      (this.remoteMode ? async () => ({ kind: 'unavailable' as const }) : readProjectPreviewBytes)
+    this.readHeadTail =
+      options.readHeadTail ??
+      (this.remoteMode ? async () => ({ kind: 'unavailable' as const }) : readProjectHeadTail)
     this.revealPath = options.revealPath ?? revealLocalPath
+    this.openPath = options.openPath ?? openLocalPath
+    this.readUploadFile = options.readUploadFile ?? readLocalUploadBytes
+    this.grantUploadPath = this.allowLocalFileActions ? options.grantUploadPath : undefined
+    this.editors = this.allowLocalFileActions ? options.editors : undefined
     this.reportUnwatchError = options.onUnwatchError ?? defaultReportUnwatchError
   }
 
@@ -679,6 +1521,50 @@ export class FilesService {
     } catch {
       return false
     }
+  }
+
+  private async loadWorkspaceRoots(primaryProjectPath: string): Promise<WireWorkspaceRoot[]> {
+    let projects: Project[] = []
+    try {
+      const listed = await this.ctx.port.request('projects.list', undefined)
+      if (Array.isArray(listed)) projects = listed
+    } catch (error) {
+      if (portErrorCode(error) !== 'unknown_method') {
+        // Fallback to single root if project catalog is temporarily unavailable.
+      }
+    }
+    const roots = resolveWorkspaceRoots(primaryProjectPath, projects)
+    const allowed = new Set<string>([primaryProjectPath])
+    for (const root of roots) allowed.add(root.path)
+    this.allowedRoots.set(primaryProjectPath, allowed)
+    return roots
+  }
+
+  private async resolveTargetRoot(
+    id: number,
+    primaryProjectPath: string,
+    rawRoot: unknown,
+  ): Promise<string> {
+    if (rawRoot === undefined || rawRoot === null) return primaryProjectPath
+    if (
+      typeof rawRoot !== 'string' ||
+      rawRoot.length === 0 ||
+      rawRoot.length > 4096 ||
+      rawRoot.includes('\0')
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    if (rawRoot === primaryProjectPath) return primaryProjectPath
+    let allowed = this.allowedRoots.get(primaryProjectPath)
+    if (!allowed || !allowed.has(rawRoot)) {
+      await this.loadWorkspaceRoots(primaryProjectPath)
+      allowed = this.allowedRoots.get(primaryProjectPath)
+    }
+    if (this.closed) throw new PreviewError('session_closed')
+    if (!this.rowMatchesWorkspace(id, primaryProjectPath) || !allowed?.has(rawRoot)) {
+      throw new PreviewError('operation_restricted')
+    }
+    return rawRoot
   }
 
   private scheduleUnwatch(projectPath: string): void {
@@ -716,39 +1602,69 @@ export class FilesService {
     this.unwatching.set(projectPath, task)
   }
 
-  private pruneWatchers(projectPath: string): Set<number> | undefined {
-    const watchers = this.watches.get(projectPath)
+  private pruneWatchers(watchedPath: string): Set<number> | undefined {
+    const watchers = this.watches.get(watchedPath)
     if (!watchers) return undefined
+    const owners = this.watchOwners.get(watchedPath)
     for (const rowId of [...watchers]) {
-      if (!this.rowMatchesWorkspace(rowId, projectPath)) {
+      const primary = owners?.get(rowId) ?? watchedPath
+      if (!this.rowMatchesWorkspace(rowId, primary)) {
         watchers.delete(rowId)
+        owners?.delete(rowId)
       }
     }
     if (watchers.size === 0) {
-      this.watches.delete(projectPath)
-      this.scheduleUnwatch(projectPath)
+      this.watches.delete(watchedPath)
+      this.watchOwners.delete(watchedPath)
+      this.scheduleUnwatch(watchedPath)
       return undefined
     }
     return watchers
   }
 
-  private detachRowFromOtherWatches(id: number, keepPath: string | null): void {
+  private detachRowFromOtherWatches(id: number, keepPrimary: string | null): void {
     for (const [watchedPath, watchers] of [...this.watches.entries()]) {
-      if (watchedPath === keepPath || !watchers.has(id)) continue
-      if (keepPath !== null || !this.rowMatchesWorkspace(id, watchedPath)) {
+      if (!watchers.has(id)) continue
+      const owners = this.watchOwners.get(watchedPath)
+      const ownerPrimary = owners?.get(id) ?? watchedPath
+      if (keepPrimary !== null && ownerPrimary === keepPrimary) continue
+      if (keepPrimary !== null || !this.rowMatchesWorkspace(id, ownerPrimary)) {
         watchers.delete(id)
+        owners?.delete(id)
         if (watchers.size === 0) {
           this.watches.delete(watchedPath)
+          this.watchOwners.delete(watchedPath)
           this.scheduleUnwatch(watchedPath)
         }
       }
     }
   }
 
-  private projectNonMedia(file: Exclude<FileContent, { kind: 'media' }>) {
+  private projectNonMedia(
+    file: Exclude<FileContent, { kind: 'media' }>,
+    path: string,
+    includeNonTextVersion = false,
+  ) {
     const size = validSize(file.size)
-    if (file.kind === 'binary') return { kind: 'binary' as const, size }
-    if (file.kind === 'too-large' || size > FILE_READ_LIMIT) {
+    const encoding = projectShownEncoding((file as { encoding?: unknown }).encoding)
+    const encodingPart = encoding !== undefined ? { encoding } : {}
+    const rawVersion =
+      includeNonTextVersion &&
+      'version' in file &&
+      typeof (file as { version?: unknown }).version === 'string' &&
+      SHA256_HEX_RE.test((file as { version: string }).version)
+        ? (file as { version: string }).version
+        : undefined
+    if (file.kind === 'binary') {
+      return {
+        kind: 'binary' as const,
+        size,
+        ...(rawVersion !== undefined ? { version: rawVersion } : {}),
+        ...encodingPart,
+      }
+    }
+    const readLimit = fileReadLimit(path)
+    if (file.kind === 'too-large' || size > readLimit) {
       const limit =
         file.kind === 'too-large' &&
         typeof file.limit === 'number' &&
@@ -756,9 +1672,12 @@ export class FilesService {
         file.limit > 0
           ? file.limit
           : undefined
-      return limit !== undefined
-        ? { kind: 'too-large' as const, size, limit }
-        : { kind: 'too-large' as const, size }
+      return {
+        kind: 'too-large' as const,
+        size,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(rawVersion !== undefined ? { version: rawVersion } : {}),
+      }
     }
     const text = redactLogText(file.text)
     const redacted = text !== file.text || text.includes(REDACTED)
@@ -769,35 +1688,236 @@ export class FilesService {
       text,
       redacted,
       version: editable ? file.version : null,
+      ...encodingPart,
     }
   }
 
-  private async read(projectPath: string, path: string) {
+  private async read(projectPath: string, path: string, includeNonTextVersion = false) {
     if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
     const file = await this.ctx.port.request('files.read', { projectPath, path, asText: true })
     if (file.path !== path) throw new PreviewError('invalid_path')
     if (file.kind === 'media') throw new PreviewError('operation_restricted')
-    return this.projectNonMedia(file)
+    return this.projectNonMedia(file, path, includeNonTextVersion)
   }
 
   private async probe(projectPath: string, path: string) {
-    const current = await this.read(projectPath, path)
-    if (current.kind === 'text') {
-      return {
-        kind: 'text' as const,
-        size: current.size,
-        version: current.version,
-        redacted: current.redacted,
+    try {
+      const current = await this.read(projectPath, path, true)
+      if (current.kind === 'text') {
+        return {
+          kind: 'text' as const,
+          size: current.size,
+          version: current.version,
+          redacted: current.redacted,
+        }
       }
+      return current
+    } catch (error) {
+      if (isDirectoryReadError(error)) {
+        return { kind: 'directory' as const }
+      }
+      throw error
     }
-    return current
+  }
+
+  private async requestRemoteMediaRead(params: {
+    projectPath: string
+    path: string
+    sessionId?: string
+    offset?: number
+    length?: number
+  }): Promise<unknown> {
+    const request = this.ctx.port.request as (method: string, body: unknown) => Promise<unknown>
+    return await request('media.read', params)
+  }
+
+  private async readRemoteMediaBytes(
+    projectPath: string,
+    path: string,
+    maxBytes: number,
+    expected: PreviewGrantRef,
+    sessionId?: string,
+  ): Promise<PreviewBytesResult> {
+    try {
+      const chunks: Buffer[] = []
+      let offset = 0
+      let totalSize: number | null = null
+      let mtimeMs: number | undefined
+      let initialVersion: string | undefined
+      const maxParts = Math.ceil(maxBytes / REMOTE_MEDIA_PART_BYTES) + 2
+      for (let part = 0; part < maxParts; part += 1) {
+        if (this.closed) return { kind: 'unavailable' }
+        const remaining =
+          totalSize === null
+            ? Math.min(REMOTE_MEDIA_PART_BYTES, maxBytes)
+            : Math.min(REMOTE_MEDIA_PART_BYTES, totalSize - offset)
+        if (remaining <= 0) break
+        const raw = await this.requestRemoteMediaRead({
+          projectPath,
+          path,
+          ...(sessionId ? { sessionId } : {}),
+          offset,
+          length: remaining,
+        })
+        if (!raw || typeof raw !== 'object') return { kind: 'unavailable' }
+        const rec = raw as Record<string, unknown>
+        if (rec.kind !== 'granted') return { kind: 'unavailable' }
+        const media = rec.media as Record<string, unknown> | undefined
+        if (!media || typeof media !== 'object') return { kind: 'unavailable' }
+        const reportedSize = validSize(media.size)
+        if (reportedSize <= 0) return { kind: 'unavailable' }
+        if (reportedSize > maxBytes) {
+          return { kind: 'too-large', size: reportedSize }
+        }
+        if (reportedSize !== expected.size) {
+          return { kind: 'unavailable' }
+        }
+        const reportedMtime =
+          typeof media.mtimeMs === 'number' && Number.isFinite(media.mtimeMs)
+            ? media.mtimeMs
+            : undefined
+        if (
+          expected.mtimeMs !== undefined &&
+          reportedMtime !== undefined &&
+          Math.abs(reportedMtime - expected.mtimeMs) > 1
+        ) {
+          return { kind: 'unavailable' }
+        }
+        const reportedVersion = typeof media.version === 'string' ? media.version : undefined
+        if (
+          expected.version !== undefined &&
+          reportedVersion !== undefined &&
+          GRANT_VERSION_RE.test(reportedVersion) &&
+          reportedVersion !== expected.version
+        ) {
+          return { kind: 'unavailable' }
+        }
+        if (totalSize === null) {
+          totalSize = reportedSize
+          mtimeMs = reportedMtime
+          initialVersion = reportedVersion
+        } else {
+          if (reportedSize !== totalSize) return { kind: 'unavailable' }
+          if (
+            initialVersion !== undefined &&
+            reportedVersion !== undefined &&
+            reportedVersion !== initialVersion
+          ) {
+            return { kind: 'unavailable' }
+          }
+        }
+        const buf = extractRemoteMediaBytes(rec.bytes)
+        if (!buf) return { kind: 'unavailable' }
+        if (buf.length === 0) break
+        if (offset + buf.length > maxBytes) {
+          return { kind: 'too-large', size: offset + buf.length }
+        }
+        chunks.push(buf)
+        offset += buf.length
+        if (offset >= totalSize) break
+      }
+      if (totalSize === null) return { kind: 'unavailable' }
+      const bytes = Buffer.concat(chunks)
+      if (bytes.length !== totalSize) return { kind: 'unavailable' }
+      return {
+        kind: 'bytes',
+        bytes,
+        ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+      }
+    } catch {
+      return { kind: 'unavailable' }
+    }
+  }
+
+  private async readRemoteMediaHeadTail(
+    projectPath: string,
+    path: string,
+    chunkBytes: number,
+    expected: PreviewGrantRef,
+    sessionId?: string,
+  ): Promise<PreviewHeadTailResult> {
+    try {
+      const headRaw = await this.requestRemoteMediaRead({
+        projectPath,
+        path,
+        ...(sessionId ? { sessionId } : {}),
+        offset: 0,
+        length: chunkBytes,
+      })
+      if (!headRaw || typeof headRaw !== 'object') return { kind: 'unavailable' }
+      const headRec = headRaw as Record<string, unknown>
+      if (headRec.kind !== 'granted') return { kind: 'unavailable' }
+      const media = headRec.media as Record<string, unknown> | undefined
+      if (!media || typeof media !== 'object') return { kind: 'unavailable' }
+      const size = validSize(media.size)
+      if (size <= 0) return { kind: 'unavailable' }
+      if (size !== expected.size) return { kind: 'unavailable' }
+      const headVersion = typeof media.version === 'string' ? media.version : undefined
+      const head = extractRemoteMediaBytes(headRec.bytes)
+      if (!head) return { kind: 'unavailable' }
+      if (size <= chunkBytes) {
+        return { kind: 'chunks', head, tail: head, size }
+      }
+      const tailOffset = Math.max(0, size - chunkBytes)
+      const tailRaw = await this.requestRemoteMediaRead({
+        projectPath,
+        path,
+        ...(sessionId ? { sessionId } : {}),
+        offset: tailOffset,
+        length: size - tailOffset,
+      })
+      if (!tailRaw || typeof tailRaw !== 'object')
+        return { kind: 'chunks', head, tail: Buffer.alloc(0), size }
+      const tailRec = tailRaw as Record<string, unknown>
+      const tailMedia =
+        tailRec.media && typeof tailRec.media === 'object'
+          ? (tailRec.media as Record<string, unknown>)
+          : undefined
+      const tailVersion = typeof tailMedia?.version === 'string' ? tailMedia.version : undefined
+      const tailSame =
+        tailRec.kind === 'granted' &&
+        (tailMedia === undefined || validSize(tailMedia.size) === size) &&
+        (headVersion === undefined || tailVersion === undefined || tailVersion === headVersion)
+      const tail = tailSame ? extractRemoteMediaBytes(tailRec.bytes) : null
+      return { kind: 'chunks', head, tail: tail ?? Buffer.alloc(0), size }
+    } catch {
+      return { kind: 'unavailable' }
+    }
+  }
+
+  private async loadPreviewBytes(
+    projectPath: string,
+    path: string,
+    maxBytes: number,
+    expected: PreviewGrantRef,
+    sessionId?: string,
+  ): Promise<PreviewBytesResult> {
+    const localOrMock = await this.readBytes(projectPath, path, maxBytes, expected)
+    if (localOrMock.kind !== 'unavailable' || !this.remoteMode) {
+      return localOrMock
+    }
+    return await this.readRemoteMediaBytes(projectPath, path, maxBytes, expected, sessionId)
+  }
+
+  private async loadPreviewHeadTail(
+    projectPath: string,
+    path: string,
+    chunkBytes: number,
+    expected: PreviewGrantRef,
+    sessionId?: string,
+  ): Promise<PreviewHeadTailResult> {
+    const localOrMock = await this.readHeadTail(projectPath, path, chunkBytes, expected)
+    if (localOrMock.kind !== 'unavailable' || !this.remoteMode) {
+      return localOrMock
+    }
+    return await this.readRemoteMediaHeadTail(projectPath, path, chunkBytes, expected, sessionId)
   }
 
   private async preview(projectPath: string, path: string) {
     if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
     const file = await this.ctx.port.request('files.read', { projectPath, path, asText: false })
     if (file.path !== path) throw new PreviewError('invalid_path')
-    if (file.kind !== 'media') return this.projectNonMedia(file)
+    if (file.kind !== 'media') return this.projectNonMedia(file, path)
     const { grant } = file
     if (
       !grant ||
@@ -833,7 +1953,7 @@ export class FilesService {
           reason: 'too-large' as PreviewReason,
         }
       }
-      const loaded = await this.readBytes(projectPath, path, IMAGE_PREVIEW_LIMIT, {
+      const loaded = await this.loadPreviewBytes(projectPath, path, IMAGE_PREVIEW_LIMIT, {
         size,
         ...(grant.mtimeMs !== undefined ? { mtimeMs: grant.mtimeMs } : {}),
         ...(grant.version !== undefined ? { version: grant.version } : {}),
@@ -911,6 +2031,145 @@ export class FilesService {
         reason: 'unsupported' as PreviewReason,
       }
     }
+    const grantRef = {
+      size,
+      ...(grant.mtimeMs !== undefined ? { mtimeMs: grant.mtimeMs } : {}),
+      ...(grant.version !== undefined ? { version: grant.version } : {}),
+    }
+    if (grant.kind === 'audio' && PLAYABLE_AUDIO_TYPES.has(grant.mimeType)) {
+      if (grant.tooLarge === true || size > AUDIO_PREVIEW_LIMIT) {
+        return {
+          kind: 'media' as const,
+          mediaKind: 'audio' as const,
+          mimeType: grant.mimeType,
+          size,
+          tooLarge: true,
+          limit: AUDIO_PREVIEW_LIMIT,
+          reason: 'too-large' as PreviewReason,
+        }
+      }
+      const loaded = await this.loadPreviewBytes(projectPath, path, AUDIO_PREVIEW_LIMIT, grantRef)
+      if (loaded.kind === 'too-large') {
+        return {
+          kind: 'media' as const,
+          mediaKind: 'audio' as const,
+          mimeType: grant.mimeType,
+          size: loaded.size,
+          tooLarge: true,
+          limit: AUDIO_PREVIEW_LIMIT,
+          reason: 'too-large' as PreviewReason,
+        }
+      }
+      if (loaded.kind === 'bytes') {
+        const audio = buildAudioPreview(grant.mimeType, loaded.bytes)
+        if (audio) return audio
+      }
+      return {
+        kind: 'media' as const,
+        mediaKind: 'audio' as const,
+        mimeType: grant.mimeType,
+        size,
+        tooLarge: false,
+        reason: 'unsupported' as PreviewReason,
+      }
+    }
+    if (grant.kind === 'video') {
+      try {
+        const probed = await this.loadPreviewHeadTail(
+          projectPath,
+          path,
+          VIDEO_PROBE_CHUNK_BYTES,
+          grantRef,
+        )
+        if (probed.kind === 'chunks') {
+          return inspectVideoMetadata(grant.mimeType, size, probed.head, probed.tail, grantDims)
+        }
+      } catch {
+        // Fall back to container-only video preview card when bytes are not local.
+      }
+      return inspectVideoMetadata(grant.mimeType, size, Buffer.alloc(0), Buffer.alloc(0), grantDims)
+    }
+    if (grant.kind === 'document' && grant.mimeType === 'application/pdf') {
+      if (grant.tooLarge === true || size > PDF_PREVIEW_LIMIT) {
+        return {
+          kind: 'media' as const,
+          mediaKind: 'document' as const,
+          mimeType: grant.mimeType,
+          size,
+          tooLarge: true,
+          limit: PDF_PREVIEW_LIMIT,
+          reason: 'too-large' as PreviewReason,
+        }
+      }
+      const loaded = await this.loadPreviewBytes(projectPath, path, PDF_PREVIEW_LIMIT, grantRef)
+      if (loaded.kind === 'too-large') {
+        return {
+          kind: 'media' as const,
+          mediaKind: 'document' as const,
+          mimeType: grant.mimeType,
+          size: loaded.size,
+          tooLarge: true,
+          limit: PDF_PREVIEW_LIMIT,
+          reason: 'too-large' as PreviewReason,
+        }
+      }
+      if (loaded.kind === 'bytes') {
+        const pdf = extractPdfPreview(loaded.bytes)
+        if (pdf) return pdf
+      }
+      return {
+        kind: 'media' as const,
+        mediaKind: 'document' as const,
+        mimeType: grant.mimeType,
+        size,
+        tooLarge: false,
+        reason: 'unsupported' as PreviewReason,
+      }
+    }
+    if (
+      grant.kind === 'document' &&
+      (grant.mimeType === DOCX_TYPE || grant.mimeType === XLSX_TYPE || grant.mimeType === PPTX_TYPE)
+    ) {
+      if (grant.tooLarge === true || size > OFFICE_PREVIEW_LIMIT) {
+        return {
+          kind: 'media' as const,
+          mediaKind: 'document' as const,
+          mimeType: grant.mimeType,
+          size,
+          tooLarge: true,
+          limit: OFFICE_PREVIEW_LIMIT,
+          reason: 'too-large' as PreviewReason,
+        }
+      }
+      const loaded = await this.loadPreviewBytes(projectPath, path, OFFICE_PREVIEW_LIMIT, grantRef)
+      if (loaded.kind === 'too-large') {
+        return {
+          kind: 'media' as const,
+          mediaKind: 'document' as const,
+          mimeType: grant.mimeType,
+          size: loaded.size,
+          tooLarge: true,
+          limit: OFFICE_PREVIEW_LIMIT,
+          reason: 'too-large' as PreviewReason,
+        }
+      }
+      if (loaded.kind === 'bytes') {
+        try {
+          const office = await extractOfficePreview(grant.mimeType, loaded.bytes)
+          if (office) return office
+        } catch {
+          // Malformed Office archive falls back safely to document card.
+        }
+      }
+      return {
+        kind: 'media' as const,
+        mediaKind: 'document' as const,
+        mimeType: grant.mimeType,
+        size,
+        tooLarge: false,
+        reason: 'unsupported' as PreviewReason,
+      }
+    }
     return {
       kind: 'media' as const,
       mediaKind: grant.kind,
@@ -939,9 +2198,26 @@ export class FilesService {
     try {
       const projectPath = this.ctx.workspace(id, body.project)
       switch (body.action) {
-        case 'list': {
+        case 'roots': {
           fields(body)
-          const inflightUnwatch = this.unwatching.get(projectPath)
+          const roots = await this.loadWorkspaceRoots(projectPath)
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          return { roots }
+        }
+        case 'list': {
+          optionalFields(body, [], ['known', 'root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          let known: string | undefined
+          if (Object.hasOwn(body, 'known') && body.known !== undefined) {
+            if (typeof body.known !== 'string' || !DIGEST_RE.test(body.known)) {
+              throw new PreviewError('invalid_request')
+            }
+            known = body.known
+          }
+          const inflightUnwatch = this.unwatching.get(targetRoot)
           if (inflightUnwatch) {
             await inflightUnwatch
             if (this.closed) throw new PreviewError('session_closed')
@@ -949,99 +2225,292 @@ export class FilesService {
               throw new PreviewError('operation_restricted')
             }
           }
-          const startedWatch = !this.watches.has(projectPath)
+          const startedWatch = !this.watches.has(targetRoot)
           if (startedWatch) {
-            await port.request('files.watch', { projectPath })
+            await port.request('files.watch', { projectPath: targetRoot })
           }
           if (this.closed) {
-            if (startedWatch && !this.watches.has(projectPath)) this.scheduleUnwatch(projectPath)
+            if (startedWatch && !this.watches.has(targetRoot)) this.scheduleUnwatch(targetRoot)
             throw new PreviewError('session_closed')
           }
           if (!this.rowMatchesWorkspace(id, projectPath)) {
-            if (startedWatch && !this.watches.has(projectPath)) this.scheduleUnwatch(projectPath)
+            if (startedWatch && !this.watches.has(targetRoot)) this.scheduleUnwatch(targetRoot)
             throw new PreviewError('operation_restricted')
           }
-          this.pendingUnwatch.delete(projectPath)
-          let watchers = this.watches.get(projectPath)
+          this.pendingUnwatch.delete(targetRoot)
+          let watchers = this.watches.get(targetRoot)
           if (!watchers) {
             watchers = new Set()
-            this.watches.set(projectPath, watchers)
+            this.watches.set(targetRoot, watchers)
+          }
+          let owners = this.watchOwners.get(targetRoot)
+          if (!owners) {
+            owners = new Map()
+            this.watchOwners.set(targetRoot, owners)
           }
           watchers.delete(id)
           watchers.add(id)
+          owners.set(id, projectPath)
           this.detachRowFromOtherWatches(id, projectPath)
-          const list = await port.request('files.list', { projectPath })
+          const list = await port.request('files.list', {
+            projectPath: targetRoot,
+            ...(known !== undefined ? { known } : {}),
+          })
           if (this.closed) throw new PreviewError('session_closed')
           if (!this.rowMatchesWorkspace(id, projectPath)) {
-            this.pruneWatchers(projectPath)
+            this.pruneWatchers(targetRoot)
             throw new PreviewError('operation_restricted')
           }
           return listing(list)
         }
         case 'folder': {
-          fields(body, 'path')
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const path = relative(body.path)
-          const list = await port.request('files.listFolder', { projectPath, path })
+          const list = await port.request('files.listFolder', { projectPath: targetRoot, path })
           return listing({ ...list, paths: list.files })
         }
-        case 'read':
+        case 'stat': {
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const path = relative(body.path)
+          const result = await port.request('files.stat', { projectPath: targetRoot, path })
+          if (result === null) return null
+          if (
+            !result ||
+            typeof result !== 'object' ||
+            (result.kind !== 'file' && result.kind !== 'folder') ||
+            !safePath(result.path)
+          ) {
+            throw new PreviewError('request_failed')
+          }
+          return { kind: result.kind, path: result.path }
+        }
+        case 'statOutside': {
           fields(body, 'path')
-          return await this.read(projectPath, relative(body.path))
+          if (!safeOutsidePath(body.path)) return null
+          try {
+            const raw = await port.request('files.statOutside', {
+              projectPath,
+              path: body.path,
+            })
+            if (raw === null) return null
+            if (!raw || typeof raw !== 'object') throw new PreviewError('request_failed')
+            const resolvedPath = safeDisplayText(raw.path)
+            if ((raw.kind !== 'file' && raw.kind !== 'folder') || resolvedPath === null) {
+              throw new PreviewError('request_failed')
+            }
+            return { kind: raw.kind, path: resolvedPath }
+          } catch (error) {
+            if (portErrorCode(error) === 'unknown_method') return null
+            throw error
+          }
+        }
+        case 'linkTarget': {
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const path = relative(body.path)
+          try {
+            const raw = await port.request('files.linkTarget', {
+              projectPath: targetRoot,
+              path,
+            })
+            return projectLinkTarget(raw)
+          } catch (error) {
+            if (portErrorCode(error) === 'unknown_method') return null
+            throw error
+          }
+        }
+        case 'setEncoding': {
+          optionalFields(body, ['path', 'encoding'], ['repository', 'root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const path = relative(body.path)
+          if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+          const encoding = body.encoding
+          if (encoding !== null && !isTextEncoding(encoding)) {
+            throw new PreviewError('invalid_request')
+          }
+          let repository = false
+          if (Object.hasOwn(body, 'repository')) {
+            if (typeof body.repository !== 'boolean') throw new PreviewError('invalid_request')
+            repository = body.repository
+          }
+          await port.request('files.setEncoding', {
+            projectPath: targetRoot,
+            path,
+            encoding,
+            ...(repository ? { repository: true } : {}),
+          })
+          return null
+        }
+        case 'read': {
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          return await this.read(targetRoot, relative(body.path))
+        }
         case 'probe': {
-          fields(body, 'path')
-          const result = await this.probe(projectPath, relative(body.path))
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const result = await this.probe(targetRoot, relative(body.path))
           if (this.closed) throw new PreviewError('session_closed')
           if (!this.rowMatchesWorkspace(id, projectPath)) {
             throw new PreviewError('operation_restricted')
           }
           return result
         }
-        case 'preview':
-          fields(body, 'path')
-          return await this.preview(projectPath, relative(body.path))
+        case 'preview': {
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          return await this.preview(targetRoot, relative(body.path))
+        }
         case 'search': {
-          fields(body, 'query')
+          optionalFields(body, ['query'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const query = checkedSearchQuery(body.query)
-          return projectSearch(await port.request('files.search', { projectPath, query }))
+          return projectSearch(
+            await port.request('files.search', { projectPath: targetRoot, query }),
+          )
         }
         case 'write': {
-          fields(body, 'path', 'version', 'text')
+          optionalFields(body, ['path', 'version', 'text'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const path = relative(body.path)
           const { version } = body
-          if (typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version))
+          if (typeof version !== 'string' || !SHA256_HEX_RE.test(version))
             throw new PreviewError('invalid_request')
-          const text = checkedText(body.text)
+          const text = checkedText(body.text, fileReadLimit(path))
           // A caller cannot turn a read-only or masked preview into a writable
           // one by guessing its version. The host checks it again under lock.
-          const current = await this.read(projectPath, path)
-          if (current.kind !== 'text' || !current.version)
-            throw new PreviewError('operation_restricted')
-          if (current.version !== version) throw new PreviewError('conflict')
+          const current = await this.read(targetRoot, path, true)
+          if (current.kind === 'text') {
+            if (!current.version) throw new PreviewError('operation_restricted')
+            if (current.version !== version) throw new PreviewError('conflict')
+          } else {
+            const diskVersion = 'version' in current ? current.version : undefined
+            if (!diskVersion) throw new PreviewError('operation_restricted')
+            if (diskVersion !== version) throw new PreviewError('conflict')
+          }
           if (this.closed) throw new PreviewError('session_closed')
           if (!this.rowMatchesWorkspace(id, projectPath)) {
             throw new PreviewError('operation_restricted')
           }
-          const saved = await port.request('files.write', { projectPath, path, version, text })
+          const saved = await port.request('files.write', {
+            projectPath: targetRoot,
+            path,
+            version,
+            text,
+          })
           return { size: saved.size, version: saved.version }
         }
+        case 'saveCopy': {
+          optionalFields(body, ['path', 'text'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const path = relative(body.path)
+          if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+          const text = checkedText(body.text, fileReadLimit(path))
+          const slash = path.lastIndexOf('/')
+          const folder = slash < 0 ? '' : path.slice(0, slash)
+          const baseName = slash < 0 ? path : path.slice(slash + 1)
+          const targetPlatform = inferTargetPlatform(targetRoot, this.allowLocalFileActions)
+          let created: string | null = null
+          for (let n = 1; n <= MAX_SAVE_COPY_ATTEMPTS; n += 1) {
+            const copyName = copyFileName(baseName, n, false, targetPlatform)
+            if (copyName === null) throw new PreviewError('invalid_path')
+            const candidate = folder === '' ? copyName : `${folder}/${copyName}`
+            if (!safePath(candidate) || sensitiveFile.test(candidate)) {
+              throw new PreviewError('operation_restricted')
+            }
+            if (this.closed) throw new PreviewError('session_closed')
+            if (!this.rowMatchesWorkspace(id, projectPath)) {
+              throw new PreviewError('operation_restricted')
+            }
+            try {
+              await port.request('files.create', {
+                projectPath: targetRoot,
+                path: candidate,
+                kind: 'file',
+              })
+              created = candidate
+              break
+            } catch (error) {
+              if (portErrorCode(error) === 'conflict') continue
+              throw error
+            }
+          }
+          if (created === null) throw new PreviewError('conflict')
+          const saved = await port.request('files.write', {
+            projectPath: targetRoot,
+            path: created,
+            version: EMPTY_FILE_VERSION,
+            text,
+          })
+          return { path: created, size: saved.size, version: saved.version }
+        }
         case 'create': {
-          fields(body, 'path', 'kind')
+          optionalFields(body, ['path', 'kind'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const path = relative(body.path)
           const { kind } = body
           if (kind !== 'file' && kind !== 'folder') throw new PreviewError('invalid_request')
-          await port.request('files.create', { projectPath, path, kind })
+          await port.request('files.create', { projectPath: targetRoot, path, kind })
           return null
         }
         case 'rename': {
-          fields(body, 'from', 'to')
+          optionalFields(body, ['from', 'to'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const from = relative(body.from)
           const to = relative(body.to)
           if (from === to || to.startsWith(from + '/')) throw new PreviewError('invalid_path')
-          await port.request('files.rename', { projectPath, from, to })
+          await port.request('files.rename', { projectPath: targetRoot, from, to })
           return null
         }
+        case 'move': {
+          optionalFields(body, ['paths', 'folder'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const folder = optionalFolder(body.folder)
+          if (
+            !Array.isArray(body.paths) ||
+            body.paths.length === 0 ||
+            body.paths.length > MAX_COPY_PATHS
+          ) {
+            throw new PreviewError('invalid_request')
+          }
+          const validated = body.paths.map((item) => relative(item))
+          const paths = outermostPaths(validated)
+          const targetPlatform = inferTargetPlatform(targetRoot, this.allowLocalFileActions)
+          if (findSelfContainedBatchTarget(paths, folder, targetPlatform) !== null) {
+            throw new PreviewError('invalid_path')
+          }
+          if (findDuplicateBatchMoveTarget(paths, folder, targetPlatform) !== null) {
+            throw new PreviewError('conflict')
+          }
+          try {
+            const moved = await port.request('files.move', {
+              projectPath: targetRoot,
+              paths,
+              folder,
+            })
+            if (!Array.isArray(moved) || !moved.every((item) => safePath(item))) {
+              throw new PreviewError('request_failed')
+            }
+            return { paths: moved }
+          } catch (error) {
+            if (portErrorCode(error) !== 'unknown_method') throw error
+            // Older paired hosts predate atomic files.move; fall back to validated sequential renames.
+            const moved: string[] = []
+            for (const from of paths) {
+              const name = from.slice(from.lastIndexOf('/') + 1)
+              const to = folder === '' ? name : `${folder}/${name}`
+              if (to === from) continue
+              await port.request('files.rename', { projectPath: targetRoot, from, to })
+              moved.push(to)
+            }
+            return { paths: moved }
+          }
+        }
         case 'copy': {
-          fields(body, 'paths', 'folder')
+          optionalFields(body, ['paths', 'folder'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const folder = optionalFolder(body.folder)
           if (
             !Array.isArray(body.paths) ||
@@ -1055,11 +2524,133 @@ export class FilesService {
           if (paths.some((src) => folder === src || folder.startsWith(src + '/'))) {
             throw new PreviewError('invalid_path')
           }
-          const copies = await port.request('files.copy', { projectPath, paths, folder })
+          const copies = await port.request('files.copy', {
+            projectPath: targetRoot,
+            paths,
+            folder,
+          })
           if (!Array.isArray(copies) || !copies.every((item) => safePath(item))) {
             throw new PreviewError('request_failed')
           }
           return { paths: copies }
+        }
+        case 'upload': {
+          optionalFields(body, ['folder', 'name'], ['replace', 'dataBase64', 'localPath', 'root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const folder = optionalFolder(body.folder)
+          const name = relative(body.name)
+          if (name.includes('/')) throw new PreviewError('invalid_path')
+          const targetPath = folder === '' ? name : relative(`${folder}/${name}`)
+          let replace = false
+          if (Object.hasOwn(body, 'replace')) {
+            if (typeof body.replace !== 'boolean') throw new PreviewError('invalid_request')
+            replace = body.replace
+          }
+          const hasBytes = Object.hasOwn(body, 'dataBase64')
+          const hasLocal = Object.hasOwn(body, 'localPath')
+          if (hasBytes === hasLocal) throw new PreviewError('invalid_request')
+          if (hasLocal) {
+            if (!this.allowLocalFileActions) throw new PreviewError('operation_restricted')
+            if (typeof body.localPath !== 'string') throw new PreviewError('invalid_path')
+            if (this.grantUploadPath) {
+              const validLocal = validateLocalActionPath(body.localPath, platform)
+              if (!validLocal) throw new PreviewError('invalid_path')
+              const granted = await this.grantUploadPath(validLocal)
+              if (this.closed) throw new PreviewError('session_closed')
+              if (!this.rowMatchesWorkspace(id, projectPath)) {
+                throw new PreviewError('operation_restricted')
+              }
+              await port.request('files.upload', {
+                projectPath: targetRoot,
+                path: targetPath,
+                source: { grantId: granted.grantId },
+                replace,
+              })
+              return { path: targetPath, size: granted.isDirectory ? 0 : granted.size }
+            }
+          }
+          const bytes = hasBytes
+            ? decodeBoundedBase64(body.dataBase64, ATTACHMENT_BYTES)
+            : await this.readUploadFile(body.localPath as string, ATTACHMENT_BYTES)
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          const ab = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ) as ArrayBuffer
+          await port.request('files.upload', {
+            projectPath: targetRoot,
+            path: targetPath,
+            source: { bytes: ab },
+            replace,
+          })
+          return { path: targetPath, size: bytes.length }
+        }
+        case 'editorsList': {
+          fields(body)
+          if (!this.allowLocalFileActions || !this.editors) {
+            throw new PreviewError('operation_restricted')
+          }
+          return await this.editors.list()
+        }
+        case 'editorsOpen': {
+          optionalFields(body, ['editorId', 'path'], ['root'])
+          if (!this.allowLocalFileActions || !this.editors) {
+            throw new PreviewError('operation_restricted')
+          }
+          if (typeof body.editorId !== 'string' || body.editorId.length === 0) {
+            throw new PreviewError('invalid_request')
+          }
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const rawPath = optionalFolder(body.path)
+          const target =
+            rawPath === ''
+              ? await realpath(targetRoot)
+              : (
+                  await resolveProjectEntry(targetRoot, rawPath, {
+                    allowDirectory: true,
+                    blockSensitive: true,
+                  })
+                ).target
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          try {
+            return await this.editors.open(body.editorId, target)
+          } catch {
+            throw new PreviewError('request_failed')
+          }
+        }
+        case 'editorsChoose': {
+          optionalFields(body, ['programPath', 'path'], ['root'])
+          if (!this.allowLocalFileActions || !this.editors) {
+            throw new PreviewError('operation_restricted')
+          }
+          const programPath = validateLocalActionPath(body.programPath, platform)
+          if (!programPath) throw new PreviewError('invalid_path')
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const rawPath = optionalFolder(body.path)
+          const target =
+            rawPath === ''
+              ? await realpath(targetRoot)
+              : (
+                  await resolveProjectEntry(targetRoot, rawPath, {
+                    allowDirectory: true,
+                    blockSensitive: true,
+                  })
+                ).target
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          try {
+            return await this.editors.chooseApp(programPath, target)
+          } catch {
+            throw new PreviewError('request_failed')
+          }
         }
         case 'prepareDelete': {
           const hasPermanently = Object.hasOwn(body, 'permanently')
@@ -1090,6 +2681,37 @@ export class FilesService {
           return { nonce }
         }
         case 'delete': {
+          // Upstream-aligned single-confirmation batch delete (no prepareDelete round-trip).
+          if (Object.hasOwn(body, 'paths')) {
+            optionalFields(body, ['paths', 'permanently', 'confirmed'], ['root'])
+            const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+            if (body.confirmed !== true) throw new PreviewError('operation_restricted')
+            const { permanently } = body
+            if (typeof permanently !== 'boolean') throw new PreviewError('invalid_request')
+            if (
+              !Array.isArray(body.paths) ||
+              body.paths.length === 0 ||
+              body.paths.length > MAX_DELETE_PATHS
+            ) {
+              throw new PreviewError('invalid_request')
+            }
+            const paths = outermostPaths(body.paths.map((item) => relative(item)))
+            if (this.closed) throw new PreviewError('session_closed')
+            if (!this.rowMatchesWorkspace(id, projectPath)) {
+              throw new PreviewError('operation_restricted')
+            }
+            try {
+              await port.request('files.delete', { projectPath: targetRoot, paths, permanently })
+              return { status: 'done' as const, paths }
+            } catch (error) {
+              const code = portErrorCode(error)
+              if (!permanently && (code === 'unavailable' || code === 'operation_restricted')) {
+                return { status: 'no-trash' as const, paths }
+              }
+              throw error
+            }
+          }
+          // Legacy prepareDelete + nonce confirmation flow preserved for existing callers.
           fields(body, 'path', 'nonce', 'permanently')
           const path = relative(body.path)
           const { nonce, permanently } = body
@@ -1119,13 +2741,183 @@ export class FilesService {
           await port.request('files.delete', { projectPath, paths: [path], permanently })
           return null
         }
+        case 'changes': {
+          optionalFields(body, [], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const changed = await port.request('git.changes', { projectPath: targetRoot })
+          return projectChanges(changed)
+        }
+        case 'diff': {
+          optionalFields(body, ['path'], ['oldPath', 'ref', 'root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const path = relative(body.path)
+          if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+          let oldPath: string | null = null
+          if (Object.hasOwn(body, 'oldPath') && body.oldPath !== null) {
+            oldPath = relative(body.oldPath)
+            if (sensitiveFile.test(oldPath)) throw new PreviewError('operation_restricted')
+          }
+          let ref: string | null = null
+          if (Object.hasOwn(body, 'ref') && body.ref !== null) {
+            if (typeof body.ref !== 'string' || !GIT_REF_RE.test(body.ref)) {
+              throw new PreviewError('invalid_request')
+            }
+            ref = body.ref
+          }
+          const diff = await port.request('git.fileDiff', {
+            projectPath: targetRoot,
+            path,
+            oldPath,
+            ref,
+          })
+          if (!diff || typeof diff !== 'object' || diff.path !== path) {
+            throw new PreviewError('request_failed')
+          }
+          return buildFileDiffView(diff, path, oldPath, ref)
+        }
+        case 'fileHistory': {
+          optionalFields(body, ['path'], ['limit', 'skip', 'root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const path = relative(body.path)
+          if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+          let limit = DEFAULT_FILE_HISTORY_LIMIT
+          if (Object.hasOwn(body, 'limit') && body.limit !== undefined) {
+            if (
+              typeof body.limit !== 'number' ||
+              !Number.isSafeInteger(body.limit) ||
+              body.limit < 1 ||
+              body.limit > MAX_FILE_HISTORY_LIMIT
+            ) {
+              throw new PreviewError('invalid_request')
+            }
+            limit = body.limit
+          }
+          let skip = 0
+          if (Object.hasOwn(body, 'skip') && body.skip !== undefined) {
+            if (
+              typeof body.skip !== 'number' ||
+              !Number.isSafeInteger(body.skip) ||
+              body.skip < 0 ||
+              body.skip > MAX_FILE_HISTORY_SKIP
+            ) {
+              throw new PreviewError('invalid_request')
+            }
+            skip = body.skip
+          }
+          const scanLimit = Math.min(40, Math.max(limit * 3, 20))
+          let page: { commits: readonly { oid: string }[]; hasMore?: boolean }
+          try {
+            page = await port.request('git.graph', {
+              projectPath: targetRoot,
+              limit: scanLimit,
+              skip,
+            })
+          } catch (error) {
+            const code = portErrorCode(error)
+            if (
+              code === 'unknown_method' ||
+              code === 'not_a_repo' ||
+              code === 'not_found' ||
+              code === 'request_failed'
+            ) {
+              return { commits: [], nextSkip: skip, hasMore: false, isRepo: false }
+            }
+            throw error
+          }
+          const graphCommits = Array.isArray(page?.commits) ? page.commits : []
+          const commits: {
+            oid: string
+            shortOid: string
+            subject: string
+            authorName: string
+            authoredAt: number
+            status: string
+            path: string
+            oldPath: string | null
+            insertions: number | null
+            deletions: number | null
+          }[] = []
+          let trackedPath = path
+          let consumed = 0
+          for (
+            let offset = 0;
+            offset < graphCommits.length && commits.length < limit;
+            offset += FILE_HISTORY_BATCH_CONCURRENCY
+          ) {
+            if (this.closed) throw new PreviewError('session_closed')
+            if (!this.rowMatchesWorkspace(id, projectPath)) {
+              throw new PreviewError('operation_restricted')
+            }
+            const slice = graphCommits.slice(offset, offset + FILE_HISTORY_BATCH_CONCURRENCY)
+            const detailsList = await Promise.all(
+              slice.map((entry) =>
+                typeof entry?.oid === 'string' && GIT_REF_RE.test(entry.oid)
+                  ? port
+                      .request('git.commit', { projectPath: targetRoot, oid: entry.oid })
+                      .catch(() => null)
+                  : Promise.resolve(null),
+              ),
+            )
+            for (const details of detailsList) {
+              consumed += 1
+              if (!details || !Array.isArray(details.files)) continue
+              const matched = details.files.find(
+                (file) =>
+                  file &&
+                  typeof file.path === 'string' &&
+                  (file.path === trackedPath || file.oldPath === trackedPath),
+              )
+              if (!matched || !safePath(matched.path)) continue
+              const oldPath =
+                typeof matched.oldPath === 'string' && safePath(matched.oldPath)
+                  ? matched.oldPath
+                  : null
+              const status = isChangeStatus(matched.status) ? matched.status : 'modified'
+              const oid = typeof details.oid === 'string' ? details.oid : ''
+              if (!GIT_REF_RE.test(oid)) continue
+              commits.push({
+                oid,
+                shortOid: oid.slice(0, 7),
+                subject: redactLogText(safeDisplayText(details.subject, 512) ?? '(no subject)'),
+                authorName: redactLogText(safeDisplayText(details.authorName, 160) ?? 'Unknown'),
+                authoredAt:
+                  typeof details.authoredAt === 'number' && Number.isFinite(details.authoredAt)
+                    ? details.authoredAt
+                    : 0,
+                status,
+                path: matched.path,
+                oldPath,
+                insertions:
+                  typeof matched.insertions === 'number' &&
+                  Number.isSafeInteger(matched.insertions) &&
+                  matched.insertions >= 0
+                    ? matched.insertions
+                    : null,
+                deletions:
+                  typeof matched.deletions === 'number' &&
+                  Number.isSafeInteger(matched.deletions) &&
+                  matched.deletions >= 0
+                    ? matched.deletions
+                    : null,
+              })
+              if (oldPath !== null && matched.path === trackedPath) {
+                trackedPath = oldPath
+              }
+              if (commits.length >= limit) break
+            }
+          }
+          const nextSkip = skip + consumed
+          const hasMore = consumed < graphCommits.length || Boolean(page?.hasMore)
+          return { commits, nextSkip, hasMore, isRepo: true }
+        }
         case 'reveal': {
-          fields(body, 'path')
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
           const path = relative(body.path)
           if (!this.allowLocalFileActions) {
             throw new PreviewError('operation_restricted')
           }
-          const resolved = await resolveProjectEntry(projectPath, path, {
+          const resolved = await resolveProjectEntry(targetRoot, path, {
             allowDirectory: true,
             blockSensitive: false,
           })
@@ -1136,6 +2928,455 @@ export class FilesService {
           const ok = await this.revealPath(resolved.target, resolved.isDirectory)
           if (ok !== true) throw new PreviewError('request_failed')
           return null
+        }
+        case 'open': {
+          optionalFields(body, ['path'], ['root'])
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const path = relative(body.path)
+          if (!this.allowLocalFileActions) {
+            throw new PreviewError('operation_restricted')
+          }
+          const resolved = await resolveProjectEntry(targetRoot, path, {
+            allowDirectory: false,
+            blockSensitive: true,
+          })
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          const ok = await this.openPath(resolved.target)
+          if (ok !== true) throw new PreviewError('request_failed')
+          return null
+        }
+        case 'htmlPreview': {
+          fields(body, 'path')
+          const path = relative(body.path)
+          if (!isHtmlPath(path) || sensitiveFile.test(path)) {
+            throw new PreviewError('operation_restricted')
+          }
+          if (typeof this.ctx.session !== 'function') {
+            throw new PreviewError('operation_restricted')
+          }
+          const sessionId = this.ctx.session(id)
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            throw new PreviewError('operation_restricted')
+          }
+          const url = await port.request('files.preview', { sessionId, path })
+          if (typeof url !== 'string' || !LOOPBACK_PREVIEW_URL_RE.test(url)) {
+            throw new PreviewError('request_failed')
+          }
+          return { url }
+        }
+        case 'agentFolder': {
+          fields(body)
+          if (typeof this.ctx.session !== 'function') {
+            return { folder: null }
+          }
+          const sessionId = this.ctx.session(id)
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            return { folder: null }
+          }
+          try {
+            const folder = await port.request('files.agentFolder', { sessionId })
+            if (folder === null) return { folder: null }
+            if (!safeOutsidePath(folder)) throw new PreviewError('request_failed')
+            return { folder }
+          } catch (error) {
+            if (portErrorCode(error) === 'unknown_method') return { folder: null }
+            throw error
+          }
+        }
+        case 'readAgentFile': {
+          fields(body, 'path')
+          if (!safeOutsidePath(body.path)) throw new PreviewError('invalid_path')
+          if (typeof this.ctx.session !== 'function') {
+            throw new PreviewError('operation_restricted')
+          }
+          const sessionId = this.ctx.session(id)
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            throw new PreviewError('operation_restricted')
+          }
+          const file = await port.request('files.readAgentFile', {
+            sessionId,
+            path: body.path,
+          })
+          if (file.kind === 'media') throw new PreviewError('operation_restricted')
+          const projected = this.projectNonMedia(file, body.path)
+          // Agent files are strictly read-only.
+          if (projected.kind === 'text') {
+            return { ...projected, version: null }
+          }
+          return projected
+        }
+        case 'revealOutside': {
+          fields(body, 'path')
+          if (!this.allowLocalFileActions) {
+            throw new PreviewError('operation_restricted')
+          }
+          if (!safeOutsidePath(body.path)) throw new PreviewError('invalid_path')
+          const stat = await port.request('files.statOutside', {
+            projectPath,
+            path: body.path,
+          })
+          if (!stat) throw new PreviewError('not_found')
+          const valid = validateLocalActionPath(stat.path, platform)
+          if (!valid) throw new PreviewError('operation_restricted')
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          const ok = await this.revealPath(valid, stat.kind === 'folder')
+          if (ok !== true) throw new PreviewError('request_failed')
+          return null
+        }
+        case 'openOutside': {
+          fields(body, 'path')
+          if (!this.allowLocalFileActions) {
+            throw new PreviewError('operation_restricted')
+          }
+          if (!safeOutsidePath(body.path)) throw new PreviewError('invalid_path')
+          const stat = await port.request('files.statOutside', {
+            projectPath,
+            path: body.path,
+          })
+          if (!stat) throw new PreviewError('not_found')
+          if (stat.kind !== 'file') throw new PreviewError('operation_restricted')
+          const normalized = stat.path.replace(/\\/g, '/')
+          if (sensitiveFile.test(normalized)) throw new PreviewError('operation_restricted')
+          const valid = validateLocalActionPath(stat.path, platform)
+          if (!valid) throw new PreviewError('operation_restricted')
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          const ok = await this.openPath(valid)
+          if (ok !== true) throw new PreviewError('request_failed')
+          return null
+        }
+        case 'mediaOpen': {
+          fields(body, 'path')
+          const rawPath = body.path
+          if (typeof rawPath !== 'string' || (!safePath(rawPath) && !safeOutsidePath(rawPath))) {
+            throw new PreviewError('invalid_path')
+          }
+          if (typeof this.ctx.session !== 'function') {
+            throw new PreviewError('operation_restricted')
+          }
+          const sessionId = this.ctx.session(id)
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            throw new PreviewError('operation_restricted')
+          }
+          let grant: MediaGrant | null = null
+          if (this.remoteMode) {
+            // Remote devices cannot call main-only `media.open`; authorize via `media.read` probe.
+            const probe = await this.requestRemoteMediaRead({
+              projectPath,
+              path: rawPath,
+              sessionId,
+              offset: 0,
+              length: 0,
+            })
+            if (!probe || typeof probe !== 'object') {
+              throw new PreviewError('request_failed')
+            }
+            const rec = probe as Record<string, unknown>
+            if (rec.kind === 'not_found' || rec.kind === 'forbidden' || rec.kind === 'not_media') {
+              return { status: rec.kind }
+            }
+            if (rec.kind !== 'granted' || !rec.media || typeof rec.media !== 'object') {
+              throw new PreviewError('request_failed')
+            }
+            const media = rec.media as Record<string, unknown>
+            if (!MEDIA_KINDS.has(media.kind as MediaKind) || !isMediaType(media.mimeType)) {
+              throw new PreviewError('request_failed')
+            }
+            const mSize = validSize(media.size)
+            const mWidth = optionalDimension(media.width)
+            const mHeight = optionalDimension(media.height)
+            grant = {
+              url: '',
+              kind: media.kind as MediaKind,
+              mimeType: media.mimeType,
+              size: mSize,
+              ...(mWidth !== undefined && mHeight !== undefined
+                ? { width: mWidth, height: mHeight }
+                : {}),
+              ...(typeof media.mtimeMs === 'number' && Number.isFinite(media.mtimeMs)
+                ? { mtimeMs: media.mtimeMs }
+                : {}),
+              ...(typeof media.version === 'string' ? { version: media.version } : {}),
+            }
+          } else {
+            const outcome = await port.request('media.open', {
+              projectPath,
+              path: rawPath,
+              sessionId,
+            })
+            if (!outcome || typeof outcome !== 'object') {
+              throw new PreviewError('request_failed')
+            }
+            if (
+              outcome.kind === 'not_found' ||
+              outcome.kind === 'forbidden' ||
+              outcome.kind === 'not_media'
+            ) {
+              return { status: outcome.kind }
+            }
+            if (outcome.kind !== 'granted') {
+              throw new PreviewError('request_failed')
+            }
+            grant = outcome.grant
+          }
+          if (
+            !grant ||
+            typeof grant !== 'object' ||
+            !MEDIA_KINDS.has(grant.kind) ||
+            !isMediaType(grant.mimeType)
+          ) {
+            throw new PreviewError('request_failed')
+          }
+          const size = validSize(grant.size)
+          const grantWidth = optionalDimension(grant.width)
+          const grantHeight = optionalDimension(grant.height)
+          const grantDims =
+            grantWidth !== undefined && grantHeight !== undefined
+              ? { width: grantWidth, height: grantHeight }
+              : {}
+          let preview: unknown = null
+          // Produce verified inline previews for project files (and remote authorized media via media.read).
+          const canLoadInline =
+            (safePath(rawPath) && !sensitiveFile.test(rawPath)) ||
+            (this.remoteMode &&
+              safeOutsidePath(rawPath) &&
+              !sensitiveFile.test(rawPath.replace(/\\/g, '/')))
+          if (canLoadInline) {
+            const grantRef = {
+              size,
+              ...(grant.mtimeMs !== undefined ? { mtimeMs: grant.mtimeMs } : {}),
+              ...(grant.version !== undefined ? { version: grant.version } : {}),
+            }
+            if (
+              grant.kind === 'image' &&
+              INLINE_IMAGE_TYPES.has(grant.mimeType) &&
+              grant.tooLarge !== true &&
+              size <= IMAGE_PREVIEW_LIMIT
+            ) {
+              const loaded = await this.loadPreviewBytes(
+                projectPath,
+                rawPath,
+                IMAGE_PREVIEW_LIMIT,
+                grantRef,
+                sessionId,
+              )
+              if (loaded.kind === 'bytes') {
+                const fingerprintOk = matchesGrantFingerprint(
+                  loaded.bytes,
+                  grantRef,
+                  loaded.mtimeMs,
+                )
+                const detected = fingerprintOk ? modelImageType(loaded.bytes) : null
+                if (detected === grant.mimeType) {
+                  const inspected = inspectImageBytes(detected, loaded.bytes)
+                  if (inspected.kind === 'ok') {
+                    preview = {
+                      kind: 'image',
+                      mimeType: detected,
+                      size: loaded.bytes.length,
+                      width: inspected.width,
+                      height: inspected.height,
+                      data: loaded.bytes.toString('base64'),
+                    }
+                  }
+                }
+              }
+            } else if (
+              grant.kind === 'audio' &&
+              PLAYABLE_AUDIO_TYPES.has(grant.mimeType) &&
+              grant.tooLarge !== true &&
+              size <= AUDIO_PREVIEW_LIMIT
+            ) {
+              const loaded = await this.loadPreviewBytes(
+                projectPath,
+                rawPath,
+                AUDIO_PREVIEW_LIMIT,
+                grantRef,
+                sessionId,
+              )
+              if (loaded.kind === 'bytes') {
+                preview = buildAudioPreview(grant.mimeType, loaded.bytes)
+              }
+            } else if (grant.kind === 'video') {
+              try {
+                const probed = await this.loadPreviewHeadTail(
+                  projectPath,
+                  rawPath,
+                  VIDEO_PROBE_CHUNK_BYTES,
+                  grantRef,
+                  sessionId,
+                )
+                if (probed.kind === 'chunks') {
+                  preview = inspectVideoMetadata(
+                    grant.mimeType,
+                    size,
+                    probed.head,
+                    probed.tail,
+                    grantDims,
+                  )
+                }
+              } catch {
+                preview = inspectVideoMetadata(
+                  grant.mimeType,
+                  size,
+                  Buffer.alloc(0),
+                  Buffer.alloc(0),
+                  grantDims,
+                )
+              }
+            } else if (
+              grant.kind === 'document' &&
+              grant.mimeType === 'application/pdf' &&
+              grant.tooLarge !== true &&
+              size <= PDF_PREVIEW_LIMIT
+            ) {
+              const loaded = await this.loadPreviewBytes(
+                projectPath,
+                rawPath,
+                PDF_PREVIEW_LIMIT,
+                grantRef,
+                sessionId,
+              )
+              if (loaded.kind === 'bytes') {
+                preview = extractPdfPreview(loaded.bytes)
+              }
+            } else if (
+              grant.kind === 'document' &&
+              (grant.mimeType === DOCX_TYPE ||
+                grant.mimeType === XLSX_TYPE ||
+                grant.mimeType === PPTX_TYPE) &&
+              grant.tooLarge !== true &&
+              size <= OFFICE_PREVIEW_LIMIT
+            ) {
+              const loaded = await this.loadPreviewBytes(
+                projectPath,
+                rawPath,
+                OFFICE_PREVIEW_LIMIT,
+                grantRef,
+                sessionId,
+              )
+              if (loaded.kind === 'bytes') {
+                try {
+                  preview = await extractOfficePreview(grant.mimeType, loaded.bytes)
+                } catch {
+                  preview = null
+                }
+              }
+            }
+          }
+          return {
+            status: 'granted' as const,
+            grant: {
+              kind: grant.kind,
+              mimeType: grant.mimeType,
+              size,
+              ...grantDims,
+              tooLarge: Boolean(grant.tooLarge),
+            },
+            ...(preview !== null ? { preview } : {}),
+          }
+        }
+        case 'attachmentRead': {
+          fields(body, 'id')
+          return await handleAttachmentRead(port, body.id)
+        }
+        case 'attachmentUpdate': {
+          optionalFields(body, ['id', 'thumb'], ['scaled'])
+          return await handleAttachmentUpdate(port, {
+            id: body.id,
+            thumb: body.thumb,
+            scaled: body.scaled ?? null,
+          })
+        }
+        case 'attachmentHeld': {
+          fields(body, 'ids')
+          return await handleAttachmentHeld(port, body.ids)
+        }
+        case 'attachmentMeta': {
+          optionalFields(body, ['path'], ['outside', 'root'])
+          const outside = body.outside === true
+          if (Object.hasOwn(body, 'outside') && typeof body.outside !== 'boolean') {
+            throw new PreviewError('invalid_request')
+          }
+          if (outside) {
+            if (!safeOutsidePath(body.path)) throw new PreviewError('invalid_path')
+            const stat = await port.request('files.statOutside', {
+              projectPath,
+              path: body.path,
+            })
+            if (!stat) throw new PreviewError('not_found')
+            const normalized = stat.path.replace(/\\/g, '/')
+            if (stat.kind === 'file' && sensitiveFile.test(normalized)) {
+              throw new PreviewError('operation_restricted')
+            }
+            let size = 0
+            let isDirectory = stat.kind === 'folder'
+            if (this.allowLocalFileActions) {
+              const valid = validateLocalActionPath(stat.path, platform)
+              if (!valid) throw new PreviewError('operation_restricted')
+              const info = await lstat(valid)
+              if (info.isSymbolicLink()) throw new PreviewError('operation_restricted')
+              isDirectory = info.isDirectory()
+              size = isDirectory ? 0 : info.size
+            }
+            const mimeType = isDirectory ? null : guessAttachmentMime(stat.path)
+            return {
+              path: stat.path,
+              absolutePath: this.allowLocalFileActions ? stat.path : null,
+              name: nodePath.basename(stat.path),
+              size,
+              isDirectory,
+              mimeType,
+              embedMode: attachmentEmbedMode(isDirectory, mimeType, size),
+              withinLimit: isDirectory || size <= ATTACHMENT_BYTES,
+              localOpenable: this.allowLocalFileActions,
+            }
+          }
+          const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
+          const rel = relative(body.path)
+          if (sensitiveFile.test(rel)) throw new PreviewError('operation_restricted')
+          if (this.allowLocalFileActions) {
+            const resolved = await resolveProjectEntry(targetRoot, rel, {
+              allowDirectory: true,
+              blockSensitive: true,
+            })
+            const size = resolved.isDirectory ? 0 : resolved.stat.size
+            const mimeType = resolved.isDirectory ? null : guessAttachmentMime(rel)
+            return {
+              path: rel,
+              absolutePath: resolved.target,
+              name: nodePath.basename(rel),
+              size,
+              isDirectory: resolved.isDirectory,
+              mimeType,
+              embedMode: attachmentEmbedMode(resolved.isDirectory, mimeType, size),
+              withinLimit: resolved.isDirectory || size <= ATTACHMENT_BYTES,
+              localOpenable: true,
+            }
+          }
+          const stat = await port.request('files.stat', { projectPath: targetRoot, path: rel })
+          if (!stat) throw new PreviewError('not_found')
+          const isDirectory = stat.kind === 'folder'
+          const mimeType = isDirectory ? null : guessAttachmentMime(rel)
+          return {
+            path: rel,
+            absolutePath: null,
+            name: nodePath.basename(rel),
+            size: 0,
+            isDirectory,
+            mimeType,
+            embedMode: isDirectory ? 'link' : 'link',
+            withinLimit: true,
+            localOpenable: false,
+          }
         }
         default:
           throw new PreviewError('invalid_request')
@@ -1166,10 +3407,16 @@ export class FilesService {
     }
     const watchers = this.pruneWatchers(event.projectPath)
     if (!watchers) return
+    const owners = this.watchOwners.get(event.projectPath)
     let targetId: number | undefined
     for (const rowId of watchers) targetId = rowId
     if (targetId !== undefined) {
-      this.ctx.emit(targetId, { event: 'changed', project: event.projectPath })
+      const primary = owners?.get(targetId) ?? event.projectPath
+      this.ctx.emit(targetId, {
+        event: 'changed',
+        project: primary,
+        ...(primary !== event.projectPath ? { root: event.projectPath } : {}),
+      })
     }
   }
 
@@ -1178,6 +3425,8 @@ export class FilesService {
     this.confirmations.clear()
     const active = [...this.watches.keys()]
     this.watches.clear()
+    this.watchOwners.clear()
+    this.allowedRoots.clear()
     if (this.unwatching.size > 0) {
       await Promise.allSettled([...this.unwatching.values()])
     }

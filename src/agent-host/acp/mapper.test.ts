@@ -10,6 +10,7 @@ import {
   type ThreadEntry,
   type ThreadState,
 } from '@shared/thread'
+import { ANTIGRAVITY } from '../agents/antigravity'
 import { promptBlocks } from '../connection'
 import {
   addTokenTotals,
@@ -31,9 +32,11 @@ import {
   mapModelUsage,
   mapPermissionOptions,
   mapPermissionToolCall,
+  mapCommands,
   mapSessionUpdate,
   mapTokenTotals,
 } from './mapper'
+import { mapV2Commands } from './v2/mapper'
 import {
   allowedLimit,
   coverWithExtraUsage,
@@ -1200,6 +1203,30 @@ describe('session-level updates', () => {
       { name: 'send-lark-review', description: 'Review', inputHint: '<pr>' },
       { name: 'send-lark-synchronous', description: 'Synchronous' },
     ])
+  })
+
+  it('marks the commands the agent stacks, but no skill or control command', () => {
+    const commands = [
+      { name: 'plan', description: 'Plan' },
+      { name: 'grill-me', description: 'Interview' },
+      { name: 'learn', description: 'A skill of the same name' },
+      { name: 'compact', description: 'Compact' },
+    ]
+    const names = ANTIGRAVITY.stackableCommands
+    expect(mapCommands(commands, new Set(['learn']), names)).toEqual([
+      { name: 'plan', description: 'Plan', stackable: true },
+      { name: 'grill-me', description: 'Interview', stackable: true },
+      { name: 'learn', description: 'A skill of the same name', kind: 'skill' },
+      { name: 'compact', description: 'Compact' },
+    ])
+    const typed = commands.map((command) => ({ ...command, type: 'command' as const }))
+    expect(mapV2Commands(typed, undefined, names).map((c) => c.stackable ?? false)).toEqual([
+      true,
+      true,
+      true,
+      false,
+    ])
+    expect(mapCommands(commands).some((command) => command.stackable)).toBe(false)
   })
 
   it('tags plugin and metadata-declared skills without misclassifying built-in commands (#7234)', () => {
@@ -2549,6 +2576,76 @@ describe('entry ID collision isolation across turns and trimmed windows (#5221)'
     expect(fromPatch.thread.byId['t:edit-patch']).toMatchObject({
       toolKind: 'edit',
       locations: [{ path: 'src/app.ts' }],
+    })
+  })
+
+  it('preserves full PowerShell hook command, exit code, and stderr from rawOutput when failed ACP updates omit content (#7029)', () => {
+    const fullCommand =
+      'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Users\\alice\\hooks\\check-workflow.ps1"'
+    const stderr =
+      'File C:\\Users\\alice\\hooks\\check-workflow.ps1 cannot be loaded because running scripts is disabled on this system.'
+    const mapped = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'hook-fail-1',
+        title: 'Hook failed: powershell.exe -NoProfile -NonInterac…',
+        kind: 'other',
+        status: 'failed',
+        locations: [],
+        content: [],
+        rawOutput: {
+          hookEvent: 'PreToolUse',
+          command: fullCommand,
+          exitCode: 1,
+          stderr,
+          stdout: 'hook init',
+        },
+      },
+    ])
+
+    const entry = mapped.thread.byId['t:hook-fail-1']
+    expect(entry).toMatchObject({
+      kind: 'tool',
+      status: 'failed',
+      rawInput: fullCommand,
+    })
+    if (entry?.kind === 'tool') {
+      const markdown = entry.content[0]?.type === 'markdown' ? entry.content[0].markdown : ''
+      expect(markdown).toContain('Hook: PreToolUse')
+      expect(markdown).toContain('Exit code: 1')
+      expect(markdown).toContain(stderr)
+      expect(markdown).toContain('hook init')
+    }
+  })
+
+  it('promotes string rawOutput on failed tool_call_update without overwriting explicit content (#7029)', () => {
+    const mapped = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'fail-str',
+        title: 'Hook failed: powershell.exe -NoProfile -NonInteractive -Command "exit 1"',
+        kind: 'other',
+        status: 'failed',
+        rawOutput: 'powershell.exe exited with code 1: access denied',
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'fail-explicit',
+        title: 'Hook failed: check.ps1',
+        kind: 'other',
+        status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: 'explicit stderr' } }],
+        rawOutput: 'ignored fallback',
+      },
+    ])
+
+    expect(mapped.thread.byId['t:fail-str']).toMatchObject({
+      status: 'failed',
+      content: [{ type: 'markdown', markdown: 'powershell.exe exited with code 1: access denied' }],
+    })
+    expect(mapped.thread.byId['t:fail-explicit']).toMatchObject({
+      status: 'failed',
+      content: [{ type: 'markdown', markdown: 'explicit stderr' }],
     })
   })
 })

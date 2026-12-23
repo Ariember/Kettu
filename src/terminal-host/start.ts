@@ -16,7 +16,7 @@ import { PortServer } from './server'
 import type { Environment, FindOnPath } from './shell'
 import { type PtySpawn, TerminalManager } from './terminals'
 import { detectUnixBusyTerminals } from './unix-busy'
-import { findBusyWindowsShells } from './windows-busy'
+import { findBusyWindowsShells, listWindowsProcesses } from './windows-busy'
 import { killWindowsProcessTree } from './windows-kill'
 
 export interface StartedTerminalHost {
@@ -28,6 +28,7 @@ export interface StartedTerminalHost {
     port: PortChannel<FromPort<TerminalEvent>>,
     windowId: number,
     device?: PortDevice | null,
+    devicePortId?: number,
   ): void
 }
 
@@ -86,6 +87,8 @@ export function startTerminalHost(
       findOnPath: options.findOnPath,
       busyWindowsShells:
         message.platform === 'win32' ? (shellPids) => findBusyWindowsShells(shellPids) : undefined,
+      windowsProcesses:
+        message.platform === 'win32' ? (timeoutMs) => listWindowsProcesses(timeoutMs) : undefined,
       unixBusyTerminals:
         message.platform !== 'win32'
           ? (live, excludePids) => detectUnixBusyTerminals(message.platform, live, excludePids)
@@ -123,6 +126,7 @@ export function startTerminalHost(
     server = new PortServer(
       {
         'terminals.create': (port, params) => terminals.create(port, params),
+        'terminals.signIn': (port, params) => terminals.signIn(port, params),
         'terminals.list': (_, params) => terminals.list(params.projectPath),
         'terminals.assign': (_, params) => terminals.assign(params.projectPath, params.sessionId),
         'terminals.attach': (port, params) => terminals.attach(port, params.id),
@@ -136,7 +140,12 @@ export function startTerminalHost(
         'terminals.takeOver': (_, params) => terminals.takeOver(params.id),
         'terminals.handBack': (_, params) => terminals.handBack(params.id),
       },
-      (port) => terminals.detach(port),
+      (port, devicePortId) => {
+        terminals.detach(port)
+        if (!shuttingDown && devicePortId !== undefined) {
+          send({ type: 'terminal-host:device-port-closed', devicePortId })
+        }
+      },
       warn,
     )
     send({ type: 'terminal-host:ready' })
@@ -224,9 +233,15 @@ export function startTerminalHost(
   })
 
   return {
-    connect: (port, windowId, device = null) => {
-      if (!shuttingDown && server) server.attach(port, windowId, device)
-      else port.close()
+    connect: (port, windowId, device = null, devicePortId) => {
+      if (!shuttingDown && server) {
+        server.attach(port, windowId, device, devicePortId)
+        return
+      }
+      port.close()
+      if (!shuttingDown && devicePortId !== undefined) {
+        send({ type: 'terminal-host:device-port-closed', devicePortId })
+      }
     },
   }
 }

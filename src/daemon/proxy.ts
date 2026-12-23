@@ -2,10 +2,12 @@
 // custom proxy, else the proxy variables the daemon runs with, plus automatic NO_PROXY bypass
 // for any active self-hosted relay (`ownRelay`).
 
-import { setGlobalProxyFromEnv } from 'node:http'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import http from 'node:http'
 import type { Platform } from '@shared/platform'
 import { orderedEnabledOwnRelays, type ProxySettings, type SettingsFile } from '@shared/settings'
 import type { Env } from '../agent-host/find-command'
+import { proxyFetch } from '../agent-host/proxy-fetch'
 import { applyProxy } from '../agent-host/shell-env'
 
 const PROXY_VARIABLES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((name) => [
@@ -13,10 +15,50 @@ const PROXY_VARIABLES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].f
   name.toLowerCase(),
 ])
 
+const ACTIVE_PROXY_VARIABLES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'].flatMap((name) => [
+  name,
+  name.toLowerCase(),
+])
+
+type SetGlobalProxyFromEnvFn = (env?: NodeJS.ProcessEnv) => () => void
+
+const bypassFallbackProxy = new AsyncLocalStorage<boolean>()
+
 /** The proxy variables the process's fetch was last given, as JSON. */
 let applied: string | null = null
 /** Puts the process's fetch back as it started, before the last proxy was set. */
 let restore: (() => void) | null = null
+
+function nodeSetGlobalProxyFromEnv(): SetGlobalProxyFromEnvFn | null {
+  const fn = (http as { setGlobalProxyFromEnv?: unknown }).setGlobalProxyFromEnv
+  return typeof fn === 'function' ? (fn as SetGlobalProxyFromEnvFn) : null
+}
+
+function hasActiveProxyEnv(variables: Env): boolean {
+  return ACTIVE_PROXY_VARIABLES.some((name) => Boolean(variables[name]?.trim()))
+}
+
+/**
+ * Node 22 fallback for Node 24's `http.setGlobalProxyFromEnv`: routes process-global `fetch`
+ * through `proxyFetch` (HTTP, HTTPS, and SOCKS5 with `NO_PROXY`, loopback, and `ownRelay` bypass)
+ * while using `AsyncLocalStorage` so direct hops inside `proxyFetch` invoke the underlying `fetch`
+ * without recursion.
+ */
+function installFallbackProcessProxy(variables: Env, platform: Platform): () => void {
+  if (!hasActiveProxyEnv(variables)) return () => {}
+  const baseFetch = globalThis.fetch
+  const routedFetch = proxyFetch(() => variables, platform)
+  const wrappedFetch: typeof fetch = (input, init) => {
+    if (bypassFallbackProxy.getStore()) return baseFetch(input, init)
+    return bypassFallbackProxy.run(true, () => routedFetch(input, init))
+  }
+  globalThis.fetch = wrappedFetch
+  return () => {
+    if (globalThis.fetch === wrappedFetch) {
+      globalThis.fetch = baseFetch
+    }
+  }
+}
 
 function daemonPlatform(platform: NodeJS.Platform = process.platform): Platform {
   if (platform === 'darwin' || platform === 'win32') return platform
@@ -89,17 +131,21 @@ export function applyDaemonProcessProxy(
   platform: NodeJS.Platform = process.platform,
 ): Env {
   const urls = normalizeOwnRelayBypassUrls(ownRelayUrl)
+  const resolvedPlatform = daemonPlatform(platform)
   const variables = applyProxy(
     env,
     proxy,
-    daemonPlatform(platform),
+    resolvedPlatform,
     urls.length > 0 ? { ownRelayUrl: urls[0], ownRelayUrls: urls } : undefined,
   )
   const chosen = JSON.stringify(PROXY_VARIABLES.map((name) => variables[name] ?? null))
   if (chosen !== applied) {
     // Setting variables that name no proxy changes nothing, so a change starts from no proxy.
     restore?.()
-    restore = setGlobalProxyFromEnv(variables)
+    const setGlobalProxy = nodeSetGlobalProxyFromEnv()
+    restore = setGlobalProxy
+      ? setGlobalProxy(variables)
+      : installFallbackProcessProxy(variables, resolvedPlatform)
     applied = chosen
   }
   return variables

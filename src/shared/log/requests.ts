@@ -46,6 +46,7 @@ const READS = new Set([
   'currentPullRequest',
   'details',
   'discover',
+  'discoverImportable',
   'entry',
   'environment',
   'file',
@@ -59,11 +60,13 @@ const READS = new Set([
   'listArchived',
   'listSessions',
   'mcp',
+  'mergeOptions',
   'options',
   'outline',
   'outlineTitles',
   'page',
   'presets',
+  'previewImportable',
   'pullRequest',
   'read',
   'readFirstOptions',
@@ -97,7 +100,7 @@ const READS = new Set([
 ])
 
 // Keystrokes and flow control: too many to log, and a terminal's input is never logged.
-const UNLOGGED = new Set(['terminals.input', 'terminals.ack'])
+const UNLOGGED = new Set(['terminals.input', 'terminals.ack', 'ssh.answerSignIn'])
 
 export function isReadMethod(method: string): boolean {
   const action = method.slice(method.lastIndexOf('.') + 1)
@@ -194,7 +197,7 @@ export interface DeviceLiveUpdate {
 export interface DevicePushTiming {
   device: string
   /** 推送通道与类型，不含正文或令牌。 */
-  kind: 'alert' | 'background' | 'activity'
+  kind: 'alert' | 'background' | 'activity' | 'web-push'
   /** 从入队到网关返回接收的总耗时（毫秒）。 */
   ms: number
   /** 最终成功那次请求发送到网关返回接收的耗时（毫秒）。 */

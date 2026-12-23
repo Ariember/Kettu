@@ -11,15 +11,18 @@ fn layer<'a>(ov: &'a MemoryOverview, scope: &MemoryScope) -> &'a MemoryLayerStat
 }
 
 pub(super) fn writer_icon(entry: &MemoryEntry, t: Theme) -> impl IntoElement {
-    icon(
-        entry
-            .source_agent_id
-            .as_deref()
-            .map(crate::usage_live::live_agent_mark)
-            .unwrap_or("UserIcon"),
-        14.,
-        t.c("shell-muted"),
-    )
+    let glyph = entry
+        .source_agent_id
+        .as_deref()
+        .map(crate::usage_live::live_agent_mark)
+        .unwrap_or_else(|| {
+            if entry.is_plugin_source() {
+                "PuzzleIcon"
+            } else {
+                "UserIcon"
+            }
+        });
+    icon(glyph, 14., t.c("shell-muted"))
 }
 
 impl Workbench {
@@ -116,6 +119,13 @@ impl Workbench {
         } = args;
         let Some(entry) = entry else {
             let page = self.memory_article(&scope, false, None, cx);
+            if layer(ov, &scope).is_degraded() {
+                return page.child(card(t, false).mt(px(14.)).child(self.degraded_memory_panel(
+                    ov,
+                    matches!(scope, MemoryScope::Project { .. }),
+                    cx,
+                )));
+            }
             if loading {
                 return page.child(
                     div()
@@ -204,7 +214,6 @@ impl Workbench {
                 if can_move && let MemoryScope::Project { project } = &scope {
                     let project = project.clone();
                     let id = entry.id.clone();
-                    let version = entry.updated_at;
                     items.push(
                         row()
                             .id("memory-entry-move")
@@ -228,7 +237,6 @@ impl Workbench {
                                 this.confirm_move_live_memory_to_global(
                                     project.clone(),
                                     id.clone(),
-                                    version,
                                     cx,
                                 );
                             })),
@@ -376,11 +384,36 @@ impl Workbench {
 
     pub(super) fn render_live_memory_editor(
         &self,
+        ov: &MemoryOverview,
         scope: MemoryScope,
         entry_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
+        let status = layer(ov, &scope);
+        if status.is_degraded() {
+            return self.memory_article(&scope, false, None, cx).child(
+                card(t, false).mt(px(14.)).child(self.degraded_memory_panel(
+                    ov,
+                    matches!(scope, MemoryScope::Project { .. }),
+                    cx,
+                )),
+            );
+        }
+        let writable = if entry_id.is_none() {
+            status.capabilities.write
+        } else {
+            status.capabilities.update
+        };
+        if !writable {
+            return self.memory_article(&scope, true, None, cx).child(
+                div()
+                    .mt(px(14.))
+                    .text_size(px(t.ui))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.setting("memory.errors.readOnly")),
+            );
+        }
         let memory = &self.live_memory;
         let page = self.memory_article(&scope, false, None, cx);
         let Some(inputs) = &memory.inputs else {
@@ -505,8 +538,11 @@ impl Workbench {
             .id("memory-form")
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
-                if key.key == "enter"
+                let save_key = key.key == "enter" || key.key.eq_ignore_ascii_case("s");
+                if save_key
                     && (key.modifiers.control || key.modifiers.platform)
+                    && !key.modifiers.alt
+                    && !key.modifiers.shift
                     && !crate::keys::is_ime_preedit(key)
                     && !this.live_memory.inputs.as_ref().is_some_and(|inputs| {
                         inputs.body.read(cx).is_composing()
@@ -538,13 +574,9 @@ impl Workbench {
         let Some((scope, id, title)) = memory.confirm_remove.clone() else {
             return div();
         };
-        let MemoryView::Detail {
-            entry: Some(entry), ..
-        } = &memory.view
-        else {
+        let MemoryView::Detail { entry: Some(_), .. } = &memory.view else {
             return div();
         };
-        let timestamp = entry.updated_at;
         let label = t
             .setting("memory.entry.remove.title")
             .replace("{{title}}", &title);
@@ -598,12 +630,7 @@ impl Workbench {
                         true,
                         cx,
                         move |this, _, cx| {
-                            this.confirm_remove_live_memory(
-                                scope.clone(),
-                                id.clone(),
-                                timestamp,
-                                cx,
-                            )
+                            this.confirm_remove_live_memory(scope.clone(), id.clone(), cx)
                         },
                     )),
             );

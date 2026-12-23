@@ -131,26 +131,33 @@ fn hint(t: Theme, value: &str) -> Div {
 pub(super) fn default_menu(
     t: Theme,
     current: Option<&str>,
+    use_last: bool,
     agents: &[AgentViewItem],
     cx: &mut Context<Workbench>,
 ) -> Div {
     let ask = t.setting("general.defaultAgent.askEachTime");
-    let mut selected = 0;
-    let mut items = vec![
-        option(t, ("default-agent-item", 0), ask, current.is_none())
-            .cursor_pointer()
-            .hover(|s| s.bg(t.c("shell-hover")))
-            .child(tick(t, current.is_none()))
-            .child(label(ask))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.settings.default_agent_id = None;
-                finish(this, window, cx);
-            })),
-    ];
+    let last = t.setting("general.defaultAgent.lastUsed");
+    let mut selected = usize::from(use_last);
+    let mut items = Vec::new();
+    for (index, text) in [ask, last].into_iter().enumerate() {
+        let active = current.is_none() && index == selected;
+        items.push(
+            option(t, ("default-agent-item", index), text, active)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("shell-hover")))
+                .child(tick(t, active))
+                .child(label(text))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings.default_agent_id = None;
+                    this.settings.use_last_agent = index == 1;
+                    finish(this, window, cx);
+                })),
+        );
+    }
     for (index, agent) in agents.iter().enumerate() {
         let active = current == Some(agent.id.as_str());
         if active {
-            selected = index + 1;
+            selected = index + 2;
         }
         let reason = if agent.state == "missing" {
             Some(t.tr("Not installed", "未安装"))
@@ -161,7 +168,7 @@ pub(super) fn default_menu(
         };
         let id = agent.id.clone();
         items.push(
-            option(t, ("default-agent-item", index + 1), &agent.name, active)
+            option(t, ("default-agent-item", index + 2), &agent.name, active)
                 .child(tick(t, active))
                 .child(agent_mark(&agent.id, 16., t))
                 .child(label(&agent.name))
@@ -406,11 +413,15 @@ pub(super) fn menu(
     }
     let list = sources(this, agents);
     let waiting = state.pending.is_some();
-    let hidden = agents
-        .iter()
-        .filter(|a| !a.disabled && !list.iter().any(|s| s.id == a.id))
-        .map(|a| a.name.as_str())
-        .collect::<Vec<_>>();
+    let hidden = if this.live.is_some() && state.sources.is_none() {
+        Vec::new()
+    } else {
+        agents
+            .iter()
+            .filter(|a| !a.disabled && !list.iter().any(|s| s.id == a.id))
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+    };
     let mut panel = None;
     if !list.is_empty() || !hidden.is_empty() || waiting || state.error.is_some() {
         let title = t.setting("general.lightModel.pinned");

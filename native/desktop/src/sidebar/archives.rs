@@ -4,7 +4,9 @@ use crate::{
     Workbench,
     ui::{col, icon, row},
 };
-use gpui::{Context, Div, FontWeight, Role, Stateful, div, prelude::*, px};
+use gpui::{
+    ClickEvent, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px,
+};
 use gpui_component::tooltip::Tooltip;
 
 impl Workbench {
@@ -316,63 +318,140 @@ impl Workbench {
             return scroller;
         }
 
+        let can_mutate = self.services_ready();
         for &id in &archives.ids {
             let session = &self.sessions[id];
             let title = session.title.clone();
             let project = project_display_name(live.project_name(&session.project), t).to_owned();
+            let deleting = session.live.deleting();
             let saving = session.live.changing();
-            let action = if saving {
+            let disabled = saving || !can_mutate;
+            let action = if deleting {
+                t.tr("Deleting…", "正在删除…")
+            } else if saving {
                 t.tr("Restoring…", "正在恢复…")
             } else {
                 t.tr("Restore and open", "恢复并打开")
             };
             let tooltip = format!("{action} · {title}\n{}", session.project);
+            let delete_label = t.tr(
+                "Delete permanently… (Mod+Click for quick delete)",
+                "永久删除…（按住 Ctrl/Cmd 点击可快速删除）",
+            );
+            let delete_aria = if t.zh {
+                format!("删除已归档会话 · {title}")
+            } else {
+                format!("Delete archived session · {title}")
+            };
             scroller = scroller.child(
                 row()
-                    .id(("archive-restore", id))
-                    .role(Role::Button)
-                    .aria_label(format!("{action} · {title} · {project}"))
+                    .id(("archive-row", id))
                     .mt(m.nav_gap)
                     .h(m.snap(46.))
-                    .gap(m.snap(8.))
-                    .px(m.row_pad)
+                    .gap(px(4.))
+                    .px(px(2.))
                     .rounded(px(ROW_RADIUS))
                     .flex_shrink_0()
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                    .when(!saving, |button| {
-                        button
-                            .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                            .hover(|s| s.bg(t.c("shell-hover")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.restore_live_session(id, cx);
-                            }))
+                    .when(!disabled, |r| {
+                        r.hover(|s| s.bg(t.c("shell-hover"))).on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.sidebar.close_popups();
+                                this.session_menu(id, window, cx);
+                            }),
+                        )
                     })
-                    .child(icon(session.agent, 14., agent_mark_color(session.agent, t)))
                     .child(
-                        col()
+                        row()
+                            .id(("archive-restore", id))
+                            .role(Role::Button)
+                            .aria_label(format!("{action} · {title} · {project}"))
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().child(title))
+                            .h_full()
+                            .gap(m.snap(8.))
+                            .px(m.row_pad)
+                            .rounded(px(ROW_RADIUS))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .when(!disabled, |button| {
+                                button
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.restore_live_session(id, cx);
+                                    }))
+                            })
+                            .child(icon(session.agent, 14., agent_mark_color(session.agent, t)))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().child(title))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(t.c("shell-faint"))
+                                            .child(project),
+                                    ),
+                            )
                             .child(
                                 div()
-                                    .truncate()
+                                    .flex_shrink_0()
                                     .text_size(px(11.5))
-                                    .text_color(t.c("shell-faint"))
-                                    .child(project),
+                                    .text_color(t.c(if deleting {
+                                        "danger"
+                                    } else {
+                                        "shell-accent"
+                                    }))
+                                    .child(if saving {
+                                        action
+                                    } else {
+                                        t.tr("Restore", "恢复")
+                                    }),
                             ),
                     )
                     .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.c("shell-accent"))
-                            .child(if saving {
-                                action
-                            } else {
-                                t.tr("Restore", "恢复")
-                            }),
+                        row()
+                            .id(("archive-delete", id))
+                            .role(Role::Button)
+                            .aria_label(delete_aria)
+                            .flex_shrink_0()
+                            .size(px(26.))
+                            .mr(px(2.))
+                            .justify_center()
+                            .rounded(px(6.))
+                            .tooltip(move |window, cx| Tooltip::new(delete_label).build(window, cx))
+                            .when(disabled, |btn| btn.opacity(0.4))
+                            .when(!disabled, |btn| {
+                                btn.cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .hover(|s| s.bg(t.c("danger").opacity(0.14)))
+                                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            let quick = event.modifiers().platform
+                                                || event.modifiers().control;
+                                            this.request_delete_sessions(
+                                                vec![id],
+                                                quick,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                            })
+                            .child(icon("Delete02Icon", 14., t.c("danger"))),
                     ),
             );
         }

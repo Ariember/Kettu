@@ -7,34 +7,59 @@ import {
   MAX_PINNED_MODELS,
   type AgentDetails,
   type AgentOptions,
+  type AgentProvider,
   type AgentStatus,
   type AutoCompactSettings,
+  type ClaudeSettings,
+  type CodebuddySettings,
   type EnvironmentInfo,
+  type ImportableSession,
   type InstallOffer,
   type InstallRoute,
   type PlanLimit,
+  type PlanResets,
+  type ProviderBalance,
 } from '@shared/agent-host'
 import {
   harnessOf,
   isAgentId,
   isDefaultAgent,
   MULTI_AGENT_HARNESSES,
+  signsInWithKeyOnly,
   sortAgentIds,
+  takesClaudeSettings,
+  takesCodebuddySettings,
+  takesOptionalPermissionModes,
   takesStartMode,
   type AgentId,
   type HarnessId,
 } from '@shared/agents'
 import { compactSteps, takesAutoCompact, type CompactUnit } from '@shared/auto-compact'
 import { decodeProviderModelChoice, supportsModelProviders } from '@shared/agent-providers'
+import {
+  resolveHarnessCapabilities,
+  summarizeHarnessCapabilities,
+  type CapabilityGapReason,
+  type CapabilityNoteKey,
+  type CapabilitySupport,
+  type HarnessCapabilityId,
+} from '@shared/harness-capabilities'
 import { workflowAgents } from '../../../src/agent-host/workflow/host-agents'
 import { awaitsPackage, hasProgram, isHarnessInstalled } from '@shared/harness-install-state'
 import type { IdleReleaseState } from '@shared/idle-release'
 import { redactLogText } from '@shared/log/process-log'
 import { limitLevel, summarizeAgentPlanLimits, type LimitLevel } from '@shared/plan-limits'
 import { portErrorCode } from '@shared/port-rpc'
-import { agentColor, type SettingsFile } from '@shared/settings'
+import {
+  isAgentAffectedByProxyOutage,
+  sanitizeProxyDisplayUrl,
+  type ProxyHealthStatus,
+  type ProxyTestResult,
+} from '@shared/proxy-health'
+import { agentColor, piPermissionModesEnabled, type SettingsFile } from '@shared/settings'
+import { orderSignInMethods, resolveSignInRecovery } from '@shared/sign-in-recovery'
 import { selectChoices } from './live-agents'
-import { signInMethods, type WireSignIn } from './live-agent-signin'
+import { providerTerminalKey, signInMethods, type WireSignIn } from './live-agent-signin'
 import { googleSignIn, type WireGoogleSignIn } from './live-agent-google'
 import { publicProxy } from './live-network-preferences'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
@@ -80,19 +105,27 @@ export interface WireSettingsAgent {
   apiKeySet: boolean | null
   canLogout: boolean
   signedIn: boolean
+  credentialExpired: boolean
+  canClearCredentials: boolean
   signInMethods: WireSignIn[]
   googleSignIn: WireGoogleSignIn | null
   proxy: ReturnType<typeof publicProxy>
+  proxyAffected: boolean
   sharesSignIn: boolean
   isolationMode: 'file' | 'keychain' | null
   isolationSharedConfig: boolean | null
   takesStartMode: boolean
+  takesOptionalPermissionModes: boolean
   startMode: string | null
   modes: WireSettingsChoice[]
   models: WireSettingsChoice[]
   roleEfforts: Record<string, WireSettingsChoice[]>
   pinnedModels: string[]
   takesAutoCompact: boolean
+  takesClaudeSettings: boolean
+  takesCodebuddySettings: boolean
+  canListSessions: boolean
+  resetsCount: number
   updateAvailable: boolean
   updateVersion: string | null
   updateSkipped: boolean
@@ -238,6 +271,12 @@ export interface WireHarness {
   command: string | null
   onPath: boolean
   customProgram: boolean
+  canChooseProgram: boolean
+  kettuCopy: boolean
+  programMethod: string | null
+  hasUnusedProgram: boolean
+  missingCustomProgram: boolean
+  hasFoundProgram: boolean
   canRemoveProgram: boolean
   managed: boolean
   autoUpdate: boolean | null
@@ -252,12 +291,162 @@ export interface WireHarness {
   warning: 'unsupported' | 'broken' | null
 }
 
+export interface WireProxyHealth {
+  state: 'ok' | 'unreachable'
+  proxyUrl: string | null
+  source: 'custom' | 'agent-custom' | 'env' | 'system' | null
+  scope: 'global' | 'agent' | null
+  affectedAgents: AgentId[]
+  errorCode: string | null
+  checkedAt: number
+}
+
+export interface WireProxyTestResult {
+  status: 'reachable' | 'unreachable' | 'direct' | 'invalid'
+  proxyUrl: string | null
+  source: 'custom' | 'agent-custom' | 'env' | 'system' | 'direct' | null
+  latencyMs: number | null
+  errorCode: string | null
+  issue: 'invalid' | 'socks-credentials' | null
+}
+
+export interface WirePlanResetCredit {
+  id: string
+  until: number | null
+}
+
+export interface WirePlanResets {
+  count: number
+  each: WirePlanResetCredit[] | null
+  observedAt: number
+}
+
+export interface WireProviderBalance {
+  label: string
+  amount: number
+  currency: string
+  expiresAt: number | null
+}
+
+export interface WireAgentBalance {
+  state: 'ready' | 'unsupported' | 'error'
+  balances: WireProviderBalance[]
+  observedAt: number
+  error: string | null
+}
+
+export interface WireAgentProviderAccount {
+  id: string | null
+  label: string
+  method: 'key' | 'oauth' | 'external' | 'env'
+  needsAuth: boolean
+  active: boolean
+}
+
+export interface WireAgentProvider {
+  id: string
+  name: string
+  methods: { type: 'key' | 'oauth' | 'command' | 'external' | 'env'; label: string }[]
+  accounts: WireAgentProviderAccount[]
+  canSetKey: boolean
+  loginKey: string | null
+  usage: {
+    state: 'ready' | 'unsupported' | 'error'
+    limits: WireSettingsLimit[]
+    balances: WireProviderBalance[]
+    observedAt: number
+    error: string | null
+  } | null
+}
+
+export interface WireAgentModelProvider {
+  id: string
+  models: number
+}
+
+export interface WireHarnessCapability {
+  id: HarnessCapabilityId
+  status: CapabilitySupport
+  gapReason: CapabilityGapReason | null
+  note: CapabilityNoteKey | null
+}
+
+export interface WireHarnessCapabilitySummary {
+  supported: number
+  partial: number
+  unavailable: number
+  total: number
+}
+
+export interface WireAgentPanel {
+  agentId: AgentId
+  credentialExpired: boolean
+  canClearCredentials: boolean
+  sharesSignIn: boolean
+  takesClaudeSettings: boolean
+  takesCodebuddySettings: boolean
+  canListSessions: boolean
+  proxyAffected: boolean
+  proxyHealth: WireProxyHealth | null
+  providers: WireAgentProvider[] | null
+  modelProviders: WireAgentModelProvider[] | null
+  resets: WirePlanResets | null
+  resetsError: string | null
+  balance: WireAgentBalance | null
+  signInMethods: WireSignIn[]
+  capabilities: WireHarnessCapability[]
+  capabilitiesSummary: WireHarnessCapabilitySummary
+}
+
+export interface WireClaudeSettingsState {
+  agentId: AgentId
+  status: 'ready' | 'unsupported'
+  promptCacheTtl: '5m' | '1h' | null
+  defaultWindow: number | null
+  compact: { model: string; name: string | null; window: number | null }[]
+}
+
+export interface WireCodebuddySettingsState {
+  agentId: AgentId
+  status: 'ready' | 'unsupported'
+  site: 'international' | 'china' | 'automatic' | 'other'
+  otherSite: string | null
+  shellOverrides: string[]
+  keyOnly: boolean
+}
+
+export interface WireImportableSession {
+  sessionId: string
+  title: string
+  updatedAt: string | null
+  cwd: string | null
+  messageCount: number | null
+  imported: boolean
+  held: boolean
+  model: string | null
+  firstPrompt: string | null
+}
+
+export interface WireAgentSessionsPage {
+  agentId: AgentId
+  sessions: WireImportableSession[]
+  nextCursor: string | null
+}
+
+export interface WireDraftReport {
+  draft: string | null
+  agent: string | null
+  fallbackFrom: string | null
+}
+
 export interface WireAgentsOverview {
   agents: WireSettingsAgent[]
   harnesses: WireHarness[]
   addable: WireAddableHarness[]
   idleRelease: WireIdleReleaseState | null
   environment: WireEnvironmentInfo | null
+  proxyHealth: WireProxyHealth | null
+  piPermissionModes: boolean
   maxPinnedModels: number
 }
 
@@ -266,6 +455,29 @@ export interface WireAgentConfigPlace {
   label: string
   exists: boolean
   envVar: string | null
+}
+
+export interface WireHarnessProgram {
+  harnessId: HarnessId
+  command: string | null
+  onPath: boolean
+  canChoose: boolean
+  customProgram: boolean
+  kettuCopy: boolean
+  path: string | null
+  overridePath: string | null
+  movedTo: string | null
+  foundPath: string | null
+  missingPath: string | null
+  version: string | null
+  method: string | null
+  envVariable: string | null
+  problemKind: 'unsupported' | 'failed' | 'too-old' | null
+  problemReason: string | null
+  unusedCommand: string | null
+  unusedVersion: string | null
+  unusedWhyKind: 'range' | 'manifest' | 'other' | null
+  unusedWhyDetail: string | null
 }
 
 function safeText(value: unknown, maxChars: number): string | null {
@@ -342,6 +554,332 @@ export function projectAgentDetails(details: AgentDetails): { config: WireAgentC
       exists: item.exists,
       envVar: safeText(item.env, 64),
     })),
+  }
+}
+
+export function projectProxyHealth(
+  raw: ProxyHealthStatus | null | undefined,
+): WireProxyHealth | null {
+  if (!raw || typeof raw !== 'object') return null
+  const state = raw.state === 'unreachable' ? 'unreachable' : 'ok'
+  const source =
+    raw.source === 'custom' ||
+    raw.source === 'agent-custom' ||
+    raw.source === 'env' ||
+    raw.source === 'system'
+      ? raw.source
+      : null
+  const scope = raw.scope === 'global' || raw.scope === 'agent' ? raw.scope : null
+  const affectedAgents = Array.isArray(raw.affectedAgents)
+    ? raw.affectedAgents.filter((id): id is AgentId => isAgentId(id))
+    : []
+  return {
+    state,
+    proxyUrl: sanitizeProxyDisplayUrl(raw.proxyUrl),
+    source,
+    scope,
+    affectedAgents,
+    errorCode: safeText(raw.errorCode, 48),
+    checkedAt:
+      typeof raw.checkedAt === 'number' && Number.isFinite(raw.checkedAt) ? raw.checkedAt : 0,
+  }
+}
+
+export function projectProxyTestResult(raw: ProxyTestResult): WireProxyTestResult {
+  if (raw.status === 'reachable') {
+    return {
+      status: 'reachable',
+      proxyUrl: sanitizeProxyDisplayUrl(raw.proxyUrl),
+      source: raw.source,
+      latencyMs:
+        typeof raw.latencyMs === 'number' && Number.isFinite(raw.latencyMs)
+          ? Math.max(0, Math.round(raw.latencyMs))
+          : 0,
+      errorCode: null,
+      issue: null,
+    }
+  }
+  if (raw.status === 'unreachable') {
+    return {
+      status: 'unreachable',
+      proxyUrl: sanitizeProxyDisplayUrl(raw.proxyUrl),
+      source: raw.source,
+      latencyMs:
+        typeof raw.latencyMs === 'number' && Number.isFinite(raw.latencyMs)
+          ? Math.max(0, Math.round(raw.latencyMs))
+          : 0,
+      errorCode: safeText(raw.errorCode, 48),
+      issue: null,
+    }
+  }
+  if (raw.status === 'direct') {
+    return {
+      status: 'direct',
+      proxyUrl: null,
+      source: 'direct',
+      latencyMs: null,
+      errorCode: null,
+      issue: null,
+    }
+  }
+  return {
+    status: 'invalid',
+    proxyUrl: null,
+    source: null,
+    latencyMs: null,
+    errorCode: null,
+    issue: raw.issue === 'socks-credentials' ? 'socks-credentials' : 'invalid',
+  }
+}
+
+function projectBalanceList(raw: readonly ProviderBalance[] | undefined): WireProviderBalance[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((entry): WireProviderBalance | null => {
+      const label = safeText(entry.label, 80)
+      const currency = safeText(entry.currency, 16)
+      if (!label || !currency || typeof entry.amount !== 'number' || !Number.isFinite(entry.amount))
+        return null
+      return {
+        label,
+        amount: entry.amount,
+        currency,
+        expiresAt:
+          typeof entry.expiresAt === 'number' && Number.isFinite(entry.expiresAt)
+            ? entry.expiresAt
+            : null,
+      }
+    })
+    .filter((entry): entry is WireProviderBalance => entry !== null)
+}
+
+function projectPlanResets(raw: PlanResets | undefined): WirePlanResets | null {
+  if (!raw || typeof raw !== 'object' || typeof raw.count !== 'number' || raw.count < 0) return null
+  const each = Array.isArray(raw.each)
+    ? raw.each
+        .map((credit): WirePlanResetCredit | null => {
+          const id = safeText(credit.id, 128)
+          if (!id) return null
+          return {
+            id,
+            until:
+              typeof credit.until === 'number' && Number.isFinite(credit.until)
+                ? credit.until
+                : null,
+          }
+        })
+        .filter((credit): credit is WirePlanResetCredit => credit !== null)
+    : null
+  return {
+    count: Math.max(0, Math.floor(raw.count)),
+    each,
+    observedAt:
+      typeof raw.observedAt === 'number' && Number.isFinite(raw.observedAt) ? raw.observedAt : 0,
+  }
+}
+
+function projectAgentProvider(status: AgentStatus, provider: AgentProvider): WireAgentProvider {
+  return {
+    id: safeText(provider.id, 128) ?? provider.id,
+    name: safeText(provider.name, 120) ?? provider.id,
+    methods: Array.isArray(provider.methods)
+      ? provider.methods.map((m) => ({
+          type: m.type,
+          label: safeText(m.label, 80) ?? m.type,
+        }))
+      : [],
+    accounts: Array.isArray(provider.accounts)
+      ? provider.accounts.map((acc) => ({
+          id: safeText(acc.id, 128),
+          label: safeText(acc.label, 120) ?? acc.method,
+          method: acc.method,
+          needsAuth: acc.needsAuth === true,
+          active: acc.active === true,
+        }))
+      : [],
+    canSetKey: Array.isArray(provider.methods) && provider.methods.some((m) => m.type === 'key'),
+    loginKey: providerTerminalKey(status, provider),
+    usage: provider.usage
+      ? {
+          state: provider.usage.state,
+          limits: Array.isArray(provider.usage.limits)
+            ? provider.usage.limits.map(toWireLimit)
+            : [],
+          balances: projectBalanceList(provider.usage.balances),
+          observedAt:
+            typeof provider.usage.observedAt === 'number' &&
+            Number.isFinite(provider.usage.observedAt)
+              ? provider.usage.observedAt
+              : 0,
+          error: safeText(provider.usage.error, 240),
+        }
+      : null,
+  }
+}
+
+export function projectAgentPanel(
+  status: AgentStatus,
+  settings: SettingsFile,
+  rawProxyHealth: ProxyHealthStatus | null,
+): WireAgentPanel {
+  const ordered = orderSignInMethods(status.authMethods ?? [], { remote: false, wsl: false })
+  const recovery = resolveSignInRecovery({
+    status,
+    methods: ordered,
+    remote: false,
+    canRunTerminal: true,
+    keyOnly: signsInWithKeyOnly(status.id),
+    modelProviders: status.modelProviders !== undefined,
+  })
+  const proxyHealth = projectProxyHealth(rawProxyHealth)
+  const proxyAffected = isAgentAffectedByProxyOutage(status.id, rawProxyHealth, settings)
+  const resolvedCapabilities = resolveHarnessCapabilities(status.id, status.capabilities)
+  const capabilitiesSummary = summarizeHarnessCapabilities(resolvedCapabilities)
+  return {
+    agentId: status.id,
+    credentialExpired: recovery.credentialExpired,
+    canClearCredentials: recovery.canClearCredentials,
+    sharesSignIn: status.sharesSignIn === true,
+    takesClaudeSettings: takesClaudeSettings(status.id),
+    takesCodebuddySettings: takesCodebuddySettings(status.id),
+    canListSessions: status.capabilities?.listSessions === true,
+    proxyAffected,
+    proxyHealth,
+    providers: Array.isArray(status.providers)
+      ? status.providers.map((p) => projectAgentProvider(status, p))
+      : null,
+    modelProviders: Array.isArray(status.modelProviders)
+      ? status.modelProviders.map((p) => ({
+          id: safeText(p.id, 120) ?? p.id,
+          models: typeof p.models === 'number' && Number.isFinite(p.models) ? p.models : 0,
+        }))
+      : null,
+    resets: projectPlanResets(status.resets),
+    resetsError: safeText(status.resetsError, 48),
+    balance: status.balance
+      ? {
+          state: status.balance.state,
+          balances: projectBalanceList(status.balance.balances),
+          observedAt:
+            typeof status.balance.observedAt === 'number' &&
+            Number.isFinite(status.balance.observedAt)
+              ? status.balance.observedAt
+              : 0,
+          error: safeText(status.balance.error, 240),
+        }
+      : null,
+    signInMethods: status.harnessId === 'antigravity' ? [] : signInMethods(status),
+    capabilities: resolvedCapabilities.map((item) => ({
+      id: item.id,
+      status: item.status,
+      gapReason: item.gapReason ?? null,
+      note: item.note ?? null,
+    })),
+    capabilitiesSummary,
+  }
+}
+
+export function projectClaudeSettings(
+  agentId: AgentId,
+  raw: ClaudeSettings,
+): WireClaudeSettingsState {
+  return {
+    agentId,
+    status: 'ready',
+    promptCacheTtl:
+      raw.promptCacheTtl === '5m' || raw.promptCacheTtl === '1h' ? raw.promptCacheTtl : null,
+    defaultWindow:
+      typeof raw.defaultWindow === 'number' && Number.isFinite(raw.defaultWindow)
+        ? Math.round(raw.defaultWindow)
+        : null,
+    compact: Array.isArray(raw.compact)
+      ? raw.compact
+          .map((row) => {
+            const model = safeText(row.model, 256)
+            if (!model) return null
+            return {
+              model,
+              name: safeText(row.name, 120),
+              window:
+                typeof row.window === 'number' && Number.isFinite(row.window)
+                  ? Math.round(row.window)
+                  : null,
+            }
+          })
+          .filter(
+            (row): row is { model: string; name: string | null; window: number | null } =>
+              row !== null,
+          )
+      : [],
+  }
+}
+
+export function projectCodebuddySettings(
+  agentId: AgentId,
+  raw: CodebuddySettings,
+): WireCodebuddySettingsState {
+  const site =
+    raw.site === 'international' ||
+    raw.site === 'china' ||
+    raw.site === 'automatic' ||
+    raw.site === 'other'
+      ? raw.site
+      : 'automatic'
+  return {
+    agentId,
+    status: 'ready',
+    site,
+    otherSite: safeText(raw.otherSite, 160),
+    shellOverrides: Array.isArray(raw.shellOverrides)
+      ? raw.shellOverrides
+          .map((item) => safeText(item, 64))
+          .filter((item): item is string => item !== null)
+      : [],
+    keyOnly: signsInWithKeyOnly(agentId),
+  }
+}
+
+export function projectImportableSessions(
+  agentId: AgentId,
+  result: { sessions: readonly ImportableSession[]; nextCursor: string | null },
+): WireAgentSessionsPage {
+  return {
+    agentId,
+    sessions: Array.isArray(result.sessions)
+      ? result.sessions
+          .map((entry): WireImportableSession | null => {
+            const sessionId = safeText(entry.acpSessionId, 256)
+            if (!sessionId) return null
+            return {
+              sessionId,
+              title: safeText(entry.title, 200) ?? sessionId,
+              updatedAt: safeText(entry.updatedAt, 64),
+              cwd: entry.cwd ? safeText(compactPlace(entry.cwd), 160) : null,
+              messageCount:
+                typeof entry.messageCount === 'number' && Number.isFinite(entry.messageCount)
+                  ? Math.max(0, Math.floor(entry.messageCount))
+                  : null,
+              imported: entry.imported === true,
+              held: entry.held === true,
+              model: safeText(entry.model, 128),
+              firstPrompt: safeText(entry.firstPrompt, 200),
+            }
+          })
+          .filter((entry): entry is WireImportableSession => entry !== null)
+      : [],
+    nextCursor: safeText(result.nextCursor, 512),
+  }
+}
+
+export function projectDraftReport(raw: {
+  draft: string | null
+  agent: string | null
+  fallbackFrom?: string | null
+}): WireDraftReport {
+  return {
+    draft: safeText(raw.draft, 1500),
+    agent: safeText(raw.agent, 80),
+    fallbackFrom: safeText(raw.fallbackFrom ?? null, 80),
   }
 }
 
@@ -483,16 +1021,137 @@ export function findHarnessTaskStatus(statuses: readonly AgentStatus[], id: Agen
   return statuses.find((s) => s.id === id && s.harnessId === id && s.isDefault) ?? null
 }
 
+const PROGRAM_METHODS = new Set([
+  'npm',
+  'pnpm',
+  'bun',
+  'yarn',
+  'brew',
+  'winget',
+  'script',
+  'native',
+  'scoop',
+  'choco',
+  'cargo',
+  'pip',
+  'uv',
+  'other',
+])
+
+function safeProgramMethod(value: unknown): string | null {
+  return typeof value === 'string' && PROGRAM_METHODS.has(value) ? value : null
+}
+
+function safeProgramPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const clean = value.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069\ud800-\udfff]+/gu, '').trim()
+  if (!clean || clean.length > 32_767) return null
+  return clean
+}
+
+export function foundHarnessProgram(status: Pick<AgentStatus, 'reason'>): string | null {
+  const reason = status.reason
+  return reason?.kind === 'cannot-run' && reason.missing?.found ? reason.missing.found : null
+}
+
+export function projectHarnessProgram(
+  status: AgentStatus,
+  settings: SettingsFile,
+): WireHarnessProgram {
+  const override = settings.agents[status.harnessId]?.binaryPath ?? status.binaryOverride ?? null
+  const moved = status.movedBinary
+  const movedTo = override && moved?.from === override ? safeProgramPath(moved.to) : null
+  const overridePath = safeProgramPath(override)
+  const chosen = movedTo ?? overridePath
+  const program =
+    status.program ??
+    (status.binaryCommand ? { command: status.binaryCommand, onPath: true } : null)
+  const commandRaw = status.cli?.command ?? program?.command ?? null
+  const commandName = commandRaw ? basename(commandRaw) : ''
+  const command = /^[a-z0-9_.+-]+$/i.test(commandName) ? safeText(commandName, 64) : null
+  const kettuInstalls =
+    (Boolean(status.package) && !status.package?.isSdk) || program?.onPath === false
+  const kettuCopy = kettuInstalls && !status.cli && !override
+  const unused = status.unusedProgram ?? null
+  const path =
+    chosen ??
+    safeProgramPath(status.cli?.installed?.path) ??
+    safeProgramPath(status.binaryPath) ??
+    safeProgramPath(unused?.path) ??
+    null
+  const missing = status.reason?.kind === 'cannot-run' ? (status.reason.missing ?? null) : null
+  const problem = status.cli?.installed?.problem ?? null
+  const problemKind =
+    problem &&
+    (problem.kind === 'unsupported' || problem.kind === 'failed' || problem.kind === 'too-old')
+      ? problem.kind
+      : null
+  const problemReason =
+    problem?.kind === 'unsupported'
+      ? safeText(problem.reason, 64)
+      : problem?.kind === 'failed'
+        ? safeText(problem.reason, 200)
+        : problem?.kind === 'too-old'
+          ? safeText(problem.minimum, 32)
+          : null
+  const unusedWhyKind = unused
+    ? unused.why.kind === 'range' || unused.why.kind === 'manifest'
+      ? unused.why.kind
+      : 'other'
+    : null
+  const unusedWhyDetail = unused
+    ? unused.why.kind === 'range'
+      ? safeText(unused.why.range, 64)
+      : unused.why.kind === 'manifest'
+        ? null
+        : safeText(unused.why.detail, 200)
+    : null
+  return {
+    harnessId: status.harnessId,
+    command,
+    onPath: program?.onPath === true,
+    canChoose: Boolean(program),
+    customProgram: Boolean(override),
+    kettuCopy,
+    path,
+    overridePath,
+    movedTo,
+    foundPath: safeProgramPath(missing?.found),
+    missingPath: safeProgramPath(missing?.path),
+    version:
+      unused && kettuCopy
+        ? safeText(unused.version, 48)
+        : (versionOf(status) ?? safeText(status.cli?.installed?.version, 48)),
+    method: safeProgramMethod(status.cli?.method),
+    envVariable: safeText(status.cli?.installed?.variable, 64),
+    problemKind,
+    problemReason,
+    unusedCommand: safeText(unused?.command, 64),
+    unusedVersion: safeText(unused?.version, 48),
+    unusedWhyKind,
+    unusedWhyDetail,
+  }
+}
+
 function harnessRow(status: AgentStatus, settings: SettingsFile): WireHarness {
   const installed = isHarnessInstalled(status)
   const disabled = status.disabled === true || settings.disabledAgents.includes(status.id)
   const running = status.task?.state === 'running'
   const failed = status.task?.state === 'failed'
   const managed = Boolean(status.release || status.package?.installed)
-  const command = status.program?.command ?? status.cli?.command ?? status.binaryCommand
+  const program =
+    status.program ??
+    (status.binaryCommand ? { command: status.binaryCommand, onPath: true } : null)
+  const command = program?.command ?? status.cli?.command ?? status.binaryCommand
   const commandName = command ? basename(command) : ''
   const updateVersion =
     status.cli?.update?.version ?? status.cli?.newerVersion ?? managedUpdateVersionOf(status)
+  const customProgram = Boolean(
+    settings.agents[status.harnessId]?.binaryPath ?? status.binaryOverride,
+  )
+  const kettuInstalls =
+    (Boolean(status.package) && !status.package?.isSdk) || program?.onPath === false
+  const missing = status.reason?.kind === 'cannot-run' ? (status.reason.missing ?? null) : null
   return {
     id: status.harnessId,
     name: safeText(status.harnessName, 80) ?? status.harnessId,
@@ -503,8 +1162,14 @@ function harnessRow(status: AgentStatus, settings: SettingsFile): WireHarness {
     packageInstalled: status.package?.installed === true,
     sdk: status.package?.isSdk === true,
     command: /^[a-z0-9_.+-]+$/i.test(commandName) ? safeText(commandName, 64) : null,
-    onPath: status.program?.onPath === true,
-    customProgram: !!status.binaryOverride,
+    onPath: program?.onPath === true,
+    customProgram,
+    canChooseProgram: Boolean(program),
+    kettuCopy: kettuInstalls && !status.cli && !customProgram,
+    programMethod: safeProgramMethod(status.cli?.method),
+    hasUnusedProgram: Boolean(status.unusedProgram),
+    missingCustomProgram: Boolean(missing),
+    hasFoundProgram: Boolean(missing?.found),
     canRemoveProgram: !!status.uninstallCommand,
     managed,
     autoUpdate: status.automatic && !status.automatic.noChecksum ? status.automatic.on : null,
@@ -926,15 +1591,17 @@ export async function buildAgentsOverview(
   const optionsPromise = opts?.requireOptions
     ? port.request('agents.options', undefined)
     : port.request('agents.options', undefined).catch((): AgentOptions[] => [])
-  const [statuses, optionsList, lightResult, idleResult, envResult] = await Promise.all([
-    statusesPromise,
-    optionsPromise,
-    port
-      .request('agents.lightAgents', undefined)
-      .catch((): { agents: { agentId: AgentId }[] } => ({ agents: [] })),
-    port.request('sessions.idleRelease', undefined).catch((): IdleReleaseState | null => null),
-    port.request('agents.environment', undefined).catch((): EnvironmentInfo | null => null),
-  ])
+  const [statuses, optionsList, lightResult, idleResult, envResult, proxyHealthResult] =
+    await Promise.all([
+      statusesPromise,
+      optionsPromise,
+      port
+        .request('agents.lightAgents', undefined)
+        .catch((): { agents: { agentId: AgentId }[] } => ({ agents: [] })),
+      port.request('sessions.idleRelease', undefined).catch((): IdleReleaseState | null => null),
+      port.request('agents.environment', undefined).catch((): EnvironmentInfo | null => null),
+      port.request('proxy.status', undefined).catch((): ProxyHealthStatus | null => null),
+    ])
 
   const optionsById = new Map<AgentId, AgentOptions>()
   for (const entry of optionsList) optionsById.set(entry.agentId, entry)
@@ -982,8 +1649,21 @@ export async function buildAgentsOverview(
 
   const now = Date.now()
   const agents: WireSettingsAgent[] = []
-  for (const id of sortAgentIds(byId.keys())) {
+  for (const id of sortAgentIds(byId.keys(), settings.agentOrder)) {
     const status = byId.get(id)!
+    const orderedMethods = orderSignInMethods(status.authMethods ?? [], {
+      remote: false,
+      wsl: false,
+    })
+    const recovery = resolveSignInRecovery({
+      status,
+      methods: orderedMethods,
+      remote: false,
+      canRunTerminal: true,
+      keyOnly: signsInWithKeyOnly(status.id),
+      modelProviders: status.modelProviders !== undefined,
+    })
+    const proxyAffected = isAgentAffectedByProxyOutage(id, proxyHealthResult, settings)
     const rawLimits = Array.isArray(status.limits) ? status.limits : []
     const summary = summarizeAgentPlanLimits(rawLimits, { harnessId: status.harnessId, now })
     const observed = rawLimits.reduce(
@@ -1067,20 +1747,31 @@ export async function buildAgentsOverview(
       apiKeySet: status.apiKey ? status.apiKey.set : null,
       canLogout: status.canLogout === true,
       signedIn: status.signIn === 'signed-in',
+      credentialExpired: recovery.credentialExpired,
+      canClearCredentials: recovery.canClearCredentials,
       signInMethods: status.harnessId === 'antigravity' ? [] : signInMethods(status),
       googleSignIn: googleSignIn(status),
       proxy: publicProxy(settings.agentProxies[id] ?? { mode: 'follow' }),
+      proxyAffected,
       sharesSignIn: status.sharesSignIn === true,
       isolationMode: status.isolation?.mode ?? null,
       isolationSharedConfig:
         typeof status.isolation?.sharedConfig === 'boolean' ? status.isolation.sharedConfig : null,
       takesStartMode: takesStartMode(id),
+      takesOptionalPermissionModes: takesOptionalPermissionModes(id),
       startMode: settings.startModes?.[id] ?? null,
       modes: safeChoices(id, entry, 'mode'),
       models,
       roleEfforts: Object.fromEntries(roleEfforts),
       pinnedModels: safePinnedModels(entry?.pinned),
       takesAutoCompact: takesAutoCompact(id),
+      takesClaudeSettings: takesClaudeSettings(id),
+      takesCodebuddySettings: takesCodebuddySettings(id),
+      canListSessions: status.capabilities?.listSessions === true,
+      resetsCount:
+        typeof status.resets?.count === 'number' && status.resets.count > 0
+          ? Math.floor(status.resets.count)
+          : 0,
       updateAvailable,
       updateVersion,
       updateSkipped: status.updateSkipped === true,
@@ -1112,6 +1803,8 @@ export async function buildAgentsOverview(
     addable,
     idleRelease: projectIdleRelease(idleResult),
     environment: projectEnvironment(envResult),
+    proxyHealth: projectProxyHealth(proxyHealthResult),
+    piPermissionModes: piPermissionModesEnabled(settings),
     maxPinnedModels: MAX_PINNED_MODELS,
   }
 }

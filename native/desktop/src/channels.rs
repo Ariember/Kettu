@@ -4,8 +4,8 @@ mod swarm;
 use std::collections::BTreeMap;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, Entity, Focusable as _, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, Stateful, Subscription, Window, div, prelude::*, px,
+    AnyElement, BoxShadow, Context, Div, Entity, ExternalPaths, Focusable as _, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, Stateful, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
     input::{InputEvent, TextareaState},
@@ -139,7 +139,6 @@ enum SideMenu {
 enum SideBanner {
     NoMessagesBlocked,
     HostUnavailable,
-    ImagesUnavailable,
 }
 
 struct SideSessionState {
@@ -558,7 +557,7 @@ impl Workbench {
             return;
         };
         let draft = side.input.read(cx).value().to_string();
-        if draft.trim().is_empty() && side.quote.is_none() {
+        if draft.trim().is_empty() && side.quote.is_none() && !side.live.images.has_images() {
             return;
         }
         self.channels.open_menu = None;
@@ -674,6 +673,7 @@ impl Workbench {
         };
         let has_anything = !side.input.read(cx).value().trim().is_empty()
             || side.quote.is_some()
+            || side.live.images.has_images()
             || side.banner.is_some()
             || side.override_cfg.is_overridden();
         if !has_anything {
@@ -681,6 +681,7 @@ impl Workbench {
         }
         let input = side.input.clone();
         side.quote = None;
+        side.live.images.clear_drafts();
         side.banner = None;
         side.override_cfg = SideOverride::default();
         self.channels.open_menu = None;
@@ -744,6 +745,8 @@ impl Workbench {
             .get(&session_idx)
             .expect("side session initialized");
         let quote = side_snapshot.quote.clone();
+        let draft_images = side_snapshot.live.images.drafts.clone();
+        let at_image_limit = side_snapshot.live.images.at_limit();
         let override_cfg = side_snapshot.override_cfg;
         let picked_fallback = side_snapshot.picked_fallback;
         let changing_fallback = side_snapshot.changing_fallback;
@@ -753,7 +756,8 @@ impl Workbench {
         let draft_text = input.read(cx).value().to_string();
         let has_text = !draft_text.trim().is_empty();
         let has_quote = quote.is_some();
-        let has_payload = has_text || has_quote;
+        let has_images = !draft_images.is_empty();
+        let has_payload = has_text || has_quote || has_images;
         let can_clear = has_payload || banner.is_some() || override_cfg.is_overridden();
         let can_quote_latest =
             has_any_messages && latest_passage.is_some() && quote != latest_passage;
@@ -873,7 +877,7 @@ impl Workbench {
             override_cfg,
             open_menu,
             has_payload,
-            has_any_messages,
+            at_image_limit,
             t,
             cx,
         );
@@ -933,6 +937,10 @@ impl Workbench {
                         })),
                     ),
             );
+        }
+
+        if let Some(tray) = side::render_draft_images_tray(session_idx, &draft_images, t, cx) {
+            box_card = box_card.child(tray);
         }
 
         box_card = box_card
@@ -998,6 +1006,9 @@ impl Workbench {
             .min_h_0()
             .overflow_hidden()
             .bg(t.c("bg-app"))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.attach_side_image_paths(session_idx, paths.paths().to_vec(), cx);
+            }))
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     let focused = input_for_esc.read(cx).focus_handle(cx).is_focused(window);
@@ -1471,7 +1482,7 @@ impl Workbench {
         override_cfg: SideOverride,
         open_menu: Option<SideMenu>,
         has_payload: bool,
-        has_any_messages: bool,
+        at_image_limit: bool,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1496,45 +1507,8 @@ impl Workbench {
             .map_or_else(|| SideEffort::High.label(t), |e| e.label(t));
         let compact_controls = pane_w < 355.0;
 
-        let attach_label = t.tr("Add image", "添加图片");
-        let attach_btn = row()
-            .id("side-attach-image")
-            .role(gpui::Role::Button)
-            .aria_label(attach_label)
-            .size(px(26.))
-            .flex_shrink_0()
-            .justify_center()
-            .rounded(px(8.))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-            .tooltip(move |window, cx| Tooltip::new(attach_label).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(s) = this.channels.side_sessions.get_mut(&session_idx) {
-                    s.banner = Some(if has_any_messages {
-                        SideBanner::ImagesUnavailable
-                    } else {
-                        SideBanner::NoMessagesBlocked
-                    });
-                }
-                this.notice(
-                    if has_any_messages {
-                        t.tr(
-                            "Image attachments in side chat require the host image store (unavailable in preview).",
-                            "侧聊图片编码与存储需要完整 agent-host 支持（当前预览未启用）。",
-                        )
-                    } else {
-                        t.tr(
-                            "Start a conversation first; side-chat image storage is unavailable without agent-host.",
-                            "当前会话尚无消息且未接入 agent-host 图片存储。",
-                        )
-                    },
-                    cx,
-                );
-            }))
-            .child(icon("Image01Icon", 15., t.c("text-tertiary")));
+        let attach_btn =
+            side::render_attach_image_button(session_idx, at_image_limit, false, t, cx);
 
         let model_tip = if !model_overridden && is_own_agent {
             if t.zh {
@@ -1879,10 +1853,6 @@ impl Workbench {
                     "本地隔离预览未连接 agent-host（sessions.sideAsk）。",
                 ),
             },
-            SideBanner::ImagesUnavailable => t.tr(
-                "Image encoding and blob storage require agent-host in non-isolated mode.",
-                "侧聊图片编码与存储需要非隔离模式的 agent-host 支持。",
-            ),
         };
 
         row()

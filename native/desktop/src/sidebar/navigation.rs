@@ -16,6 +16,7 @@ pub(super) struct OrderContext<'a> {
     pub demo: bool,
     pub active_real_chat_idx: Option<usize>,
     pub activity_view: bool,
+    pub projects_collapsed: bool,
     pub pinned_collapsed: bool,
     pub project_sort: ProjectSortMode,
     pub pinned_sort: SessionSortMode,
@@ -122,7 +123,15 @@ fn append_folder_order(
         return;
     }
     let mode = session_sort_for(ctx, project_key);
-    rows::sort_rows(&mut folder_sessions, ctx.sessions, mode, ctx.demo);
+    let custom = if project_key.trim().is_empty() {
+        &ctx.projects_meta.no_project.session_order[..]
+    } else {
+        ctx.projects_meta
+            .by_path
+            .get(project_key)
+            .map_or(&[] as &[String], |meta| meta.session_order.as_slice())
+    };
+    rows::sort_rows_with_order(&mut folder_sessions, ctx.sessions, mode, custom, ctx.demo);
     let all_shown = ctx.expanded_all_rows.contains(project_key);
     if !all_shown && folder_sessions.len() > rows::ROWS_SHOWN {
         rows::limit_rows_keeping(
@@ -178,6 +187,10 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
         return out;
     }
 
+    if ctx.projects_collapsed {
+        return Vec::new();
+    }
+
     let hierarchy = children::SessionHierarchy::build(ctx.sessions, &real_indices);
     let rows::ProjectRows {
         mut pinned_projects,
@@ -189,10 +202,11 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
             &mut pinned_projects,
             &ctx.projects_meta.no_project.pinned_project_order,
         );
-        rows::sort_pinned_rows(
+        rows::sort_pinned_rows_with_order(
             &mut pinned_sessions,
             ctx.sessions,
             ctx.projects_meta.no_project.pinned_session_sort,
+            &ctx.projects_meta.no_project.pinned_session_order,
             ctx.demo,
         );
     } else {
@@ -306,6 +320,8 @@ impl Workbench {
             demo: self.demo,
             active_real_chat_idx,
             activity_view,
+            projects_collapsed: self.settings.activity_sidebar
+                && self.sidebar.activity_projects_collapsed,
             pinned_collapsed: self.sidebar.pinned_collapsed,
             project_sort: self.sidebar.project_sort,
             pinned_sort: self.sidebar.pinned_sort,
@@ -427,6 +443,7 @@ mod tests {
                 demo: false,
                 active_real_chat_idx: Some(4),
                 activity_view,
+                projects_collapsed: false,
                 pinned_collapsed,
                 project_sort: ProjectSortMode::Manual,
                 pinned_sort: SessionSortMode::Activity,
@@ -469,6 +486,28 @@ mod tests {
             collect(&sessions, &expanded_parents, false, true),
             vec![7, 3, 4]
         );
+
+        // Collapsing the Activity bar Projects explorer section hides project sessions.
+        let collapsed_projects_order = collect_visible_sessions(&OrderContext {
+            sessions: &sessions,
+            live: Some(&live),
+            demo: false,
+            active_real_chat_idx: Some(4),
+            activity_view: false,
+            projects_collapsed: true,
+            pinned_collapsed: false,
+            project_sort: ProjectSortMode::Manual,
+            pinned_sort: SessionSortMode::Activity,
+            pinned_projects: &pinned_projects,
+            collapsed_projects: &collapsed_projects,
+            expanded_all_rows: &expanded_all_rows,
+            expanded_parents: &expanded_parents,
+            title_sorted_projects: &title_sorted_projects,
+            collapsed_groups: &collapsed_groups,
+            projects_meta: &meta,
+            project_task_stats: &project_task_stats,
+        });
+        assert!(collapsed_projects_order.is_empty());
     }
 
     #[test]
@@ -496,6 +535,7 @@ mod tests {
             demo: false,
             active_real_chat_idx: None,
             activity_view: false,
+            projects_collapsed: false,
             pinned_collapsed: false,
             project_sort: ProjectSortMode::Activity,
             pinned_sort: SessionSortMode::Activity,

@@ -32,6 +32,7 @@ type QueuedRequest = Exclude<
 const OP_FALLBACK_ERROR: Readonly<Record<QueuedRequest['op'], SafeErrorCode>> = {
   prompt: 'prompt_failed',
   watch: 'watch_failed',
+  threadmedia: 'request_failed',
   page: 'page_failed',
   requests: 'request_failed',
   cancel: 'cancel_failed',

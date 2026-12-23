@@ -87,7 +87,7 @@ fn fact_row(label: &'static str, value: String, t: Theme) -> Div {
         )
 }
 
-fn live_git_fact(view: &LiveProjectView, t: Theme) -> Option<String> {
+fn live_git_fact(view: &LiveProjectView, remote: bool, t: Theme) -> Option<String> {
     match &view.git {
         LiveGitState::Repo(repo) => Some(format!(
             "{} · {}",
@@ -116,12 +116,21 @@ fn live_git_fact(view: &LiveProjectView, t: Theme) -> Option<String> {
             .into(),
         ),
         LiveGitState::Connecting => Some(
-            t.tr("Connecting to local services…", "正在连接本机服务…")
-                .into(),
+            if remote {
+                t.tr("Connecting to remote host…", "正在连接远端主机…")
+            } else {
+                t.tr("Connecting to local services…", "正在连接本机服务…")
+            }
+            .into(),
         ),
-        LiveGitState::Disconnected => {
-            Some(t.tr("Local services disconnected", "本机服务已断开").into())
-        }
+        LiveGitState::Disconnected => Some(
+            if remote {
+                t.tr("Remote host disconnected", "远端主机已断开")
+            } else {
+                t.tr("Local services disconnected", "本机服务已断开")
+            }
+            .into(),
+        ),
         LiveGitState::Archived => Some(t.tr("Archived session", "已归档会话").into()),
         LiveGitState::WorkspaceBlocked => match &view.workspace {
             LiveWorkspace::WorktreeUnavailable { issue, .. } => Some(issue.pill_label(t).into()),
@@ -388,12 +397,21 @@ impl Workbench {
                 ("FolderMark", t.c("info-tint"), t.c("info"))
             }
         };
+        let remote = self.is_remote_workspace();
+        let worktree_scope = if remote {
+            t.tr("Remote · Worktree", "远端 · Worktree")
+        } else {
+            t.tr("Local · Worktree", "本机 · Worktree")
+        };
+        let main_scope = if remote {
+            t.tr("Remote · Main workspace", "远端 · 主工作区")
+        } else {
+            t.tr("Local · Main workspace", "本机 · 主工作区")
+        };
         let (scope, scope_bg, scope_fg) = match &view.workspace {
-            LiveWorkspace::WorktreeReady { .. } => (
-                t.tr("Local · Worktree", "本机 · Worktree"),
-                t.c("bg-hover"),
-                t.c("text-tertiary"),
-            ),
+            LiveWorkspace::WorktreeReady { .. } => {
+                (worktree_scope, t.c("bg-hover"), t.c("text-tertiary"))
+            }
             LiveWorkspace::WorktreeUnavailable { issue, .. } if issue.is_error() => {
                 (issue.pill_label(t), t.c("danger-tint"), t.c("danger"))
             }
@@ -410,11 +428,9 @@ impl Workbench {
                 t.c("warning-tint"),
                 t.c("warning"),
             ),
-            LiveWorkspace::MainReady { .. } | LiveWorkspace::NoProject => (
-                t.tr("Local · Main workspace", "本机 · 主工作区"),
-                t.c("bg-hover"),
-                t.c("text-tertiary"),
-            ),
+            LiveWorkspace::MainReady { .. } | LiveWorkspace::NoProject => {
+                (main_scope, t.c("bg-hover"), t.c("text-tertiary"))
+            }
         };
         let context = s.context_percent.map(|n| n.min(100));
         let branch = view.card_branch(t);
@@ -526,25 +542,17 @@ impl Workbench {
             });
 
         let workspace_detail = match &view.workspace {
-            LiveWorkspace::WorktreeReady { .. } => {
-                t.tr("Local · Worktree", "本机 · Worktree").to_owned()
+            LiveWorkspace::WorktreeReady { .. } => worktree_scope.to_owned(),
+            LiveWorkspace::WorktreeUnavailable { issue, .. } => {
+                format!("{worktree_scope} · {}", issue.pill_label(t))
             }
-            LiveWorkspace::WorktreeUnavailable { issue, .. } => format!(
-                "{} · {}",
-                t.tr("Local · Worktree", "本机 · Worktree"),
-                issue.pill_label(t)
-            ),
-            LiveWorkspace::FolderMissing { .. } => format!(
-                "{} · {}",
-                t.tr("Local · Main workspace", "本机 · 主工作区"),
-                t.tr("Missing", "缺失")
-            ),
+            LiveWorkspace::FolderMissing { .. } => {
+                format!("{main_scope} · {}", t.tr("Missing", "缺失"))
+            }
             LiveWorkspace::Unauthorized => t.tr("Project unavailable", "项目不可用").to_owned(),
-            LiveWorkspace::MainReady { .. } | LiveWorkspace::NoProject => {
-                t.tr("Local · Main workspace", "本机 · 主工作区").to_owned()
-            }
+            LiveWorkspace::MainReady { .. } | LiveWorkspace::NoProject => main_scope.to_owned(),
         };
-        let git_fact = live_git_fact(view, t);
+        let git_fact = live_git_fact(view, remote, t);
         let can_open_git = ready_folder.is_some()
             && !matches!(view.git, LiveGitState::NotARepo | LiveGitState::Archived);
         let can_open_terminal =
@@ -591,6 +599,19 @@ impl Workbench {
                     }
                     let actions = detail_actions()
                         .mt(px(4.))
+                        .when(ready_folder.is_some(), |d| {
+                            d.child(
+                                action(
+                                    "board-files",
+                                    Some("Folder01Icon"),
+                                    t.tr("Files", "打开文件"),
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.show_pane(Some(Pane::Files), cx),
+                                )),
+                            )
+                        })
                         .when(can_open_git, |d| {
                             d.child(
                                 action("board-git", None, t.tr("Open Git", "打开 Git"), t)
@@ -622,7 +643,7 @@ impl Workbench {
                                     })),
                             )
                         })
-                        .when_some(ready_folder, |d, p| {
+                        .when_some(path, |d, p| {
                             d.child(copy_button(
                                 "board-copy-path",
                                 t.tr("Copy path", "复制路径"),
@@ -1093,7 +1114,10 @@ impl Workbench {
                             }),
                     ),
             )
-            .on_click(cx.listener(|this, _, _, cx| this.show_pane(Some(Pane::Git), cx)));
+            .tab_stop(true)
+            .on_click(
+                cx.listener(|this, event, window, cx| this.open_branch_tray(event, window, cx)),
+            );
 
         col().w_full().gap(px(4.)).child(git).child(
             detail_actions()

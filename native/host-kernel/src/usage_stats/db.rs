@@ -1,8 +1,8 @@
 //! Native SQLite usage database owned by the usage worker thread.
-//! Handles schema v1..v8 migrations, corruption recovery, embedded model pricing,
+//! Handles schema v1..v9 migrations, corruption recovery, embedded model pricing,
 //! transactional row upserts with `keeps_newer` deduplication and quarter-hour
-//! bucket accounting, time-window/clock-zone/drill-down summaries, per-turn
-//! usage lookups, and bounded incremental freelist reclamation.
+//! bucket accounting, gap settling, bucket paging, WAL folding, time-window/clock-zone/
+//! drill-down summaries, per-turn usage lookups, and bounded incremental freelist reclamation.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,19 +12,24 @@ use napi::bindgen_prelude::{Error, Result};
 use napi_derive::napi;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use crate::file_io::platform::{move_file_new, os_error_code};
-use crate::usage_records::common::normalize_model;
+use crate::usage_records::NativeSessionTotals;
+use crate::usage_records::common::{canonical_model, normalize_model};
 use crate::usage_stats::attribution::NativeAgentTokenParts;
 use crate::usage_stats::pricing::{
-    KeepsNewerFields, NativeTurnUsage, TurnCostRow, build_turn_usage_core,
+    KeepsNewerFields, NativeTurnUsage, TurnCostRow, build_turn_usage_core, harness_of,
     is_agy_placeholder_model, keeps_newer_core, parse_turn_entry_id_str, price_catalog, price_for,
     resolve_static_agy_placeholder,
 };
 
-pub(crate) const SCHEMA_VERSION: i64 = 8;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 pub(crate) const QUARTER_MS: i64 = 900_000;
-const QUARTERS_A_DAY: i64 = 96;
+const GAP_PREFIX: &str = "claude-gap:";
+const HIDDEN_PREFIX: &str = "hidden-gap:";
+const WAL_FOLD_BYTES: u64 = 8 * 1024 * 1024;
+const WAL_CLOSE_WAIT_MS: i64 = 250;
 
 const SQLITE_CORRUPT: i32 = 11;
 const SQLITE_NOTADB: i32 = 26;
@@ -32,6 +37,32 @@ const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 const INCREMENTAL_VACUUM_PAGES: i64 = 500;
 const WRITE_RECLAIM_ROW_INTERVAL: usize = 500;
 const WRITE_RECLAIM_MIN_FREELIST: i64 = 64;
+
+const GAP_SCHEMA_SQL: &str = "
+  CREATE INDEX IF NOT EXISTS usage_claude_session ON usage (session_id) WHERE source = 'log' AND key >= 'claude' AND key < 'claudf';
+  CREATE INDEX IF NOT EXISTS usage_kettu_session ON usage (session_id) WHERE source = 'kettu';
+  CREATE TABLE IF NOT EXISTS totals (
+    session_id TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    agent_id   TEXT NOT NULL,
+    project    TEXT,
+    at         INTEGER NOT NULL,
+    until      INTEGER,
+    start      INTEGER,
+    base       INTEGER NOT NULL,
+    models     TEXT NOT NULL,
+    PRIMARY KEY (session_id, seq)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS kin (
+    session_id TEXT NOT NULL,
+    other      TEXT NOT NULL,
+    PRIMARY KEY (session_id, other)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS unsettled (
+    session_id TEXT PRIMARY KEY,
+    agent_id   TEXT NOT NULL
+  ) STRICT, WITHOUT ROWID;
+";
 
 const SCHEMA_SQL: &str = "
   CREATE TABLE usage (
@@ -81,6 +112,29 @@ const SCHEMA_SQL: &str = "
     seen_at   INTEGER NOT NULL
   ) STRICT;
   CREATE INDEX cursors_by_agent ON cursors (agent_id);
+  CREATE INDEX IF NOT EXISTS usage_claude_session ON usage (session_id) WHERE source = 'log' AND key >= 'claude' AND key < 'claudf';
+  CREATE INDEX IF NOT EXISTS usage_kettu_session ON usage (session_id) WHERE source = 'kettu';
+  CREATE TABLE IF NOT EXISTS totals (
+    session_id TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    agent_id   TEXT NOT NULL,
+    project    TEXT,
+    at         INTEGER NOT NULL,
+    until      INTEGER,
+    start      INTEGER,
+    base       INTEGER NOT NULL,
+    models     TEXT NOT NULL,
+    PRIMARY KEY (session_id, seq)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS kin (
+    session_id TEXT NOT NULL,
+    other      TEXT NOT NULL,
+    PRIMARY KEY (session_id, other)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS unsettled (
+    session_id TEXT PRIMARY KEY,
+    agent_id   TEXT NOT NULL
+  ) STRICT, WITHOUT ROWID;
 ";
 
 const UPGRADE_1_SQL: &str = "
@@ -295,9 +349,11 @@ const SUMS_SQL: &str = "
 
 const FILTER_WHERE_SQL: &str = "
   WHERE b.quarter >= ? AND b.quarter < ?
-    AND (? IS NULL OR b.model = ?)
+    AND (? IS NULL OR b.model IN (SELECT value FROM json_each(?)))
     AND (? IS NULL OR b.project IN (SELECT value FROM json_each(?)))
 ";
+
+const CLOCK_HOUR_SQL: &str = "((((b.quarter + CAST(? AS INTEGER)) % 96) + 96) % 96) / 4";
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -457,10 +513,12 @@ impl Parts {
 
 #[derive(Debug, Clone)]
 struct StoredUsageRow {
+    key: String,
     source: String,
     agent_id: String,
-    model: String,
+    session_id: Option<String>,
     project: Option<String>,
+    model: String,
     at: i64,
     input: i64,
     output: i64,
@@ -470,6 +528,448 @@ struct StoredUsageRow {
     cache_write_1h: i64,
     turn: i64,
     cost: Option<f64>,
+}
+
+const SELECT_USAGE_COLS: &str = "key, source, agent_id, session_id, project, model, at, input, \
+    output, reasoning, cache_read, cache_write, cache_write_1h, turn, cost";
+
+impl StoredUsageRow {
+    fn from_row(r: &rusqlite::Row<'_>) -> Self {
+        Self {
+            key: read_str(r, 0),
+            source: read_str(r, 1),
+            agent_id: read_str(r, 2),
+            session_id: read_opt_str(r, 3),
+            project: read_opt_str(r, 4),
+            model: read_str(r, 5),
+            at: r.get::<_, i64>(6).unwrap_or(0),
+            input: r.get::<_, i64>(7).unwrap_or(0),
+            output: r.get::<_, i64>(8).unwrap_or(0),
+            reasoning: r.get::<_, Option<i64>>(9).unwrap_or(None),
+            cache_read: r.get::<_, i64>(10).unwrap_or(0),
+            cache_write: r.get::<_, i64>(11).unwrap_or(0),
+            cache_write_1h: r.get::<_, i64>(12).unwrap_or(0),
+            turn: r.get::<_, i64>(13).unwrap_or(0),
+            cost: read_opt_f64(r, 14),
+        }
+    }
+}
+
+fn is_hidden_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("ob:") else {
+        return false;
+    };
+    rest.contains(":suggest-") || rest.contains(":side-") || rest.contains(":task-")
+}
+
+fn leaves_no_log(agent_id: &str) -> bool {
+    matches!(harness_of(agent_id), "claude-code" | "codex")
+}
+
+fn stored_names(known_models: &HashSet<String>, model: &str) -> Vec<String> {
+    let canonical = canonical_model(model);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in [model.to_string(), canonical.clone()] {
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    }
+    for name in known_models {
+        if canonical_model(name) == canonical && seen.insert(name.clone()) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GapParts {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    cache_write_1h: i64,
+}
+
+impl GapParts {
+    fn get(&self, idx: usize) -> i64 {
+        match idx {
+            0 => self.input,
+            1 => self.output,
+            2 => self.cache_read,
+            3 => self.cache_write,
+            _ => self.cache_write_1h,
+        }
+    }
+
+    fn set(&mut self, idx: usize, val: i64) {
+        match idx {
+            0 => self.input = val,
+            1 => self.output = val,
+            2 => self.cache_read = val,
+            3 => self.cache_write = val,
+            _ => self.cache_write_1h = val,
+        }
+    }
+
+    fn add(&mut self, other: &GapParts) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.cache_write_1h += other.cache_write_1h;
+    }
+
+    fn is_zero(&self) -> bool {
+        self.input == 0
+            && self.output == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+            && self.cache_write_1h == 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredModelTotal {
+    model: String,
+    input: i64,
+    output: i64,
+    #[serde(rename = "cacheRead")]
+    cache_read: i64,
+    #[serde(rename = "cacheWrite")]
+    cache_write: i64,
+    #[serde(rename = "cacheWrite1h")]
+    cache_write_1h: i64,
+}
+
+impl StoredModelTotal {
+    fn parts(&self) -> GapParts {
+        GapParts {
+            input: self.input,
+            output: self.output,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            cache_write_1h: self.cache_write_1h,
+        }
+    }
+}
+
+struct StoredRunningTotal {
+    seq: i64,
+    at: i64,
+    until: Option<i64>,
+    start: Option<i64>,
+    base: bool,
+    models: Vec<StoredModelTotal>,
+}
+
+fn sum_by_model(rows: &[(String, GapParts)]) -> Vec<(String, GapParts)> {
+    let mut out: Vec<(String, GapParts)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (model, parts) in rows {
+        if let Some(&idx) = index.get(model) {
+            out[idx].1.add(parts);
+        } else {
+            let idx = out.len();
+            index.insert(model.clone(), idx);
+            out.push((model.clone(), *parts));
+        }
+    }
+    out
+}
+
+fn beyond_gaps(
+    total: &[(String, GapParts)],
+    known: &[(String, GapParts)],
+) -> Vec<(String, GapParts)> {
+    let wanted = sum_by_model(total);
+    let have_vec = sum_by_model(known);
+    let have: HashMap<&str, GapParts> = have_vec.iter().map(|(m, p)| (m.as_str(), *p)).collect();
+
+    let mut result: Vec<(String, GapParts)> = Vec::new();
+    let mut result_idx: HashMap<String, usize> = HashMap::new();
+
+    for part_idx in 0..5 {
+        let mut left: i64 = wanted.iter().map(|(_, p)| p.get(part_idx)).sum();
+        let have_sum: i64 = have_vec.iter().map(|(_, p)| p.get(part_idx)).sum();
+        left -= have_sum;
+        if left <= 0 {
+            continue;
+        }
+        let more: Vec<(&str, i64)> = wanted
+            .iter()
+            .filter_map(|(model, sum)| {
+                let over = sum.get(part_idx)
+                    - have
+                        .get(model.as_str())
+                        .map(|p| p.get(part_idx))
+                        .unwrap_or(0);
+                (over > 0).then_some((model.as_str(), over))
+            })
+            .collect();
+        let mut over: i64 = more.iter().map(|(_, o)| *o).sum();
+        for (model, item_over) in more {
+            // JS Math.round(x) for non-negative x is floor(x + 0.5).
+            let share = (((left as f64) * (item_over as f64)) / (over as f64) + 0.5).floor() as i64;
+            left -= share;
+            over -= item_over;
+            if share == 0 {
+                continue;
+            }
+            let idx = if let Some(&idx) = result_idx.get(model) {
+                idx
+            } else {
+                let idx = result.len();
+                result_idx.insert(model.to_string(), idx);
+                result.push((model.to_string(), GapParts::default()));
+                idx
+            };
+            result[idx].1.set(part_idx, share);
+        }
+    }
+
+    for (_, parts) in &mut result {
+        parts.cache_write_1h = parts.cache_write_1h.min(parts.cache_write);
+    }
+    result
+}
+
+fn since_totals(
+    now: &[StoredModelTotal],
+    before: &[StoredModelTotal],
+) -> Option<Vec<(String, GapParts)>> {
+    let before_pairs: Vec<(String, GapParts)> = before
+        .iter()
+        .map(|m| (m.model.clone(), m.parts()))
+        .collect();
+    let mut sums: HashMap<String, GapParts> = sum_by_model(&before_pairs).into_iter().collect();
+    let now_pairs: Vec<(String, GapParts)> =
+        now.iter().map(|m| (m.model.clone(), m.parts())).collect();
+    let mut result = Vec::new();
+    for (model, mut parts) in sum_by_model(&now_pairs) {
+        if let Some(old) = sums.remove(&model) {
+            parts.input -= old.input;
+            parts.output -= old.output;
+            parts.cache_read -= old.cache_read;
+            parts.cache_write -= old.cache_write;
+            parts.cache_write_1h -= old.cache_write_1h;
+        }
+        if (0..5).any(|i| parts.get(i) < 0) {
+            return None;
+        }
+        result.push((model, parts));
+    }
+    if !sums.is_empty() {
+        return None;
+    }
+    Some(result)
+}
+
+fn gap_rows_of(
+    parts: Vec<(String, GapParts)>,
+    key_prefix: &str,
+    agent_id: &str,
+    session_id: &str,
+    project: Option<&str>,
+    at: i64,
+) -> Vec<StoredUsageRow> {
+    parts
+        .into_iter()
+        .map(|(model, p)| StoredUsageRow {
+            key: format!("{key_prefix}:{model}"),
+            source: "log".to_string(),
+            agent_id: agent_id.to_string(),
+            session_id: Some(session_id.to_string()),
+            project: project.map(str::to_string),
+            model,
+            at,
+            input: p.input,
+            output: p.output,
+            reasoning: None,
+            cache_read: p.cache_read,
+            cache_write: p.cache_write,
+            cache_write_1h: p.cache_write_1h,
+            turn: 0,
+            cost: None,
+        })
+        .collect()
+}
+
+fn compute_session_gaps(
+    session_id: &str,
+    messages: &[StoredUsageRow],
+    turns: &[StoredUsageRow],
+    session_agent_id: &str,
+    session_project: Option<&str>,
+    totals: &[StoredRunningTotal],
+    shared: bool,
+) -> Vec<StoredUsageRow> {
+    let msg_agent = messages.first().map(|r| r.agent_id.as_str());
+    let mut gaps: Vec<StoredUsageRow> = Vec::new();
+
+    let mut turns_by_at: HashMap<i64, Vec<&StoredUsageRow>> = HashMap::new();
+    for row in turns {
+        turns_by_at.entry(row.at).or_default().push(row);
+    }
+    let mut sorted_turns: Vec<(i64, Vec<&StoredUsageRow>)> = turns_by_at.into_iter().collect();
+    sorted_turns.sort_by_key(|(at, _)| *at);
+
+    let mut from: Option<i64> = None;
+    for (at, rows) in sorted_turns {
+        let known: Vec<(String, GapParts)> = messages
+            .iter()
+            .filter(|r| from.is_none_or(|f| r.at > f) && r.at <= at)
+            .map(|r| {
+                (
+                    r.model.clone(),
+                    GapParts {
+                        input: r.input,
+                        output: r.output,
+                        cache_read: r.cache_read,
+                        cache_write: r.cache_write,
+                        cache_write_1h: r.cache_write_1h,
+                    },
+                )
+            })
+            .collect();
+        let wanted: Vec<(String, GapParts)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.model.clone(),
+                    GapParts {
+                        input: r.input,
+                        output: r.output,
+                        cache_read: r.cache_read,
+                        cache_write: r.cache_write,
+                        cache_write_1h: r.cache_write_1h,
+                    },
+                )
+            })
+            .collect();
+        let first = rows[0];
+        let diff = beyond_gaps(&wanted, &known);
+        gaps.extend(gap_rows_of(
+            diff,
+            &format!("{GAP_PREFIX}turn:{session_id}:{at}"),
+            msg_agent.unwrap_or(&first.agent_id),
+            session_id,
+            first.project.as_deref(),
+            at,
+        ));
+        from = Some(at);
+    }
+
+    let mut sorted_totals: Vec<&StoredRunningTotal> = totals.iter().collect();
+    sorted_totals.sort_by_key(|t| t.seq);
+    let mut previous: Option<&StoredRunningTotal> = None;
+    for total in sorted_totals {
+        let before = previous;
+        let used: Option<Vec<(String, GapParts)>> = match before {
+            Some(prev) => since_totals(&total.models, &prev.models),
+            None => Some(
+                total
+                    .models
+                    .iter()
+                    .map(|m| (m.model.clone(), m.parts()))
+                    .collect(),
+            ),
+        };
+        if before.is_some()
+            && used
+                .as_ref()
+                .is_some_and(|list| list.iter().all(|(_, p)| p.is_zero()))
+        {
+            continue;
+        }
+        previous = Some(total);
+        let Some(used) = used else {
+            continue;
+        };
+        if total.base || (before.is_none() && shared) {
+            continue;
+        }
+        let in_span = |at: i64| -> bool {
+            let after_start = match before {
+                Some(prev) => match prev.until {
+                    Some(u) => at >= u,
+                    None => false,
+                },
+                None => match total.start {
+                    Some(s) => at >= s,
+                    None => true,
+                },
+            };
+            let before_end = match total.until {
+                Some(u) => at < u,
+                None => true,
+            };
+            after_start && before_end
+        };
+        let known: Vec<(String, GapParts)> = messages
+            .iter()
+            .chain(gaps.iter())
+            .filter(|r| in_span(r.at))
+            .map(|r| {
+                (
+                    r.model.clone(),
+                    GapParts {
+                        input: r.input,
+                        output: r.output,
+                        cache_read: r.cache_read,
+                        cache_write: r.cache_write,
+                        cache_write_1h: r.cache_write_1h,
+                    },
+                )
+            })
+            .collect();
+        let diff = beyond_gaps(&used, &known);
+        gaps.extend(gap_rows_of(
+            diff,
+            &format!("{GAP_PREFIX}total:{session_id}:{}", total.seq),
+            session_agent_id,
+            session_id,
+            session_project,
+            total.at,
+        ));
+    }
+
+    gaps
+}
+
+fn same_usage(a: &StoredUsageRow, b: &StoredUsageRow) -> bool {
+    a.at == b.at
+        && a.agent_id == b.agent_id
+        && a.project == b.project
+        && a.input == b.input
+        && a.output == b.output
+        && a.cache_read == b.cache_read
+        && a.cache_write == b.cache_write
+        && a.cache_write_1h == b.cache_write_1h
+}
+
+fn checkpoint_mode(conn: &Connection, mode: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA wal_checkpoint({mode})"))?;
+    let mut rows = stmt.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let busy = row.get::<_, i64>(0).unwrap_or(1);
+    let log = row.get::<_, i64>(1).unwrap_or(0);
+    let checkpointed = row.get::<_, i64>(2).unwrap_or(0);
+    Ok(busy == 0 && checkpointed >= log)
+}
+
+fn with_busy_timeout<T, F>(conn: &Connection, ms: i64, run: F) -> rusqlite::Result<T>
+where
+    F: FnOnce() -> rusqlite::Result<T>,
+{
+    let before = pragma_i64(conn, "busy_timeout")?;
+    conn.execute_batch(&format!("PRAGMA busy_timeout = {ms}"))?;
+    let result = run();
+    let _ = conn.execute_batch(&format!("PRAGMA busy_timeout = {before}"));
+    result
 }
 
 fn fill_prices(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
@@ -708,6 +1208,18 @@ fn upgrade_to_v8(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(UPGRADE_8_SQL)
 }
 
+fn upgrade_to_v9(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(GAP_SCHEMA_SQL)?;
+    conn.execute_batch(
+        "DELETE FROM cursors WHERE agent_id = 'claude-code' OR agent_id LIKE 'claude-code~%';
+         INSERT OR IGNORE INTO unsettled (session_id, agent_id)
+           SELECT session_id, MIN(agent_id) FROM usage
+           WHERE source = 'kettu' AND session_id IS NOT NULL
+             AND (agent_id = 'claude-code' OR agent_id LIKE 'claude-code~%')
+           GROUP BY session_id;",
+    )
+}
+
 fn reclaim_conn(conn: &Connection, pages: i64) -> rusqlite::Result<NativeUsageReclaimResult> {
     let auto_vacuum = pragma_i64(conn, "auto_vacuum")?;
     let before = pragma_i64(conn, "freelist_count")?;
@@ -832,6 +1344,7 @@ pub struct NativeUsageRowInput {
     pub cache_write_hour: f64,
     pub turn: u32,
     pub cost: Option<f64>,
+    pub copied: Option<bool>,
 }
 
 #[napi(object, use_nullable = true)]
@@ -996,6 +1509,58 @@ pub struct NativeSummaryRequest {
     pub now_ms: f64,
 }
 
+#[napi(object, use_nullable = true)]
+#[derive(Debug, Clone)]
+pub struct NativeBucketQuery {
+    pub from: f64,
+    pub to: f64,
+    pub agent_id: Option<String>,
+    pub source: Option<String>,
+    pub projects: Option<Vec<String>>,
+    pub limit: f64,
+    pub now_ms: f64,
+}
+
+#[napi(object, object_from_js = false, use_nullable = true)]
+#[derive(Debug, Clone)]
+pub struct NativeBucketRow {
+    pub quarter: f64,
+    pub source: String,
+    pub agent_id: String,
+    pub model: String,
+    pub project: String,
+    pub requests: f64,
+    pub turns: f64,
+    pub input: f64,
+    pub output: f64,
+    pub reasoning: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub cache_write_hour: f64,
+    pub cost: Option<f64>,
+}
+
+#[napi(object, object_from_js = false, use_nullable = true)]
+#[derive(Debug, Clone)]
+pub struct NativeBucketPage {
+    pub rows: Vec<NativeBucketRow>,
+    pub next: Option<f64>,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone)]
+pub struct NativeSettleResult {
+    pub changed: u32,
+    pub more: bool,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone)]
+pub struct NativeHarnessCursor {
+    pub id: String,
+    pub agent_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // NativeUsageDb
 // ---------------------------------------------------------------------------
@@ -1156,6 +1721,9 @@ impl NativeUsageDb {
             if from <= 7 {
                 upgrade_to_v8(conn)?;
             }
+            if from <= 8 {
+                upgrade_to_v9(conn)?;
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             Ok(())
         })();
@@ -1270,11 +1838,307 @@ impl NativeUsageDb {
         std::mem::take(&mut self.pending_logs)
     }
 
+    fn insert_stored_row(
+        conn: &Connection,
+        known_models: &mut HashSet<String>,
+        row: &StoredUsageRow,
+    ) -> rusqlite::Result<()> {
+        Self::ensure_model_price(conn, known_models, &row.model)?;
+        let cost = sanitize_row_cost(row.cost);
+        let mut ins = conn.prepare_cached(
+            "INSERT INTO usage (key, source, agent_id, session_id, project, model, at, input, output, \
+               reasoning, cache_read, cache_write, cache_write_1h, turn, cost) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )?;
+        ins.execute(params![
+            &row.key,
+            &row.source,
+            &row.agent_id,
+            row.session_id.as_deref(),
+            row.project.as_deref(),
+            &row.model,
+            row.at,
+            row.input,
+            row.output,
+            row.reasoning,
+            row.cache_read,
+            row.cache_write,
+            row.cache_write_1h,
+            row.turn,
+            cost,
+        ])?;
+        apply_bucket(
+            conn,
+            &BucketDelta {
+                source: &row.source,
+                agent_id: &row.agent_id,
+                model: &row.model,
+                project: row.project.as_deref(),
+                at: row.at,
+                input: row.input,
+                output: row.output,
+                reasoning: row.reasoning,
+                cache_read: row.cache_read,
+                cache_write: row.cache_write,
+                cache_write_1h: row.cache_write_1h,
+                turn: row.turn,
+                cost,
+            },
+            1,
+        )
+    }
+
+    fn remove_stored_row(conn: &Connection, row: &StoredUsageRow) -> rusqlite::Result<()> {
+        let mut del = conn.prepare_cached("DELETE FROM usage WHERE key = ?")?;
+        del.execute(params![&row.key])?;
+        apply_bucket(
+            conn,
+            &BucketDelta {
+                source: &row.source,
+                agent_id: &row.agent_id,
+                model: &row.model,
+                project: row.project.as_deref(),
+                at: row.at,
+                input: row.input,
+                output: row.output,
+                reasoning: row.reasoning,
+                cache_read: row.cache_read,
+                cache_write: row.cache_write,
+                cache_write_1h: row.cache_write_1h,
+                turn: row.turn,
+                cost: row.cost,
+            },
+            -1,
+        )
+    }
+
+    fn unsettle_row(
+        conn: &Connection,
+        agent_id: &str,
+        session_id: Option<&str>,
+        key: &str,
+    ) -> rusqlite::Result<()> {
+        let Some(sid) = session_id else {
+            return Ok(());
+        };
+        if harness_of(agent_id) != "claude-code" || is_hidden_key(key) {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO unsettled (session_id, agent_id) VALUES (?, ?)",
+        )?;
+        stmt.execute(params![sid, agent_id])?;
+        Ok(())
+    }
+
+    fn place_copy(
+        conn: &Connection,
+        previous: &StoredUsageRow,
+        row: &NativeUsageRowInput,
+    ) -> rusqlite::Result<()> {
+        if row.source != "log" || harness_of(&row.agent_id) != "claude-code" {
+            return Ok(());
+        }
+        let (Some(row_sid), Some(prev_sid)) =
+            (row.session_id.as_deref(), previous.session_id.as_deref())
+        else {
+            return Ok(());
+        };
+        if row_sid == prev_sid {
+            return Ok(());
+        }
+        if row.copied == Some(true) {
+            let mut mov = conn.prepare_cached("UPDATE usage SET session_id = ? WHERE key = ?")?;
+            mov.execute(params![row_sid, &row.key])?;
+            let mut drop_kin =
+                conn.prepare_cached("DELETE FROM kin WHERE session_id = ? AND other = ?")?;
+            drop_kin.execute(params![row_sid, prev_sid])?;
+            Self::unsettle_row(conn, &previous.agent_id, Some(prev_sid), &previous.key)?;
+        } else {
+            let mut add_kin =
+                conn.prepare_cached("INSERT OR IGNORE INTO kin (session_id, other) VALUES (?, ?)")?;
+            add_kin.execute(params![row_sid, prev_sid])?;
+        }
+        Self::unsettle_row(conn, &row.agent_id, Some(row_sid), &row.key)
+    }
+
+    fn write_totals(conn: &Connection, read: &NativeSessionTotals) -> rusqlite::Result<()> {
+        if read.whole {
+            let mut drop_stmt = conn.prepare_cached("DELETE FROM totals WHERE session_id = ?")?;
+            drop_stmt.execute(params![&read.session_id])?;
+        } else if let Some(next_at) = read.next {
+            let mut close_stmt = conn.prepare_cached(
+                "UPDATE totals SET until = ? WHERE session_id = ? AND until IS NULL",
+            )?;
+            close_stmt.execute(params![next_at.trunc() as i64, &read.session_id])?;
+        }
+        let mut put_stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO totals \
+               (session_id, seq, agent_id, project, at, until, start, base, models) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )?;
+        for total in &read.totals {
+            let models: Vec<StoredModelTotal> = total
+                .models
+                .iter()
+                .map(|m| StoredModelTotal {
+                    model: m.model.clone(),
+                    input: m.input.trunc() as i64,
+                    output: m.output.trunc() as i64,
+                    cache_read: m.cache_read.trunc() as i64,
+                    cache_write: m.cache_write.trunc() as i64,
+                    cache_write_1h: m.cache_write_hour.trunc() as i64,
+                })
+                .collect();
+            let models_json = serde_json::to_string(&models).unwrap_or_else(|_| "[]".to_string());
+            put_stmt.execute(params![
+                &read.session_id,
+                total.seq.trunc() as i64,
+                &read.agent_id,
+                read.project.as_deref(),
+                total.at.trunc() as i64,
+                total.until.map(|v| v.trunc() as i64),
+                total.start.map(|v| v.trunc() as i64),
+                if total.base { 1i64 } else { 0i64 },
+                models_json,
+            ])?;
+        }
+        let mut unsettle_stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO unsettled (session_id, agent_id) VALUES (?, ?)",
+        )?;
+        unsettle_stmt.execute(params![&read.session_id, &read.agent_id])?;
+        Ok(())
+    }
+
+    fn settle_session(
+        conn: &Connection,
+        known_models: &mut HashSet<String>,
+        session_id: &str,
+        agent_id: &str,
+    ) -> rusqlite::Result<usize> {
+        let mut stored: HashMap<String, StoredUsageRow> = HashMap::new();
+        let mut messages: Vec<StoredUsageRow> = Vec::new();
+        {
+            let sql = format!(
+                "SELECT {SELECT_USAGE_COLS} FROM usage \
+                 WHERE source = 'log' AND key >= 'claude' AND key < 'claudf' AND session_id = ?"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params![session_id])?;
+            while let Some(r) = rows.next()? {
+                let row = StoredUsageRow::from_row(r);
+                if row.key.starts_with(GAP_PREFIX) {
+                    stored.insert(row.key.clone(), row);
+                } else {
+                    messages.push(row);
+                }
+            }
+        }
+        let mut kin_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare_cached("SELECT other FROM kin WHERE session_id = ?")?;
+            let mut rows = stmt.query(params![session_id])?;
+            while let Some(r) = rows.next()? {
+                kin_ids.push(read_str(r, 0));
+            }
+        }
+        if !kin_ids.is_empty() {
+            let sql = format!(
+                "SELECT {SELECT_USAGE_COLS} FROM usage \
+                 WHERE source = 'log' AND key >= 'claude' AND key < 'claudf' AND session_id = ?"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            for other in &kin_ids {
+                let mut rows = stmt.query(params![other])?;
+                while let Some(r) = rows.next()? {
+                    let row = StoredUsageRow::from_row(r);
+                    if !row.key.starts_with(GAP_PREFIX) {
+                        messages.push(row);
+                    }
+                }
+            }
+        }
+        let mut turns: Vec<StoredUsageRow> = Vec::new();
+        {
+            let sql = format!(
+                "SELECT {SELECT_USAGE_COLS} FROM usage WHERE source = 'kettu' AND session_id = ?"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params![session_id])?;
+            while let Some(r) = rows.next()? {
+                let row = StoredUsageRow::from_row(r);
+                if harness_of(&row.agent_id) == "claude-code" && !is_hidden_key(&row.key) {
+                    turns.push(row);
+                }
+            }
+        }
+        let mut session_agent = agent_id.to_string();
+        let mut session_project: Option<String> = None;
+        let mut totals: Vec<StoredRunningTotal> = Vec::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT seq, agent_id, project, at, until, start, base, models \
+                 FROM totals WHERE session_id = ?",
+            )?;
+            let mut rows = stmt.query(params![session_id])?;
+            let mut first = true;
+            while let Some(r) = rows.next()? {
+                if first {
+                    session_agent = read_str(r, 1);
+                    session_project = read_opt_str(r, 2);
+                    first = false;
+                }
+                let models_raw = read_str(r, 7);
+                let models: Vec<StoredModelTotal> =
+                    serde_json::from_str(&models_raw).unwrap_or_default();
+                totals.push(StoredRunningTotal {
+                    seq: r.get::<_, i64>(0).unwrap_or(0),
+                    at: r.get::<_, i64>(3).unwrap_or(0),
+                    until: r.get::<_, Option<i64>>(4).unwrap_or(None),
+                    start: r.get::<_, Option<i64>>(5).unwrap_or(None),
+                    base: r.get::<_, i64>(6).unwrap_or(0) == 1,
+                    models,
+                });
+            }
+        }
+
+        let gaps = compute_session_gaps(
+            session_id,
+            &messages,
+            &turns,
+            &session_agent,
+            session_project.as_deref(),
+            &totals,
+            !kin_ids.is_empty(),
+        );
+
+        let mut changed = 0usize;
+        for row in gaps {
+            let old = stored.remove(&row.key);
+            if let Some(ref prev) = old
+                && same_usage(prev, &row)
+            {
+                continue;
+            }
+            if let Some(prev) = old {
+                Self::remove_stored_row(conn, &prev)?;
+            }
+            Self::insert_stored_row(conn, known_models, &row)?;
+            changed += 1;
+        }
+        for (_, row) in stored {
+            Self::remove_stored_row(conn, &row)?;
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
     #[napi]
     pub fn write(
         &mut self,
         rows: Vec<NativeUsageRowInput>,
         cursor: Option<NativeFileCursorInput>,
+        totals: Option<NativeSessionTotals>,
         now_ms: f64,
     ) -> Result<u32> {
         let Some(conn) = self.conn.as_ref() else {
@@ -1283,6 +2147,9 @@ impl NativeUsageDb {
         let res = (|| -> rusqlite::Result<usize> {
             let mut changed = 0usize;
             let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if let Some(ref read) = totals {
+                Self::write_totals(conn, read)?;
+            }
             for row in &rows {
                 Self::ensure_model_price(conn, &mut self.known_models, &row.model)?;
                 let cost = sanitize_row_cost(row.cost);
@@ -1296,42 +2163,20 @@ impl NativeUsageDb {
                 let turn = i64::from(row.turn);
 
                 let existing: Option<StoredUsageRow> = {
-                    let mut stmt = conn.prepare_cached(
-                        "SELECT source, agent_id, model, project, at, input, output, \
-                           reasoning, cache_read, cache_write, cache_write_1h, turn, cost \
-                         FROM usage WHERE key = ?",
-                    )?;
+                    let sql = format!("SELECT {SELECT_USAGE_COLS} FROM usage WHERE key = ?");
+                    let mut stmt = conn.prepare_cached(&sql)?;
                     let mut q = stmt.query(params![&row.key])?;
-                    q.next()?.map(|r| StoredUsageRow {
-                        source: read_str(r, 0),
-                        agent_id: read_str(r, 1),
-                        model: read_str(r, 2),
-                        project: read_opt_str(r, 3),
-                        at: r.get::<_, i64>(4).unwrap_or(0),
-                        input: r.get::<_, i64>(5).unwrap_or(0),
-                        output: r.get::<_, i64>(6).unwrap_or(0),
-                        reasoning: r.get::<_, Option<i64>>(7).unwrap_or(None),
-                        cache_read: r.get::<_, i64>(8).unwrap_or(0),
-                        cache_write: r.get::<_, i64>(9).unwrap_or(0),
-                        cache_write_1h: r.get::<_, i64>(10).unwrap_or(0),
-                        turn: r.get::<_, i64>(11).unwrap_or(0),
-                        cost: read_opt_f64(r, 12),
-                    })
+                    q.next()?.map(StoredUsageRow::from_row)
                 };
 
                 let Some(previous) = existing else {
-                    let mut ins = conn.prepare_cached(
-                        "INSERT INTO usage (key, source, agent_id, session_id, project, model, at, input, output, \
-                           reasoning, cache_read, cache_write, cache_write_1h, turn, cost) \
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    )?;
-                    ins.execute(params![
-                        &row.key,
-                        &row.source,
-                        &row.agent_id,
-                        row.session_id.as_deref(),
-                        row.project.as_deref(),
-                        &row.model,
+                    let inserted = StoredUsageRow {
+                        key: row.key.clone(),
+                        source: row.source.clone(),
+                        agent_id: row.agent_id.clone(),
+                        session_id: row.session_id.clone(),
+                        project: row.project.clone(),
+                        model: row.model.clone(),
                         at,
                         input,
                         output,
@@ -1341,29 +2186,14 @@ impl NativeUsageDb {
                         cache_write_1h,
                         turn,
                         cost,
-                    ])?;
-                    apply_bucket(
-                        conn,
-                        &BucketDelta {
-                            source: &row.source,
-                            agent_id: &row.agent_id,
-                            model: &row.model,
-                            project: row.project.as_deref(),
-                            at,
-                            input,
-                            output,
-                            reasoning,
-                            cache_read,
-                            cache_write,
-                            cache_write_1h,
-                            turn,
-                            cost,
-                        },
-                        1,
-                    )?;
+                    };
+                    Self::insert_stored_row(conn, &mut self.known_models, &inserted)?;
+                    Self::unsettle_row(conn, &row.agent_id, row.session_id.as_deref(), &row.key)?;
                     changed += 1;
                     continue;
                 };
+
+                Self::place_copy(conn, &previous, row)?;
 
                 let next_agent_id = if previous.source == "log" && row.source == "log" {
                     row.agent_id.as_str()
@@ -1395,6 +2225,12 @@ impl NativeUsageDb {
                     continue;
                 }
 
+                Self::unsettle_row(conn, &row.agent_id, row.session_id.as_deref(), &row.key)?;
+                let next_session_id = if row.copied == Some(true) || row.source != "log" {
+                    row.session_id.as_deref()
+                } else {
+                    previous.session_id.as_deref().or(row.session_id.as_deref())
+                };
                 let mut upd = conn.prepare_cached(
                     "UPDATE usage SET agent_id = ?, session_id = ?, project = ?, model = ?, at = ?, \
                        input = ?, output = ?, reasoning = ?, cache_read = ?, cache_write = ?, \
@@ -1403,7 +2239,7 @@ impl NativeUsageDb {
                 )?;
                 upd.execute(params![
                     next_agent_id,
-                    row.session_id.as_deref(),
+                    next_session_id,
                     row.project.as_deref(),
                     &row.model,
                     at,
@@ -1564,6 +2400,118 @@ impl NativeUsageDb {
     }
 
     #[napi]
+    pub fn buckets(&mut self, query: NativeBucketQuery) -> Result<NativeBucketPage> {
+        let NativeBucketQuery {
+            from,
+            to,
+            agent_id,
+            source,
+            projects,
+            limit,
+            now_ms,
+        } = query;
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(NativeBucketPage {
+                rows: Vec::new(),
+                next: None,
+            });
+        };
+        let q_from = from.trunc() as i64;
+        let q_to = to.trunc() as i64;
+        let q_limit = limit.trunc() as i64;
+        let projects_json: Option<String> = projects
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok());
+
+        let res = (|| -> rusqlite::Result<NativeBucketPage> {
+            let sql = format!(
+                "SELECT b.quarter, b.source, b.agent_id, b.model, b.project, \
+                   SUM(b.cache_write_1h) AS cache_write_1h, {SUMS_SQL} \
+                 FROM buckets b {PRICE_JOIN_SQL} \
+                 WHERE b.quarter >= ? AND b.quarter < ? \
+                   AND (? IS NULL OR b.agent_id = ?) \
+                   AND (? IS NULL OR b.source = ?) \
+                   AND (? IS NULL OR b.project IN (SELECT value FROM json_each(?))) \
+                 GROUP BY b.quarter, b.source, b.agent_id, b.model, b.project \
+                 ORDER BY b.quarter, b.source, b.agent_id, b.model, b.project \
+                 LIMIT ?"
+            );
+            let read_page = |a: i64, b: i64, lim: i64| -> rusqlite::Result<Vec<NativeBucketRow>> {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut rows = stmt.query(params![
+                    a,
+                    b,
+                    agent_id.as_deref(),
+                    agent_id.as_deref(),
+                    source.as_deref(),
+                    source.as_deref(),
+                    projects_json.as_deref(),
+                    projects_json.as_deref(),
+                    lim,
+                ])?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let p = Parts::from_row(r, 6);
+                    out.push(NativeBucketRow {
+                        quarter: r.get::<_, i64>(0).unwrap_or(0) as f64,
+                        source: if read_str(r, 1) == "log" {
+                            "log".to_string()
+                        } else {
+                            "kettu".to_string()
+                        },
+                        agent_id: read_str(r, 2),
+                        model: read_str(r, 3),
+                        project: read_str(r, 4),
+                        requests: p.requests,
+                        turns: p.turns,
+                        input: p.input,
+                        output: p.output,
+                        reasoning: p.reasoning,
+                        cache_read: p.cache_read,
+                        cache_write: p.cache_write,
+                        cache_write_hour: read_f64(r, 5),
+                        cost: p.cost,
+                    });
+                }
+                Ok(out)
+            };
+
+            let rows = read_page(q_from, q_to, q_limit + 1)?;
+            if (rows.len() as i64) <= q_limit {
+                return Ok(NativeBucketPage { rows, next: None });
+            }
+            let cut = rows
+                .last()
+                .map(|r| r.quarter.trunc() as i64)
+                .unwrap_or(q_from);
+            let whole: Vec<NativeBucketRow> = rows
+                .into_iter()
+                .filter(|r| (r.quarter.trunc() as i64) < cut)
+                .collect();
+            if !whole.is_empty() {
+                return Ok(NativeBucketPage {
+                    rows: whole,
+                    next: Some(cut as f64),
+                });
+            }
+            let full_quarter = read_page(cut, cut + 1, -1)?;
+            let next = if cut + 1 < q_to {
+                Some((cut + 1) as f64)
+            } else {
+                None
+            };
+            Ok(NativeBucketPage {
+                rows: full_quarter,
+                next,
+            })
+        })();
+        match res {
+            Ok(val) => Ok(val),
+            Err(err) => Err(self.handle_err(err, now_ms)),
+        }
+    }
+
+    #[napi]
     pub fn summary(&mut self, request: NativeSummaryRequest) -> Result<NativeDbSummary> {
         let NativeSummaryRequest {
             day_starts,
@@ -1596,7 +2544,11 @@ impl NativeUsageDb {
             let filtered = filter
                 .as_ref()
                 .is_some_and(|f| f.model.is_some() || f.projects.is_some());
-            let model_param = filter.as_ref().and_then(|f| f.model.as_deref());
+            let model_flag: Option<i64> = filter.as_ref().and_then(|f| f.model.as_ref().map(|_| 1));
+            let models_json: Option<String> = filter
+                .as_ref()
+                .and_then(|f| f.model.as_deref())
+                .and_then(|m| serde_json::to_string(&stored_names(&self.known_models, m)).ok());
             let projects_flag: Option<i64> =
                 filter.as_ref().and_then(|f| f.projects.as_ref().map(|_| 1));
             let projects_json: Option<String> = filter
@@ -1625,8 +2577,8 @@ impl NativeUsageDb {
                     let mut rows = stmt.query(params![
                         q_from,
                         q_to,
-                        model_param,
-                        model_param,
+                        model_flag,
+                        models_json.as_deref(),
                         projects_flag,
                         projects_json.as_deref(),
                     ])?;
@@ -1707,6 +2659,7 @@ impl NativeUsageDb {
             let q_from = quarter_of(from);
             let q_to = quarter_of(to);
             let mut models: Vec<NativeModelUsage> = Vec::new();
+            let mut model_map: HashMap<(String, String), usize> = HashMap::new();
             {
                 let mut push_model = |row: &rusqlite::Row<'_>| {
                     let agent_id = read_str(row, 0);
@@ -1714,22 +2667,41 @@ impl NativeUsageDb {
                     if !counts(&agent_id, &source) {
                         return;
                     }
-                    let model = read_str(row, 2);
+                    let model = canonical_model(&read_str(row, 2));
                     let p = Parts::from_row(row, 3);
-                    models.push(NativeModelUsage {
-                        agent_id,
-                        model,
-                        input: p.input,
-                        output: p.output,
-                        reasoning: p.reasoning,
-                        cache_read: p.cache_read,
-                        cache_write: p.cache_write,
-                        requests: p.requests,
-                        turns: p.turns,
-                        cost: p.cost,
-                        unpriced_tokens: p.unpriced_tokens,
-                        cache_saved: p.cache_saved,
-                    });
+                    let key = (agent_id.clone(), model.clone());
+                    if let Some(&idx) = model_map.get(&key) {
+                        let existing = &mut models[idx];
+                        existing.input += p.input;
+                        existing.output += p.output;
+                        existing.reasoning += p.reasoning;
+                        existing.cache_read += p.cache_read;
+                        existing.cache_write += p.cache_write;
+                        existing.requests += p.requests;
+                        existing.turns += p.turns;
+                        existing.unpriced_tokens += p.unpriced_tokens;
+                        existing.cache_saved += p.cache_saved;
+                        if let Some(c) = p.cost {
+                            existing.cost = Some(existing.cost.unwrap_or(0.0) + c);
+                        }
+                    } else {
+                        let idx = models.len();
+                        model_map.insert(key, idx);
+                        models.push(NativeModelUsage {
+                            agent_id,
+                            model,
+                            input: p.input,
+                            output: p.output,
+                            reasoning: p.reasoning,
+                            cache_read: p.cache_read,
+                            cache_write: p.cache_write,
+                            requests: p.requests,
+                            turns: p.turns,
+                            cost: p.cost,
+                            unpriced_tokens: p.unpriced_tokens,
+                            cache_saved: p.cache_saved,
+                        });
+                    }
                 };
                 if filtered {
                     let sql = format!(
@@ -1741,8 +2713,8 @@ impl NativeUsageDb {
                     let mut rows = stmt.query(params![
                         q_from,
                         q_to,
-                        model_param,
-                        model_param,
+                        model_flag,
+                        models_json.as_deref(),
                         projects_flag,
                         projects_json.as_deref(),
                     ])?;
@@ -1825,8 +2797,8 @@ impl NativeUsageDb {
                     let mut rows = stmt.query(params![
                         q_from,
                         q_to,
-                        model_param,
-                        model_param,
+                        model_flag,
+                        models_json.as_deref(),
                         projects_flag,
                         projects_json.as_deref(),
                     ])?;
@@ -1908,7 +2880,7 @@ impl NativeUsageDb {
                     };
                     if filtered {
                         let sql = format!(
-                            "SELECT ((b.quarter + CAST(? AS INTEGER)) % {QUARTERS_A_DAY}) / 4 AS hour, \
+                            "SELECT {CLOCK_HOUR_SQL} AS hour, \
                                b.agent_id, b.source, {SUMS_SQL} \
                              FROM buckets b {PRICE_JOIN_SQL} {FILTER_WHERE_SQL} \
                              GROUP BY hour, b.agent_id, b.source"
@@ -1918,8 +2890,8 @@ impl NativeUsageDb {
                             offset_quarters,
                             a,
                             b,
-                            model_param,
-                            model_param,
+                            model_flag,
+                            models_json.as_deref(),
                             projects_flag,
                             projects_json.as_deref(),
                         ])?;
@@ -1928,7 +2900,7 @@ impl NativeUsageDb {
                         }
                     } else {
                         let sql = format!(
-                            "SELECT ((b.quarter + CAST(? AS INTEGER)) % {QUARTERS_A_DAY}) / 4 AS hour, \
+                            "SELECT {CLOCK_HOUR_SQL} AS hour, \
                                b.agent_id, b.source, {SUMS_SQL} \
                              FROM buckets b {PRICE_JOIN_SQL} \
                              WHERE b.quarter >= ? AND b.quarter < ? \
@@ -2196,6 +3168,254 @@ impl NativeUsageDb {
     }
 
     #[napi]
+    pub fn settle(&mut self, limit: u32, now_ms: f64) -> Result<NativeSettleResult> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(NativeSettleResult {
+                changed: 0,
+                more: false,
+            });
+        };
+        let limit = limit as usize;
+        let res = (|| -> rusqlite::Result<(usize, bool)> {
+            let mut changed = 0usize;
+            let mut done = 0usize;
+            let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let mut agents: Vec<String> = Vec::new();
+            {
+                let mut stmt = conn.prepare_cached("SELECT DISTINCT agent_id FROM unsettled")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    agents.push(read_str(r, 0));
+                }
+            }
+            for agent_id in agents {
+                if done >= limit {
+                    break;
+                }
+                let has_log: bool = {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT 1 FROM usage WHERE source = 'log' AND agent_id = ? \
+                           AND key NOT GLOB 'claude-gap:*' AND key NOT GLOB 'hidden-gap:*' LIMIT 1",
+                    )?;
+                    stmt.query(params![&agent_id])?.next()?.is_some()
+                };
+                if !has_log {
+                    continue;
+                }
+                let mut sessions: Vec<String> = Vec::new();
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT session_id FROM unsettled WHERE agent_id = ? LIMIT ?",
+                    )?;
+                    let mut rows = stmt.query(params![&agent_id, (limit - done) as i64])?;
+                    while let Some(r) = rows.next()? {
+                        sessions.push(read_str(r, 0));
+                    }
+                }
+                for session_id in sessions {
+                    changed +=
+                        Self::settle_session(conn, &mut self.known_models, &session_id, &agent_id)?;
+                    let mut settled_stmt =
+                        conn.prepare_cached("DELETE FROM unsettled WHERE session_id = ?")?;
+                    settled_stmt.execute(params![&session_id])?;
+                    done += 1;
+                }
+            }
+            transaction.commit()?;
+            Ok((changed, done >= limit))
+        })();
+        match res {
+            Ok((changed, more)) => Ok(NativeSettleResult {
+                changed: changed as u32,
+                more,
+            }),
+            Err(err) => {
+                self.known_models.clear();
+                Err(self.handle_err(err, now_ms))
+            }
+        }
+    }
+
+    #[napi]
+    pub fn settle_hidden(&mut self, agent_id: String, now_ms: f64) -> Result<u32> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(0);
+        };
+        let res = (|| -> rusqlite::Result<usize> {
+            let has_log: bool = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT 1 FROM usage WHERE source = 'log' AND agent_id = ? \
+                       AND key NOT GLOB 'claude-gap:*' AND key NOT GLOB 'hidden-gap:*' LIMIT 1",
+                )?;
+                stmt.query(params![&agent_id])?.next()?.is_some()
+            };
+            if !has_log {
+                return Ok(0);
+            }
+            let mut hidden: Vec<StoredUsageRow> = Vec::new();
+            {
+                let sql = format!(
+                    "SELECT {SELECT_USAGE_COLS} FROM usage WHERE source = 'kettu' AND agent_id = ?"
+                );
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut rows = stmt.query(params![&agent_id])?;
+                while let Some(r) = rows.next()? {
+                    let row = StoredUsageRow::from_row(r);
+                    if is_hidden_key(&row.key) {
+                        hidden.push(row);
+                    }
+                }
+            }
+            if hidden.is_empty() {
+                return Ok(0);
+            }
+            let mut logged: HashSet<String> = HashSet::new();
+            if !leaves_no_log(&agent_id) {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT DISTINCT session_id FROM usage WHERE source = 'log' AND agent_id = ? \
+                       AND key NOT GLOB 'hidden-gap:*' \
+                       AND session_id IN (SELECT session_id FROM usage WHERE source = 'kettu' AND agent_id = ?)",
+                )?;
+                let mut rows = stmt.query(params![&agent_id, &agent_id])?;
+                while let Some(r) = rows.next()? {
+                    if let Some(sid) = read_opt_str(r, 0) {
+                        logged.insert(sid);
+                    }
+                }
+            }
+            let mut changed = 0usize;
+            let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            for row in hidden {
+                let key = format!("{HIDDEN_PREFIX}{}", row.key);
+                let shown: Option<StoredUsageRow> = {
+                    let sql = format!("SELECT {SELECT_USAGE_COLS} FROM usage WHERE key = ?");
+                    let mut stmt = conn.prepare_cached(&sql)?;
+                    let mut q = stmt.query(params![&key])?;
+                    q.next()?.map(StoredUsageRow::from_row)
+                };
+                let in_log = row
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|sid| logged.contains(sid));
+                if in_log == shown.is_none() {
+                    continue;
+                }
+                if let Some(prev) = shown {
+                    Self::remove_stored_row(conn, &prev)?;
+                } else {
+                    let inserted = StoredUsageRow {
+                        key,
+                        source: "log".to_string(),
+                        turn: 0,
+                        ..row
+                    };
+                    Self::insert_stored_row(conn, &mut self.known_models, &inserted)?;
+                }
+                changed += 1;
+            }
+            transaction.commit()?;
+            Ok(changed)
+        })();
+        match res {
+            Ok(changed) => Ok(changed as u32),
+            Err(err) => {
+                self.known_models.clear();
+                Err(self.handle_err(err, now_ms))
+            }
+        }
+    }
+
+    #[napi]
+    pub fn cursors_of(&mut self, harness: String, now_ms: f64) -> Result<Vec<NativeHarnessCursor>> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let prefix = format!("{harness}~%");
+        let res = (|| -> rusqlite::Result<Vec<NativeHarnessCursor>> {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, agent_id FROM cursors WHERE agent_id = ? OR agent_id LIKE ?",
+            )?;
+            let mut rows = stmt.query(params![&harness, &prefix])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(NativeHarnessCursor {
+                    id: read_str(r, 0),
+                    agent_id: read_str(r, 1),
+                });
+            }
+            Ok(out)
+        })();
+        match res {
+            Ok(val) => Ok(val),
+            Err(err) => Err(self.handle_err(err, now_ms)),
+        }
+    }
+
+    #[napi]
+    pub fn release_logs(
+        &mut self,
+        agent_id: String,
+        files: Vec<String>,
+        keys: Vec<String>,
+        unread: Vec<String>,
+        now_ms: f64,
+    ) -> Result<u32> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(0);
+        };
+        let unread_set: HashSet<&str> = unread.iter().map(String::as_str).collect();
+        let res = (|| -> rusqlite::Result<usize> {
+            let mut removed = 0usize;
+            let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let sel_sql = format!("SELECT {SELECT_USAGE_COLS} FROM usage WHERE key = ?");
+            for key in &keys {
+                let stored: Option<StoredUsageRow> = {
+                    let mut stmt = conn.prepare_cached(&sel_sql)?;
+                    let mut q = stmt.query(params![key])?;
+                    q.next()?.map(StoredUsageRow::from_row)
+                };
+                let Some(row) = stored else {
+                    continue;
+                };
+                if row.source != "log" || row.agent_id != agent_id {
+                    continue;
+                }
+                Self::remove_stored_row(conn, &row)?;
+                removed += 1;
+            }
+            if removed > 0 {
+                let prefix = format!("{agent_id}~%");
+                let mut cursor_ids: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, agent_id FROM cursors WHERE agent_id = ? OR agent_id LIKE ?",
+                    )?;
+                    let mut rows = stmt.query(params![&agent_id, &prefix])?;
+                    while let Some(r) = rows.next()? {
+                        cursor_ids.push((read_str(r, 0), read_str(r, 1)));
+                    }
+                }
+                let mut del_cursor = conn.prepare_cached("DELETE FROM cursors WHERE id = ?")?;
+                for (cid, c_agent) in cursor_ids {
+                    if c_agent == agent_id && !unread_set.contains(cid.as_str()) {
+                        del_cursor.execute(params![&cid])?;
+                    }
+                }
+            }
+            let mut del_cursor = conn.prepare_cached("DELETE FROM cursors WHERE id = ?")?;
+            for file in &files {
+                del_cursor.execute(params![file])?;
+            }
+            transaction.commit()?;
+            Ok(removed)
+        })();
+        match res {
+            Ok(removed) => Ok(removed as u32),
+            Err(err) => Err(self.handle_err(err, now_ms)),
+        }
+    }
+
+    #[napi]
     pub fn remove_logs(
         &mut self,
         agent_id: String,
@@ -2219,6 +3439,15 @@ impl NativeUsageDb {
             )?;
             deleted +=
                 conn.execute("DELETE FROM cursors WHERE agent_id = ?", params![&agent_id])?;
+            conn.execute("DELETE FROM totals WHERE agent_id = ?", params![&agent_id])?;
+            if harness_of(&agent_id) == "claude-code" {
+                conn.execute(
+                    "INSERT OR IGNORE INTO unsettled (session_id, agent_id) \
+                     SELECT DISTINCT session_id, agent_id FROM usage \
+                     WHERE source = 'kettu' AND agent_id = ? AND session_id IS NOT NULL",
+                    params![&agent_id],
+                )?;
+            }
             if include && !agent_id.contains('~') {
                 let prefix = format!("{agent_id}~%");
                 deleted += conn.execute(
@@ -2233,6 +3462,15 @@ impl NativeUsageDb {
                     "DELETE FROM cursors WHERE agent_id LIKE ?",
                     params![&prefix],
                 )?;
+                conn.execute("DELETE FROM totals WHERE agent_id LIKE ?", params![&prefix])?;
+                if agent_id == "claude-code" {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO unsettled (session_id, agent_id) \
+                         SELECT DISTINCT session_id, agent_id FROM usage \
+                         WHERE source = 'kettu' AND agent_id LIKE ? AND session_id IS NOT NULL",
+                        params![&prefix],
+                    )?;
+                }
             }
             transaction.commit()?;
             if deleted > 0 {
@@ -2254,6 +3492,26 @@ impl NativeUsageDb {
         let res = (|| -> rusqlite::Result<()> {
             let mut deleted = 0usize;
             let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO unsettled (session_id, agent_id) \
+                 SELECT DISTINCT session_id, agent_id FROM usage \
+                 WHERE source = 'log' AND key >= 'claude' AND key < 'claudf' \
+                   AND key GLOB 'claude-gap:*'",
+                [],
+            )?;
+            let mut hidden_rows: Vec<StoredUsageRow> = Vec::new();
+            {
+                let sql =
+                    format!("SELECT {SELECT_USAGE_COLS} FROM usage WHERE key GLOB 'hidden-gap:*'");
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    hidden_rows.push(StoredUsageRow::from_row(r));
+                }
+            }
+            for row in hidden_rows {
+                Self::remove_stored_row(conn, &row)?;
+            }
             deleted += conn.execute("DELETE FROM usage WHERE source = 'kettu'", [])?;
             deleted += conn.execute("DELETE FROM buckets WHERE source = 'kettu'", [])?;
             transaction.commit()?;
@@ -2266,6 +3524,27 @@ impl NativeUsageDb {
             Ok(()) => Ok(()),
             Err(err) => Err(self.handle_err(err, now_ms)),
         }
+    }
+
+    #[napi]
+    pub fn fold_wal(&mut self, min_bytes: Option<f64>, now_ms: f64) -> Result<bool> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(true);
+        };
+        let threshold = min_bytes
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.trunc() as u64)
+            .unwrap_or(WAL_FOLD_BYTES);
+        let wal_size = fs::metadata(format!("{}-wal", self.file))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if wal_size <= threshold {
+            return Ok(true);
+        }
+        with_busy_timeout(conn, 0, || {
+            Ok(checkpoint_mode(conn, "PASSIVE")? && checkpoint_mode(conn, "TRUNCATE")?)
+        })
+        .map_err(|err| self.handle_err(err, now_ms))
     }
 
     #[napi]
@@ -2320,7 +3599,9 @@ impl NativeUsageDb {
         if checkpoint.unwrap_or(true) {
             for result in [
                 reclaim_conn(&conn, INCREMENTAL_VACUUM_PAGES).map(|_| ()),
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)"),
+                with_busy_timeout(&conn, WAL_CLOSE_WAIT_MS, || {
+                    checkpoint_mode(&conn, "TRUNCATE").map(|_| ())
+                }),
             ] {
                 if let Err(err) = result {
                     self.pending_logs.push(NativeDbLogEntry {
@@ -2409,6 +3690,7 @@ mod tests {
                         cache_write_hour: 0.0,
                         turn: 0,
                         cost: None,
+                        copied: None,
                     },
                     NativeUsageRowInput {
                         key: "k:2".to_string(),
@@ -2426,8 +3708,10 @@ mod tests {
                         cache_write_hour: 0.0,
                         turn: 0,
                         cost: Some(0.05),
+                        copied: None,
                     },
                 ],
+                None,
                 None,
                 at,
             )

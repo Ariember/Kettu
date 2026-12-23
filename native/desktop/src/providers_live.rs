@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 pub(crate) use bridge::{
-    BridgeInstallConfirm, BridgePhase, BridgeSnapshot, BridgeState, progress_percent,
-    safe_bridge_reason,
+    BridgePhase, BridgeSnapshot, BridgeState, progress_percent, safe_bridge_reason,
 };
 pub(crate) use draft::{
     CreateProviderMutation, DraftError, EndpointKeyPolicy, ModelDraftInput, ModelInput,
@@ -124,6 +123,25 @@ pub(crate) struct ProtocolStatus {
     pub(crate) latency_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NewModelsPolicy {
+    Series,
+    #[default]
+    All,
+    None,
+}
+
+impl NewModelsPolicy {
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Series => t.setting("providers.newModels.series"),
+            Self::All => t.tr("All", "全部"),
+            Self::None => t.tr("None", "不自动启用"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ModelSource {
@@ -162,6 +180,10 @@ pub(crate) struct ProviderBalance {
     pub(crate) unlimited: bool,
     #[serde(default)]
     pub(crate) scope: Option<String>,
+    #[serde(default)]
+    pub(crate) fetched_at: Option<u64>,
+    #[serde(default)]
+    pub(crate) stale: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -172,6 +194,18 @@ pub(crate) struct ProviderItem {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) kind: ProviderKind,
+    #[serde(default)]
+    pub(crate) preset_id: Option<String>,
+    #[serde(default)]
+    pub(crate) route_id: Option<String>,
+    #[serde(default)]
+    pub(crate) follow_preset_updates: bool,
+    #[serde(default)]
+    pub(crate) new_models: NewModelsPolicy,
+    #[serde(default)]
+    pub(crate) disabled: bool,
+    #[serde(default)]
+    pub(crate) turned_on: bool,
     #[serde(default)]
     pub(crate) read_only: bool,
     pub(crate) is_local: bool,
@@ -184,9 +218,15 @@ pub(crate) struct ProviderItem {
     pub(crate) auth_kind: AuthKind,
     pub(crate) key_configured: bool,
     #[serde(default)]
+    pub(crate) key_unconfirmed: bool,
+    #[serde(default)]
     pub(crate) has_custom_headers: bool,
     #[serde(default)]
     pub(crate) has_balance_spec: bool,
+    #[serde(default)]
+    pub(crate) has_quota_spec: bool,
+    #[serde(default)]
+    pub(crate) balance_error: bool,
     pub(crate) status: ConnectionState,
     #[serde(default)]
     pub(crate) error_kind: Option<ErrorKind>,
@@ -198,6 +238,10 @@ pub(crate) struct ProviderItem {
     pub(crate) balance: Option<ProviderBalance>,
     pub(crate) enabled_model_count: usize,
     pub(crate) total_model_count: usize,
+    #[serde(default)]
+    pub(crate) new_model_count: usize,
+    #[serde(default)]
+    pub(crate) missing_model_count: usize,
     #[serde(default)]
     pub(crate) models: Vec<ProviderModel>,
 }
@@ -248,6 +292,8 @@ pub(crate) struct AgentBinding {
     pub(crate) fast_model: Option<String>,
     #[serde(default)]
     pub(crate) subagent_model: Option<String>,
+    #[serde(default)]
+    pub(crate) context_window: Option<u64>,
     pub(crate) convert: bool,
     pub(crate) terminal_enabled: bool,
     pub(crate) route: ProviderRoute,
@@ -281,6 +327,8 @@ pub(crate) struct AgentProviders {
     #[serde(default)]
     pub(crate) supported_protocols: Vec<Protocol>,
     #[serde(default)]
+    pub(crate) supports_terminal_config: bool,
+    #[serde(default)]
     pub(crate) official_disabled: bool,
     #[serde(default)]
     pub(crate) default_selection: Option<DefaultSelection>,
@@ -294,6 +342,8 @@ pub(crate) struct AgentProviders {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiscoveredProvider {
     pub(crate) opaque_id: String,
+    #[serde(default)]
+    pub(crate) agent_id: String,
     pub(crate) agent_name: String,
     pub(crate) source_file_name: String,
     pub(crate) protocol: Protocol,
@@ -306,6 +356,10 @@ pub(crate) struct DiscoveredProvider {
     pub(crate) model: Option<String>,
     #[serde(default)]
     pub(crate) matched_provider_id: Option<String>,
+    #[serde(default)]
+    pub(crate) matched_provider_name: Option<String>,
+    #[serde(default)]
+    pub(crate) agent_scoped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -485,7 +539,51 @@ pub(crate) enum ModelFilter {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateBindingMutation {
+    pub(crate) agent_id: String,
+    pub(crate) provider_id: String,
+    pub(crate) fast_model: Option<Option<String>>,
+    pub(crate) subagent_model: Option<Option<String>>,
+    pub(crate) context_window: Option<Option<u64>>,
+    pub(crate) convert: Option<bool>,
+    pub(crate) terminal_enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Mutation {
+    GetProvider {
+        provider_id: String,
+    },
+    RefreshBalance {
+        provider_id: String,
+    },
+    RefreshBalances {
+        provider_ids: Option<Vec<String>>,
+    },
+    ConfirmKey {
+        provider_id: String,
+        expected_hosts: BTreeMap<Protocol, String>,
+    },
+    ToggleProviderDisabled {
+        provider_id: String,
+        disabled: bool,
+    },
+    DismissTurnedOn {
+        provider_id: String,
+    },
+    SetFollowPreset {
+        provider_id: String,
+        follow: bool,
+    },
+    SetNewModels {
+        provider_id: String,
+        policy: NewModelsPolicy,
+    },
+    SelectPresetRoute {
+        provider_id: String,
+        route_id: String,
+        catalog_sequence: u64,
+    },
     Bind {
         agent_id: String,
         provider_id: String,
@@ -511,8 +609,12 @@ pub(crate) enum Mutation {
         provider_id: String,
         convert: bool,
     },
+    UpdateBinding(Box<UpdateBindingMutation>),
     ImportDiscovered {
         opaque_id: String,
+        name: Option<String>,
+        bind_agent: bool,
+        agent_scoped: bool,
     },
     ProbeProvider {
         provider_id: String,
@@ -534,6 +636,12 @@ pub(crate) enum Mutation {
         model_id: String,
         enabled: bool,
     },
+    BatchSetModels {
+        provider_id: String,
+        model_ids: Vec<String>,
+        enabled: bool,
+        replace_with_id: Option<String>,
+    },
     UpsertModel(Box<UpsertModelMutation>),
     RemoveModel {
         provider_id: String,
@@ -545,6 +653,13 @@ pub(crate) enum Mutation {
 }
 
 impl Mutation {
+    /// Only destructive provider removal stages a separate confirmation card;
+    /// discovered import and unconfirmed key confirmation are confirmed inside their
+    /// dedicated review UI, and all other actions apply directly as in upstream.
+    pub(crate) fn requires_confirmation(&self) -> bool {
+        matches!(self, Self::RemoveProvider { .. })
+    }
+
     pub(crate) fn needs_secret_input(&self) -> bool {
         match self {
             Self::CreateProvider(c) => c.has_api_key,
@@ -561,6 +676,7 @@ impl Mutation {
                 | Self::UpdateProvider(_)
                 | Self::SetKey { .. }
                 | Self::UpsertModel(_)
+                | Self::ImportDiscovered { .. }
         )
     }
 
@@ -579,6 +695,77 @@ impl Mutation {
 
     fn build_payload(&self, api_key: Option<&str>) -> Value {
         match self {
+            Self::GetProvider { provider_id } => json!({
+                "action": "getProvider",
+                "providerId": provider_id,
+            }),
+            Self::RefreshBalance { provider_id } => json!({
+                "action": "refreshBalance",
+                "providerId": provider_id,
+            }),
+            Self::RefreshBalances { provider_ids } => match provider_ids {
+                Some(ids) => json!({
+                    "action": "refreshBalances",
+                    "providerIds": ids,
+                }),
+                None => json!({
+                    "action": "refreshBalances",
+                }),
+            },
+            Self::ConfirmKey {
+                provider_id,
+                expected_hosts,
+            } => {
+                let mut hosts = Map::new();
+                for (proto, host) in expected_hosts {
+                    hosts.insert(proto.wire_key().to_owned(), Value::String(host.clone()));
+                }
+                json!({
+                    "action": "confirmKey",
+                    "providerId": provider_id,
+                    "expectedHosts": Value::Object(hosts),
+                    "confirmed": true,
+                })
+            }
+            Self::ToggleProviderDisabled {
+                provider_id,
+                disabled,
+            } => json!({
+                "action": "updateProvider",
+                "providerId": provider_id,
+                "disabled": disabled,
+            }),
+            Self::DismissTurnedOn { provider_id } => json!({
+                "action": "updateProvider",
+                "providerId": provider_id,
+                "turnedOn": false,
+            }),
+            Self::SetFollowPreset {
+                provider_id,
+                follow,
+            } => json!({
+                "action": "updateProvider",
+                "providerId": provider_id,
+                "followPresetUpdates": follow,
+            }),
+            Self::SetNewModels {
+                provider_id,
+                policy,
+            } => json!({
+                "action": "updateProvider",
+                "providerId": provider_id,
+                "newModels": policy,
+            }),
+            Self::SelectPresetRoute {
+                provider_id,
+                route_id,
+                catalog_sequence,
+            } => json!({
+                "action": "updateProvider",
+                "providerId": provider_id,
+                "routeId": route_id,
+                "catalogSequence": catalog_sequence,
+            }),
             Self::Bind {
                 agent_id,
                 provider_id,
@@ -586,7 +773,6 @@ impl Mutation {
                 "action": "bind",
                 "agentId": agent_id,
                 "providerId": provider_id,
-                "confirmed": true,
             }),
             Self::Unbind {
                 agent_id,
@@ -595,19 +781,16 @@ impl Mutation {
                 "action": "unbind",
                 "agentId": agent_id,
                 "providerId": provider_id,
-                "confirmed": true,
             }),
             Self::SetOfficialDisabled { agent_id, disabled } => json!({
                 "action": "setOfficialDisabled",
                 "agentId": agent_id,
                 "disabled": disabled,
-                "confirmed": true,
             }),
             Self::SetDefaultOfficial { agent_id } => json!({
                 "action": "setDefault",
                 "agentId": agent_id,
                 "target": { "kind": "official" },
-                "confirmed": true,
             }),
             Self::SetDefaultProvider {
                 agent_id,
@@ -622,7 +805,6 @@ impl Mutation {
                     "action": "setDefault",
                     "agentId": agent_id,
                     "target": target,
-                    "confirmed": true,
                 })
             }
             Self::SetConvert {
@@ -634,22 +816,70 @@ impl Mutation {
                 "agentId": agent_id,
                 "providerId": provider_id,
                 "convert": convert,
-                "confirmed": true,
             }),
-            Self::ImportDiscovered { opaque_id } => json!({
-                "action": "importDiscovered",
-                "opaqueId": opaque_id,
-                "confirmed": true,
-            }),
+            Self::UpdateBinding(u) => {
+                let mut map = Map::new();
+                map.insert("action".to_owned(), json!("updateBinding"));
+                map.insert("agentId".to_owned(), json!(u.agent_id));
+                map.insert("providerId".to_owned(), json!(u.provider_id));
+                if let Some(fast) = &u.fast_model {
+                    map.insert(
+                        "fastModel".to_owned(),
+                        fast.as_ref()
+                            .map_or(Value::Null, |v| Value::String(v.clone())),
+                    );
+                }
+                if let Some(sub) = &u.subagent_model {
+                    map.insert(
+                        "subagentModel".to_owned(),
+                        sub.as_ref()
+                            .map_or(Value::Null, |v| Value::String(v.clone())),
+                    );
+                }
+                if let Some(ctx) = u.context_window {
+                    map.insert(
+                        "contextWindow".to_owned(),
+                        ctx.map_or(Value::Null, |v| json!(v)),
+                    );
+                }
+                if let Some(conv) = u.convert {
+                    map.insert("convert".to_owned(), Value::Bool(conv));
+                }
+                if let Some(term) = u.terminal_enabled {
+                    map.insert("terminalEnabled".to_owned(), Value::Bool(term));
+                }
+                Value::Object(map)
+            }
+            Self::ImportDiscovered {
+                opaque_id,
+                name,
+                bind_agent,
+                agent_scoped,
+            } => {
+                let mut map = Map::new();
+                map.insert(
+                    "action".to_owned(),
+                    json!(if *agent_scoped {
+                        "importAgentDiscovered"
+                    } else {
+                        "importDiscovered"
+                    }),
+                );
+                map.insert("opaqueId".to_owned(), json!(opaque_id));
+                if let Some(custom_name) = name {
+                    map.insert("name".to_owned(), json!(custom_name));
+                }
+                map.insert("bindAgent".to_owned(), Value::Bool(*bind_agent));
+                map.insert("confirmed".to_owned(), Value::Bool(true));
+                Value::Object(map)
+            }
             Self::ProbeProvider { provider_id } => json!({
                 "action": "probeProvider",
                 "providerId": provider_id,
-                "confirmed": true,
             }),
             Self::SyncModels { provider_id } => json!({
                 "action": "syncModels",
                 "providerId": provider_id,
-                "confirmed": true,
             }),
             Self::ApplyModelSync(apply) => json!({
                 "action": "applyModelSync",
@@ -657,7 +887,6 @@ impl Mutation {
                 "syncToken": apply.sync_token,
                 "addIds": apply.add_ids,
                 "removeIds": apply.remove_ids,
-                "confirmed": true,
             }),
             Self::CreateProvider(create) => {
                 let mut map = Map::new();
@@ -683,7 +912,6 @@ impl Mutation {
                 {
                     map.insert("apiKey".to_owned(), Value::String(secret.to_owned()));
                 }
-                map.insert("confirmed".to_owned(), Value::Bool(true));
                 Value::Object(map)
             }
             Self::UpdateProvider(update) => {
@@ -699,8 +927,10 @@ impl Mutation {
                 if let Some(auth_kind) = update.auth_kind {
                     map.insert("authKind".to_owned(), json!(auth_kind));
                 }
-                if let Some(policy) = update.endpoint_key_policy {
-                    map.insert("endpointKeyPolicy".to_owned(), json!(policy.as_wire()));
+                if let Some(policy) = update.endpoint_key_policy
+                    && let Some(wire) = policy.as_wire()
+                {
+                    map.insert("endpointKeyPolicy".to_owned(), json!(wire));
                     if policy == EndpointKeyPolicy::Replace
                         && let Some(secret) = api_key
                     {
@@ -710,7 +940,6 @@ impl Mutation {
                 if update.clear_address_bound_config {
                     map.insert("clearAddressBoundConfig".to_owned(), Value::Bool(true));
                 }
-                map.insert("confirmed".to_owned(), Value::Bool(true));
                 Value::Object(map)
             }
             Self::SetKey { provider_id } => {
@@ -720,13 +949,11 @@ impl Mutation {
                 if let Some(secret) = api_key {
                     map.insert("apiKey".to_owned(), Value::String(secret.to_owned()));
                 }
-                map.insert("confirmed".to_owned(), Value::Bool(true));
                 Value::Object(map)
             }
             Self::ClearKey { provider_id } => json!({
                 "action": "clearKey",
                 "providerId": provider_id,
-                "confirmed": true,
             }),
             Self::ToggleModel {
                 provider_id,
@@ -737,13 +964,27 @@ impl Mutation {
                 "providerId": provider_id,
                 "modelId": model_id,
                 "enabled": enabled,
-                "confirmed": true,
             }),
+            Self::BatchSetModels {
+                provider_id,
+                model_ids,
+                enabled,
+                replace_with_id,
+            } => {
+                let mut map = Map::new();
+                map.insert("action".to_owned(), json!("batchSetModels"));
+                map.insert("providerId".to_owned(), json!(provider_id));
+                map.insert("modelIds".to_owned(), json!(model_ids));
+                map.insert("enabled".to_owned(), Value::Bool(*enabled));
+                if let Some(rep) = replace_with_id {
+                    map.insert("replaceWithId".to_owned(), json!(rep));
+                }
+                Value::Object(map)
+            }
             Self::UpsertModel(upsert) => json!({
                 "action": "upsertModel",
                 "providerId": upsert.provider_id,
                 "model": upsert.model.to_wire(),
-                "confirmed": true,
             }),
             Self::RemoveModel {
                 provider_id,
@@ -752,7 +993,6 @@ impl Mutation {
                 "action": "removeModel",
                 "providerId": provider_id,
                 "modelId": model_id,
-                "confirmed": true,
             }),
             Self::RemoveProvider { provider_id } => json!({
                 "action": "removeProvider",
@@ -770,7 +1010,17 @@ impl Mutation {
             | Self::SetDefaultOfficial { agent_id }
             | Self::SetDefaultProvider { agent_id, .. }
             | Self::SetConvert { agent_id, .. } => Some(agent_id),
-            Self::ImportDiscovered { .. }
+            Self::UpdateBinding(u) => Some(&u.agent_id),
+            Self::GetProvider { .. }
+            | Self::RefreshBalance { .. }
+            | Self::RefreshBalances { .. }
+            | Self::ConfirmKey { .. }
+            | Self::ToggleProviderDisabled { .. }
+            | Self::DismissTurnedOn { .. }
+            | Self::SetFollowPreset { .. }
+            | Self::SetNewModels { .. }
+            | Self::SelectPresetRoute { .. }
+            | Self::ImportDiscovered { .. }
             | Self::ProbeProvider { .. }
             | Self::SyncModels { .. }
             | Self::ApplyModelSync(_)
@@ -779,6 +1029,7 @@ impl Mutation {
             | Self::SetKey { .. }
             | Self::ClearKey { .. }
             | Self::ToggleModel { .. }
+            | Self::BatchSetModels { .. }
             | Self::UpsertModel(_)
             | Self::RemoveModel { .. }
             | Self::RemoveProvider { .. } => None,
@@ -787,7 +1038,15 @@ impl Mutation {
 
     pub(crate) fn provider_id(&self) -> Option<&str> {
         match self {
-            Self::Bind { provider_id, .. }
+            Self::GetProvider { provider_id }
+            | Self::RefreshBalance { provider_id }
+            | Self::ConfirmKey { provider_id, .. }
+            | Self::ToggleProviderDisabled { provider_id, .. }
+            | Self::DismissTurnedOn { provider_id }
+            | Self::SetFollowPreset { provider_id, .. }
+            | Self::SetNewModels { provider_id, .. }
+            | Self::SelectPresetRoute { provider_id, .. }
+            | Self::Bind { provider_id, .. }
             | Self::Unbind { provider_id, .. }
             | Self::SetDefaultProvider { provider_id, .. }
             | Self::SetConvert { provider_id, .. }
@@ -796,12 +1055,15 @@ impl Mutation {
             | Self::SetKey { provider_id }
             | Self::ClearKey { provider_id }
             | Self::ToggleModel { provider_id, .. }
+            | Self::BatchSetModels { provider_id, .. }
             | Self::RemoveModel { provider_id, .. }
             | Self::RemoveProvider { provider_id } => Some(provider_id),
+            Self::UpdateBinding(u) => Some(&u.provider_id),
             Self::ApplyModelSync(apply) => Some(&apply.provider_id),
             Self::UpdateProvider(update) => Some(&update.provider_id),
             Self::UpsertModel(upsert) => Some(&upsert.provider_id),
-            Self::SetOfficialDisabled { .. }
+            Self::RefreshBalances { .. }
+            | Self::SetOfficialDisabled { .. }
             | Self::SetDefaultOfficial { .. }
             | Self::ImportDiscovered { .. }
             | Self::CreateProvider(_) => None,
@@ -810,30 +1072,41 @@ impl Mutation {
 
     fn still_valid_for(&self, snapshot: &Snapshot) -> bool {
         match self {
-            Self::CreateProvider(_) => true,
-            Self::UpdateProvider(update) => {
-                let Some(provider) = snapshot
-                    .providers
-                    .iter()
-                    .find(|p| p.id == update.provider_id)
-                else {
-                    return false;
-                };
-                if provider.is_read_only() {
-                    return false;
-                }
-                if update.endpoints.is_some() {
-                    if provider.key_configured && update.endpoint_key_policy.is_none() {
-                        return false;
-                    }
-                    if (provider.has_custom_headers || provider.has_balance_spec)
-                        && !update.clear_address_bound_config
-                    {
-                        return false;
-                    }
-                }
-                true
+            Self::GetProvider { provider_id } => {
+                snapshot.providers.iter().any(|p| p.id == *provider_id)
             }
+            Self::RefreshBalance { provider_id } => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == *provider_id && !p.is_local),
+            Self::RefreshBalances { .. } => true,
+            Self::ConfirmKey {
+                provider_id,
+                expected_hosts,
+            } => {
+                !expected_hosts.is_empty()
+                    && snapshot.providers.iter().any(|p| {
+                        p.id == *provider_id
+                            && !p.is_read_only()
+                            && p.key_unconfirmed
+                            && p.protocol_hosts == *expected_hosts
+                    })
+            }
+            Self::ToggleProviderDisabled { provider_id, .. }
+            | Self::DismissTurnedOn { provider_id }
+            | Self::SetNewModels { provider_id, .. } => {
+                snapshot.providers.iter().any(|p| p.id == *provider_id)
+            }
+            Self::SetFollowPreset { provider_id, .. }
+            | Self::SelectPresetRoute { provider_id, .. } => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == *provider_id && !p.is_read_only() && p.preset_id.is_some()),
+            Self::CreateProvider(_) => true,
+            Self::UpdateProvider(update) => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == update.provider_id && !p.is_read_only()),
             Self::SetKey { provider_id } => snapshot
                 .providers
                 .iter()
@@ -845,51 +1118,54 @@ impl Mutation {
             Self::ToggleModel {
                 provider_id,
                 model_id,
-                enabled,
-            } => snapshot.providers.iter().any(|p| {
-                p.id == *provider_id
-                    && !p.is_read_only()
-                    && p.models.iter().any(|m| m.id == *model_id)
-                    && (*enabled
-                        || snapshot
-                            .model_protected_by(provider_id, model_id)
-                            .is_empty())
-            }),
+                ..
+            } => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == *provider_id && p.models.iter().any(|m| m.id == *model_id)),
+            Self::BatchSetModels {
+                provider_id,
+                model_ids,
+                replace_with_id,
+                ..
+            } => {
+                !model_ids.is_empty()
+                    && snapshot.providers.iter().any(|p| {
+                        p.id == *provider_id
+                            && model_ids
+                                .iter()
+                                .all(|id| p.models.iter().any(|m| m.id == *id))
+                            && replace_with_id
+                                .as_deref()
+                                .is_none_or(|rep| p.models.iter().any(|m| m.id == rep))
+                    })
+            }
             Self::UpsertModel(upsert) => snapshot.providers.iter().any(|p| {
                 p.id == upsert.provider_id
-                    && !p.is_read_only()
                     && upsert
                         .model
                         .protocols
                         .iter()
                         .all(|proto| p.protocols.contains(proto))
-                    && (upsert.model.enabled
-                        || snapshot
-                            .model_protected_by(&upsert.provider_id, &upsert.model.id)
-                            .is_empty())
             }),
             Self::RemoveModel {
                 provider_id,
                 model_id,
-            } => snapshot.providers.iter().any(|p| {
-                p.id == *provider_id
-                    && !p.is_read_only()
-                    && p.models.iter().any(|m| m.id == *model_id)
-                    && snapshot
-                        .model_protected_by(provider_id, model_id)
-                        .is_empty()
-                    && (snapshot.provider_bound_agents(provider_id).is_empty()
-                        || p.models.len() > 1)
-            }),
-            Self::RemoveProvider { provider_id } => snapshot.providers.iter().any(|p| {
-                p.id == *provider_id
-                    && !p.is_read_only()
-                    && snapshot.provider_bound_agents(provider_id).is_empty()
-            }),
-            Self::ImportDiscovered { opaque_id } => snapshot
-                .discovered
+            } => snapshot
+                .providers
                 .iter()
-                .any(|d| d.opaque_id == *opaque_id && d.matched_provider_id.is_none()),
+                .any(|p| p.id == *provider_id && p.models.iter().any(|m| m.id == *model_id)),
+            Self::RemoveProvider { provider_id } => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == *provider_id && !p.is_read_only()),
+            Self::ImportDiscovered {
+                opaque_id,
+                bind_agent,
+                ..
+            } => snapshot.discovered.iter().any(|d| {
+                d.opaque_id == *opaque_id && (*bind_agent || d.matched_provider_id.is_none())
+            }),
             Self::ProbeProvider { provider_id } => {
                 snapshot.providers.iter().any(|p| p.id == *provider_id)
             }
@@ -949,6 +1225,14 @@ impl Mutation {
                     Self::Unbind { provider_id, .. } | Self::SetConvert { provider_id, .. } => {
                         snapshot.providers.iter().any(|p| p.id == *provider_id)
                             && agent.bindings.iter().any(|b| b.provider_id == *provider_id)
+                    }
+                    Self::UpdateBinding(u) => {
+                        snapshot.providers.iter().any(|p| p.id == u.provider_id)
+                            && agent
+                                .bindings
+                                .iter()
+                                .any(|b| b.provider_id == u.provider_id)
+                            && (u.terminal_enabled.is_none() || agent.supports_terminal_config)
                     }
                     Self::SetOfficialDisabled { disabled, .. } => {
                         *disabled != agent.official_disabled
@@ -1021,6 +1305,11 @@ pub(crate) enum ProviderEditor {
         protocols: ProtocolFlags,
         validation_error: Option<DraftError>,
     },
+    ImportDiscovered {
+        opaque_id: String,
+        bind_agent: bool,
+        validation_error: Option<DraftError>,
+    },
 }
 
 impl ProviderEditor {
@@ -1036,6 +1325,9 @@ impl ProviderEditor {
                 validation_error, ..
             }
             | Self::Model {
+                validation_error, ..
+            }
+            | Self::ImportDiscovered {
                 validation_error, ..
             } => *validation_error = None,
         }
@@ -1054,13 +1346,16 @@ impl ProviderEditor {
             }
             | Self::Model {
                 validation_error, ..
+            }
+            | Self::ImportDiscovered {
+                validation_error, ..
             } => *validation_error = Some(err),
         }
     }
 
     pub(crate) fn provider_id(&self) -> Option<&str> {
         match self {
-            Self::Create { .. } => None,
+            Self::Create { .. } | Self::ImportDiscovered { .. } => None,
             Self::Edit { provider_id, .. }
             | Self::UpdateKey { provider_id, .. }
             | Self::Model { provider_id, .. } => Some(provider_id),
@@ -1095,6 +1390,7 @@ pub(crate) struct State {
     pub(crate) last_error: Option<String>,
     pub(crate) partial_write: Option<PartialWriteNotice>,
     pub(crate) selected_provider_id: Option<String>,
+    pub(crate) expanded_agent_binding: Option<(String, String)>,
     pub(crate) model_filter: ModelFilter,
     pub(crate) confirm: Option<Mutation>,
     pub(crate) sync_selection: Option<SyncSelection>,
@@ -1102,6 +1398,7 @@ pub(crate) struct State {
     pub(crate) editor: Option<ProviderEditor>,
     pub(crate) inputs: ProviderInputs,
     clearing_inputs: bool,
+    pub(crate) balances_refreshed: bool,
     pub(crate) bridge: BridgeState,
 }
 
@@ -1158,6 +1455,7 @@ impl State {
                 self.inputs = Default::default();
                 self.sync_selection = None;
                 self.dismissed_sync_token = None;
+                self.balances_refreshed = false;
                 return true;
             }
         }
@@ -1224,20 +1522,30 @@ impl State {
         if close_editor_on_success && snapshot.partial_write.is_none() {
             self.preset = None;
             self.browsing = false;
-            if matches!(self.editor, Some(ProviderEditor::Create { .. }))
-                && let Some(added) = snapshot
-                    .providers
-                    .iter()
-                    .find(|p| !prev_ids.iter().any(|id| id == &p.id))
+            if matches!(
+                self.editor,
+                Some(ProviderEditor::Create { .. } | ProviderEditor::ImportDiscovered { .. })
+            ) && let Some(added) = snapshot
+                .providers
+                .iter()
+                .find(|p| !prev_ids.iter().any(|id| id == &p.id))
             {
                 self.selected_provider_id = Some(added.id.clone());
             }
             self.editor = None;
         } else if let Some(target_id) = self.editor.as_ref().and_then(ProviderEditor::provider_id)
+            && !snapshot.providers.iter().any(|p| {
+                p.id == target_id
+                    && (matches!(self.editor, Some(ProviderEditor::Model { .. }))
+                        || !p.is_read_only())
+            })
+        {
+            self.editor = None;
+        } else if let Some(ProviderEditor::ImportDiscovered { opaque_id, .. }) = &self.editor
             && !snapshot
-                .providers
+                .discovered
                 .iter()
-                .any(|p| p.id == target_id && !p.is_read_only())
+                .any(|d| d.opaque_id == *opaque_id)
         {
             self.editor = None;
         }
@@ -1382,11 +1690,87 @@ impl Workbench {
         }
         self.live_providers.confirm = None;
         self.live_providers.partial_write = None;
+        self.live_providers.balances_refreshed = false;
         self.request_providers(
             json!({ "action": "refresh", "catalog": true }),
             PendingKind::Load,
             cx,
         );
+    }
+
+    pub(crate) fn refresh_provider_balances_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_providers.is_busy()
+            || self.live_providers.balances_refreshed
+        {
+            return;
+        }
+        let has_balance_provider = self.live_providers.snapshot.as_ref().is_some_and(|s| {
+            s.providers
+                .iter()
+                .any(|p| !p.is_local && p.has_balance_spec)
+        });
+        self.live_providers.balances_refreshed = true;
+        if has_balance_provider {
+            let payload = Mutation::RefreshBalances { provider_ids: None }.payload();
+            self.request_providers(payload, PendingKind::Load, cx);
+        }
+    }
+
+    pub(crate) fn open_import_discovered_editor(
+        &mut self,
+        opaque_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let Some(entry) = self
+            .live_providers
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.discovered.iter().find(|d| d.opaque_id == opaque_id))
+            .cloned()
+        else {
+            return;
+        };
+        self.ensure_provider_inputs(window, cx);
+        self.live_providers.browsing = false;
+        self.live_providers.preset = None;
+        self.settings.scroll_epoch += 1;
+        self.live_providers.confirm = None;
+        self.live_providers.last_error = None;
+        self.clear_provider_secret_input(window, cx);
+        self.set_provider_input_value(
+            self.live_providers.inputs.name.clone(),
+            entry.display_name,
+            window,
+            cx,
+        );
+        self.live_providers.editor = Some(ProviderEditor::ImportDiscovered {
+            opaque_id,
+            bind_agent: true,
+            validation_error: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_import_discovered_bind(&mut self, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        if let Some(ProviderEditor::ImportDiscovered {
+            bind_agent,
+            validation_error,
+            ..
+        }) = self.live_providers.editor.as_mut()
+        {
+            *bind_agent = !*bind_agent;
+            *validation_error = None;
+            cx.notify();
+        }
     }
 
     pub(crate) fn discover_live_providers(&mut self, cx: &mut Context<Self>) {
@@ -1395,6 +1779,18 @@ impl Workbench {
         }
         self.live_providers.confirm = None;
         self.request_providers(json!({ "action": "discover" }), PendingKind::Discover, cx);
+    }
+
+    pub(crate) fn discover_agent_providers(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        self.live_providers.confirm = None;
+        self.request_providers(
+            json!({ "action": "discoverAgent", "agentId": agent_id }),
+            PendingKind::Discover,
+            cx,
+        );
     }
 
     fn create_provider_input(
@@ -1632,7 +2028,7 @@ impl Workbench {
             auth_kind: provider.auth_kind,
             edit_endpoints: false,
             protocols,
-            key_policy: EndpointKeyPolicy::Clear,
+            key_policy: EndpointKeyPolicy::Keep,
             validation_error: None,
         });
         cx.notify();
@@ -1683,7 +2079,6 @@ impl Workbench {
             .snapshot
             .as_ref()
             .and_then(|s| s.providers.iter().find(|p| p.id == provider_id))
-            .filter(|p| !p.is_read_only())
             .cloned()
         else {
             return;
@@ -1889,7 +2284,7 @@ impl Workbench {
             *key_policy = policy;
             *validation_error = None;
         }
-        if policy == EndpointKeyPolicy::Clear {
+        if policy != EndpointKeyPolicy::Replace {
             self.clear_provider_secret_input(window, cx);
         }
         if self
@@ -1959,7 +2354,7 @@ impl Workbench {
 
     pub(crate) fn stage_active_provider_editor(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.live_providers.is_busy() {
@@ -2067,25 +2462,34 @@ impl Workbench {
                             (Protocol::Gemini, u_gem.as_str()),
                         ],
                     )?;
-                    let policy = if provider.key_configured {
-                        if key_policy == EndpointKeyPolicy::Replace {
-                            validate_api_key(
-                                &self.read_provider_input(
-                                    &self.live_providers.inputs.secret_key,
-                                    cx,
-                                ),
-                                true,
-                            )?;
+                    let (policy, clear_extras) = if provider.key_configured {
+                        match key_policy {
+                            EndpointKeyPolicy::Keep => (None, false),
+                            EndpointKeyPolicy::Clear => (
+                                Some(EndpointKeyPolicy::Clear),
+                                provider.has_custom_headers || provider.has_balance_spec,
+                            ),
+                            EndpointKeyPolicy::Replace => {
+                                validate_api_key(
+                                    &self.read_provider_input(
+                                        &self.live_providers.inputs.secret_key,
+                                        cx,
+                                    ),
+                                    true,
+                                )?;
+                                (
+                                    Some(EndpointKeyPolicy::Replace),
+                                    provider.has_custom_headers || provider.has_balance_spec,
+                                )
+                            }
                         }
-                        Some(key_policy)
                     } else {
                         let entered = validate_api_key(
                             &self.read_provider_input(&self.live_providers.inputs.secret_key, cx),
                             false,
                         )?;
-                        entered.map(|_| EndpointKeyPolicy::Replace)
+                        (entered.map(|_| EndpointKeyPolicy::Replace), false)
                     };
-                    let clear_extras = provider.has_custom_headers || provider.has_balance_spec;
                     (
                         Some(validated.endpoints),
                         validated.destinations,
@@ -2158,10 +2562,36 @@ impl Workbench {
                     model,
                 })))
             })(),
+            ProviderEditor::ImportDiscovered {
+                opaque_id,
+                bind_agent,
+                ..
+            } => (|| {
+                let entry = self
+                    .live_providers
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.discovered.iter().find(|d| d.opaque_id == opaque_id))
+                    .cloned()
+                    .ok_or(DraftError::NoChanges)?;
+                let custom_name = if entry.matched_provider_id.is_some() {
+                    None
+                } else {
+                    Some(validate_provider_name(
+                        &self.read_provider_input(&self.live_providers.inputs.name, cx),
+                    )?)
+                };
+                Ok(Mutation::ImportDiscovered {
+                    opaque_id,
+                    name: custom_name,
+                    bind_agent,
+                    agent_scoped: entry.agent_scoped,
+                })
+            })(),
         };
 
         match result {
-            Ok(mutation) => self.stage_provider_mutation(mutation, cx),
+            Ok(mutation) => self.execute_provider_mutation(mutation, window, cx),
             Err(err) => {
                 if let Some(ed) = self.live_providers.editor.as_mut() {
                     ed.set_validation_error(err);
@@ -2173,7 +2603,7 @@ impl Workbench {
     }
 
     pub(crate) fn stage_provider_mutation(&mut self, mutation: Mutation, cx: &mut Context<Self>) {
-        if self.live_providers.is_busy() {
+        if self.live_providers.is_busy() || !mutation.requires_confirmation() {
             return;
         }
         if self
@@ -2205,12 +2635,22 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live_providers.is_busy() {
-            return;
-        }
         let Some(mutation) = self.live_providers.confirm.take() else {
             return;
         };
+        self.execute_provider_mutation(mutation, window, cx);
+    }
+
+    pub(crate) fn execute_provider_mutation(
+        &mut self,
+        mutation: Mutation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        self.live_providers.confirm = None;
         let valid = self
             .live_providers
             .snapshot
@@ -2233,7 +2673,7 @@ impl Workbench {
             return;
         }
         let payload = if mutation.needs_secret_input() {
-            // Read the masked key strictly once at explicit confirmation time and clear it
+            // Read the masked key strictly once at submit time and clear it
             // from the UI widget immediately so secrets never linger in UI state.
             let raw_secret = self.read_provider_input(&self.live_providers.inputs.secret_key, cx);
             self.clear_provider_secret_input(window, cx);
@@ -2254,7 +2694,35 @@ impl Workbench {
             mutation.payload()
         };
         self.live_providers.partial_write = None;
-        self.request_providers(payload, PendingKind::Mutation, cx);
+        let needs_bridge = match &mutation {
+            Mutation::Bind {
+                agent_id,
+                provider_id,
+            } => self.live_providers.snapshot.as_ref().is_some_and(|snap| {
+                snap.agents
+                    .iter()
+                    .find(|a| a.agent_id == *agent_id)
+                    .and_then(|a| {
+                        a.compatible_providers
+                            .iter()
+                            .find(|opt| opt.provider_id == *provider_id)
+                    })
+                    .is_some_and(|opt| matches!(opt.route, ProviderRoute::Convert { .. }))
+            }),
+            Mutation::SetConvert { convert: true, .. } => true,
+            Mutation::UpdateBinding(u) => u.convert == Some(true),
+            _ => false,
+        };
+        let kind = match mutation {
+            Mutation::GetProvider { .. }
+            | Mutation::RefreshBalance { .. }
+            | Mutation::RefreshBalances { .. } => PendingKind::Load,
+            _ => PendingKind::Mutation,
+        };
+        self.request_providers(payload, kind, cx);
+        if needs_bridge {
+            self.ensure_provider_bridge(cx);
+        }
     }
 
     pub(crate) fn dismiss_providers_error(&mut self, cx: &mut Context<Self>) {
@@ -2274,6 +2742,22 @@ impl Workbench {
         } else {
             self.live_providers.selected_provider_id = Some(provider_id);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_agent_binding_expanded(
+        &mut self,
+        agent_id: String,
+        provider_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (agent_id, provider_id);
+        if self.live_providers.expanded_agent_binding.as_ref() == Some(&key) {
+            self.live_providers.expanded_agent_binding = None;
+        } else {
+            self.live_providers.expanded_agent_binding = Some(key);
+        }
+        self.settings.open_menu = None;
         cx.notify();
     }
 
@@ -2641,66 +3125,107 @@ mod tests {
     }
 
     #[test]
-    fn mutation_payloads_always_require_confirmation_and_stay_credential_free() {
-        let payloads = [
+    fn mutation_payloads_match_upstream_confirmation_policy_and_stay_credential_free() {
+        let direct_mutations = [
+            Mutation::GetProvider {
+                provider_id: "anthropic-relay".to_owned(),
+            },
+            Mutation::RefreshBalance {
+                provider_id: "anthropic-relay".to_owned(),
+            },
+            Mutation::RefreshBalances { provider_ids: None },
+            Mutation::ToggleProviderDisabled {
+                provider_id: "anthropic-relay".to_owned(),
+                disabled: true,
+            },
             Mutation::Bind {
                 agent_id: "claude-code".to_owned(),
                 provider_id: "local-ollama".to_owned(),
-            }
-            .payload(),
+            },
             Mutation::Unbind {
                 agent_id: "claude-code".to_owned(),
                 provider_id: "anthropic-relay".to_owned(),
-            }
-            .payload(),
+            },
             Mutation::SetOfficialDisabled {
                 agent_id: "codex".to_owned(),
                 disabled: true,
-            }
-            .payload(),
+            },
             Mutation::SetDefaultOfficial {
                 agent_id: "claude-code".to_owned(),
-            }
-            .payload(),
+            },
             Mutation::SetDefaultProvider {
                 agent_id: "claude-code".to_owned(),
                 provider_id: "anthropic-relay".to_owned(),
                 model: Some("claude-sonnet-4-5".to_owned()),
-            }
-            .payload(),
+            },
             Mutation::SetConvert {
                 agent_id: "claude-code".to_owned(),
                 provider_id: "local-ollama".to_owned(),
                 convert: false,
-            }
-            .payload(),
-            Mutation::ImportDiscovered {
-                opaque_id: "disc_00000000-0000-0000-0000-000000000001".to_owned(),
-            }
-            .payload(),
+            },
             Mutation::ProbeProvider {
                 provider_id: "local-ollama".to_owned(),
-            }
-            .payload(),
+            },
             Mutation::SyncModels {
                 provider_id: "anthropic-relay".to_owned(),
-            }
-            .payload(),
+            },
             Mutation::ApplyModelSync(Box::new(ApplySyncMutation {
                 provider_id: "anthropic-relay".to_owned(),
                 sync_token: "sync_00000000-0000-0000-0000-000000000001".to_owned(),
                 add_ids: vec!["claude-opus-4-1".to_owned()],
                 remove_ids: vec!["claude-legacy".to_owned()],
-            }))
-            .payload(),
+            })),
         ];
 
-        for payload in payloads {
-            assert_eq!(payload["confirmed"], json!(true));
+        for mutation in &direct_mutations {
+            assert!(!mutation.requires_confirmation());
+            let payload = mutation.payload();
+            assert!(payload.get("confirmed").is_none());
             let serialized = payload.to_string();
             assert!(!serialized.contains("apiKey"));
             assert!(!serialized.contains("terminal"));
             assert!(!serialized.contains("headers"));
+            assert!(!serialized.contains("sourceFile"));
+            assert!(!serialized.contains("baseUrl"));
+        }
+
+        let mut hosts = BTreeMap::new();
+        hosts.insert(Protocol::Anthropic, "api.relay.example:8443".to_owned());
+        let confirmed_payloads = [
+            Mutation::RemoveProvider {
+                provider_id: "local-ollama".to_owned(),
+            }
+            .payload(),
+            Mutation::ImportDiscovered {
+                opaque_id: "disc_00000000-0000-0000-0000-000000000001".to_owned(),
+                name: Some("Zhipu GLM".to_owned()),
+                bind_agent: true,
+                agent_scoped: false,
+            }
+            .payload(),
+            Mutation::ImportDiscovered {
+                opaque_id: "disc_00000000-0000-0000-0000-000000000002".to_owned(),
+                name: Some("Codex Relay".to_owned()),
+                bind_agent: true,
+                agent_scoped: true,
+            }
+            .payload(),
+            Mutation::ConfirmKey {
+                provider_id: "anthropic-relay".to_owned(),
+                expected_hosts: hosts,
+            }
+            .payload(),
+        ];
+        assert!(
+            Mutation::RemoveProvider {
+                provider_id: "local-ollama".to_owned(),
+            }
+            .requires_confirmation()
+        );
+        for payload in confirmed_payloads {
+            assert_eq!(payload["confirmed"], json!(true));
+            let serialized = payload.to_string();
+            assert!(!serialized.contains("apiKey"));
             assert!(!serialized.contains("sourceFile"));
             assert!(!serialized.contains("baseUrl"));
         }
@@ -2818,17 +3343,68 @@ mod tests {
 
         let import_mut = Mutation::ImportDiscovered {
             opaque_id: "disc_00000000-0000-0000-0000-000000000001".to_owned(),
+            name: Some("Zhipu GLM".to_owned()),
+            bind_agent: true,
+            agent_scoped: false,
         };
+        assert_eq!(import_mut.payload()["action"], json!("importDiscovered"));
+        let agent_import_mut = Mutation::ImportDiscovered {
+            opaque_id: "disc_00000000-0000-0000-0000-000000000001".to_owned(),
+            name: Some("Zhipu GLM".to_owned()),
+            bind_agent: true,
+            agent_scoped: true,
+        };
+        assert_eq!(
+            agent_import_mut.payload()["action"],
+            json!("importAgentDiscovered")
+        );
         let probe_mut = Mutation::ProbeProvider {
             provider_id: "local-ollama".to_owned(),
         };
         assert!(import_mut.still_valid_for(snapshot));
         assert!(probe_mut.still_valid_for(snapshot));
+        assert!(
+            Mutation::RefreshBalance {
+                provider_id: "anthropic-relay".to_owned(),
+            }
+            .still_valid_for(snapshot)
+        );
+        assert!(
+            !Mutation::RefreshBalance {
+                provider_id: "local-ollama".to_owned(),
+            }
+            .still_valid_for(snapshot)
+        );
 
-        // When a newer snapshot drops the discovered entry, the staged import confirmation clears.
+        // When a newer snapshot drops the discovered entry, the staged import clears.
         state.confirm = Some(import_mut);
         assert!(state.receive(0, 0, Some("/proj/a"), Ok(sample_snapshot_json(2))));
         assert!(state.confirm.is_none());
+
+        // ConfirmKey requires unconfirmed key state and exact host match.
+        let mut unconfirmed_raw = sample_snapshot_json(3);
+        unconfirmed_raw["providers"][0]["protocolHosts"] =
+            json!({ "anthropic": "api.relay.example:8443" });
+        unconfirmed_raw["providers"][0]["keyUnconfirmed"] = json!(true);
+        let unconfirmed_snap: Snapshot = serde_json::from_value(unconfirmed_raw).unwrap();
+        let mut right_hosts = BTreeMap::new();
+        right_hosts.insert(Protocol::Anthropic, "api.relay.example:8443".to_owned());
+        let mut wrong_hosts = BTreeMap::new();
+        wrong_hosts.insert(Protocol::Anthropic, "evil.example.test".to_owned());
+        assert!(
+            Mutation::ConfirmKey {
+                provider_id: "anthropic-relay".to_owned(),
+                expected_hosts: right_hosts,
+            }
+            .still_valid_for(&unconfirmed_snap)
+        );
+        assert!(
+            !Mutation::ConfirmKey {
+                provider_id: "anthropic-relay".to_owned(),
+                expected_hosts: wrong_hosts,
+            }
+            .still_valid_for(&unconfirmed_snap)
+        );
     }
 
     #[test]
@@ -2876,11 +3452,12 @@ mod tests {
         let sent = create
             .payload_with_secret(Some("sk-ephemeral-1234"))
             .unwrap();
-        assert_eq!(sent["confirmed"], json!(true));
+        assert!(sent.get("confirmed").is_none());
         assert_eq!(sent["apiKey"], json!("sk-ephemeral-1234"));
 
-        // Endpoint update on keyed provider with custom headers/balanceSpec requires both key policy & clear flag.
-        let unsafe_update = Mutation::UpdateProvider(Box::new(UpdateProviderMutation {
+        // Upstream alignment: endpoint update without forced key clear is allowed (host holds
+        // key with `key.unconfirmed` until confirmed via `confirmKey` or replaced).
+        let keep_key_update = Mutation::UpdateProvider(Box::new(UpdateProviderMutation {
             provider_id: "anthropic-relay".to_owned(),
             name: None,
             endpoints: Some(vec![(
@@ -2896,9 +3473,10 @@ mod tests {
             had_custom_headers: true,
             had_balance_spec: true,
         }));
-        assert!(!unsafe_update.still_valid_for(&snapshot));
+        assert!(keep_key_update.still_valid_for(&snapshot));
+        assert!(keep_key_update.payload().get("endpointKeyPolicy").is_none());
 
-        let safe_update = Mutation::UpdateProvider(Box::new(UpdateProviderMutation {
+        let clear_key_update = Mutation::UpdateProvider(Box::new(UpdateProviderMutation {
             provider_id: "anthropic-relay".to_owned(),
             name: None,
             endpoints: Some(vec![(
@@ -2914,13 +3492,13 @@ mod tests {
             had_custom_headers: true,
             had_balance_spec: true,
         }));
-        assert!(safe_update.still_valid_for(&snapshot));
+        assert!(clear_key_update.still_valid_for(&snapshot));
         assert_eq!(
-            safe_update.payload()["clearAddressBoundConfig"],
+            clear_key_update.payload()["clearAddressBoundConfig"],
             json!(true)
         );
 
-        // Plugin read-only provider rejects all maintenance mutations.
+        // Plugin-owned provider refuses key/removal/connection edits while allowing model & policy edits.
         assert!(
             !Mutation::SetKey {
                 provider_id: "plugin-ro".to_owned(),
@@ -2933,16 +3511,31 @@ mod tests {
             }
             .still_valid_for(&snapshot)
         );
-
-        // Bound provider cannot be removed and its default/bound model cannot be disabled or removed.
         assert!(
-            !Mutation::RemoveProvider {
+            Mutation::ToggleModel {
+                provider_id: "plugin-ro".to_owned(),
+                model_id: "plugin-m1".to_owned(),
+                enabled: false,
+            }
+            .still_valid_for(&snapshot)
+        );
+        assert!(
+            Mutation::SetNewModels {
+                provider_id: "plugin-ro".to_owned(),
+                policy: NewModelsPolicy::None,
+            }
+            .still_valid_for(&snapshot)
+        );
+
+        // Bound provider can be removed directly after confirmation, and models can be toggled manually.
+        assert!(
+            Mutation::RemoveProvider {
                 provider_id: "anthropic-relay".to_owned(),
             }
             .still_valid_for(&snapshot)
         );
         assert!(
-            !Mutation::ToggleModel {
+            Mutation::ToggleModel {
                 provider_id: "anthropic-relay".to_owned(),
                 model_id: "claude-sonnet-4-5".to_owned(),
                 enabled: false,
@@ -2955,6 +3548,25 @@ mod tests {
             }
             .still_valid_for(&snapshot)
         );
+
+        // UpdateBinding builds clean credential-free payload without extra confirmation.
+        let binding_mut = Mutation::UpdateBinding(Box::new(UpdateBindingMutation {
+            agent_id: "claude-code".to_owned(),
+            provider_id: "anthropic-relay".to_owned(),
+            fast_model: Some(Some("claude-sonnet-4-5".to_owned())),
+            subagent_model: Some(None),
+            context_window: Some(Some(200_000)),
+            convert: Some(true),
+            terminal_enabled: None,
+        }));
+        assert!(!binding_mut.requires_confirmation());
+        assert!(binding_mut.still_valid_for(&snapshot));
+        let binding_payload = binding_mut.payload();
+        assert_eq!(binding_payload["action"], json!("updateBinding"));
+        assert_eq!(binding_payload["fastModel"], json!("claude-sonnet-4-5"));
+        assert_eq!(binding_payload["subagentModel"], Value::Null);
+        assert_eq!(binding_payload["contextWindow"], json!(200_000));
+        assert_eq!(binding_payload["convert"], json!(true));
     }
 
     #[test]

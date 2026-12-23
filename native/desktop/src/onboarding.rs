@@ -17,6 +17,37 @@ mod live;
 mod pictures;
 use pictures::{render_agents_stage, render_browser_stage};
 
+// Read just the launch decision before GPUI starts. The host still owns and
+// validates the full settings file when it opens the profile.
+pub(crate) fn local_setup_complete(window_state_path: &std::path::Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Setup {
+        done: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct LaunchSettings {
+        version: u8,
+        #[serde(default = "legacy_setup")]
+        onboarding: Setup,
+    }
+    // LiveSettings.load treats v1 files predating onboarding as completed.
+    fn legacy_setup() -> Setup {
+        Setup { done: true }
+    }
+    if !crate::window_bounds::profile_ready_for_write(window_state_path) {
+        return false;
+    }
+    let path = window_state_path.with_file_name("settings.json");
+    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    serde_json::from_reader::<_, LaunchSettings>(std::io::BufReader::new(file))
+        .is_ok_and(|settings| settings.version == 1 && settings.onboarding.done)
+}
+
 const BOARD_W: f32 = 720.0;
 const BOARD_H: f32 = 776.0;
 const FOOT_Y: f32 = 702.0;
@@ -3158,6 +3189,33 @@ fn dialog_shadow(t: Theme) -> Vec<BoxShadow> {
 mod tests {
     use super::*;
     use gpui::{DevicePixels, size};
+
+    #[test]
+    fn local_start_resumes_only_configured_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = dir.path().join("window-state.json");
+        let settings = dir.path().join("settings.json");
+        let legacy = r#"{"version":1,"agents":{}}"#;
+        std::fs::write(&settings, legacy).unwrap();
+        assert!(!local_setup_complete(&window));
+        std::fs::write(dir.path().join(crate::window_bounds::PROFILE_LOCK_FILE), []).unwrap();
+        assert!(local_setup_complete(&window));
+        for content in [
+            r#"{"version":1,"onboarding":{"done":false,"step":"agents"}}"#,
+            r#"{"version":1,"onboarding":null}"#,
+            r#"{"version":2,"onboarding":{"done":true}}"#,
+            "{",
+        ] {
+            std::fs::write(&settings, content).unwrap();
+            assert!(!local_setup_complete(&window));
+        }
+        std::fs::write(
+            &settings,
+            r#"{"version":1,"onboarding":{"done":true,"step":"welcome"}}"#,
+        )
+        .unwrap();
+        assert!(local_setup_complete(&window));
+    }
 
     #[test]
     fn choice_scene_uses_each_pictures_own_vertical_overflow() {

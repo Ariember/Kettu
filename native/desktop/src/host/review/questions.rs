@@ -15,8 +15,8 @@ pub(crate) struct Steps {
 impl Steps {
     fn new(step: usize, count: usize, form: bool, enabled: bool, resume: usize) -> Self {
         let guided = enabled && !form && count > 1;
-        let step = if !guided && !form && step == count {
-            resume.min(count.saturating_sub(1))
+        let step = if !guided && count > 0 && step == count {
+            resume.min(count - 1)
         } else {
             step
         };
@@ -29,19 +29,19 @@ impl Steps {
         }
     }
     pub(crate) fn reviewing(self) -> bool {
-        self.step == self.count && (self.guided || self.form)
+        self.step == self.count && self.guided
     }
     pub(crate) fn can_go(self, next: usize) -> bool {
-        next < self.count || ((self.form || self.guided) && next == self.count)
+        next < self.count || (self.guided && next == self.count)
     }
     pub(crate) fn finishes(self) -> bool {
-        self.reviewing() || (!self.form && !self.guided && self.step + 1 == self.count)
+        self.reviewing() || (!self.guided && (self.count == 0 || self.step + 1 == self.count))
     }
     pub(crate) fn can_skip(self, answered: bool) -> bool {
         !self.form && self.step < self.count && (self.count == 1 || !self.finishes() || answered)
     }
     pub(crate) fn can_submit(self, answered: bool) -> bool {
-        self.finishes() && (self.count != 1 || self.form || answered)
+        self.finishes() && (self.form || self.count != 1 || answered)
     }
 }
 
@@ -153,19 +153,36 @@ mod tests {
         assert_eq!(Steps::new(2, 2, false, false, 0).step, 0);
     }
     #[test]
-    fn one_question_never_auto_submits_and_mcp_forms_always_require_review() {
+    fn one_question_never_auto_submits_and_mcp_forms_submit_directly_on_last_step() {
         for guided in [false, true] {
             let single = Steps::new(0, 1, false, guided, 0);
             assert!(!single.guided);
             assert!(!single.can_submit(false));
             assert!(single.can_skip(false));
             assert!(single.can_submit(true));
-            let form = Steps::new(0, 1, true, guided, 0);
-            assert!(!form.guided);
-            assert!(!form.can_skip(true));
-            assert!(!form.can_submit(true));
-            assert!(form.can_go(1));
-            assert!(Steps::new(1, 1, true, guided, 0).can_submit(true));
+
+            let empty_form = Steps::new(0, 0, true, guided, 0);
+            assert!(!empty_form.guided);
+            assert!(!empty_form.reviewing());
+            assert!(empty_form.finishes());
+            assert!(empty_form.can_submit(false));
+
+            let single_form = Steps::new(0, 1, true, guided, 0);
+            assert!(!single_form.guided);
+            assert!(!single_form.can_skip(true));
+            assert!(!single_form.can_go(1));
+            assert!(single_form.finishes());
+            assert!(single_form.can_submit(false));
+            assert!(single_form.can_submit(true));
+
+            let two_step_form = Steps::new(0, 2, true, guided, 0);
+            assert!(!two_step_form.finishes());
+            assert!(!two_step_form.can_submit(true));
+            assert!(two_step_form.can_go(1));
+            assert!(!two_step_form.can_go(2));
+            let last_form_step = Steps::new(1, 2, true, guided, 0);
+            assert!(last_form_step.finishes());
+            assert!(last_form_step.can_submit(false));
         }
     }
 }

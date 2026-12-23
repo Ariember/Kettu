@@ -1,8 +1,22 @@
 //! Live marketplace state and service protocol handling for GPUI `--live` mode.
 //! Keeps local snapshot reads separate from asynchronous remote discovery so
 //! network errors or slow registries never block local plugin/MCP management.
+pub(crate) mod avatars;
 mod channels;
+pub(crate) mod computers;
+pub(crate) mod contributions;
+pub(crate) mod controls;
+mod directory;
+pub(crate) mod images;
+pub(crate) mod install;
 pub(crate) mod manual_mcp;
+pub(crate) mod mcp_extras;
+pub(crate) mod nativeext;
+pub(crate) mod publish;
+pub(crate) mod servers;
+pub(crate) mod skills;
+pub(crate) mod slots;
+pub(crate) mod views;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
@@ -19,10 +33,9 @@ use crate::{
 };
 
 pub(crate) use self::manual_mcp::{
-    ManualMcpBlocked, ManualMcpCandidateSource, ManualMcpConfirm, ManualMcpOperation,
-    ManualMcpRequestKind, ManualMcpRow, ManualMcpState, ManualMcpTransport,
-    manual_mcp_blocked_detail, manual_mcp_blocked_label, manual_mcp_draft_problem_label,
-    manual_mcp_error_label,
+    ManualMcpBlocked, ManualMcpCandidateSource, ManualMcpOperation, ManualMcpRequestKind,
+    ManualMcpRow, ManualMcpState, ManualMcpTransport, manual_mcp_blocked_detail,
+    manual_mcp_blocked_label, manual_mcp_draft_problem_label, manual_mcp_error_label,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -193,6 +206,10 @@ struct RemoteSkillsPatch {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveCommunityItem {
+    #[serde(default)]
+    pub(crate) installed_id: Option<String>,
+    #[serde(default)]
+    pub(crate) theme_modes: Vec<String>,
     pub(crate) id: String,
     pub(crate) handle: String,
     pub(crate) slug: String,
@@ -222,6 +239,16 @@ pub(crate) struct LiveCommunityItem {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveCommunityData {
     #[serde(default)]
+    pub(crate) next: Option<String>,
+    #[serde(default)]
+    pub(crate) total: Option<usize>,
+    #[serde(default)]
+    pub(crate) has_error: bool,
+    #[serde(default)]
+    pub(crate) featured: Vec<LiveCommunityItem>,
+    #[serde(default)]
+    pub(crate) featured_error: bool,
+    #[serde(default)]
     pub(crate) signed_in: bool,
     #[serde(default)]
     pub(crate) items: Vec<LiveCommunityItem>,
@@ -236,6 +263,16 @@ pub(crate) struct LivePluginPermission {
     pub(crate) risk: String,
     #[serde(default)]
     pub(crate) is_network: bool,
+    #[serde(default)]
+    pub(crate) domain: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) name_key: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) description_key: Option<String>,
+    #[serde(default)]
+    pub(crate) unknown: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -514,6 +551,10 @@ struct DiscoverAck {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MarketSearchResponse {
+    #[serde(default)]
+    pub(crate) next: Option<String>,
+    #[serde(default)]
+    pub(crate) total: Option<usize>,
     pub(crate) query: String,
     #[serde(default)]
     pub(crate) mcp: Vec<LiveCatalogServer>,
@@ -745,6 +786,10 @@ pub(crate) enum LiveDetailPayload {
         #[serde(default)]
         about: Option<String>,
         #[serde(default)]
+        screenshot_count: usize,
+        #[serde(default)]
+        avatar_preview_ids: Vec<String>,
+        #[serde(default)]
         adds: Vec<LiveCommunityAdds>,
         #[serde(default)]
         has_server: bool,
@@ -780,6 +825,10 @@ pub(crate) struct LivePluginPreviewServer {
     pub(crate) name: String,
     pub(crate) server_type: String,
     pub(crate) host: String,
+    #[serde(default)]
+    pub(crate) command: Option<String>,
+    #[serde(default)]
+    pub(crate) risk: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -799,27 +848,52 @@ pub(crate) struct LivePluginSkippedSkill {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LivePluginInstallPreview {
+pub(crate) struct LivePluginRecallNotice {
+    pub(crate) id: String,
+    pub(crate) reason: String,
     #[serde(default)]
-    pub(crate) installable: bool,
+    pub(crate) advice: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
-    pub(crate) handle: Option<String>,
+    pub(crate) recalled_at: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginProgramPreview {
     #[serde(default)]
-    pub(crate) refusal_reason: Option<String>,
-    pub(crate) listing_id: String,
+    pub(crate) bar: Option<String>,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) size_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) from_folder: bool,
+    #[serde(default)]
+    pub(crate) start: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) headless: bool,
+    #[serde(default)]
+    pub(crate) hosted_build: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginRequiredPackage {
+    #[allow(dead_code)]
     pub(crate) name: String,
     pub(crate) title: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub(crate) description: String,
     #[serde(default)]
-    pub(crate) publisher: String,
-    #[serde(default)]
-    pub(crate) official: bool,
     pub(crate) version: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub(crate) license: Option<String>,
     #[serde(default)]
-    pub(crate) replaces: bool,
+    pub(crate) native: bool,
     #[serde(default)]
     pub(crate) has_script: bool,
     #[serde(default)]
@@ -835,6 +909,93 @@ pub(crate) struct LivePluginInstallPreview {
     #[serde(default)]
     pub(crate) skipped_skills: Vec<LivePluginSkippedSkill>,
     #[serde(default)]
+    pub(crate) program: Option<LivePluginProgramPreview>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) has_ignored_hooks: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) warnings_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginRequiredPreview {
+    pub(crate) plugin: String,
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) plugin_id: Option<String>,
+    #[serde(default)]
+    pub(crate) plan: Option<LivePluginRequiredPackage>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginInstallPreview {
+    #[serde(default)]
+    pub(crate) installable: bool,
+    #[serde(default)]
+    pub(crate) handle: Option<String>,
+    #[serde(default)]
+    pub(crate) refusal_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) blocked_reason: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) source_kind: String,
+    #[serde(default)]
+    pub(crate) source_label: String,
+    #[serde(default)]
+    pub(crate) from_archive: bool,
+    #[serde(default)]
+    pub(crate) development: bool,
+    #[serde(default)]
+    pub(crate) listing_id: String,
+    pub(crate) name: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) publisher: String,
+    #[serde(default)]
+    pub(crate) official: bool,
+    #[serde(default)]
+    pub(crate) version: String,
+    #[serde(default)]
+    pub(crate) license: Option<String>,
+    #[serde(default)]
+    pub(crate) replaces: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) replaces_plugin_id: Option<String>,
+    #[serde(default)]
+    pub(crate) native: bool,
+    #[serde(default)]
+    pub(crate) has_script: bool,
+    #[serde(default)]
+    pub(crate) script_api: Option<u32>,
+    #[serde(default)]
+    pub(crate) permissions: Vec<LivePluginPermission>,
+    #[serde(default)]
+    pub(crate) events: Vec<String>,
+    #[serde(default)]
+    pub(crate) servers: Vec<LivePluginPreviewServer>,
+    #[serde(default)]
+    pub(crate) adds: Vec<LivePluginPreviewGroup>,
+    #[serde(default)]
+    pub(crate) skipped_skills: Vec<LivePluginSkippedSkill>,
+    #[serde(default)]
+    pub(crate) recall: Option<LivePluginRecallNotice>,
+    #[serde(default)]
+    pub(crate) program: Option<LivePluginProgramPreview>,
+    #[serde(default)]
+    pub(crate) requires: Vec<LivePluginRequiredPreview>,
+    #[serde(default)]
+    pub(crate) install_count: usize,
+    #[serde(default)]
     pub(crate) has_ignored_hooks: bool,
     #[serde(default)]
     pub(crate) warnings_count: usize,
@@ -842,10 +1003,10 @@ pub(crate) struct LivePluginInstallPreview {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginInstallResponse {
-    plugin: LiveInstalledPlugin,
+pub(crate) struct PluginInstallResponse {
+    pub(crate) plugin: LiveInstalledPlugin,
     #[serde(default)]
-    installed: Vec<LiveInstalledPlugin>,
+    pub(crate) installed: Vec<LiveInstalledPlugin>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -853,7 +1014,25 @@ struct PluginInstallResponse {
 struct PluginUninstallResponse {
     plugin_id: String,
     #[serde(default)]
+    undoable: bool,
+    #[serde(default)]
     installed: Vec<LiveInstalledPlugin>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginRestoreResponse {
+    plugin: LiveInstalledPlugin,
+    #[serde(default)]
+    installed: Vec<LiveInstalledPlugin>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LivePluginUninstallUndo {
+    pub(crate) plugin_id: String,
+    pub(crate) title: String,
+    pub(crate) restoring: bool,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1026,10 +1205,35 @@ struct PendingMcpAccept {
     server_id: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionPanel {
+    Computers,
+    Slots,
+    Resources,
+    Avatars,
+    Skills,
+    Native,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) extension_panel: Option<ExtensionPanel>,
     pub(crate) bound_row: Option<usize>,
     channels: channels::State,
+    pub(crate) mcp_extras: mcp_extras::State,
+    pub(crate) avatars: avatars::State,
+    pub(crate) contributions: contributions::State,
+    pub(crate) controls: controls::State,
+    pub(crate) directory: directory::State,
+    pub(crate) images: images::State,
+    pub(crate) slots: slots::State,
+    pub(crate) computers: computers::State,
+    pub(crate) install: install::State,
+    pub(crate) nativeext: nativeext::State,
+    pub(crate) publish: publish::State,
+    pub(crate) servers: servers::State,
+    pub(crate) skills: skills::State,
+    pub(crate) views: views::State,
     pub(crate) overview: Option<MarketOverview>,
     pub(crate) overview_error: Option<String>,
     overview_pending: Option<PendingSlot>,
@@ -1046,7 +1250,6 @@ pub(crate) struct State {
     pub(crate) add_menu_open: bool,
     pub(crate) rail_drawer_open: bool,
     pub(crate) inbox_drawer_open: bool,
-    pub(crate) publish_callout_open: bool,
     pub(crate) skill_scenario: Option<crate::catalog::SkillScenario>,
     pub(crate) mcp_category: Option<crate::catalog::McpCategory>,
     pub(crate) theme_mode_filter: crate::catalog::ThemeModeFilter,
@@ -1072,6 +1275,8 @@ pub(crate) struct State {
     pub(crate) uninstall_confirm: Option<(String, Option<String>)>,
     pub(crate) uninstall_error: Option<String>,
     uninstall_pending: Option<PendingUninstall>,
+    pub(crate) uninstall_undo: Option<LivePluginUninstallUndo>,
+    restore_pending: Option<PendingUninstall>,
 
     pub(crate) mcp_diff_review_open: bool,
     pub(crate) mcp_diff_selected: BTreeSet<String>,
@@ -1106,6 +1311,8 @@ enum ReceiveOutcome {
     PluginInstallFailed { code: String },
     PluginUninstalled { plugin_id: String },
     PluginUninstallFailed { code: String },
+    PluginRestored { plugin_id: String, title: String },
+    PluginRestoreFailed { code: String },
     McpChecked { server_id: String },
     McpReconnected,
     McpToolsAccepted { count: usize },
@@ -1326,6 +1533,8 @@ impl State {
         self.uninstall_confirm = None;
         self.uninstall_error = None;
         self.uninstall_pending = None;
+        self.uninstall_undo = None;
+        self.restore_pending = None;
     }
 
     fn clear_mcp_review_state(&mut self) {
@@ -1350,7 +1559,20 @@ impl State {
             return;
         }
         self.bound_row = Some(row);
+        self.extension_panel = None;
         self.channels = channels::State::default();
+        self.mcp_extras = Default::default();
+        self.avatars = avatars::State::default();
+        self.contributions = contributions::State::default();
+        self.controls = controls::State::default();
+        self.install = install::State::default();
+        self.nativeext = nativeext::State::default();
+        self.publish = publish::State::default();
+        self.servers = servers::State::default();
+        self.skills = skills::State::default();
+        self.views.rebind_row(row);
+        self.images.reset();
+        self.directory = directory::State::default();
         self.overview = None;
         self.overview_error = None;
         self.overview_pending = None;
@@ -1755,12 +1977,33 @@ impl State {
                         if resp.plugin_id == pending.plugin_id
                             && !resp.installed.iter().any(|p| p.id == pending.plugin_id) =>
                     {
+                        let removed_title = self
+                            .overview
+                            .as_ref()
+                            .and_then(|ov| {
+                                ov.plugins
+                                    .installed
+                                    .iter()
+                                    .find(|p| p.id == resp.plugin_id)
+                                    .map(|p| p.title.clone())
+                            })
+                            .unwrap_or_else(|| resp.plugin_id.clone());
                         if let Some(ov) = self.overview.as_mut() {
                             ov.plugins.installed = resp.installed;
                         }
                         self.ignore_next_plugin_event = true;
                         self.uninstall_confirm = None;
                         self.uninstall_error = None;
+                        if resp.undoable {
+                            self.uninstall_undo = Some(LivePluginUninstallUndo {
+                                plugin_id: resp.plugin_id.clone(),
+                                title: removed_title,
+                                restoring: false,
+                                error: None,
+                            });
+                        } else {
+                            self.uninstall_undo = None;
+                        }
                         ReceiveOutcome::PluginUninstalled {
                             plugin_id: resp.plugin_id,
                         }
@@ -1774,6 +2017,49 @@ impl State {
                 Err(code) => {
                     self.uninstall_error = Some(code.clone());
                     ReceiveOutcome::PluginUninstallFailed { code }
+                }
+            };
+        }
+
+        if let Some(pending) = self
+            .restore_pending
+            .take_if(|p| p.id == id && p.token == token)
+        {
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<PluginRestoreResponse>(val) {
+                    Ok(resp)
+                        if resp.plugin.id == pending.plugin_id
+                            && resp.installed.iter().any(|p| p.id == resp.plugin.id) =>
+                    {
+                        if let Some(ov) = self.overview.as_mut() {
+                            ov.plugins.installed = resp.installed;
+                        }
+                        self.ignore_next_plugin_event = true;
+                        self.uninstall_undo = None;
+                        let plugin = *resp.plugin.0;
+                        ReceiveOutcome::PluginRestored {
+                            plugin_id: plugin.id,
+                            title: plugin.title,
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        if let Some(undo) = self.uninstall_undo.as_mut() {
+                            undo.restoring = false;
+                            undo.error = Some(code.clone());
+                        }
+                        ReceiveOutcome::PluginRestoreFailed { code }
+                    }
+                },
+                Err(code) => {
+                    if let Some(undo) = self.uninstall_undo.as_mut() {
+                        undo.restoring = false;
+                        undo.error = Some(code.clone());
+                    }
+                    ReceiveOutcome::PluginRestoreFailed { code }
                 }
             };
         }
@@ -2269,21 +2555,9 @@ pub(crate) fn mcp_oauth_error_label(code: &str, t: Theme) -> &'static str {
 
 pub(crate) fn plugin_refusal_label(reason: &str, t: Theme) -> &'static str {
     match reason {
-        "native_unsupported" => t.tr(
-            "Native extensions are refused here by default and will not be installed automatically.",
-            "当前入口默认拒绝原生扩展（native），不会自动安装执行原生代码。",
-        ),
-        "stdio_server_unsupported" => t.tr(
-            "Refused: this plugin bundles a local stdio MCP command, which is not permitted in this install flow.",
-            "已拒绝：该插件包含本地命令行（stdio）MCP 服务，当前受控流程不允许执行本机命令。",
-        ),
         "unrenderable_executable" => t.tr(
-            "Refused: this plugin declares permissions, hooks, script runtime, or server endpoints that cannot be safely verified and displayed here.",
-            "已拒绝：该插件包含无法在此安全校验并完整展示的权限、钩子、脚本接口或服务器地址。",
-        ),
-        "version_mismatch" => t.tr(
-            "Refused: the inspected package version or identity no longer matches the public listing.",
-            "已拒绝：宿主机预检到的插件版本或标识与公开市场详情不一致。",
+            "Refused: this plugin declares malformed permissions, hooks, script metadata, or non-HTTPS/credentialed MCP server endpoints.",
+            "已拒绝：该插件包含格式异常的权限、钩子、脚本元数据或非安全 MCP 服务器地址。",
         ),
         "incomplete_plan" => t.tr(
             "Refused: the host inspect plan is missing required package metadata or a valid plan token.",
@@ -2294,8 +2568,8 @@ pub(crate) fn plugin_refusal_label(reason: &str, t: Theme) -> &'static str {
             "已被宿主机策略阻止，当前无法安装此插件。",
         ),
         _ => t.tr(
-            "Refused: this plugin cannot be installed through the controlled preview flow.",
-            "已拒绝：该插件不符合受控安装预览条件。",
+            "Refused: this plugin cannot be installed on the current host.",
+            "已拒绝：当前无法安装此插件。",
         ),
     }
 }
@@ -2331,6 +2605,7 @@ impl Workbench {
         }
         self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
+        self.discard_modal_plugin_preview_quiet(cx);
         self.discard_live_manual_mcp_quiet(cx);
         self.live_market.rebind_row(row);
     }
@@ -2359,6 +2634,9 @@ impl Workbench {
         self.rebind_live_market_row(id, cx);
         if self.live_market.overview_pending.is_some() {
             return;
+        }
+        if !self.is_remote_workspace() && !self.live_market.nativeext.overview_loading {
+            self.request_nativeext_overview(false, cx);
         }
         if let Some(token) = self.send_service("market", id, json!({ "action": "overview" }), cx) {
             self.live_market.overview_pending = Some(PendingSlot { id, token });
@@ -2393,6 +2671,9 @@ impl Workbench {
             }),
             cx,
         ) {
+            if refresh && matches!(source, RemoteSource::All | RemoteSource::Community) {
+                self.live_market.directory.refresh();
+            }
             self.live_market.discover_requested = true;
             self.live_market.discover_pending = Some(PendingSlot { id, token });
             if let Some(ov) = self.live_market.overview.as_mut() {
@@ -2433,6 +2714,7 @@ impl Workbench {
         kind: MarketKindFilter,
         cx: &mut Context<Self>,
     ) {
+        self.live_market.directory.clear_page();
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
             self.live_market.search_result = None;
@@ -2474,10 +2756,13 @@ impl Workbench {
         self.live_settings.system.installed.group = None;
         self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
+        self.discard_modal_plugin_preview_quiet(cx);
         self.discard_live_manual_mcp_quiet(cx);
         self.live_market.clear_uninstall_state();
         self.live_market.clear_mcp_review_state();
         self.live_market.clear_mcp_oauth_transient_ui();
+        self.live_market.extension_panel = None;
+        self.live_market.directory.clear_translation();
         self.live_market.active_detail = Some(target.clone());
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -2487,13 +2772,16 @@ impl Workbench {
     }
 
     pub(crate) fn close_live_market_detail(&mut self, cx: &mut Context<Self>) {
+        self.clear_theme_listing_preview();
         self.live_settings.system.installed.group = None;
         self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
+        self.discard_modal_plugin_preview_quiet(cx);
         self.discard_live_manual_mcp_quiet(cx);
         self.live_market.clear_uninstall_state();
         self.live_market.clear_mcp_review_state();
         self.live_market.clear_mcp_oauth_transient_ui();
+        self.live_market.directory.clear_translation();
         self.live_market.active_detail = None;
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -2627,7 +2915,7 @@ impl Workbench {
         if self.live_market.bound_row != Some(id) {
             return;
         }
-        let Some((handle, listing_id, version)) = self
+        let Some((handle, listing_id, version, recall_id)) = self
             .live_market
             .install_preview
             .as_mut()
@@ -2636,18 +2924,30 @@ impl Workbench {
                     return None;
                 }
                 let handle = preview.handle.take()?;
-                Some((handle, preview.listing_id.clone(), preview.version.clone()))
+                Some((
+                    handle,
+                    preview.listing_id.clone(),
+                    preview.version.clone(),
+                    preview.recall.as_ref().map(|r| r.id.clone()),
+                ))
             })
         else {
             return;
         };
-        let payload = json!({
+        let mut payload = json!({
             "action": "installPlugin",
             "handle": handle,
-            "listingId": listing_id,
-            "version": version,
             "confirm": true,
         });
+        if !listing_id.is_empty() {
+            payload["listingId"] = json!(listing_id);
+        }
+        if !version.is_empty() {
+            payload["version"] = json!(version);
+        }
+        if let Some(recall) = recall_id {
+            payload["acceptRecall"] = json!(recall);
+        }
         if let Some(token) = self.send_service("market", id, payload, cx) {
             self.live_market.install_pending = Some(PendingInstall {
                 id,
@@ -2699,12 +2999,15 @@ impl Workbench {
         let Some((plugin_id, version)) = self.live_market.uninstall_confirm.clone() else {
             return;
         };
-        let payload = json!({
+        let mut payload = json!({
             "action": "uninstallPlugin",
             "pluginId": plugin_id,
-            "version": version,
+            "undoable": true,
             "confirm": true,
         });
+        if let Some(v) = version {
+            payload["version"] = json!(v);
+        }
         if let Some(token) = self.send_service("market", id, payload, cx) {
             self.live_market.uninstall_pending = Some(PendingUninstall {
                 id,
@@ -2716,6 +3019,53 @@ impl Workbench {
         } else {
             self.live_market.uninstall_error = Some("request_failed".to_owned());
             self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_live_plugin_restore(
+        &mut self,
+        plugin_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.live_market.restore_pending.is_some() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let payload = json!({
+            "action": "restorePlugin",
+            "pluginId": plugin_id,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market.restore_pending = Some(PendingUninstall {
+                id,
+                token,
+                plugin_id,
+            });
+            if let Some(undo) = self.live_market.uninstall_undo.as_mut() {
+                undo.restoring = true;
+                undo.error = None;
+            }
+            cx.notify();
+        } else {
+            if let Some(undo) = self.live_market.uninstall_undo.as_mut() {
+                undo.restoring = false;
+                undo.error = Some("request_failed".to_owned());
+            }
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_live_plugin_undo(&mut self, cx: &mut Context<Self>) {
+        if self.live_market.restore_pending.is_none() {
+            self.live_market.uninstall_undo = None;
             cx.notify();
         }
     }
@@ -2869,7 +3219,7 @@ impl Workbench {
         server_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+        if self.live.is_none() || !self.services_ready() {
             return;
         }
         if self.live_market.is_mcp_oauth_busy(&server_id)
@@ -2905,7 +3255,7 @@ impl Workbench {
         server_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+        if self.live.is_none() || !self.services_ready() {
             return;
         }
         if self.live_market.is_mcp_oauth_busy(&server_id)
@@ -2939,7 +3289,7 @@ impl Workbench {
         server_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+        if self.live.is_none() || !self.services_ready() {
             return;
         }
         if self.live_market.is_mcp_oauth_cancelling(&server_id) {
@@ -2972,7 +3322,7 @@ impl Workbench {
         server_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+        if self.live.is_none() || !self.services_ready() {
             return;
         }
         if self.live_market.is_mcp_oauth_busy(&server_id)
@@ -2995,7 +3345,7 @@ impl Workbench {
         server_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+        if self.live.is_none() || !self.services_ready() {
             return;
         }
         if self.live_market.mcp_oauth_disconnect_confirm.as_deref() != Some(server_id.as_str())
@@ -3031,7 +3381,7 @@ impl Workbench {
         server_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || self.is_remote_workspace() {
+        if self.live.is_none() {
             return;
         }
         let now = now_unix_ms();
@@ -3082,9 +3432,39 @@ impl Workbench {
         id: usize,
         token: u32,
         result: Result<Value, String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if token == 0
+            && let Ok(event) = &result
+            && (self.receive_market_skills_event(event, cx)
+                || self.receive_market_avatars_event(event, cx))
+        {
+            return;
+        }
+        if self.receive_workbench_slots(id, token, &result, cx)
+            || self.receive_installed_edit(token, &result, cx)
+            || self.receive_market_directory(id, token, &result, cx)
+            || self.receive_market_avatars(id, token, &result, window, cx)
+            || self.receive_market_contributions(id, token, &result, window, cx)
+            || self.receive_market_mcp_extras(id, token, &result, cx)
+            || self.receive_market_controls(id, token, &result, window, cx)
+            || self.receive_market_add_wizard(id, token, &result, window, cx)
+            || self.receive_market_plugin_install(id, token, &result, cx)
+            || self.receive_market_nativeext(id, token, &result, window, cx)
+            || self.receive_market_publish(id, token, &result, window, cx)
+            || self.receive_market_servers(id, token, &result, window, cx)
+            || self.receive_market_skills(id, token, &result, window, cx)
+            || self.receive_market_views(id, token, &result, window, cx)
+            || self.receive_market_images(id, token, &result, cx)
+            || self.receive_market_computers(id, token, &result, window, cx)
+            || self.receive_overview_plugin_cards(id, token, &result, window, cx)
+            || self.receive_usage_plugin_cards(id, token, &result, window, cx)
+            || self.receive_search_plugin_sources(id, token, &result, cx)
+            || self.receive_plugin_export(id, token, &result, window, cx)
+        {
+            return;
+        }
         match self.live_market.apply_response_with_page(
             id,
             token,
@@ -3094,6 +3474,7 @@ impl Workbench {
         ) {
             ReceiveOutcome::Ignored => {}
             ReceiveOutcome::OverviewLoaded { start_discover } => {
+                self.invalidate_market_image_misses(cx);
                 if start_discover && self.page == Page::Marketplace {
                     self.request_live_market_discover(RemoteSource::All, false, cx);
                 }
@@ -3108,6 +3489,8 @@ impl Workbench {
                     && self.live_market.toggle_pending.is_empty()
                     && self.live_market.install_pending.is_none()
                     && self.live_market.uninstall_pending.is_none()
+                    && self.live_market.restore_pending.is_none()
+                    && !self.live_market.install.is_busy()
                     && self.live_market.mcp_accept_pending.is_none()
                     && self.live_market.mcp_oauth_connect_pending.is_empty()
                     && self.live_market.mcp_oauth_disconnect_pending.is_empty()
@@ -3127,6 +3510,8 @@ impl Workbench {
                 cx.notify();
             }
             ReceiveOutcome::Updated => {
+                self.sync_market_document(cx);
+                self.invalidate_market_image_misses(cx);
                 cx.notify();
             }
             ReceiveOutcome::ToggleFailed { code } => {
@@ -3178,6 +3563,28 @@ impl Workbench {
                 cx.notify();
             }
             ReceiveOutcome::PluginUninstallFailed { code } => {
+                self.live_market.local_dirty = true;
+                self.notice(market_error_label(&code, self.theme), cx);
+                self.request_live_market_overview(cx);
+                cx.notify();
+            }
+            ReceiveOutcome::PluginRestored { plugin_id, title } => {
+                if !self.is_remote_workspace() {
+                    self.live_settings.system.extensions.invalidate();
+                }
+                self.live_market.space = Some(MarketSpace::Installed);
+                self.live_market.installed_filter = Some(InstalledFilter::Plugins);
+                self.open_live_market_detail(LiveDetailTarget::InstalledPlugin(plugin_id), cx);
+                self.notice(
+                    if self.theme.zh {
+                        format!("已恢复插件：{title}")
+                    } else {
+                        format!("Restored plugin: {title}")
+                    },
+                    cx,
+                );
+            }
+            ReceiveOutcome::PluginRestoreFailed { code } => {
                 self.live_market.local_dirty = true;
                 self.notice(market_error_label(&code, self.theme), cx);
                 self.request_live_market_overview(cx);

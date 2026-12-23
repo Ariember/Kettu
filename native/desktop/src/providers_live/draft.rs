@@ -12,15 +12,17 @@ const MAX_MODELS: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndpointKeyPolicy {
+    Keep,
     Clear,
     Replace,
 }
 
 impl EndpointKeyPolicy {
-    pub(crate) fn as_wire(self) -> &'static str {
+    pub(crate) fn as_wire(self) -> Option<&'static str> {
         match self {
-            Self::Clear => "clear",
-            Self::Replace => "replace",
+            Self::Keep => None,
+            Self::Clear => Some("clear"),
+            Self::Replace => Some("replace"),
         }
     }
 }

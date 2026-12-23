@@ -2,10 +2,11 @@
 // The UI selects a previously advertised method. Re-read it immediately before
 // use so a changed account folder or executable requires a fresh selection.
 import { createHmac, randomBytes } from 'node:crypto'
-import type { AgentAuthMethod, AgentStatus, HostEvent } from '@shared/agent-host'
+import type { AgentAuthMethod, AgentProvider, AgentStatus, HostEvent } from '@shared/agent-host'
 import { supportsModelProviders } from '@shared/agent-providers'
-import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
+import { harnessOf, isAgentId, signsInWithKeyOnly, type AgentId } from '@shared/agents'
 import { redactLogText } from '@shared/log/process-log'
+import { orderSignInMethods, resolveSignInRecovery } from '@shared/sign-in-recovery'
 import { validateMarketBrowserUrl } from './authorization-url'
 import { PreviewError } from './protocol'
 import type { HostRequester } from './replica'
@@ -81,7 +82,8 @@ function usable(method: AgentAuthMethod): boolean {
 
 export function signInMethods(status: AgentStatus): WireSignIn[] {
   if (!available(status)) return []
-  return (status.authMethods ?? []).filter(usable).map((method) => ({
+  const ordered = orderSignInMethods(status.authMethods ?? [], { remote: false, wsl: false })
+  return ordered.filter(usable).map((method) => ({
     kind: method.type,
     name: label(method.name)!,
     description: label(method.description),
@@ -97,6 +99,119 @@ export function signInMethods(status: AgentStatus): WireSignIn[] {
             }))
         : [],
   }))
+}
+
+function providerMethod(provider: AgentProvider): AgentAuthMethod | null {
+  if (!provider.id || !provider.loginCommand) return null
+  const candidate: AgentAuthMethod = {
+    type: 'terminal',
+    id: `provider:${provider.id}`,
+    name: provider.name || provider.id,
+    command: provider.loginCommand,
+  }
+  return usable(candidate) ? candidate : null
+}
+
+function providerMethods(status: AgentStatus): AgentAuthMethod[] {
+  if (!available(status)) return []
+  return (status.providers ?? [])
+    .map(providerMethod)
+    .filter((method): method is AgentAuthMethod => method !== null)
+}
+
+/** Host-bound HMAC key for an agent provider's terminal login command, or null if absent/unsafe. */
+export function providerTerminalKey(status: AgentStatus, provider: AgentProvider): string | null {
+  if (!available(status)) return null
+  const method = providerMethod(provider)
+  return method ? methodKey(status, method) : null
+}
+
+/** Resolves a host-held provider login command immediately before launching a terminal. */
+export async function resolveProviderTerminalSignIn(
+  port: HostRequester,
+  value: unknown,
+): Promise<string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new PreviewError('invalid_request')
+  }
+  const request = value as Record<string, unknown>
+  if (
+    !isAgentId(request.agentId) ||
+    typeof request.providerId !== 'string' ||
+    !request.providerId ||
+    request.providerId.length > 128 ||
+    typeof request.key !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(request.key) ||
+    request.confirmed !== true
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  const current = (await port.request('agents.list', undefined)).find(
+    (item) => item.id === request.agentId,
+  )
+  if (!current || !available(current)) throw new PreviewError('agent_unavailable')
+  const provider = current.providers?.find((entry) => entry.id === request.providerId)
+  const method = provider ? providerMethod(provider) : null
+  if (!method || methodKey(current, method) !== request.key) {
+    throw new PreviewError('operation_restricted')
+  }
+  return method.command!
+}
+
+export interface WirePostClearAction {
+  kind: 'authenticate' | 'terminal' | 'choose'
+  key: string | null
+}
+
+/**
+ * Clears expired local credentials for an agent that explicitly supports recovery cleanup,
+ * returning the host-signed post-clear sign-in step matching upstream `resolveSignInRecovery`.
+ */
+export async function clearAgentCredentials(
+  port: HostRequester,
+  agentId: AgentId,
+): Promise<{ postClearAction: WirePostClearAction }> {
+  const current = (await port.request('agents.list', undefined)).find((item) => item.id === agentId)
+  if (!current || !available(current)) throw new PreviewError('agent_unavailable')
+  const ordered = orderSignInMethods(current.authMethods ?? [], { remote: false, wsl: false })
+  const recovery = resolveSignInRecovery({
+    status: current,
+    methods: ordered,
+    remote: false,
+    canRunTerminal: true,
+    keyOnly: signsInWithKeyOnly(current.id),
+    modelProviders: current.modelProviders !== undefined,
+  })
+  if (!recovery.canClearCredentials) throw new PreviewError('operation_restricted')
+  await port.request('agents.clearCredentials', { agentId })
+  const refreshed =
+    (await port.request('agents.list', undefined)).find((item) => item.id === agentId) ?? current
+  const postClear = recovery.postClearAction
+  if (postClear.kind === 'authenticate') {
+    const methodId = postClear.method.id
+    const target = (refreshed.authMethods ?? []).find(
+      (m) => m.type === 'agent' && m.id === methodId && usable(m),
+    )
+    return {
+      postClearAction: {
+        kind: target ? 'authenticate' : 'choose',
+        key: target ? methodKey(refreshed, target) : null,
+      },
+    }
+  }
+  if (postClear.kind === 'terminal') {
+    const methodId = postClear.method.id
+    const target = (refreshed.authMethods ?? []).find(
+      (m) => m.type === 'terminal' && m.id === methodId && usable(m),
+    )
+    return {
+      postClearAction: {
+        kind: target ? 'terminal' : 'choose',
+        key: target ? methodKey(refreshed, target) : null,
+      },
+    }
+  }
+  return { postClearAction: { kind: 'choose', key: null } }
 }
 
 // Antigravity uses a distinct piped OAuth session. Only the fallback selected by
@@ -152,12 +267,18 @@ async function resolveMethod(
   if (!isAgentId(agentId) || typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) {
     throw new PreviewError('invalid_request')
   }
+  const current = (await port.request('agents.list', undefined)).find((item) => item.id === agentId)
+  if (!current || !available(current)) throw new PreviewError('agent_unavailable')
+  // Native harness provider terminal logins carry a distinct host-bound HMAC key
+  // (`provider:<id>`) and are resolved independently of Kettu's model-provider gateway.
+  if (type === 'terminal') {
+    const providerLogin = providerMethods(current).find((m) => methodKey(current, m) === key)
+    if (providerLogin) return providerLogin
+  }
   if (supportsModelProviders(harnessOf(agentId))) {
     const config = await port.request('agentProviders.get', { agentId })
     if (config.officialDisabled) throw new PreviewError('operation_restricted')
   }
-  const current = (await port.request('agents.list', undefined)).find((item) => item.id === agentId)
-  if (!current || !available(current)) throw new PreviewError('agent_unavailable')
   const methods =
     harnessOf(current.id) === 'antigravity' ? googleTerminals(current) : (current.authMethods ?? [])
   const method = methods.find((m) => m.type === type && usable(m) && methodKey(current, m) === key)

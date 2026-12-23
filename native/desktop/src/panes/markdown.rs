@@ -143,14 +143,36 @@ pub(crate) fn render_file_preview(
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
+    render_file_preview_inner(markdown, opts, None, t, cx)
+}
+
+/// Renders a scrollable Markdown preview bound to a [`kettu_markdown::MarkdownScrollController`]
+/// so in-file search (`Mod+F`) can scroll directly to the matching line/block.
+pub(crate) fn render_file_preview_scrollable(
+    markdown: &str,
+    opts: FilePreviewOptions<'_>,
+    scroll: &kettu_markdown::MarkdownScrollController,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    render_file_preview_inner(markdown, opts, Some(scroll.clone()), t, cx)
+}
+
+fn render_file_preview_inner(
+    markdown: &str,
+    opts: FilePreviewOptions<'_>,
+    scroll: Option<kettu_markdown::MarkdownScrollController>,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
     let doc = parse_cached(markdown);
     let theme = build_theme(t, opts.body_font, opts.mono_font);
     let workbench_link = cx.entity().downgrade();
     let workbench_copy = cx.entity().downgrade();
 
-    MarkdownView::new(("file-md-preview", opts.scope), &doc, &theme)
+    let mut view = MarkdownView::new(("file-md-preview", opts.scope), &doc, &theme)
         .compact_padding(true)
-        .scrollable(false)
+        .scrollable(scroll.is_some())
         .mermaid_scope(opts.scope)
         .image_directory(opts.image_directory)
         .image_root(opts.image_root)
@@ -167,8 +189,11 @@ pub(crate) fn render_file_preview(
                     this.notice(this.theme.tr("Code copied", "已复制代码"), cx);
                 });
             }
-        })
-        .into_any_element()
+        });
+    if let Some(ctrl) = scroll {
+        view = view.scroll_controller(ctrl);
+    }
+    view.into_any_element()
 }
 
 /// Renders compact inline Markdown (with LaTeX, syntax highlighting, tables, and Mermaid)

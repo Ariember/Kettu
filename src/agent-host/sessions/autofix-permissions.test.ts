@@ -3,13 +3,15 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionSummary } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
 import type { PermissionOption, StopReason, ToolEntry } from '@shared/thread'
 import type { AgentManager } from '../agents'
 import type { PermissionRequest, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 
 const ALLOW_AND_DENY: PermissionOption[] = [
@@ -92,7 +94,7 @@ describe('AutoFix permission answers', () => {
       connection,
     }
     const sessions = new SessionManager({
-      platform: 'darwin',
+      platform: process.platform as Platform,
       agents: {
         has: () => true,
         assertEnabled: () => {},

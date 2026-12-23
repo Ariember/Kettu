@@ -5,7 +5,7 @@ use crate::{
         SubPage,
         controls::{
             card, danger_btn, first_group_head, ghost_btn, group_head, nav_row, page_header,
-            secondary_btn, setting_row, subpage_header,
+            secondary_btn, setting_row, subpage_header, switch_btn,
         },
     },
     ui::{Theme, col, icon, row},
@@ -127,7 +127,40 @@ fn session_folders(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     .when(!state.narrow, |el| {
                         el.min_h(px(if t.zh { 72. } else { 88. }))
                     }),
-                ),
+                )
+                .when(scratch.is_some(), |card| {
+                    card.child(setting_row(
+                        t,
+                        "storage-scratch-session-subdirs",
+                        state,
+                        false,
+                        t.setting("advanced.scratchSessionSubdirs.name"),
+                        Some(t.setting("advanced.scratchSessionSubdirs.description")),
+                        switch_btn(
+                            t,
+                            "scratch-session-subdirs",
+                            this.settings.scratch_session_subdirs,
+                            busy,
+                            cx,
+                            |this, _, cx| {
+                                this.settings.scratch_session_subdirs =
+                                    !this.settings.scratch_session_subdirs;
+                                this.sync_live_settings(cx);
+                                cx.notify();
+                            },
+                        ),
+                    ))
+                    .when(!this.settings.scratch_session_subdirs, |card| {
+                        card.child(
+                            div()
+                                .px(px(16.))
+                                .pb(px(12.))
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("shell-muted"))
+                                .child(t.setting("advanced.scratchSessionSubdirs.directWarning")),
+                        )
+                    })
+                }),
         )
         .when(prefs.folder_failed, |section| {
             section.child(

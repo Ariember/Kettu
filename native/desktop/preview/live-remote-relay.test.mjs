@@ -900,11 +900,123 @@ export async function verifyLiveRemoteRelay(mods) {
     })
     assert.equal(relay.clientOptions().relay.token(), null)
 
-    // After close(), enable() is a permanent no-op and pair() rejects.
+    // After close(), enable() is a permanent no-op and pair() / pairGroup() reject.
     relay.close()
     await relay.enable()
     assert.deepEqual(relay.snapshot(), { state: 'off', enabled: false, candidates: [] })
     assert.throws(() => relay.pair(1, 'any', 'Kettu Desktop'), { code: 'operation_restricted' })
+    assert.throws(
+      () =>
+        relay.pairGroup(
+          [
+            { pairId: 1, candidateId: 'a' },
+            { pairId: 2, candidateId: 'b' },
+          ],
+          'Kettu Desktop',
+        ),
+      { code: 'operation_restricted' },
+    )
+  }
+
+  {
+    // 6. pairGroup passes one shared PairGroup to pairDiscovered, returns pairId -> relayId map,
+    // rolls back on partial failure, and cleans up tracked pairIds on disable().
+    let failSecondPair = false
+    const mockClient = makeMockClient({
+      discoverImpl: async () => ({
+        state: 'ok',
+        hosts: [
+          {
+            relayId: RELAY_ID_B,
+            publicKey: makeKeyBase64(0x52),
+            name: 'Beta Linux',
+            platform: 'linux',
+          },
+          {
+            relayId: RELAY_ID_A,
+            publicKey: makeKeyBase64(0x51),
+            name: 'Alpha Mac',
+            platform: 'darwin',
+          },
+        ],
+      }),
+    })
+    const origPairDiscovered = mockClient.client.pairDiscovered
+    mockClient.client.pairDiscovered = (pairId, relayId, ownKey, model, group) => {
+      if (failSecondPair && mockClient.calls.pairDiscovered.length === 1) {
+        throw new Error('simulated second host failure')
+      }
+      return origPairDiscovered(pairId, relayId, ownKey, model, group)
+    }
+
+    const mockAccount = makeMockAccount({ accountId: 'acc-group' })
+    const relay = new LiveRemoteRelay(
+      () => mockClient.client,
+      () => {},
+    )
+    relay.bindAccount(
+      () => mockAccount.account,
+      () => true,
+    )
+    await relay.enable()
+    const [candBeta, candAlpha] = relay.snapshot().candidates
+    assert.ok(candBeta && candAlpha)
+
+    // Rejects fewer than 2 pairs or duplicate candidate IDs.
+    assert.throws(() => relay.pairGroup([{ pairId: 1, candidateId: candBeta.id }], 'Desktop'), {
+      code: 'invalid_request',
+    })
+    assert.throws(
+      () =>
+        relay.pairGroup(
+          [
+            { pairId: 1, candidateId: candBeta.id },
+            { pairId: 2, candidateId: candBeta.id },
+          ],
+          'Desktop',
+        ),
+      { code: 'invalid_request' },
+    )
+
+    // Partial failure rolls back already-started pairId via closePairing.
+    failSecondPair = true
+    assert.throws(
+      () =>
+        relay.pairGroup(
+          [
+            { pairId: 10, candidateId: candBeta.id },
+            { pairId: 11, candidateId: candAlpha.id },
+          ],
+          'Kettu Desktop',
+        ),
+      { code: 'request_failed' },
+    )
+    assert.deepEqual(mockClient.calls.closePairing, [10])
+    failSecondPair = false
+    mockClient.calls.pairDiscovered.length = 0
+    mockClient.calls.closePairing.length = 0
+
+    // Successful pairGroup shares one sorted PairGroup across both candidates.
+    const mapped = relay.pairGroup(
+      [
+        { pairId: 21, candidateId: candBeta.id },
+        { pairId: 22, candidateId: candAlpha.id },
+      ],
+      'Kettu Desktop',
+    )
+    assert.equal(mapped.get(21), RELAY_ID_B)
+    assert.equal(mapped.get(22), RELAY_ID_A)
+    assert.equal(mockClient.calls.pairDiscovered.length, 2)
+    const [call1, call2] = mockClient.calls.pairDiscovered
+    assert.ok(call1.group && call2.group)
+    assert.equal(call1.group.id, call2.group.id)
+    assert.deepEqual(call1.group.hosts, [RELAY_ID_A, RELAY_ID_B].sort())
+    assert.deepEqual(call2.group.hosts, [RELAY_ID_A, RELAY_ID_B].sort())
+
+    // disable() cancels both tracked group pairIds cleanly.
+    relay.disable()
+    assert.deepEqual(mockClient.calls.closePairing.sort(), [21, 22])
+    relay.close()
   }
 }
 

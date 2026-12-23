@@ -1,5 +1,6 @@
 use super::{
-    preview::ImagePreview,
+    host_sync,
+    preview::{ImagePreview, detect_image_format, parse_image_dimensions},
     selection::{COPY_BYTES, MAX_BYTES, Problem, Selection, check, selected},
 };
 use crate::{Theme, composer::ATTACHMENT_LIMIT};
@@ -9,11 +10,17 @@ use std::path::PathBuf;
 pub(in crate::composer) struct Prepared {
     pub(super) selection: Selection,
     pub(super) preview: Option<ImagePreview>,
+    pub(super) scaled_dimensions: Option<(u32, u32)>,
+}
+
+pub(in crate::composer) struct MemoryImage {
+    pub(super) name: Option<String>,
+    pub(super) image: Image,
 }
 
 pub(in crate::composer) enum Input {
     Paths(Vec<PathBuf>),
-    Clipboard(Vec<Image>),
+    MemoryImages(Vec<MemoryImage>),
 }
 
 impl Problem {
@@ -61,13 +68,41 @@ impl Problem {
     }
 }
 
-fn clipboard_image(image: Image, remaining: u64) -> Result<(Vec<u8>, &'static str), Problem> {
+struct PreparedImageCopy {
+    bytes: Vec<u8>,
+    extension: &'static str,
+    thumb_data_url: Option<String>,
+    scaled_dimensions: Option<(u32, u32)>,
+}
+
+fn clipboard_image(image: Image, remaining: u64) -> Result<PreparedImageCopy, Problem> {
     match image.format {
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Webp => {
-            if image.bytes.len() as u64 > remaining {
-                return Err(Problem::CopySize);
+            let needs_scale = image.bytes.len() as u64 > remaining
+                || parse_image_dimensions(&image.bytes)
+                    .is_some_and(|(w, h)| w > host_sync::IMAGE_SIDE || h > host_sync::IMAGE_SIDE);
+            if needs_scale {
+                if let Some(scaled) =
+                    host_sync::scale_image_for_attachment(&image.bytes, remaining as usize)
+                {
+                    return Ok(PreparedImageCopy {
+                        bytes: scaled.bytes,
+                        extension: scaled.extension,
+                        thumb_data_url: scaled.thumb_data_url,
+                        scaled_dimensions: scaled.scaled_dimensions,
+                    });
+                }
+                if image.bytes.len() as u64 > remaining {
+                    return Err(Problem::CopySize);
+                }
             }
-            Ok((image.bytes, image.format.extension()))
+            let thumb_data_url = host_sync::build_image_thumb_data_url(&image.bytes);
+            Ok(PreparedImageCopy {
+                bytes: image.bytes,
+                extension: image.format.extension(),
+                thumb_data_url,
+                scaled_dimensions: None,
+            })
         }
         #[cfg(windows)]
         ImageFormat::Bmp => {
@@ -82,34 +117,95 @@ fn clipboard_image(image: Image, remaining: u64) -> Result<(Vec<u8>, &'static st
             limits.max_alloc = Some(64 * 1024 * 1024);
             reader.limits(limits);
             let decoded = reader.decode().map_err(|_| Problem::Image)?;
-            // A fixed output slice also bounds the encoder when a small,
-            // compressed bitmap expands into a large PNG.
-            let mut bytes = vec![0; remaining as usize];
-            let mut png = std::io::Cursor::new(bytes.as_mut_slice());
-            if decoded.write_to(&mut png, image::ImageFormat::Png).is_err() {
-                return Err(if png.position() == remaining {
-                    Problem::CopySize
-                } else {
-                    Problem::Image
-                });
+            let needs_resize =
+                decoded.width() > host_sync::IMAGE_SIDE || decoded.height() > host_sync::IMAGE_SIDE;
+            if !needs_resize {
+                // Fast bounded PNG path for small screenshots.
+                let mut bytes = vec![0; remaining as usize];
+                let mut png = std::io::Cursor::new(bytes.as_mut_slice());
+                if decoded.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                    let size = png.position() as usize;
+                    bytes.truncate(size);
+                    let thumb_data_url = host_sync::build_image_thumb_data_url(&bytes);
+                    return Ok(PreparedImageCopy {
+                        bytes,
+                        extension: "png",
+                        thumb_data_url,
+                        scaled_dimensions: None,
+                    });
+                }
             }
-            let size = png.position() as usize;
-            bytes.truncate(size);
-            Ok((bytes, "png"))
+            // Fall back to bounded downscaling/re-encoding so 4K Windows screenshots fit cleanly.
+            let scaled = host_sync::scale_dynamic_image_for_attachment(decoded, remaining as usize)
+                .ok_or(Problem::CopySize)?;
+            Ok(PreparedImageCopy {
+                bytes: scaled.bytes,
+                extension: scaled.extension,
+                thumb_data_url: scaled.thumb_data_url,
+                scaled_dimensions: scaled.scaled_dimensions,
+            })
         }
         _ => Err(Problem::Image),
     }
 }
 
 pub(in crate::composer) fn decode_clipboard_image(image: Image) -> Option<(Vec<u8>, &'static str)> {
-    clipboard_image(image, COPY_BYTES).ok()
+    clipboard_image(image, COPY_BYTES)
+        .ok()
+        .map(|prepared| (prepared.bytes, prepared.extension))
+}
+
+pub(super) fn detect_memory_image(bytes: Vec<u8>) -> Result<Image, Problem> {
+    if bytes.is_empty() {
+        return Err(Problem::Image);
+    }
+    if let Some(format) = detect_image_format(&bytes) {
+        return Ok(Image::from_bytes(format, bytes));
+    }
+    #[cfg(windows)]
+    if bytes.starts_with(b"BM") {
+        return Ok(Image::from_bytes(ImageFormat::Bmp, bytes));
+    }
+    Err(Problem::Image)
+}
+
+fn sanitize_memory_image_name(raw: &str, ext: &str, taken: &[String]) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("screenshot")
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let trimmed = base.trim().trim_matches('.');
+    let stem = trimmed
+        .rsplit_once('.')
+        .filter(|(head, tail)| !head.is_empty() && !tail.is_empty() && tail.len() <= 5)
+        .map_or(trimmed, |(head, _)| head);
+    let stem = if stem.is_empty() { "screenshot" } else { stem };
+    let mut candidate = format!("{stem}.{ext}");
+    let mut n = 2usize;
+    while taken.iter().any(|existing| existing == &candidate) {
+        candidate = format!("{stem}-{n}.{ext}");
+        n += 1;
+    }
+    candidate
 }
 
 impl Input {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Paths(paths) => paths.len(),
-            Self::Clipboard(images) => images.len(),
+            Self::MemoryImages(images) => images.len(),
         }
     }
 
@@ -117,10 +213,12 @@ impl Input {
         self,
         project: &str,
         first: usize,
+        existing_names: &[String],
         zh: bool,
     ) -> Result<Vec<Prepared>, Problem> {
         let mut items = Vec::new();
         let mut remaining = COPY_BYTES;
+        let mut taken: Vec<String> = existing_names.to_vec();
         match self {
             Self::Paths(paths) => {
                 for path in paths {
@@ -137,24 +235,50 @@ impl Input {
                     } else {
                         None
                     };
-                    items.push(Prepared { selection, preview });
+                    let scaled_dimensions = if selection.copy().is_some() && selection.image() {
+                        preview.as_ref().and_then(ImagePreview::dimensions)
+                    } else {
+                        None
+                    };
+                    taken.push(selection.name().to_owned());
+                    items.push(Prepared {
+                        selection,
+                        preview,
+                        scaled_dimensions,
+                    });
                 }
             }
-            Self::Clipboard(images) => {
-                for (index, image) in images.into_iter().enumerate() {
-                    let (bytes, ext) = clipboard_image(image, remaining)?;
-                    remaining -= bytes.len() as u64;
-                    let number = first + index;
-                    let name = if zh {
-                        format!("图片 {number}.{ext}")
-                    } else {
-                        format!("Image {number}.{ext}")
+            Self::MemoryImages(images) => {
+                let mut unnamed_idx = 0usize;
+                for MemoryImage { name, image } in images {
+                    let prepared = clipboard_image(image, remaining)?;
+                    remaining -= prepared.bytes.len() as u64;
+                    let resolved_name = match name {
+                        Some(raw) => sanitize_memory_image_name(&raw, prepared.extension, &taken),
+                        None => {
+                            let number = first + unnamed_idx;
+                            unnamed_idx += 1;
+                            if zh {
+                                format!("图片 {number}.{}", prepared.extension)
+                            } else {
+                                format!("Image {number}.{}", prepared.extension)
+                            }
+                        }
                     };
-                    let selection = Selection::from_bytes(name, bytes, true)?;
+                    taken.push(resolved_name.clone());
+                    let selection = Selection::from_image_bytes(
+                        resolved_name,
+                        prepared.bytes,
+                        prepared.thumb_data_url,
+                    )?;
                     let preview = selection
                         .copy()
                         .and_then(|copy| ImagePreview::from_bytes(copy.clone()));
-                    items.push(Prepared { selection, preview });
+                    items.push(Prepared {
+                        selection,
+                        preview,
+                        scaled_dimensions: prepared.scaled_dimensions,
+                    });
                 }
             }
         }
@@ -179,7 +303,22 @@ pub(super) fn pasted(images: &[&Image]) -> Result<Input, Problem> {
     {
         return Err(Problem::Size);
     }
-    Ok(Input::Clipboard(images.iter().copied().cloned().collect()))
+    Ok(Input::MemoryImages(
+        images
+            .iter()
+            .copied()
+            .cloned()
+            .map(|image| MemoryImage { name: None, image })
+            .collect(),
+    ))
+}
+
+pub(super) fn memory_image(name: Option<String>, bytes: Vec<u8>) -> Result<Input, Problem> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(Problem::Size);
+    }
+    let image = detect_memory_image(bytes)?;
+    Ok(Input::MemoryImages(vec![MemoryImage { name, image }]))
 }
 
 #[cfg(test)]
@@ -201,7 +340,7 @@ mod tests {
         fs::write(&outside, b"external").unwrap();
         let project = project.to_str().unwrap();
         let items = Input::Paths(vec![file, folder, outside.clone()])
-            .prepare(project, 1, false)
+            .prepare(project, 1, &[], false)
             .unwrap();
         let selections: Vec<_> = items.into_iter().map(|item| item.selection).collect();
         let wire = serde_json::to_value(selections).unwrap();
@@ -232,26 +371,103 @@ mod tests {
     #[test]
     fn invalid_clipboard_images_cannot_become_placeholder_prompts() {
         let image = Image::from_bytes(ImageFormat::Png, b"text".to_vec());
-        assert_eq!(clipboard_image(image.clone(), 1), Err(Problem::CopySize));
+        assert!(matches!(
+            clipboard_image(image.clone(), 1),
+            Err(Problem::CopySize)
+        ));
         let batch = pasted(&[&image]).unwrap();
-        assert!(matches!(batch.prepare("", 1, true), Err(Problem::Image)));
+        assert!(matches!(
+            batch.prepare("", 1, &[], true),
+            Err(Problem::Image)
+        ));
         assert!(matches!(
             pasted(&[&image; ATTACHMENT_LIMIT + 1]),
             Err(Problem::Limit)
         ));
+        assert!(matches!(
+            memory_image(Some("screenshot.png".into()), b"not-an-image".to_vec()),
+            Err(Problem::Image)
+        ));
+    }
+
+    #[test]
+    fn memory_screenshot_reuses_paste_recognition_scaling_and_deduplicates_names() {
+        let img = image::DynamicImage::new_rgb8(2400, 1200);
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let input = memory_image(Some("screenshot.png".into()), png.clone()).unwrap();
+        let items = input.prepare("", 1, &[], false).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].selection.image());
+        assert_eq!(items[0].scaled_dimensions, Some((2000, 1000)));
+        let first_name = items[0].selection.name().to_owned();
+        assert!(first_name == "screenshot.jpg" || first_name == "screenshot.png");
+        let wire = serde_json::to_value(&items[0].selection).unwrap();
+        assert_eq!(wire["kind"], "picture");
+        assert!(
+            wire["thumb"]
+                .as_str()
+                .is_some_and(host_sync::is_valid_thumb_data_url)
+        );
+
+        let second = memory_image(Some("screenshot.png".into()), png)
+            .unwrap()
+            .prepare("", 2, &[first_name.clone()], false)
+            .unwrap();
+        assert_ne!(second[0].selection.name(), first_name);
+        assert!(second[0].selection.name().starts_with("screenshot-2."));
+    }
+
+    #[test]
+    fn oversized_external_and_project_images_are_downscaled_with_thumbs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_canonical_path(temp.path().canonicalize().unwrap());
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let img = image::DynamicImage::new_rgb8(2400, 1200);
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let external = root.join("retina.png");
+        let internal = project.join("diagram.png");
+        fs::write(&external, &png).unwrap();
+        fs::write(&internal, &png).unwrap();
+
+        let project_str = project.to_str().unwrap();
+        let items = Input::Paths(vec![external, internal])
+            .prepare(project_str, 1, &[], false)
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert!(item.selection.image());
+            assert!(item.selection.copy().is_some());
+            let dims = item.preview.as_ref().and_then(ImagePreview::dimensions);
+            assert_eq!(dims, Some((2000, 1000)));
+            let wire = serde_json::to_value(&item.selection).unwrap();
+            assert_eq!(wire["kind"], "picture");
+            assert!(
+                wire["thumb"]
+                    .as_str()
+                    .is_some_and(host_sync::is_valid_thumb_data_url)
+            );
+        }
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_bitmap_paste_produces_a_png_copy() {
+    fn windows_bitmap_paste_produces_a_png_copy_and_scales_oversized_bmp() {
         let mut data = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(1, 1)
             .write_to(&mut data, image::ImageFormat::Bmp)
             .unwrap();
         let image = Image::from_bytes(ImageFormat::Bmp, data.into_inner());
-        assert_eq!(clipboard_image(image.clone(), 1), Err(Problem::CopySize));
+        assert!(matches!(
+            clipboard_image(image.clone(), 1),
+            Err(Problem::CopySize)
+        ));
         let batch = pasted(&[&image]).unwrap();
-        let items = batch.prepare("", 2, true).unwrap();
+        let items = batch.prepare("", 2, &[], true).unwrap();
         assert_eq!(items[0].selection.name(), "图片 2.png");
         assert!(items[0].selection.image());
         assert!(
@@ -263,5 +479,20 @@ mod tests {
         );
         let preview = items[0].preview.as_ref().unwrap();
         assert_eq!(preview.dimensions(), Some((1, 1)));
+
+        let mut big_bmp = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2400, 1200)
+            .write_to(&mut big_bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let big = Image::from_bytes(ImageFormat::Bmp, big_bmp.into_inner());
+        let scaled = pasted(&[&big]).unwrap().prepare("", 1, &[], false).unwrap();
+        assert_eq!(scaled[0].scaled_dimensions, Some((2000, 1000)));
+        assert_eq!(
+            scaled[0]
+                .preview
+                .as_ref()
+                .and_then(ImagePreview::dimensions),
+            Some((2000, 1000))
+        );
     }
 }

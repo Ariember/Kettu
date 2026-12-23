@@ -2,12 +2,14 @@
 // Tier-1 declarative specs project to structured display rows and safe editable controls.
 // Tier-2 HTML cards NEVER expose raw HTML source in thread projections: only sanitized fallback
 // text + dismiss, while binding an irreversible digest of HTML and state for explicit local open.
+import { ARTIFACT_ID } from '@shared/artifacts'
 import {
   evalGenUiCondition,
   evalGenUiExpr,
   GENUI_KEY_PATTERN,
   GENUI_LIMITS,
   interpolateGenUiText,
+  validateGenUiHtml,
   validateGenUiSpec,
   validateGenUiState,
   type GenUiButtonNode,
@@ -173,6 +175,8 @@ export interface WireGenUi {
   charts?: WireGenUiChart[]
   submitActions: WireGenUiSubmitAction[]
   canSave: boolean
+  canPromote?: boolean
+  hasArtifact?: boolean
   blockedReasons?: string[]
 }
 
@@ -982,9 +986,14 @@ function buildWireGenUiSpecPayload(
   }
 }
 
+export interface GenUiProjectOptions {
+  allowLocalHtmlWindow?: boolean
+}
+
 export function projectGenUiEntry(
   entry: GenUiEntry,
   helpers: GenUiProjectHelpers,
+  options?: GenUiProjectOptions,
 ): ProjectedReviewEntry {
   const { sanitizeLine, sanitizeMultiline, computeDigest, buildBody, pushRow } = helpers
   const cleanTitle = sanitizeLine(entry.title, MAX_TITLE_CHARS) || 'Interactive card'
@@ -992,6 +1001,11 @@ export function projectGenUiEntry(
   const isActive = entry.status === 'active'
   const isInteractiveStatus = isWaiting || isActive
   const stateObj: GenUiState = entry.state && typeof entry.state === 'object' ? entry.state : {}
+  const hasArtifact = typeof entry.artifactId === 'string' && ARTIFACT_ID.test(entry.artifactId)
+  const htmlWindowAllowed = options?.allowLocalHtmlWindow === true
+  const validHtml = entry.mode === 'html' && validateGenUiHtml(entry.html).ok
+  const canPromoteHtml =
+    entry.mode === 'html' && !hasArtifact && entry.status !== 'error' && validHtml
 
   let status: WireReviewStatus
   switch (entry.status) {
@@ -1020,8 +1034,15 @@ export function projectGenUiEntry(
   let genui: WireGenUi
 
   if (entry.mode === 'html') {
-    // STRICT SECURITY: NEVER execute or expose raw entry.html source.
-    pushRow(rows, 'Mode', 'HTML micro-app (not executed in GPUI)')
+    // STRICT SECURITY: NEVER execute or expose raw entry.html source in thread projections.
+    const canOpenLocalHtml = htmlWindowAllowed && validHtml && entry.status !== 'error'
+    pushRow(
+      rows,
+      'Mode',
+      canOpenLocalHtml
+        ? 'HTML micro-app (isolated offline window)'
+        : 'HTML micro-app (not executed in GPUI)',
+    )
     pushRow(rows, 'Interaction', entry.interaction)
     if (entry.submission) {
       pushRow(rows, 'Submitted', entry.submission.summary ?? entry.submission.action)
@@ -1032,10 +1053,15 @@ export function projectGenUiEntry(
     if (fallback.text) previewText = fallback.text
 
     if (isInteractiveStatus) {
-      unsupported = 'unsupported_kind'
-      warning =
-        'HTML micro-apps are not executed in GPUI for safety. Showing fallback text only; you may dismiss this card.'
+      if (!canOpenLocalHtml) {
+        unsupported = 'unsupported_kind'
+        warning =
+          'HTML micro-apps are not executed in GPUI for safety. Showing fallback text only; you may dismiss this card.'
+      }
       actions.push({ id: 'dismiss', style: 'secondary' })
+    }
+    if (hasArtifact) {
+      actions.push({ id: 'open', style: 'secondary' })
     }
     genui = {
       mode: 'html',
@@ -1043,7 +1069,11 @@ export function projectGenUiEntry(
       fields: [],
       submitActions: [],
       canSave: false,
-      ...(isInteractiveStatus ? { blockedReasons: ['html_mode_not_executed'] } : {}),
+      ...(canPromoteHtml ? { canPromote: true } : {}),
+      ...(hasArtifact ? { hasArtifact: true } : {}),
+      ...(isInteractiveStatus && !canOpenLocalHtml
+        ? { blockedReasons: ['html_mode_not_executed'] }
+        : {}),
     }
   } else {
     const specCheck = entry.spec
@@ -1093,20 +1123,25 @@ export function projectGenUiEntry(
             actions.push({ id: 'save', style: 'secondary' })
           }
           if (built.hasPossibleSubmit) {
-            actions.push({ id: 'submit', style: 'primary', confirm: true })
+            actions.push({ id: 'submit', style: 'primary' })
           }
         }
         actions.push({ id: 'dismiss', style: 'secondary' })
       }
+      if (hasArtifact) {
+        actions.push({ id: 'open', style: 'secondary' })
+      }
 
-      genui = built.genui
+      genui = hasArtifact ? { ...built.genui, hasArtifact: true } : built.genui
     }
   }
 
   const summary =
     entry.status === 'waiting'
       ? entry.mode === 'html'
-        ? 'Waiting · HTML card (dismiss only)'
+        ? htmlWindowAllowed && validHtml
+          ? 'Waiting · HTML interactive card'
+          : 'Waiting · HTML card (dismiss only)'
         : 'Waiting for your response'
       : entry.status === 'active'
         ? 'Interactive card'
@@ -1129,6 +1164,7 @@ export function projectGenUiEntry(
     status: entry.status,
     title: entry.title,
     state: stateObj,
+    artifactId: hasArtifact ? entry.artifactId : null,
     submission: entry.submission ?? null,
     // Bind spec structure for spec cards; for HTML cards bind an irreversible HTML hash plus
     // metadata & fallback, never leaking raw HTML source into the projected payload.

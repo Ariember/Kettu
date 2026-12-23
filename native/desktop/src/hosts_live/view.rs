@@ -3,17 +3,19 @@
 //! confirmation, pairing progress/cancel, online status, reconnect, two-step remove
 //! confirmation, and entry actions to remote sessions and remote desktop.
 pub(super) mod detail;
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, ElementId, Entity, FontWeight, Hsla, MouseButton, Role,
-    SharedString, Stateful, Window, div, prelude::*, px,
+    AnyElement, BoxShadow, Context, Div, ElementId, Entity, FontWeight, Hsla, KeyDownEvent,
+    Modifiers, MouseButton, Role, SharedString, Stateful, Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 
 use super::{
     ActionNotice, AddMode, HostConnState, HostItem, IdentityStatus, PairingMode, PairingPhase,
-    PairingState, PendingRelayConfirm, PendingRemove, RelayCandidate, RelayProblem, RelayState,
-    Snapshot, SshStep, StopReason, ValidatedSsh, format_confirm_code, pairing_failure_message,
-    platform_icon, platform_label, relay_reason_message, safe_error_message, via_label,
+    PairingState, PendingRemove, RelayCandidate, RelayProblem, RelayState, Snapshot, SshStep,
+    StopReason, ValidatedSsh, format_confirm_code, pairing_failure_message, platform_icon,
+    platform_label, relay_reason_message, safe_error_message, via_label,
 };
 use crate::{
     Workbench,
@@ -36,6 +38,12 @@ pub(super) struct BannerTone {
     pub(super) glyph: &'static str,
 }
 
+pub(super) fn is_activate_key(event: &KeyDownEvent) -> bool {
+    !event.is_held
+        && event.keystroke.modifiers == Modifiers::default()
+        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+}
+
 pub(super) fn button(t: Theme, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     row()
         .id(id)
@@ -51,6 +59,50 @@ pub(super) fn button(t: Theme, id: impl Into<ElementId>, label: &str) -> Statefu
             ])
         })
         .cursor_pointer()
+}
+
+pub(super) fn activate_button(
+    t: Theme,
+    id: impl Into<ElementId>,
+    label: &str,
+    cx: &mut Context<Workbench>,
+    on_activate: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+) -> Stateful<Div> {
+    let on_click = Rc::new(on_activate);
+    let on_key = Rc::clone(&on_click);
+    button(t, id, label)
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if is_activate_key(event) {
+                window.prevent_default();
+                cx.stop_propagation();
+                on_key(this, window, cx);
+            }
+        }))
+}
+
+pub(super) fn activate_stop_button(
+    t: Theme,
+    id: impl Into<ElementId>,
+    label: &str,
+    cx: &mut Context<Workbench>,
+    on_activate: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+) -> Stateful<Div> {
+    let on_click = Rc::new(on_activate);
+    let on_key = Rc::clone(&on_click);
+    button(t, id, label)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            on_click(this, window, cx);
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if is_activate_key(event) {
+                window.prevent_default();
+                cx.stop_propagation();
+                on_key(this, window, cx);
+            }
+        }))
 }
 
 pub(super) fn status_pill(t: Theme, tone: PillTone, label: &str) -> Div {
@@ -339,7 +391,13 @@ fn host_state_badge(t: Theme, host: &HostItem) -> (&'static str, PillTone) {
     match host.state {
         HostConnState::Online => (t.tr("Online", "在线"), PillTone::Success),
         HostConnState::Connecting => (t.tr("Connecting…", "正在连接…"), PillTone::Accent),
-        HostConnState::Offline => (t.tr("Offline", "离线"), PillTone::Neutral),
+        HostConnState::Offline => {
+            if let Some(paused) = host.wsl_paused {
+                (paused.label(t), PillTone::Neutral)
+            } else {
+                (t.tr("Offline", "离线"), PillTone::Neutral)
+            }
+        }
         HostConnState::Stopped => match host.stop_reason {
             Some(StopReason::Removed) => (t.tr("Removed", "已被移除"), PillTone::Warning),
             Some(StopReason::UpdateClient) => {
@@ -396,7 +454,13 @@ fn ssh_step_text(t: Theme, pairing: &PairingState) -> String {
     }
 }
 
-fn render_mode_tabs(t: Theme, current: AddMode, cx: &mut Context<Workbench>) -> Div {
+fn render_mode_tabs(
+    t: Theme,
+    current: AddMode,
+    wsl_supported: bool,
+    wsl_active: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let options = [
         (AddMode::Link, t.setting("hosts.add.tabs.link")),
         (AddMode::Ssh, "SSH"),
@@ -408,7 +472,7 @@ fn render_mode_tabs(t: Theme, current: AddMode, cx: &mut Context<Workbench>) -> 
         .rounded(px(8.))
         .bg(t.c("segment-track"));
     for (idx, (mode, label)) in options.into_iter().enumerate() {
-        let active = mode == current;
+        let active = !wsl_active && mode == current;
         let seg = button(t, ("live-hosts-mode", idx), label)
             .aria_selected(active)
             .h(px(26.))
@@ -435,6 +499,39 @@ fn render_mode_tabs(t: Theme, current: AddMode, cx: &mut Context<Workbench>) -> 
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !active {
                     this.set_live_hosts_add_mode(mode, window, cx);
+                }
+            }))
+            .child(SharedString::from(label.to_owned()));
+        track = track.child(seg);
+    }
+    if wsl_supported {
+        let label = t.setting("hosts.add.tabs.wsl");
+        let seg = button(t, "live-hosts-mode-wsl", label)
+            .aria_selected(wsl_active)
+            .h(px(26.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .justify_center()
+            .text_size(px(t.ui - 0.5))
+            .font_weight(if wsl_active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if wsl_active {
+                t.c("segment-text-active")
+            } else {
+                t.c("segment-text")
+            })
+            .when(wsl_active, |s| {
+                s.bg(t.c("segment-thumb"))
+                    .border_1()
+                    .border_color(t.c("segment-thumb-border"))
+            })
+            .when(!wsl_active, |s| s.hover(|h| h.text_color(t.c("shell-ink"))))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !wsl_active {
+                    this.open_add_wsl_tab(window, cx);
                 }
             }))
             .child(SharedString::from(label.to_owned()));
@@ -584,6 +681,13 @@ fn render_notice_banner(
                 format!("Reconnect requested for {name}")
             }
         }
+        ActionNotice::HostDisconnected(name) => {
+            if t.zh {
+                format!("已断开与 {name} 的连接")
+            } else {
+                format!("Disconnected from {name}")
+            }
+        }
         ActionNotice::HostRemoved(name) => {
             if t.zh {
                 format!("已从这台电脑移除 {name}")
@@ -616,6 +720,7 @@ fn render_notice_banner(
 }
 
 fn render_pairing_banner(
+    this: &Workbench,
     t: Theme,
     narrow: bool,
     busy: bool,
@@ -680,6 +785,10 @@ fn render_pairing_banner(
                     PillTone::Neutral,
                     t.tr("Working…", "处理中…"),
                 ))
+            } else if pairing.mode == PairingMode::Relay
+                && let Some(relay_actions) = this.render_single_relay_match_actions(cx)
+            {
+                relay_actions
             } else {
                 row().child(ghost_btn(
                     t,
@@ -688,6 +797,29 @@ fn render_pairing_banner(
                     cx,
                     |this, _, cx| this.cancel_host_pairing(cx),
                 ))
+            };
+            let confirm_detail = if pairing.mode == PairingMode::Relay {
+                if pairing.matched {
+                    t.tr(
+                        "Codes match. Approve this computer on the remote host or on a paired phone.",
+                        "验证码已确认一致，请在对方电脑或已配对手机上批准添加。",
+                    )
+                } else {
+                    t.tr(
+                        "Check that the remote computer (or a paired phone) shows this same 6-digit code, then click Codes match.",
+                        "请核对对方电脑（或已配对手机）显示相同的 6 位验证码，然后点击「验证码一致」。",
+                    )
+                }
+            } else if pairing.confirm_code.is_some() {
+                t.tr(
+                    "Verify the 6-digit code matches on the remote computer before approving there. Nothing is added until then.",
+                    "请先核对对方电脑显示相同的 6 位验证码，再点击确认添加；在那之前不会完成添加。",
+                )
+            } else {
+                t.tr(
+                    "Connected and waiting for approval on the remote computer. Nothing is added until then.",
+                    "已连上，正在等待对方电脑点击确认添加；在那之前不会完成添加。",
+                )
             };
             render_banner(
                 t,
@@ -699,17 +831,7 @@ fn render_pairing_banner(
                     glyph: "Shield01Icon",
                 },
                 t.tr("Confirm on the remote computer", "请在对方电脑上确认"),
-                Some(if pairing.confirm_code.is_some() {
-                    t.tr(
-                        "Verify the 6-digit code matches on the remote computer before approving there. Nothing is added until then.",
-                        "请先核对对方电脑显示相同的 6 位验证码，再点击确认添加；在那之前不会完成添加。",
-                    )
-                } else {
-                    t.tr(
-                        "Connected and waiting for approval on the remote computer. Nothing is added until then.",
-                        "已连上，正在等待对方电脑点击确认添加；在那之前不会完成添加。",
-                    )
-                }),
+                Some(confirm_detail),
                 code_badge,
                 actions,
             )
@@ -1031,64 +1153,69 @@ fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let form_error = this.live_hosts.form_error;
 
     let update = this.live_hosts.update_name();
+    let wsl_supported = this.wsl_supported();
+    let wsl_active = update.is_none() && wsl_supported && this.live_hosts.wsl.tab_active;
     let mut body = col().gap(px(12.)).when(update.is_none(), |el| {
-        el.child(render_mode_tabs(t, mode, cx))
+        el.child(render_mode_tabs(t, mode, wsl_supported, wsl_active, cx))
     });
 
-    match mode {
-        AddMode::Link => {
-            body = body.child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .line_height(px(17.))
-                    .text_color(t.c("shell-muted"))
-                    .child(
-                        update
-                            .map_or_else(
-                                || t.setting("hosts.add.hint").to_owned(),
-                                |name| {
-                                    t.setting("hosts.page.updateRelay.hint")
-                                        .replace("{{name}}", name)
-                                },
-                            )
-                            .replace("<code>", "")
-                            .replace("</code>", ""),
-                    ),
-            );
-            if let Some(link_input) = &this.live_hosts.link_input {
-                let invalid = form_error == Some(super::FormError::InvalidLink);
-                let field = styled_input(t, link_input, true, invalid);
-                let submit = if busy {
-                    status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…"))
+    if wsl_active {
+        body = body.child(this.render_add_wsl_panel(cx));
+    } else {
+        match mode {
+            AddMode::Link => {
+                body = body.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .line_height(px(17.))
+                        .text_color(t.c("shell-muted"))
+                        .child(
+                            update
+                                .map_or_else(
+                                    || t.setting("hosts.add.hint").to_owned(),
+                                    |name| {
+                                        t.setting("hosts.page.updateRelay.hint")
+                                            .replace("{{name}}", name)
+                                    },
+                                )
+                                .replace("<code>", "")
+                                .replace("</code>", ""),
+                        ),
+                );
+                if let Some(link_input) = &this.live_hosts.link_input {
+                    let invalid = form_error == Some(super::FormError::InvalidLink);
+                    let field = styled_input(t, link_input, true, invalid);
+                    let submit = if busy {
+                        status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…"))
+                            .into_any_element()
+                    } else {
+                        primary_btn(
+                            t,
+                            "live-hosts-submit-link",
+                            t.setting(if update.is_some() {
+                                "hosts.page.updateRelay.submit"
+                            } else {
+                                "hosts.add.add"
+                            }),
+                            Some("Link01Icon"),
+                            cx,
+                            |this, window, cx| this.submit_host_pairing_link(window, cx),
+                        )
                         .into_any_element()
-                } else {
-                    primary_btn(
-                        t,
-                        "live-hosts-submit-link",
-                        t.setting(if update.is_some() {
-                            "hosts.page.updateRelay.submit"
-                        } else {
-                            "hosts.add.add"
-                        }),
-                        Some("Link01Icon"),
-                        cx,
-                        |this, window, cx| this.submit_host_pairing_link(window, cx),
-                    )
-                    .into_any_element()
-                };
-                let bar = if narrow {
-                    col().gap(px(8.)).child(field).child(row().child(submit))
-                } else {
-                    row()
-                        .gap(px(8.))
-                        .child(field.flex_1().min_w_0())
-                        .child(div().flex_shrink_0().child(submit))
-                };
-                body = body.child(field_block(t, t.setting("hosts.add.label"), bar));
+                    };
+                    let bar = if narrow {
+                        col().gap(px(8.)).child(field).child(row().child(submit))
+                    } else {
+                        row()
+                            .gap(px(8.))
+                            .child(field.flex_1().min_w_0())
+                            .child(div().flex_shrink_0().child(submit))
+                    };
+                    body = body.child(field_block(t, t.setting("hosts.add.label"), bar));
+                }
             }
-        }
-        AddMode::Ssh => {
-            body = body.child(
+            AddMode::Ssh => {
+                body = body.child(
                 div()
                     .text_size(px(t.ui - 1.))
                     .line_height(px(17.))
@@ -1101,55 +1228,58 @@ fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                         .to_owned(),
                     )),
             );
-            if let (Some(target_in), Some(port_in), Some(key_in)) = (
-                &this.live_hosts.ssh_target_input,
-                &this.live_hosts.ssh_port_input,
-                &this.live_hosts.ssh_key_input,
-            ) {
-                let target_bad = matches!(
-                    form_error,
-                    Some(super::FormError::MissingSshTarget | super::FormError::InvalidSshTarget)
-                );
-                let port_bad = form_error == Some(super::FormError::InvalidSshPort);
-                let key_bad = form_error == Some(super::FormError::InvalidKeyFile);
-                let target_field = field_block(
-                    t,
-                    t.tr("SSH address", "SSH 地址"),
-                    styled_input(t, target_in, true, target_bad),
-                );
-                let port_field = field_block(
-                    t,
-                    t.tr("Port (optional)", "端口（选填）"),
-                    styled_input(t, port_in, true, port_bad),
-                );
-                let top_row = if narrow {
-                    col().gap(px(10.)).child(target_field).child(port_field)
-                } else {
-                    row()
-                        .gap(px(10.))
-                        .child(target_field.flex_1().min_w_0())
-                        .child(port_field.w(px(140.)).flex_shrink_0())
-                };
-                let key_field = field_block(
-                    t,
-                    t.tr("Key file path (optional)", "密钥文件路径（选填）"),
-                    styled_input(t, key_in, true, key_bad),
-                );
-                let actions = row().justify_end().gap(px(8.)).child(if busy {
-                    status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…"))
-                        .into_any_element()
-                } else {
-                    primary_btn(
+                if let (Some(target_in), Some(port_in), Some(key_in)) = (
+                    &this.live_hosts.ssh_target_input,
+                    &this.live_hosts.ssh_port_input,
+                    &this.live_hosts.ssh_key_input,
+                ) {
+                    let target_bad = matches!(
+                        form_error,
+                        Some(
+                            super::FormError::MissingSshTarget | super::FormError::InvalidSshTarget
+                        )
+                    );
+                    let port_bad = form_error == Some(super::FormError::InvalidSshPort);
+                    let key_bad = form_error == Some(super::FormError::InvalidKeyFile);
+                    let target_field = field_block(
                         t,
-                        "live-hosts-stage-ssh",
-                        t.tr("Review & deploy…", "核对并部署…"),
-                        Some("ComputerTerminal01Icon"),
-                        cx,
-                        |this, window, cx| this.stage_ssh_host_add(window, cx),
-                    )
-                    .into_any_element()
-                });
-                body = body.child(top_row).child(key_field).child(actions);
+                        t.tr("SSH address", "SSH 地址"),
+                        styled_input(t, target_in, true, target_bad),
+                    );
+                    let port_field = field_block(
+                        t,
+                        t.tr("Port (optional)", "端口（选填）"),
+                        styled_input(t, port_in, true, port_bad),
+                    );
+                    let top_row = if narrow {
+                        col().gap(px(10.)).child(target_field).child(port_field)
+                    } else {
+                        row()
+                            .gap(px(10.))
+                            .child(target_field.flex_1().min_w_0())
+                            .child(port_field.w(px(140.)).flex_shrink_0())
+                    };
+                    let key_field = field_block(
+                        t,
+                        t.tr("Key file path (optional)", "密钥文件路径（选填）"),
+                        styled_input(t, key_in, true, key_bad),
+                    );
+                    let actions = row().justify_end().gap(px(8.)).child(if busy {
+                        status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…"))
+                            .into_any_element()
+                    } else {
+                        primary_btn(
+                            t,
+                            "live-hosts-stage-ssh",
+                            t.tr("Review & deploy…", "核对并部署…"),
+                            Some("ComputerTerminal01Icon"),
+                            cx,
+                            |this, window, cx| this.stage_ssh_host_add(window, cx),
+                        )
+                        .into_any_element()
+                    });
+                    body = body.child(top_row).child(key_field).child(actions);
+                }
             }
         }
     }
@@ -1244,10 +1374,10 @@ fn render_relay_candidate_row(
         primary_btn(
             t,
             ("live-hosts-relay-pair", idx),
-            t.tr("Pair…", "配对…"),
+            t.tr("Connect", "连接"),
             Some("Link01Icon"),
             cx,
-            move |this, _, cx| this.stage_pair_relay_candidate(pair_id.clone(), cx),
+            move |this, _, cx| this.pair_relay_candidate(pair_id.clone(), cx),
         )
         .into_any_element()
     };
@@ -1271,93 +1401,6 @@ fn render_relay_candidate_row(
     row_el.border_t_1().border_color(t.c("border-subtle"))
 }
 
-fn render_relay_confirm_banner(
-    t: Theme,
-    narrow: bool,
-    busy: bool,
-    confirm: &PendingRelayConfirm,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let (title, detail, submit_label) = match confirm {
-        PendingRelayConfirm::Enable { .. } => (
-            t.tr(
-                "Find computers on your Kettu account?",
-                "查找当前 Kettu 账号下的电脑？",
-            )
-            .to_owned(),
-            t.tr(
-                "Uses a short-lived Kettu relay token for this session while cloud services are enabled. Does not auto-pair, enable inbound access, or persist across restarts.",
-                "本次会话将在云服务启用且已登录时使用短期官方中继凭据查找同账号电脑。不会自动配对、不会开启本机入站，且重启不保留。",
-            )
-            .to_owned(),
-            t.tr("Confirm & search", "确认查找"),
-        ),
-        PendingRelayConfirm::Pair {
-            candidate_name,
-            platform,
-            ..
-        } => {
-            let plat = platform_label(platform);
-            let title = if t.zh {
-                format!("通过中继与「{candidate_name}」配对？")
-            } else {
-                format!("Pair with {candidate_name} over Kettu relay?")
-            };
-            let detail = if t.zh {
-                format!(
-                    "将向 {candidate_name}（{plat}）发起单向出站配对，仍需在对方电脑核对 6 位验证码后才会完成添加。"
-                )
-            } else {
-                format!(
-                    "Starts a one-way outbound pairing request to {candidate_name} ({plat}). You will still verify a 6-digit code on that computer before it is added."
-                )
-            };
-            (title, detail, t.tr("Confirm & pair", "确认配对"))
-        }
-    };
-
-    let actions = if busy {
-        row().child(status_pill(
-            t,
-            PillTone::Neutral,
-            t.tr("Working…", "处理中…"),
-        ))
-    } else {
-        row()
-            .gap(px(6.))
-            .child(ghost_btn(
-                t,
-                "live-hosts-relay-cancel-confirm",
-                t.tr("Cancel", "取消"),
-                cx,
-                |this, _, cx| this.cancel_relay_confirm(cx),
-            ))
-            .child(primary_btn(
-                t,
-                "live-hosts-relay-submit-confirm",
-                submit_label,
-                Some("Shield01Icon"),
-                cx,
-                |this, _, cx| this.confirm_relay_action(cx),
-            ))
-    };
-
-    render_banner(
-        t,
-        narrow,
-        BannerTone {
-            bg: t.c("settings-warn-bg"),
-            border: t.c("border-subtle"),
-            fg: t.c("settings-warn-ink"),
-            glyph: "Alert02Icon",
-        },
-        &title,
-        Some(&detail),
-        None,
-        actions,
-    )
-}
-
 fn render_relay_discovery_block(
     this: &Workbench,
     snapshot: &Snapshot,
@@ -1369,22 +1412,14 @@ fn render_relay_discovery_block(
     let busy = this.live_hosts.is_busy();
     let pairing_in_flight = this.live_hosts.pairing_in_flight();
     let key_failed = snapshot.identity.key_failed;
-    let confirm = this
-        .live_hosts
-        .confirm_relay
-        .as_ref()
-        .filter(|c| c.still_valid_for(snapshot));
 
     if !this.account_hosts_visible() {
         return None;
     }
     let rows = this.settings.row_state();
     let searching = relay.state == RelayState::Loading;
-    let search_allowed = !busy
-        && !key_failed
-        && !searching
-        && confirm.is_none()
-        && relay.reason.as_deref() != Some("unsupported");
+    let search_allowed =
+        !busy && !key_failed && !searching && relay.reason.as_deref() != Some("unsupported");
     let refresh = |app: &mut Workbench, _: &mut Window, cx: &mut Context<Workbench>| {
         if app.live.is_none() {
             return app.hosting_needs_service(cx);
@@ -1398,12 +1433,13 @@ fn render_relay_discovery_block(
         {
             app.refresh_relay_discovery(cx)
         } else {
-            app.stage_enable_relay_discovery(cx)
+            app.enable_relay_discovery(cx)
         }
     };
     let actions = row()
         .gap(px(6.))
         .flex_wrap()
+        .when_some(this.render_connect_all_button(cx), |el, btn| el.child(btn))
         .when(search_allowed, |el| {
             el.child(controls::secondary_btn(
                 t,
@@ -1521,20 +1557,15 @@ fn render_relay_discovery_block(
             retry,
         ));
     }
-    let mut wrapper = col()
-        .child(head)
-        .child(list)
-        .child(group_note(t, t.setting("hosts.account.note")));
-    if let Some(pending_confirm) = confirm {
-        wrapper = wrapper.child(render_relay_confirm_banner(
-            t,
-            narrow,
-            busy,
-            pending_confirm,
-            cx,
-        ));
-    }
-    Some(wrapper)
+    Some(
+        col()
+            .child(head)
+            .when_some(this.render_connect_all_panel(cx), |el, panel| {
+                el.child(panel)
+            })
+            .child(list)
+            .child(group_note(t, t.setting("hosts.account.note"))),
+    )
 }
 
 impl Workbench {
@@ -1546,11 +1577,6 @@ impl Workbench {
             return false;
         };
         relay.enabled
-            || self
-                .live_hosts
-                .confirm_relay
-                .as_ref()
-                .is_some_and(|c| c.still_valid_for(snapshot))
             || self.live_hosts.incoming.snapshot.as_ref().is_some_and(|s| {
                 s.cloud
                     || s.relay
@@ -1588,7 +1614,7 @@ impl Workbench {
                     .child(t.setting("hosts.keyFailed")),
             );
         } else if let Some(pairing) = state.snapshot.as_ref().and_then(|s| s.pairing.as_ref()) {
-            body = body.child(render_pairing_banner(t, narrow, busy, pairing, cx));
+            body = body.child(render_pairing_banner(self, t, narrow, busy, pairing, cx));
         } else if let Some(confirm) = &state.confirm_ssh {
             body = body.child(render_ssh_confirm_banner(t, narrow, busy, confirm, cx));
         } else if self.live.is_none() {
@@ -1784,7 +1810,7 @@ impl Workbench {
         }
 
         if !add_open && let Some(pairing) = snapshot.pairing.as_ref() {
-            section = section.child(render_pairing_banner(t, narrow, busy, pairing, cx));
+            section = section.child(render_pairing_banner(self, t, narrow, busy, pairing, cx));
         }
 
         if let Some(confirm) = confirm_remove.as_ref()

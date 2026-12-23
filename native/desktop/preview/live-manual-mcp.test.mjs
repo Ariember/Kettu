@@ -407,7 +407,7 @@ export function verifyLiveManualMcp({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const resolve = { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } }
   const [{ module: guardMod }, { module: pasteMod }, { module: configMod }] = await Promise.all([
     runnerImport(path.join(import.meta.dirname, 'live-manual-mcp.ts'), {

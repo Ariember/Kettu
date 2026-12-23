@@ -11,6 +11,7 @@ mod ops;
 mod rollback;
 mod setup;
 mod task_folder;
+mod turns;
 mod verify;
 
 pub use ops::{NativeWorktreeOp, WorktreeHostCall, start_worktree_op};

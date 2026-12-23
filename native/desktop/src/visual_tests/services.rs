@@ -13,6 +13,7 @@ use std::path::Path;
 
 const PROJECT: &str = "/workspace/Orbit";
 mod browser;
+mod extensions;
 mod pages;
 mod permissions;
 mod session;
@@ -64,6 +65,13 @@ pub(super) async fn exercise(
                 {"id":"antigravity","name":"Google Antigravity","state":"unchecked","models":[],"modes":[]}
             ]}), window, cx);
             assert!(app.live.as_ref().unwrap().discovering);
+            let cleanup = commands.try_recv().expect("missing startup session cleanup");
+            let Request::Service { service: "sessions", token, data } = cleanup.request else {
+                panic!("expected sessions.removeEmpty before opening a project");
+            };
+            assert_eq!(cleanup.id, 0);
+            assert_eq!(data, json!({"action":"removeEmpty","keepHandles":[]}));
+            assert!(app.receive_session_controls(cleanup.id,token,&Ok(json!({"action":"removeEmpty","kept":0})),window,cx));
             let open = commands.try_recv().expect("missing startup project");
             assert_eq!(open.id, app.active);
             assert!(matches!(open.request, Request::AddProject {path} if path == PROJECT));
@@ -119,6 +127,25 @@ pub(super) async fn exercise(
                 };
                 let action = data["action"].as_str().unwrap_or("");
                 match (service,action) {
+                    ("sessions","discard" | "prepare" | "attachEarly") => {
+                        let reply = match action {
+                            "prepare" => {
+                                let agent = data["agentId"].as_str().unwrap();
+                                assert!(!agent.is_empty());
+                                json!({"action":"prepare","prepared":{
+                                    "agentId":agent, "projectPath":data["projectPath"],
+                                    "preparedHandle":"a".repeat(48),"options":[],"notices":[]
+                                }, "reused":false})
+                            },
+                            "attachEarly" => json!({"action":action,"handle":data["handle"].as_str().unwrap(),"attached":true,"throttled":false}),
+                            _ => json!({"action":"discard","discarded":data.get("preparedHandle").is_some()}),
+                        };
+                        assert!(app.receive_session_controls(id,token,&Ok(reply),window,cx));
+                    }
+                    ("sessions","reportDrafts") => {
+                        let count = data["handles"].as_array().unwrap().len();
+                        assert!(app.receive_session_controls(id,token,&Ok(json!({"action":"reportDrafts","count":count})),window,cx));
+                    }
                     ("search","search") => app.receive_search(id,token,Ok(session::search()),window,cx),
                     // Fixed synthetic response for Ctrl+K live resource projection (`search/resources`).
                     ("search","resources") => {
@@ -129,6 +156,19 @@ pub(super) async fn exercise(
                     ("settings", "themeState" | "themeAssets") => {
                         let reply = crate::settings::themes::visual::response(&data);
                         app.receive_settings(id, token, Ok(reply), window, cx);
+                    }
+                    ("settings","sessionBrowser") => {
+                        let reply = match data["command"].as_str() {
+                            Some("overview") => json!({"action":"sessionBrowser","command":"overview",
+                                "profiles":[],"directConnected":false,"pendingShared":false}),
+                            Some("focusSession") => json!({"action":"sessionBrowser","command":"focusSession","ok":true}),
+                            command => panic!("unexpected session browser command {command:?}"),
+                        };
+                        assert!(app.receive_session_browser(id,token,&Ok(reply),window,cx));
+                    }
+                    ("hosting","presence") => {
+                        let present = data["present"].as_bool().unwrap();
+                        app.receive_hosting(id,token,Ok(json!({"ok":true,"present":present})),window,cx);
                     }
                     ("settings","browserConnection") =>
                         app.receive_settings(id,token,Ok(connector.respond(&data)),window,cx),
@@ -294,6 +334,10 @@ pub(super) async fn exercise(
                         let mode = if action == "networkProxy" { "environment" } else { "follow" };
                         app.receive_settings(id, token, Ok(json!({"mode":mode})), window, cx);
                     }
+                    ("settings", "agentDraftReport") => {
+                        assert_eq!(data,json!({"action":"agentDraftReport","origin":null,"sessionId":null,"agentId":null,"error":null,"language":app.theme.tr("en","zh-CN")}));
+                        app.receive_settings(id,token,Ok(json!({"draft":null,"agent":null,"fallbackFrom":null})),window,cx);
+                    }
                     ("settings", "diagnostics") => {
                         app.receive_settings(id, token, Ok(response_reports.respond(&data)), window, cx);
                     }
@@ -305,11 +349,20 @@ pub(super) async fn exercise(
                             })), window, cx,
                         );
                     }
-                    ("settings", "repositoryStar") => {
-                        assert_eq!(data, json!({"action": "repositoryStar", "operation": "status"}));
-                        app.receive_settings(
-                            id, token, Ok(json!({"gh": false, "starred": false, "revision": 1})), window, cx,
-                        );
+                    ("settings", "broughtSites") => {
+                            assert_eq!(data, json!({"action":"broughtSites"}));
+                            app.receive_settings(id, token, Ok(json!({"revision":1,"sites":[]})), window, cx);
+                        }
+                        ("settings", "repositoryStar") => {
+                        let operation = data["operation"].as_str().unwrap();
+                        assert!(matches!(operation, "prompt" | "status"));
+                        assert_eq!(data, json!({"action":"repositoryStar","operation":operation}));
+                        let mut status = json!({"gh": false, "starred": false, "revision": 1});
+                        if operation == "prompt" {
+                            status["card"] = json!(false);
+                            status["line"] = json!(false);
+                        }
+                        app.receive_settings(id, token, Ok(status), window, cx);
                     }
                     ("settings","today") => app.receive_settings(id,token,Ok(json!({
                         "total":48320,"cost":1.84,"unpriced":0,"recorded":true,"logs":[],"scanning":false
@@ -519,26 +572,14 @@ pub(super) async fn exercise(
                         "agents":[],
                         "projects":[]
                     })),window,cx),
-                    ("market","overview") => app.receive_market(id,token,Ok(json!({
-                        "action":"overview",
-                        "generatedAt":0,
-                        "cloudEnabled":false,
-                        "signedIn":false
-                    })),window,cx),
+                    ("market", _) => app.receive_market(id,token,Ok(extensions::market(action, &data)),window,cx),
+                    ("settings", "hostWorkspaces") => app.receive_settings(id, token, Ok(json!({"revision":1,"workspaces":[]})),window,cx),
+                    ("settings", "hostFilter") => app.receive_settings(id, token, Ok(json!({"action":action,"filter":data["filter"]})),window,cx),
                     ("hosts", "list") => {
                         assert_eq!(data, json!({"action": "list"}));
                         app.receive_hosts(id, token, Ok(json!({"revision": 1, "hosts": []})), window, cx);
                     }
-                    ("bots","list") => {
-                        assert_eq!(data, json!({"action": "list"}));
-                        app.receive_bots(
-                            id,
-                            token,
-                            Ok(json!({"action": "list", "bots": [], "requests": []})),
-                            window,
-                            cx,
-                        );
-                    }
+                    ("bots", _) => app.receive_bots(id,token,Ok(extensions::bots(action, &data)),window,cx),
                     (other_service, other_action) => {
                         panic!(
                             "unexpected service request in visual_tests::services: ({other_service:?}, {other_action:?}) payload={data}"

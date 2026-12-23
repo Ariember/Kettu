@@ -406,6 +406,43 @@ mod tests {
             .expect_err("escaping symlink must be rejected");
             assert_eq!(escaped, TransferError::OutsideProject);
 
+            // Leading-space relative paths like " /secret.txt" must stay project-scoped
+            // instead of being trimmed into an absolute path (#7228).
+            assert!(download::is_raw_path_relative(" /secret.txt", false));
+            assert!(download::is_raw_path_relative(" /secret.txt", true));
+            assert!(download::is_raw_path_relative(" ~/secret.txt", false));
+            assert!(download::is_raw_path_relative(" C:\\secret.txt", true));
+            assert!(download::is_raw_path_relative(" note.txt", false));
+            assert!(!download::is_raw_path_relative("/secret.txt", false));
+            assert!(!download::is_raw_path_relative("~/secret.txt", false));
+            assert!(!download::is_raw_path_relative("C:\\secret.txt", true));
+
+            let space_dir = project.join(" ");
+            #[cfg(unix)]
+            let space_linked = {
+                use std::os::unix::fs::symlink;
+                symlink(&outside, &space_dir).is_ok()
+            };
+            #[cfg(windows)]
+            let space_linked = {
+                use std::os::windows::fs::symlink_dir;
+                symlink_dir(&outside, &space_dir).is_ok()
+            };
+            #[cfg(not(any(unix, windows)))]
+            let space_linked = false;
+            if space_linked {
+                let space_escape = DownloadState::open(
+                    space_dir.join("secret.txt").to_string_lossy().as_ref(),
+                    DownloadOpenParams {
+                        project_path: Some(project.to_string_lossy().into_owned()),
+                        raw_path: Some(" /secret.txt".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .expect_err("leading-space symlink escape must be rejected");
+                assert_eq!(space_escape, TransferError::OutsideProject);
+            }
+
             let ok = DownloadState::open(
                 safe_link.to_string_lossy().as_ref(),
                 DownloadOpenParams {

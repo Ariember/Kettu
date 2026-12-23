@@ -2,16 +2,22 @@
 // (plugins, built-in skills, MCP status/insights) so first paint is instant, while loading
 // remote/slow sources (catalog, skills, ownPlugins, community) asynchronously per source
 // without blocking local management, search, or shutdown.
+import { createRedactor } from '@shared/log/redact'
 import type { HostEvent, McpStatus, McpToolSummary } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
 import {
   communityAbout,
   communityDescription,
   communityName,
+  kettuId,
   type CommunityItem,
+  type CommunityDirectory,
 } from '@shared/market-community'
 import {
+  DIRECTORY_CURSOR,
   HANDLE,
+  isPublishableKind,
+  type MarketDirectorySort,
   LISTING_ID,
   type MarketRuntimeTier,
   type PublishableKind,
@@ -54,6 +60,9 @@ import {
 } from '@shared/plugins'
 import {
   isPluginNoticeKind,
+  normalizePluginNoticeKinds,
+  samePluginNoticeKinds,
+  togglePluginNoticeKind,
   PLUGIN_CHANNEL_ID,
   type PluginNoticeKind,
 } from '@shared/plugin-channels'
@@ -70,6 +79,11 @@ import {
 } from './live-market-import'
 import {
   isDiffReviewHandle,
+  isSafeMcpNoticeId,
+  parseCliAgentsPatch,
+  type CliAgentsPatch,
+  parseExternalMcpPatch,
+  type ExternalMcpPatch,
   MarketMcpLifecycle,
   strictToolName,
   type WireMcpDetail,
@@ -80,13 +94,37 @@ import {
   type WireMcpToolDiff,
 } from './live-market-mcp'
 import {
+  isCandidateHandle,
   isPlanHandle,
+  isSafeLocalPluginPath,
   isSafeOptionalVersion,
+  isSafeRecallId,
   MarketPluginLifecycle,
+  normalizeGithubPluginUrl,
+  type PluginInspectMeta,
+  type PluginInspectTarget,
+  type WirePluginDiscoveryResult,
   type WirePluginInstallPreview,
 } from './live-market-plugins'
 import type { LiveMcpInstall } from './live-mcp-install'
-import type { ServiceContext } from './live-services'
+import type { Service, ServiceContext } from './live-services'
+import type { LiveNative } from './live-native'
+import type { LiveSettings } from './live-settings'
+import { MarketAdd } from './live-market-add'
+import { MarketAvatars } from './live-market-avatars'
+import { MarketContributions } from './live-market-contributions'
+import { MarketControls } from './live-market-controls'
+import { MarketNativeExtensions } from './live-market-nativeext'
+import { MarketPublish } from './live-market-publish'
+import { MarketServers, type RemoteMarketAdmin } from './live-market-servers'
+import { MarketSkills } from './live-market-skills'
+import { MarketViews } from './live-market-views'
+import { MarketImages } from './live-market-images'
+import { MarketSlots, type SlotAppearanceStore } from './live-market-slots'
+import { MarketComputers } from './live-market-computers'
+import type { RemoteHub } from './live-remote-hub'
+import { THOUGHT_TRANSLATE_MAX_CHARS } from '@shared/agent-host'
+import { redactMcpPreviewUrl } from '@shared/mcp-terminal'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
 export type {
@@ -100,18 +138,16 @@ export type {
   WireMcpOAuthState,
   WireMcpSessionState,
   WireMcpToolDiff,
+  WirePluginDiscoveryResult,
   WirePluginInstallPreview,
 }
 
-const MAX_QUERY_CHARS = 120
+const MAX_QUERY_CHARS = 100
 const MAX_ID_CHARS = 160
 const MAX_TITLE_CHARS = 160
 const MAX_DESC_CHARS = 400
-const MAX_ABOUT_CHARS = 2400
-const MAX_SKILL_MD_CHARS = 8000
-const MAX_LIST_ITEMS = 250
-const MAX_DETAIL_TOOLS = 200
-const MAX_SKILL_FILES = 60
+const MAX_ABOUT_CHARS = THOUGHT_TRANSLATE_MAX_CHARS
+const MAX_SKILL_MD_CHARS = 256 * 1024
 const EVENT_COALESCE_MS = 500
 
 const MARKET_KINDS = new Set(['all', 'plugins', 'skills', 'mcp', 'workflows', 'themes'] as const)
@@ -139,11 +175,28 @@ const DISCOVER_KEYS = new Set(['action', 'source', 'mode'])
 const SEARCH_KEYS = new Set(['action', 'query', 'kind'])
 const DETAIL_KEYS = new Set(['action', 'kind', 'id'])
 const SET_PLUGIN_ENABLED_KEYS = new Set(['action', 'pluginId', 'enabled'])
+const redactDescription = createRedactor()
+const CHANNEL_KINDS_KEYS = new Set(['action', 'pluginId', 'channel', 'kinds'])
 const CHANNEL_KEYS = new Set(['action', 'pluginId', 'channel', 'kind', 'enabled'])
-const INSPECT_PLUGIN_KEYS = new Set(['action', 'listingId'])
-const INSTALL_PLUGIN_KEYS = new Set(['action', 'handle', 'listingId', 'version', 'confirm'])
+const DISCOVER_PLUGINS_KEYS = new Set(['action', 'sourceKind', 'url', 'path'])
+const INSPECT_PLUGIN_KEYS = new Set(['action', 'listingId', 'source', 'meta'])
+const INSPECT_SOURCE_KETTU_KEYS = new Set(['kind', 'id'])
+const INSPECT_SOURCE_GITHUB_KEYS = new Set(['kind', 'url'])
+const INSPECT_SOURCE_LOCAL_KEYS = new Set(['kind', 'path'])
+const INSPECT_SOURCE_CANDIDATE_KEYS = new Set(['kind', 'handle'])
+const INSPECT_META_KEYS = new Set(['publisher', 'official', 'title'])
+const INSTALL_PLUGIN_KEYS = new Set([
+  'action',
+  'handle',
+  'listingId',
+  'version',
+  'acceptRecall',
+  'includeRequired',
+  'confirm',
+])
 const DISCARD_PLAN_KEYS = new Set(['action', 'handle'])
-const UNINSTALL_PLUGIN_KEYS = new Set(['action', 'pluginId', 'version', 'confirm'])
+const UNINSTALL_PLUGIN_KEYS = new Set(['action', 'pluginId', 'version', 'undoable', 'confirm'])
+const RESTORE_PLUGIN_KEYS = new Set(['action', 'pluginId'])
 const CHECK_MCP_KEYS = new Set(['action', 'serverId'])
 const RECONNECT_SESSION_MCP_KEYS = new Set(['action', 'serverId'])
 const ACCEPT_MCP_TOOLS_KEYS = new Set(['action', 'serverId', 'handle', 'names', 'confirm'])
@@ -162,7 +215,86 @@ const DISCARD_MCP_KEYS = new Set(['action'])
 const SAFE_KETTU_ORIGIN = /^@[a-z0-9][a-z0-9-]{0,31}\/[a-z0-9][a-z0-9._-]{0,63}$/
 const SAFE_MCP_ID = /^[A-Za-z0-9._:/@-]{1,160}$/
 
+type DirectoryScope = {
+  q?: string
+  sort?: MarketDirectorySort
+  kind?: PublishableKind
+  runtimeTier?: MarketRuntimeTier
+  publisher?: string
+  category?: string
+  cursor?: string
+  refresh?: boolean
+}
+
+function directoryScope(data: Record<string, unknown>): DirectoryScope {
+  const { q, kind, sort, runtimeTier, publisher, category, cursor, refresh } = data
+  if (
+    Object.keys(data).some(
+      (k) =>
+        ![
+          'action',
+          'q',
+          'kind',
+          'sort',
+          'runtimeTier',
+          'publisher',
+          'category',
+          'cursor',
+          'refresh',
+        ].includes(k),
+    )
+  ) {
+    throw new PreviewError('unexpected_field')
+  }
+  if (
+    (q !== undefined &&
+      (typeof q !== 'string' || !q.trim() || q.length > MAX_QUERY_CHARS || hasForbiddenChars(q))) ||
+    (sort !== undefined && sort !== 'popular' && sort !== 'recent' && sort !== 'official') ||
+    (kind !== undefined && !isPublishableKind(kind)) ||
+    (publisher !== undefined && (typeof publisher !== 'string' || !HANDLE.test(publisher))) ||
+    (category !== undefined &&
+      (typeof category !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(category))) ||
+    (cursor !== undefined && (typeof cursor !== 'string' || !DIRECTORY_CURSOR.test(cursor))) ||
+    (runtimeTier !== undefined && runtimeTier !== 1 && runtimeTier !== 2 && runtimeTier !== 3) ||
+    (refresh !== undefined && typeof refresh !== 'boolean')
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  return {
+    ...(q ? { q: q.trim() } : {}),
+    ...(kind ? { kind } : {}),
+    ...(sort ? { sort } : {}),
+    ...(runtimeTier ? { runtimeTier } : {}),
+    ...(publisher ? { publisher } : {}),
+    ...(category ? { category } : {}),
+    ...(cursor ? { cursor } : {}),
+    ...(refresh ? { refresh } : {}),
+  }
+}
+
+function projectCommunityPage(res: CommunityDirectory, locale: string, images: MarketImages) {
+  if (!res || !Array.isArray(res.items)) throw new PreviewError('request_failed')
+  const projectItems = (items: CommunityItem[]) =>
+    (Array.isArray(items) ? items : [])
+      .map((item) => projectCommunityItem(item, locale, images))
+      .filter((item) => item !== null)
+  return {
+    items: projectItems(res.items),
+    yours: projectItems(res.yours),
+    signedIn: res.signedIn === true,
+    next: res.next && DIRECTORY_CURSOR.test(res.next) ? res.next : null,
+    total:
+      typeof res.total === 'number' && Number.isSafeInteger(res.total) && res.total >= 0
+        ? res.total
+        : null,
+    hasMore: Boolean(res.next),
+    hasError: Boolean(res.error),
+  }
+}
+
 type ParsedRequest =
+  | { action: 'communityPage'; scope: DirectoryScope }
+  | { action: 'translateListing'; text: string; language: string }
   | { action: 'overview'; refresh: boolean }
   | { action: 'discover'; source: DiscoverSourceTarget; mode: DiscoverMode }
   | { action: 'search'; query: string; kind: MarketKindFilter }
@@ -170,16 +302,37 @@ type ParsedRequest =
   | { action: 'setPluginEnabled'; pluginId: string; enabled: boolean }
   | { action: 'getPluginChannels' }
   | {
+      action: 'setPluginChannelKinds'
+      pluginId: string
+      channel: string
+      kinds: PluginNoticeKind[]
+    }
+  | {
       action: 'setPluginChannel'
       pluginId: string
       channel: string
       kind: PluginNoticeKind
       enabled: boolean
     }
-  | { action: 'inspectPlugin'; listingId: string }
-  | { action: 'installPlugin'; handle: string; listingId: string; version: string }
+  | { action: 'discoverPlugins'; sourceKind: 'github'; url: string }
+  | { action: 'discoverPlugins'; sourceKind: 'local'; path: string }
+  | { action: 'inspectPlugin'; target: PluginInspectTarget; meta?: PluginInspectMeta }
+  | {
+      action: 'installPlugin'
+      handle: string
+      listingId?: string | null
+      version?: string | null
+      acceptRecall?: string | null
+      includeRequired?: boolean
+    }
   | { action: 'discardPluginPlan'; handle?: string }
-  | { action: 'uninstallPlugin'; pluginId: string; version: string | null }
+  | {
+      action: 'uninstallPlugin'
+      pluginId: string
+      version?: string | null
+      undoable?: boolean
+    }
+  | { action: 'restorePlugin'; pluginId: string }
   | { action: 'checkMcpServer'; serverId: string }
   | { action: 'reconnectSessionMcp'; serverId: string }
   | { action: 'acceptMcpTools'; serverId: string; handle: string; names: string[] }
@@ -193,6 +346,10 @@ type ParsedRequest =
   | { action: 'addMcp'; handle: string }
   | { action: 'manageMcp'; handle: string; operation: McpManageOperation }
   | { action: 'manualMcp' }
+  | { action: 'mcpDiscoveryNotice' | 'externalMcpStatus' | 'rotateExternalToken' }
+  | { action: 'dismissMcpNotice'; id: string }
+  | { action: 'updateExternalMcp'; patch: ExternalMcpPatch }
+  | { action: 'updateCliAgents'; patch: CliAgentsPatch }
   | { action: 'discardMcp' }
 
 export interface WireCatalogServer {
@@ -259,11 +416,13 @@ export interface WireAgentOwnSkill {
 
 export interface WireCommunityItem {
   id: string
+  installedId?: string
   handle: string
   slug: string
   name: string
   description: string
-  kind: 'agent-plugin' | 'skill' | 'mcp-server' | 'workflow' | 'theme' | 'plugin'
+  kind: CommunityItem['kind']
+  themeModes?: ('light' | 'dark')[]
   official: boolean
   version: string | null
   installs: number | null
@@ -284,6 +443,7 @@ export interface WirePluginPermission {
 
 interface WireNotificationChannel {
   id: string
+  description?: string
   title: string
   kinds: PluginNoticeKind[]
 }
@@ -301,7 +461,7 @@ export interface WireInstalledPlugin {
   origin: string | null
   development: boolean
   enabled: boolean
-  state: 'ready' | 'needsSetup' | 'off' | 'error'
+  state: ReturnType<typeof pluginState>
   scriptState: 'idle' | 'active' | 'disabled' | null
   status: string | null
   native: boolean
@@ -418,6 +578,10 @@ export interface WireRemoteSkillsData {
 }
 
 export interface WireCommunityData {
+  next: string | null
+  total: number | null
+  featured: WireCommunityItem[]
+  featuredError: boolean
   signedIn: boolean
   items: WireCommunityItem[]
   yours: WireCommunityItem[]
@@ -445,12 +609,7 @@ export interface WireMarketOverview {
     stale: boolean
     hasError: boolean
   }
-  community: {
-    items: WireCommunityItem[]
-    yours: WireCommunityItem[]
-    hasMore: boolean
-    hasError: boolean
-  }
+  community: WireCommunityData
   plugins: {
     installed: WireInstalledPlugin[]
     own: WireAgentOwnPlugin[]
@@ -477,13 +636,15 @@ export interface WireMarketSearch {
   kind: MarketKindFilter
   mcp: WireCatalogServer[]
   community: WireCommunityItem[]
+  next: string | null
+  total: number | null
   mcpHasError: boolean
   communityHasError: boolean
 }
 
 export interface WirePluginSettingSummary {
   key: string
-  type: 'boolean' | 'string' | 'select' | 'secret' | 'url'
+  type: PluginSetting['type']
   title: string
   description: string
   required: boolean
@@ -520,6 +681,8 @@ export type WireMarketDetailPayload =
       state: 'listed' | 'taken-down' | 'gone'
       item: WireCommunityItem | null
       about: string | null
+      avatarPreviewIds?: string[]
+      screenshotCount?: number
       adds: { label: string; items: string[] }[]
       hasServer: boolean
       hasBundle: boolean
@@ -568,15 +731,24 @@ function sanitizeText(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return ''
   let clean = value
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]/g, ' ')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]/gu, ' ')
     .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[link]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted]')
     .replace(/\s+/g, ' ')
     .trim()
   if (clean.length > maxLen) {
-    clean = clean.slice(0, maxLen - 1).trimEnd() + '…'
+    clean =
+      clean
+        .slice(0, maxLen - 1)
+        .replace(/[\ud800-\udbff]$/u, '')
+        .trimEnd() + '…'
   }
   return clean
+}
+
+function documentLink(raw: string) {
+  if (!/^https?:\/\//i.test(raw) || redactMcpPreviewUrl(raw) !== raw) return '[link]'
+  return raw
 }
 
 function sanitizeMultilineText(value: unknown, maxLen: number): string {
@@ -584,12 +756,16 @@ function sanitizeMultilineText(value: unknown, maxLen: number): string {
   let clean = value
     .replace(/\r\n/g, '\n')
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]/g, '')
-    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[link]')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]/gu, '')
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, documentLink)
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted]')
     .trim()
   if (clean.length > maxLen) {
-    clean = clean.slice(0, maxLen - 1).trimEnd() + '…'
+    clean =
+      clean
+        .slice(0, maxLen - 1)
+        .replace(/[\ud800-\udbff]$/u, '')
+        .trimEnd() + '…'
   }
   return clean
 }
@@ -663,7 +839,6 @@ function projectCatalogSection(section: CatalogSection): WireCatalogSection | nu
   const id = safeTokenLabel(section.id, 40)
   if (!id) return null
   const items = (Array.isArray(section.items) ? section.items : [])
-    .slice(0, MAX_LIST_ITEMS)
     .map(projectCatalogServer)
     .filter((item): item is WireCatalogServer => item !== null)
   return { id, items }
@@ -737,8 +912,13 @@ function projectAgentOwnSkill(skill: AgentOwnSkill): WireAgentOwnSkill | null {
   }
 }
 
-function projectCommunityItem(item: CommunityItem, locale: string): WireCommunityItem | null {
+function projectCommunityItem(
+  item: CommunityItem,
+  locale: string,
+  images?: MarketImages,
+): WireCommunityItem | null {
   if (!item || typeof item.id !== 'string' || !LISTING_ID.test(item.id)) return null
+  images?.recordCommunityItem(item)
   const handle =
     typeof item.handle === 'string' && HANDLE.test(item.handle) ? item.handle : 'community'
   const slug = safeTokenLabel(item.slug, 80) ?? item.id
@@ -748,6 +928,7 @@ function projectCommunityItem(item: CommunityItem, locale: string): WireCommunit
     item.kind === 'mcp-server' ||
     item.kind === 'workflow' ||
     item.kind === 'theme' ||
+    item.kind === 'avatar-pack' ||
     item.kind === 'plugin'
       ? item.kind
       : null
@@ -757,14 +938,11 @@ function projectCommunityItem(item: CommunityItem, locale: string): WireCommunit
       ? item.visibility
       : 'public'
   const tags = Array.isArray(item.tags)
-    ? item.tags
-        .slice(0, 12)
-        .map((tag) => safeTokenLabel(tag, 32))
-        .filter((tag): tag is string => tag !== null)
+    ? item.tags.map((tag) => safeTokenLabel(tag, 32)).filter((tag): tag is string => tag !== null)
     : []
   const addsLabels = Array.isArray(item.adds)
     ? item.adds
-        .slice(0, 12)
+
         .map((group) => safeTokenLabel(group.label, 32))
         .filter((label): label is string => label !== null)
     : []
@@ -775,6 +953,9 @@ function projectCommunityItem(item: CommunityItem, locale: string): WireCommunit
     name: sanitizeText(communityName(item, locale), MAX_TITLE_CHARS) || slug,
     description: sanitizeText(communityDescription(item, locale) ?? '', MAX_DESC_CHARS),
     kind,
+    ...(kind === 'theme' && Array.isArray(item.theme?.modes)
+      ? { themeModes: item.theme.modes.filter((mode) => mode === 'dark' || mode === 'light') }
+      : {}),
     official: item.official === true,
     version: safeTokenLabel(item.version, 48),
     installs:
@@ -794,7 +975,7 @@ function projectCommunityItem(item: CommunityItem, locale: string): WireCommunit
 function projectPluginPermissions(raw: readonly string[] | undefined): WirePluginPermission[] {
   if (!Array.isArray(raw)) return []
   const out: WirePluginPermission[] = []
-  for (const entry of raw.slice(0, 40)) {
+  for (const entry of raw) {
     if (typeof entry !== 'string') continue
     const info = describePermission(entry)
     if (!info) continue
@@ -811,12 +992,17 @@ function projectChannels(plugin: InstalledKettuPlugin, locale: string): WireNoti
   const result: WireNotificationChannel[] = []
   const channels = plugin.contents.channels
   if (!Array.isArray(channels)) return result
-  for (const { id, title } of channels) {
+  for (const { id, title, description } of channels) {
     if (typeof id !== 'string' || !PLUGIN_CHANNEL_ID.test(id)) continue
     const raw = plugin.channelKinds?.[id]
     const kinds = Array.isArray(raw) ? [...new Set(raw.filter(isPluginNoticeKind))] : []
+    const text = sanitizeText(
+      redactDescription(pluginText(description ?? {}, '', locale)),
+      MAX_DESC_CHARS,
+    )
     result.push({
       id,
+      ...(text ? { description: text } : {}),
       title: sanitizeText(pluginText(title ?? {}, id, locale), MAX_TITLE_CHARS) || id,
       kinds,
     })
@@ -827,10 +1013,12 @@ function projectChannels(plugin: InstalledKettuPlugin, locale: string): WireNoti
 function projectInstalledPlugin(
   plugin: InstalledKettuPlugin,
   locale: string,
+  images?: MarketImages,
 ): WireInstalledPlugin | null {
   if (!plugin || typeof plugin.id !== 'string' || !PLUGIN_ID.test(plugin.id)) return null
   const c = plugin.contents
   if (!c || typeof c !== 'object') return null
+  images?.recordInstalledPlugin(plugin)
   const name = safeTokenLabel(c.name, 80) ?? plugin.id
   const rawTitle = pluginText(c.titles ?? {}, c.title || name, locale)
   const rawDesc = pluginText(c.descriptions ?? {}, c.description || '', locale)
@@ -896,29 +1084,27 @@ function projectInstalledPlugin(
     toolAgents,
     keptSkillIds: Array.isArray(plugin.kept?.skills)
       ? plugin.kept.skills
-          .slice(0, 64)
+
           .map((id) => safeTokenLabel(id, MAX_ID_CHARS))
           .filter((id): id is string => id !== null)
       : [],
     keptServerIds: Array.isArray(plugin.kept?.servers)
       ? plugin.kept.servers
-          .slice(0, 64)
+
           .map((id) => safeTokenLabel(id, MAX_ID_CHARS))
           .filter((id): id is string => id !== null)
       : [],
     keptWorkflowIds: Array.isArray(plugin.kept?.workflows)
       ? plugin.kept.workflows
-          .slice(0, 64)
+
           .map((id) => safeTokenLabel(id, MAX_ID_CHARS))
           .filter((id): id is string => id !== null)
       : [],
     activeMemoryLayers: Array.isArray(plugin.activeMemoryLayers)
-      ? plugin.activeMemoryLayers
-          .slice(0, 4)
-          .filter(
-            (layer): layer is 'global' | 'project' | 'bot' =>
-              layer === 'global' || layer === 'project' || layer === 'bot',
-          )
+      ? plugin.activeMemoryLayers.filter(
+          (layer): layer is 'global' | 'project' | 'bot' =>
+            layer === 'global' || layer === 'project' || layer === 'bot',
+        )
       : [],
   }
 }
@@ -988,7 +1174,7 @@ function projectBuiltinMcp(status: McpStatus | null): WireBuiltinMcp | null {
   const server = status.servers.find((s) => s.builtIn) ?? status.servers[0]
   if (!server) return null
   const tools = (Array.isArray(server.tools) ? server.tools : [])
-    .slice(0, MAX_DETAIL_TOOLS)
+
     .map(projectBuiltinTool)
     .filter((tool): tool is WireBuiltinMcpTool => tool !== null)
   const places: WireBuiltinMcpPlace[] = (Array.isArray(status.places) ? status.places : [])
@@ -1146,7 +1332,17 @@ function emptyRemoteSkills(): WireRemoteSkillsData {
 }
 
 function emptyCommunity(): WireCommunityData {
-  return { signedIn: false, items: [], yours: [], hasMore: false, hasError: false }
+  return {
+    signedIn: false,
+    items: [],
+    yours: [],
+    hasMore: false,
+    hasError: false,
+    next: null,
+    total: null,
+    featured: [],
+    featuredError: false,
+  }
 }
 
 function emptyOwnPlugins(): WireOwnPluginsData {
@@ -1154,6 +1350,7 @@ function emptyOwnPlugins(): WireOwnPluginsData {
 }
 
 export class MarketService {
+  private readonly images = new MarketImages()
   private closing = false
   private readonly knownPlugins = new Set<string>()
   private readonly lastEmitAt = new Map<string, number>()
@@ -1184,34 +1381,59 @@ export class MarketService {
     WireBuiltinMcp
   >
   private readonly mcpImport: MarketMcpImport
+  private readonly modules: ReadonlyMap<string, Required<Service>>
 
   constructor(
     private readonly ctx: ServiceContext,
     mcpInstaller?: LiveMcpInstall,
+    private readonly settings?: LiveSettings,
+    native?: LiveNative,
+    private readonly remoteAdmin?: RemoteMarketAdmin,
+    hub?: RemoteHub,
+    appearance?: SlotAppearanceStore,
   ) {
+    this.modules = new Map<string, Required<Service>>([
+      ['add', new MarketAdd(ctx, settings, mcpInstaller, remoteAdmin)],
+      ['avatars', new MarketAvatars(ctx, settings)],
+      ['images', this.images],
+      ['slots', new MarketSlots(ctx, settings ?? appearance)],
+      ['computers', new MarketComputers(ctx, settings, hub, native, mcpInstaller)],
+      ['contributions', new MarketContributions(ctx)],
+      ['controls', new MarketControls(ctx, settings)],
+      ['nativeext', new MarketNativeExtensions(ctx, settings, native)],
+      ['publish', new MarketPublish(ctx, settings)],
+      ['servers', new MarketServers(ctx, settings, mcpInstaller, remoteAdmin)],
+      ['skills', new MarketSkills(ctx, settings, remoteAdmin)],
+      ['views', new MarketViews(ctx, settings)],
+    ])
     this.pluginLifecycle = new MarketPluginLifecycle(ctx, {
       sanitizeText,
       safeTokenLabel,
-      projectInstalledPlugin,
+      projectInstalledPlugin: (plugin, locale) =>
+        projectInstalledPlugin(plugin, locale, this.images),
       setKnownPlugins: (ids) => {
         this.knownPlugins.clear()
         for (const id of ids) this.knownPlugins.add(id)
       },
     })
-    this.mcpLifecycle = new MarketMcpLifecycle(ctx, {
-      isSafeMcpId: (id) => SAFE_MCP_ID.test(id),
-      sanitizeMultilineText,
-      nonNegInt,
-      projectMcpStatus,
-      projectMcpTool,
-      projectBuiltinMcp,
-      emitOAuth: (serverId, connectionState, oauth) => {
-        if (!this.closing) {
-          this.ctx.emit(0, { event: 'mcpOAuth', serverId, connectionState, oauth })
-        }
+    this.mcpLifecycle = new MarketMcpLifecycle(
+      ctx,
+      {
+        isSafeMcpId: (id) => SAFE_MCP_ID.test(id),
+        sanitizeMultilineText,
+        nonNegInt,
+        projectMcpStatus,
+        projectMcpTool,
+        projectBuiltinMcp,
+        emitOAuth: (serverId, connectionState, oauth) => {
+          if (!this.closing) {
+            this.ctx.emit(0, { event: 'mcpOAuth', serverId, connectionState, oauth })
+          }
+        },
       },
-    })
-    this.mcpImport = new MarketMcpImport(ctx, mcpInstaller)
+      { settings, remoteAdmin },
+    )
+    this.mcpImport = new MarketMcpImport(ctx, mcpInstaller, { remoteAdmin })
   }
 
   private remoteStates(): WireRemoteStates {
@@ -1219,7 +1441,10 @@ export class MarketService {
       catalog: this.sourceState.catalog,
       skills: this.sourceState.skills,
       ownPlugins: this.sourceState.ownPlugins,
-      community: this.ctx.cloud() ? this.sourceState.community : 'disabled',
+      community:
+        (this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())
+          ? this.sourceState.community
+          : 'disabled',
     }
   }
 
@@ -1281,6 +1506,17 @@ export class MarketService {
       return { action: 'search', query, kind }
     }
 
+    if (action === 'communityPage') return { action, scope: directoryScope(data) }
+    if (action === 'translateListing') {
+      if (
+        Object.keys(data).length !== 2 ||
+        typeof data.text !== 'string' ||
+        !data.text.trim() ||
+        data.text.length > MAX_ABOUT_CHARS
+      )
+        throw new PreviewError('invalid_request')
+      return { action, text: data.text, language: this.ctx.locale() }
+    }
     if (action === 'detail') {
       for (const key of Object.keys(data)) {
         if (!DETAIL_KEYS.has(key)) throw new PreviewError('unexpected_field')
@@ -1316,17 +1552,28 @@ export class MarketService {
         throw new PreviewError('unexpected_field')
       return { action }
     }
-    if (action === 'setPluginChannel') {
-      if (Object.keys(data).some((key) => !CHANNEL_KEYS.has(key)))
+    if (action === 'setPluginChannel' || action === 'setPluginChannelKinds') {
+      const allowed = action === 'setPluginChannel' ? CHANNEL_KEYS : CHANNEL_KINDS_KEYS
+      if (Object.keys(data).some((key) => !allowed.has(key)))
         throw new PreviewError('unexpected_field')
       if (
         typeof data.pluginId !== 'string' ||
         !PLUGIN_ID.test(data.pluginId) ||
         typeof data.channel !== 'string' ||
-        !PLUGIN_CHANNEL_ID.test(data.channel) ||
-        !isPluginNoticeKind(data.kind) ||
-        typeof data.enabled !== 'boolean'
-      ) {
+        !PLUGIN_CHANNEL_ID.test(data.channel)
+      )
+        throw new PreviewError('invalid_request')
+      if (action === 'setPluginChannelKinds') {
+        if (!Array.isArray(data.kinds) || !data.kinds.every(isPluginNoticeKind))
+          throw new PreviewError('invalid_request')
+        return {
+          action,
+          pluginId: data.pluginId,
+          channel: data.channel,
+          kinds: normalizePluginNoticeKinds(data.kinds),
+        }
+      }
+      if (!isPluginNoticeKind(data.kind) || typeof data.enabled !== 'boolean') {
         throw new PreviewError('invalid_request')
       }
       return {
@@ -1352,37 +1599,163 @@ export class MarketService {
       return { action: 'setPluginEnabled', pluginId: data.pluginId, enabled: data.enabled }
     }
 
+    if (action === 'discoverPlugins') {
+      for (const key of Object.keys(data)) {
+        if (!DISCOVER_PLUGINS_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (data.sourceKind === 'github') {
+        if (
+          data.path !== undefined ||
+          typeof data.url !== 'string' ||
+          !data.url.trim() ||
+          data.url.length > 2_048 ||
+          hasForbiddenChars(data.url)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        return { action: 'discoverPlugins', sourceKind: 'github', url: data.url.trim() }
+      }
+      if (data.sourceKind === 'local') {
+        if (data.url !== undefined || !isSafeLocalPluginPath(data.path)) {
+          throw new PreviewError('invalid_request')
+        }
+        return { action: 'discoverPlugins', sourceKind: 'local', path: data.path.trim() }
+      }
+      throw new PreviewError('invalid_request')
+    }
+
     if (action === 'inspectPlugin') {
       for (const key of Object.keys(data)) {
         if (!INSPECT_PLUGIN_KEYS.has(key)) throw new PreviewError('unexpected_field')
       }
+      let meta: PluginInspectMeta | undefined
+      if (data.meta !== undefined) {
+        if (!isRecord(data.meta)) throw new PreviewError('invalid_request')
+        for (const key of Object.keys(data.meta)) {
+          if (!INSPECT_META_KEYS.has(key)) throw new PreviewError('unexpected_field')
+        }
+        if (
+          (data.meta.publisher !== undefined &&
+            data.meta.publisher !== null &&
+            typeof data.meta.publisher !== 'string') ||
+          (data.meta.official !== undefined && typeof data.meta.official !== 'boolean') ||
+          (data.meta.title !== undefined &&
+            data.meta.title !== null &&
+            typeof data.meta.title !== 'string')
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        meta = {
+          ...(data.meta.publisher !== undefined
+            ? { publisher: data.meta.publisher as string | null }
+            : {}),
+          ...(data.meta.official !== undefined ? { official: data.meta.official as boolean } : {}),
+          ...(data.meta.title !== undefined ? { title: data.meta.title as string | null } : {}),
+        }
+      }
+      if (data.source !== undefined) {
+        if (data.listingId !== undefined || !isRecord(data.source)) {
+          throw new PreviewError('invalid_request')
+        }
+        const kind = data.source.kind
+        if (kind === 'kettu') {
+          for (const key of Object.keys(data.source)) {
+            if (!INSPECT_SOURCE_KETTU_KEYS.has(key)) throw new PreviewError('unexpected_field')
+          }
+          if (typeof data.source.id !== 'string' || !LISTING_ID.test(data.source.id)) {
+            throw new PreviewError('invalid_request')
+          }
+          return { action: 'inspectPlugin', target: { kind: 'kettu', id: data.source.id }, meta }
+        }
+        if (kind === 'github') {
+          for (const key of Object.keys(data.source)) {
+            if (!INSPECT_SOURCE_GITHUB_KEYS.has(key)) throw new PreviewError('unexpected_field')
+          }
+          const normalized = normalizeGithubPluginUrl(data.source.url)
+          if (!normalized) throw new PreviewError('invalid_request')
+          return { action: 'inspectPlugin', target: { kind: 'github', url: normalized }, meta }
+        }
+        if (kind === 'local') {
+          for (const key of Object.keys(data.source)) {
+            if (!INSPECT_SOURCE_LOCAL_KEYS.has(key)) throw new PreviewError('unexpected_field')
+          }
+          if (!isSafeLocalPluginPath(data.source.path)) {
+            throw new PreviewError('invalid_request')
+          }
+          return {
+            action: 'inspectPlugin',
+            target: { kind: 'local', path: data.source.path.trim() },
+            meta,
+          }
+        }
+        if (kind === 'candidate') {
+          for (const key of Object.keys(data.source)) {
+            if (!INSPECT_SOURCE_CANDIDATE_KEYS.has(key)) throw new PreviewError('unexpected_field')
+          }
+          if (!isCandidateHandle(data.source.handle)) {
+            throw new PreviewError('invalid_request')
+          }
+          return {
+            action: 'inspectPlugin',
+            target: { kind: 'candidate', handle: data.source.handle },
+            meta,
+          }
+        }
+        throw new PreviewError('invalid_request')
+      }
       if (typeof data.listingId !== 'string' || !LISTING_ID.test(data.listingId)) {
         throw new PreviewError('invalid_request')
       }
-      return { action: 'inspectPlugin', listingId: data.listingId }
+      return { action: 'inspectPlugin', target: { kind: 'kettu', id: data.listingId }, meta }
     }
 
     if (action === 'installPlugin') {
       for (const key of Object.keys(data)) {
         if (!INSTALL_PLUGIN_KEYS.has(key)) throw new PreviewError('unexpected_field')
       }
-      if (
-        data.confirm !== true ||
-        !isPlanHandle(data.handle) ||
-        typeof data.listingId !== 'string' ||
-        !LISTING_ID.test(data.listingId) ||
-        typeof data.version !== 'string' ||
-        !data.version ||
-        data.version.length > 48 ||
-        hasForbiddenChars(data.version)
-      ) {
+      if (data.confirm !== true || !isPlanHandle(data.handle)) {
+        throw new PreviewError('invalid_request')
+      }
+      let listingId: string | null | undefined
+      if (data.listingId !== undefined) {
+        if (data.listingId === null || data.listingId === '') {
+          listingId = null
+        } else if (typeof data.listingId === 'string' && LISTING_ID.test(data.listingId)) {
+          listingId = data.listingId
+        } else {
+          throw new PreviewError('invalid_request')
+        }
+      }
+      let version: string | null | undefined
+      if (data.version !== undefined) {
+        if (data.version === null || data.version === '') {
+          version = null
+        } else if (isSafeOptionalVersion(data.version)) {
+          version = data.version
+        } else {
+          throw new PreviewError('invalid_request')
+        }
+      }
+      let acceptRecall: string | null | undefined
+      if (data.acceptRecall !== undefined) {
+        if (data.acceptRecall === null) {
+          acceptRecall = null
+        } else if (isSafeRecallId(data.acceptRecall)) {
+          acceptRecall = data.acceptRecall
+        } else {
+          throw new PreviewError('invalid_request')
+        }
+      }
+      if (data.includeRequired !== undefined && typeof data.includeRequired !== 'boolean') {
         throw new PreviewError('invalid_request')
       }
       return {
         action: 'installPlugin',
         handle: data.handle,
-        listingId: data.listingId,
-        version: data.version,
+        ...(listingId !== undefined ? { listingId } : {}),
+        ...(version !== undefined ? { version } : {}),
+        ...(acceptRecall !== undefined ? { acceptRecall } : {}),
+        ...(data.includeRequired !== undefined ? { includeRequired: data.includeRequired } : {}),
       }
     }
 
@@ -1404,11 +1777,27 @@ export class MarketService {
         data.confirm !== true ||
         typeof data.pluginId !== 'string' ||
         !PLUGIN_ID.test(data.pluginId) ||
-        !isSafeOptionalVersion(data.version)
+        (data.version !== undefined && !isSafeOptionalVersion(data.version)) ||
+        (data.undoable !== undefined && typeof data.undoable !== 'boolean')
       ) {
         throw new PreviewError('invalid_request')
       }
-      return { action: 'uninstallPlugin', pluginId: data.pluginId, version: data.version }
+      return {
+        action: 'uninstallPlugin',
+        pluginId: data.pluginId,
+        ...(data.version !== undefined ? { version: data.version } : {}),
+        ...(data.undoable !== undefined ? { undoable: data.undoable } : {}),
+      }
+    }
+
+    if (action === 'restorePlugin') {
+      for (const key of Object.keys(data)) {
+        if (!RESTORE_PLUGIN_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (typeof data.pluginId !== 'string' || !PLUGIN_ID.test(data.pluginId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'restorePlugin', pluginId: data.pluginId }
     }
 
     if (action === 'checkMcpServer') {
@@ -1442,7 +1831,6 @@ export class MarketService {
         !isDiffReviewHandle(data.handle) ||
         !Array.isArray(data.names) ||
         data.names.length === 0 ||
-        data.names.length > 64 ||
         !data.names.every((name) => strictToolName(name) !== null)
       ) {
         throw new PreviewError('invalid_request')
@@ -1455,6 +1843,29 @@ export class MarketService {
       }
     }
 
+    if (
+      action === 'mcpDiscoveryNotice' ||
+      action === 'externalMcpStatus' ||
+      action === 'rotateExternalToken'
+    ) {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      return { action }
+    }
+    if (action === 'updateCliAgents') {
+      const patch = { ...data }
+      delete patch.action
+      return { action, patch: parseCliAgentsPatch(patch) }
+    }
+    if (action === 'updateExternalMcp') {
+      const patch = { ...data }
+      delete patch.action
+      return { action, patch: parseExternalMcpPatch(patch) }
+    }
+    if (action === 'dismissMcpNotice') {
+      if (!isSafeMcpNoticeId(data.id)) throw new PreviewError('invalid_request')
+      if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+      return { action, id: data.id }
+    }
     if (action === 'retryBuiltinMcp') {
       for (const key of Object.keys(data)) {
         if (!RETRY_BUILTIN_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
@@ -1568,7 +1979,7 @@ export class MarketService {
    */
   private async loadLocalOverview(): Promise<WireMarketOverview> {
     const locale = this.ctx.locale()
-    const cloudEnabled = this.ctx.cloud()
+    const cloudEnabled = this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud()
 
     const [
       builtinSkillsRes,
@@ -1607,13 +2018,11 @@ export class MarketService {
     const builtinSkills = (
       Array.isArray(builtinSkillsS.value?.skills) ? builtinSkillsS.value.skills : []
     )
-      .slice(0, MAX_LIST_ITEMS)
       .map(projectBuiltinSkill)
       .filter((item): item is WireBuiltinSkill => item !== null)
 
     const installedPlugins = (Array.isArray(pluginsS.value?.plugins) ? pluginsS.value.plugins : [])
-      .slice(0, MAX_LIST_ITEMS)
-      .map((p) => projectInstalledPlugin(p, locale))
+      .map((p) => projectInstalledPlugin(p, locale, this.images))
       .filter((item): item is WireInstalledPlugin => item !== null)
 
     this.knownPlugins.clear()
@@ -1627,7 +2036,6 @@ export class MarketService {
     const keys = isRecord(keysS.value) ? keysS.value : {}
 
     const mcpServers = (Array.isArray(mcpInsightS.value) ? mcpInsightS.value : [])
-      .slice(0, MAX_LIST_ITEMS)
       .map((item) => projectMcpStatus(item, connections, checks, toolChanges, keys))
       .filter((item): item is WireMcpServerStatus => item !== null)
     this.mcpLifecycle.setKnownServers(mcpServers.map((s) => s.serverId))
@@ -1653,9 +2061,7 @@ export class MarketService {
         hasError: this.remoteSkillsData.hasError,
       },
       community: {
-        items: this.communityData.items,
-        yours: this.communityData.yours,
-        hasMore: this.communityData.hasMore,
+        ...this.communityData,
         hasError: cloudEnabled && this.communityData.hasError,
       },
       plugins: {
@@ -1695,7 +2101,7 @@ export class MarketService {
 
   private launchRemoteSource(source: RemoteSource, mode: DiscoverMode): boolean {
     if (this.closing) return false
-    if (source === 'community' && !this.ctx.cloud()) {
+    if (source === 'community' && !(this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())) {
       this.sourceState.community = 'disabled'
       this.communityData = emptyCommunity()
       return false
@@ -1733,7 +2139,7 @@ export class MarketService {
       void this.ctx.port.request('market.catalog', params).then(
         (res) => {
           const sections = (Array.isArray(res?.sections) ? res.sections : [])
-            .slice(0, 16)
+
             .map(projectCatalogSection)
             .filter((sec): sec is WireCatalogSection => sec !== null)
           const hasError = Boolean(res?.error)
@@ -1759,15 +2165,13 @@ export class MarketService {
       void this.ctx.port.request('market.skills', params).then(
         (res) => {
           const catalog = (Array.isArray(res?.catalog) ? res.catalog : [])
-            .slice(0, MAX_LIST_ITEMS)
             .map(projectCatalogSkill)
             .filter((item): item is WireCatalogSkill => item !== null)
           const repositories = (Array.isArray(res?.repositories) ? res.repositories : [])
-            .slice(0, 64)
+
             .map(projectSkillRepo)
             .filter((repo): repo is WireSkillRepository => repo !== null)
           const own = (Array.isArray(res?.own) ? res.own : [])
-            .slice(0, MAX_LIST_ITEMS)
             .map(projectAgentOwnSkill)
             .filter((item): item is WireAgentOwnSkill => item !== null)
           const hasError = Boolean(res?.error)
@@ -1795,7 +2199,6 @@ export class MarketService {
       void this.ctx.port.request('market.ownPlugins', params).then(
         (res) => {
           const own = (Array.isArray(res?.plugins) ? res.plugins : [])
-            .slice(0, MAX_LIST_ITEMS)
             .map(projectOwnPlugin)
             .filter((item): item is WireAgentOwnPlugin => item !== null)
           const ownHasError = (res?.errors?.length ?? 0) > 0
@@ -1814,39 +2217,53 @@ export class MarketService {
 
     // community
     const params = mode === 'refresh' ? { refresh: true } : {}
-    void this.ctx.port.request('market.community', params).then(
-      (res) => {
-        const items = (Array.isArray(res?.items) ? res.items : [])
-          .slice(0, MAX_LIST_ITEMS)
-          .map((item) => projectCommunityItem(item, locale))
-          .filter((item): item is WireCommunityItem => item !== null)
-        const yours = (Array.isArray(res?.yours) ? res.yours : [])
-          .slice(0, MAX_LIST_ITEMS)
-          .map((item) => projectCommunityItem(item, locale))
-          .filter((item): item is WireCommunityItem => item !== null)
-        const hasError = Boolean(res?.error)
+    const isCurrentPage = () => !this.closing && this.sourceGen.community === gen
+    const emit = () =>
+      finish(
+        this.communityData.hasError && this.communityData.items.length === 0 ? 'error' : 'ready',
+        { community: this.communityData },
+      )
+    let pageSettled = false
+    void this.ctx.port
+      .request('market.community', params)
+      .then((res) => {
+        if (!isCurrentPage()) return
         this.communityData = {
-          signedIn: res?.signedIn === true,
-          items,
-          yours,
-          hasMore: Boolean(res?.next),
-          hasError,
+          ...this.communityData,
+          ...projectCommunityPage(res, locale, this.images),
         }
-        finish(hasError && items.length === 0 ? 'error' : 'ready', {
-          community: this.communityData,
-        })
-      },
-      () => {
-        this.communityData = { ...this.communityData, hasError: true }
-        finish('error', { community: this.communityData })
-      },
-    )
+      })
+      .catch(() => {
+        if (isCurrentPage()) this.communityData = { ...this.communityData, hasError: true }
+      })
+      .then(() => {
+        if (isCurrentPage()) {
+          pageSettled = true
+          emit()
+        }
+      })
+    void this.ctx.port
+      .request('market.communityFeatured', params)
+      .then((items) => {
+        if (!isCurrentPage()) return
+        if (!Array.isArray(items)) throw new PreviewError('request_failed')
+        const featured = items
+          .map((item) => projectCommunityItem(item, locale, this.images))
+          .filter((item) => item !== null)
+        this.communityData = { ...this.communityData, featured, featuredError: false }
+      })
+      .catch(() => {
+        if (isCurrentPage()) this.communityData = { ...this.communityData, featuredError: true }
+      })
+      .then(() => {
+        if (pageSettled && isCurrentPage()) emit()
+      })
     return true
   }
 
   private async runSearch(query: string, kind: MarketKindFilter): Promise<WireMarketSearch> {
     const locale = this.ctx.locale()
-    const cloudEnabled = this.ctx.cloud()
+    const cloudEnabled = this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud()
     const publishKind = toPublishableKind(kind)
     const searchMcp = kind === 'all' || kind === 'mcp'
 
@@ -1876,13 +2293,11 @@ export class MarketService {
     }
 
     const mcp = (Array.isArray(mcpS.value?.items) ? mcpS.value.items : [])
-      .slice(0, MAX_LIST_ITEMS)
       .map(projectCatalogServer)
       .filter((item): item is WireCatalogServer => item !== null)
 
     const community = (Array.isArray(communityS.value?.items) ? communityS.value.items : [])
-      .slice(0, MAX_LIST_ITEMS)
-      .map((item) => projectCommunityItem(item, locale))
+      .map((item) => projectCommunityItem(item, locale, this.images))
       .filter((item): item is WireCommunityItem => item !== null)
 
     return {
@@ -1891,6 +2306,9 @@ export class MarketService {
       kind,
       mcp,
       community,
+      next: communityS.value?.next ?? null,
+      total:
+        communityS.value && 'total' in communityS.value ? (communityS.value.total ?? null) : null,
       mcpHasError: searchMcp && (!mcpS.ok || Boolean(mcpS.value?.error)),
       communityHasError: cloudEnabled && (!communityS.ok || Boolean(communityS.value?.error)),
     }
@@ -1925,7 +2343,7 @@ export class MarketService {
       if (!raw) {
         return { action: 'detail', kind, id, missing: true, detail: null }
       }
-      const plugin = projectInstalledPlugin(raw, locale)
+      const plugin = projectInstalledPlugin(raw, locale, this.images)
       if (!plugin) {
         return { action: 'detail', kind, id, missing: true, detail: null }
       }
@@ -1933,11 +2351,11 @@ export class MarketService {
       const c = raw.contents
       const pickNames = (items: readonly { name: string; title?: string }[] | undefined) =>
         (Array.isArray(items) ? items : [])
-          .slice(0, 64)
+
           .map((item) => sanitizeText(item.title || item.name, 80))
           .filter((name) => name.length > 0)
       const settings = (Array.isArray(c.settings) ? c.settings : [])
-        .slice(0, 64)
+
         .map((setting) => projectPluginSetting(setting, raw, locale))
         .filter((s): s is WirePluginSettingSummary => s !== null)
 
@@ -1964,7 +2382,7 @@ export class MarketService {
     }
 
     if (kind === 'mcp') {
-      const detail = await this.mcpLifecycle.loadMcpDetail(rowId, id, MAX_DETAIL_TOOLS)
+      const detail = await this.mcpLifecycle.loadMcpDetail(rowId, id)
       if (!detail) {
         return { action: 'detail', kind, id, missing: true, detail: null }
       }
@@ -1986,7 +2404,6 @@ export class MarketService {
       })
       const name = safeTokenLabel(res?.name, 80) ?? id
       const files = (Array.isArray(res?.files) ? res.files : [])
-        .slice(0, MAX_SKILL_FILES)
         .map((file) => {
           const safeName = safeRelativeFileName(file.path)
           return safeName ? { name: safeName, size: nonNegInt(file.size) } : null
@@ -2010,10 +2427,11 @@ export class MarketService {
     }
 
     // Community listing detail.
-    if (!this.ctx.cloud()) {
+    if (!(this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())) {
       throw new PreviewError('operation_restricted')
     }
     const listing = await this.ctx.port.request('market.communityListing', { id })
+    const media = this.images.recordCommunityListing(id, listing)
     if (!listing || listing.state === 'gone' || listing.state === 'taken-down') {
       this.pluginLifecycle.recordCommunityListing(null, id)
       const state = listing?.state === 'taken-down' ? 'taken-down' : 'gone'
@@ -2058,13 +2476,17 @@ export class MarketService {
       },
       locale,
     )
+    if (item) {
+      const installed = await this.installedListing(item)
+      if (installed) item.installedId = installed
+    }
     const adds = (Array.isArray(raw.adds) ? raw.adds : [])
-      .slice(0, 12)
+
       .map((group) => {
         const label = safeTokenLabel(group.label, 32)
         if (!label) return null
         const items = (Array.isArray(group.items) ? group.items : [])
-          .slice(0, 32)
+
           .map((entry) => sanitizeText(entry, 80))
           .filter((entry) => entry.length > 0)
         return { label, items }
@@ -2081,11 +2503,40 @@ export class MarketService {
         state: 'listed',
         item,
         about: sanitizeMultilineText(communityAbout(raw, locale) ?? '', MAX_ABOUT_CHARS) || null,
+        avatarPreviewIds: media?.avatarPreviewIds ?? [],
+        screenshotCount: media?.screenshotCount ?? 0,
         adds,
         hasServer: Boolean(listing.server),
         hasBundle: Boolean(listing.bundle),
         canPreviewInstall,
       },
+    }
+  }
+
+  private async installedListing(item: WireCommunityItem): Promise<string | undefined> {
+    switch (item.kind) {
+      case 'skill':
+      case 'mcp-server': {
+        const marketplace =
+          this.settings?.snapshot().marketplace ??
+          (await this.remoteAdmin?.getSettings())?.marketplace
+        const kept = item.kind === 'skill' ? marketplace?.skills : marketplace?.mcp
+        return kept?.find((entry) => entry.source === 'kettu' && entry.id === kettuId(item.id))?.id
+      }
+      case 'workflow': {
+        const workflows = await this.ctx.port.request('workflows.list', undefined)
+        return workflows.find(
+          (entry) => entry.origin?.kind === 'community' && entry.origin.listingId === item.id,
+        )?.id
+      }
+      case 'avatar-pack': {
+        const { packs } = await this.ctx.port.request('avatarPacks.list', undefined)
+        return packs.find(
+          (pack) => pack.source.kind === 'marketplace' && pack.source.listingId === item.id,
+        )?.id
+      }
+      default:
+        return undefined
     }
   }
 
@@ -2115,8 +2566,10 @@ export class MarketService {
     return { action: 'getPluginChannels', sources }
   }
 
-  private async setPluginChannel(change: Extract<ParsedRequest, { action: 'setPluginChannel' }>) {
-    const { pluginId, channel, kind, enabled } = change
+  private async setPluginChannel(
+    change: Extract<ParsedRequest, { action: 'setPluginChannel' | 'setPluginChannelKinds' }>,
+  ) {
+    const { pluginId, channel } = change
     const { plugins } = await this.ctx.port.request('plugins.list', undefined)
     const plugin = plugins.find((p) => p.id === pluginId)
     if (!plugin || !plugin.contents.channels?.some((c) => c.id === channel)) {
@@ -2125,21 +2578,22 @@ export class MarketService {
     const previous = plugin.channelKinds?.[channel] ?? []
     if (!Array.isArray(previous) || !previous.every(isPluginNoticeKind))
       throw new PreviewError('request_failed')
-    const kinds = enabled
-      ? [...new Set([...previous, kind])]
-      : previous.filter((item) => item !== kind)
+    const kinds =
+      change.action === 'setPluginChannelKinds'
+        ? change.kinds
+        : togglePluginNoticeKind(previous, change.kind, change.enabled)
     const saved = await this.ctx.port.request('plugins.setChannelKinds', {
       pluginId,
       channel,
       kinds,
     })
-    const projected = projectInstalledPlugin(saved, this.ctx.locale())
+    const projected = projectInstalledPlugin(saved, this.ctx.locale(), this.images)
     const current = projected?.channels.find((entry) => entry.id === channel)
     if (
       !projected ||
       projected.id !== pluginId ||
       !current ||
-      current.kinds.includes(kind) !== enabled
+      !samePluginNoticeKinds(current.kinds, kinds)
     ) {
       throw new PreviewError('request_failed')
     }
@@ -2164,7 +2618,7 @@ export class MarketService {
       pluginId,
       enabled,
     })
-    const projected = projectInstalledPlugin(updated, this.ctx.locale())
+    const projected = projectInstalledPlugin(updated, this.ctx.locale(), this.images)
     if (!projected) throw new PreviewError('request_failed')
     return {
       action: 'setPluginEnabled',
@@ -2172,8 +2626,16 @@ export class MarketService {
     }
   }
 
-  async handle(id: number, _token: number, data: unknown): Promise<unknown> {
+  async handle(id: number, token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
+    if (isRecord(data) && typeof data.action === 'string') {
+      if (data.action === 'editBuiltin') return this.mcpLifecycle.editBuiltin(data)
+      const separator = data.action.indexOf('.')
+      if (separator > 0) {
+        const service = this.modules.get(data.action.slice(0, separator))
+        if (service) return service.handle(id, token, data)
+      }
+    }
     const req = this.parseRequest(data)
     try {
       switch (req.action) {
@@ -2181,6 +2643,26 @@ export class MarketService {
           return await this.loadLocalOverview()
         case 'discover':
           return this.startDiscover(req.source, req.mode)
+        case 'communityPage': {
+          if (!(this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud()))
+            throw new PreviewError('operation_restricted')
+          const result = await this.ctx.port.request('market.community', req.scope)
+          return {
+            action: req.action,
+            ...projectCommunityPage(result, this.ctx.locale(), this.images),
+          }
+        }
+        case 'translateListing': {
+          const translated = await this.ctx.port.request('market.translateListing', {
+            text: req.text,
+            language: req.language,
+          })
+          if (!translated.translation?.trim()) throw new PreviewError('request_failed')
+          return {
+            action: req.action,
+            translation: sanitizeMultilineText(translated.translation, MAX_ABOUT_CHARS),
+          }
+        }
         case 'search':
           return await this.runSearch(req.query, req.kind)
         case 'detail':
@@ -2188,32 +2670,56 @@ export class MarketService {
         case 'getPluginChannels':
           return await this.getPluginChannels()
         case 'setPluginChannel':
+        case 'setPluginChannelKinds':
           return await this.setPluginChannel(req)
         case 'setPluginEnabled':
           return await this.setPluginEnabled(req.pluginId, req.enabled)
+        case 'discoverPlugins':
+          return req.sourceKind === 'github'
+            ? await this.pluginLifecycle.discoverGithubPlugins(req.url)
+            : await this.pluginLifecycle.discoverLocalPlugins(req.path)
         case 'inspectPlugin':
-          return await this.pluginLifecycle.inspectPlugin(req.listingId)
+          return await this.pluginLifecycle.inspectPlugin(
+            req.target,
+            req.meta ? { meta: req.meta } : undefined,
+          )
         case 'installPlugin':
-          return await this.pluginLifecycle.installPlugin(req.handle, req.listingId, req.version)
+          return await this.pluginLifecycle.installPlugin(req.handle, {
+            ...(req.listingId !== undefined ? { listingId: req.listingId } : {}),
+            ...(req.version !== undefined ? { version: req.version } : {}),
+            ...(req.acceptRecall !== undefined ? { acceptRecall: req.acceptRecall } : {}),
+            ...(req.includeRequired !== undefined ? { includeRequired: req.includeRequired } : {}),
+          })
         case 'discardPluginPlan':
           return {
             action: 'discardPluginPlan',
             discarded: await this.pluginLifecycle.discardHandle(req.handle),
           }
         case 'uninstallPlugin':
-          return await this.pluginLifecycle.uninstallPlugin(req.pluginId, req.version)
+          return await this.pluginLifecycle.uninstallPlugin(req.pluginId, {
+            ...(req.version !== undefined ? { version: req.version } : {}),
+            ...(req.undoable === true ? { undoable: true } : {}),
+          })
+        case 'restorePlugin':
+          return await this.pluginLifecycle.restorePlugin(req.pluginId)
         case 'checkMcpServer':
           return await this.mcpLifecycle.checkMcpServer(req.serverId)
         case 'reconnectSessionMcp':
           return await this.mcpLifecycle.reconnectSessionMcp(id, req.serverId)
         case 'acceptMcpTools':
-          return await this.mcpLifecycle.acceptMcpTools(
-            id,
-            req.serverId,
-            req.handle,
-            req.names,
-            MAX_DETAIL_TOOLS,
-          )
+          return await this.mcpLifecycle.acceptMcpTools(id, req.serverId, req.handle, req.names)
+        case 'mcpDiscoveryNotice':
+          return await this.mcpLifecycle.loadMcpDiscoveryNotice()
+        case 'updateCliAgents':
+          return await this.mcpLifecycle.updateCliAgents(req.patch)
+        case 'updateExternalMcp':
+          return await this.mcpLifecycle.updateExternalMcp(req.patch)
+        case 'dismissMcpNotice':
+          return await this.mcpLifecycle.dismissMcpNotice(req.id)
+        case 'externalMcpStatus':
+          return await this.mcpLifecycle.loadExternalMcpStatus()
+        case 'rotateExternalToken':
+          return await this.mcpLifecycle.rotateExternalToken()
         case 'retryBuiltinMcp':
           return await this.mcpLifecycle.retryBuiltinMcp()
         case 'connectMcpOAuth':
@@ -2252,6 +2758,7 @@ export class MarketService {
 
   receive(event: HostEvent): void {
     if (this.closing) return
+    for (const service of this.modules.values()) service.receive(event)
     switch (event.type) {
       case 'plugins.changed':
         this.emitChanged('plugins')
@@ -2288,7 +2795,10 @@ export class MarketService {
     this.knownPlugins.clear()
     this.lastEmitAt.clear()
     this.mcpLifecycle.close()
-    await this.mcpImport.close()
-    await this.pluginLifecycle.close()
+    await Promise.all([
+      this.mcpImport.close(),
+      this.pluginLifecycle.close(),
+      ...Array.from(this.modules.values(), (service) => service.close()),
+    ])
   }
 }

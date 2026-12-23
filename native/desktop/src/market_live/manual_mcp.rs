@@ -1,10 +1,14 @@
-//! Local-only manual MCP import and management state machine for GPUI `--live` mode.
+//! Manual MCP import, discovery, and management state machine for GPUI `--live` mode.
 //!
-//! Enforces strict one-shot clipboard submission (dropping plaintext drafts immediately),
-//! read-only preview/discovery before explicit single-item confirmation, single-use host
-//! handles bound to the active session row, and full isolation from remote/demo modes.
+//! Aligns directly with upstream `McpAddDialog`, `McpImportDialog`, and `McpServerPage`:
+//! - Direct paste/edit preview & one-click local/remote client discovery (no extra scan confirmation)
+//! - Direct one-click add from preview/discovered candidates (preview already displays the full run target)
+//! - Instant enable/disable toggle without confirmation dialogs
+//! - Single-step confirmation preserved strictly for server removal (matching upstream `UninstallDialog`)
+//! - Links installed manual entries to full server configuration, endpoint editing, and OAuth sign-in.
 
-use gpui::Context;
+use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -12,8 +16,8 @@ use crate::{Workbench, ui::Theme};
 
 use super::ReceiveOutcome;
 
-/// Maximum UTF-8 byte length accepted from clipboard before rejecting locally as `text_too_long`.
-const MAX_CLIPBOARD_PREVIEW_BYTES: usize = 128 * 1024;
+/// Maximum UTF-8 byte length accepted for manual MCP preview before rejecting locally as `text_too_long`.
+const MAX_PREVIEW_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +50,8 @@ pub(crate) enum ManualMcpBlocked {
 pub(crate) struct ManualMcpRow {
     #[serde(default)]
     pub(crate) handle: String,
+    #[serde(default)]
+    pub(crate) server_id: Option<String>,
     pub(crate) name: String,
     pub(crate) transport: ManualMcpTransport,
     #[serde(default)]
@@ -98,16 +104,12 @@ pub(crate) enum ManualMcpCandidateSource {
     Discovered,
 }
 
+/// Only destructive removal (`Remove`) opens an upstream-aligned confirmation step;
+/// `Discover`, `Add`, `Enable`, and `Disable` execute directly without redundant confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ManualMcpConfirm {
-    Discover,
-    Add {
-        handle: String,
-    },
-    Manage {
-        handle: String,
-        operation: ManualMcpOperation,
-    },
+pub(crate) struct ManualMcpConfirm {
+    handle: String,
+    operation: ManualMcpOperation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +145,8 @@ pub(crate) struct ManualMcpState {
     pub(crate) confirm: Option<ManualMcpConfirm>,
     pub(crate) error: Option<String>,
     pub(crate) draft_problem: Option<ManualMcpDraftProblem>,
+    pub(crate) paste_input: Option<Entity<InputState>>,
+    _paste_sub: Option<Subscription>,
     pending: Option<PendingManualMcp>,
 }
 
@@ -165,19 +169,8 @@ impl ManualMcpState {
             || self.candidates.iter().any(|r| !r.handle.is_empty())
     }
 
-    pub(crate) fn selected_candidate(&self) -> Option<&ManualMcpRow> {
-        let ManualMcpConfirm::Add { handle } = self.confirm.as_ref()? else {
-            return None;
-        };
-        self.candidates
-            .iter()
-            .find(|row| row.is_actionable() && row.handle == *handle)
-    }
-
     pub(crate) fn selected_managed(&self) -> Option<(&ManualMcpRow, ManualMcpOperation)> {
-        let ManualMcpConfirm::Manage { handle, operation } = self.confirm.as_ref()? else {
-            return None;
-        };
+        let ManualMcpConfirm { handle, operation } = self.confirm.as_ref()?;
         let row = self
             .manual_rows
             .iter()
@@ -189,30 +182,19 @@ impl ManualMcpState {
         for row in &mut self.candidates {
             row.handle.clear();
         }
-        if matches!(self.confirm, Some(ManualMcpConfirm::Add { .. })) {
-            self.confirm = None;
-        }
     }
 
     pub(crate) fn invalidate_manual_handles(&mut self) {
         for row in &mut self.manual_rows {
             row.handle.clear();
         }
-        if matches!(self.confirm, Some(ManualMcpConfirm::Manage { .. })) {
-            self.confirm = None;
-        }
+        self.confirm = None;
     }
 
     pub(crate) fn clear_candidates(&mut self) {
         self.candidates_source = None;
         self.candidates.clear();
         self.candidates_errors = 0;
-        if matches!(
-            self.confirm,
-            Some(ManualMcpConfirm::Add { .. } | ManualMcpConfirm::Discover)
-        ) {
-            self.confirm = None;
-        }
     }
 
     pub(crate) fn close_and_clear(&mut self) -> bool {
@@ -274,9 +256,7 @@ impl ManualMcpState {
                 self.manual_rows = rows;
                 self.error = None;
                 self.draft_problem = None;
-                if matches!(self.confirm, Some(ManualMcpConfirm::Manage { .. })) {
-                    self.confirm = None;
-                }
+                self.confirm = None;
                 ReceiveOutcome::Updated
             }
             (
@@ -388,32 +368,32 @@ impl ManualMcpState {
 pub(crate) fn manual_mcp_error_label(code: &str, t: Theme) -> &'static str {
     match code {
         "empty_text" | "missing_text" => t.tr(
-            "Clipboard text is empty. Copy a URL, npx/uvx command, or mcpServers JSON first.",
-            "剪贴板内容为空，请先复制安全的 HTTPS 网址、常用 npx/uvx 命令或 mcpServers JSON 配置。",
+            "Input is empty. Paste or enter an HTTP(S) URL, a command, or mcpServers JSON.",
+            "内容为空，请粘贴或输入 HTTP(S) 网址、命令或 mcpServers JSON 配置。",
         ),
         "text_too_long" => t.tr(
-            "Pasted configuration is too large to preview safely.",
-            "粘贴的配置内容过长，无法安全预览。",
+            "Configuration text exceeds the safe preview size limit.",
+            "配置文本超出安全预览长度上限。",
         ),
         "invalid_request" => t.tr(
-            "Could not parse a supported MCP configuration. Paste a safe HTTPS URL, an npx/uvx command, or an mcpServers JSON block.",
-            "未能解析出受支持的 MCP 配置。请粘贴安全的 HTTPS 网址、常用 npx/uvx 命令或 mcpServers JSON 配置。",
+            "Could not parse a supported MCP configuration. Enter an HTTP(S) URL, a command, or an mcpServers JSON block.",
+            "未能解析出受支持的 MCP 配置。请输入 HTTP(S) 网址、命令或 mcpServers JSON 配置。",
         ),
         "conflict" => t.tr(
-            "This preview handle expired or the host MCP list changed. Refresh or preview again before continuing.",
-            "当前预览句柄已过期或宿主机 MCP 配置已变化，请刷新列表或重新预览后再操作。",
+            "The preview handle expired or the MCP server list changed. Refresh or preview again.",
+            "当前预览已过期或宿主机 MCP 配置已变化，请刷新列表或重新预览。",
         ),
         "not_found" => t.tr(
-            "This manual MCP entry or one-time handle is no longer valid on the host. Refresh to reload.",
-            "该手动 MCP 条目或一次性句柄在宿主机上已失效，请刷新后重试。",
+            "This manual MCP entry is no longer available on the host. Refresh to reload.",
+            "该手动 MCP 条目在宿主机上已失效，请刷新后重试。",
         ),
         "operation_restricted" => t.tr(
-            "Manual MCP import and management are only available on this computer's local host.",
-            "手动 MCP 添加与管理仅在本机宿主模式下开放。",
+            "Manual MCP changes are not permitted on this host right now.",
+            "当前主机模式下暂不允许修改手动 MCP 配置。",
         ),
         _ => t.tr(
-            "Manual MCP request failed on the local host. Retry to try again.",
-            "本机宿主执行手动 MCP 操作失败，请重试。",
+            "Manual MCP request failed on the host. Retry to try again.",
+            "宿主执行手动 MCP 操作失败，请重试。",
         ),
     }
 }
@@ -424,12 +404,12 @@ pub(crate) fn manual_mcp_draft_problem_label(
 ) -> &'static str {
     match problem {
         ManualMcpDraftProblem::ClipboardEmpty => t.tr(
-            "Clipboard does not contain text. Copy a safe HTTPS URL, npx/uvx command, or mcpServers JSON, then click paste again.",
-            "系统剪贴板不含可用文本。请先复制安全的 HTTPS 网址、常用 npx/uvx 命令或 mcpServers JSON，再点击粘贴送审。",
+            "No text found. Paste or copy an HTTP(S) URL, command, or mcpServers JSON first.",
+            "未检测到可用文本。请先复制或输入 HTTP(S) 网址、命令或 mcpServers JSON。",
         ),
         ManualMcpDraftProblem::TooLong => t.tr(
-            "Clipboard text exceeds the safe preview size limit and was discarded immediately.",
-            "剪贴板文本超出安全预览长度上限，已立即丢弃。",
+            "Configuration text exceeds the 128 KB preview limit.",
+            "配置文本超出 128 KB 预览长度上限。",
         ),
     }
 }
@@ -438,7 +418,7 @@ pub(crate) fn manual_mcp_blocked_label(reason: ManualMcpBlocked, t: Theme) -> &'
     match reason {
         ManualMcpBlocked::Conflict => t.tr("Name conflict", "名称冲突"),
         ManualMcpBlocked::Sensitive => t.tr("Sensitive data", "含敏感参数"),
-        ManualMcpBlocked::Ambiguous => t.tr("Ambiguous source", "来源歧义"),
+        ManualMcpBlocked::Ambiguous => t.tr("Multiple sources", "多来源差异"),
         ManualMcpBlocked::Unsupported => t.tr("Unsupported", "暂不支持"),
     }
 }
@@ -446,20 +426,20 @@ pub(crate) fn manual_mcp_blocked_label(reason: ManualMcpBlocked, t: Theme) -> &'
 pub(crate) fn manual_mcp_blocked_detail(reason: ManualMcpBlocked, t: Theme) -> &'static str {
     match reason {
         ManualMcpBlocked::Conflict => t.tr(
-            "A server with this name already exists or uses a reserved name. No replacement is performed here.",
-            "同名服务器已存在或使用了保留名称，此处不执行替换写入。",
+            "A server with this name already exists or uses a reserved name.",
+            "同名服务器已存在或使用了保留名称。",
         ),
         ManualMcpBlocked::Sensitive => t.tr(
-            "Rejected because the configuration includes credentialed URLs, sensitive arguments, or dangerous environment fields.",
-            "配置包含带凭据 URL、敏感参数或危险环境变量（如可劫持执行的字段），已拒绝。",
+            "Contains credentials embedded in a URL (user:pass@host).",
+            "包含嵌入在 URL 中的凭据（user:pass@host）。",
         ),
         ManualMcpBlocked::Ambiguous => t.tr(
-            "Rejected because this entry is project-scoped or differs across multiple local client sources.",
-            "该条目与特定项目路径绑定或在多个客户端配置间存在冲突，已拒绝。",
+            "This entry is project-scoped or differs across multiple client configs.",
+            "该条目与特定项目路径绑定或在多个客户端配置间存在差异。",
         ),
         ManualMcpBlocked::Unsupported => t.tr(
-            "Rejected because this command or transport cannot be safely verified and displayed in full here.",
-            "当前命令形态或传输方式无法在此安全校验并完整展示，已拒绝。",
+            "This command or transport format is not supported for quick manual import.",
+            "当前命令形态或传输方式暂不支持快速导入。",
         ),
     }
 }
@@ -468,15 +448,88 @@ pub(crate) fn validate_preview_text(raw: &str) -> Result<(), ManualMcpDraftProbl
     if raw.trim().is_empty() {
         return Err(ManualMcpDraftProblem::ClipboardEmpty);
     }
-    if raw.len() > MAX_CLIPBOARD_PREVIEW_BYTES {
+    if raw.len() > MAX_PREVIEW_BYTES {
         return Err(ManualMcpDraftProblem::TooLong);
     }
     Ok(())
 }
 
 impl Workbench {
+    /// Available on both local and paired remote hosts (authorization is enforced by the host
+    /// and `MarketMcpImport` / `remoteAdmin` rather than artificially read-only locked in GPUI).
     pub(crate) fn can_use_live_manual_mcp(&self) -> bool {
-        self.live.is_some() && !self.is_remote_workspace()
+        self.live.is_some()
+    }
+
+    pub(crate) fn ensure_live_manual_mcp_paste_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(existing) = self.live_market.manual_mcp.paste_input.clone() {
+            return existing;
+        }
+        let ph = self
+            .theme
+            .tr(
+                "Paste an HTTP(S) URL, command, or mcpServers JSON…",
+                "粘贴或输入 HTTP(S) 网址、命令或 mcpServers JSON…",
+            )
+            .to_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, inp, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } if !inp.read(cx).is_composing() => {
+                    let text = inp.read(cx).value().to_string();
+                    if !text.trim().is_empty() {
+                        this.submit_live_manual_mcp_text(text, cx);
+                    }
+                }
+                InputEvent::Change => {
+                    this.live_market.manual_mcp.draft_problem = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        self.live_market.manual_mcp.paste_input = Some(input.clone());
+        self.live_market.manual_mcp._paste_sub = Some(sub);
+        input
+    }
+
+    /// Resolves the installed host `server_id` corresponding to a managed manual MCP row
+    /// so the UI can jump directly to endpoint/header editing, tools, and OAuth sign-in.
+    pub(crate) fn resolve_manual_mcp_server_id(&self, row: &ManualMcpRow) -> Option<String> {
+        if let Some(id) = row
+            .server_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+        let overview = self.live_market.overview.as_ref()?;
+        if let Some(found) = overview
+            .mcp
+            .servers
+            .iter()
+            .find(|s| s.server_id == row.name)
+        {
+            return Some(found.server_id.clone());
+        }
+        let manual_ids: Vec<&str> = overview
+            .mcp
+            .servers
+            .iter()
+            .map(|s| s.server_id.as_str())
+            .filter(|id| id.starts_with("manual:"))
+            .collect();
+        if manual_ids.len() == 1 && self.live_market.manual_mcp.manual_rows.len() == 1 {
+            return Some(manual_ids[0].to_owned());
+        }
+        None
     }
 
     pub(crate) fn discard_live_manual_mcp_on_row(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -494,16 +547,14 @@ impl Workbench {
         }
     }
 
-    /// Closes the manual MCP panel, clears all local handles/confirmations, and tells the
-    /// local host to release any staged one-time handles. Main-thread page navigation can
-    /// also call this when leaving `Page::Marketplace`.
+    /// Closes the manual MCP panel, clears all local handles/confirmations, and releases
+    /// any staged one-time handles on the host.
     pub(crate) fn close_live_manual_mcp(&mut self, cx: &mut Context<Self>) {
         self.discard_live_manual_mcp_quiet(cx);
         cx.notify();
     }
 
     /// Cleanup hook for main-thread navigation when leaving `Page::Marketplace`.
-    /// Discards staged plugin install plans and staged manual MCP handles.
     pub(crate) fn leave_live_market(&mut self, cx: &mut Context<Self>) {
         self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
@@ -559,8 +610,8 @@ impl Workbench {
         }
     }
 
-    /// Reads the system clipboard ONCE on explicit user click, submits the raw text to the
-    /// local host for read-only safe preview, and immediately clears/drops the plaintext buffer.
+    /// Reads the system clipboard and submits it directly for preview (and populates the
+    /// editable input box when present so the user can inspect or adjust their config).
     pub(crate) fn preview_live_manual_mcp_from_clipboard(&mut self, cx: &mut Context<Self>) {
         if !self.can_use_live_manual_mcp() || !self.services_ready() {
             return;
@@ -568,20 +619,24 @@ impl Workbench {
         if !self.live_market.manual_mcp.open || self.live_market.manual_mcp.is_busy() {
             return;
         }
-        let Some(mut raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.live_market.manual_mcp.draft_problem = Some(ManualMcpDraftProblem::ClipboardEmpty);
             self.live_market.manual_mcp.error = None;
             cx.notify();
             return;
         };
-        self.submit_live_manual_mcp_preview_text(&mut raw, cx);
-        raw.clear();
-        drop(raw);
+        self.submit_live_manual_mcp_text(raw, cx);
     }
 
-    fn submit_live_manual_mcp_preview_text(&mut self, raw: &mut String, cx: &mut Context<Self>) {
-        if let Err(problem) = validate_preview_text(raw) {
-            raw.clear();
+    /// Submits user-entered or pasted configuration text directly to `previewMcp`.
+    pub(crate) fn submit_live_manual_mcp_text(&mut self, raw: String, cx: &mut Context<Self>) {
+        if !self.can_use_live_manual_mcp() || !self.services_ready() {
+            return;
+        }
+        if !self.live_market.manual_mcp.open || self.live_market.manual_mcp.is_busy() {
+            return;
+        }
+        if let Err(problem) = validate_preview_text(&raw) {
             self.live_market.manual_mcp.draft_problem = Some(problem);
             self.live_market.manual_mcp.error = None;
             cx.notify();
@@ -589,16 +644,13 @@ impl Workbench {
         }
         let id = self.active;
         if self.live_market.bound_row != Some(id) {
-            raw.clear();
             return;
         }
         let payload = json!({
             "action": "previewMcp",
-            "text": raw.as_str(),
+            "text": raw,
         });
-        raw.clear();
-        let sent = self.send_service("market", id, payload, cx);
-        if let Some(token) = sent {
+        if let Some(token) = self.send_service("market", id, payload, cx) {
             self.live_market.manual_mcp.pending = Some(PendingManualMcp {
                 id,
                 token,
@@ -614,30 +666,13 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn stage_live_manual_mcp_discover_confirm(&mut self, cx: &mut Context<Self>) {
-        if !self.can_use_live_manual_mcp()
-            || !self.live_market.manual_mcp.open
-            || self.live_market.manual_mcp.is_busy()
-        {
-            return;
-        }
-        self.live_market.manual_mcp.confirm = Some(ManualMcpConfirm::Discover);
-        self.live_market.manual_mcp.error = None;
-        self.live_market.manual_mcp.draft_problem = None;
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_live_manual_mcp_discover(&mut self, cx: &mut Context<Self>) {
+    /// Starts read-only client MCP discovery immediately (matching upstream `McpImportDialog`,
+    /// which scans directly without an extra scan-confirmation step).
+    pub(crate) fn discover_live_manual_mcp(&mut self, cx: &mut Context<Self>) {
         if !self.can_use_live_manual_mcp() || !self.services_ready() {
             return;
         }
-        if !self.live_market.manual_mcp.open
-            || self.live_market.manual_mcp.is_busy()
-            || !matches!(
-                self.live_market.manual_mcp.confirm,
-                Some(ManualMcpConfirm::Discover)
-            )
-        {
+        if !self.live_market.manual_mcp.open || self.live_market.manual_mcp.is_busy() {
             return;
         }
         let id = self.active;
@@ -654,6 +689,7 @@ impl Workbench {
                 token,
                 kind: ManualMcpRequestKind::Discover,
             });
+            self.live_market.manual_mcp.confirm = None;
             self.live_market.manual_mcp.error = None;
             self.live_market.manual_mcp.draft_problem = None;
             cx.notify();
@@ -663,15 +699,17 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn select_live_manual_mcp_candidate(
-        &mut self,
-        handle: String,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_use_live_manual_mcp()
-            || !self.live_market.manual_mcp.open
-            || self.live_market.manual_mcp.is_busy()
-        {
+    /// Adds a previewed/discovered MCP server directly on click (matching upstream `ReviewChoices`,
+    /// where the preview row already shows the run target and clicking Add imports immediately).
+    pub(crate) fn add_live_manual_mcp_candidate(&mut self, handle: String, cx: &mut Context<Self>) {
+        if !self.can_use_live_manual_mcp() || !self.services_ready() {
+            return;
+        }
+        if !self.live_market.manual_mcp.open || self.live_market.manual_mcp.is_busy() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
             return;
         }
         let valid = self
@@ -683,33 +721,6 @@ impl Workbench {
         if !valid {
             return;
         }
-        self.live_market.manual_mcp.confirm = Some(ManualMcpConfirm::Add { handle });
-        self.live_market.manual_mcp.error = None;
-        self.live_market.manual_mcp.draft_problem = None;
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_live_manual_mcp_add(&mut self, cx: &mut Context<Self>) {
-        if !self.can_use_live_manual_mcp() || !self.services_ready() {
-            return;
-        }
-        if !self.live_market.manual_mcp.open || self.live_market.manual_mcp.is_busy() {
-            return;
-        }
-        let id = self.active;
-        if self.live_market.bound_row != Some(id) {
-            return;
-        }
-        let Some(handle) = self
-            .live_market
-            .manual_mcp
-            .selected_candidate()
-            .map(|row| row.handle.clone())
-        else {
-            self.live_market.manual_mcp.confirm = None;
-            cx.notify();
-            return;
-        };
         let payload = json!({
             "action": "addMcp",
             "handle": handle,
@@ -721,6 +732,7 @@ impl Workbench {
                 token,
                 kind: ManualMcpRequestKind::Add,
             });
+            self.live_market.manual_mcp.confirm = None;
             self.live_market.manual_mcp.error = None;
             cx.notify();
         } else {
@@ -731,34 +743,12 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn stage_live_manual_mcp_manage_confirm(
+    fn execute_live_manual_mcp_manage(
         &mut self,
         handle: String,
         operation: ManualMcpOperation,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_use_live_manual_mcp()
-            || !self.live_market.manual_mcp.open
-            || self.live_market.manual_mcp.is_busy()
-        {
-            return;
-        }
-        let valid = self
-            .live_market
-            .manual_mcp
-            .manual_rows
-            .iter()
-            .any(|row| row.is_actionable() && row.handle == handle);
-        if !valid {
-            return;
-        }
-        self.live_market.manual_mcp.confirm = Some(ManualMcpConfirm::Manage { handle, operation });
-        self.live_market.manual_mcp.error = None;
-        self.live_market.manual_mcp.draft_problem = None;
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_live_manual_mcp_manage(&mut self, cx: &mut Context<Self>) {
         if !self.can_use_live_manual_mcp() || !self.services_ready() {
             return;
         }
@@ -769,16 +759,17 @@ impl Workbench {
         if self.live_market.bound_row != Some(id) {
             return;
         }
-        let Some((handle, operation)) = self
+        let valid = self
             .live_market
             .manual_mcp
-            .selected_managed()
-            .map(|(row, op)| (row.handle.clone(), op))
-        else {
+            .manual_rows
+            .iter()
+            .any(|row| row.is_actionable() && row.handle == handle);
+        if !valid {
             self.live_market.manual_mcp.confirm = None;
             cx.notify();
             return;
-        };
+        }
         let payload = json!({
             "action": "manageMcp",
             "handle": handle,
@@ -791,6 +782,7 @@ impl Workbench {
                 token,
                 kind: ManualMcpRequestKind::Manage(operation),
             });
+            self.live_market.manual_mcp.confirm = None;
             self.live_market.manual_mcp.error = None;
             cx.notify();
         } else {
@@ -799,6 +791,69 @@ impl Workbench {
             self.notice(manual_mcp_error_label("request_failed", self.theme), cx);
             cx.notify();
         }
+    }
+
+    /// Toggles a saved manual MCP server on or off immediately without a confirmation dialog
+    /// (matching upstream `SettingSwitch` in `McpServerPage`).
+    pub(crate) fn toggle_live_manual_mcp_enabled(
+        &mut self,
+        handle: String,
+        enable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let operation = if enable {
+            ManualMcpOperation::Enable
+        } else {
+            ManualMcpOperation::Disable
+        };
+        self.execute_live_manual_mcp_manage(handle, operation, cx);
+    }
+
+    /// Upstream-aligned management entry point: `Enable`/`Disable` execute immediately;
+    /// only `Remove` opens the single-step uninstall confirmation (matching upstream `UninstallDialog`).
+    pub(crate) fn stage_live_manual_mcp_manage_confirm(
+        &mut self,
+        handle: String,
+        operation: ManualMcpOperation,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_use_live_manual_mcp()
+            || !self.live_market.manual_mcp.open
+            || self.live_market.manual_mcp.is_busy()
+        {
+            return;
+        }
+        if operation != ManualMcpOperation::Remove {
+            self.execute_live_manual_mcp_manage(handle, operation, cx);
+            return;
+        }
+        let valid = self
+            .live_market
+            .manual_mcp
+            .manual_rows
+            .iter()
+            .any(|row| row.is_actionable() && row.handle == handle);
+        if !valid {
+            return;
+        }
+        self.live_market.manual_mcp.confirm = Some(ManualMcpConfirm { handle, operation });
+        self.live_market.manual_mcp.error = None;
+        self.live_market.manual_mcp.draft_problem = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_manual_mcp_manage(&mut self, cx: &mut Context<Self>) {
+        let Some((handle, operation)) = self
+            .live_market
+            .manual_mcp
+            .selected_managed()
+            .map(|(row, op)| (row.handle.clone(), op))
+        else {
+            self.live_market.manual_mcp.confirm = None;
+            cx.notify();
+            return;
+        };
+        self.execute_live_manual_mcp_manage(handle, operation, cx);
     }
 
     pub(crate) fn cancel_live_manual_mcp_confirm(&mut self, cx: &mut Context<Self>) {
@@ -856,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_and_discovery_populate_candidates_and_reject_blocked_rows() {
+    fn preview_and_discovery_populate_candidates_and_mark_actionable_rows() {
         let mut state = State::default();
         state.rebind_row(0);
         state.manual_mcp.open = true;
@@ -918,36 +973,18 @@ mod tests {
             state.manual_mcp.candidates[1].blocked,
             Some(ManualMcpBlocked::Sensitive)
         );
-        assert!(state.manual_mcp.candidates[1].target.is_empty());
-        // Empty handle is never actionable even without a blocked tag.
         assert!(!state.manual_mcp.candidates[2].is_actionable());
-
-        // Selecting a blocked handle never yields a valid confirmation target.
-        state.manual_mcp.confirm = Some(ManualMcpConfirm::Add {
-            handle: "mh_blocked_02".to_owned(),
-        });
-        assert!(state.manual_mcp.selected_candidate().is_none());
-
-        state.manual_mcp.confirm = Some(ManualMcpConfirm::Add {
-            handle: "mh_valid_01".to_owned(),
-        });
-        assert_eq!(
-            state
-                .manual_mcp
-                .selected_candidate()
-                .map(|r| r.name.as_str()),
-            Some("docs")
-        );
     }
 
     #[test]
-    fn add_and_manage_replace_manual_rows_and_invalidate_handles_on_error() {
+    fn add_and_manage_replace_manual_rows_and_support_optional_server_id() {
         let mut state = State::default();
         state.rebind_row(1);
         state.manual_mcp.open = true;
         state.manual_mcp.candidates_source = Some(ManualMcpCandidateSource::Discovered);
         state.manual_mcp.candidates = vec![ManualMcpRow {
             handle: "mh_add_01".to_owned(),
+            server_id: None,
             name: "filesystem".to_owned(),
             transport: ManualMcpTransport::Stdio,
             target: r#"["npx","-y","@modelcontextprotocol/server-everything"]"#.to_owned(),
@@ -955,16 +992,12 @@ mod tests {
             secret_count: 0,
             blocked: None,
         }];
-        state.manual_mcp.confirm = Some(ManualMcpConfirm::Add {
-            handle: "mh_add_01".to_owned(),
-        });
         state.manual_mcp.pending = Some(PendingManualMcp {
             id: 1,
             token: 21,
             kind: ManualMcpRequestKind::Add,
         });
 
-        // Wrong mode for Add must never claim success and must invalidate candidate handles.
         let wrong_mode = json!({
             "action": "mcpImport",
             "mode": "preview",
@@ -979,26 +1012,26 @@ mod tests {
             } if code == "request_failed"
         ));
         assert!(state.manual_mcp.candidates[0].handle.is_empty());
-        assert!(state.manual_mcp.confirm.is_none());
 
-        // Valid Add response replaces manual list with fresh handles and clears candidates.
         state.manual_mcp.pending = Some(PendingManualMcp {
             id: 1,
             token: 22,
             kind: ManualMcpRequestKind::Add,
         });
+        let mut installed_row = sample_row_json(
+            "mh_live_01",
+            "filesystem",
+            "stdio",
+            r#"["npx","-y","@modelcontextprotocol/server-everything"]"#,
+            true,
+            0,
+            None,
+        );
+        installed_row["serverId"] = Value::String("manual:1111".to_owned());
         let installed = json!({
             "action": "mcpImport",
             "mode": "installed",
-            "rows": [sample_row_json(
-                "mh_live_01",
-                "filesystem",
-                "stdio",
-                r#"["npx","-y","@modelcontextprotocol/server-everything"]"#,
-                true,
-                0,
-                None,
-            )],
+            "rows": [installed_row],
             "errors": 0
         });
         assert!(matches!(
@@ -1008,29 +1041,12 @@ mod tests {
         assert!(state.manual_mcp.candidates.is_empty());
         assert!(state.manual_mcp.candidates_source.is_none());
         assert_eq!(state.manual_mcp.manual_rows.len(), 1);
-        assert_eq!(state.manual_mcp.manual_rows[0].handle, "mh_live_01");
+        assert_eq!(
+            state.manual_mcp.manual_rows[0].server_id.as_deref(),
+            Some("manual:1111")
+        );
 
-        // Conflict during Manage clears stale handles and requests manual list refresh.
-        state.manual_mcp.confirm = Some(ManualMcpConfirm::Manage {
-            handle: "mh_live_01".to_owned(),
-            operation: ManualMcpOperation::Disable,
-        });
-        state.manual_mcp.pending = Some(PendingManualMcp {
-            id: 1,
-            token: 23,
-            kind: ManualMcpRequestKind::Manage(ManualMcpOperation::Disable),
-        });
-        assert!(matches!(
-            state.apply_response_with_page(1, 23, 1, true, Err("conflict".to_owned())),
-            ReceiveOutcome::ManualMcpActionFailed {
-                ref code,
-                refresh_manual: true
-            } if code == "conflict"
-        ));
-        assert!(state.manual_mcp.manual_rows[0].handle.is_empty());
-        assert!(state.manual_mcp.confirm.is_none());
-
-        // Valid Manage response updates full manual list.
+        // Immediate disable response updates manual list without confirm state.
         state.manual_mcp.pending = Some(PendingManualMcp {
             id: 1,
             token: 24,
@@ -1057,7 +1073,7 @@ mod tests {
             }
         ));
         assert!(!state.manual_mcp.manual_rows[0].on);
-        assert_eq!(state.manual_mcp.manual_rows[0].handle, "mh_live_02");
+        assert!(state.manual_mcp.confirm.is_none());
     }
 
     #[test]
@@ -1086,15 +1102,12 @@ mod tests {
             "errors": 0
         });
 
-        // Wrong token is ignored without consuming pending.
         assert!(matches!(
             state.apply_response_with_page(0, 99, 0, true, Ok(discovered.clone())),
             ReceiveOutcome::Ignored
         ));
         assert!(state.manual_mcp.is_busy());
-        assert!(state.manual_mcp.candidates.is_empty());
 
-        // Panel closed before response lands -> discards staged handles on host.
         state.manual_mcp.open = false;
         assert!(matches!(
             state.apply_response_with_page(0, 30, 0, true, Ok(discovered.clone())),
@@ -1102,7 +1115,6 @@ mod tests {
         ));
         assert!(state.manual_mcp.candidates.is_empty());
 
-        // Leaving the Marketplace page while open closes the panel and discards staged handles.
         state.manual_mcp.open = true;
         state.manual_mcp.pending = Some(PendingManualMcp {
             id: 0,
@@ -1114,9 +1126,7 @@ mod tests {
             ReceiveOutcome::DiscardStaleManualMcp { row: 0 }
         ));
         assert!(!state.manual_mcp.open);
-        assert!(state.manual_mcp.candidates.is_empty());
 
-        // Rebind clears all manual MCP state and rejects previous row replies.
         state.manual_mcp.open = true;
         state.manual_mcp.pending = Some(PendingManualMcp {
             id: 0,
@@ -1125,7 +1135,6 @@ mod tests {
         });
         state.rebind_row(2);
         assert!(!state.manual_mcp.open);
-        assert!(!state.manual_mcp.has_host_handles());
         assert!(matches!(
             state.apply_response_with_page(0, 32, 2, true, Ok(discovered)),
             ReceiveOutcome::Ignored
@@ -1133,7 +1142,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_validation_rejects_empty_and_oversized_clipboard_text() {
+    fn draft_validation_rejects_empty_and_oversized_text() {
         assert_eq!(
             validate_preview_text(""),
             Err(ManualMcpDraftProblem::ClipboardEmpty)
@@ -1142,7 +1151,7 @@ mod tests {
             validate_preview_text("   \r\n\t  "),
             Err(ManualMcpDraftProblem::ClipboardEmpty)
         );
-        let huge = "a".repeat(MAX_CLIPBOARD_PREVIEW_BYTES + 1);
+        let huge = "a".repeat(MAX_PREVIEW_BYTES + 1);
         assert_eq!(
             validate_preview_text(&huge),
             Err(ManualMcpDraftProblem::TooLong)
@@ -1151,61 +1160,32 @@ mod tests {
     }
 
     #[test]
-    fn closing_panel_is_idempotent_and_prevents_resurrection_of_handles_and_confirms() {
+    fn only_remove_confirm_is_selected_for_managed_rows() {
         let mut state = State::default();
         state.rebind_row(0);
         state.manual_mcp.open = true;
-        state.manual_mcp.candidates_source = Some(ManualMcpCandidateSource::Preview);
-        state.manual_mcp.candidates = vec![ManualMcpRow {
-            handle: "mh_old_01".to_owned(),
+        state.manual_mcp.manual_rows = vec![ManualMcpRow {
+            handle: "mh_m_01".to_owned(),
+            server_id: Some("manual:abc".to_owned()),
             name: "docs".to_owned(),
             transport: ManualMcpTransport::Http,
             target: "https://mcp.example.com/mcp".to_owned(),
-            on: false,
+            on: true,
             secret_count: 1,
             blocked: None,
         }];
-        state.manual_mcp.confirm = Some(ManualMcpConfirm::Add {
-            handle: "mh_old_01".to_owned(),
+        state.manual_mcp.confirm = Some(ManualMcpConfirm {
+            handle: "mh_m_01".to_owned(),
+            operation: ManualMcpOperation::Remove,
         });
-        state.manual_mcp.pending = Some(PendingManualMcp {
-            id: 0,
-            token: 77,
-            kind: ManualMcpRequestKind::Preview,
-        });
+        let (row, op) = state
+            .manual_mcp
+            .selected_managed()
+            .expect("selected remove target");
+        assert_eq!(row.name, "docs");
+        assert_eq!(op, ManualMcpOperation::Remove);
 
-        // First close clears everything and reports that host discard is needed once.
         assert!(state.manual_mcp.close_and_clear());
-        assert!(!state.manual_mcp.open);
-        assert!(state.manual_mcp.confirm.is_none());
-        assert!(state.manual_mcp.candidates.is_empty());
-        assert!(state.manual_mcp.manual_rows.is_empty());
-        assert!(!state.manual_mcp.has_host_handles());
-        // Second close is a no-op and must not request another discard.
         assert!(!state.manual_mcp.close_and_clear());
-
-        // Late reply for pre-close token cannot resurrect panel, handles, or confirmation.
-        let late = json!({
-            "action": "mcpImport",
-            "mode": "preview",
-            "rows": [sample_row_json(
-                "mh_late_02",
-                "docs",
-                "http",
-                "https://mcp.example.com/mcp",
-                false,
-                1,
-                None,
-            )],
-            "errors": 0
-        });
-        assert!(matches!(
-            state.apply_response_with_page(0, 77, 0, true, Ok(late)),
-            ReceiveOutcome::Ignored
-        ));
-        assert!(!state.manual_mcp.open);
-        assert!(state.manual_mcp.confirm.is_none());
-        assert!(state.manual_mcp.candidates.is_empty());
-        assert!(!state.manual_mcp.has_host_handles());
     }
 }

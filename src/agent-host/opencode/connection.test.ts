@@ -1526,6 +1526,7 @@ describe('what a prompt carries', () => {
         { type: 'resource_link', uri: 'file:///work/app/src', name: 'src' },
       ],
       size,
+      'linux',
     )
     expect(input).toEqual({
       text: 'Look: ',
@@ -1546,10 +1547,27 @@ describe('what a prompt carries', () => {
         { type: 'resource_link', uri: 'file:///work/app/gone.txt', name: 'gone.txt' },
       ],
       size,
+      'linux',
     )
     expect(input).toEqual({
       text: 'See\n\n@https://example.com/page\n@/work/app/huge.bin\n@/work/app/gone.txt',
       files: [],
+    })
+  })
+
+  it('resolves Windows file URIs cleanly when targeting win32', async () => {
+    const input = await promptInput(
+      [
+        { type: 'text', text: 'Check' },
+        { type: 'resource_link', uri: 'file:///C:/work/app/src', name: 'src' },
+        { type: 'resource_link', uri: 'file:///C:/work/app/huge.bin', name: 'huge.bin' },
+      ],
+      size,
+      'win32',
+    )
+    expect(input).toEqual({
+      text: 'Check\n\n@C:\\work\\app\\huge.bin',
+      files: [{ uri: 'file:///C:/work/app/src', name: 'src' }],
     })
   })
 

@@ -1310,6 +1310,285 @@ export async function verifyLiveRemoteHub(RemoteHub, logHelpers) {
         { name: 'PreviewError', code: 'operation_restricted' },
       )
     }
+
+    // 14. Read-only plugin/data-lane helpers (`deviceId`, `knownHosts`, `viaOfHost`, `openDataStream`)
+    //     never auto-start RemoteHub, enforce online guards, and clear cleanly on close().
+    {
+      const profile = path.join(root, 'plugin-helpers')
+      await mkdir(profile)
+      let fakeClient
+      const streamCalls = []
+      const hub = new RemoteHub(profile, {
+        cipher: makeTestCipher(),
+        loadPeers: async () => null,
+        createClient: (options) => {
+          fakeClient = makeFakeHostClient(options)
+          fakeClient.openDataStream = async (hostId, target, meta) => {
+            streamCalls.push({ hostId, target, meta })
+            return { closed: false }
+          }
+          return fakeClient
+        },
+      })
+      hubs.push(hub)
+
+      assert.equal(hub.deviceId(), null)
+      assert.deepEqual(hub.knownHosts(), [])
+      assert.equal(hub.viaOfHost('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), 'relay')
+      await assert.rejects(
+        () =>
+          hub.openDataStream('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', {
+            kind: 'core',
+            service: 'ports',
+          }),
+        { name: 'PreviewError', code: 'agent_unavailable' },
+      )
+
+      await hub.start()
+      assert.match(hub.deviceId(), /^[0-9a-f]{32}$/)
+      fakeClient.setOnline('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', true)
+      assert.equal(hub.knownHosts().length, 1)
+      assert.equal(hub.viaOfHost('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), 'direct')
+
+      const stream = await hub.openDataStream(
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        { kind: 'plugin', pluginId: 'p00000000000a', channel: 'sync' },
+        { senderHostId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+      )
+      assert.deepEqual(stream, { closed: false })
+      assert.equal(streamCalls.length, 1)
+
+      await hub.close()
+      assert.equal(hub.deviceId(), null)
+      assert.deepEqual(hub.knownHosts(), [])
+      await assert.rejects(
+        () =>
+          hub.openDataStream('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', {
+            kind: 'core',
+            service: 'ports',
+          }),
+        { name: 'PreviewError', code: 'session_closed' },
+      )
+    }
+
+    // 10. readRemoteStatus reads `remote.status` only from an already-online host without starting
+    //     RemoteHub or dialing, tracks port generation, and fails closed on disconnect / close.
+    {
+      const profile = path.join(root, 'remote-status-profile')
+      await mkdir(profile)
+      let client = null
+      let startCalls = 0
+      const hub = makeHub(profile, {
+        cipher: makeTestCipher(),
+        createClient: (opts) => {
+          startCalls += 1
+          client = makeFakeHostClient(opts)
+          return client
+        },
+      })
+
+      // Before start(): rejects without creating or starting HostClient.
+      await assert.rejects(() => hub.readRemoteStatus('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), {
+        name: 'PreviewError',
+        code: 'agent_unavailable',
+      })
+      assert.equal(startCalls, 0)
+
+      await hub.start()
+      assert.equal(startCalls, 1)
+
+      // Invalid hostId and offline host fail closed without dialing.
+      await assert.rejects(() => hub.readRemoteStatus(''), {
+        name: 'PreviewError',
+        code: 'invalid_request',
+      })
+      client.setOnline('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', false)
+      await assert.rejects(() => hub.readRemoteStatus('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), {
+        name: 'PreviewError',
+        code: 'agent_unavailable',
+      })
+
+      // Online host with active port answers `remote.status` with its port generation.
+      client.setOnline('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', true)
+      const port1 = await client.openMainPort('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      const seenRequests = []
+      port1.onMessage((frame) => {
+        seenRequests.push(frame)
+        if (frame.method === 'remote.status') {
+          port1.send({
+            type: 'response',
+            id: frame.id,
+            result: {
+              state: 'on',
+              hostName: 'Dev Box',
+              systemName: 'dev-box',
+              devices: [
+                {
+                  id: 'dev-1',
+                  name: 'Phone',
+                  kind: 'ios',
+                  platform: 'iOS 26',
+                  addedAt: 1,
+                  lastConnectedAt: 2,
+                },
+              ],
+              online: ['dev-1'],
+              sessions: [],
+              plainTextKey: false,
+              direct: { state: 'off' },
+            },
+          })
+        }
+      })
+
+      const reply1 = await hub.readRemoteStatus('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      assert.equal(seenRequests.length, 1)
+      assert.equal(seenRequests[0].method, 'remote.status')
+      assert.equal(seenRequests[0].params, undefined)
+      assert.equal(reply1.generation, hub.settingsGeneration('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
+      assert.equal(reply1.status.hostName, 'Dev Box')
+
+      // Mid-flight port close rejects with session_closed; reconnect bumps generation.
+      const port2 = await client.openMainPort('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      let heldFrame = null
+      port2.onMessage((frame) => {
+        heldFrame = frame
+      })
+      const inFlight = hub.readRemoteStatus('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      await delay(5)
+      assert.equal(heldFrame?.method, 'remote.status')
+      client.notifyPortClosed('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      await assert.rejects(() => inFlight, { name: 'PreviewError', code: 'session_closed' })
+
+      const port3 = await client.openMainPort('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      port3.onMessage((frame) => {
+        port3.send({
+          type: 'response',
+          id: frame.id,
+          result: {
+            state: 'on',
+            hostName: 'Dev Box 2',
+            systemName: 'dev-box',
+            devices: [],
+            online: [],
+            plainTextKey: false,
+            direct: { state: 'off' },
+          },
+        })
+      })
+      const reply3 = await hub.readRemoteStatus('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      assert.ok(reply3.generation > reply1.generation)
+      assert.equal(reply3.status.hostName, 'Dev Box 2')
+
+      // workspacePort returns the active generation + HostRequester without starting or dialing.
+      const bound = hub.workspacePort('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      assert.equal(bound.generation, reply3.generation)
+      const seenWs = []
+      port3.onMessage((frame) => {
+        seenWs.push(frame)
+        if (frame.method === 'sessions.list') {
+          port3.send({ type: 'response', id: frame.id, result: [] })
+        }
+      })
+      const sessions = await bound.port.request('sessions.list', { excludeArchived: true })
+      assert.deepEqual(sessions, [])
+      assert.equal(seenWs.at(-1)?.method, 'sessions.list')
+
+      // dataControlPort exposes fixed host-admin tunnel/data RPCs on the active generation,
+      // and openDataStreamForGeneration fences Data Lane opens to the exact online generation.
+      const dataPort = hub.dataControlPort('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      assert.equal(dataPort.generation, reply3.generation)
+      const seenDataMethods = []
+      port3.onMessage((frame) => {
+        if (
+          frame.method === 'host.info' ||
+          frame.method === 'settings.get' ||
+          frame.method === 'settings.update' ||
+          frame.method === 'forwards.status' ||
+          frame.method === 'forwards.disconnectAll' ||
+          frame.method === 'forwards.listPorts' ||
+          frame.method === 'inbox.status'
+        ) {
+          seenDataMethods.push(frame.method)
+          const resultByMethod = {
+            'host.info': { remoteDataControl: true },
+            'settings.get': { remote: { allowUserForwards: true, allowLanForwards: false } },
+            'settings.update': { remote: { allowUserForwards: true, allowLanForwards: true } },
+            'forwards.status': { enabled: true, activeTunnels: [] },
+            'forwards.disconnectAll': { disconnected: 0 },
+            'forwards.listPorts': [{ port: 3000, host: '127.0.0.1', process: 'vite' }],
+            'inbox.status': { dir: '/tmp/inbox', freeBytes: 1024, recent: [] },
+          }
+          port3.send({ type: 'response', id: frame.id, result: resultByMethod[frame.method] })
+        }
+      })
+      assert.equal((await dataPort.info()).remoteDataControl, true)
+      assert.equal((await dataPort.settingsGet()).remote.allowUserForwards, true)
+      assert.equal(
+        (await dataPort.settingsUpdate({ remote: { allowLanForwards: true } })).remote
+          .allowLanForwards,
+        true,
+      )
+      assert.equal((await dataPort.forwardsStatus()).enabled, true)
+      assert.equal((await dataPort.disconnectAllForwards()).disconnected, 0)
+      assert.deepEqual(await dataPort.listHostPorts(), [
+        { port: 3000, host: '127.0.0.1', process: 'vite' },
+      ])
+      assert.equal((await dataPort.inboxStatus()).dir, '/tmp/inbox')
+      assert.deepEqual(seenDataMethods, [
+        'host.info',
+        'settings.get',
+        'settings.update',
+        'forwards.status',
+        'forwards.disconnectAll',
+        'forwards.listPorts',
+        'inbox.status',
+      ])
+
+      let dataStreamCalls = 0
+      client.openDataStream = async (hostId, target) => {
+        dataStreamCalls++
+        return { hostId, target, closed: false }
+      }
+      await assert.rejects(
+        () =>
+          hub.openDataStreamForGeneration('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0, {
+            kind: 'core:ports',
+          }),
+        { name: 'PreviewError', code: 'invalid_request' },
+      )
+      await assert.rejects(
+        () =>
+          hub.openDataStreamForGeneration(
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            reply3.generation + 99,
+            { kind: 'core:ports' },
+          ),
+        { name: 'PreviewError', code: 'session_closed' },
+      )
+      assert.equal(dataStreamCalls, 0)
+      const fencedStream = await hub.openDataStreamForGeneration(
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        reply3.generation,
+        { kind: 'core:ports' },
+      )
+      assert.equal(dataStreamCalls, 1)
+      assert.equal(fencedStream.target.kind, 'core:ports')
+
+      await hub.close()
+      await assert.rejects(() => hub.readRemoteStatus('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), {
+        name: 'PreviewError',
+        code: 'session_closed',
+      })
+      assert.throws(() => hub.workspacePort('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), {
+        name: 'PreviewError',
+        code: 'session_closed',
+      })
+      assert.throws(() => hub.dataControlPort('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), {
+        name: 'PreviewError',
+        code: 'session_closed',
+      })
+    }
   } finally {
     for (const hub of hubs) await hub.close().catch(() => {})
     await rm(root, { recursive: true, force: true })
@@ -1317,7 +1596,16 @@ export async function verifyLiveRemoteHub(RemoteHub, logHelpers) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
+  const prebuiltKernel = process.env.KETTU_TEST_KERNEL_FILE
+  const runnerImport = prebuiltKernel
+    ? async (entry, options) => {
+        const { runnerImport: viteRunnerImport } = await import('vite')
+        return viteRunnerImport(entry, {
+          ...options,
+          define: { ...options?.define, __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) },
+        })
+      }
+    : (await import('./host-import.mjs')).runnerImport
   const entryDir = await mkdtemp(path.join(tmpdir(), 'kettu-remote-hub-entry-'))
   try {
     const entry = path.join(entryDir, 'entry.ts')

@@ -24,6 +24,20 @@ pub(crate) enum Overlay {
 }
 
 impl Page {
+    pub(crate) fn available_on_host(self) -> bool {
+        matches!(
+            self,
+            Self::Chat
+                | Self::Overview
+                | Self::Routines
+                | Self::Artifacts
+                | Self::Usage
+                | Self::Marketplace
+                | Self::Bots
+                | Self::PluginView
+        )
+    }
+
     pub(crate) fn available_in_live(self) -> bool {
         matches!(
             self,
@@ -36,13 +50,14 @@ impl Page {
                 | Self::Settings
                 | Self::RemoteDesktop
                 | Self::Bots
+                | Self::PluginView
         )
     }
 }
 
 fn page_available(page: Page, live: bool, remote_workspace: bool) -> bool {
     if remote_workspace {
-        return page == Page::Chat;
+        return live && page.available_on_host();
     }
     !live || page.available_in_live()
 }
@@ -83,7 +98,18 @@ fn should_leave_market(
                 || (!from_settings && to_settings)))
 }
 
+fn should_clear_workspace_search(from: Option<Overlay>, to: Option<Overlay>) -> bool {
+    matches!(from, Some(Overlay::Find(crate::search::Mode::Global)))
+        && to != Some(Overlay::Find(crate::search::Mode::Global))
+}
+
 impl Workbench {
+    fn clear_workspace_search_if_leaving(&mut self, next: Option<Overlay>) {
+        if should_clear_workspace_search(self.overlay, next) {
+            self.clear_workspace_search();
+        }
+    }
+
     pub(crate) fn page_available(&self, page: Page) -> bool {
         page_available(page, self.live.is_some(), self.is_remote_workspace())
     }
@@ -198,6 +224,8 @@ impl Workbench {
             place.page
         };
         let settings_section = (!remote_workspace).then_some(place.settings).flatten();
+        self.deep_links
+            .on_manual_navigation(settings_section != Some(crate::settings::SectionId::Providers));
         let subpage = normalize_subpage(page, place.subpage, live);
         if should_leave_rd(
             self.page,
@@ -215,7 +243,7 @@ impl Workbench {
             settings_section.is_some(),
             place.session,
         ) {
-            self.clear_live_device_view();
+            self.leave_live_devices(cx);
             self.on_active_session_changed();
             self.cancel_live_review_html(cx);
         }
@@ -240,6 +268,8 @@ impl Workbench {
             self.dismiss_hosting_pair(cx);
             self.cancel_live_sync(Some(window), cx);
         }
+        self.clear_workspace_search_if_leaving(None);
+        self.session_browser.close_panel();
         self.sidebar.close_popups();
         self.sidebar.peek.clear();
         self.thread.clear_selection();
@@ -252,12 +282,14 @@ impl Workbench {
         let detail = normalize_detail(page, subpage, place.detail, live);
         if self.page == Page::Bots && (page != Page::Bots || settings_section.is_some()) {
             self.close_bot_channels(cx);
+            self.clear_live_bot_shown(cx);
         }
         self.page = page;
         self.live_workflows.visible = subpage == SubPage::Workflows;
         self.live_tasks.visible = subpage == SubPage::Tasks;
         self.split.navigate(place.session);
         if place.session != self.active {
+            self.clear_session_selection(cx);
             let previous = self.active;
             self.sessions[previous].draft = self.composer.value(cx);
             self.flush_live_draft(previous, cx);
@@ -276,6 +308,10 @@ impl Workbench {
                 self.locate_active_session(cx);
             }
         }
+        if page == Page::Chat && settings_section.is_none() {
+            self.load_session_control_state(self.active, cx);
+        }
+        self.close_thread_insights(cx);
         self.pane = self.sessions[self.active].panel.current;
         self.tab_strip.dismiss();
         self.tab_strip.used = false;
@@ -296,6 +332,7 @@ impl Workbench {
             }
         }
         self.sync_live_sessions(cx);
+        self.sync_session_browser_focus(cx);
         self.schedule_live_draft_load(self.active, cx);
         if let Some(section) = settings_section {
             self.settings.open_section(section);
@@ -314,8 +351,12 @@ impl Workbench {
             return;
         }
         if page == Page::Settings {
+            self.deep_links.on_manual_navigation(
+                self.settings.section != crate::settings::SectionId::Providers,
+            );
             if self.page == Page::Bots {
                 self.close_bot_channels(cx);
+                self.clear_live_bot_shown(cx);
             }
             let from_subpage = self.current_subpage();
             if should_leave_rd(
@@ -334,7 +375,7 @@ impl Workbench {
                 true,
                 self.active,
             ) {
-                self.clear_live_device_view();
+                self.leave_live_devices(cx);
                 self.on_active_session_changed();
                 self.cancel_live_review_html(cx);
             }
@@ -355,6 +396,7 @@ impl Workbench {
                 let hint = self.place_title_hint(&current);
                 self.history.push(current, hint);
             }
+            self.clear_workspace_search_if_leaving(Some(Overlay::Settings));
             self.overlay = Some(Overlay::Settings);
             self.dismiss_unapplied_turn_undo(cx);
             self.layout.drawer = false;
@@ -439,6 +481,12 @@ impl Workbench {
     }
 
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_session_delete_dialog(cx) {
+            return;
+        }
+        if self.close_session_browser_panel(cx) {
+            return;
+        }
         let closing_settings = self.overlay == Some(Overlay::Settings);
         if closing_settings && self.dismiss_report_dialog(window, cx) {
             return;
@@ -469,10 +517,12 @@ impl Workbench {
             self.dismiss_hosting_pair(cx);
             self.commit_live_settings_inputs(window, cx);
             self.cancel_live_sync(Some(window), cx);
+            self.deep_links.cancel_provider_import();
             let current = self.place();
             let hint = self.place_title_hint(&current);
             self.history.push(current, hint);
         }
+        self.clear_workspace_search_if_leaving(None);
         self.overlay = None;
         self.close_image_lightbox();
         self.dismiss_unapplied_turn_undo(cx);
@@ -622,6 +672,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_workspace_search_if_leaving(Some(Overlay::Session(index, at)));
         self.overlay = Some(Overlay::Session(index, at));
         self.focus.focus(window, cx);
         cx.notify();
@@ -638,6 +689,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_workspace_search_if_leaving(Some(overlay));
         self.overlay = Some(overlay);
         if matches!(overlay, Overlay::Shortcuts | Overlay::History) {
             self.layout.drawer = false;
@@ -739,6 +791,10 @@ impl Workbench {
         let place = self.place();
         let fallback_project = self.leave_project_for(index);
         let was_active = self.active == index;
+        self.session_controls.drop_session(index);
+        self.session_browser.drop_row(index);
+        self.thread_insights.drop_session(index);
+        self.composer.clear_session_quotes(self.active, index);
         self.dismiss_unapplied_turn_undo_for(index, cx);
         self.cancel_live_review_html_for_row(index, cx);
         if self.split.contains(index) {
@@ -750,28 +806,32 @@ impl Workbench {
         }
         if self.active == index {
             let session = self.draft_session_id(fallback_project);
-            self.restore(
-                Place {
-                    session,
-                    ..place.clone()
-                },
-                window,
-                cx,
-            );
+            self.with_automatic_deep_link_navigation(|this| {
+                this.restore(
+                    Place {
+                        session,
+                        ..place.clone()
+                    },
+                    window,
+                    cx,
+                );
+            });
         }
         if self.page != place.page
             || self.place().subpage != place.subpage
             || self.place().detail != place.detail
             || self.place().settings != place.settings
         {
-            self.restore(
-                Place {
-                    session: self.active,
-                    ..place
-                },
-                window,
-                cx,
-            );
+            self.with_automatic_deep_link_navigation(|this| {
+                this.restore(
+                    Place {
+                        session: this.active,
+                        ..place
+                    },
+                    window,
+                    cx,
+                );
+            });
         } else if matches!(
             self.overlay,
             Some(Overlay::Session(i, _) | Overlay::SessionMore(i, _) | Overlay::Rename(i, _))
@@ -783,6 +843,7 @@ impl Workbench {
         self.history.remove_session(index);
         self.history.reset_cursor();
         self.sync_live_sessions(cx);
+        self.sync_session_browser_focus(cx);
         self.schedule_live_draft_load(self.active, cx);
         cx.notify();
     }
@@ -1014,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn live_pages_include_remote_desktop_while_remote_workspace_stays_in_chat() {
+    fn paired_windows_expose_host_pages_and_keep_desktop_settings_local() {
         let all_pages = [
             Page::Chat,
             Page::Overview,
@@ -1038,7 +1099,7 @@ mod tests {
             );
             assert_eq!(
                 page_available(page, true, true),
-                page == Page::Chat,
+                !matches!(page, Page::Settings | Page::RemoteDesktop),
                 "{page:?} remote workspace availability mismatch"
             );
         }
@@ -1375,5 +1436,40 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn leaving_global_find_overlay_clears_workspace_search_only_on_exit() {
+        use crate::search::Mode;
+
+        assert!(should_clear_workspace_search(
+            Some(Overlay::Find(Mode::Global)),
+            None
+        ));
+        assert!(should_clear_workspace_search(
+            Some(Overlay::Find(Mode::Global)),
+            Some(Overlay::Settings)
+        ));
+        assert!(should_clear_workspace_search(
+            Some(Overlay::Find(Mode::Global)),
+            Some(Overlay::Find(Mode::Find))
+        ));
+        assert!(should_clear_workspace_search(
+            Some(Overlay::Find(Mode::Global)),
+            Some(Overlay::Shortcuts)
+        ));
+        assert!(!should_clear_workspace_search(
+            Some(Overlay::Find(Mode::Global)),
+            Some(Overlay::Find(Mode::Global))
+        ));
+        assert!(!should_clear_workspace_search(
+            Some(Overlay::Find(Mode::Find)),
+            None
+        ));
+        assert!(!should_clear_workspace_search(
+            Some(Overlay::Settings),
+            None
+        ));
+        assert!(!should_clear_workspace_search(None, None));
     }
 }

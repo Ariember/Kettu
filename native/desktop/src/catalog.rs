@@ -31,6 +31,8 @@ pub(crate) enum MarketSpace {
 pub(crate) enum MarketSort {
     #[default]
     Popular,
+    Recent,
+    Official,
     Az,
 }
 
@@ -38,6 +40,8 @@ impl MarketSort {
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
             Self::Popular => t.tr("Popular", "热门"),
+            Self::Recent => t.tr("Recently updated", "最近更新"),
+            Self::Official => t.tr("Official first", "官方优先"),
             Self::Az => t.tr("A–Z", "按名称"),
         }
     }
@@ -500,7 +504,6 @@ impl Workbench {
                 &mut self.live_market.sort_menu_open,
                 &mut self.live_market.inbox_drawer_open,
                 &mut self.live_market.rail_drawer_open,
-                &mut self.live_market.publish_callout_open,
             ] {
                 if *flag {
                     *flag = false;
@@ -563,11 +566,14 @@ impl Workbench {
             let routine_prompt_input = cx.new(|cx| TextareaState::new(window, cx));
 
             let mut subs = Vec::with_capacity(12);
-            subs.push(cx.subscribe(&market_search, |_, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
+            subs.push(
+                cx.subscribe(&market_search, |this, input, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.schedule_market_search(input.read(cx).value().to_string(), cx);
+                        cx.notify();
+                    }
+                }),
+            );
             subs.push(cx.subscribe(&routine_search, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();

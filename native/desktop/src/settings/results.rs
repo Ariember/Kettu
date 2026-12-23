@@ -205,6 +205,7 @@ impl Workbench {
                         "remote-access"
                         | "remote-desktop-row"
                         | "remote-this-computer"
+                        | "remote-workspaces"
                         | "remote-self-naming"
                         | "relay-push" => true,
                         "remote-account-hosts" => self.account_hosts_visible(),

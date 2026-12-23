@@ -10,9 +10,9 @@ use crate::catalog::widgets::{
 };
 use crate::host::live::{Availability, mark};
 use crate::routines_live::{
-    ConfirmAction, EVERY_MINUTE_CHOICES, KEPT_SESSION_CHOICES, LiveDraft, LiveView,
-    TIME_LIMIT_CHOICES, WireRoutine, WireRun, format_duration_ms, format_every_minutes,
-    format_timestamp_short, safe_error_label,
+    ConfirmAction, EVERY_MINUTE_CHOICES, KEPT_SESSION_CHOICES, LiveDraft, LiveView, RoutineRunLink,
+    TIME_LIMIT_CHOICES, WireRoutine, WireRun, cron_field_tokens, format_duration_ms,
+    format_every_minutes, format_timestamp_short, now_ms, preview_next_runs, safe_error_label,
 };
 use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
 
@@ -31,6 +31,7 @@ impl Workbench {
     ) -> AnyElement {
         self.ensure_live_routine_inputs(window, cx);
         self.ensure_live_routines_loaded(cx);
+        self.ensure_live_bots_list(cx);
 
         match self.live_routines.view.clone() {
             LiveView::List => self.render_live_routines_list(width, height, window, cx),
@@ -279,6 +280,7 @@ impl Workbench {
         }
 
         let filter = self.live_routines.owner_filter();
+        let bot_filter = self.live_routines.bot_filter.clone();
         let query = self
             .live_routines
             .inputs
@@ -303,6 +305,11 @@ impl Workbench {
                 RoutineOwnerFilter::All => true,
                 RoutineOwnerFilter::Standalone => r.bot_id.is_none(),
                 RoutineOwnerFilter::Bot => r.bot_id.is_some(),
+            })
+            .filter(|r| {
+                bot_filter
+                    .as_deref()
+                    .is_none_or(|bid| r.bot_id.as_deref() == Some(bid))
             })
             .filter(|r| {
                 query.is_empty()
@@ -332,6 +339,12 @@ impl Workbench {
 
         let on_list: Vec<WireRoutine> = filtered.iter().filter(|r| r.enabled).cloned().collect();
         let off_list: Vec<WireRoutine> = filtered.iter().filter(|r| !r.enabled).cloned().collect();
+        let has_any_unread = self
+            .live_routines
+            .routines
+            .iter()
+            .any(|r| r.unseen.total() > 0);
+        let list_busy = self.live_routines.is_mutating();
 
         let search_box = self
             .live_routines
@@ -372,6 +385,23 @@ impl Workbench {
                 row()
                     .flex_wrap()
                     .gap(px(8.))
+                    .when(has_any_unread, |el| {
+                        el.child(
+                            button_base(
+                                "live-rt-mark-all-read",
+                                t.tr("Mark all read", "全部标为已读"),
+                                Some("Tick02Icon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Md,
+                                t,
+                            )
+                            .when(!list_busy, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.mark_all_live_routines_seen(cx);
+                                }))
+                            }),
+                        )
+                    })
                     .child(
                         button_base(
                             "live-rt-refresh",
@@ -419,7 +449,11 @@ impl Workbench {
                             t,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_live_new_routine_draft(None, window, cx);
+                            if let Some(bot_id) = this.live_routines.bot_filter.clone() {
+                                this.open_live_new_routine_for_bot(bot_id, window, cx);
+                            } else {
+                                this.start_live_new_routine_draft(None, window, cx);
+                            }
                         })),
                     ),
             );
@@ -481,6 +515,9 @@ impl Workbench {
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.live_routines.filter = Some(f);
+                                    if f != RoutineOwnerFilter::Bot {
+                                        this.live_routines.bot_filter = None;
+                                    }
                                     cx.notify();
                                 }))
                                 .child(label)
@@ -493,6 +530,34 @@ impl Workbench {
                         }),
                     ),
             )
+            .when_some(bot_filter.as_ref(), |el, bid| {
+                let bot_label = self.live_bot_display_name(bid);
+                el.child(
+                    row()
+                        .id("live-rt-bot-filter-clear")
+                        .px(px(9.))
+                        .h(px(26.))
+                        .gap(px(5.))
+                        .rounded(px(999.))
+                        .bg(t.c("bg-subtle"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_routines.bot_filter = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(ui_medium(t))
+                                .text_color(t.c("shell-ink"))
+                                .child(format!("Bot · {bot_label}")),
+                        )
+                        .child(icon("Cancel01Icon", 11., t.c("text-tertiary"))),
+                )
+            })
             .when_some(search_box, |el, sb| el.child(sb));
 
         let mut content = col()
@@ -792,76 +857,6 @@ impl Workbench {
         let busy = self.live_routines.is_mutating();
         let confirm = self.live_routines.confirm.as_ref()?;
         let card = match confirm {
-            ConfirmAction::RunNow {
-                routine_id,
-                name,
-                agent_id,
-                project_label,
-                scope_label,
-            } => {
-                let rid = routine_id.clone();
-                let agent_name = self.live_routines.agent_name(agent_id);
-                let title = if t.zh {
-                    format!("确认立即运行「{name}」？")
-                } else {
-                    format!("Run \"{name}\" now?")
-                };
-                let body = if t.zh {
-                    format!(
-                        "目标项目：{project_label} · 智能体：{agent_name} · 权限：{scope_label}。确认后将立即启动一次真实运行。"
-                    )
-                } else {
-                    format!(
-                        "Project: {project_label} · Agent: {agent_name} · Permissions: {scope_label}. This starts a live agent run immediately."
-                    )
-                };
-                live_notice_card(
-                    t,
-                    false,
-                    title,
-                    body,
-                    Some(
-                        row()
-                            .gap(px(8.))
-                            .child(
-                                button_base(
-                                    "live-rt-confirm-cancel",
-                                    t.tr("Cancel", "取消"),
-                                    None,
-                                    BtnVariant::Secondary,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.live_routines.confirm = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                button_base(
-                                    "live-rt-confirm-run",
-                                    if busy {
-                                        t.tr("Starting…", "正在启动…")
-                                    } else {
-                                        t.tr("Confirm run", "确认运行")
-                                    },
-                                    Some("PlayIcon"),
-                                    BtnVariant::Primary,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .when(!busy, |el| {
-                                    el.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.confirm_live_run_now(&rid, cx);
-                                    }))
-                                }),
-                            )
-                            .into_any_element(),
-                    ),
-                )
-            }
             ConfirmAction::Delete {
                 routine_id,
                 name,
@@ -1259,9 +1254,11 @@ impl Workbench {
         let busy = self.live_routines.is_mutating();
         let id_open = r.id.clone();
         let id_seen = r.id.clone();
+        let id_last = r.id.clone();
         let id_run = r.id.clone();
         let id_dup = r.id.clone();
         let id_toggle = r.id.clone();
+        let id_del = r.id.clone();
         let next_enabled = !r.enabled;
         let display_name = if r.name.trim().is_empty() {
             t.tr("Untitled routine", "未命名定时任务").to_owned()
@@ -1322,11 +1319,20 @@ impl Workbench {
             None
         };
 
-        let active_session_row = r
-            .active_run
-            .as_ref()
-            .and_then(|run| run.session_id.as_deref())
-            .and_then(|sid| self.find_live_session_row(sid));
+        let active_session_link = r.active_run.as_ref().and_then(|run| {
+            run.session_id
+                .clone()
+                .map(|sid| (r.id.clone(), run.id.clone(), sid, run.session_archived))
+        });
+        let last_session_link = if r.active_run.is_none() {
+            r.last_run.as_ref().and_then(|run| {
+                run.session_id
+                    .clone()
+                    .map(|sid| (r.id.clone(), run.id.clone(), sid, run.session_archived))
+            })
+        } else {
+            None
+        };
         let active_cancel = r
             .active_run
             .as_ref()
@@ -1448,7 +1454,7 @@ impl Workbench {
                                     }),
                                 )
                             })
-                            .when_some(active_session_row, |el, sidx| {
+                            .when_some(active_session_link, |el, (rid, run_id, sid, archived)| {
                                 el.child(
                                     button_base(
                                         gpui::SharedString::from(format!("live-rt-ses-{}", r.id)),
@@ -1461,7 +1467,50 @@ impl Workbench {
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.open_session(sidx, window, cx);
+                                            this.open_live_routine_linked_session(
+                                                RoutineRunLink {
+                                                    routine_id: &rid,
+                                                    run_id: &run_id,
+                                                    session_id: &sid,
+                                                    archived,
+                                                    mark_seen: false,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .when_some(last_session_link, |el, (_rid, run_id, sid, archived)| {
+                                let rid_last = id_last.clone();
+                                el.child(
+                                    button_base(
+                                        gpui::SharedString::from(format!("live-rt-last-{}", r.id)),
+                                        if archived {
+                                            t.tr("Last run history", "查看上次历史")
+                                        } else {
+                                            t.tr("Last run", "查看上次")
+                                        },
+                                        Some("ArrowUpRight01Icon"),
+                                        BtnVariant::Secondary,
+                                        BtnSize::Sm,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_live_routine_linked_session(
+                                                RoutineRunLink {
+                                                    routine_id: &rid_last,
+                                                    run_id: &run_id,
+                                                    session_id: &sid,
+                                                    archived,
+                                                    mark_seen: true,
+                                                },
+                                                window,
+                                                cx,
+                                            );
                                         },
                                     )),
                                 )
@@ -1503,7 +1552,7 @@ impl Workbench {
                                         .when(!busy, |b| {
                                             b.on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.prompt_live_run_now(&id_run, cx);
+                                                this.run_live_routine_now(&id_run, cx);
                                             }))
                                         }),
                                     )
@@ -1539,6 +1588,22 @@ impl Workbench {
                                     sw.on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.toggle_live_routine(&id_toggle, next_enabled, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                button_base(
+                                    gpui::SharedString::from(format!("live-rt-del-{}", r.id)),
+                                    t.tr("Delete…", "删除…"),
+                                    Some("Delete02Icon"),
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.prompt_live_delete_routine(&id_del, cx);
                                     }))
                                 }),
                             ),
@@ -1584,14 +1649,30 @@ impl Workbench {
                                     .child(agent_label),
                             )
                             .when_some(r.bot_id.as_ref(), |el, bot_id| {
+                                let bot_label = self.live_bot_display_name(bot_id);
+                                let filter_bid = bot_id.clone();
                                 el.child("·").child(
                                     row()
+                                        .id(gpui::SharedString::from(format!(
+                                            "live-rt-row-bot-{}",
+                                            r.id
+                                        )))
                                         .px(px(6.))
                                         .py(px(1.))
                                         .rounded(px(999.))
                                         .bg(t.c("bg-subtle"))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.c("bg-hover")))
                                         .text_color(t.c("shell-ink"))
-                                        .child(format!("Bot · {bot_id}")),
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_live_routines_for_bot(
+                                                filter_bid.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(format!("Bot · {bot_label}")),
                                 )
                             })
                             .when_some(last_run_summary, |el, last| {
@@ -1732,11 +1813,11 @@ impl Workbench {
                 let rid_sw = r.id.clone();
                 let rid_del = r.id.clone();
                 let next_enabled = !r.enabled;
-                let active_session = r
-                    .active_run
-                    .as_ref()
-                    .and_then(|run| run.session_id.as_deref())
-                    .and_then(|sid| self.find_live_session_row(sid));
+                let active_session = r.active_run.as_ref().and_then(|run| {
+                    run.session_id
+                        .clone()
+                        .map(|sid| (r.id.clone(), run.id.clone(), sid, run.session_archived))
+                });
                 let active_cancel = r
                     .active_run
                     .as_ref()
@@ -1789,7 +1870,7 @@ impl Workbench {
                             }),
                         )
                     })
-                    .when_some(active_session, |el, sidx| {
+                    .when_some(active_session, |el, (rid, run_id, sid, archived)| {
                         el.child(
                             button_base(
                                 "live-rt-detail-open-ses",
@@ -1801,7 +1882,17 @@ impl Workbench {
                             )
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.open_session(sidx, window, cx);
+                                    this.open_live_routine_linked_session(
+                                        RoutineRunLink {
+                                            routine_id: &rid,
+                                            run_id: &run_id,
+                                            session_id: &sid,
+                                            archived,
+                                            mark_seen: false,
+                                        },
+                                        window,
+                                        cx,
+                                    );
                                 },
                             )),
                         )
@@ -1835,7 +1926,7 @@ impl Workbench {
                                 )
                                 .when(!busy, |b| {
                                     b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.prompt_live_run_now(&rid_run, cx);
+                                        this.run_live_routine_now(&rid_run, cx);
                                     }))
                                 }),
                             )
@@ -1957,6 +2048,45 @@ impl Workbench {
             stack = stack.child(confirm);
         }
         if let Some(ref r) = existing {
+            if let Some(active) = r.active_run.as_ref().filter(|a| a.status == "waiting") {
+                let open_waiting_btn = active.session_id.clone().map(|sid| {
+                    let rid_w = r.id.clone();
+                    let run_id_w = active.id.clone();
+                    let archived_w = active.session_archived;
+                    button_base(
+                        "live-rt-waiting-open",
+                        t.tr("Open run", "打开运行会话"),
+                        Some("ArrowUpRight01Icon"),
+                        BtnVariant::Secondary,
+                        BtnSize::Sm,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_live_routine_linked_session(
+                            RoutineRunLink {
+                                routine_id: &rid_w,
+                                run_id: &run_id_w,
+                                session_id: &sid,
+                                archived: archived_w,
+                                mark_seen: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element()
+                });
+                stack = stack.child(live_notice_card(
+                    t,
+                    false,
+                    t.tr("Waiting for approval", "等待审批确认"),
+                    t.tr(
+                        "This routine's active run asked for permission or confirmation in its session.",
+                        "此定时任务的当前运行正在会话中等待你的权限或操作确认。",
+                    ),
+                    open_waiting_btn,
+                ));
+            }
             if let Some(pause) = &r.pause {
                 let agent_name = self.live_routines.agent_name(&pause.agent_id);
                 let pct = pause
@@ -1989,12 +2119,13 @@ impl Workbench {
             if r.has_advanced_fields() {
                 let mut parts: Vec<String> = Vec::new();
                 if let Some(bot_id) = &r.bot_id {
+                    let bot_label = self.live_bot_display_name(bot_id);
                     let inherit = if r.inherit_bot_agent {
                         t.tr(" (inherits Bot agent)", "（继承 Bot 智能体）")
                     } else {
                         ""
                     };
-                    parts.push(format!("Bot: {bot_id}{inherit}"));
+                    parts.push(format!("Bot: {bot_label}{inherit}"));
                 }
                 if r.read_roots_count > 0 {
                     parts.push(if t.zh {
@@ -2363,7 +2494,289 @@ impl Workbench {
                     }),
                 ),
                 t,
-            ));
+            ))
+            .child(setting_row(
+                t.tr("Permission preset", "权限模式预设"),
+                t.tr(
+                    "Optional cross-harness permission mode; Default uses the scope ceiling above.",
+                    "可选跨智能体权限预设；默认遵循上方权限上限。",
+                ),
+                row().flex_wrap().gap(px(5.)).children(
+                    [
+                        (None, "Default", "默认"),
+                        (Some("ask"), "Ask", "询问确认"),
+                        (Some("accept-edits"), "Accept edits", "自动同意编辑"),
+                        (Some("auto"), "Auto", "自动执行"),
+                        (Some("full-access"), "Full access", "完全权限"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (mode, en, zh))| {
+                        let active = draft.permission_mode.as_deref() == mode;
+                        let next_mode = mode.map(str::to_owned);
+                        button_base(
+                            ("live-rt-perm-mode", idx),
+                            t.tr(en, zh),
+                            None,
+                            if active {
+                                BtnVariant::SolidInk
+                            } else {
+                                BtnVariant::Secondary
+                            },
+                            BtnSize::Xs,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_routines.draft.permission_mode = next_mode.clone();
+                            cx.notify();
+                        }))
+                    }),
+                ),
+                t,
+            ))
+            .child(setting_row(
+                t.tr("Extra read-only folders", "额外只读目录"),
+                t.tr(
+                    "Additional local folders this routine may read and search outside the project.",
+                    "允许定时任务在项目目录外只读和搜索的额外本地目录。",
+                ),
+                col()
+                    .gap(px(6.))
+                    .items_end()
+                    .when(!draft.read_roots.is_empty(), |el| {
+                        el.child(row().flex_wrap().gap(px(5.)).children(
+                            draft.read_roots.iter().enumerate().map(|(ri, path)| {
+                                let label = std::path::Path::new(path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| path.clone());
+                                row()
+                                    .id(("live-rt-root-chip", ri))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .gap(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(t.c("bg-subtle"))
+                                    .border_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("shell-ink"))
+                                    .child(icon("Folder01Icon", 12., t.c("text-tertiary")))
+                                    .child(label)
+                                    .child(
+                                        row()
+                                            .id(("live-rt-root-rm", ri))
+                                            .size(px(16.))
+                                            .justify_center()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.c("bg-hover")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if ri < this.live_routines.draft.read_roots.len() {
+                                                    this.live_routines.draft.read_roots.remove(ri);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(icon("Cancel01Icon", 10., t.c("text-tertiary"))),
+                                    )
+                            }),
+                        ))
+                    })
+                    .child(
+                        button_base(
+                            "live-rt-add-root",
+                            t.tr("Add folder", "添加目录"),
+                            Some("Folder01Icon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Xs,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.prompt_add_live_routine_read_root(cx);
+                        })),
+                    ),
+                t,
+            ))
+            .child({
+                let available_bots = self.live_bots.bots.clone();
+                let selected_bot_id = draft.bot_id.clone();
+                let unknown_selected = selected_bot_id
+                    .as_ref()
+                    .filter(|bid| !available_bots.iter().any(|b| &b.id == *bid))
+                    .cloned();
+                let grant_warning = selected_bot_id
+                    .as_deref()
+                    .and_then(|bid| available_bots.iter().find(|b| b.id == bid))
+                    .and_then(|bot| {
+                        let perm_mode = draft.permission_mode.as_deref()?;
+                        let grant = crate::bots_live::bot_routine_grant_level(
+                            bot,
+                            draft.project_path.as_deref(),
+                        );
+                        if crate::bots_live::bot_routine_permission_allowed(perm_mode, grant) {
+                            None
+                        } else {
+                            let max_mode = grant
+                                .map(crate::bots_live::workflow_permission_of_grant_level)
+                                .unwrap_or("none");
+                            Some(if t.zh {
+                                format!(
+                                    "当前权限预设（{perm_mode}）超出该 Bot 在此项目的授权上限（{max_mode}）。"
+                                )
+                            } else {
+                                format!(
+                                    "Permission preset ({perm_mode}) exceeds this Bot's grant on the selected folder (max: {max_mode})."
+                                )
+                            })
+                        }
+                    });
+                col()
+                    .w_full()
+                    .child(setting_row(
+                        t.tr("Assigned Bot", "所属 Bot"),
+                        t.tr(
+                            "Run standalone or attach to an existing Bot to inherit its agent and report completions.",
+                            "可作为独立定时任务运行，或绑定到已有 Bot 以继承其智能体并汇报结果。",
+                        ),
+                        row()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .child(
+                                button_base(
+                                    "live-rt-bot-none",
+                                    t.tr("Standalone", "独立任务"),
+                                    None,
+                                    if selected_bot_id.is_none() {
+                                        BtnVariant::Primary
+                                    } else {
+                                        BtnVariant::Secondary
+                                    },
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_routines.draft.bot_id = None;
+                                    this.live_routines.draft.inherit_bot_agent = false;
+                                    cx.notify();
+                                })),
+                            )
+                            .children(available_bots.into_iter().enumerate().map(|(bi, bot)| {
+                                let active = selected_bot_id.as_deref() == Some(bot.id.as_str());
+                                let label = if !bot.name.trim().is_empty() {
+                                    bot.name.clone()
+                                } else if !bot.handle.trim().is_empty() {
+                                    format!("@{}", bot.handle.trim())
+                                } else {
+                                    bot.id.clone()
+                                };
+                                let bot_id = bot.id.clone();
+                                let bot_agent = bot.agent_id.clone();
+                                let bot_limit = bot.limits.time_limit_minutes;
+                                button_base(
+                                    ("live-rt-bot-pick", bi),
+                                    label,
+                                    None,
+                                    if active {
+                                        BtnVariant::Primary
+                                    } else {
+                                        BtnVariant::Secondary
+                                    },
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.live_routines.draft.bot_id = Some(bot_id.clone());
+                                    this.live_routines.draft.inherit_bot_agent = true;
+                                    if !bot_agent.trim().is_empty() {
+                                        this.live_routines.draft.agent_id = bot_agent.clone();
+                                    }
+                                    if let Some(limit) = bot_limit {
+                                        let capped = limit.min(60) as u32;
+                                        if TIME_LIMIT_CHOICES.contains(&capped)
+                                            && this.live_routines.draft.time_limit_minutes > capped
+                                        {
+                                            this.live_routines.draft.time_limit_minutes = capped;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                            }))
+                            .when_some(unknown_selected, |el, bid| {
+                                el.child(status_pill(t, format!("Bot · {bid}"), PillTone::Info))
+                            }),
+                        t,
+                    ))
+                    .when_some(grant_warning, |el, msg| {
+                        el.child(
+                            div()
+                                .mt(px(4.))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .bg(t.c("warning-tint"))
+                                .border_1()
+                                .border_color(t.c("warning").opacity(0.35))
+                                .text_size(px(11.5))
+                                .text_color(t.c("warning"))
+                                .child(msg),
+                        )
+                    })
+            })
+            .when(draft.bot_id.is_some(), |el| {
+                el.child(setting_row(
+                    t.tr("Inherit Bot agent", "继承 Bot 智能体"),
+                    t.tr(
+                        "Use the owning Bot's current agent, model, and effort at runtime.",
+                        "运行时动态继承所属 Bot 当前的智能体、模型和推理强度。",
+                    ),
+                    toggle_switch("live-rt-bot-inherit", draft.inherit_bot_agent, t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.live_routines.draft.inherit_bot_agent =
+                                !this.live_routines.draft.inherit_bot_agent;
+                            cx.notify();
+                        }),
+                    ),
+                    t,
+                ))
+                .child(setting_row(
+                    t.tr("Bot completion report", "Bot 完成汇报策略"),
+                    t.tr(
+                        "Choose when finished runs wake the owning Bot's main session.",
+                        "控制定时任务结束后何时唤醒所属 Bot 主会话进行汇报。",
+                    ),
+                    row().flex_wrap().gap(px(5.)).children(
+                        [
+                            ("always", "Always", "总是汇报"),
+                            ("on_error", "On error", "仅失败时"),
+                            ("never", "Never", "不汇报"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (val, en, zh))| {
+                            let active = draft.report_policy == val;
+                            let next_val = val.to_owned();
+                            button_base(
+                                ("live-rt-report-policy", idx),
+                                t.tr(en, zh),
+                                None,
+                                if active {
+                                    BtnVariant::SolidInk
+                                } else {
+                                    BtnVariant::Secondary
+                                },
+                                BtnSize::Xs,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.live_routines.draft.report_policy = next_val.clone();
+                                cx.notify();
+                            }))
+                        }),
+                    ),
+                    t,
+                ))
+            });
 
         let limits_card = card_surface(t)
             .overflow_hidden()
@@ -2642,6 +3055,15 @@ impl Workbench {
                 }
             }
             ScheduleKind::Cron => {
+                let tokens = cron_field_tokens(&draft.cron_expr);
+                let field_names: [(&str, &str); 5] = [
+                    ("Min", "分"),
+                    ("Hour", "时"),
+                    ("Day", "日"),
+                    ("Month", "月"),
+                    ("Weekday", "周"),
+                ];
+                let bad_count = tokens.as_ref().is_some_and(|toks| toks.len() != 5);
                 card = card.child(
                     col()
                         .px(px(14.))
@@ -2663,6 +3085,47 @@ impl Workbench {
                                 )
                                 .when_some(cron_inp, |el, inp| el.child(inp)),
                         )
+                        .when_some(tokens, |el, toks| {
+                            el.child(row().flex_wrap().gap(px(6.)).children(
+                                field_names.into_iter().enumerate().map(|(fi, (en, zh))| {
+                                    let tok = toks.get(fi).copied().unwrap_or("–");
+                                    let missing = toks.get(fi).is_none();
+                                    col()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(if bad_count && missing {
+                                            t.c("tone-red-fill")
+                                        } else {
+                                            t.c("bg-subtle")
+                                        })
+                                        .border_1()
+                                        .border_color(if bad_count && missing {
+                                            t.c("tone-red-edge")
+                                        } else {
+                                            t.c("border-subtle")
+                                        })
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if bad_count && missing {
+                                                    t.c("tone-red")
+                                                } else {
+                                                    t.c("shell-ink")
+                                                })
+                                                .child(tok.to_owned()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(t.tr(en, zh)),
+                                        )
+                                }),
+                            ))
+                        })
                         .child(
                             div()
                                 .text_size(px(11.5))
@@ -2676,6 +3139,9 @@ impl Workbench {
             }
         }
 
+        let now_val = now_ms();
+        let sched_result = draft.build_schedule(now_val);
+        let upcoming = preview_next_runs(draft, now_val);
         let tz_note = if self.live_routines.time_zone.is_empty() {
             t.tr("Current schedule", "当前计划摘要").to_owned()
         } else {
@@ -2685,26 +3151,67 @@ impl Workbench {
                 self.live_routines.time_zone
             )
         };
-        card.child(
-            row()
-                .w_full()
-                .px(px(14.))
-                .py(px(10.))
-                .flex_wrap()
-                .gap(px(8.))
-                .justify_between()
-                .bg(t.c("bg-hover"))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .text_size(px(12.5))
-                .child(div().text_color(t.c("text-secondary")).child(tz_note))
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("shell-ink"))
-                        .child(draft.preview_schedule_text(t)),
-                ),
-        )
+        let mut footer = col()
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .gap(px(6.))
+            .bg(if sched_result.is_err() {
+                t.c("tone-red-fill")
+            } else {
+                t.c("bg-hover")
+            })
+            .border_t_1()
+            .border_color(if sched_result.is_err() {
+                t.c("tone-red-edge")
+            } else {
+                t.c("border-subtle")
+            })
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .justify_between()
+                    .text_size(px(12.5))
+                    .child(div().text_color(t.c("text-secondary")).child(tz_note))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if sched_result.is_err() {
+                                t.c("tone-red")
+                            } else {
+                                t.c("shell-ink")
+                            })
+                            .child(draft.preview_schedule_text(t)),
+                    ),
+            );
+        if !upcoming.is_empty() {
+            let formatted: Vec<String> = upcoming
+                .iter()
+                .map(|&ts| format_timestamp_short(ts, t))
+                .collect();
+            footer = footer.child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("Clock01Icon", 12., t.c("text-tertiary")))
+                    .child(if draft.schedule_kind == ScheduleKind::Once {
+                        t.tr("Runs once:", "单次运行：")
+                    } else {
+                        t.tr("Next runs:", "后续运行：")
+                    })
+                    .child(
+                        div()
+                            .text_color(t.c("text-secondary"))
+                            .child(formatted.join(" · ")),
+                    ),
+            );
+        }
+        card.child(footer)
     }
 
     fn render_live_runs_card(
@@ -2947,27 +3454,62 @@ impl Workbench {
                     format!("{} file(s) changed", run.changed_files_count)
                 }
             });
-            let matched_row = run
-                .session_id
-                .as_deref()
-                .and_then(|sid| self.find_live_session_row(sid));
+            let run_session_id = run.session_id.clone();
+            let is_archived_session = run.session_archived
+                || run_session_id.as_deref().is_some_and(|sid| {
+                    self.sessions
+                        .iter()
+                        .any(|s| s.archived && s.live.session_key() == Some(sid))
+                });
+            let expands_failed = run_session_id.is_none() && run.is_failed_without_session();
+            let expanded_failed = expands_failed
+                && self.live_routines.expanded_failed_run_id.as_deref() == Some(run.id.as_str());
+            let expanded_history = run_session_id.is_some()
+                && self.live_routines.expanded_history_run_id.as_deref() == Some(run.id.as_str());
+            let run_id_toggle = run.id.clone();
+            let run_id_open = run.id.clone();
+            let rid_open = rid.clone();
+            let rid_rerun = rid.clone();
+            let agent_for_rerun = self.live_routines.agent_name(&r.agent_id).to_owned();
+            let can_rerun = !self.live_routines.is_mutating() && r.active_run.is_none();
 
-            row()
+            let header_row = row()
                 .id(("live-rt-run-item", idx))
                 .w_full()
                 .items_start()
                 .px(px(16.))
                 .py(px(10.))
                 .gap(px(10.))
-                .when(idx > 0, |el| {
-                    el.border_t_1().border_color(t.c("border-subtle"))
-                })
                 .map(|el| {
-                    if let Some(sidx) = matched_row {
+                    if let Some(sid) = run_session_id.clone() {
                         el.cursor_pointer()
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_session(sidx, window, cx);
+                                this.open_live_routine_linked_session(
+                                    RoutineRunLink {
+                                        routine_id: &rid_open,
+                                        run_id: &run_id_open,
+                                        session_id: &sid,
+                                        archived: is_archived_session,
+                                        mark_seen: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    } else if expands_failed {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.live_routines.expanded_failed_run_id.as_deref()
+                                    == Some(run_id_toggle.as_str())
+                                {
+                                    this.live_routines.expanded_failed_run_id = None;
+                                } else {
+                                    this.live_routines.expanded_failed_run_id =
+                                        Some(run_id_toggle.clone());
+                                }
+                                cx.notify();
                             }))
                     } else {
                         el
@@ -2995,7 +3537,14 @@ impl Workbench {
                                         .text_size(px(12.))
                                         .text_color(t.c("text-tertiary"))
                                         .child(meta),
-                                ),
+                                )
+                                .when(is_archived_session, |el| {
+                                    el.child(status_pill(
+                                        t,
+                                        t.tr("Archived · Read-only", "已归档 · 只读"),
+                                        PillTone::Warn,
+                                    ))
+                                }),
                         )
                         .child(
                             div()
@@ -3027,24 +3576,336 @@ impl Workbench {
                             )
                         }),
                 )
+                .when(expands_failed || is_archived_session, |el| {
+                    el.child(div().mt(px(3.)).child(icon(
+                        if expanded_failed || expanded_history {
+                            "ArrowUp01Icon"
+                        } else {
+                            "ArrowDown01Icon"
+                        },
+                        13.,
+                        t.c("text-tertiary"),
+                    )))
+                });
+
+            let mut item = col().w_full().when(idx > 0, |el| {
+                el.border_t_1().border_color(t.c("border-subtle"))
+            });
+            item = item.child(header_row);
+            if expanded_history && let Some(sid_hist) = run_session_id {
+                let loading_hist = self.live_routines.is_run_session_loading(&run.id);
+                let hist_snap = self
+                    .live_routines
+                    .run_session_preview
+                    .as_ref()
+                    .filter(|s| {
+                        s.routine_id == rid && s.run_id == run.id && s.session_id == sid_hist
+                    });
+                let hist_err = self.live_routines.run_session_error.as_deref();
+                let rid_hist = rid.clone();
+                let run_id_hist = run.id.clone();
+                let sid_retry = sid_hist.clone();
+
+                let mut hist_panel = col()
+                    .w_full()
+                    .px(px(16.))
+                    .pb(px(12.))
+                    .pt(px(8.))
+                    .gap(px(6.))
+                    .bg(t.c("bg-subtle"))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(icon("Archive02Icon", 12.5, t.c("text-tertiary")))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(ui_medium(t))
+                                            .text_color(t.c("shell-ink"))
+                                            .child(
+                                                hist_snap
+                                                    .filter(|s| !s.title.is_empty())
+                                                    .map(|s| s.title.clone())
+                                                    .unwrap_or_else(|| {
+                                                        t.tr(
+                                                            "Archived run history (read-only)",
+                                                            "已归档运行历史（只读）",
+                                                        )
+                                                        .to_owned()
+                                                    }),
+                                            ),
+                                    )
+                                    .when_some(hist_snap, |el, snap| {
+                                        el.child(status_pill(
+                                            t,
+                                            if snap.archived {
+                                                format!("{} · {}", snap.status, t.tr("Archived", "已归档"))
+                                            } else {
+                                                snap.status.clone()
+                                            },
+                                            PillTone::Neutral,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                button_base(
+                                    gpui::SharedString::from(format!("live-rt-hist-close-{}", run.id)),
+                                    t.tr("Hide", "收起"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_routines.expanded_history_run_id = None;
+                                    cx.notify();
+                                })),
+                            ),
+                    );
+
+                if let Some(code) = hist_err {
+                    hist_panel = hist_panel.child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("tone-red"))
+                                    .child(safe_error_label(code, t)),
+                            )
+                            .child(
+                                button_base(
+                                    gpui::SharedString::from(format!("live-rt-hist-retry-{}", run.id)),
+                                    t.tr("Retry", "重试"),
+                                    Some("RefreshIcon"),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_live_routine_run_history(
+                                        rid_hist.clone(),
+                                        run_id_hist.clone(),
+                                        sid_retry.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                            ),
+                    );
+                } else if loading_hist {
+                    hist_panel = hist_panel.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Loading archived history…", "正在加载历史记录…")),
+                    );
+                } else if let Some(snap) = hist_snap {
+                    if snap.total_entries > snap.entries.len() {
+                        hist_panel = hist_panel.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.c("text-tertiary"))
+                                .child(if t.zh {
+                                    format!(
+                                        "显示最近 {} / 共 {} 条消息（只读，未取消归档）",
+                                        snap.entries.len(),
+                                        snap.total_entries
+                                    )
+                                } else {
+                                    format!(
+                                        "Showing last {} of {} messages (read-only, stays archived)",
+                                        snap.entries.len(),
+                                        snap.total_entries
+                                    )
+                                }),
+                        );
+                    }
+                    if snap.entries.is_empty() {
+                        hist_panel = hist_panel.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.c("text-secondary"))
+                                .child(t.tr(
+                                    "No messages recorded in this archived run.",
+                                    "该归档运行未包含可展示的消息。",
+                                )),
+                        );
+                    } else {
+                        for msg in &snap.entries {
+                            let role_lbl = match msg.role.as_str() {
+                                "user" => t.tr("You", "你"),
+                                "kettu" => t.tr("Routine prompt", "定时指令"),
+                                "assistant" => t.tr("Agent", "智能体"),
+                                "thought" => t.tr("Thinking", "思考"),
+                                "tool" => t.tr("Tool", "工具"),
+                                _ => t.tr("Notice", "提示"),
+                            };
+                            hist_panel = hist_panel.child(
+                                col()
+                                    .id(gpui::SharedString::from(format!(
+                                        "live-rt-hist-msg-{}-{}",
+                                        run.id, msg.id
+                                    )))
+                                    .w_full()
+                                    .p(px(8.))
+                                    .gap(px(3.))
+                                    .rounded(px(7.))
+                                    .bg(t.c("shell-card"))
+                                    .border_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .child(
+                                        row()
+                                            .w_full()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(ui_medium(t))
+                                                    .text_color(t.c("text-secondary"))
+                                                    .child(role_lbl),
+                                            )
+                                            .when_some(msg.at, |el, ts| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.c("text-tertiary"))
+                                                        .child(format_timestamp_short(ts, t)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(17.))
+                                            .text_color(t.c("shell-ink"))
+                                            .child(msg.text.clone()),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                item = item.child(hist_panel);
+            }
+            if expanded_failed {
+                let stop_detail = run
+                    .stop_reason
+                    .as_deref()
+                    .map(|sr| format!(" ({sr})"))
+                    .unwrap_or_default();
+                let fail_heading = match run.status.as_str() {
+                    "timed_out" => format!(
+                        "{}{stop_detail}",
+                        t.tr("Timed out before finishing", "运行超时中止")
+                    ),
+                    "interrupted" => format!(
+                        "{}{stop_detail}",
+                        t.tr("Interrupted before session opened", "会话建立前被中断")
+                    ),
+                    _ => format!(
+                        "{}{stop_detail}",
+                        t.tr("Failed before starting a session", "启动会话前失败")
+                    ),
+                };
+                item = item.child(
+                    col()
+                        .mx(px(12.))
+                        .mb(px(10.))
+                        .p(px(10.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .bg(t.c("tone-red-fill"))
+                        .border_1()
+                        .border_color(t.c("tone-red-edge"))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("tone-red"))
+                                .child(fail_heading),
+                        )
+                        .when_some(run.scheduled_for, |el, sched_ms| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(format!(
+                                        "{}: {}",
+                                        t.tr("Scheduled for", "计划时间"),
+                                        format_timestamp_short(sched_ms, t)
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(format!(
+                                    "{}: {agent_for_rerun}",
+                                    t.tr("Will run with", "重试使用智能体")
+                                )),
+                        )
+                        .child(
+                            row().pt(px(2.)).child(
+                                button_base(
+                                    ("live-rt-failed-rerun", idx),
+                                    t.tr("Run again", "重新运行"),
+                                    Some("PlayIcon"),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .when(can_rerun, |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_live_routine_now(&rid_rerun, cx);
+                                    }))
+                                })
+                                .when(!can_rerun, |b| b.opacity(0.55)),
+                            ),
+                        ),
+                );
+            }
+            item
         }));
 
         if let Some(cursor) = older {
             let rid_more = rid.clone();
+            let shown_label = if t.zh {
+                format!("已显示 {} / {} 次", runs.len(), r.runs)
+            } else {
+                format!("{} of {} shown", runs.len(), r.runs)
+            };
             card = card.child(
                 row()
                     .w_full()
-                    .justify_center()
+                    .justify_between()
+                    .px(px(14.))
                     .py(px(10.))
                     .border_t_1()
                     .border_color(t.c("border-subtle"))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(shown_label),
+                    )
                     .child(
                         button_base(
                             "live-rt-runs-more",
                             if loading {
                                 t.tr("Loading…", "加载中…")
                             } else {
-                                t.tr("Load older", "加载更早记录")
+                                t.tr("Show more", "加载更多")
                             },
                             None,
                             BtnVariant::Secondary,

@@ -1,11 +1,17 @@
 // Run alone with `node native/desktop/preview/live-usage.test.mjs` or pass the bundled class.
 import assert from 'node:assert/strict'
 import console from 'node:console'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 
 const SECRET = 'secret-credential-canary-9182'
 const EMAIL = 'private-user@example.com'
 const LOG_PATH = '/home/private/.claude/projects/secret.jsonl'
+const CODEX_IDENTITY_HASH = createHash('sha256')
+  .update(`kettu:quota-account:v1\0codex\0${EMAIL.toLowerCase()}`)
+  .digest('hex')
 
 function parts(overrides = {}) {
   return {
@@ -24,13 +30,119 @@ function parts(overrides = {}) {
 }
 
 export async function verifyLiveUsage(UsageService) {
+  const tempProfile = await mkdtemp(path.join(os.tmpdir(), 'kettu-live-usage-test-'))
+  try {
+    await runVerifyLiveUsage(UsageService, tempProfile)
+  } finally {
+    await rm(tempProfile, { recursive: true, force: true })
+  }
+}
+
+async function runVerifyLiveUsage(UsageService, tempProfile) {
   const registeredProject = path.resolve('registered-project')
   const logProject = path.resolve('logged-project')
   const calls = []
   const emitted = []
   let failSummary = false
   let failSync = false
+  let failExternal = false
+  let unsupportedExternal = false
   let summaryFirst = Date.now() - 40 * 86_400_000
+
+  let rawExternalQuotas = {
+    sources: [
+      {
+        sourceKey: 'provider:relay-1',
+        kind: 'provider',
+        id: 'relay-1',
+        providerId: 'relay-1',
+        title: 'Relay Gateway',
+        description: 'Pool quotas',
+        state: 'ready',
+        readAt: 1_800_000_020_000,
+        error: null,
+        minRefreshSeconds: 60,
+      },
+      {
+        sourceKey: 'plugin:quota-ext:main',
+        kind: 'plugin',
+        id: 'main',
+        pluginId: 'quota-ext',
+        title: 'Quota Plugin',
+        state: 'error',
+        readAt: 1_800_000_010_000,
+        error: `Failed with ${SECRET} for ${EMAIL} at ${LOG_PATH}`,
+        minRefreshSeconds: 60,
+      },
+    ],
+    cards: [
+      // Duplicate of native Codex account (newer reading -> merges into native Codex card).
+      {
+        key: 'ext:provider:relay-1:codex-dup',
+        id: 'codex-dup',
+        sourceKey: 'provider:relay-1',
+        sourceKind: 'provider',
+        sourceTitle: 'Relay Gateway',
+        title: 'Codex Duplicate',
+        brand: 'codex',
+        tier: 'Plus',
+        pooled: null,
+        accountIdentityHash: CODEX_IDENTITY_HASH,
+        limits: [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 28,
+            resetsAt: 1_800_010_000_000,
+            state: 'ok',
+            observedAt: 1_800_000_050_000,
+          },
+          {
+            window: 'seven_day',
+            label: 'Weekly',
+            usedPercent: 36,
+            resetsAt: 1_900_000_000_000,
+            state: 'ok',
+            observedAt: 1_800_000_050_000,
+          },
+        ],
+        balances: [],
+        state: 'ready',
+        error: null,
+        observedAt: 1_800_000_050_000,
+        route: { providerId: 'relay-1', active: true },
+      },
+      // Pooled summary card stays in Relay Gateway external section.
+      {
+        key: 'ext:provider:relay-1:pool-1',
+        id: 'pool-1',
+        sourceKey: 'provider:relay-1',
+        sourceKind: 'provider',
+        sourceTitle: 'Relay Gateway',
+        title: 'Team Pool',
+        brand: 'claude',
+        tier: 'Max',
+        pooled: { count: 4 },
+        accountIdentityHash: null,
+        limits: [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 44,
+            resetsAt: 1_800_020_000_000,
+            state: 'ok',
+            observedAt: 1_800_000_020_000,
+          },
+        ],
+        balances: [{ label: 'Credit', amount: 25.5, currency: 'USD' }],
+        state: 'ready',
+        error: SECRET,
+        observedAt: 1_800_000_020_000,
+        route: { providerId: 'relay-1', active: true },
+      },
+    ],
+    updatedAt: 1_800_000_050_000,
+  }
 
   const makeSummary = (params) => ({
     days: [
@@ -190,6 +302,7 @@ export async function verifyLiveUsage(UsageService) {
   ]
 
   const ctx = {
+    profile: tempProfile,
     port: {
       async request(method, params) {
         calls.push([method, params])
@@ -206,6 +319,18 @@ export async function verifyLiveUsage(UsageService) {
             return rawAgents
           case 'agents.refreshLimits':
             return
+          case 'usage.externalQuotas':
+            if (unsupportedExternal) throw new Error('Unknown method: usage.externalQuotas')
+            if (failExternal) throw new Error(SECRET)
+            return structuredClone(rawExternalQuotas)
+          case 'usage.refreshExternalQuotas':
+            if (unsupportedExternal) throw new Error('Unknown method: usage.refreshExternalQuotas')
+            if (failExternal) throw new Error(SECRET)
+            rawExternalQuotas = {
+              ...rawExternalQuotas,
+              updatedAt: rawExternalQuotas.updatedAt + 1000,
+            }
+            return structuredClone(rawExternalQuotas)
           default:
             throw new Error('Unexpected method ' + method)
         }
@@ -243,6 +368,10 @@ export async function verifyLiveUsage(UsageService) {
     [{ action: 'limits', extra: 1 }, 'unexpected_field'],
     [{ action: 'limits', refresh: 'yes' }, 'invalid_request'],
     [{ action: 'limits', agentId: 'fake-agent' }, 'invalid_request'],
+    [{ action: 'externalQuotas', extra: 1 }, 'unexpected_field'],
+    [{ action: 'refreshExternalQuotas', extra: 1 }, 'unexpected_field'],
+    [{ action: 'refreshExternalQuotas', sourceKey: 'bad key!' }, 'invalid_request'],
+    [{ action: 'refreshExternalQuotas', force: 'yes' }, 'invalid_request'],
     [{ action: 'load' }, 'invalid_request'],
     [{ action: 'load', range: '14' }, 'invalid_request'],
     [{ action: 'load', range: '7', scope: 'all' }, 'invalid_request'],
@@ -319,6 +448,26 @@ export async function verifyLiveUsage(UsageService) {
     todayRes.limits[0].limits.map((l) => l.window),
     ['five_hour', 'seven_day'],
   )
+  // Newer external Codex reading merged into native Codex card via zero-PII N-to-1 dedup.
+  assert.equal(todayRes.limits[0].limits[0].usedPercent, 28)
+  assert.equal(todayRes.limits[0].mergedExternalCount, 1)
+  assert.equal(todayRes.limits[0].provenance.length, 2)
+  // External quotas contain pooled card & error flag without leaking SECRET/EMAIL/LOG_PATH.
+  assert.equal(todayRes.externalQuotas.totalMergedCount, 1)
+  assert.equal(todayRes.externalQuotas.groups.length, 2)
+  const relayGroup = todayRes.externalQuotas.groups.find(
+    (g) => g.source.sourceKey === 'provider:relay-1',
+  )
+  assert.equal(relayGroup.mergedCount, 1)
+  assert.equal(relayGroup.cards.length, 1)
+  assert.equal(relayGroup.cards[0].pooledCount, 4)
+  assert.equal(relayGroup.cards[0].activeRoute, true)
+  assert.equal(relayGroup.cards[0].hasError, true)
+  const pluginGroup = todayRes.externalQuotas.groups.find(
+    (g) => g.source.sourceKey === 'plugin:quota-ext:main',
+  )
+  assert.equal(pluginGroup.source.state, 'error')
+  assert.equal(pluginGroup.source.hasError, true)
   // Scratch project path is cleared; named project carries basename.
   assert.equal(todayRes.summary.projects[0].project, logProject)
   assert.equal(todayRes.summary.projects[0].name, 'logged-project')
@@ -428,17 +577,171 @@ export async function verifyLiveUsage(UsageService) {
   assert.equal(emitted[0].data.cards.length, 1)
   assert.equal(emitted[0].data.cards[0].balances[0].amount, 12.5)
 
+  // 8b. Dedicated externalQuotas and refreshExternalQuotas actions + unsupported fallback.
+  calls.length = 0
+  const extRes = await service.handle(0, 14, { action: 'externalQuotas' })
+  const extJson = JSON.stringify(extRes)
+  assert.ok(!extJson.includes(SECRET))
+  assert.ok(!extJson.includes(EMAIL))
+  assert.ok(!extJson.includes(LOG_PATH))
+  assert.equal(extRes.action, 'externalQuotas')
+  assert.equal(extRes.externalQuotas.groups.length, 2)
+  assert.ok(calls.some(([m]) => m === 'usage.externalQuotas'))
+
+  calls.length = 0
+  const refreshExtRes = await service.handle(0, 15, {
+    action: 'refreshExternalQuotas',
+    sourceKey: 'provider:relay-1',
+    force: true,
+  })
+  assert.equal(refreshExtRes.action, 'externalQuotas')
+  assert.ok(
+    calls.some(
+      ([m, p]) =>
+        m === 'usage.refreshExternalQuotas' &&
+        p?.sourceKey === 'provider:relay-1' &&
+        p?.force === true,
+    ),
+  )
+
+  failExternal = true
+  await assert.rejects(() => service.handle(0, 16, { action: 'externalQuotas' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+  failExternal = false
+
+  unsupportedExternal = true
+  const unsupportedRes = await service.handle(0, 17, { action: 'externalQuotas' })
+  assert.deepEqual(unsupportedRes.externalQuotas.groups, [])
+  unsupportedExternal = false
+
+  // 8c. Custom date range validation, single-day hourly breakdown, and multi-day comparison.
+  const nowDate = new Date()
+  const todayStart = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime()
+  const dayAgo = (n) =>
+    new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - n).getTime()
+
+  await assert.rejects(() => service.handle(0, 18, { action: 'load', range: 'custom' }), {
+    name: 'PreviewError',
+    code: 'invalid_request',
+  })
+  await assert.rejects(
+    () => service.handle(0, 19, { action: 'load', range: '7', from: dayAgo(6), to: todayStart }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 20, { action: 'load', range: 'custom', from: todayStart, to: dayAgo(2) }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 21, {
+        action: 'load',
+        range: 'custom',
+        from: todayStart,
+        to: dayAgo(-5),
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  const singleCustom = await service.handle(0, 22, {
+    action: 'load',
+    range: 'custom',
+    from: dayAgo(1),
+    to: dayAgo(1),
+  })
+  assert.equal(singleCustom.range, 'custom')
+  assert.equal(singleCustom.rangeFrom, dayAgo(1))
+  assert.equal(singleCustom.rangeTo, todayStart)
+  assert.ok(Array.isArray(singleCustom.hourStarts) && singleCustom.hourStarts.length >= 24)
+  assert.ok(singleCustom.hoursSummary !== null)
+  assert.equal(singleCustom.compareKind, 'before')
+
+  const multiCustom = await service.handle(0, 23, {
+    action: 'load',
+    range: 'custom',
+    from: dayAgo(10),
+    to: dayAgo(4),
+  })
+  assert.equal(multiCustom.range, 'custom')
+  assert.equal(multiCustom.rangeFrom, dayAgo(10))
+  assert.equal(multiCustom.rangeTo, dayAgo(3))
+  assert.equal(multiCustom.hourStarts, null)
+  assert.equal(multiCustom.compareKind, 'before')
+  assert.equal(multiCustom.compareFrom, dayAgo(17))
+  assert.equal(multiCustom.compareTo, dayAgo(10))
+
+  // 8d. Quota preferences persist to local profile file without modifying shared settings schema.
+  await assert.rejects(
+    () =>
+      service.handle(0, 24, {
+        action: 'saveQuotaPrefs',
+        quotaSort: 'invalid',
+        cardOrder: [],
+        ringSources: [],
+        collapsedSources: [],
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 25, {
+        action: 'saveQuotaPrefs',
+        quotaSort: 'custom',
+        cardOrder: ['codex'],
+        ringSources: ['../evil-source'],
+        collapsedSources: [],
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  const savedPrefs = await service.handle(0, 26, {
+    action: 'saveQuotaPrefs',
+    quotaSort: 'custom',
+    cardOrder: ['antigravity', 'codex', 'codex'],
+    ringSources: ['provider:relay-1'],
+    collapsedSources: ['plugin:quota-ext:main'],
+  })
+  assert.equal(savedPrefs.action, 'saveQuotaPrefs')
+  assert.deepEqual(savedPrefs.quotaPrefs, {
+    quotaSort: 'custom',
+    cardOrder: ['antigravity', 'codex'],
+    ringSources: ['provider:relay-1'],
+    collapsedSources: ['plugin:quota-ext:main'],
+  })
+
+  const rawPrefsFile = JSON.parse(
+    await readFile(path.join(tempProfile, 'usage-quota-prefs.json'), 'utf8'),
+  )
+  assert.equal(rawPrefsFile.version, 1)
+  assert.equal(rawPrefsFile.quotaSort, 'custom')
+
+  // Fresh UsageService instance hydrates saved preferences automatically.
+  const freshService = new UsageService(ctx)
+  const hydratedLimits = await freshService.handle(0, 27, { action: 'limits' })
+  assert.deepEqual(hydratedLimits.quotaPrefs, savedPrefs.quotaPrefs)
+  const hydratedLoad = await freshService.handle(0, 28, { action: 'load', range: '7' })
+  assert.deepEqual(hydratedLoad.quotaPrefs, savedPrefs.quotaPrefs)
+  await freshService.close()
+
   // 9. Host events emit sanitized payloads and stop after close().
   emitted.length = 0
   service.receive({ type: 'usage.changed' })
+  service.receive({ type: 'usage.externalQuotasChanged' })
   service.receive({ type: 'usage.status', status: rawStatus })
   service.receive({ type: 'agent.status', status: rawAgents[0] })
   service.receive({ type: 'agent.status', status: rawAgents[2] })
   assert.deepEqual(
     emitted.map((e) => e.data.event),
-    ['changed', 'status', 'limits'],
+    ['changed', 'externalQuotasChanged', 'status', 'limits'],
   )
-  assert.equal(emitted[2].data.cards.length, 1)
+  assert.equal(emitted[3].data.cards.length, 1)
 
   await service.close()
   emitted.length = 0

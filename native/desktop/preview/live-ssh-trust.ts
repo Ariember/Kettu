@@ -14,6 +14,15 @@ export interface KeyReview {
   expected: string | null
 }
 
+export function isValidHostKeyDigest(algorithm: unknown, fingerprint: unknown): boolean {
+  return (
+    typeof algorithm === 'string' &&
+    ALGORITHM.test(algorithm) &&
+    typeof fingerprint === 'string' &&
+    FINGERPRINT.test(fingerprint)
+  )
+}
+
 export function currentServerResult(
   server: ManagedSshServer | undefined,
   result: SshTestResult,

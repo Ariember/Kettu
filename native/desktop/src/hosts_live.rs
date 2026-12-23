@@ -2,10 +2,18 @@
 //! Drives the `hosts` service over the shared live pipe with strict known-ID checks,
 //! pairing link secrecy (cleared immediately on submit, never echoed), explicit SSH
 //! deployment confirmation, and snapshot-bound two-step host removal.
+pub(crate) mod connect_all;
 mod files;
 pub(super) mod incoming;
+pub(crate) mod index;
+pub(crate) mod remote_devices;
+pub(crate) mod remote_pair;
 mod routes;
+mod scope;
+pub(super) mod topology;
 mod view;
+pub(crate) mod workspaces;
+pub(crate) mod wsl;
 
 use gpui::{AppContext as _, Context, Entity, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
@@ -60,6 +68,8 @@ pub(crate) struct HostItem {
     pub(crate) online: bool,
     pub(crate) state: HostConnState,
     #[serde(default)]
+    pub(crate) disconnected: bool,
+    #[serde(default)]
     pub(crate) stop_reason: Option<StopReason>,
     #[serde(default)]
     pub(crate) relay_problem: Option<RelayProblem>,
@@ -68,11 +78,19 @@ pub(crate) struct HostItem {
     #[serde(default)]
     pub(crate) via: Option<String>,
     #[serde(default)]
+    pub(crate) link: Option<topology::WireHostLink>,
+    #[serde(default)]
+    pub(crate) fleet_status: Option<topology::WireFleetStatus>,
+    #[serde(default)]
     pub(crate) is_ssh: bool,
     #[serde(default)]
     pub(crate) ssh_target: Option<String>,
     #[serde(default)]
     pub(crate) ssh_port: Option<u16>,
+    #[serde(default)]
+    pub(crate) wsl: Option<wsl::WslRoute>,
+    #[serde(default)]
+    pub(crate) wsl_paused: Option<wsl::WslPauseReason>,
     #[serde(default)]
     pub(crate) direct_addresses: Vec<String>,
     #[serde(default)]
@@ -94,6 +112,7 @@ impl HostItem {
 
     fn can_update_relay(&self) -> bool {
         !self.is_ssh
+            && self.wsl.is_none()
             && !matches!(
                 self.stop_reason,
                 Some(StopReason::Removed | StopReason::OtherAccount)
@@ -138,6 +157,8 @@ pub(crate) struct PairingState {
     pub(crate) phase: PairingPhase,
     #[serde(default)]
     pub(crate) confirm_code: Option<String>,
+    #[serde(default)]
+    pub(crate) matched: bool,
     #[serde(default)]
     pub(crate) ssh_step: Option<SshStep>,
     #[serde(default)]
@@ -226,6 +247,8 @@ impl RelayDiscovery {
 pub(crate) struct Snapshot {
     pub(crate) revision: u64,
     #[serde(default)]
+    pub(crate) self_device_id: Option<String>,
+    #[serde(default)]
     pub(crate) auto_update_ssh_daemons: Option<bool>,
     #[serde(default)]
     pub(crate) relay_nodes: Vec<routes::Node>,
@@ -239,6 +262,10 @@ pub(crate) struct Snapshot {
     pub(crate) identity: IdentityStatus,
     #[serde(default)]
     pub(crate) relay: Option<RelayDiscovery>,
+    #[serde(default)]
+    pub(crate) wsl_adds: Vec<wsl::WslAddEntry>,
+    #[serde(default)]
+    pub(crate) connect_all: Option<connect_all::ConnectAllBatch>,
 }
 
 impl Snapshot {
@@ -299,75 +326,50 @@ impl PendingRemove {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PendingRelayConfirm {
-    Enable {
-        revision: u64,
-    },
-    Pair {
-        candidate_id: String,
-        candidate_name: String,
-        platform: String,
-        revision: u64,
-    },
+pub(crate) fn relay_enable_payload(snapshot: &Snapshot) -> Option<Value> {
+    if snapshot.identity.key_failed {
+        return None;
+    }
+    let relay = snapshot.relay.as_ref()?;
+    if relay.enabled
+        || relay.state == RelayState::Loading
+        || relay.reason.as_deref() == Some("unsupported")
+    {
+        return None;
+    }
+    Some(json!({
+        "action": "enableRelay",
+        "confirmed": true,
+        "revision": snapshot.revision,
+    }))
 }
 
-impl PendingRelayConfirm {
-    pub(crate) fn still_valid_for(&self, snapshot: &Snapshot) -> bool {
-        if snapshot.identity.key_failed {
-            return false;
-        }
-        let Some(relay) = snapshot.relay.as_ref() else {
-            return false;
-        };
-        match self {
-            Self::Enable { revision } => {
-                snapshot.revision == *revision
-                    && !relay.enabled
-                    && relay.state != RelayState::Loading
-                    && relay.reason.as_deref() != Some("unsupported")
-            }
-            Self::Pair {
-                candidate_id,
-                revision,
-                ..
-            } => {
-                snapshot.revision == *revision
-                    && !snapshot
-                        .pairing
-                        .as_ref()
-                        .is_some_and(PairingState::in_flight)
-                    && relay.enabled
-                    && relay.state == RelayState::Ready
-                    && relay.candidate(candidate_id).is_some()
-            }
-        }
+pub(crate) fn relay_pair_payload(snapshot: &Snapshot, candidate_id: &str) -> Option<Value> {
+    if snapshot.identity.key_failed
+        || snapshot
+            .pairing
+            .as_ref()
+            .is_some_and(PairingState::in_flight)
+    {
+        return None;
     }
-
-    pub(crate) fn payload(&self) -> Value {
-        match self {
-            Self::Enable { revision } => json!({
-                "action": "enableRelay",
-                "confirmed": true,
-                "revision": revision,
-            }),
-            Self::Pair {
-                candidate_id,
-                revision,
-                ..
-            } => json!({
-                "action": "pairRelay",
-                "candidateId": candidate_id,
-                "confirmed": true,
-                "revision": revision,
-            }),
-        }
+    let relay = snapshot.relay.as_ref()?;
+    if !relay.enabled || relay.state != RelayState::Ready || relay.candidate(candidate_id).is_none()
+    {
+        return None;
     }
+    Some(json!({
+        "action": "pairRelay",
+        "candidateId": candidate_id,
+        "confirmed": true,
+        "revision": snapshot.revision,
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActionNotice {
     ReconnectRequested(String),
+    HostDisconnected(String),
     HostRemoved(String),
 }
 
@@ -419,6 +421,9 @@ struct Pending {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) workspaces: workspaces::State,
+    filter_save: Option<u32>,
+    pub(crate) index: index::State,
     files: files::State,
     route_dialog: Option<routes::Dialog>,
     pub(crate) snapshot: Option<Snapshot>,
@@ -435,7 +440,6 @@ pub(crate) struct State {
     pub(crate) confirm_ssh: Option<ValidatedSsh>,
     pub(crate) confirm_remove: Option<PendingRemove>,
     edit_name: Option<view::detail::NameEditor>,
-    pub(crate) confirm_relay: Option<PendingRelayConfirm>,
     pub(crate) link_input: Option<Entity<InputState>>,
     pub(crate) ssh_target_input: Option<Entity<InputState>>,
     pub(crate) ssh_port_input: Option<Entity<InputState>>,
@@ -443,6 +447,11 @@ pub(crate) struct State {
     inputs_locale_zh: Option<bool>,
     subscriptions: Vec<Subscription>,
     pub(crate) incoming: incoming::State,
+    pub(crate) topology: topology::State,
+    pub(crate) wsl: wsl::State,
+    pub(crate) connect_all: connect_all::State,
+    pub(crate) remote_pair: remote_pair::State,
+    pub(crate) remote_devices: remote_devices::State,
 }
 
 impl State {
@@ -482,10 +491,12 @@ impl State {
     }
 
     pub(crate) fn pairing_in_flight(&self) -> bool {
-        self.snapshot
-            .as_ref()
-            .and_then(|s| s.pairing.as_ref())
-            .is_some_and(PairingState::in_flight)
+        self.snapshot.as_ref().is_some_and(|s| {
+            s.pairing.as_ref().is_some_and(PairingState::in_flight)
+                || s.connect_all
+                    .as_ref()
+                    .is_some_and(connect_all::ConnectAllBatch::in_flight)
+        })
     }
 
     pub(crate) fn receive(&mut self, id: usize, token: u32, result: Result<Value, String>) -> bool {
@@ -537,19 +548,6 @@ impl State {
         ) {
             self.confirm_remove = None;
         }
-        if matches!(
-            code.as_str(),
-            "conflict"
-                | "not_found"
-                | "operation_restricted"
-                | "signed_out"
-                | "cloud_disabled"
-                | "expired"
-                | "unauthorized"
-                | "unsupported"
-        ) {
-            self.confirm_relay = None;
-        }
         self.last_notice = None;
         self.last_error = Some(code);
         if self.snapshot.is_none() {
@@ -563,11 +561,8 @@ impl State {
         {
             self.confirm_remove = None;
         }
-        if let Some(confirm) = &self.confirm_relay
-            && !confirm.still_valid_for(&snapshot)
-        {
-            self.confirm_relay = None;
-        }
+        self.wsl.sync_snapshot(&snapshot);
+        self.remote_devices.invalidate_offline(&snapshot.hosts);
         self.snapshot = Some(snapshot);
         self.failed = false;
         self.last_error = None;
@@ -862,6 +857,23 @@ pub(crate) fn pairing_failure_message(t: Theme, reason: &str) -> &'static str {
             "Kettu is installed there, but its daemon is not running. Start the daemon and try again.",
             "远端已安装 Kettu 但守护进程未运行，请先启动守护进程后重试。",
         ),
+        "wsl_missing" => t.setting("hosts.add.wsl.errors.missing"),
+        "wsl_uninitialized" => t.tr(
+            "This WSL distribution has not finished first-time Linux user setup.",
+            "该 WSL 发行版尚未完成首次 Linux 用户初始化。",
+        ),
+        "wsl_unsupported" => t.tr(
+            "This WSL distribution is not supported by the Kettu daemon.",
+            "该 WSL 发行版暂不支持运行 Kettu 守护进程。",
+        ),
+        "wsl_install" => t.tr(
+            "Installing Kettu inside WSL failed.",
+            "在 WSL 中安装 Kettu 失败。",
+        ),
+        "wsl_not_running" => t.tr(
+            "Kettu is installed in WSL, but its daemon did not start.",
+            "WSL 中已安装 Kettu 但守护进程未能启动。",
+        ),
         _ => t.tr(
             "Could not add the remote computer.",
             "未能添加该远程电脑。",
@@ -891,6 +903,7 @@ pub(crate) fn platform_icon(platform: &str) -> &'static str {
 pub(crate) fn via_label(t: Theme, via: &str) -> String {
     match via {
         "ssh" => "SSH".to_owned(),
+        "wsl" => "WSL".to_owned(),
         "lan" => t.tr("Local network", "局域网").to_owned(),
         "direct" => t.tr("Direct", "直连").to_owned(),
         "p2p" => t.tr("P2P direct", "P2P 直连").to_owned(),
@@ -926,7 +939,6 @@ impl Workbench {
             return;
         }
         self.live_hosts.confirm_remove = None;
-        self.live_hosts.confirm_relay = None;
         self.live_hosts.last_notice = None;
         self.request_hosts(json!({ "action": "refresh" }), PendingKind::Load, cx);
     }
@@ -1059,6 +1071,7 @@ impl Workbench {
     pub(crate) fn toggle_live_hosts_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.live_hosts.add_open {
             self.live_hosts.update_target = None;
+            self.live_hosts.wsl.clear_for_dialog_close();
             self.close_dialog_pairing(cx);
             self.clear_link_input(window, cx);
             if let Some(previous) = self.live_hosts.add_previous.take() {
@@ -1178,10 +1191,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live_hosts.update_target.is_none() && self.live_hosts.add_mode != mode {
-            if self.live_hosts.add_mode == AddMode::Link {
+        if self.live_hosts.update_target.is_none()
+            && (self.live_hosts.add_mode != mode || self.live_hosts.wsl.tab_active)
+        {
+            if self.live_hosts.add_mode == AddMode::Link && !self.live_hosts.wsl.tab_active {
                 self.clear_link_input(window, cx);
             }
+            self.live_hosts.wsl.tab_active = false;
             self.live_hosts.add_mode = mode;
             self.live_hosts.form_error = None;
             self.live_hosts.confirm_ssh = None;
@@ -1261,7 +1277,6 @@ impl Workbench {
                 self.live_hosts.form_error = None;
                 self.live_hosts.confirm_ssh = Some(validated);
                 self.live_hosts.confirm_remove = None;
-                self.live_hosts.confirm_relay = None;
                 self.live_hosts.last_error = None;
                 cx.notify();
             }
@@ -1387,7 +1402,6 @@ impl Workbench {
             revision: snapshot.revision,
         });
         self.live_hosts.confirm_ssh = None;
-        self.live_hosts.confirm_relay = None;
         self.live_hosts.last_error = None;
         self.live_hosts.last_notice = None;
         cx.notify();
@@ -1420,82 +1434,49 @@ impl Workbench {
         self.request_hosts(confirm.payload(), PendingKind::Mutation(Some(notice)), cx);
     }
 
-    pub(crate) fn stage_enable_relay_discovery(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn enable_relay_discovery(&mut self, cx: &mut Context<Self>) {
         if self.live_hosts.is_busy() {
             return;
         }
-        let Some(snapshot) = self.live_hosts.snapshot.as_ref() else {
+        let Some(payload) = self
+            .live_hosts
+            .snapshot
+            .as_ref()
+            .and_then(relay_enable_payload)
+        else {
             return;
         };
-        let confirm = PendingRelayConfirm::Enable {
-            revision: snapshot.revision,
-        };
-        if confirm.still_valid_for(snapshot) {
-            self.live_hosts.confirm_relay = Some(confirm);
-            self.live_hosts.confirm_ssh = None;
-            self.live_hosts.confirm_remove = None;
-            self.live_hosts.last_error = None;
-            cx.notify();
-        }
+        self.live_hosts.confirm_ssh = None;
+        self.live_hosts.confirm_remove = None;
+        self.live_hosts.last_error = None;
+        self.request_hosts(payload, PendingKind::Mutation(None), cx);
     }
 
+    pub(crate) fn pair_relay_candidate(&mut self, candidate_id: String, cx: &mut Context<Self>) {
+        if self.live_hosts.is_busy() || self.live_hosts.pairing_in_flight() {
+            return;
+        }
+        let Some(payload) = self
+            .live_hosts
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| relay_pair_payload(snapshot, &candidate_id))
+        else {
+            return;
+        };
+        self.live_hosts.confirm_ssh = None;
+        self.live_hosts.confirm_remove = None;
+        self.live_hosts.last_error = None;
+        self.request_hosts(payload, PendingKind::Mutation(None), cx);
+    }
+
+    /// Direct alias kept for topology inspector clicks until migrated to `pair_relay_candidate`.
     pub(crate) fn stage_pair_relay_candidate(
         &mut self,
         candidate_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live_hosts.is_busy() || self.live_hosts.pairing_in_flight() {
-            return;
-        }
-        let Some(snapshot) = self.live_hosts.snapshot.as_ref() else {
-            return;
-        };
-        let Some(candidate) = snapshot
-            .relay
-            .as_ref()
-            .and_then(|relay| relay.candidate(&candidate_id))
-        else {
-            return;
-        };
-        let confirm = PendingRelayConfirm::Pair {
-            candidate_id: candidate.id.clone(),
-            candidate_name: candidate.name.clone(),
-            platform: candidate.platform.clone(),
-            revision: snapshot.revision,
-        };
-        if confirm.still_valid_for(snapshot) {
-            self.live_hosts.confirm_relay = Some(confirm);
-            self.live_hosts.confirm_ssh = None;
-            self.live_hosts.confirm_remove = None;
-            self.live_hosts.last_error = None;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn cancel_relay_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.confirm_relay.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_relay_action(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.is_busy() {
-            return;
-        }
-        let Some(confirm) = self.live_hosts.confirm_relay.take() else {
-            return;
-        };
-        let Some(snapshot) = self.live_hosts.snapshot.as_ref() else {
-            self.live_hosts.last_error = Some("conflict".to_owned());
-            cx.notify();
-            return;
-        };
-        if !confirm.still_valid_for(snapshot) {
-            self.live_hosts.last_error = Some("conflict".to_owned());
-            cx.notify();
-            return;
-        }
-        self.request_hosts(confirm.payload(), PendingKind::Mutation(None), cx);
+        self.pair_relay_candidate(candidate_id, cx);
     }
 
     pub(crate) fn refresh_relay_discovery(&mut self, cx: &mut Context<Self>) {
@@ -1511,7 +1492,6 @@ impl Workbench {
         if !enabled {
             return;
         }
-        self.live_hosts.confirm_relay = None;
         self.request_hosts(
             json!({ "action": "refreshRelay" }),
             PendingKind::Mutation(None),
@@ -1521,7 +1501,6 @@ impl Workbench {
 
     /// Immediately stops account relay discovery without confirmation, preempting in-flight loads.
     pub(crate) fn disable_relay_discovery(&mut self, cx: &mut Context<Self>) {
-        self.live_hosts.confirm_relay = None;
         if let Some(token) = self.send_service("hosts", 0, json!({ "action": "disableRelay" }), cx)
         {
             self.live_hosts.pending = Some(Pending {
@@ -1603,10 +1582,25 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.receive_workspace_index(token, &result, cx) {
+            return;
+        }
         if id == 0 && self.receive_host_files(token, &result, window, cx) {
             return;
         }
         if id == 0 && self.receive_fleet_update(token, &result, cx) {
+            return;
+        }
+        if id == 0 && self.receive_fleet_topology(token) {
+            return;
+        }
+        if id == 0 && self.receive_wsl(token, &result, cx) {
+            return;
+        }
+        if id == 0 && self.receive_remote_pair(token, &result, window, cx) {
+            return;
+        }
+        if id == 0 && self.receive_remote_devices(token, &result, cx) {
             return;
         }
         if id == 0
@@ -1639,6 +1633,7 @@ impl Workbench {
             {
                 self.settings.open_menu = None;
             }
+            self.sync_topology_toast();
             cx.notify();
         }
     }
@@ -1934,10 +1929,12 @@ mod tests {
     }
 
     #[test]
-    fn relay_discovery_deserializes_optionally_and_binds_confirmations_to_revision() {
+    fn relay_discovery_deserializes_optionally_and_builds_direct_payloads() {
         // Visual fixtures without `relay` keep working cleanly.
         let legacy: Snapshot = serde_json::from_value(sample_snapshot(1)).unwrap();
         assert!(legacy.relay.is_none());
+        assert!(relay_enable_payload(&legacy).is_none());
+        assert!(relay_pair_payload(&legacy, "cand-opaque-1").is_none());
 
         let mut off_val = sample_snapshot(2);
         off_val["relay"] = json!({
@@ -1946,12 +1943,11 @@ mod tests {
             "candidates": []
         });
         let off_snap: Snapshot = serde_json::from_value(off_val).unwrap();
-        let enable = PendingRelayConfirm::Enable { revision: 2 };
-        assert!(enable.still_valid_for(&off_snap));
         assert_eq!(
-            enable.payload(),
-            json!({ "action": "enableRelay", "confirmed": true, "revision": 2 })
+            relay_enable_payload(&off_snap),
+            Some(json!({ "action": "enableRelay", "confirmed": true, "revision": 2 }))
         );
+        assert!(relay_pair_payload(&off_snap, "cand-opaque-1").is_none());
 
         let mut ready_val = sample_snapshot(3);
         ready_val["relay"] = json!({
@@ -1962,26 +1958,19 @@ mod tests {
             ]
         });
         let ready_snap: Snapshot = serde_json::from_value(ready_val).unwrap();
-        assert!(!enable.still_valid_for(&ready_snap));
-
-        let pair = PendingRelayConfirm::Pair {
-            candidate_id: "cand-opaque-1".to_owned(),
-            candidate_name: "Office Mac".to_owned(),
-            platform: "darwin".to_owned(),
-            revision: 3,
-        };
-        assert!(pair.still_valid_for(&ready_snap));
+        assert!(relay_enable_payload(&ready_snap).is_none());
         assert_eq!(
-            pair.payload(),
-            json!({
+            relay_pair_payload(&ready_snap, "cand-opaque-1"),
+            Some(json!({
                 "action": "pairRelay",
                 "candidateId": "cand-opaque-1",
                 "confirmed": true,
                 "revision": 3
-            })
+            }))
         );
+        assert!(relay_pair_payload(&ready_snap, "cand-missing").is_none());
 
-        // Stale revision or relay pairing in flight invalidates candidate confirmation.
+        // Relay pairing in flight refuses starting a second candidate pairing.
         let mut pairing_val = sample_snapshot(4);
         pairing_val["relay"] = json!({
             "state": "ready",
@@ -2001,15 +1990,68 @@ mod tests {
             pairing_snap.pairing.as_ref().map(|p| p.mode),
             Some(PairingMode::Relay)
         );
-        assert!(!pair.still_valid_for(&pairing_snap));
-        assert!(
-            !PendingRelayConfirm::Pair {
-                candidate_id: "cand-opaque-1".to_owned(),
-                candidate_name: "Office Mac".to_owned(),
-                platform: "darwin".to_owned(),
-                revision: 4,
+        assert!(relay_pair_payload(&pairing_snap, "cand-opaque-1").is_none());
+    }
+
+    #[test]
+    fn snapshot_supports_wsl_connect_all_and_matched_pairing() {
+        let mut raw = sample_snapshot(9);
+        raw["hosts"].as_array_mut().unwrap().push(json!({
+            "id": "dddddddddddddddddddddddddddddddd",
+            "name": "Ubuntu-24.04",
+            "platform": "linux",
+            "online": false,
+            "state": "offline",
+            "version": "0.10.0",
+            "via": "wsl",
+            "isSsh": false,
+            "wsl": { "distro": "Ubuntu-24.04", "startup": "on_demand", "managedRun": true },
+            "wslPaused": "idle",
+            "lastOnlineAt": null
+        }));
+        raw["pairing"] = json!({
+            "pairId": 15,
+            "mode": "relay",
+            "phase": "confirm",
+            "confirmCode": "482910",
+            "matched": true
+        });
+        raw["wslAdds"] = json!([
+            {
+                "pairId": 16,
+                "distro": "Debian",
+                "startup": "on_launch",
+                "phase": "working",
+                "step": "installing",
+                "version": "0.10.0"
             }
-            .still_valid_for(&pairing_snap)
+        ]);
+        raw["connectAll"] = json!({
+            "groupCode": "998877",
+            "entries": [
+                {
+                    "candidateId": "cand-1",
+                    "name": "Alpha",
+                    "platform": "darwin",
+                    "pairId": 20,
+                    "phase": "confirm",
+                    "confirmCode": "123456",
+                    "matched": false
+                }
+            ]
+        });
+
+        let snap: Snapshot = serde_json::from_value(raw).unwrap();
+        let wsl_host = snap.host("dddddddddddddddddddddddddddddddd").unwrap();
+        assert!(!wsl_host.can_update_relay());
+        assert_eq!(wsl_host.wsl.as_ref().unwrap().distro, "Ubuntu-24.04");
+        assert!(wsl_host.wsl.as_ref().unwrap().managed_run);
+        assert_eq!(wsl_host.wsl_paused, Some(wsl::WslPauseReason::Idle));
+        assert!(snap.pairing.as_ref().unwrap().matched);
+        assert_eq!(snap.wsl_adds.len(), 1);
+        assert_eq!(
+            snap.connect_all.as_ref().unwrap().group_code.as_deref(),
+            Some("998877")
         );
     }
 }

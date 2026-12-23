@@ -23,6 +23,7 @@ export const DEFAULT_REVEAL_TIMEOUT_MS = 10_000
 const MAX_COMMAND_OUTPUT_BYTES = 64 * 1024
 const TRASH_OK_SENTINEL = 'KETTU_TRASH_OK'
 const REVEAL_OK_SENTINEL = 'KETTU_REVEAL_OK'
+const OPEN_OK_SENTINEL = 'KETTU_OPEN_OK'
 const ERROR_PREFIX = 'KETTU_ERR:'
 
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/
@@ -32,7 +33,61 @@ const WINDOWS_RESERVED_NAME_RE =
 const SAFE_FILE_URI_RE = /^file:\/\/\/[A-Za-z0-9._~:/%+-]+$/
 const LINUX_GIO_CANDIDATES = ['/usr/bin/gio', '/bin/gio'] as const
 const LINUX_GDBUS_CANDIDATES = ['/usr/bin/gdbus', '/bin/gdbus'] as const
+const LINUX_XDG_OPEN_CANDIDATES = ['/usr/bin/xdg-open', '/bin/xdg-open'] as const
 const DARWIN_OSASCRIPT_PATH = '/usr/bin/osascript'
+export const DEFAULT_OPEN_TIMEOUT_MS = 10_000
+
+// Executable, script, shortcut, and binary-loader extensions are never launched via default app.
+export const BLOCKED_OPEN_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.app',
+  '.appimage',
+  '.applescript',
+  '.bat',
+  '.bash',
+  '.bin',
+  '.cmd',
+  '.com',
+  '.command',
+  '.cpl',
+  '.csh',
+  '.desktop',
+  '.dll',
+  '.dmg',
+  '.dylib',
+  '.exe',
+  '.hta',
+  '.inf',
+  '.ins',
+  '.isp',
+  '.jar',
+  '.jse',
+  '.js',
+  '.ksh',
+  '.lnk',
+  '.mjs',
+  '.msc',
+  '.msi',
+  '.msp',
+  '.mst',
+  '.pkg',
+  '.pif',
+  '.ps1',
+  '.psm1',
+  '.reg',
+  '.run',
+  '.scr',
+  '.scpt',
+  '.sh',
+  '.so',
+  '.url',
+  '.vb',
+  '.vbe',
+  '.vbs',
+  '.ws',
+  '.wsf',
+  '.wsh',
+  '.zsh',
+])
 
 export type LocalActionPlatform = 'win32' | 'darwin' | 'linux' | (string & {})
 
@@ -474,6 +529,71 @@ export const DARWIN_REVEAL_SCRIPT = [
   '  ws.activateFileViewerSelectingURLs($.NSArray.arrayWithObject(url));',
   '}',
   '"KETTU_REVEAL_OK";',
+].join('\n')
+
+// Static Windows PowerShell + C# 5.0 helper for opening a non-executable local file in the
+// user's default app. Path arrives only as Base64-encoded UTF-8 JSON on stdin (never in argv)
+// and must be an existing regular non-reparse file.
+export const WINDOWS_OPEN_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  '$raw = [Console]::In.ReadToEnd().Trim()',
+  'if (-not $raw) { exit 2 }',
+  '$json = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($raw))',
+  '$payload = $json | ConvertFrom-Json',
+  '$target = [string]$payload.path',
+  'if (-not $target) { exit 2 }',
+  "$code = @'",
+  'using System;',
+  'using System.Diagnostics;',
+  'using System.Runtime.InteropServices;',
+  '',
+  'public static class KettuWinOpen {',
+  '    private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;',
+  '    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;',
+  '    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;',
+  '',
+  '    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+  '    private static extern uint GetFileAttributesW(string lpFileName);',
+  '',
+  '    public static bool IsRegularFile(string target) {',
+  '        uint attrs = GetFileAttributesW(target);',
+  '        if (attrs == INVALID_FILE_ATTRIBUTES) return false;',
+  '        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;',
+  '        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;',
+  '        return true;',
+  '    }',
+  '',
+  '    public static bool OpenFile(string target) {',
+  '        if (!IsRegularFile(target)) return false;',
+  '        ProcessStartInfo psi = new ProcessStartInfo(target);',
+  '        psi.UseShellExecute = true;',
+  '        psi.Verb = "open";',
+  '        psi.ErrorDialog = false;',
+  '        Process.Start(psi);',
+  '        return true;',
+  '    }',
+  '}',
+  "'@",
+  'Add-Type -TypeDefinition $code -Language CSharp',
+  'if (-not [KettuWinOpen]::OpenFile($target)) { exit 3 }',
+  '[Console]::Out.Write("KETTU_OPEN_OK")',
+].join('\n')
+
+// Static macOS JXA helper using AppKit NSWorkspace.openURL for verified non-executable files.
+export const DARWIN_OPEN_SCRIPT = [
+  "ObjC.import('AppKit');",
+  "ObjC.import('Foundation');",
+  'const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;',
+  'const raw = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));',
+  'const payload = JSON.parse(raw);',
+  'const target = typeof payload.path === "string" ? payload.path : "";',
+  'if (!target) { throw new Error("INVALID"); }',
+  'const fm = $.NSFileManager.defaultManager;',
+  'const dirFlag = Ref();',
+  'if (!fm.fileExistsAtPathIsDirectory(target, dirFlag) || dirFlag[0]) { throw new Error("NOT_FILE"); }',
+  'const url = $.NSURL.fileURLWithPath(target);',
+  'if (!$.NSWorkspace.sharedWorkspace.openURL(url)) { throw new Error("OPEN_FAILED"); }',
+  '"KETTU_OPEN_OK";',
 ].join('\n')
 
 function hasUnsafePathChars(value: string): boolean {
@@ -953,6 +1073,108 @@ export async function revealLocalPath(
         `['${uri}']`,
         '',
       ],
+      timeoutMs,
+      signal: options.signal,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Checks whether a validated local path has an extension permitted for default-app opening.
+ * Blocks executables, shell/Windows scripts, shortcuts, and dynamic libraries.
+ */
+export function isSafeOpenableFilePath(validatedPath: string): boolean {
+  const slash = Math.max(validatedPath.lastIndexOf('/'), validatedPath.lastIndexOf('\\'))
+  const base = slash >= 0 ? validatedPath.slice(slash + 1) : validatedPath
+  if (base.length === 0) return false
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0) return true
+  const ext = base.slice(dot).toLowerCase()
+  return !BLOCKED_OPEN_EXTENSIONS.has(ext)
+}
+
+/**
+ * Opens an existing non-executable, non-symlink local file in the OS default application.
+ * Never opens directories, symlinks, or executable/script/shortcut extensions.
+ */
+export async function openLocalPath(
+  target: string,
+  options: LocalFileActionOptions = {},
+): Promise<boolean> {
+  if (options.signal?.aborted) return false
+
+  const platform = options.platform ?? process.platform
+  if (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux') return false
+
+  const validPath = validateLocalActionPath(target, platform)
+  if (!validPath || !isSafeOpenableFilePath(validPath)) return false
+
+  const statPath = options.statPath ?? defaultStatPath
+  const stat = await statPath(validPath)
+  if (!stat || stat.isDirectory || stat.isSymbolicLink) return false
+
+  const runCommand = options.runCommand ?? defaultRunCommand
+  const fileExists = getFileExistsChecker(options)
+  const env = options.env ?? process.env
+  const timeoutMs = normalizeTimeoutMs(options.timeoutMs, DEFAULT_OPEN_TIMEOUT_MS)
+
+  if (platform === 'win32') {
+    const psExe = resolveWindowsPowerShellPath(env)
+    if (!psExe || !(await fileExists(psExe))) return false
+    try {
+      const result = await runCommand({
+        command: psExe,
+        args: ['-NoProfile', '-NonInteractive', '-STA', '-Command', WINDOWS_OPEN_SCRIPT],
+        stdin: encodeBase64Json({ path: validPath }),
+        timeoutMs,
+        signal: options.signal,
+      })
+      return result.stdout.trim() === OPEN_OK_SENTINEL
+    } catch {
+      return false
+    }
+  }
+
+  if (platform === 'darwin') {
+    if (!(await fileExists(DARWIN_OSASCRIPT_PATH))) return false
+    try {
+      const result = await runCommand({
+        command: DARWIN_OSASCRIPT_PATH,
+        args: ['-l', 'JavaScript', '-e', DARWIN_OPEN_SCRIPT],
+        stdin: JSON.stringify({ path: validPath }),
+        timeoutMs,
+        signal: options.signal,
+      })
+      return result.stdout.trim() === OPEN_OK_SENTINEL
+    } catch {
+      return false
+    }
+  }
+
+  if (!hasLinuxDesktopSession(env)) return false
+  const gioPath = await resolveFirstExisting(LINUX_GIO_CANDIDATES, fileExists)
+  if (gioPath) {
+    try {
+      await runCommand({
+        command: gioPath,
+        args: ['open', '--', validPath],
+        timeoutMs,
+        signal: options.signal,
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+  const xdgOpen = await resolveFirstExisting(LINUX_XDG_OPEN_CANDIDATES, fileExists)
+  if (!xdgOpen) return false
+  try {
+    await runCommand({
+      command: xdgOpen,
+      args: [validPath],
       timeoutMs,
       signal: options.signal,
     })

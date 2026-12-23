@@ -12,8 +12,10 @@ import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
 import type { SessionDispatcher } from '../session-dispatcher'
-import { SessionTools, type SessionToolsDeps } from '../session-tools'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionTools } from '../session-tools'
+import type { SessionToolsDeps } from '../session-tools/types'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 
 const CLAUDE_MODES: ConfigOption = {
@@ -891,6 +893,10 @@ describe('unified child session and delegation nesting rules (#6826)', () => {
         },
       }),
     )
+    const findRemote = async (ref: string) => {
+      if (ref === remoteHost.hostId || ref === remoteHost.name) return remoteHost
+      throw new Error(`Unknown host ${ref}`)
+    }
     const dispatcher = {
       listTargets: async () => [
         {
@@ -905,10 +911,8 @@ describe('unified child session and delegation nesting rules (#6826)', () => {
         },
         remoteHost,
       ],
-      resolveHost: async (ref: string) => {
-        if (ref === remoteHost.hostId || ref === remoteHost.name) return remoteHost
-        throw new Error(`Unknown host ${ref}`)
-      },
+      resolveHost: findRemote,
+      resolveTarget: findRemote,
       resolveProject: (_host: HostBridgeTarget, target: string | null | undefined) => ({
         path: target === undefined ? projectDir : target,
         name: target ? 'repo' : null,

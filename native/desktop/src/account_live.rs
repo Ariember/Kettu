@@ -6,6 +6,7 @@ mod comparison;
 mod search;
 mod sync;
 mod sync_view;
+mod takeover;
 mod view;
 
 #[cfg(test)]
@@ -15,16 +16,21 @@ use gpui::{Context, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(super) const ACCOUNT_MASK: &str = "••••••••";
+
 #[derive(Default)]
 pub(crate) struct State {
     snapshot: Option<Snapshot>,
     avatar: avatar::Avatar,
     pending: Option<Pending>,
     failed: bool,
+    revealed_name: bool,
+    revealed_email: bool,
     refresh_epoch: Option<usize>,
     cloud_prompt: bool,
     turn_off_after: Option<u32>,
     sync: sync::SyncState,
+    takeovers: std::collections::HashMap<u32, takeover::Takeover>,
     backends: sync_view::backends::Picker,
 }
 
@@ -52,6 +58,8 @@ enum Action {
 struct Snapshot {
     revision: u64,
     cloud: bool,
+    #[serde(default, rename = "hideAccount")]
+    hide_account: bool,
     account: Account,
     problem: Option<Problem>,
     #[cfg(test)]
@@ -164,6 +172,8 @@ impl State {
                 // Only a fresh read may follow a context change. Never replay a write.
                 self.snapshot = None;
                 self.failed = false;
+                self.revealed_name = false;
+                self.revealed_email = false;
                 return true;
             }
         }
@@ -185,6 +195,19 @@ impl State {
         {
             return token != 0;
         }
+        let previous_hidden = self.snapshot.as_ref().is_some_and(|s| s.hide_account);
+        let previous_email = match self.account() {
+            Some(Account::SignedIn(profile)) => Some(profile.email.as_str()),
+            _ => None,
+        };
+        let next_email = match &snapshot.account {
+            Account::SignedIn(profile) => Some(profile.email.as_str()),
+            _ => None,
+        };
+        if previous_hidden != snapshot.hide_account || previous_email != next_email {
+            self.revealed_name = false;
+            self.revealed_email = false;
+        }
         self.snapshot = Some(snapshot);
         self.failed = false;
         true
@@ -192,11 +215,26 @@ impl State {
 }
 
 impl Workbench {
+    pub(crate) fn account_hidden(&self) -> bool {
+        self.live_account
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.hide_account)
+    }
+
     pub(crate) fn live_account_label(&self) -> Option<String> {
         match self.live_account.account()? {
-            Account::SignedIn(profile) => Some(profile.label().to_owned()),
+            Account::SignedIn(profile) => Some(if self.account_hidden() {
+                ACCOUNT_MASK.to_owned()
+            } else {
+                profile.label().to_owned()
+            }),
             _ => None,
         }
+    }
+
+    pub(crate) fn live_account_loaded(&self) -> bool {
+        self.live_account.snapshot.is_some() || self.live_account.failed
     }
 
     pub(crate) fn live_account_signed_in(&self) -> bool {
@@ -274,6 +312,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if token != 0 {
+            if self.receive_bot_takeover(id, token, &result, window, cx) {
+                return;
+            }
             if self.receive_comparison(id, token, &result, cx) {
                 return;
             }
@@ -533,5 +574,58 @@ mod tests {
             "hasKey": false
         }))));
         assert!(!sync::is_sync_push(&frame(1, "signed-in")));
+    }
+
+    #[test]
+    fn hide_account_resets_temporary_reveals_when_toggled_or_switched() {
+        let mut state = State {
+            pending: Some(pending(Action::Status)),
+            ..Default::default()
+        };
+        let hidden = json!({
+            "revision": 1, "cloud": true, "hideAccount": true, "agents": [],
+            "account": {
+                "state": "signed-in", "name": "Alice", "email": "alice@example.test",
+                "subscription": "active", "plainText": false
+            }
+        });
+        assert!(state.receive(3, 7, Some("project"), Ok(hidden)));
+        assert!(state.snapshot.as_ref().is_some_and(|s| s.hide_account));
+        state.revealed_name = true;
+        state.revealed_email = true;
+
+        // Same hideAccount & same email preserves temporary click-to-reveal.
+        let same = json!({
+            "revision": 2, "cloud": true, "hideAccount": true, "agents": [],
+            "account": {
+                "state": "signed-in", "name": "Alice", "email": "alice@example.test",
+                "subscription": "active", "plainText": false
+            }
+        });
+        assert!(state.receive(0, 0, None, Ok(same)));
+        assert!(state.revealed_name && state.revealed_email);
+
+        // Toggling hideAccount or switching account clears temporary reveals.
+        let unhidden = json!({
+            "revision": 3, "cloud": true, "hideAccount": false, "agents": [],
+            "account": {
+                "state": "signed-in", "name": "Alice", "email": "alice@example.test",
+                "subscription": "active", "plainText": false
+            }
+        });
+        assert!(state.receive(0, 0, None, Ok(unhidden)));
+        assert!(!state.revealed_name && !state.revealed_email);
+        assert!(state.snapshot.as_ref().is_some_and(|s| !s.hide_account));
+
+        state.revealed_name = true;
+        let switched = json!({
+            "revision": 4, "cloud": true, "hideAccount": false, "agents": [],
+            "account": {
+                "state": "signed-in", "name": "Bob", "email": "bob@example.test",
+                "subscription": "active", "plainText": false
+            }
+        });
+        assert!(state.receive(0, 0, None, Ok(switched)));
+        assert!(!state.revealed_name);
     }
 }

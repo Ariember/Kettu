@@ -45,7 +45,7 @@ interface Setup {
   wake(id: string, source: string): Promise<void>
 }
 
-function setup(extraFunctions: HostFunctions = {}): Setup {
+function setup(extraFunctions: HostFunctions = {}, limits: Partial<EnvironmentLimits> = {}): Setup {
   const scripts = new Map<string, string>()
   const logs: Setup['logs'] = []
   const statuses: PluginStatus[][] = []
@@ -63,7 +63,7 @@ function setup(extraFunctions: HostFunctions = {}): Setup {
     log: (pluginId, level, text) => logs.push({ pluginId, level, text }),
     onStatus: (plugins) => statuses.push(plugins),
     now: () => clock.now,
-    limits: LIMITS,
+    limits: { ...LIMITS, ...limits },
   })
   const plugin = (id: string): PluginScript => ({
     id,
@@ -144,7 +144,8 @@ describe('what a plugin can reach', () => {
     }
     for (const name of names) expect(name in globalThis || provided(name)).toBe(true)
     function provided(name: string): boolean {
-      return ['kettu', 'module', 'exports', 'InternalError'].includes(name)
+      // QuickJS-ng exposes ES2025 Float16Array and InternalError, neither of which exists on Node 22 globalThis.
+      return ['kettu', 'module', 'exports', 'InternalError', 'Float16Array'].includes(name)
     }
     // Nothing of the host functions is left on the global object.
     expect(names.some((name) => /native|__/.test(name))).toBe(false)
@@ -542,6 +543,20 @@ describe('limits', () => {
       pong: 'still here',
     })
     expect(await manager.call('calm', 'fill', [], 'call')).toBe(100000)
+  })
+
+  it('gives an answer time while one of Kettu’s own tools runs, and for nothing else', async () => {
+    const slow = () => new Promise((resolve) => setTimeout(() => resolve(null), 300))
+    const { manager, wake } = setup({ 'tools.call': slow, 'other.call': slow }, { answerMs: 100 })
+    await wake(
+      'patient',
+      `exports.tool = () => kettu.call('tools.call', 'terminal_wait').then(() => 'done')
+       exports.other = () => kettu.call('other.call').then(() => 'done')
+       exports.hang = () => kettu.call('tools.call', 'terminal_wait').then(() => new Promise(() => {}))`,
+    )
+    expect(await manager.call('patient', 'tool', [], 'call')).toBe('done')
+    expect(await code(manager.call('patient', 'other', [], 'call'))).toBe('timeout')
+    expect(await code(manager.call('patient', 'hang', [], 'call'))).toBe('timeout')
   })
 
   it('treats deep recursion as an error of the plugin, not a crash', async () => {

@@ -1,14 +1,15 @@
 //! Claude Code JSONL/zstd usage log decoder.
-//! Filters lines by `"usage"`, decodes only assistant usage metadata (skipping
-//! message content), deduplicates per message ID by `stop_reason` / `output` /
-//! `cacheWrite1h`, and computes incremental cursor offsets and tail hashes in one pass.
+//! Filters lines by `"usage"` and `{"type":"cost-state"`, decodes only assistant usage
+//! metadata and running totals (skipping message content), deduplicates per message ID by
+//! `stop_reason` / `output` / `cacheWrite1h`, tracks fork-copied lines, and computes
+//! incremental cursor offsets and tail hashes in one pass.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use memchr::memmem::Finder;
 use napi_derive::napi;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::usage_records::common::{
@@ -19,13 +20,51 @@ use crate::usage_records::stream::{
     StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
 };
 
+const TOTAL_PREFIX: &[u8] = b"{\"type\":\"cost-state\"";
+const START_SLACK_MS: i64 = 10 * 60_000;
+
+#[napi(object, use_nullable = true)]
+#[derive(Debug, Clone)]
+pub struct NativeModelTotal {
+    pub model: String,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub cache_write_hour: f64,
+}
+
+#[napi(object, use_nullable = true)]
+#[derive(Debug, Clone)]
+pub struct NativeRunningTotal {
+    pub seq: f64,
+    pub at: f64,
+    pub until: Option<f64>,
+    pub start: Option<f64>,
+    pub base: bool,
+    pub models: Vec<NativeModelTotal>,
+}
+
+#[napi(object, use_nullable = true)]
+#[derive(Debug, Clone)]
+pub struct NativeSessionTotals {
+    pub session_id: String,
+    pub agent_id: String,
+    pub project: Option<String>,
+    pub whole: bool,
+    pub next: Option<f64>,
+    pub totals: Vec<NativeRunningTotal>,
+}
+
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct NativeClaudeScanRequest {
     pub path: String,
     pub agent_id: String,
+    pub session_id: Option<String>,
     pub cursor_offset: Option<f64>,
     pub cursor_tail: Option<u32>,
+    pub cursor_state: Option<String>,
     pub max_inflated: Option<f64>,
 }
 
@@ -38,6 +77,14 @@ pub struct NativeClaudeScanResult {
     pub offset: f64,
     pub tail: Option<u32>,
     pub resumed: bool,
+    pub state_json: Option<String>,
+    pub totals: Option<NativeSessionTotals>,
+}
+
+#[derive(Deserialize)]
+struct ForkedFrom {
+    #[serde(rename = "sessionId")]
+    session_id: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +95,8 @@ struct ClaudeLine {
     #[serde(rename = "sessionId")]
     session_id: Option<Value>,
     cwd: Option<Value>,
+    #[serde(rename = "forkedFrom")]
+    forked_from: Option<ForkedFrom>,
     message: Option<ClaudeMessage>,
 }
 
@@ -66,6 +115,175 @@ struct ClaudeUsage {
     cache_read_input_tokens: Option<Value>,
     cache_creation_input_tokens: Option<Value>,
     cache_creation: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct TotalLine {
+    #[serde(rename = "sessionId")]
+    session_id: Option<Value>,
+    #[serde(rename = "startTime")]
+    start_time: Option<Value>,
+    #[serde(rename = "modelUsage")]
+    model_usage: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LogState {
+    first: i64,
+    last: i64,
+    project: Option<String>,
+    copied: bool,
+    counted: bool,
+}
+
+fn parse_log_state(raw: Option<&str>) -> Option<LogState> {
+    let raw = raw?;
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let first = obj.get("first")?.as_f64().filter(|v| v.is_finite())? as i64;
+    let last = obj.get("last")?.as_f64().filter(|v| v.is_finite())? as i64;
+    let project = obj
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let copied = obj.get("copied").and_then(Value::as_bool) == Some(true);
+    let counted = obj.get("counted").and_then(Value::as_bool) == Some(true);
+    Some(LogState {
+        first,
+        last,
+        project,
+        copied,
+        counted,
+    })
+}
+
+fn parse_model_totals(line: &TotalLine) -> Option<Vec<NativeModelTotal>> {
+    let obj = line.model_usage.as_ref()?.as_object()?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (model, usage) in obj {
+        let u = usage.as_object();
+        out.push(NativeModelTotal {
+            model: normalize_model(Some(model)),
+            input: json_pos_safe_int(u.and_then(|m| m.get("inputTokens"))) as f64,
+            output: json_pos_safe_int(u.and_then(|m| m.get("outputTokens"))) as f64,
+            cache_read: json_pos_safe_int(u.and_then(|m| m.get("cacheReadInputTokens"))) as f64,
+            cache_write: json_pos_safe_int(u.and_then(|m| m.get("cacheCreationInputTokens")))
+                as f64,
+            cache_write_hour: json_pos_safe_int(
+                u.and_then(|m| m.get("cacheCreationEphemeral1hInputTokens")),
+            ) as f64,
+        });
+    }
+    Some(out)
+}
+
+struct TotalsReader {
+    session_id: String,
+    agent_id: String,
+    whole: bool,
+    totals: Vec<NativeRunningTotal>,
+    next: Option<i64>,
+    state: Option<LogState>,
+}
+
+impl TotalsReader {
+    fn new(session_id: String, agent_id: String, whole: bool, raw_state: Option<&str>) -> Self {
+        let state = if whole {
+            None
+        } else {
+            parse_log_state(raw_state)
+        };
+        Self {
+            session_id,
+            agent_id,
+            whole,
+            totals: Vec::new(),
+            next: None,
+            state,
+        }
+    }
+
+    fn message(&mut self, at: i64, project: Option<&str>, copied: bool) {
+        if self.next.is_none() {
+            self.next = Some(at);
+        }
+        for total in &mut self.totals {
+            if total.until.is_none() {
+                total.until = Some(at as f64);
+            }
+        }
+        let next_state = match self.state.take() {
+            Some(prev) => LogState {
+                first: prev.first,
+                last: at,
+                project: project.map(str::to_string).or(prev.project),
+                copied: copied || prev.copied,
+                counted: prev.counted,
+            },
+            None => LogState {
+                first: at,
+                last: at,
+                project: project.map(str::to_string),
+                copied,
+                counted: false,
+            },
+        };
+        self.state = Some(next_state);
+    }
+
+    fn total(&mut self, line_bytes: &[u8], seq: u64) {
+        let Some(parsed) = parse_json_line::<TotalLine>(line_bytes) else {
+            return;
+        };
+        let Some(models) = parse_model_totals(&parsed) else {
+            return;
+        };
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        let own =
+            parsed.session_id.as_ref().and_then(Value::as_str) == Some(self.session_id.as_str());
+        let start = parsed
+            .start_time
+            .as_ref()
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite());
+        let carried = !state.counted
+            && (state.copied
+                || start.is_none()
+                || (state.first as f64) - start.unwrap_or(0.0) > START_SLACK_MS as f64);
+        self.totals.push(NativeRunningTotal {
+            seq: seq as f64,
+            at: state.last as f64,
+            until: None,
+            start,
+            base: !own || carried,
+            models,
+        });
+        if own {
+            state.counted = true;
+        }
+    }
+
+    fn result(&self) -> Option<NativeSessionTotals> {
+        if !self.whole && self.totals.is_empty() && self.next.is_none() {
+            return None;
+        }
+        Some(NativeSessionTotals {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            project: self.state.as_ref().and_then(|s| s.project.clone()),
+            whole: self.whole,
+            next: self.next.map(|v| v as f64),
+            totals: self.totals.clone(),
+        })
+    }
+
+    fn stored(&self) -> Option<String> {
+        self.state
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok())
+    }
 }
 
 struct MessageEntry {
@@ -99,6 +317,7 @@ pub(crate) fn scan_claude_log_sync(
     let mut fallback_at_ms: i64 = 0;
     let mut entries: Vec<MessageEntry> = Vec::new();
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut totals_reader: Option<TotalsReader> = None;
 
     let summary = stream_log_lines(
         &request.path,
@@ -107,13 +326,27 @@ pub(crate) fn scan_claude_log_sync(
         false,
         cancelled,
         |event| match event {
-            StreamEvent::Start { meta, .. } => {
+            StreamEvent::Start { meta, resumed } => {
                 fallback_at_ms = meta.fallback_at_ms;
                 entries.clear();
                 index_by_id.clear();
+                totals_reader = request.session_id.as_ref().map(|sid| {
+                    TotalsReader::new(
+                        sid.clone(),
+                        request.agent_id.clone(),
+                        !resumed,
+                        request.cursor_state.as_deref(),
+                    )
+                });
                 Ok(())
             }
-            StreamEvent::Line { bytes: line, .. } => {
+            StreamEvent::Line { bytes: line, end } => {
+                if line.starts_with(TOTAL_PREFIX) {
+                    if let Some(reader) = totals_reader.as_mut() {
+                        reader.total(line, end);
+                    }
+                    return Ok(());
+                }
                 if finder.find(line).is_none() {
                     return Ok(());
                 }
@@ -133,6 +366,21 @@ pub(crate) fn scan_claude_log_sync(
                     return Ok(());
                 };
 
+                let at = parsed
+                    .timestamp
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_ms)
+                    .unwrap_or(fallback_at_ms);
+                let origin = parsed
+                    .forked_from
+                    .as_ref()
+                    .and_then(|f| json_non_empty_str(f.session_id.as_ref()));
+                let project = json_non_empty_str(parsed.cwd.as_ref());
+                if let Some(reader) = totals_reader.as_mut() {
+                    reader.message(at, project, origin.is_some());
+                }
+
                 let stopped = matches!(message.stop_reason, Some(Value::String(_)));
                 let output = json_pos_safe_int(usage.output_tokens.as_ref());
                 let cache_write1h = usage
@@ -151,19 +399,16 @@ pub(crate) fn scan_claude_log_sync(
                 let input = json_pos_safe_int(usage.input_tokens.as_ref());
                 let cache_read = json_pos_safe_int(usage.cache_read_input_tokens.as_ref());
                 let cache_write = json_pos_safe_int(usage.cache_creation_input_tokens.as_ref());
-                let at = parsed
-                    .timestamp
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .and_then(parse_iso_ms)
-                    .unwrap_or(fallback_at_ms);
+                let session_id = origin
+                    .or_else(|| json_non_empty_str(parsed.session_id.as_ref()))
+                    .map(str::to_string);
 
                 let row = NativeUsageRow {
                     key: format!("claude:{id}"),
                     source: "log".to_string(),
                     agent_id: request.agent_id.clone(),
-                    session_id: json_non_empty_str(parsed.session_id.as_ref()).map(str::to_string),
-                    project: json_non_empty_str(parsed.cwd.as_ref()).map(str::to_string),
+                    session_id,
+                    project: project.map(str::to_string),
                     model: normalize_model(json_non_empty_str(message.model.as_ref())),
                     at: at as f64,
                     input: input as f64,
@@ -174,6 +419,7 @@ pub(crate) fn scan_claude_log_sync(
                     cache_write_hour: cache_write1h as f64,
                     turn: 0,
                     cost: None,
+                    copied: origin.map(|_| true),
                 };
 
                 let entry = MessageEntry {
@@ -210,6 +456,8 @@ pub(crate) fn scan_claude_log_sync(
         offset: summary.offset as f64,
         tail: summary.tail,
         resumed: summary.resumed,
+        state_json: totals_reader.as_ref().and_then(TotalsReader::stored),
+        totals: totals_reader.as_ref().and_then(TotalsReader::result),
     })
 }
 
@@ -248,8 +496,10 @@ mod tests {
             NativeClaudeScanRequest {
                 path: path.to_string_lossy().into_owned(),
                 agent_id: "claude-code".to_string(),
+                session_id: None,
                 cursor_offset: None,
                 cursor_tail: None,
+                cursor_state: None,
                 max_inflated: None,
             },
             &cancelled,
@@ -265,8 +515,10 @@ mod tests {
             NativeClaudeScanRequest {
                 path: path.to_string_lossy().into_owned(),
                 agent_id: "claude-code".to_string(),
+                session_id: None,
                 cursor_offset: Some(r1.offset),
                 cursor_tail: r1.tail,
+                cursor_state: r1.state_json,
                 max_inflated: None,
             },
             &cancelled,

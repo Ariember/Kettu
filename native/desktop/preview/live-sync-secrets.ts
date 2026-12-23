@@ -1,7 +1,7 @@
 // Local-service capability for the optional E2EE domain. No public message,
 // renderer snapshot, log, backup or diagnostic contains these values.
 import { isAbsolute } from 'node:path'
-import type { SyncUnavailableScope } from '@shared/config-sync-bridge'
+import { isPortableAgent, type SyncUnavailableScope } from '@shared/config-sync-bridge'
 import { isAccessKey } from '@shared/remote/own-relay'
 import { isOwnRelayId } from '@shared/remote/relay'
 import { CLOUDFLARE_TOKEN } from '@shared/sharing'
@@ -32,6 +32,7 @@ const fields = {
 
 type MarketPatch = NonNullable<Parameters<NonNullable<DesktopRuntime['syncMarketSecrets']>>[1]>
 type Op =
+  | { store: 'skip' }
   | { store: 'market'; patch: MarketPatch }
   | { store: 'ssh'; id: string; secret: SshCredentialSecret | null }
   | { store: 'relay'; id: string; key: string | null }
@@ -115,10 +116,25 @@ function operation(itemId: string, upsert: boolean, value: unknown): Op {
   }
   if (!Object.hasOwn(fields, prefix)) invalid()
   const [kind, idField, valueField, field] = fields[prefix as keyof typeof fields]
-  exact(kind, idField, valueField)
+  if (prefix === 'provider-key' && record && Object.hasOwn(record, 'addresses')) {
+    exact(kind, idField, valueField, 'addresses')
+  } else {
+    exact(kind, idField, valueField)
+  }
   if (record && record[idField] !== id) invalid()
   const v = record ? record[valueField] : null
+  let addresses: string[] | undefined
   if (record) {
+    if (prefix === 'provider-key' && Object.hasOwn(record, 'addresses')) {
+      const rawAddresses = record.addresses
+      if (
+        !Array.isArray(rawAddresses) ||
+        rawAddresses.length > 64 ||
+        rawAddresses.some((entry) => !text(entry, MAX_KEY_BYTES) || /[\0\r\n]/.test(entry))
+      )
+        invalid()
+      addresses = [...rawAddresses]
+    }
     if (valueField === 'values' || valueField === 'env') {
       if (
         !object(v) ||
@@ -131,7 +147,16 @@ function operation(itemId: string, upsert: boolean, value: unknown): Op {
         invalid()
     } else if (!text(v, valueField === 'state' ? MAX_OAUTH_BYTES : MAX_KEY_BYTES)) invalid()
   }
-  return { store: 'market', patch: { [field]: { [id]: object(v) ? { ...v } : v } } }
+  if (prefix === 'agent-env' && !isPortableAgent(id)) {
+    return { store: 'skip' }
+  }
+  return {
+    store: 'market',
+    patch: {
+      [field]: { [id]: object(v) ? { ...v } : v },
+      ...(addresses !== undefined ? { providerKeyAddresses: { [id]: addresses } } : {}),
+    },
+  }
 }
 
 export function secretSyncSupported(runtime: DesktopRuntime): boolean {
@@ -164,6 +189,7 @@ export function createSecretSyncAdapter(
     try {
       const {
         providerKeys,
+        providerKeyAddresses,
         mcpValues,
         mcpOauth,
         agentEnv,
@@ -173,6 +199,7 @@ export function createSecretSyncAdapter(
       } = await runtime.syncMarketSecrets!(assertAlive)
       Object.assign(vault, {
         providerKeys,
+        providerKeyAddresses,
         mcpValues,
         mcpOauth,
         agentEnv,
@@ -205,6 +232,8 @@ export function createSecretSyncAdapter(
   }
   async function apply(op: Op) {
     switch (op.store) {
+      case 'skip':
+        return
       case 'market':
         if (unavailable.has('secrets.marketKeys')) throw new PreviewError('operation_restricted')
         await runtime.syncMarketSecrets!(assertAlive, op.patch)

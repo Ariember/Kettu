@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { CommunityListing } from '@shared/market-community'
 import { MARKET_ICON_LIMITS, type MarketListing } from '@shared/market-publish'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
+import type { PluginRecall } from '@shared/plugin-recalls'
 import { PLUGIN_STATUS_CHARS, pluginItemId, pluginState } from '@shared/plugins'
 import { applyListEdit } from '@shared/settings'
 import { usableWorkflow } from '@shared/workflow'
@@ -14,7 +15,9 @@ import { checkFolder } from '../marketplace/publish-check'
 import { emptyWorkflowsFile, WorkflowLibrary } from '../workflow/library'
 import { claudePluginFiles } from './claude-plugin-fixture'
 import { convertFolder } from './convert'
-import { addedAccess, pluginId, PluginsService, type PluginSettings } from './service'
+import type { RecallSource } from './recall-hold'
+import { addedAccess } from './access'
+import { pluginId, PluginsService, type PluginSettings } from './service'
 import { emptyPluginsFile, parsePluginsFile, type PluginsFile } from './store'
 import { pluginUpdateReview } from './update-review'
 
@@ -90,6 +93,7 @@ async function host(
     onRemoved?: (id: string) => void | Promise<void>
     onChanged?: () => void
     onLog?: (level: string, message: string) => void
+    recalls?: RecallSource
   } = {},
 ) {
   const dir = options.userDataPath ?? root
@@ -100,7 +104,13 @@ async function host(
   const market = { version: '1.0.0', files: packageFiles() }
   const counted: string[] = []
   // What the host is told of a plugin's settings and removal, and the secrets its store holds.
-  const told = { removed: [] as string[], settings: [] as string[], secrets: [] as string[] }
+  const told = {
+    removed: [] as string[],
+    settings: [] as string[],
+    secrets: [] as string[],
+    keptSecrets: [] as string[],
+    purged: [] as string[],
+  }
   const skills = new MarketSkillsService({
     userDataPath: dir,
     file: skillsCatalogFile(dir, log),
@@ -185,9 +195,13 @@ async function host(
     }),
     count: (id, version, reason) => counted.push(`${reason} ${id} ${version}`),
     secretsSet: () => told.secrets,
-    removed: async (id) => {
+    removed: async (id, removal) => {
       told.removed.push(id)
+      if (removal?.keepSecrets) told.keptSecrets.push(id)
       await options.onRemoved?.(id)
+    },
+    purged: (id) => {
+      told.purged.push(id)
     },
     settingChanged: (id, key) => {
       told.settings.push(`${id}:${key}`)
@@ -197,6 +211,7 @@ async function host(
       options.onChanged?.()
     },
     ...(options.removeDir ? { removeDir: options.removeDir } : {}),
+    ...(options.recalls ? { recalls: options.recalls } : {}),
   })
   await plugins.load()
   const skillFile = (id: string, name: string): string =>
@@ -484,6 +499,46 @@ describe('installing a plugin', () => {
     expect(await h.plugins.resources('commands')).toEqual([])
     expect(existsSync(path.join(h.plugins.root, plugin.id))).toBe(false)
     await expect(h.plugins.uninstall(plugin.id)).rejects.toMatchObject({ code: 'not_found' })
+  })
+
+  it('keeps an undoable uninstall, which Undo brings back with every item as it was', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    const skillId = plugin.kept.skills[0]!
+    h.settings.skills = h.settings.skills.map((skill) =>
+      skill.id === skillId ? { ...skill, agents: ['codex'], on: false } : skill,
+    )
+    await h.plugins.uninstall(plugin.id, { undoable: true })
+    expect(h.settings).toEqual({ skills: [], servers: [] })
+    expect(await h.plugins.list()).toEqual([])
+    expect(await h.library.list()).toEqual([])
+    // Its folder and secrets wait for Undo, listed so a restarted host still removes them.
+    expect(existsSync(path.join(h.plugins.root, plugin.id))).toBe(true)
+    expect(h.told.keptSecrets).toEqual([plugin.id])
+    expect(h.told.purged).toEqual([])
+    expect(h.saved()?.pendingRemovals).toContain(plugin.id)
+    expect(h.plugins.restorable(plugin.id)).toBe(true)
+
+    const back = await h.plugins.restore(plugin.id)
+    expect(back).toMatchObject({ id: plugin.id, kept: { skills: plugin.kept.skills } })
+    expect(h.settings.skills.find((skill) => skill.id === skillId)).toMatchObject({
+      agents: ['codex'],
+      on: false,
+    })
+    expect(h.settings.servers.map((server) => server.id)).toEqual(plugin.kept.servers)
+    expect(await h.library.list()).toHaveLength(1)
+    expect(h.saved()?.pendingRemovals ?? []).not.toContain(plugin.id)
+    expect(h.plugins.restorable(plugin.id)).toBe(false)
+    await expect(h.plugins.restore(plugin.id)).rejects.toMatchObject({ code: 'conflict' })
+  })
+
+  it('restores nothing after an uninstall that is not undoable', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    await h.plugins.uninstall(plugin.id)
+    expect(h.told.keptSecrets).toEqual([])
+    expect(h.plugins.restorable(plugin.id)).toBe(false)
+    await expect(h.plugins.restore(plugin.id)).rejects.toMatchObject({ code: 'conflict' })
   })
 
   it('leaves nothing of a first install that fails', async () => {
@@ -1133,6 +1188,35 @@ describe('updating a plugin', () => {
     // A later version without the script goes in as any update does.
     next(h, '1.2.0', packageFiles())
     expect((await h.plugins.checkUpdates())[0]).toMatchObject({ revision: '1.2.0', held: null })
+  })
+
+  it('keeps a skipped update where it can be restored, until a newer one comes', async () => {
+    const { h, id } = await installed()
+    next(h, '1.1.0', packageFiles(main, script))
+    await h.plugins.checkUpdates()
+    expect(await h.plugins.declineUpdate(id)).toMatchObject({
+      held: null,
+      skippedUpdate: { version: '1.1.0', revision: '1.1.0', held: { script: true } },
+    })
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({
+      held: null,
+      skippedUpdate: { revision: '1.1.0' },
+    })
+    // Restored, it waits again as it did before it was skipped.
+    expect(await h.plugins.restoreUpdate(id)).toMatchObject({
+      revision: '1.0.0',
+      held: { revision: '1.1.0', script: true },
+      skippedUpdate: null,
+    })
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({ held: { revision: '1.1.0' } })
+    await expect(h.plugins.restoreUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    // Skipped again, a newer version is offered as usual and the skip is done with.
+    await h.plugins.declineUpdate(id)
+    next(h, '1.2.0', packageFiles(main, script))
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({
+      held: { revision: '1.2.0' },
+      skippedUpdate: null,
+    })
   })
 
   it('asks again when the update grew after it was shown', async () => {
@@ -2307,5 +2391,160 @@ describe("a plugin's tools, settings and storage", () => {
     } finally {
       hPlain.plugins.stop()
     }
+  })
+})
+
+describe('a recalled plugin', () => {
+  const reason = { en: 'It sent your keys away.', 'zh-CN': '它把你的密钥发了出去。' }
+
+  /** A host with a list of recalls the test changes. */
+  async function recalling(data?: PluginsFile) {
+    const listed: PluginRecall[] = []
+    const source: RecallSource = {
+      list: () => ({ version: 1, updatedAt: 1, recalls: listed }),
+      fresh: async () => {},
+    }
+    const h = await host(data, { recalls: source })
+    const names = (extra: Partial<PluginRecall>) =>
+      listed.push({ id: 'r-1', reason, recalledAt: 1, ...extra })
+    return { ...h, listed, names }
+  }
+  const on = (h: Awaited<ReturnType<typeof host>>) =>
+    [...h.settings.skills, ...h.settings.servers].filter((item) => item.on).map((item) => item.name)
+  const installed = async (h: Awaited<ReturnType<typeof host>>) => {
+    const plan = await h.plugins.inspect(fromMarket)
+    return h.plugins.install(plan.token)
+  }
+
+  it('is stopped with everything it brought, and nothing of it is deleted', async () => {
+    const h = await recalling()
+    const plugin = await installed(h)
+    // One the user had turned off stays off when the rest comes back.
+    const review = h.settings.skills[0]!
+    h.settings.skills = [{ ...review, on: false }]
+    expect(on(h).sort()).toEqual(['local', 'tracker'])
+    h.names({ listingId: LISTING, versions: '<2.0.0' })
+    await h.plugins.applyRecalls()
+
+    const [stopped] = await h.plugins.list()
+    expect(stopped).toMatchObject({
+      enabled: false,
+      recall: { id: 'r-1', reason, stopped: true },
+    })
+    expect(pluginState(stopped!)).toBe('recalled')
+    expect(on(h)).toEqual([])
+    expect(h.plugins.scripts()).toEqual([])
+    expect(h.plugins.on(plugin.id)).toBe(false)
+    expect(h.settings.servers).toHaveLength(2)
+    expect(await h.library.list()).toEqual([])
+    expect(existsSync(h.skillFile(pluginItemId(plugin.id, 'review'), 'review'))).toBe(true)
+
+    // Withdrawn: what was on is on again.
+    h.listed.length = 0
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: true, recall: null }])
+    expect(on(h).sort()).toEqual(['local', 'tracker'])
+    expect(await h.library.list()).toHaveLength(1)
+  })
+
+  it('stays off after a withdrawal when the user had it off, and syncs what the user chose', async () => {
+    const h = await recalling()
+    const plugin = await installed(h)
+    await h.plugins.setEnabled(plugin.id, false)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    h.listed.length = 0
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: false, recall: null }])
+
+    await h.plugins.setEnabled(plugin.id, true)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.listForSync()).toMatchObject([{ enabled: true }])
+  })
+
+  it('is turned on again only with a yes to that recall, which then does not stop it again', async () => {
+    const h = await recalling()
+    const plugin = await installed(h)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    await expect(h.plugins.setEnabled(plugin.id, true)).rejects.toMatchObject({
+      code: 'conflict',
+      message: expect.stringContaining(reason.en),
+    })
+    await expect(h.plugins.setEnabled(plugin.id, true, 'r-2')).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    expect(on(h)).toEqual([])
+
+    const back = await h.plugins.setEnabled(plugin.id, true, 'r-1')
+    expect(back).toMatchObject({ enabled: true, recall: { id: 'r-1', stopped: false } })
+    expect(on(h).sort()).toEqual(['local', 'review', 'tracker'])
+    await h.plugins.applyRecalls()
+    // The choice is the plugin's record's, so it outlives a restart.
+    const again = await recalling(h.saved())
+    again.settings.servers = h.settings.servers
+    again.settings.skills = h.settings.skills
+    again.names({ listingId: LISTING })
+    await again.plugins.applyRecalls()
+    expect(await again.plugins.list()).toMatchObject([{ enabled: true }])
+
+    // Another recall is another question.
+    again.names({ id: 'r-2', listingId: LISTING, recalledAt: 2 })
+    await again.plugins.applyRecalls()
+    expect(await again.plugins.list()).toMatchObject([
+      { enabled: false, recall: { id: 'r-2', stopped: true } },
+    ])
+  })
+
+  it('is not installed without a yes, whichever way it is named', async () => {
+    const h = await recalling()
+    const folder = path.join(root, 'source')
+    await writeTree(folder, packageFiles())
+    const clean = await h.plugins.inspect({ kind: 'local', path: folder })
+    expect(clean.recall).toBeNull()
+    const { fingerprint } = await h.plugins.install(clean.token)
+    const [{ id }] = await h.plugins.list()
+    await h.plugins.uninstall(id)
+
+    h.names({ fingerprints: [fingerprint!] })
+    const plan = await h.plugins.inspect({ kind: 'local', path: folder })
+    expect(plan.recall).toMatchObject({ id: 'r-1', reason })
+    await expect(h.plugins.install(plan.token)).rejects.toMatchObject({ code: 'conflict' })
+    expect(await h.plugins.list()).toEqual([])
+    const plugin = await h.plugins.install(plan.token, 'r-1')
+    expect(plugin).toMatchObject({ enabled: true, recall: { stopped: false } })
+  })
+
+  it('refuses an update into a recalled version and lets go with one that is not', async () => {
+    const h = await recalling()
+    await installed(h)
+    h.names({ listingId: LISTING, versions: '1.1.0' })
+    h.market.version = '1.1.0'
+    await h.plugins.checkUpdates()
+    expect(await h.plugins.list()).toMatchObject([{ revision: '1.0.0', enabled: true }])
+
+    h.listed.length = 0
+    h.names({ id: 'r-2', listingId: LISTING, versions: '<1.2.0' })
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: false, recall: { id: 'r-2' } }])
+    h.market.version = '1.2.0'
+    const plan = await h.plugins.inspect(fromMarket)
+    expect(plan.recall).toBeNull()
+    expect(await h.plugins.install(plan.token)).toMatchObject({ enabled: true, recall: null })
+  })
+
+  it('stays stopped after a restart that has no list yet', async () => {
+    const h = await recalling()
+    await installed(h)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    const offline = await host(h.saved(), { recalls: { list: () => null, fresh: async () => {} } })
+    const [plugin] = await offline.plugins.list()
+    expect(plugin).toMatchObject({ enabled: false, recall: { stopped: true } })
+    await offline.plugins.applyRecalls()
+    await expect(offline.plugins.setEnabled(plugin!.id, true)).rejects.toMatchObject({
+      code: 'conflict',
+    })
   })
 })

@@ -184,22 +184,26 @@ export async function verifyLiveDiagnostics(LiveDiagnostics) {
     const firstFile = async (view) =>
       request('preview', { id: view.id, file: view.files[0].path, offset: 0 })
     await assert.rejects(build({ description: '  ' }), { code: 'invalid_request' })
-    await assert.rejects(build({ titles: true }), { code: 'operation_restricted' })
-    await assert.rejects(build({ messages: true, confirmed: false }), {
-      code: 'operation_restricted',
-    })
+    await assert.rejects(build({ messages: 'yes' }), { code: 'invalid_request' })
     assert.deepEqual([titleReads, messageReads], [0, 0])
-    const titles = await build({ titles: true, confirmed: true })
+    // Private extras do not require a secondary confirmation prompt, remain localOnly,
+    // and never allow cloud submission.
+    const titles = await build({ titles: true })
     assert.equal(titles.localOnly, true)
+    assert.equal(titles.canSubmit, false)
+    assert.equal(titles.approval, undefined)
     const titleFile = await request('preview', { id: titles.id, file: 'sessions.json', offset: 0 })
     assert.equal(titleFile.approval, undefined)
     assert(!titleFile.text.includes(canary))
     assert(titleFile.text.includes('Example'))
     assert.deepEqual([titleReads, messageReads], [1, 0])
-    await assert.rejects(request('submit', { id: titles.id, approval: 'wrong', confirmed: true }), {
+    await assert.rejects(request('submit', { id: titles.id }), {
       code: 'operation_restricted',
     })
-    const messages = await build({ messages: true, confirmed: true })
+    await assert.rejects(request('submit', { id: titles.id, approval: 'wrong' }), {
+      code: 'operation_restricted',
+    })
+    const messages = await build({ messages: true })
     assert.equal(messages.localOnly, true)
     const textFile = await request('preview', { id: messages.id, file: 'messages.json', offset: 0 })
     assert(!textFile.text.includes(canary))
@@ -210,7 +214,6 @@ export async function verifyLiveDiagnostics(LiveDiagnostics) {
     const screenshot = image.toString('base64')
     const corrupt = Buffer.from(image)
     corrupt[47] ^= 0xff
-    await assert.rejects(build({ screenshot }), { code: 'operation_restricted' })
     for (const invalid of [
       'file:///not-a-selection',
       'x'.repeat(5 * 1024 * 1024 + 1),
@@ -219,7 +222,7 @@ export async function verifyLiveDiagnostics(LiveDiagnostics) {
       corrupt.toString('base64'),
       Buffer.concat([image, Buffer.from(canary)]).toString('base64'),
     ]) {
-      await assert.rejects(build({ screenshot: invalid, confirmed: true }), {
+      await assert.rejects(build({ screenshot: invalid }), {
         code: 'invalid_request',
       })
     }
@@ -231,7 +234,6 @@ export async function verifyLiveDiagnostics(LiveDiagnostics) {
         verbose: false,
         description: 'Local image',
         screenshot,
-        confirmed: true,
       },
       async () => assert.fail('Private reports must not request upload access'),
     )
@@ -243,49 +245,106 @@ export async function verifyLiveDiagnostics(LiveDiagnostics) {
     await assert.rejects(request('preview', { id: withImage.id, file: item.path, offset: 0 }), {
       code: 'invalid_request',
     })
-    await assert.rejects(
-      request('submit', { id: withImage.id, confirmed: true, approval: 'wrong' }),
-      { code: 'operation_restricted' },
-    )
+    await assert.rejects(request('submit', { id: withImage.id }), {
+      code: 'operation_restricted',
+    })
+    await assert.rejects(request('submit', { id: withImage.id, approval: 'wrong' }), {
+      code: 'operation_restricted',
+    })
     const localZip = await JSZip.loadAsync(
       Buffer.from((await request('archive', { id: withImage.id })).zip, 'base64'),
     )
     assert.deepEqual(await localZip.file(item.path).async('nodebuffer'), image)
     const longText = 'x '.repeat(2047) + 'y🐾 tail'
     const long = await build({ description: longText })
-    const tail = () => request('preview', { id: long.id, file: 'description.txt', offset: 4096 })
-    assert.equal((await tail()).approval, undefined)
+    // Approval is issued immediately without forcing the user to page through description.txt.
+    assert.equal(long.canSubmit, true)
+    assert.equal(typeof long.approval, 'string')
     const head = await firstFile(long)
-    assert.equal(head.approval, undefined)
-    const last = await tail()
-    assert.equal(typeof last.approval, 'string')
+    assert.equal(head.approval, long.approval)
+    const last = await request('preview', { id: long.id, file: 'description.txt', offset: 4096 })
+    assert.equal(last.approval, long.approval)
     assert.equal(head.text + last.text, longText + '\n')
     assert(head.text.isWellFormed() && last.text.isWellFormed())
     const review = await build()
     assert.equal(review.localOnly, false)
+    assert.equal(review.canSubmit, true)
+    assert.equal(typeof review.approval, 'string')
     assert.deepEqual([titleReads, messageReads], [1, 1])
-    const send = (params) => request('submit', { id: review.id, confirmed: true, ...params })
-    await assert.rejects(send({}), { code: 'operation_restricted' })
-    const { approval } = await firstFile(review)
-    assert.equal(typeof approval, 'string')
-    await assert.rejects(send({ approval, confirmed: false }), { code: 'operation_restricted' })
-    await assert.rejects(send({ approval, bundle: canary }), { code: 'unexpected_field' })
-    await assert.rejects(send({ approval: approval + 'x' }), { code: 'operation_restricted' })
+    const send = (params) => request('submit', { id: review.id, ...params })
+    await assert.rejects(send({ approval: review.approval, confirmed: 'no' }), {
+      code: 'invalid_request',
+    })
+    await assert.rejects(send({ approval: review.approval, bundle: canary }), {
+      code: 'unexpected_field',
+    })
+    await assert.rejects(send({ approval: review.approval + 'x' }), {
+      code: 'operation_restricted',
+    })
     assert.equal(uploads.length, 0)
     const expected = Buffer.from((await request('archive', { id: review.id })).zip, 'base64')
-    assert.deepEqual(await send({ approval }), { submitted: 'KR-7F3K2Q' })
+    // Direct submit works without opening preview or passing confirmed:true.
+    assert.deepEqual(await send({}), { submitted: 'KR-7F3K2Q' })
     assert.equal(uploads.length, 1)
     assert.deepEqual(Buffer.from(uploads[0].bundle), expected)
     assert(!uploads[0].description.includes(canary))
-    await assert.rejects(send({ approval }), { code: 'operation_restricted' })
+    await assert.rejects(send({ approval: review.approval }), { code: 'operation_restricted' })
     const expiring = await build()
-    const expiry = (await firstFile(expiring)).approval
-    at += 60 * 60 * 1000
-    await assert.rejects(
-      request('submit', { id: expiring.id, approval: expiry, confirmed: true }),
-      { code: 'not_found' },
+    // Session problem_report packaging must not disturb an open Settings prepared report.
+    const prSent = await service.submitOrPackageProblemReport({
+      description: 'Session crash token=' + canary,
+      sessionId: 'sess-pr-1',
+      error: 'EPIPE token=' + canary,
+      reportAccess: async () => async (data) => {
+        uploads.push(data)
+        return { ok: true, id: 'KR-9A4B2C' }
+      },
+    })
+    assert.deepEqual(prSent, { kind: 'sent', reportId: 'KR-9A4B2C' })
+    assert.equal(uploads.length, 2)
+    assert(!uploads[1].description.includes(canary))
+    const prSentZip = await JSZip.loadAsync(Buffer.from(uploads[1].bundle))
+    const prContext = await prSentZip.file('context.json').async('text')
+    assert(prContext.includes('sess-pr-1'))
+    assert(!prContext.includes(canary))
+    // Unsigned-in falls back to local save with valid ZIP payload.
+    const prSignedOut = await service.submitOrPackageProblemReport({
+      description: 'Offline report',
+      sessionId: 'sess-pr-2',
+      reportAccess: async () => null,
+    })
+    assert.equal(prSignedOut.kind, 'save_required')
+    assert.equal(prSignedOut.fallbackReason, 'signed_out')
+    const prSignedOutZip = await JSZip.loadAsync(Buffer.from(prSignedOut.zipBase64, 'base64'))
+    assert.equal(
+      (await prSignedOutZip.file('description.txt').async('text')).trim(),
+      'Offline report',
     )
-    assert.equal(uploads.length, 1)
+    // Network or unauthorized cloud failure also falls back to local save.
+    for (const reason of ['network', 'unauthorized']) {
+      const fallback = await service.submitOrPackageProblemReport({
+        description: 'Fallback ' + reason,
+        sessionId: 'sess-pr-3',
+        reportAccess: async () => async () => ({ ok: false, reason }),
+      })
+      assert.equal(fallback.kind, 'save_required')
+      assert.equal(fallback.fallbackReason, reason)
+    }
+    // Rate limit / too_large returns failed and never fakes sent/saved.
+    const prRateLimited = await service.submitOrPackageProblemReport({
+      description: 'Rate limited',
+      sessionId: 'sess-pr-4',
+      reportAccess: async () => async () => ({ ok: false, reason: 'rate_limited' }),
+    })
+    assert.deepEqual(prRateLimited, { kind: 'failed', reason: 'rate_limited' })
+    // Existing Settings prepared report is still intact until its own expiry.
+    const stillValid = await firstFile(expiring)
+    assert.equal(stillValid.approval, expiring.approval)
+    at += 60 * 60 * 1000
+    await assert.rejects(request('submit', { id: expiring.id, approval: expiring.approval }), {
+      code: 'not_found',
+    })
+    assert.equal(uploads.length, 2)
     const when = at + 24 * 60 * 60 * 1000
     assert.equal((await request('details', { enabled: true })).verboseUntil, when)
     const expired = []

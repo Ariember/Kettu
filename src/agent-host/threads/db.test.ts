@@ -17,6 +17,7 @@ import { isPending } from '@shared/artifact-comments'
 import type { ContextBreakdown } from '@shared/context'
 import type { LastRequest } from '@shared/model-requests'
 import type { OutputSpeed } from '@shared/output-speed'
+import { RECENT_RUNS, RUN_DIGEST_OUTPUT_CHARS, type RoutineRun } from '@shared/routines'
 import type { ContentRef, SessionView, ThreadEntry } from '@shared/thread'
 import { WORKFLOW_SOURCES } from '@shared/workflow'
 import { contentHash, contentPath } from '../artifacts/content'
@@ -2560,6 +2561,146 @@ describe("the thread database's comments", () => {
     db.close()
   })
 
+  it('marks only snapshotted comments sent and keeps concurrent newer replies pending', () => {
+    const db = withArtifact()
+    add(db, T1)
+    add(db, T2)
+    // Reply B arrives in T1 after A (n=0, createdAt=5) was snapshotted, before markSent executes.
+    db.replyThread({ id: ID, project: null, threadId: T1, author: owner, body: 'Reply B', at: 6 })
+    // An agent reply in T2 should stay untouched (sentAt: null) and not keep T2 pending.
+    db.replyThread({
+      id: ID,
+      project: '/p',
+      threadId: T2,
+      author: agent,
+      body: 'Agent note',
+      at: 6,
+    })
+
+    db.markThreadsSent({
+      id: ID,
+      threadIds: [T1, T2],
+      sessionId: 's2',
+      at: 8,
+      sentComments: [
+        { threadId: T1, comments: [{ n: 0, createdAt: 5 }] },
+        { threadId: T2, comments: [{ n: 0, createdAt: 5 }] },
+      ],
+    })
+
+    const threads = db.artifactThreads({ id: ID, project: null })
+    const t1 = threads.find((t) => t.id === T1)!
+    const t2 = threads.find((t) => t.id === T2)!
+
+    // Only A is marked sent; concurrent reply B remains unsent and T1 stays pending.
+    expect(isPending(t1)).toBe(true)
+    expect(t1.sentAt).toBeNull()
+    expect(t1.sentTo).toBeNull()
+    expect(t1.comments.map((c) => [c.n, c.body, c.sentAt])).toEqual([
+      [0, 'Make it orange', 8],
+      [1, 'Reply B', null],
+    ])
+
+    // T2 had no concurrent user reply, so T2 is fully marked sent while the agent reply keeps sentAt: null.
+    expect(isPending(t2)).toBe(false)
+    expect(t2.sentAt).toBe(8)
+    expect(t2.sentTo).toBe('s2')
+    expect(t2.comments.map((c) => [c.n, c.author.session, c.sentAt])).toEqual([
+      [0, null, 8],
+      [1, 's1', null],
+    ])
+
+    // Sending B next marks B sent and settles T1 as sent.
+    db.markThreadsSent({
+      id: ID,
+      threadIds: [T1],
+      sessionId: 's2',
+      at: 10,
+      sentComments: [{ threadId: T1, comments: [{ n: 1, createdAt: 6 }] }],
+    })
+    const t1Final = db.artifactThreads({ id: ID, project: null }).find((t) => t.id === T1)!
+    expect(isPending(t1Final)).toBe(false)
+    expect(t1Final.sentAt).toBe(10)
+    expect(t1Final.sentTo).toBe('s2')
+    expect(t1Final.comments.map((c) => [c.n, c.sentAt])).toEqual([
+      [0, 8],
+      [1, 10],
+    ])
+    db.close()
+  })
+
+  it('guards scoped markSent against delete-and-reinsert at the same n and reopened concurrent replies', () => {
+    const db = withArtifact()
+    add(db, T1)
+    db.markThreadsSent({
+      id: ID,
+      threadIds: [T1],
+      sessionId: 's2',
+      at: 8,
+      sentComments: [{ threadId: T1, comments: [{ n: 0, createdAt: 5 }] }],
+    })
+    db.replyThread({ id: ID, project: null, threadId: T1, author: owner, body: 'Draft A', at: 10 })
+    // User deletes Draft A (n=1, createdAt=10) and writes Draft B, which reuses n=1 with createdAt=20.
+    db.deleteComment({ id: ID, project: null, threadId: T1, commentN: 1 })
+    db.replyThread({ id: ID, project: null, threadId: T1, author: owner, body: 'Draft B', at: 20 })
+
+    db.markThreadsSent({
+      id: ID,
+      threadIds: [T1],
+      sessionId: 's2',
+      at: 25,
+      sentComments: [{ threadId: T1, comments: [{ n: 1, createdAt: 10 }] }],
+    })
+    const afterReinsert = db.artifactThreads({ id: ID, project: null })[0]!
+    expect(isPending(afterReinsert)).toBe(true)
+    expect(afterReinsert.comments.find((c) => c.n === 1)?.sentAt).toBeNull()
+
+    // Mark Draft B sent, resolve, reopen, then add a concurrent reply while a resend (comments: []) is in flight.
+    db.markThreadsSent({
+      id: ID,
+      threadIds: [T1],
+      sessionId: 's2',
+      at: 26,
+      sentComments: [{ threadId: T1, comments: [{ n: 1, createdAt: 20 }] }],
+    })
+    db.resolveThread({ id: ID, project: '/p', threadId: T1, resolved: true, at: 27 })
+    db.resolveThread({ id: ID, project: null, threadId: T1, resolved: false, at: 28 })
+    db.replyThread({
+      id: ID,
+      project: null,
+      threadId: T1,
+      author: owner,
+      body: 'After reopen',
+      at: 29,
+    })
+    db.markThreadsSent({
+      id: ID,
+      threadIds: [T1],
+      sessionId: 's2',
+      at: 30,
+      sentComments: [{ threadId: T1, comments: [] }],
+    })
+    const afterReopenReply = db.artifactThreads({ id: ID, project: null })[0]!
+    expect(isPending(afterReopenReply)).toBe(true)
+    expect(afterReopenReply.comments.find((c) => c.n === 2)?.sentAt).toBeNull()
+
+    // Deleting the concurrent reply and marking empty comments on a reopened thread settles it.
+    db.deleteComment({ id: ID, project: null, threadId: T1, commentN: 2 })
+    db.resolveThread({ id: ID, project: '/p', threadId: T1, resolved: true, at: 31 })
+    db.resolveThread({ id: ID, project: null, threadId: T1, resolved: false, at: 32 })
+    db.markThreadsSent({
+      id: ID,
+      threadIds: [T1],
+      sessionId: 's2',
+      at: 33,
+      sentComments: [{ threadId: T1, comments: [] }],
+    })
+    const settledReopened = db.artifactThreads({ id: ID, project: null })[0]!
+    expect(isPending(settledReopened)).toBe(false)
+    expect(settledReopened.sentAt).toBe(33)
+    db.close()
+  })
+
   it("reaches no thread of another project's artifact, or one that does not exist", () => {
     const db = withArtifact()
     add(db)
@@ -3118,6 +3259,68 @@ describe("the thread database's token counts", () => {
     expect(runUsage('none')).toBeNull()
     expect(check.prepare('PRAGMA user_version').get()!.user_version).toBe(SCHEMA_VERSION)
     check.close()
+  })
+
+  it("gives a routine's latest runs for its strip, newest first, without their bulk", () => {
+    const db = open()
+    const run = (i: number, changes: Partial<RoutineRun> = {}): RoutineRun => ({
+      id: `run-${i}`,
+      routineId: 'r-1',
+      trigger: 'schedule',
+      scheduledFor: i * 1000,
+      count: 1,
+      status: 'succeeded',
+      reason: null,
+      sessionId: `s-${i}`,
+      startedAt: i * 1000,
+      endedAt: i * 1000 + 500,
+      workingMs: 500,
+      stopReason: null,
+      error: null,
+      output: `answer ${i}`,
+      usage: null,
+      changedFiles: [],
+      seen: true,
+      ...changes,
+    })
+    const total = RECENT_RUNS + 3
+    for (let i = 1; i < total; i++) db.routinePut({ routineId: 'r-1', run: run(i) })
+    db.routinePut({
+      routineId: 'r-1',
+      run: run(total, {
+        status: 'failed',
+        error: { message: 'boom', detail: 'a long stack' },
+        output: 'x'.repeat(RUN_DIGEST_OUTPUT_CHARS * 3),
+        changedFiles: ['src/a.ts'],
+        seen: false,
+      }),
+    })
+    db.routinePut({ routineId: 'r-2', run: run(99, { id: 'other', routineId: 'r-2' }) })
+
+    const { recent } = db.routineStats({ routineId: 'r-1' })
+    expect(recent.map((r) => r.id)).toEqual(
+      Array.from({ length: RECENT_RUNS }, (_, i) => `run-${total - i}`),
+    )
+    expect(recent[0]).toEqual({
+      id: `run-${total}`,
+      routineId: 'r-1',
+      trigger: 'schedule',
+      scheduledFor: total * 1000,
+      count: 1,
+      status: 'failed',
+      reason: null,
+      sessionId: `s-${total}`,
+      startedAt: total * 1000,
+      endedAt: total * 1000 + 500,
+      workingMs: 500,
+      stopReason: null,
+      error: { message: 'boom' },
+      output: 'x'.repeat(RUN_DIGEST_OUTPUT_CHARS),
+      seen: false,
+    })
+    expect(recent[1]!.output).toBe(`answer ${total - 1}`)
+    expect(db.routineStats({ routineId: 'r-3' }).recent).toEqual([])
+    db.close()
   })
 
   it('reads stored usages in batch, returning null for missing or usage-less threads', () => {
@@ -4708,5 +4911,345 @@ describe('entries_by_kind query plans', () => {
 
   it('fails loudly when the native SQLite handle lacks thread query kernel methods', () => {
     expect(() => assertNativeThreadSqliteHandle({})).toThrow(/threadMentions/i)
+  })
+})
+
+describe('messagesIn', () => {
+  it('returns searchable text for entries with >32 KB audio and video blob refs', () => {
+    const file = tempFile()
+    const db = open(file)
+    const audioBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 64, 0x31)
+    const audioBase64 = audioBytes.toString('base64')
+    const audioHash = createHash('sha256').update(audioBytes).digest('hex')
+    const videoBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 64, 0x42)
+    const videoBase64 = videoBytes.toString('base64')
+    const videoHash = createHash('sha256').update(videoBytes).digest('hex')
+
+    const entries: PositionedEntry[] = [
+      {
+        pos: 0,
+        entry: {
+          kind: 'user',
+          id: 'u-audio',
+          content: [
+            { type: 'text', text: 'USER_AUDIO_SEARCH_TOKEN please review voice note' },
+            {
+              type: 'ref',
+              ref: {
+                kind: 'audio',
+                mimeType: 'audio/wav',
+                data: audioBase64,
+                size: audioBytes.byteLength,
+                name: 'voice-memo.wav',
+              },
+            },
+          ],
+        },
+      },
+      {
+        pos: 1,
+        entry: {
+          kind: 'user',
+          id: 'u-video',
+          content: [
+            { type: 'text', text: 'USER_VIDEO_SEARCH_TOKEN check screen clip' },
+            {
+              type: 'ref',
+              ref: {
+                kind: 'video',
+                mimeType: 'video/mp4',
+                data: videoBase64,
+                size: videoBytes.byteLength,
+                name: null,
+              },
+            },
+          ],
+        },
+      },
+      {
+        pos: 2,
+        entry: {
+          kind: 'agent',
+          id: 'a-media',
+          markdown: 'AGENT_MEDIA_SEARCH_TOKEN attached recording',
+          attachments: [
+            {
+              kind: 'audio',
+              mimeType: 'audio/mpeg',
+              data: audioBase64,
+              size: audioBytes.byteLength,
+              name: 'reply-audio.mp3',
+            },
+            {
+              kind: 'video',
+              mimeType: 'video/mp4',
+              data: videoBase64,
+              size: videoBytes.byteLength,
+              name: 'reply-video.mp4',
+            },
+          ],
+          streaming: false,
+        },
+      },
+      {
+        pos: 3,
+        entry: {
+          ...(tool('t-media') as Extract<ThreadEntry, { kind: 'tool' }>),
+          title: 'Capture media',
+          content: [
+            { type: 'markdown', markdown: 'TOOL_MEDIA_SEARCH_TOKEN captured files' },
+            {
+              type: 'ref',
+              ref: {
+                kind: 'audio',
+                mimeType: 'audio/ogg',
+                data: audioBase64,
+                size: audioBytes.byteLength,
+                name: 'capture-audio-clip.ogg',
+              },
+            },
+            {
+              type: 'ref',
+              ref: {
+                kind: 'video',
+                mimeType: 'video/webm',
+                data: videoBase64,
+                size: videoBytes.byteLength,
+                name: 'capture-video-clip.webm',
+              },
+            },
+          ],
+        },
+      },
+    ]
+
+    db.write('s-media-search', { head, entries })
+
+    // Verify stored SQLite rows actually hold `blob` refs without inline `data`.
+    const raw = new DatabaseSync(file)
+    const rawOf = (id: string): string =>
+      String(
+        raw
+          .prepare('SELECT json FROM entries WHERE session_id = ? AND entry_id = ?')
+          .get('s-media-search', id)!.json,
+      )
+    expect(rawOf('u-audio')).toContain(`"blob":"${audioHash}"`)
+    expect(rawOf('u-audio')).not.toContain('"data"')
+    expect(rawOf('u-video')).toContain(`"blob":"${videoHash}"`)
+    expect(rawOf('u-video')).not.toContain('"data"')
+    expect(rawOf('a-media')).toContain(`"blob":"${audioHash}"`)
+    expect(rawOf('a-media')).toContain(`"blob":"${videoHash}"`)
+    expect(rawOf('a-media')).not.toContain('"data"')
+    expect(rawOf('t-media')).toContain(`"blob":"${audioHash}"`)
+    expect(rawOf('t-media')).toContain(`"blob":"${videoHash}"`)
+    expect(rawOf('t-media')).not.toContain('"data"')
+
+    // Insert malformed stored audio/video refs (missing both data and blob, or empty blob)
+    // and ensure messagesIn() still rejects them while returning valid blob-ref entries.
+    const insertRaw = raw.prepare(
+      'INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    insertRaw.run(
+      's-media-search',
+      4,
+      4,
+      'u-bad-missing',
+      'user',
+      JSON.stringify({
+        kind: 'user',
+        id: 'u-bad-missing',
+        content: [
+          { type: 'text', text: 'SHOULD_BE_REJECTED_MISSING' },
+          {
+            type: 'ref',
+            ref: { kind: 'audio', mimeType: 'audio/wav', size: 100, name: 'bad.wav' },
+          },
+        ],
+      }),
+    )
+    insertRaw.run(
+      's-media-search',
+      5,
+      5,
+      'u-bad-empty-blob',
+      'user',
+      JSON.stringify({
+        kind: 'user',
+        id: 'u-bad-empty-blob',
+        content: [
+          { type: 'text', text: 'SHOULD_BE_REJECTED_EMPTY' },
+          {
+            type: 'ref',
+            ref: { kind: 'video', mimeType: 'video/mp4', blob: '', size: 100, name: 'bad.mp4' },
+          },
+        ],
+      }),
+    )
+    raw.close()
+
+    const indexed = db.messagesIn('s-media-search', 0, 10)
+    expect(indexed.map((m) => ({ pos: m.pos, entryId: m.entryId, role: m.role }))).toEqual([
+      { pos: 0, entryId: 'u-audio', role: 'user' },
+      { pos: 1, entryId: 'u-video', role: 'user' },
+      { pos: 2, entryId: 'a-media', role: 'agent' },
+      { pos: 3, entryId: 't-media', role: 'agent' },
+    ])
+    expect(indexed[0]?.text).toBe('USER_AUDIO_SEARCH_TOKEN please review voice note')
+    expect(indexed[1]?.text).toBe('USER_VIDEO_SEARCH_TOKEN check screen clip')
+    expect(indexed[2]?.text).toBe('AGENT_MEDIA_SEARCH_TOKEN attached recording')
+    expect(indexed[3]?.global).toBe(false)
+    expect(indexed[3]?.text).toContain('TOOL_MEDIA_SEARCH_TOKEN captured files')
+    expect(indexed[3]?.text).toContain('capture-audio-clip.ogg')
+    expect(indexed[3]?.text).toContain('capture-video-clip.webm')
+
+    db.close()
+  })
+
+  it('repairs null, missing, or empty entry IDs in entries and set_aside without violating NOT NULL (#8539)', () => {
+    const file = tempFile()
+    const warnings: string[] = []
+    const db = ThreadDb.open(file, (level, message) => {
+      if (level === 'warn') warnings.push(message)
+    })
+
+    const nullAgent = {
+      kind: 'agent' as const,
+      id: null as unknown as string,
+      markdown: 'FIRST_NULL_ID_REPLY',
+      attachments: [],
+      streaming: false,
+    }
+    const emptyAgent = {
+      kind: 'agent' as const,
+      id: '',
+      markdown: 'EMPTY_ID_REPLY',
+      attachments: [],
+      streaming: false,
+    }
+    const nullAside = {
+      kind: 'agent' as const,
+      id: null as unknown as string,
+      markdown: 'SET_ASIDE_NULL_ID_REPLY',
+      attachments: [],
+      streaming: false,
+    }
+
+    // Existing row already holding `recovered:1` exercises collision avoidance.
+    const firstNormalized = db.writeNormalized('s-null-id', {
+      head,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: nullAgent },
+        { pos: 2, entry: { ...emptyAgent, id: 'recovered:1' } },
+        { pos: 3, entry: emptyAgent },
+      ],
+      setAside: [{ pos: 4, entry: nullAside }],
+    })
+    expect(firstNormalized).not.toBeNull()
+    expect(firstNormalized?.map((item) => item.entry.id)).toEqual([
+      'u0',
+      'recovered:1#2',
+      'recovered:1',
+      'recovered:3',
+    ])
+
+    // Subsequent update at the same pos with a still-null id reuses its persisted entry_id cleanly.
+    const secondNormalized = db.writeNormalized('s-null-id', {
+      head,
+      entries: [{ pos: 1, entry: { ...nullAgent, markdown: 'UPDATED_NULL_ID_REPLY' } }],
+    })
+    expect(secondNormalized?.map((item) => item.entry.id)).toEqual(['recovered:1#2'])
+
+    const loaded = db.load('s-null-id')
+    expect(loaded).not.toBeNull()
+    expect(loaded!.entries.map((item) => [item.pos, item.entry.id])).toEqual([
+      [0, 'u0'],
+      [1, 'recovered:1#2'],
+      [2, 'recovered:1'],
+      [3, 'recovered:3'],
+    ])
+    expect(loaded!.entries[1]!.entry).toMatchObject({
+      kind: 'agent',
+      id: 'recovered:1#2',
+      markdown: 'UPDATED_NULL_ID_REPLY',
+    })
+    expect(loaded!.setAside).toHaveLength(1)
+    expect(loaded!.setAside[0]!.entry).toMatchObject({
+      kind: 'agent',
+      id: 'recovered:aside:4',
+      markdown: 'SET_ASIDE_NULL_ID_REPLY',
+    })
+
+    const indexed = db.messagesIn('s-null-id', 0, 10)
+    expect(indexed.map((item) => item.entryId)).toContain('recovered:1#2')
+    expect(indexed.map((item) => item.entryId)).toContain('recovered:3')
+    expect(warnings.some((w) => w.includes('Entry at pos 1'))).toBe(true)
+    expect(warnings.some((w) => w.includes('Set-aside entry at pos 4'))).toBe(true)
+
+    db.close()
+  })
+
+  it('tracks sent attachment hashes on sentRefs() and remove(), and folds WAL cleanly', () => {
+    const file = tempFile()
+    const db = open(file)
+    const hUser = 'a'.repeat(64)
+    const hAside = 'b'.repeat(64)
+    const hTask = 'c'.repeat(64)
+
+    db.write('s-sent-1', {
+      head,
+      entries: [
+        {
+          pos: 0,
+          entry: {
+            kind: 'user',
+            id: 'u-sent',
+            content: [{ type: 'text', text: `See attachments/sent/${hUser.toUpperCase()}.png` }],
+          },
+        },
+      ],
+      setAside: [
+        {
+          pos: 1,
+          entry: {
+            kind: 'user',
+            id: 'u-aside-sent',
+            content: [{ type: 'text', text: `Old attachments%2Fsent%2F${hAside}.pdf` }],
+          },
+        },
+      ],
+    })
+    db.taskPut({
+      task: {
+        id: 'task-sent-1',
+        title: 'Inspect',
+        projectPath: '/p',
+        status: 'running',
+        createdAt: 1,
+        updatedAt: 1,
+        source: WORKFLOW_SOURCES[0],
+        steps: [
+          {
+            id: 'step-1',
+            title: 'Check',
+            prompt: `Read attachments\\sent\\${hTask}.txt`,
+            status: 'pending',
+            dependsOn: [],
+          },
+        ],
+      } as unknown as Parameters<ThreadDb['taskPut']>[0]['task'],
+    })
+
+    const page = db.sentRefs(null)
+    expect(page.after).toBeNull()
+    expect(page.sessionIds).toEqual(['s-sent-1'])
+    expect(new Set(page.hashes)).toEqual(new Set([hUser, hAside, hTask]))
+
+    const removedHashes = db.remove(['s-sent-1'])
+    expect(new Set(removedHashes)).toEqual(new Set([hUser, hAside]))
+    expect(db.remove([])).toEqual([])
+    expect(db.foldWal(0)).toBe(true)
+
+    db.close()
   })
 })

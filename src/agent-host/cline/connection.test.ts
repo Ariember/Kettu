@@ -677,6 +677,9 @@ describe('Cline conversions', () => {
     expect(sdkEntry('/d/cline/3.0.74/node_modules/cline/bin/cline')).toBe(
       '/d/cline/3.0.74/node_modules/@cline/sdk/dist/index.js',
     )
+    expect(sdkEntry('C:\\d\\cline\\3.0.74\\node_modules\\cline\\bin\\cline.js', 'win32')).toBe(
+      'C:\\d\\cline\\3.0.74\\node_modules\\@cline\\sdk\\dist\\index.js',
+    )
   })
 
   it('sends images as data URLs and linked files by path', () => {

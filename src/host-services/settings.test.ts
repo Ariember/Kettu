@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { defaultAgentPatch, startingAgent } from '@shared/agent-availability'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -14,7 +15,7 @@ import {
   appliesCustomProxyToBrowser,
   APP_ICONS,
   checkCustomProxyUrl,
-  CODE_SIZES,
+  CODE_SIZE_PRESETS,
   CONVERSATION_WIDTHS,
   DEFAULT_AGENT_PROXY,
   DEFAULT_BROWSER_PROXY,
@@ -27,19 +28,23 @@ import {
   INBOX_MIN_FREE_BYTES_MAX,
   resolveEffectiveAgentProxy,
   stepZoom,
+  TERMINAL_FONT_SIZE_PRESETS,
+  TEXT_SIZE_PRESETS,
   TOKEN_UNITS,
 } from '@shared/settings'
-import { asksAlways, CATALOG, coerce, lockedNow, mergePatches } from '@shared/settings-catalog'
+import { lockedNow } from '@shared/proxy-text'
+import { asksAlways, CATALOG, coerce, mergePatches } from '@shared/settings-catalog'
 import { readThemeMix } from '@shared/theme-mix'
 import enHostsLocale from '@shared/locales/en/hosts.json'
 import zhHostsLocale from '@shared/locales/zh-CN/hosts.json'
 import enSettingsLocale from '@shared/locales/en/settings.json'
 import zhSettingsLocale from '@shared/locales/zh-CN/settings.json'
-import { extractPortableSettings } from './sync/provider'
+import { extractPortableSettings, PORTABLE_SETTINGS_KEYS } from './sync/provider'
 import { setLocale } from './i18n'
 import { SettingsStore } from './settings'
 import {
   assertSafeScratchRootOnDisk,
+  assertSafeScratchSettingsOnDisk,
   changedSections,
   effectiveDirect,
   hostSettings,
@@ -168,6 +173,54 @@ describe('the onboarding and the cloud switch on load', () => {
   })
 })
 
+describe('the last used agent', () => {
+  it('starts new sessions while no default agent was ever set, and never replaces a chosen one', async () => {
+    await save({ version: 1, general: { defaultAgent: null } })
+    const unset = await SettingsStore.load(dir)
+    expect(startingAgent(unset.get().general)).toBeNull()
+    unset.agentUsed('codex~work')
+    expect(hostSettings(unset.get(), 'en').defaultAgent).toBe('codex~work')
+    await unset.flush()
+    expect((await SettingsStore.load(dir)).get().general.lastUsedAgent).toBe('codex~work')
+
+    await save({ version: 1, general: { defaultAgent: 'claude-code' } })
+    const chosen = await SettingsStore.load(dir)
+    const { general } = chosen.agentUsed('codex')
+    expect(general.defaultAgent).toBe('claude-code')
+    expect(startingAgent(general)).toBe('claude-code')
+    await chosen.flush()
+  })
+
+  it('asks each time once the user chose that, and takes nothing but an agent id', async () => {
+    const store = await SettingsStore.load(dir)
+    store.agentUsed('codex')
+    store.agentUsed({ id: 'claude-code' })
+    store.agentUsed('not an agent')
+    expect(store.get().general.lastUsedAgent).toBe('codex')
+    store.update({ general: defaultAgentPatch('ask', store.get().general) })
+    expect(startingAgent(store.get().general)).toBeNull()
+    store.update({ general: defaultAgentPatch('last', store.get().general) })
+    expect(startingAgent(store.get().general)).toBe('codex')
+    expect(() => validateSettingsPatch({ general: { defaultAgentUnset: 'other' } })).toThrow()
+    await store.flush()
+  })
+
+  it('is kept by each computer for itself, and an older one goes on asking', () => {
+    const here = mergeSettings(DEFAULT_SETTINGS, { general: { lastUsedAgent: 'codex' } })
+    const there = mergeSettings(DEFAULT_SETTINGS, { general: { lastUsedAgent: 'pi' } })
+    const shown = withHostSettings(here, hostSettingsPart(there))
+    expect(startingAgent(shown.general)).toBe('pi')
+    expect(startingAgent(here.general)).toBe('codex')
+
+    const older = hostSettingsPart(there)
+    delete older.general.defaultAgentUnset
+    delete older.general.lastUsedAgent
+    const { general } = withHostSettings(here, older)
+    expect(startingAgent(general)).toBeNull()
+    expect(defaultAgentPatch('ask', general)).toEqual({ defaultAgent: null })
+  })
+})
+
 describe('adding the agents the first start found', () => {
   it('adds the default agents in the list order and records them once', async () => {
     const store = await SettingsStore.load(dir)
@@ -179,9 +232,12 @@ describe('adding the agents the first start found', () => {
     await store.flush()
   })
 
-  it('makes the first agent added the default when none is chosen', async () => {
+  it('starts with the first agent added until the user uses another, when none is chosen', async () => {
     const store = await SettingsStore.load(dir)
-    expect(store.firstStart(['codex', 'claude-code']).general.defaultAgent).toBe('claude-code')
+    const { general } = store.firstStart(['codex', 'claude-code'])
+    expect(general.defaultAgent).toBeNull()
+    expect(startingAgent(general)).toBe('claude-code')
+    expect(startingAgent(store.agentUsed('codex').general)).toBe('codex')
     await store.flush()
   })
 
@@ -208,7 +264,7 @@ describe('adding the agents the first start found', () => {
     expect(next.agents.deepseek).toEqual({ enabled: true })
     expect(next.agents.gemini).toEqual({ enabled: true })
     expect(next.agents.opencode).toEqual({ enabled: true })
-    expect(next.general.defaultAgent).toBe('opencode')
+    expect(startingAgent(next.general)).toBe('opencode')
     await store.flush()
   })
 
@@ -222,7 +278,7 @@ describe('adding the agents the first start found', () => {
     const store = await SettingsStore.load(dir)
     const next = store.firstStart(['antigravity', 'codex'])
     expect(next.agents.antigravity).toEqual({ enabled: true })
-    expect(next.general.defaultAgent).toBe('codex')
+    expect(startingAgent(next.general)).toBe('codex')
     await store.flush()
   })
 
@@ -774,6 +830,111 @@ describe('custom scratch session root setting (#4565)', () => {
     delete olderPart.general.scratchRoot
     expect(withHostSettings(next, olderPart).general.scratchRoot).toBeNull()
   })
+
+  it('defaults scratchSessionSubdirs to true, syncs as a host setting, and enforces registered-project exclusion in direct mode (#6564)', async () => {
+    expect(DEFAULT_SETTINGS.general.scratchSessionSubdirs).toBe(true)
+    expect((await SettingsStore.load(dir)).get().general.scratchSessionSubdirs).toBe(true)
+    const entry = CATALOG['advanced.scratch-session-subdirs']
+    expect(entry?.kind).toBe('switch')
+    expect(entry?.section).toBe('storage')
+    expect(entry?.part).toBe('host')
+    expect(entry?.access).toBe('ask')
+
+    const customDir = join(dir, 'ai-work')
+    const workRoot = join(dir, 'work')
+    const projectPrimary = join(workRoot, 'app')
+    const projectExtraRoot = join(dir, 'extra-root')
+    const projectExtra = join(projectExtraRoot, 'lib')
+    const insideProject = join(projectPrimary, 'sub')
+    await mkdir(customDir, { recursive: true })
+    await mkdir(insideProject, { recursive: true })
+    await mkdir(projectExtra, { recursive: true })
+
+    await mkdir(join(dir, 'state'), { recursive: true })
+    await writeFile(
+      join(dir, 'state', 'projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            path: projectPrimary,
+            name: 'app',
+            folders: [projectExtra],
+            addedAt: 1,
+            lastOpenedAt: 1,
+          },
+        ],
+      }),
+      'utf8',
+    )
+
+    // In isolated mode (scratchSessionSubdirs: true), setting scratchRoot to an ancestor is allowed.
+    const isoPatch = validateSettingsPatch({ general: { scratchRoot: workRoot } })
+    const isoNext = mergeSettings(DEFAULT_SETTINGS, isoPatch)
+    await expect(
+      assertSafeScratchSettingsOnDisk(isoNext, isoPatch, { userDataPath: dir }),
+    ).resolves.toBeUndefined()
+
+    // Turning off scratchSessionSubdirs on an ancestor of a registered project is rejected (en + zh-CN).
+    const disablePatch = validateSettingsPatch({ general: { scratchSessionSubdirs: false } })
+    const disableNext = mergeSettings(isoNext, disablePatch)
+    setLocale('en')
+    await expect(
+      assertSafeScratchSettingsOnDisk(disableNext, disablePatch, { userDataPath: dir }),
+    ).rejects.toThrow(/ancestor of a registered project/i)
+    setLocale('zh-CN')
+    await expect(
+      assertSafeScratchSettingsOnDisk(disableNext, disablePatch, { userDataPath: dir }),
+    ).rejects.toThrow(/祖先目录/)
+
+    // Registered project itself, subfolder inside it, and ancestor of additional project folder are rejected.
+    for (const badTarget of [projectPrimary, insideProject]) {
+      const p = validateSettingsPatch({
+        general: { scratchRoot: badTarget, scratchSessionSubdirs: false },
+      })
+      const n = mergeSettings(DEFAULT_SETTINGS, p)
+      setLocale('en')
+      await expect(assertSafeScratchSettingsOnDisk(n, p, { userDataPath: dir })).rejects.toThrow(
+        /registered project folder/i,
+      )
+      setLocale('zh-CN')
+      await expect(assertSafeScratchSettingsOnDisk(n, p, { userDataPath: dir })).rejects.toThrow(
+        /已注册项目目录/,
+      )
+    }
+
+    const extraAncestorPatch = validateSettingsPatch({
+      general: { scratchRoot: projectExtraRoot, scratchSessionSubdirs: false },
+    })
+    const extraAncestorNext = mergeSettings(DEFAULT_SETTINGS, extraAncestorPatch)
+    setLocale('en')
+    await expect(
+      assertSafeScratchSettingsOnDisk(extraAncestorNext, extraAncestorPatch, { userDataPath: dir }),
+    ).rejects.toThrow(/ancestor of a registered project/i)
+
+    // Disjoint custom directory succeeds in direct mode and propagates through host settings.
+    const directPatch = validateSettingsPatch({
+      general: { scratchRoot: customDir, scratchSessionSubdirs: false },
+    })
+    const directNext = mergeSettings(DEFAULT_SETTINGS, directPatch)
+    await expect(
+      assertSafeScratchSettingsOnDisk(directNext, directPatch, { userDataPath: dir }),
+    ).resolves.toBeUndefined()
+
+    expect(splitSettingsPatch({ general: { scratchSessionSubdirs: false } })).toEqual({
+      host: { general: { scratchSessionSubdirs: false } },
+      client: null,
+    })
+    expect(hostSettings(directNext, 'en').scratchSessionSubdirs).toBe(false)
+    const part = hostSettingsPart(directNext)
+    expect(part.general.scratchSessionSubdirs).toBe(false)
+    expect(withHostSettings(DEFAULT_SETTINGS, part).general.scratchSessionSubdirs).toBe(false)
+
+    // Older hosts omitting scratchSessionSubdirs fall back to true (isolated subdirs).
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.general.scratchSessionSubdirs
+    expect(withHostSettings(directNext, olderPart).general.scratchSessionSubdirs).toBe(true)
+  })
 })
 
 describe('workflow default step agent (#3466)', () => {
@@ -1020,6 +1181,7 @@ describe('when idle sessions let their agent go', () => {
       outOfView: 5,
       inView: 30,
       limit: null,
+      compact: false,
     })
     expect(hostSettings(store.get(), 'en').idleSessions).toEqual(store.get().idleSessions)
   })
@@ -1039,6 +1201,9 @@ describe('when idle sessions let their agent go', () => {
     for (const limit of [null, 1, 2, 3, 5]) {
       expect(() => validateSettingsPatch({ idleSessions: { limit } })).not.toThrow()
     }
+    for (const compact of [true, false]) {
+      expect(() => validateSettingsPatch({ idleSessions: { compact } })).not.toThrow()
+    }
     for (const bad of [
       { release: 'always' },
       { release: null },
@@ -1052,6 +1217,8 @@ describe('when idle sessions let their agent go', () => {
       { limit: 4 },
       { limit: 'none' },
       { limit: 1.5 },
+      { compact: 'on' },
+      { compact: null },
       { other: true },
     ]) {
       expect(() => validateSettingsPatch({ idleSessions: bad })).toThrow()
@@ -1067,6 +1234,7 @@ describe('when idle sessions let their agent go', () => {
       outOfView: 5,
       inView: 30,
       limit: 2,
+      compact: false,
     })
     expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
   })
@@ -1081,6 +1249,7 @@ describe('when idle sessions let their agent go', () => {
       outOfView: 60,
       inView: 30,
       limit: 3,
+      compact: false,
     })
     await save({ version: 1, idleSessions: 'never' })
     expect((await SettingsStore.load(dir)).get().idleSessions.release).toBe('auto')
@@ -1116,6 +1285,18 @@ describe("a plugin's items in a patch", () => {
     expect(validateSettingsPatch({ marketplace: { mcpEdit: { put: [server] } } })).toEqual({
       marketplace: { mcpEdit: { put: [server] } },
     })
+  })
+
+  it('keeps the name a skill shows, and refuses one that is empty, long or has line breaks', () => {
+    const shown = { ...skill, displayName: 'Review \u8bc4\u5ba1' }
+    expect(validateSettingsPatch({ marketplace: { skills: [shown] } })).toEqual({
+      marketplace: { skills: [shown] },
+    })
+    for (const displayName of ['', 'x'.repeat(241), 'a\nb', 1]) {
+      expect(() =>
+        validateSettingsPatch({ marketplace: { skills: [{ ...skill, displayName }] } }),
+      ).toThrow()
+    }
   })
 
   it('refuses an id that names no plugin, and an origin that is no plugin name', () => {
@@ -1256,6 +1437,43 @@ describe('removing what a plugin brought', () => {
     expect(
       mergeSettings(base, add, { plugins: true }).marketplace.skills.map((i) => i.id),
     ).toContain(added.id)
+  })
+})
+
+describe('the copy of a skill synced with its local folder', () => {
+  const copy = '0123456789abcdef'
+  const skill = {
+    id: 'local:01234567-89ab-4cde-8f01-23456789abcd',
+    name: 'alpha',
+    description: 'Alpha.',
+    source: 'local' as const,
+    origin: process.platform === 'win32' ? 'C:\\skills\\alpha' : '/skills/alpha',
+    version: null,
+    agents: 'all' as const,
+    on: true,
+  }
+  const put = (item: unknown) =>
+    validateSettingsPatch({ marketplace: { skillsEdit: { put: [item] } } })
+  const base = mergeSettings(DEFAULT_SETTINGS, put({ ...skill, copy }), { copies: true })
+
+  it('changes for the skill service alone, whatever a client sends', () => {
+    expect(base.marketplace.skills).toEqual([{ ...skill, copy }])
+    // One client does not know the field, and one read the entry before the last sync.
+    for (const sent of [skill, { ...skill, copy: 'f'.repeat(16) }]) {
+      const whole = validateSettingsPatch({ marketplace: { skills: [{ ...sent, on: false }] } })
+      for (const patch of [put({ ...sent, on: false }), whole]) {
+        expect(mergeSettings(base, patch).marketplace.skills).toEqual([
+          { ...skill, on: false, copy },
+        ])
+      }
+    }
+    expect(mergeSettings(base, put(skill), { copies: true }).marketplace.skills).toEqual([skill])
+  })
+
+  it('names a folder of the host, so nothing else passes', () => {
+    for (const bad of ['../../x', 'ABCDEF0123456789', '', 1]) {
+      expect(() => put({ ...skill, copy: bad })).toThrow(/copy/)
+    }
   })
 })
 
@@ -1635,6 +1853,54 @@ describe('the pages the sidebar lists', () => {
     expect(appearance.sidebarHidden).toEqual(['usage'])
   })
 
+  it('keeps the pages plugins add where the user put them, on load and in a change', async () => {
+    const page = 'p0123456789ab/board'
+    const order = ['usage', page, 'marketplace', 'overview', 'routines', 'artifacts']
+    await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: [page] } })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    const all = ['usage', 'remoteDesktop', ...order.slice(1)]
+    expect(appearance.sidebarOrder).toEqual(all)
+    expect(appearance.sidebarHidden).toEqual([page])
+    const change = { appearance: { sidebarOrder: all, sidebarHidden: [page] } }
+    expect(validateSettingsPatch(change)).toEqual(change)
+  })
+
+  it('keeps which entries of plugins the user turned on, and none of a file without them', async () => {
+    const old = { version: 1, appearance: { sidebarHidden: ['usage'] } }
+    await save(old)
+    expect((await SettingsStore.load(dir)).get().appearance.pluginSlots).toEqual({})
+    const pluginSlots = { 'p0123456789ab/line': false, 'p0123456789ab/tile': true }
+    await save({
+      ...old,
+      appearance: { pluginSlots: { ...pluginSlots, tile: true, 'p0123456789ab/a': 'yes' } },
+    })
+    expect((await SettingsStore.load(dir)).get().appearance.pluginSlots).toEqual(pluginSlots)
+    const change = { appearance: { pluginSlots } }
+    expect(validateSettingsPatch(change)).toEqual(change)
+    for (const bad of [[], null, { line: true }, { 'p0123456789ab/line': 1 }]) {
+      expect(() => validateSettingsPatch({ appearance: { pluginSlots: bad } })).toThrow()
+    }
+  })
+
+  it('keeps a plugin’s button and tile where the user put them, also while it is gone', async () => {
+    const own = 'p0123456789ab/open'
+    const toolbarLeft = ['pin', own]
+    const trayWidgets = [{ kind: own, size: '4x1' }]
+    const toolbarRight = (await SettingsStore.load(dir)).get().appearance.toolbarRight
+    await save({ version: 1, appearance: { toolbarLeft, toolbarRight, trayWidgets } })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance).toMatchObject({ toolbarLeft, toolbarRight, trayWidgets })
+    const change = { appearance: { toolbarLeft, toolbarRight, trayWidgets } }
+    expect(validateSettingsPatch(change)).toEqual(change)
+    for (const bad of [
+      [...toolbarLeft, own],
+      ['pin', 'p0123456789ab/'],
+    ]) {
+      const patch = { appearance: { toolbarLeft: bad, toolbarRight } }
+      expect(() => validateSettingsPatch(patch)).toThrow()
+    }
+  })
+
   it('drops unknown and repeated pages and puts a missing one at its default place', async () => {
     await save({
       version: 1,
@@ -1974,27 +2240,131 @@ describe('the relay a host uses', () => {
     ).toBe(false)
   })
 
-  it('drops retired web access options on load and rejects writes to them', async () => {
-    const direct = { enabled: true, port: 47821, addresses: [] }
+  it('defaults remote.direct.web to false, validates patches, never force-enables it during migration, and preserves remote.webRemoteAdmin', async () => {
+    expect(DEFAULT_SETTINGS.remote.direct.web).toBe(false)
+
+    // Patch validation accepts booleans and rejects non-booleans.
+    const enabled = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ remote: { direct: { web: true } } }),
+    )
+    expect(enabled.remote.direct.web).toBe(true)
+    const disabled = mergeSettings(
+      enabled,
+      validateSettingsPatch({ remote: { direct: { web: false } } }),
+    )
+    expect(disabled.remote.direct.web).toBe(false)
+    expect(() => validateSettingsPatch({ remote: { direct: { web: 'yes' } } })).toThrow()
+
+    // Paired devices still cannot write remote.direct.web or remote.direct.listen (host-local trusted access boundary).
+    expect(readOnlyHostKeys({ remote: { direct: { web: true } } })).toEqual(['remote.direct'])
+    expect(readOnlyHostKeys({ remote: { direct: { listen: [{ interface: 'en0' }] } } })).toEqual([
+      'remote.direct',
+    ])
+
+    // Existing config missing `web` (even before remoteDirectVersion migration) keeps `web: false`,
+    // while `remote.webRemoteAdmin` persists as a host-local boolean setting.
     await save({
       version: 1,
-      remote: { enabled: true, direct: { ...direct, web: true }, webRemoteAdmin: true },
+      remote: {
+        enabled: true,
+        direct: { enabled: false, port: 47821, addresses: [] },
+        webRemoteAdmin: true,
+      },
     })
-    const { remote } = (await SettingsStore.load(dir)).get()
-    expect(remote.direct).toEqual(direct)
-    expect(remote).not.toHaveProperty('webRemoteAdmin')
-    expect(() => validateSettingsPatch({ remote: { direct: { web: true } } })).toThrow(
-      'Unknown setting "remote.direct.web"',
+    const migrated = (await SettingsStore.load(dir)).get()
+    expect(migrated.remote.direct).toEqual({
+      enabled: true,
+      web: false,
+      port: 47821,
+      addresses: [],
+      listen: null,
+    })
+    expect(migrated.remote.webRemoteAdmin).toBe(true)
+    expect(validateSettingsPatch({ remote: { webRemoteAdmin: true } })).toEqual({
+      remote: { webRemoteAdmin: true },
+    })
+    expect(() => validateSettingsPatch({ remote: { webRemoteAdmin: 'yes' } })).toThrow()
+
+    // Explicit `remote.direct.web: true` in settings.json persists across load.
+    await save({
+      version: 1,
+      remote: {
+        enabled: true,
+        direct: { enabled: true, web: true, port: 47821, addresses: [], listen: null },
+      },
+    })
+    expect((await SettingsStore.load(dir)).get().remote.direct.web).toBe(true)
+
+    // Holding direct connections on with no relay never turns `web` on.
+    const noRelay = structuredClone(DEFAULT_SETTINGS)
+    noRelay.remote.enabled = true
+    noRelay.remote.relay = false
+    noRelay.remote.direct.enabled = false
+    noRelay.remote.direct.web = false
+    expect(effectiveDirect(noRelay, false)).toMatchObject({ enabled: true, web: false })
+
+    // Host settings sync carries remote.webRemoteAdmin faithfully as a read-only projection.
+    const projected = hostSettingsPart(DEFAULT_SETTINGS)
+    projected.remote.webRemoteAdmin = true
+    const synced = withHostSettings(DEFAULT_SETTINGS, projected).remote
+    expect(synced.webRemoteAdmin).toBe(true)
+
+    // Host settings sync preserves remote.direct.web and remote.direct.listen across versions.
+    const withDirectWebAndListen = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({
+        remote: {
+          direct: {
+            enabled: true,
+            web: true,
+            port: 47821,
+            addresses: [{ host: '10.0.0.2', port: 47821 }],
+            listen: [
+              { interface: 'en0' },
+              { interface: 'wg0', family: 'ipv4' },
+              { address: '10.0.0.2' },
+            ],
+          },
+        },
+      }),
     )
-    expect(() => validateSettingsPatch({ remote: { webRemoteAdmin: true } })).toThrow(
-      'Unknown setting "remote.webRemoteAdmin"',
+    const syncedDirect = withHostSettings(
+      DEFAULT_SETTINGS,
+      hostSettingsPart(withDirectWebAndListen),
+    ).remote.direct
+    expect(syncedDirect).toEqual({
+      enabled: true,
+      web: true,
+      port: 47821,
+      addresses: [{ host: '10.0.0.2', port: 47821 }],
+      listen: [{ interface: 'en0' }, { interface: 'wg0', family: 'ipv4' }, { address: '10.0.0.2' }],
+    })
+
+    // Listen null (all) and [] (none) are both preserved distinctly.
+    const listenNone = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ remote: { direct: { listen: [] } } }),
     )
-    const legacy = hostSettingsPart(DEFAULT_SETTINGS)
-    Object.assign(legacy.remote.direct, { web: true })
-    Object.assign(legacy.remote, { webRemoteAdmin: true })
-    const synced = withHostSettings(DEFAULT_SETTINGS, legacy).remote
-    expect(synced.direct).toEqual(DEFAULT_SETTINGS.remote.direct)
-    expect(synced).not.toHaveProperty('webRemoteAdmin')
+    expect(
+      withHostSettings(DEFAULT_SETTINGS, hostSettingsPart(listenNone)).remote.direct.listen,
+    ).toEqual([])
+    expect(
+      withHostSettings(DEFAULT_SETTINGS, hostSettingsPart(DEFAULT_SETTINGS)).remote.direct.listen,
+    ).toBeNull()
+
+    // Older hosts omitting direct.web and direct.listen default web to false and leave listen absent;
+    // malformed listen payloads fail closed to [].
+    const olderDirect = hostSettingsPart(DEFAULT_SETTINGS)
+    Reflect.deleteProperty(olderDirect.remote.direct, 'web')
+    delete olderDirect.remote.direct.listen
+    const syncedOlder = withHostSettings(DEFAULT_SETTINGS, olderDirect).remote.direct
+    expect(syncedOlder.web).toBe(false)
+    expect('listen' in syncedOlder).toBe(false)
+
+    const corruptListen = hostSettingsPart(DEFAULT_SETTINGS)
+    Object.assign(corruptListen.remote.direct, { listen: 'all' })
+    expect(withHostSettings(DEFAULT_SETTINGS, corruptListen).remote.direct.listen).toEqual([])
   })
 
   it('sends both independent booleans plus a legacy fallback field to older clients', () => {
@@ -2366,34 +2736,34 @@ describe('what this computer is called', () => {
   })
 })
 
-describe('multi-computer sidebar pin placement', () => {
+describe('sidebar arrangement with several computers', () => {
   it('defaults to byHost and keeps a stored choice on load', async () => {
-    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('byHost')
-    await save({ version: 1, appearance: { sidebarPins: 'global' } })
-    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('global')
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarArrangement).toBe('byHost')
+    await save({ version: 1, appearance: { sidebarArrangement: 'flat' } })
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarArrangement).toBe('flat')
     for (const bad of ['top', true, null, {}]) {
-      await save({ version: 1, appearance: { sidebarPins: bad } })
-      expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('byHost')
+      await save({ version: 1, appearance: { sidebarArrangement: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.sidebarArrangement).toBe('byHost')
     }
   })
 
   it('validates, merges, persists and keeps the setting on the client', async () => {
-    const patch = validateSettingsPatch({ appearance: { sidebarPins: 'global' } })
-    expect(patch).toEqual({ appearance: { sidebarPins: 'global' } })
+    const patch = validateSettingsPatch({ appearance: { sidebarArrangement: 'flat' } })
+    expect(patch).toEqual({ appearance: { sidebarArrangement: 'flat' } })
     const next = mergeSettings(DEFAULT_SETTINGS, patch)
-    expect(next.appearance.sidebarPins).toBe('global')
+    expect(next.appearance.sidebarArrangement).toBe('flat')
     expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
-    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.sidebarPins).toBe(
-      'global',
-    )
+    expect(
+      withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.sidebarArrangement,
+    ).toBe('flat')
 
     const store = await SettingsStore.load(dir)
     store.update(patch)
     await store.flush()
-    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('global')
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarArrangement).toBe('flat')
 
     for (const bad of ['top', 1, null, []]) {
-      expect(() => validateSettingsPatch({ appearance: { sidebarPins: bad } })).toThrow()
+      expect(() => validateSettingsPatch({ appearance: { sidebarArrangement: bad } })).toThrow()
     }
   })
 })
@@ -2592,7 +2962,7 @@ describe('prompt cache expiry notice setting', () => {
     ).toBe(false)
 
     const entry = CATALOG['conversation.prompt-cache-expiry-notice']
-    expect(entry.section).toBe('conversation')
+    expect(entry.section).toBe('notifications')
     expect(entry.part).toBe('desktop')
     expect(entry.kind).toBe('switch')
     expect(entry.get?.(DEFAULT_SETTINGS, null)).toBe(true)
@@ -2687,42 +3057,130 @@ describe('conversation width preset', () => {
   })
 })
 
-describe('code font size setting', () => {
-  it('defaults to default for fresh and legacy files, accepts valid presets, and sanitizes invalid values', async () => {
-    expect((await SettingsStore.load(dir)).get().appearance.codeSize).toBe('default')
-    await save({ version: 1, appearance: { textSize: 'large' } })
-    const legacy = (await SettingsStore.load(dir)).get()
-    expect(legacy.appearance.textSize).toBe('large')
-    expect(legacy.appearance.codeSize).toBe('default')
-
-    for (const preset of CODE_SIZES) {
-      await save({ version: 1, appearance: { codeSize: preset } })
-      expect((await SettingsStore.load(dir)).get().appearance.codeSize).toBe(preset)
+describe('size settings and legacy migrations (#8601)', () => {
+  it('keeps the interface text size on this computer, 13 px unless 12 to 16 is chosen', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.uiSize).toBe(13)
+    for (const bad of ['13', 11, 17, 13.5, null, {}]) {
+      await save({ version: 1, appearance: { uiSize: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.uiSize).toBe(13)
+      expect(() => validateSettingsPatch({ appearance: { uiSize: bad } })).toThrow()
     }
-    for (const bad of ['medium', 'xlarge', '', 13, null, {}]) {
-      await save({ version: 1, appearance: { codeSize: bad } })
-      expect((await SettingsStore.load(dir)).get().appearance.codeSize).toBe('default')
+    for (const size of [12, 16]) {
+      const patch = validateSettingsPatch({ appearance: { uiSize: size } })
+      expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+      const store = await SettingsStore.load(dir)
+      store.update(patch)
+      await store.flush()
+      const reloaded = (await SettingsStore.load(dir)).get().appearance
+      expect(reloaded.uiSize).toBe(size)
+      expect(reloaded.zoom).toBe(1)
     }
   })
 
-  it('validates, merges, persists and keeps the code size preset on the client', async () => {
-    const patch = validateSettingsPatch({ appearance: { codeSize: 'large' } })
-    expect(patch).toEqual({ appearance: { codeSize: 'large' } })
+  it('defaults textSize/codeSize/terminal.fontSize/zoom, migrates legacy values without quarantine, and sanitizes invalid values', async () => {
+    const fresh = (await SettingsStore.load(dir)).get()
+    expect(fresh.appearance.textSize).toBe(15)
+    expect(fresh.appearance.codeSize).toBe(12)
+    expect(fresh.terminal.fontSize).toBe(13)
+    expect(fresh.appearance.zoom).toBe(1)
+
+    // Text size migration: small -> 14, default -> 15, large -> 16 (and persists migrated number).
+    for (const [legacy, expected] of [
+      ['small', 14],
+      ['default', 15],
+      ['large', 16],
+    ] as const) {
+      await save({ version: 1, appearance: { textSize: legacy } })
+      const store = await SettingsStore.load(dir)
+      expect(store.get().appearance.textSize).toBe(expected)
+      expect(store.get().appearance.codeSize).toBe(12)
+      await store.flush()
+      const written = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))
+      expect(written.appearance.textSize).toBe(expected)
+    }
+
+    // Code size migration: -1 -> 11, 0 -> 12, +1 -> 13 and small/default/large -> 11/12/13.
+    for (const [legacy, expected] of [
+      [-1, 11],
+      [0, 12],
+      [1, 13],
+      ['small', 11],
+      ['default', 12],
+      ['large', 13],
+    ] as const) {
+      await save({ version: 1, appearance: { codeSize: legacy } })
+      const store = await SettingsStore.load(dir)
+      expect(store.get().appearance.codeSize).toBe(expected)
+      await store.flush()
+      const written = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))
+      expect(written.appearance.codeSize).toBe(expected)
+    }
+
+    // Numeric presets and full ranges accepted for textSize (12-22), codeSize (10-20), terminal (9-24).
+    for (const preset of TEXT_SIZE_PRESETS) {
+      await save({ version: 1, appearance: { textSize: preset } })
+      expect((await SettingsStore.load(dir)).get().appearance.textSize).toBe(preset)
+    }
+    for (const preset of CODE_SIZE_PRESETS) {
+      await save({ version: 1, appearance: { codeSize: preset } })
+      expect((await SettingsStore.load(dir)).get().appearance.codeSize).toBe(preset)
+    }
+    for (const preset of [9, 12, 13, 14, ...TERMINAL_FONT_SIZE_PRESETS]) {
+      await save({ version: 1, terminal: { fontSize: preset } })
+      expect((await SettingsStore.load(dir)).get().terminal.fontSize).toBe(preset)
+    }
+
+    for (const bad of ['medium', 'xlarge', '', 11, 23, 15.5, null, {}]) {
+      await save({ version: 1, appearance: { textSize: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.textSize).toBe(15)
+    }
+    for (const bad of ['medium', 'xlarge', '', 9, 21, 12.5, null, {}]) {
+      await save({ version: 1, appearance: { codeSize: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.codeSize).toBe(12)
+    }
+    for (const bad of ['13', 8, 25, 13.5, null, {}]) {
+      await save({ version: 1, terminal: { fontSize: bad } })
+      expect((await SettingsStore.load(dir)).get().terminal.fontSize).toBe(13)
+    }
+  })
+
+  it('validates, merges, persists and keeps numeric size settings on the client', async () => {
+    const patch = validateSettingsPatch({
+      appearance: { textSize: 17, codeSize: 14, zoom: 1.15 },
+      terminal: { fontSize: 16 },
+    })
+    expect(patch).toEqual({
+      appearance: { textSize: 17, codeSize: 14, zoom: 1.15 },
+      terminal: { fontSize: 16 },
+    })
     const next = mergeSettings(DEFAULT_SETTINGS, patch)
-    expect(next.appearance.codeSize).toBe('large')
-    expect(next.appearance.textSize).toBe('default')
+    expect(next.appearance.textSize).toBe(17)
+    expect(next.appearance.codeSize).toBe(14)
+    expect(next.appearance.zoom).toBe(1.15)
+    expect(next.terminal.fontSize).toBe(16)
     expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
-    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.codeSize).toBe(
-      'large',
-    )
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.codeSize).toBe(14)
 
     const store = await SettingsStore.load(dir)
     store.update(patch)
     await store.flush()
-    expect((await SettingsStore.load(dir)).get().appearance.codeSize).toBe('large')
+    const reloaded = (await SettingsStore.load(dir)).get()
+    expect(reloaded.appearance.textSize).toBe(17)
+    expect(reloaded.appearance.codeSize).toBe(14)
+    expect(reloaded.appearance.zoom).toBe(1.15)
+    expect(reloaded.terminal.fontSize).toBe(16)
 
-    for (const bad of ['medium', 'tiny', '', 14, null, []]) {
+    for (const bad of ['medium', 'tiny', '', 9, 21, -1, 0, 1, 12.5, null, []]) {
       expect(() => validateSettingsPatch({ appearance: { codeSize: bad } })).toThrow()
+    }
+    for (const bad of ['medium', '', 11, 23, 15.5, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { textSize: bad } })).toThrow()
+    }
+    for (const bad of [8, 25, 13.5, '13', null]) {
+      expect(() => validateSettingsPatch({ terminal: { fontSize: bad } })).toThrow()
+    }
+    for (const bad of [0.49, 2.01, 1.155, 99, '100%', null]) {
+      expect(() => validateSettingsPatch({ appearance: { zoom: bad } })).toThrow()
     }
   })
 })
@@ -2735,7 +3193,7 @@ describe('code block appearance defaults', () => {
 
     await save({ version: 1, appearance: { textSize: 'large' } })
     const legacy = (await SettingsStore.load(dir)).get()
-    expect(legacy.appearance.textSize).toBe('large')
+    expect(legacy.appearance.textSize).toBe(16)
     expect(legacy.appearance.codeBlockWrap).toBe(false)
     expect(legacy.appearance.codeBlockExpand).toBe(false)
 
@@ -3025,6 +3483,7 @@ describe('host remote read-only vs writable setting split', () => {
       name: 'Lab Mac',
       direct: {
         enabled: false,
+        web: false,
         port: 44444,
         addresses: [{ host: '10.0.0.2', port: 44444 }],
       },
@@ -3046,6 +3505,7 @@ describe('host remote read-only vs writable setting split', () => {
       ],
       relayOrder: ['official', 'community', 'own:default'],
       discoverable: false,
+      webRemoteAdmin: false,
       preventSleep: 'ac',
       allowUserForwards: true,
       allowLanForwards: false,
@@ -3062,6 +3522,7 @@ describe('host remote read-only vs writable setting split', () => {
       name: 'Lab Mac',
       direct: {
         enabled: false,
+        web: false,
         port: 44444,
         addresses: [{ host: '10.0.0.2', port: 44444 }],
       },
@@ -3081,6 +3542,7 @@ describe('host remote read-only vs writable setting split', () => {
       ],
       relayOrder: ['official', 'community', 'own:default'],
       discoverable: false,
+      webRemoteAdmin: false,
       preventSleep: 'ac',
       allowUserForwards: true,
       allowLanForwards: false,
@@ -3124,6 +3586,9 @@ describe('host remote read-only vs writable setting split', () => {
       readOnlyHostKeys({ remote: { ownRelay: { url: 'https://relay.example.com', pin: null } } }),
     ).toEqual(['remote.ownRelay'])
     expect(readOnlyHostKeys({ remote: { discoverable: false } })).toEqual(['remote.discoverable'])
+    expect(readOnlyHostKeys({ remote: { webRemoteAdmin: true } })).toEqual([
+      'remote.webRemoteAdmin',
+    ])
     expect(readOnlyHostKeys({ remote: { preventSleep: 'always' } })).toEqual([
       'remote.preventSleep',
     ])
@@ -4622,15 +5087,25 @@ describe('customizable keyboard shortcuts settings (#4388)', () => {
         overrides: {
           searchSessions: 'shift+cmd+k',
           toggleSidebar: 'Mod+B',
+          toggleSidePanel: 'Mod+Shift+B',
           toggleTerminal: 'F12',
         },
       },
     })
     const merged = mergeSettings(DEFAULT_SETTINGS, valid)
-    // 归一化格式并自动剔除与默认值相同的 toggleSidebar (Mod+B)。
+    // Normalizes formatting and drops redundant default overrides (Mod+B and Mod+Shift+B).
     expect(merged.shortcuts.overrides).toEqual({
       searchSessions: 'Mod+Shift+K',
       toggleTerminal: 'F12',
+    })
+    const customSidePanel = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({
+        shortcuts: { overrides: { toggleSidePanel: 'alt+cmd+b' } },
+      }),
+    )
+    expect(customSidePanel.shortcuts.overrides).toEqual({
+      toggleSidePanel: 'Mod+Alt+B',
     })
     expect(changedSections(DEFAULT_SETTINGS, merged).has('shortcuts')).toBe(true)
 
@@ -4790,6 +5265,120 @@ describe('global toggle window shortcut setting (#4242)', () => {
   })
 })
 
+describe('area capture shortcut setting', () => {
+  it('starts unset and in the foreground only, and keeps valid values across a restart', async () => {
+    expect(DEFAULT_SETTINGS.shortcuts).toMatchObject({ captureArea: '', captureAreaGlobal: false })
+    const store = await SettingsStore.load(dir)
+    store.update(
+      validateSettingsPatch({ shortcuts: { captureArea: 'cmd+alt+4', captureAreaGlobal: true } }),
+    )
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().shortcuts).toMatchObject({
+      captureArea: 'Mod+Alt+4',
+      captureAreaGlobal: true,
+    })
+  })
+
+  it('refuses a key alone, a system key and a switch that is no switch', () => {
+    for (const captureArea of ['K', 'F12', 'Mod+C']) {
+      expect(() => validateSettingsPatch({ shortcuts: { captureArea } })).toThrow()
+      const read = parseSettingsFile({ version: 1, shortcuts: { captureArea } })
+      expect(read.settings.shortcuts.captureArea).toBe('')
+      expect(read.problems).toHaveLength(1)
+    }
+    expect(() =>
+      validateSettingsPatch({ shortcuts: { captureAreaGlobal: 'yes' as never } }),
+    ).toThrow()
+  })
+})
+
+describe('remote.webRemoteAdmin settings and host-admin delegation (#4426)', () => {
+  it('defaults to false, validates patches, persists on disk, and falls back to false for older hosts', async () => {
+    expect(DEFAULT_SETTINGS.remote.webRemoteAdmin).toBe(false)
+    expect((await SettingsStore.load(dir)).get().remote.webRemoteAdmin).toBe(false)
+
+    const enabled = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ remote: { webRemoteAdmin: true } }),
+    )
+    expect(enabled.remote.webRemoteAdmin).toBe(true)
+
+    expect(() => validateSettingsPatch({ remote: { webRemoteAdmin: 'yes' as never } })).toThrow(
+      '"remote.webRemoteAdmin" must be a boolean',
+    )
+
+    await save({ version: 1, remote: { webRemoteAdmin: true } })
+    expect((await SettingsStore.load(dir)).get().remote.webRemoteAdmin).toBe(true)
+
+    await save({ version: 1, remote: { webRemoteAdmin: 'invalid' } })
+    expect((await SettingsStore.load(dir)).get().remote.webRemoteAdmin).toBe(false)
+
+    // Older hosts omit `remote.webRemoteAdmin`, which clients normalize to false.
+    const legacyPart = hostSettingsPart(enabled)
+    delete legacyPart.remote.webRemoteAdmin
+    expect(withHostSettings(enabled, legacyPart).remote.webRemoteAdmin).toBe(false)
+  })
+
+  it('delegates only relay, ownRelayEnabled, and discoverable when webRemoteAdmin option is true', () => {
+    const delegatedPatch = {
+      remote: { relay: false, ownRelayEnabled: true, discoverable: false },
+    }
+    expect(readOnlyHostKeys(delegatedPatch)).toEqual([
+      'remote.relay',
+      'remote.ownRelayEnabled',
+      'remote.discoverable',
+    ])
+    expect(readOnlyHostKeys(delegatedPatch, { webRemoteAdmin: true })).toEqual([])
+    expect(splitSettingsPatch(delegatedPatch, { webRemoteAdmin: true })).toEqual({
+      host: delegatedPatch,
+      client: null,
+    })
+
+    // Client-side relayPreference still splits to client while delegated relay goes to host.
+    expect(
+      splitSettingsPatch(
+        { remote: { relay: false, relayPreference: 'official:gz-1' } },
+        { webRemoteAdmin: true },
+      ),
+    ).toEqual({
+      host: { remote: { relay: false } },
+      client: { remote: { relayPreference: 'official:gz-1' } },
+    })
+
+    // Non-delegated host-security keys remain strictly read-only even with webRemoteAdmin enabled.
+    expect(
+      readOnlyHostKeys({ remote: { webRemoteAdmin: true } }, { webRemoteAdmin: true }),
+    ).toEqual(['remote.webRemoteAdmin'])
+    expect(readOnlyHostKeys({ remote: { enabled: false } }, { webRemoteAdmin: true })).toEqual([
+      'remote.enabled',
+    ])
+    expect(readOnlyHostKeys({ remote: { terminal: false } }, { webRemoteAdmin: true })).toEqual([
+      'remote.terminal',
+    ])
+    expect(
+      readOnlyHostKeys({ remote: { direct: { port: 42000 } } }, { webRemoteAdmin: true }),
+    ).toEqual(['remote.direct'])
+    expect(
+      readOnlyHostKeys(
+        { remote: { ownRelay: { url: 'https://relay.example.com', pin: null } } },
+        { webRemoteAdmin: true },
+      ),
+    ).toEqual(['remote.ownRelay'])
+    expect(
+      readOnlyHostKeys({ remote: { preventSleep: 'always' } }, { webRemoteAdmin: true }),
+    ).toEqual(['remote.preventSleep'])
+    expect(readOnlyHostKeys({ cloud: { enabled: false } }, { webRemoteAdmin: true })).toEqual([
+      'cloud',
+    ])
+    expect(
+      readOnlyHostKeys(
+        { remote: { relay: false, direct: { web: true } } },
+        { webRemoteAdmin: true },
+      ),
+    ).toEqual(['remote.direct'])
+  })
+})
+
 describe('appearance.zoom 默认缩放与重置行为', () => {
   it('默认界面缩放为 100%，且重置步进（step = 0）回到 100%', async () => {
     expect(DEFAULT_SETTINGS.appearance.zoom).toBe(1)
@@ -4799,9 +5388,15 @@ describe('appearance.zoom 默认缩放与重置行为', () => {
     expect(stepZoom(1.5, 0)).toBe(1)
   })
 
-  it('保留已有 settings.json 中保存的 110% 缩放，缺失或非法值时回退到 100%', async () => {
+  it('keeps a saved custom zoom within 50-200% and falls back to 100% when missing or invalid', async () => {
     await save({ version: 1, appearance: { zoom: 1.1 } })
     expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(1.1)
+
+    await save({ version: 1, appearance: { zoom: 1.75 } })
+    expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(1.75)
+
+    await save({ version: 1, appearance: { zoom: 0.65 } })
+    expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(0.65)
 
     await save({ version: 1, appearance: {} })
     expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(1)
@@ -4864,6 +5459,9 @@ describe('usage.indicators setting', () => {
     ])
     expect(validateSettingsPatch({ usage: { indicators: ['context', 'reset'] } })).toEqual({
       usage: { indicators: ['context', 'reset'] },
+    })
+    expect(validateSettingsPatch({ usage: { indicators: ['context', 'cacheHit'] } })).toEqual({
+      usage: { indicators: ['context', 'cacheHit'] },
     })
     expect(validateSettingsPatch({ usage: { indicators: [] } })).toEqual({
       usage: { indicators: [] },
@@ -5159,6 +5757,7 @@ describe('model menu count removed (#5311)', () => {
       code: 'theme',
       appIcon: true,
       trayIcon: false,
+      components: {},
     })
 
     // Updating themeMix replaces the whole map so clearing a part removes its key.
@@ -5307,8 +5906,11 @@ describe('Settings › Remote Access Remote Desktop shortcut catalog & locale pa
     expect(Object.keys(zhSettingsLocale.remote.remoteDesktop).sort()).toEqual(
       Object.keys(enSettingsLocale.remote.remoteDesktop).sort(),
     )
+    // zh-CN omits CLDR `_one` plural keys (Intl.PluralRules('zh-CN') only uses `'other'`).
     expect(Object.keys(zhSettingsLocale.remote.remoteDesktop.status).sort()).toEqual(
-      Object.keys(enSettingsLocale.remote.remoteDesktop.status).sort(),
+      Object.keys(enSettingsLocale.remote.remoteDesktop.status)
+        .filter((key) => !key.endsWith('_one'))
+        .sort(),
     )
     expect(enHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
     expect(zhHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
@@ -5457,6 +6059,38 @@ describe('notifications.botWork setting (#5503)', () => {
     }
   })
 
+  it('turns Usage on this computer on once for a file from before it defaulted to on', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-usage-logs-'))
+    const file = join(dir, 'settings.json')
+    const base = {
+      version: 1,
+      agentRegistrationVersion: 1,
+      remoteDirectVersion: 1,
+      startedSessionsLimitsVersion: 1,
+      initialSetup: { done: true },
+      onboarding: { done: true, step: 'welcome' },
+    }
+    try {
+      await writeFile(file, JSON.stringify({ ...base, usage: { fromComputer: false } }), 'utf8')
+      const migrated = await SettingsStore.load(dir)
+      expect(migrated.get().usage.fromComputer).toBe(true)
+      expect(migrated.get().usageLogsVersion).toBe(1)
+      await migrated.flush()
+      expect(JSON.parse(await readFile(file, 'utf8')).usageLogsVersion).toBe(1)
+
+      // Once marked, an owner's own choice to turn it off again stays.
+      await writeFile(
+        file,
+        JSON.stringify({ ...base, usageLogsVersion: 1, usage: { fromComputer: false } }),
+        'utf8',
+      )
+      expect((await SettingsStore.load(dir)).get().usage.fromComputer).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+    expect(DEFAULT_SETTINGS.usage.fromComputer).toBe(true)
+  })
+
   it('loads persisted settings referencing retired harn without quarantine, clears defaultAgent, and skips it on first start (#7461)', async () => {
     const retiredDir = await mkdtemp(join(tmpdir(), 'kettu-settings-retired-harn-'))
     try {
@@ -5484,7 +6118,7 @@ describe('notifications.botWork setting (#5503)', () => {
     const first = withFirstStart(DEFAULT_SETTINGS, ['harn', 'codex'])
     expect(first.agents.harn).toBeUndefined()
     expect(first.agents.codex).toEqual({ enabled: true })
-    expect(first.general.defaultAgent).toBe('codex')
+    expect(startingAgent(first.general)).toBe('codex')
   })
 
   it('scopes bots settings and autoArchiveFinishedBotWork to the remote host (#6429)', () => {
@@ -5514,39 +6148,60 @@ describe('notifications.botWork setting (#5503)', () => {
     )
   })
 
-  it('validates and forwards optional bots search exclusion and archived work retention settings', () => {
-    const patch = validateSettingsPatch({
-      bots: {
-        excludeArchivedWorkFromSearch: false,
-        archivedWorkRetentionDays: 30,
-      },
-    })
-    const updated = mergeSettings(DEFAULT_SETTINGS, patch)
-    expect(updated.bots.excludeArchivedWorkFromSearch).toBe(false)
-    expect(updated.bots.archivedWorkRetentionDays).toBe(30)
-    expect(hostSettings(updated, 'en').bots).toMatchObject({
-      excludeArchivedWorkFromSearch: false,
-      archivedWorkRetentionDays: 30,
-    })
-    expect(hostSettingsPart(updated).bots).toMatchObject({
-      excludeArchivedWorkFromSearch: false,
-      archivedWorkRetentionDays: 30,
-    })
+  it('takes only the offered days to archive inactive sessions, and keeps the answer here', () => {
+    const patch = {
+      general: { archiveInactiveDays: 30, archiveInactiveConfirmedDays: 30 },
+    } as const
+    expect(validateSettingsPatch(patch)).toEqual(patch)
+    for (const days of [0, 8, '7', true]) {
+      expect(() => validateSettingsPatch({ general: { archiveInactiveDays: days } })).toThrow()
+      expect(() =>
+        validateSettingsPatch({ general: { archiveInactiveConfirmedDays: days } }),
+      ).toThrow()
+    }
+    expect(DEFAULT_SETTINGS.general.archiveInactiveDays).toBeNull()
+    expect(DEFAULT_SETTINGS.general.archiveInactiveConfirmedDays).toBeNull()
 
-    // Null disables retention pruning cleanly.
-    const disabled = mergeSettings(
-      updated,
-      validateSettingsPatch({ bots: { archivedWorkRetentionDays: null } }),
+    const remote = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(withHostSettings(DEFAULT_SETTINGS, hostSettingsPart(remote)).general).toMatchObject(
+      patch.general,
     )
-    expect(disabled.bots.archivedWorkRetentionDays).toBeNull()
+    const older = hostSettingsPart(DEFAULT_SETTINGS)
+    delete older.general.archiveInactiveDays
+    delete older.general.archiveInactiveConfirmedDays
+    expect(withHostSettings(remote, older).general.archiveInactiveDays).toBeNull()
 
-    // Invalid retention values or non-boolean search exclusion flags are rejected.
-    expect(() => validateSettingsPatch({ bots: { archivedWorkRetentionDays: 0 } })).toThrow()
-    expect(() => validateSettingsPatch({ bots: { archivedWorkRetentionDays: 366 } })).toThrow()
-    expect(() => validateSettingsPatch({ bots: { archivedWorkRetentionDays: 14.5 } })).toThrow()
+    // The choice syncs; that its user saw what goes does not.
+    expect(PORTABLE_SETTINGS_KEYS).toContain('general.archiveInactiveDays')
+    expect(PORTABLE_SETTINGS_KEYS).not.toContain('general.archiveInactiveConfirmedDays')
+  })
+
+  it('validates and forwards the optional search exclusion of archived Bot work', () => {
+    const updated = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ bots: { excludeArchivedWorkFromSearch: false } }),
+    )
+    expect(hostSettings(updated, 'en').bots?.excludeArchivedWorkFromSearch).toBe(false)
+    expect(hostSettingsPart(updated).bots?.excludeArchivedWorkFromSearch).toBe(false)
     expect(() =>
       validateSettingsPatch({ bots: { excludeArchivedWorkFromSearch: 'yes' } }),
     ).toThrow()
+  })
+
+  it.each([3, 90, null])('passes on %s days of the removed Bot work cleanup unchanged', (days) => {
+    const { settings, problems } = parseSettingsFile({
+      ...DEFAULT_SETTINGS,
+      bots: { ...DEFAULT_SETTINGS.bots, maxConcurrent: 4, archivedWorkRetentionDays: days },
+    })
+    expect(problems).toEqual([])
+    const bots = { maxConcurrent: 4, archivedWorkRetentionDays: days }
+    expect(settings.bots).toMatchObject(bots)
+    expect(hostSettingsPart(settings).bots).toMatchObject(bots)
+    expect(extractPortableSettings(settings).bots).toMatchObject(bots)
+
+    const patch = validateSettingsPatch({ bots: { archivedWorkRetentionDays: days } })
+    expect(mergeSettings(DEFAULT_SETTINGS, patch).bots).toMatchObject(patch.bots!)
+    expect(DEFAULT_SETTINGS.bots).not.toHaveProperty('archivedWorkRetentionDays')
   })
 })
 
@@ -5791,5 +6446,276 @@ describe('appearance.sidebarStyle default, validation, persistence, and portabil
     await save({ version: 1, appearance: { sidebarStyle: 'bogus' } })
     const fallback = await SettingsStore.load(dir)
     expect(fallback.get().appearance.sidebarStyle).toBe('classic')
+  })
+})
+
+describe('user-defined agentOrder persistence, validation, remote host isolation, and catalog (#6455)', () => {
+  it('defaults to empty, persists custom per-host order including antigravity~ profiles, and prunes removed agents', async () => {
+    const fresh = await SettingsStore.load(dir)
+    expect(fresh.get().agentOrder).toEqual([])
+
+    const order = [
+      'antigravity~work',
+      'codex',
+      'antigravity',
+      'antigravity~personal',
+      'claude-code',
+    ] as const
+    const updated = fresh.update({ agentOrder: [...order] })
+    expect(updated.agentOrder).toEqual(order)
+    expect(changedSections(DEFAULT_SETTINGS, updated).has('agentOrder')).toBe(true)
+    expect(reachesHost(changedSections(DEFAULT_SETTINGS, updated))).toBe(true)
+    expect(hostSettings(updated, 'en').agentOrder).toEqual(order)
+    await fresh.flush()
+
+    const reloaded = await SettingsStore.load(dir)
+    expect(reloaded.get().agentOrder).toEqual(order)
+
+    // Removing an added profile strips it from agentOrder while preserving the rest.
+    const withAdded = withAddedAgent(reloaded.get(), {
+      id: 'antigravity~work',
+      name: 'Work',
+      configDir: join(dir, 'agy-work'),
+      created: true,
+    })
+    const afterRemove = withoutAgent(withAdded, 'antigravity~work')
+    expect(afterRemove.agentOrder).toEqual([
+      'codex',
+      'antigravity',
+      'antigravity~personal',
+      'claude-code',
+    ])
+
+    // agentOrder stays per-host and is not exported into cross-device portable sync settings.
+    const portable = extractPortableSettings(reloaded.get() as unknown as Record<string, unknown>)
+    expect('agentOrder' in portable).toBe(false)
+  })
+
+  it('validates agentOrder patches strictly and loads disk values leniently', async () => {
+    expect(
+      validateSettingsPatch({ agentOrder: ['antigravity~work', 'codex', 'claude-code'] }),
+    ).toEqual({ agentOrder: ['antigravity~work', 'codex', 'claude-code'] })
+    expect(validateSettingsPatch({ agentOrder: [] })).toEqual({ agentOrder: [] })
+
+    for (const bad of [['codex', 'codex'], ['unknown-harness'], ['pi~extra'], 'codex', null, 42]) {
+      expect(() => validateSettingsPatch({ agentOrder: bad })).toThrow()
+    }
+
+    await save({
+      version: 1,
+      agentOrder: ['antigravity~work', 'not-real', 'codex', 'codex', 123, 'claude-code'],
+    })
+    const lenient = await SettingsStore.load(dir)
+    expect(lenient.get().agentOrder).toEqual(['antigravity~work', 'codex', 'claude-code'])
+
+    await save({ version: 1, agentOrder: 'invalid' })
+    const fallback = await SettingsStore.load(dir)
+    expect(fallback.get().agentOrder).toEqual([])
+  })
+
+  it('routes agentOrder through hostSettingsPart, withHostSettings, and splitSettingsPatch per host', () => {
+    const localSettings = mergeSettings(DEFAULT_SETTINGS, {
+      agentOrder: ['claude-code', 'codex'],
+    })
+    const remoteSettings = mergeSettings(DEFAULT_SETTINGS, {
+      agentOrder: ['antigravity~remote', 'pi', 'codex'],
+    })
+    const remotePart = hostSettingsPart(remoteSettings)
+    expect(remotePart.agentOrder).toEqual(['antigravity~remote', 'pi', 'codex'])
+
+    const mergedRemote = withHostSettings(localSettings, remotePart)
+    expect(mergedRemote.agentOrder).toEqual(['antigravity~remote', 'pi', 'codex'])
+    expect(localSettings.agentOrder).toEqual(['claude-code', 'codex'])
+
+    // Older hosts omitting agentOrder fall back to empty default without leaking local order.
+    const legacyPart = { ...remotePart }
+    delete legacyPart.agentOrder
+    expect(withHostSettings(localSettings, legacyPart).agentOrder).toEqual([])
+
+    // Patching agentOrder targets the host, never client-only storage, and is writable remotely.
+    expect(readOnlyHostKeys({ agentOrder: ['pi', 'codex'] })).toEqual([])
+    expect(splitSettingsPatch({ agentOrder: ['pi', 'codex'] })).toEqual({
+      host: { agentOrder: ['pi', 'codex'] },
+      client: null,
+    })
+  })
+
+  it('registers agents.order in settings-catalog with matching en and zh-CN copy', () => {
+    const entry = CATALOG['agents.order']
+    expect(entry).toBeDefined()
+    expect(entry.section).toBe('agents')
+    expect(entry.part).toBe('host')
+    expect(entry.kind).toBe('list')
+    expect(entry.get?.(DEFAULT_SETTINGS, null)).toBe(0)
+    expect(
+      entry.get?.(mergeSettings(DEFAULT_SETTINGS, { agentOrder: ['codex', 'claude-code'] }), null),
+    ).toBe(2)
+
+    expect(zhSettingsLocale.agents.order.caption).toBe('拖动调整顺序，菜单中按此顺序显示')
+    expect(enSettingsLocale.agents.order.caption.length).toBeGreaterThan(0)
+    expect(enSettingsLocale.agents.order.name.length).toBeGreaterThan(0)
+    expect(zhSettingsLocale.agents.order.name.length).toBeGreaterThan(0)
+    expect(enSettingsLocale.agents.order.move).toContain('{{name}}')
+    expect(zhSettingsLocale.agents.order.move).toContain('{{name}}')
+  })
+})
+
+describe('saved multi-host workspaces (#5003)', () => {
+  it('persists hostWorkspaces in settings.json locally without reaching host or portable sync', async () => {
+    const fresh = await SettingsStore.load(dir)
+    expect(fresh.get().hostWorkspaces).toEqual([])
+
+    const workspaces = [
+      { id: 'company', name: 'Company', hostIds: ['this-computer', 'corp-srv'] },
+      { id: 'home', name: 'Home', hostIds: ['this-computer', 'home-nas'] },
+    ]
+    const merged = mergeSettings(DEFAULT_SETTINGS, { hostWorkspaces: workspaces })
+    expect(changedSections(DEFAULT_SETTINGS, merged)).toEqual(new Set(['hostWorkspaces']))
+    expect(reachesHost(changedSections(DEFAULT_SETTINGS, merged))).toBe(false)
+
+    const updated = fresh.update({ hostWorkspaces: workspaces })
+    expect(updated.hostWorkspaces).toEqual(workspaces)
+    await fresh.flush()
+
+    const reloaded = await SettingsStore.load(dir)
+    expect(reloaded.get().hostWorkspaces).toEqual(workspaces)
+
+    // Saved workspaces stay local to this client and are not exported for cross-device sync yet.
+    const portable = extractPortableSettings(reloaded.get() as unknown as Record<string, unknown>)
+    expect('hostWorkspaces' in portable).toBe(false)
+  })
+
+  it('validates hostWorkspaces patches strictly and loads disk values leniently', async () => {
+    expect(
+      validateSettingsPatch({
+        hostWorkspaces: [{ id: 'company', name: 'Company', hostIds: ['this-computer', 'corp-1'] }],
+      }),
+    ).toEqual({
+      hostWorkspaces: [{ id: 'company', name: 'Company', hostIds: ['this-computer', 'corp-1'] }],
+    })
+    expect(validateSettingsPatch({ hostWorkspaces: [] })).toEqual({ hostWorkspaces: [] })
+
+    for (const bad of [
+      'invalid',
+      [{ id: 'bad id!', name: 'Company', hostIds: [] }],
+      [
+        { id: 'dup', name: 'A', hostIds: [] },
+        { id: 'dup', name: 'B', hostIds: [] },
+      ],
+      [{ id: 'ok', name: '   ', hostIds: [] }],
+      [{ id: 'ok', name: 'Ok', hostIds: ['h1', 'h1'] }],
+      [{ id: 'ok', name: 'Ok', hostIds: [], extra: true }],
+    ]) {
+      expect(() => validateSettingsPatch({ hostWorkspaces: bad })).toThrow()
+    }
+
+    await save({
+      version: 1,
+      hostWorkspaces: [
+        { id: 'company', name: '  Company  ', hostIds: ['this-computer', 'corp-1', 'corp-1'] },
+        { id: 'company', name: 'Duplicate', hostIds: ['other'] },
+        { id: 'bad id!', name: 'Bad', hostIds: ['x'] },
+        { id: 'home', name: 'Home', hostIds: ['home-1'] },
+      ],
+    })
+    const lenient = await SettingsStore.load(dir)
+    expect(lenient.get().hostWorkspaces).toEqual([
+      { id: 'company', name: 'Company', hostIds: ['this-computer', 'corp-1'] },
+      { id: 'home', name: 'Home', hostIds: ['home-1'] },
+    ])
+
+    await save({ version: 1, hostWorkspaces: 'invalid' })
+    const fallback = await SettingsStore.load(dir)
+    expect(fallback.get().hostWorkspaces).toEqual([])
+  })
+
+  it('keeps hostWorkspaces strictly on the client across hostSettingsPart, withHostSettings, and splitSettingsPatch', () => {
+    const localWorkspaces = [
+      { id: 'company', name: 'Company', hostIds: ['this-computer', 'corp-1'] },
+    ]
+    const localSettings = mergeSettings(DEFAULT_SETTINGS, { hostWorkspaces: localWorkspaces })
+    const remoteSettings = mergeSettings(DEFAULT_SETTINGS, {
+      hostWorkspaces: [{ id: 'remote-ws', name: 'Remote', hostIds: ['r1'] }],
+    })
+    const remotePart = hostSettingsPart(remoteSettings)
+    expect('hostWorkspaces' in (remotePart as unknown as Record<string, unknown>)).toBe(false)
+
+    // Receiving a remote host's settings never overwrites this client's saved workspaces.
+    expect(withHostSettings(localSettings, remotePart).hostWorkspaces).toEqual(localWorkspaces)
+
+    expect(readOnlyHostKeys({ hostWorkspaces: localWorkspaces })).toEqual([])
+    expect(splitSettingsPatch({ hostWorkspaces: localWorkspaces })).toEqual({
+      host: null,
+      client: { hostWorkspaces: localWorkspaces },
+    })
+  })
+
+  it('registers hosts.workspaces in settings-catalog with matching en and zh-CN copy', () => {
+    const entry = CATALOG['hosts.workspaces']
+    expect(entry).toBeDefined()
+    expect(entry.section).toBe('hosts')
+    expect(entry.row).toBe('workspaces')
+    expect(entry.part).toBe('desktop')
+    expect(entry.kind).toBe('list')
+
+    expect(enSettingsLocale.hosts.workspaces.group).toBe('Workspaces')
+    expect(zhSettingsLocale.hosts.workspaces.group).toBe('工作区')
+  })
+})
+
+describe('where direct connections listen, on load', () => {
+  const picked = [{ interface: 'tailscale0' }]
+  const listenOf = async (): Promise<unknown> =>
+    (await SettingsStore.load(dir)).get().remote.direct.listen
+
+  /** Picks where to listen and saves it, as the owner does. */
+  const pick = async (): Promise<void> => {
+    await save({ version: 1, remote: { direct: { enabled: true, port: 4567 } } })
+    const store = await SettingsStore.load(dir)
+    store.update({ remote: { direct: { listen: picked } } })
+    await store.flush()
+  }
+
+  it('listens on every address for a file from before the pick', async () => {
+    await save({ version: 1, remote: { direct: { enabled: true, port: 4567 } } })
+    expect(await listenOf()).toBeNull()
+  })
+
+  it('keeps the pick when settings.json is damaged or gone', async () => {
+    await pick()
+    expect(await listenOf()).toEqual(picked)
+    for (const damaged of ['{ not json', '[]', { version: 1, remote: 'x' }]) {
+      await save(damaged)
+      const store = await SettingsStore.load(dir)
+      expect(store.get().remote.direct.listen).toEqual(picked)
+      await store.flush()
+    }
+    await rm(join(dir, 'settings.json'))
+    expect(await listenOf()).toEqual(picked)
+  })
+
+  it('listens nowhere when the pick or its copy is damaged too', async () => {
+    await pick()
+    await save({ version: 1, remote: { direct: { listen: 'all' } } })
+    await writeFile(join(dir, 'direct-listen.json'), '{ not json')
+    expect(await listenOf()).toEqual([])
+  })
+
+  it('goes back to every address once the owner says so, for the copy too', async () => {
+    await pick()
+    const store = await SettingsStore.load(dir)
+    store.update({ remote: { direct: { listen: null } } })
+    await store.flush()
+    await save('{ not json')
+    expect(await listenOf()).toBeNull()
+  })
+
+  it('takes no wildcard from a patch', () => {
+    const patch = (listen: unknown) => () =>
+      validateSettingsPatch({ remote: { direct: { listen } } })
+    expect(patch(picked)).not.toThrow()
+    expect(patch(null)).not.toThrow()
+    expect(patch([{ address: '0.0.0.0' }])).toThrow()
+    expect(patch('all')).toThrow()
   })
 })

@@ -178,6 +178,9 @@ export async function verifyInstalledWorkflows(LiveSettings, LiveClient) {
     current = structuredClone(entry)
     const [beforeOff] = await snapshot()
     await settings.mutate((s) => ({ ...s, cloud: { enabled: false } }))
+    const cloudChange = frames.shift()
+    assert.equal(cloudChange.token, 0)
+    assert.deepEqual(cloudChange.data, { event: 'desktopUpdate' })
     assert.equal((await update(beforeOff.key)).error, 'operation_restricted')
     assert.equal((await snapshot())[0].update, null)
     assert.deepEqual(calls, [

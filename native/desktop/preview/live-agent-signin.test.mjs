@@ -264,4 +264,110 @@ function googleFixture({ late = false, malicious = false } = {}) {
   )
 }
 
+// Regression: clearAgentCredentials postClearAction branches (authenticate, terminal, choose).
+{
+  const makeClearPort = (authMethods) => {
+    let expired = true
+    const status = () => ({
+      id: 'claude-code',
+      harnessId: 'claude-code',
+      name: 'Claude Code',
+      registered: true,
+      signIn: 'signed-in',
+      canClearCredentials: true,
+      credentialExpired: expired,
+      authMethods,
+    })
+    return {
+      async request(name) {
+        if (name === 'agents.list') return [status()]
+        if (name === 'agents.clearCredentials') {
+          expired = false
+          return
+        }
+        assert.fail(`unexpected clearCredentials host call: ${name}`)
+      },
+    }
+  }
+
+  const authRes = await signIn.clearAgentCredentials(
+    makeClearPort([{ type: 'agent', id: 'oauth', name: 'Sign in' }]),
+    'claude-code',
+  )
+  assert.equal(authRes.postClearAction.kind, 'authenticate')
+  assert.match(authRes.postClearAction.key, /^[0-9a-f]{64}$/)
+
+  const termRes = await signIn.clearAgentCredentials(
+    makeClearPort([{ type: 'terminal', id: 'cli', name: 'CLI', command: 'claude login' }]),
+    'claude-code',
+  )
+  assert.equal(termRes.postClearAction.kind, 'terminal')
+  assert.match(termRes.postClearAction.key, /^[0-9a-f]{64}$/)
+
+  const chooseRes = await signIn.clearAgentCredentials(
+    makeClearPort([
+      { type: 'agent', id: 'oauth', name: 'OAuth' },
+      { type: 'terminal', id: 'cli', name: 'CLI', command: 'claude login' },
+    ]),
+    'claude-code',
+  )
+  assert.deepEqual(chooseRes.postClearAction, { kind: 'choose', key: null })
+}
+
+// Regression: provider terminal login keys resolve through both resolveProviderTerminalSignIn
+// and unified resolveTerminalSignIn (for live-terminal.ts & agentCopySignIn).
+{
+  const provider = {
+    id: 'openai',
+    name: 'OpenAI',
+    methods: [{ type: 'oauth', label: 'OAuth' }],
+    accounts: [],
+    loginCommand: 'pi auth login openai',
+  }
+  const status = {
+    id: 'pi',
+    harnessId: 'pi',
+    name: 'Pi',
+    registered: true,
+    providers: [provider],
+    authMethods: [{ type: 'terminal', id: 'main', name: 'Main', command: 'pi login' }],
+  }
+  const port = {
+    async request(name) {
+      if (name === 'agents.list') return [status]
+      if (name === 'agentProviders.get') return { officialDisabled: true }
+      assert.fail(`unexpected provider terminal call: ${name}`)
+    },
+  }
+  const pKey = signIn.providerTerminalKey(status, provider)
+  assert.match(pKey, /^[0-9a-f]{64}$/)
+  assert.equal(
+    await signIn.resolveProviderTerminalSignIn(port, {
+      agentId: 'pi',
+      providerId: 'openai',
+      key: pKey,
+      confirmed: true,
+    }),
+    'pi auth login openai',
+  )
+  assert.equal(
+    await signIn.resolveTerminalSignIn(port, {
+      agentId: 'pi',
+      key: pKey,
+      confirmed: true,
+    }),
+    'pi auth login openai',
+  )
+  // Regular harness terminal login remains blocked when officialDisabled is true.
+  const mainKey = signIn.signInMethods(status)[0].key
+  await assert.rejects(
+    signIn.resolveTerminalSignIn(port, {
+      agentId: 'pi',
+      key: mainKey,
+      confirmed: true,
+    }),
+    { code: 'operation_restricted' },
+  )
+}
+
 console.log('Agent sign-in, isolation, cancellation, browser handoff and clipboard checks passed.')

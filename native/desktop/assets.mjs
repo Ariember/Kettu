@@ -12,6 +12,7 @@ import {
   synthesizeNotificationSoundWav,
 } from '../../src/shared/notification-sounds.ts'
 import { compileSettings } from './settings-assets.mjs'
+import { buildWebSurface } from './web-surface/build.mjs'
 import Folder01Icon from '@hugeicons/core-free-icons/Folder01Icon'
 
 const output = process.argv[2]
@@ -44,6 +45,9 @@ writeFileSync(join(output, 'shortcuts.rs'), '[\n' + shortcuts.join(',\n') + '\n]
 // Cargo's target can differ from the Node process running this build script.
 const target = process.env.CARGO_CFG_TARGET_OS
 const platform = target === 'macos' ? 'darwin' : target === 'windows' ? 'win32' : target
+if (!process.env.CARGO_FEATURE_BUNDLED_HOST && platform === process.platform) {
+  buildWebSurface(output, platform)
+}
 const reserved = builtinReservedShortcuts(platform ?? process.platform, true).map(
   ({ id, keys }) => '(' + JSON.stringify(id) + ', ' + JSON.stringify(keys) + ')',
 )
@@ -108,6 +112,8 @@ const sources = readdirSync('src', { recursive: true })
   .join('\n')
 await compileSettings(output, sources, platform ?? process.platform)
 const names = new Set(Array.from(sources.matchAll(/"([A-Z][A-Za-z0-9]+Icon)"/g), (m) => m[1]))
+// StatusNotifierItem.NewIcon is a D-Bus signal, not a Hugeicons glyph.
+names.delete('NewIcon')
 const entries = []
 function add(name, viewBox, body) {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' + viewBox + '">' + body + '</svg>'
@@ -185,6 +191,10 @@ function parseOklch(value) {
   const alpha = match[5] ? Number(match[5]) / (match[6] ? 100 : 1) : 1
   const a = C * Math.cos(H)
   const b = C * Math.sin(H)
+  return oklab(L, a, b, alpha)
+}
+
+function oklab(L, a, b, alpha) {
   const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
   const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
   const s = (L - 0.0894841775 * a - 1.291485548 * b) ** 3
@@ -201,6 +211,25 @@ function parseOklch(value) {
   ]
 }
 
+// File tiles cap lightness and terminal samples set it, keeping the source hue and chroma.
+function relativeLightness(base, target, cap) {
+  const [r, g, b] = base.slice(0, 3).map((channel) => {
+    const v = channel / 255
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+  })
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+  const lightness = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s
+  if (cap && lightness <= target) return base
+  return oklab(
+    target,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    base[3],
+  )
+}
+
 // Resolve the built-in palette's sRGB aliases and alpha mixes. Gradients, shadows and sizes
 // are not colors. Refuse a new color expression at build time when a view first uses it.
 function resolve(value, palette, depth = 0) {
@@ -213,6 +242,22 @@ function resolve(value, palette, depth = 0) {
   const alias = value.match(/^var\((--[\w-]+)\)$/)
   const next = (v) => resolve(v, palette, depth + 1)
   if (alias) return next(palette.get(alias[1]) ?? light.get(alias[1]))
+  const fixed = value.match(/^oklch\(from (var\(--[\w-]+\)) ([\d.]+) c h\)$/)
+  if (fixed) {
+    const base = next(fixed[1])
+    return base && relativeLightness(base, Number(fixed[2]), false)
+  }
+  const tile = value.match(/^oklch\(from (var\(--[\w-]+\)) min\(l, ([\d.]+)\) c h\)$/)
+  if (tile) {
+    const base = next(tile[1])
+    return base && relativeLightness(base, Number(tile[2]), true)
+  }
+  const relative = value.match(/^rgb\(from (var\(--[\w-]+\)) r g b \/ ([\d.]+)(%?)\)$/)
+  if (relative) {
+    const base = next(relative[1])
+    if (!base) return
+    return [...base.slice(0, 3), Number(relative[2]) / (relative[3] ? 100 : 1)]
+  }
   if (value.startsWith('light-dark(')) {
     const args = value.slice(11, -1)
     let level = 0
@@ -224,7 +269,10 @@ function resolve(value, palette, depth = 0) {
       }
     }
   }
-  const mix = value.match(/^color-mix\(in srgb, ([^,]+?)(?: ([\d.]+)%)?, (.+?)(?: ([\d.]+)%)?\)$/)
+  const mix = value
+    .replace(/^color-mix\(\s+/, 'color-mix(')
+    .replace(/\s+\)$/, ')')
+    .match(/^color-mix\(in srgb, ([^,]+?)(?: ([\d.]+)%)?, (.+?)(?: ([\d.]+)%)?\)$/)
   if (!mix) return
   const a = next(mix[1]),
     b = next(mix[3])

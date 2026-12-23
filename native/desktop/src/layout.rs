@@ -57,6 +57,7 @@ impl ColumnEdge {
 
 pub struct Layout {
     pub sidebar: f32,
+    pub(crate) activity_sidebar: bool,
     pub collapsed: bool,
     pub drawer: bool,
     pub(crate) drawer_was_open: bool,
@@ -80,6 +81,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             sidebar: SIDEBAR,
+            activity_sidebar: false,
             collapsed: false,
             drawer: false,
             drawer_was_open: false,
@@ -109,10 +111,21 @@ pub struct Frame {
     pub height: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PluginPaneTarget {
+    pub(crate) plugin_id: String,
+    pub(crate) view_id: String,
+    pub(crate) title: Option<String>,
+    pub(crate) icon: Option<String>,
+    pub(crate) params: std::collections::BTreeMap<String, String>,
+}
+
 pub struct Panel {
     pub current: Option<Pane>,
     last: Pane,
     pub tabs: Vec<Pane>,
+    pub(crate) plugin_panes: Vec<PluginPaneTarget>,
+    pub(crate) active_plugin_pane: Option<usize>,
     pub(crate) bottom_terminal_open: bool,
     pub(super) narrow_parked_bottom_terminal: bool,
     pub(crate) floating_board_open: bool,
@@ -128,6 +141,8 @@ impl Default for Panel {
             current: None,
             last: Pane::Surfaces,
             tabs: vec![],
+            plugin_panes: vec![],
+            active_plugin_pane: None,
             bottom_terminal_open: false,
             narrow_parked_bottom_terminal: false,
             floating_board_open: false,
@@ -150,9 +165,89 @@ impl Panel {
         self.current = pane;
     }
 
+    pub(crate) fn open_plugin_pane(&mut self, target: PluginPaneTarget) {
+        if let Some(idx) = self
+            .plugin_panes
+            .iter()
+            .position(|p| p.plugin_id == target.plugin_id && p.view_id == target.view_id)
+        {
+            self.plugin_panes[idx] = target;
+            self.active_plugin_pane = Some(idx);
+        } else {
+            self.plugin_panes.push(target);
+            self.active_plugin_pane = Some(self.plugin_panes.len() - 1);
+        }
+        self.select(Some(Pane::Plugin));
+    }
+
+    pub(crate) fn active_plugin_pane(&self) -> Option<&PluginPaneTarget> {
+        self.active_plugin_pane
+            .and_then(|idx| self.plugin_panes.get(idx))
+            .or_else(|| self.plugin_panes.last())
+    }
+
+    pub(crate) fn select_plugin_pane(&mut self, index: usize) -> bool {
+        if index >= self.plugin_panes.len() {
+            return false;
+        }
+        self.active_plugin_pane = Some(index);
+        self.select(Some(Pane::Plugin));
+        true
+    }
+
+    pub(crate) fn has_plugin_pane(&self, plugin_id: &str, view_id: &str) -> bool {
+        self.plugin_panes
+            .iter()
+            .any(|p| p.plugin_id == plugin_id && p.view_id == view_id)
+    }
+
+    pub(crate) fn close_plugin_pane(&mut self, index: usize, collapse_empty: bool) -> bool {
+        if index >= self.plugin_panes.len() {
+            return false;
+        }
+        self.plugin_panes.remove(index);
+        if self.plugin_panes.is_empty() {
+            self.active_plugin_pane = None;
+            self.close(Pane::Plugin, collapse_empty);
+        } else {
+            let next = match self.active_plugin_pane {
+                Some(active) if active == index => index.min(self.plugin_panes.len() - 1),
+                Some(active) if active > index => active - 1,
+                Some(active) => active.min(self.plugin_panes.len() - 1),
+                None => self.plugin_panes.len() - 1,
+            };
+            self.active_plugin_pane = Some(next);
+        }
+        true
+    }
+
+    #[allow(dead_code)] // Mirrors upstream `dropGonePluginPanes` for startup/reload cleanup.
+    pub(crate) fn drop_missing_plugin_panes(
+        &mut self,
+        present: &std::collections::HashSet<(String, String)>,
+        collapse_empty: bool,
+    ) {
+        let mut idx = 0;
+        while idx < self.plugin_panes.len() {
+            let keep = present.contains(&(
+                self.plugin_panes[idx].plugin_id.clone(),
+                self.plugin_panes[idx].view_id.clone(),
+            ));
+            if keep {
+                idx += 1;
+            } else {
+                self.close_plugin_pane(idx, collapse_empty);
+            }
+        }
+    }
+
     fn close(&mut self, tab: Pane, collapse_empty: bool) {
         if tab == Pane::Terminal {
             self.narrow_parked_bottom_terminal = false;
+        }
+        if tab == Pane::Plugin {
+            self.plugin_panes.clear();
+            self.active_plugin_pane = None;
         }
         let Some(index) = self.tabs.iter().position(|&other| other == tab) else {
             return;
@@ -363,12 +458,18 @@ impl Layout {
     }
 
     pub(crate) fn expanded_sidebar_width(&self, w: f32) -> f32 {
-        self.sidebar.min(w - GAP - MIN_SHEET).max(GAP)
+        crate::sidebar::activity_bar::effective_expanded_sidebar_width(
+            self.activity_sidebar,
+            self.sidebar,
+            w,
+            GAP,
+            MIN_SHEET,
+        )
     }
 
     fn left(&self, w: f32) -> f32 {
         if w < NARROW || self.collapsed {
-            GAP
+            crate::sidebar::activity_bar::collapsed_left_inset(self.activity_sidebar, GAP)
         } else {
             self.expanded_sidebar_width(w)
         }
@@ -428,7 +529,10 @@ impl Layout {
 
     fn resize(&mut self, divider: Divider, x: f32, w: f32) {
         match divider {
-            Divider::Sidebar => self.sidebar = x.round().clamp(220., 400.),
+            Divider::Sidebar => {
+                self.sidebar =
+                    crate::sidebar::activity_bar::clamp_sidebar_width(self.activity_sidebar, x);
+            }
             Divider::Panel => {
                 let space = w - self.left(w) - GAP * 2.;
                 if space >= MIN_SHEET * 2. {
@@ -570,7 +674,7 @@ impl Workbench {
         let leaving_devices = should_clear_live_device_view(self.pane, None);
         self.pane = None;
         if leaving_devices {
-            self.clear_live_device_view();
+            self.leave_live_devices(cx);
         }
         self.tab_strip.dismiss();
         self.tab_strip.used = false;
@@ -784,7 +888,7 @@ impl Workbench {
         let was_side_open = self.pane.is_some();
         self.pane = pane;
         if leaving_devices {
-            self.clear_live_device_view();
+            self.leave_live_devices(cx);
         }
         self.tab_strip.dismiss();
         self.tab_strip.used = pane.is_some();
@@ -901,8 +1005,9 @@ impl Workbench {
                 }
             }
             Pane::Deck if self.live.is_some() => self.live_artifacts.deck.clear_active(),
-            Pane::Devices => self.clear_live_device_view(),
+            Pane::Devices => self.leave_live_devices(cx),
             Pane::Git => self.close_turn_review(cx),
+            Pane::Plugin => self.on_plugin_side_pane_closed(cx),
             _ => {}
         }
         if self.pane != next {
@@ -956,7 +1061,13 @@ impl Workbench {
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 if event.click_count() == 2 {
                     match which {
-                        Divider::Sidebar => this.layout.sidebar = SIDEBAR,
+                        Divider::Sidebar => {
+                            let (_, default_w, _) =
+                                crate::sidebar::activity_bar::sidebar_width_bounds(
+                                    this.settings.activity_sidebar,
+                                );
+                            this.remember_sidebar_width(default_w);
+                        }
                         Divider::Panel => this.layout.panel_width = None,
                     }
                     cx.notify();
@@ -975,6 +1086,9 @@ impl Workbench {
                 };
                 this.layout
                     .resize(which, x + delta, window.viewport_size().width.as_f32());
+                if matches!(which, Divider::Sidebar) {
+                    this.remember_sidebar_width(this.layout.sidebar);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -987,11 +1101,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let which = *event.drag(cx);
         self.layout.resize(
-            *event.drag(cx),
+            which,
             event.event.position.x.as_f32(),
             window.viewport_size().width.as_f32(),
         );
+        if matches!(which, Divider::Sidebar) {
+            self.remember_sidebar_width(self.layout.sidebar);
+        }
         cx.notify();
     }
 }
@@ -1338,5 +1456,113 @@ mod tests {
         ));
         assert!(!should_clear_live_device_view(Some(Pane::Files), None));
         assert!(!should_clear_live_device_view(None, Some(Pane::Devices)));
+    }
+
+    #[test]
+    fn activity_sidebar_layout_pins_52px_rail_and_clamps_289_to_480() {
+        let mut layout = Layout {
+            activity_sidebar: true,
+            sidebar: crate::sidebar::activity_bar::ACTIVITY_SIDEBAR_WIDTH_DEFAULT,
+            ..Default::default()
+        };
+        let wide = layout.frame(1280., 820., Some(Pane::Files));
+        assert_eq!(wide.left, 324.);
+        assert_eq!(wide.left + wide.content + GAP + wide.panel + GAP, 1280.);
+
+        // Collapsing wide keeps the 52 px Activity bar pinned instead of collapsing to GAP (8 px).
+        layout.collapsed = true;
+        let collapsed = layout.frame(1280., 820., None);
+        assert_eq!(collapsed.left, 52.);
+        assert_eq!(collapsed.content, 1280. - 52. - GAP);
+
+        // Narrow window also pins the 52 px Activity bar while collapsing the explorer panel.
+        layout.collapsed = false;
+        let narrow = layout.frame(640., 700., None);
+        assert!(layout.narrow);
+        assert_eq!(narrow.left, 52.);
+        assert_eq!(narrow.content, 640. - 52. - GAP);
+
+        // Resize clamps to [289, 480] in Activity bar mode.
+        layout.resize(Divider::Sidebar, 200., 1400.);
+        assert_eq!(layout.sidebar, 289.);
+        layout.resize(Divider::Sidebar, 600., 1400.);
+        assert_eq!(layout.sidebar, 480.);
+    }
+
+    #[test]
+    fn panel_plugin_panes_track_per_session_tabs_switch_and_collapse() {
+        let mut panel = Panel::default();
+        panel.select(Some(Pane::Files));
+        panel.open_plugin_pane(PluginPaneTarget {
+            plugin_id: "linear".into(),
+            view_id: "issues".into(),
+            title: Some("Issues".into()),
+            icon: None,
+            params: std::collections::BTreeMap::from([("team".into(), "eng".into())]),
+        });
+        assert_eq!(panel.current, Some(Pane::Plugin));
+        assert_eq!(panel.tabs, vec![Pane::Files, Pane::Plugin]);
+        assert!(panel.has_plugin_pane("linear", "issues"));
+        assert_eq!(
+            panel.active_plugin_pane().map(|p| p.view_id.as_str()),
+            Some("issues")
+        );
+
+        // Opening a second pane keeps both open and switches active index.
+        panel.open_plugin_pane(PluginPaneTarget {
+            plugin_id: "ci".into(),
+            view_id: "runs".into(),
+            title: Some("CI Runs".into()),
+            icon: None,
+            params: std::collections::BTreeMap::new(),
+        });
+        assert_eq!(panel.plugin_panes.len(), 2);
+        assert_eq!(panel.active_plugin_pane, Some(1));
+
+        // Re-opening existing (plugin_id, view_id) updates params in-place without duplicates.
+        panel.open_plugin_pane(PluginPaneTarget {
+            plugin_id: "linear".into(),
+            view_id: "issues".into(),
+            title: Some("Issues".into()),
+            icon: None,
+            params: std::collections::BTreeMap::from([("team".into(), "core".into())]),
+        });
+        assert_eq!(panel.plugin_panes.len(), 2);
+        assert_eq!(panel.active_plugin_pane, Some(0));
+        assert_eq!(
+            panel
+                .active_plugin_pane()
+                .and_then(|p| p.params.get("team"))
+                .map(String::as_str),
+            Some("core")
+        );
+
+        // Closing one plugin pane keeps Pane::Plugin open with the remaining view.
+        assert!(panel.close_plugin_pane(0, true));
+        assert_eq!(panel.current, Some(Pane::Plugin));
+        assert_eq!(panel.plugin_panes.len(), 1);
+        assert_eq!(
+            panel.active_plugin_pane().map(|p| p.view_id.as_str()),
+            Some("runs")
+        );
+
+        // Closing the last plugin pane removes Pane::Plugin and falls back to Files.
+        assert!(panel.close_plugin_pane(0, true));
+        assert!(panel.plugin_panes.is_empty());
+        assert_eq!(panel.tabs, vec![Pane::Files]);
+        assert_eq!(panel.current, Some(Pane::Files));
+
+        // drop_missing_plugin_panes removes uninstalled/disabled panes cleanly.
+        panel.open_plugin_pane(PluginPaneTarget {
+            plugin_id: "gone".into(),
+            view_id: "pane".into(),
+            title: None,
+            icon: None,
+            params: std::collections::BTreeMap::new(),
+        });
+        let present = std::collections::HashSet::new();
+        panel.drop_missing_plugin_panes(&present, true);
+        assert!(panel.plugin_panes.is_empty());
+        assert_eq!(panel.tabs, vec![Pane::Files]);
     }
 }

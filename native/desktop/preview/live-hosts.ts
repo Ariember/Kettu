@@ -5,6 +5,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { DEVICE_ID, isDeviceName } from '@shared/remote/device'
 import { addressText, isPort, parseDirectAddress } from '@shared/remote/address'
+import { groupCodeOf, MAX_GROUP_HOSTS, type PairTranscript } from '@shared/remote/discovery'
 import {
   hostDisplayName,
   hostOriginalName,
@@ -19,6 +20,8 @@ import {
   type RelayProblem,
   type SshAddress,
   type SshStep,
+  type WslPauseReason,
+  type WslStartupMode,
 } from '@shared/remote/hosts'
 import { PAIRING_URL, normalizeShortPairingCode, parsePairingLink } from '@shared/remote/pairing'
 import type { RedeemShortPairingResult } from '@shared/remote/short-pairing'
@@ -42,16 +45,92 @@ import {
   type HostRoutes,
   type RelayNodes,
 } from './live-host-routes'
+import {
+  FleetTopologyStatuses,
+  isHostExplicitlyDisconnected,
+  projectFleetStatus,
+  projectHostLink,
+  type WireFleetStatus,
+  type WireHostLink,
+} from './live-hosts-topology'
 import { buildHostRelayChain } from '@shared/remote/relay-ui-model'
 import { isRegionId } from '@shared/remote/relay-regions'
 import type { LiveSettings } from './live-settings'
 import { FleetUpdates, type FleetView } from './live-fleet-updates'
+import {
+  LiveWorkspaceIndex,
+  type WorkspaceChangedEvent,
+  type WorkspaceItemTarget,
+  type WorkspacePageItem,
+  type WorkspacePageKind,
+  type WorkspacePageResponse,
+} from './live-workspace-index'
+import {
+  HostWslController,
+  parseWslDistroParam,
+  parseWslStartupParam,
+  projectWslRoute,
+  type ListWslDistrosFn,
+  type WireWslAddEntry,
+  type WireWslDistro,
+  type WireWslDistros,
+  type WireWslDistrosReply,
+  type WireWslManageReply,
+  type WireWslRoute,
+  type WslHostClientLike,
+} from './live-host-wsl'
+import {
+  HostSshController,
+  type ListSshConfigFn,
+  type SshHostClientLike,
+  type WireSshConfigHost,
+  type WireSshConfigHosts,
+  type WireSshConfigReply,
+  type WireSshManageReply,
+} from './live-host-ssh'
+import {
+  RemoteHostAdminController,
+  type WireRemoteDeviceActivityItem,
+  type WireRemoteDeviceActivityReply,
+  type WireRemoteDevicesSnapshot,
+  type WireRemotePairBrowser,
+  type WireRemotePairSession,
+  type WireRemotePairShortCodeReply,
+  type WireRemotePairedDevice,
+} from './live-host-remote-pair'
+import type { AccountService } from './live-account'
 
 export type {
+  ListSshConfigFn,
+  ListWslDistrosFn,
+  WireFleetStatus,
+  WireHostLink,
   WireRelayCandidate,
   WireRelayDiscovery,
   WireRelayDiscoveryReason,
   WireRelayDiscoveryState,
+  WireRemoteDeviceActivityItem,
+  WireRemoteDeviceActivityReply,
+  WireRemoteDevicesSnapshot,
+  WireRemotePairBrowser,
+  WireRemotePairSession,
+  WireRemotePairShortCodeReply,
+  WireRemotePairedDevice,
+  WireSshConfigHost,
+  WireSshConfigHosts,
+  WireSshConfigReply,
+  WireSshManageReply,
+  WireWslAddEntry,
+  WireWslDistro,
+  WireWslDistros,
+  WireWslDistrosReply,
+  WireWslManageReply,
+  WireWslRoute,
+  WorkspaceChangedEvent,
+  WorkspaceItemTarget,
+  WorkspacePageItem,
+  WorkspacePageKind,
+  WorkspacePageResponse,
 }
 
 const DEVICE_MODEL = 'Kettu Desktop'
@@ -59,15 +138,41 @@ const DEVICE_MODEL = 'Kettu Desktop'
 const LIST_KEYS = new Set(['action'])
 const PAIR_KEYS = new Set(['action', 'link'])
 const ADD_SSH_KEYS = new Set(['action', 'target', 'sshPort', 'identityFile', 'confirmedDeploy'])
+const SSH_CONFIG_KEYS = new Set(['action'])
+const CHANGE_SSH_KEYS = new Set(['action', 'hostId', 'target', 'sshPort', 'identityFile'])
+const UNINSTALL_SSH_KEYS = new Set(['action', 'hostId', 'confirmed', 'data'])
 const CANCEL_PAIRING_KEYS = new Set(['action', 'pairId'])
 const DISMISS_PAIRING_KEYS = new Set(['action'])
 const RECONNECT_KEYS = new Set(['action', 'hostId'])
+const DISCONNECT_KEYS = new Set(['action', 'hostId', 'confirmed', 'expectedRevision'])
 const RENAME_KEYS = new Set(['action', 'hostId', 'generation', 'expectedRevision', 'name'])
 const REMOVE_KEYS = new Set(['action', 'hostId', 'confirmed', 'expectedRevision'])
 const ENABLE_RELAY_KEYS = new Set(['action', 'confirmed', 'revision'])
 const REFRESH_RELAY_KEYS = new Set(['action'])
 const DISABLE_RELAY_KEYS = new Set(['action'])
 const PAIR_RELAY_KEYS = new Set(['action', 'candidateId', 'confirmed', 'revision'])
+const PAIR_RELAY_ALL_KEYS = new Set(['action', 'revision', 'candidateIds'])
+const MATCH_PAIRING_KEYS = new Set(['action', 'pairId', 'match', 'reverse'])
+const MATCH_PAIRING_ALL_KEYS = new Set(['action', 'match'])
+const CANCEL_PAIRING_ALL_KEYS = new Set(['action'])
+const DISMISS_PAIRING_ALL_KEYS = new Set(['action'])
+const WSL_DISTROS_KEYS = new Set(['action'])
+const ADD_WSL_KEYS = new Set(['action', 'distro', 'startup'])
+const CANCEL_WSL_ADD_KEYS = new Set(['action', 'pairId'])
+const DISMISS_WSL_ADD_KEYS = new Set(['action', 'distro'])
+const WAKE_WSL_KEYS = new Set(['action', 'hostId'])
+const DISCONNECT_WSL_KEYS = new Set(['action', 'hostId'])
+const SET_WSL_STARTUP_KEYS = new Set(['action', 'hostId', 'startup'])
+const UNINSTALL_WSL_KEYS = new Set(['action', 'hostId', 'confirmed', 'data'])
+const REMOTE_DEVICES_KEYS = new Set(['action', 'hostId'])
+const REMOTE_DEVICE_ACTIVITY_KEYS = new Set(['action', 'hostId', 'deviceId'])
+const REMOTE_RENAME_DEVICE_KEYS = new Set(['action', 'hostId', 'deviceId', 'name'])
+const REMOTE_REMOVE_DEVICE_KEYS = new Set(['action', 'hostId', 'deviceId', 'confirmed'])
+const REMOTE_PAIR_START_KEYS = new Set(['action', 'hostId'])
+const REMOTE_PAIR_ANSWER_KEYS = new Set(['action', 'hostId', 'codeId', 'add', 'name'])
+const REMOTE_PAIR_CLOSE_KEYS = new Set(['action', 'hostId', 'codeId'])
+const REMOTE_PAIR_SHORT_CODE_KEYS = new Set(['action', 'hostId', 'codeId'])
+const FLEET_TOPOLOGY_KEYS = new Set(['action', 'active'])
 
 const MAX_LINK_CHARS = 4096
 const MAX_HOST_ID_CHARS = 128
@@ -109,12 +214,17 @@ export interface WireHost {
   platform: string
   online: boolean
   state: WireHostState
+  disconnected?: boolean
   stopReason?: HostStop
   relayProblem?: RelayProblem
   version: string
   via?: string
+  link?: WireHostLink
+  fleetStatus?: WireFleetStatus
   isSsh: boolean
   sshTarget?: string
+  wsl?: WireWslRoute
+  wslPaused?: WslPauseReason
   lastOnlineAt: number | null
   addedAt?: number
   sshPort?: number
@@ -133,6 +243,7 @@ export interface WirePairing {
   mode: 'link' | 'ssh' | 'relay'
   phase: WirePairingPhase
   confirmCode?: string
+  matched?: boolean
   sshStep?: WireSshStep
   sshVersion?: string
   sshFromVersion?: string
@@ -148,10 +259,29 @@ export interface WirePairing {
     | 'cloud_disabled'
 }
 
+export interface WireConnectAllEntry {
+  candidateId: string
+  name: string
+  platform: string
+  pairId: number
+  phase: 'connecting' | 'confirm' | 'added' | 'failed' | 'cancelled'
+  confirmCode?: string
+  matched?: boolean
+  addedHostId?: string
+  addedHostName?: string
+  reason?: HostPairingFailure
+}
+
+export interface WireConnectAllBatch {
+  groupCode?: string
+  entries: WireConnectAllEntry[]
+}
+
 export type WireIdentityStatus = RemoteIdentityStatus
 
 export interface WireHostsSnapshot {
   revision: number
+  selfDeviceId?: string
   autoUpdateSshDaemons?: boolean
   relayNodes?: RelayNodes
   relayPreferenceUnavailable?: boolean
@@ -159,12 +289,31 @@ export interface WireHostsSnapshot {
   pairing: WirePairing | null
   identity: WireIdentityStatus
   relay?: WireRelayDiscovery
+  wslAdds?: WireWslAddEntry[]
+  connectAll?: WireConnectAllBatch
+}
+
+export interface WireFleetTopologyReply {
+  active: boolean
 }
 
 type RelayDiscoveryController = Pick<
   LiveRemoteRelay,
   'snapshot' | 'enable' | 'refresh' | 'disable' | 'pair'
->
+> & {
+  pairGroup?: (
+    pairs: ReadonlyArray<{ pairId: number; candidateId: string }>,
+    model: string,
+  ) => ReadonlyMap<number, string> | Promise<ReadonlyMap<number, string>>
+}
+
+interface ActiveConnectAll {
+  id: number
+  entries: WireConnectAllEntry[]
+  relayIds: Map<number, string>
+  transcripts: Map<string, PairTranscript>
+  groupCode?: string
+}
 
 type SnapshotBody = Omit<WireHostsSnapshot, 'revision'>
 interface HostProjection {
@@ -186,9 +335,13 @@ type ParsedRequest =
   | { action: 'pair'; link: string }
   | { action: 'updateRelay'; link: string; hostId: string; expectedRevision: number }
   | { action: 'addSsh'; address: SshAddress }
+  | { action: 'sshConfig' }
+  | { action: 'changeSsh'; hostId: string; address: SshAddress }
+  | { action: 'uninstallSsh'; hostId: string; data: boolean }
   | { action: 'cancelPairing'; pairId: number }
   | { action: 'dismissPairing' }
   | { action: 'reconnect'; hostId: string }
+  | { action: 'disconnect'; hostId: string; expectedRevision: number }
   | { action: 'remove'; hostId: string; expectedRevision: number }
   | {
       action: 'rename' | 'renameDevice'
@@ -201,6 +354,28 @@ type ParsedRequest =
   | { action: 'refreshRelay' }
   | { action: 'disableRelay' }
   | { action: 'pairRelay'; candidateId: string; revision: number }
+  | { action: 'pairRelayAll'; revision: number; candidateIds?: string[] }
+  | { action: 'matchPairing'; pairId: number; match: boolean; reverse: boolean }
+  | { action: 'matchPairingAll'; match: boolean }
+  | { action: 'cancelPairingAll' }
+  | { action: 'dismissPairingAll' }
+  | { action: 'wslDistros' }
+  | { action: 'addWsl'; distro: string; startup: WslStartupMode }
+  | { action: 'cancelWslAdd'; pairId: number }
+  | { action: 'dismissWslAdd'; distro?: string }
+  | { action: 'wakeWsl'; hostId: string }
+  | { action: 'disconnectWsl'; hostId: string }
+  | { action: 'setWslStartup'; hostId: string; startup: WslStartupMode }
+  | { action: 'uninstallWsl'; hostId: string; data: boolean }
+  | { action: 'remoteDevices'; hostId: string }
+  | { action: 'remoteDeviceActivity'; hostId: string; deviceId: string }
+  | { action: 'remoteRenameDevice'; hostId: string; deviceId: string; name: string }
+  | { action: 'remoteRemoveDevice'; hostId: string; deviceId: string }
+  | { action: 'remotePairStart'; hostId: string }
+  | { action: 'remotePairAnswer'; hostId: string; codeId: number; add: boolean; name: string }
+  | { action: 'remotePairClose'; hostId: string; codeId?: number }
+  | { action: 'remotePairShortCode'; hostId: string; codeId: number }
+  | { action: 'fleetTopology'; active: boolean }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -315,10 +490,7 @@ function parseLinkParam(value: unknown): string {
   return trimmed
 }
 
-function parseSshAddParams(data: Record<string, unknown>): SshAddress {
-  if (!Object.hasOwn(data, 'confirmedDeploy') || data.confirmedDeploy !== true) {
-    throw new PreviewError('invalid_request')
-  }
+function parseSshAddressParams(data: Record<string, unknown>): SshAddress {
   if (typeof data.target !== 'string' || hasControlOrSurrogate(data.target)) {
     throw new PreviewError('invalid_request')
   }
@@ -334,6 +506,13 @@ function parseSshAddParams(data: Record<string, unknown>): SshAddress {
   })
   if (!parsed) throw new PreviewError('invalid_request')
   return parsed
+}
+
+function parseSshAddParams(data: Record<string, unknown>): SshAddress {
+  if (!Object.hasOwn(data, 'confirmedDeploy') || data.confirmedDeploy !== true) {
+    throw new PreviewError('invalid_request')
+  }
+  return parseSshAddressParams(data)
 }
 
 function parseRequest(data: unknown): ParsedRequest {
@@ -388,6 +567,29 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'addSsh':
       checkAllowedKeys(data, ADD_SSH_KEYS)
       return { action: 'addSsh', address: parseSshAddParams(data) }
+    case 'sshConfig':
+      checkAllowedKeys(data, SSH_CONFIG_KEYS)
+      return { action: 'sshConfig' }
+    case 'changeSsh':
+      checkAllowedKeys(data, CHANGE_SSH_KEYS)
+      return {
+        action: 'changeSsh',
+        hostId: parseHostIdParam(data.hostId),
+        address: parseSshAddressParams(data),
+      }
+    case 'uninstallSsh':
+      checkAllowedKeys(data, UNINSTALL_SSH_KEYS)
+      if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.data !== undefined && typeof data.data !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'uninstallSsh',
+        hostId: parseHostIdParam(data.hostId),
+        data: data.data === true,
+      }
     case 'cancelPairing':
       checkAllowedKeys(data, CANCEL_PAIRING_KEYS)
       return { action: 'cancelPairing', pairId: requirePositiveInt(data.pairId) }
@@ -397,6 +599,19 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'reconnect':
       checkAllowedKeys(data, RECONNECT_KEYS)
       return { action: 'reconnect', hostId: parseHostIdParam(data.hostId) }
+    case 'disconnect':
+      checkAllowedKeys(data, DISCONNECT_KEYS)
+      if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
+      if (!Object.hasOwn(data, 'expectedRevision')) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'disconnect',
+        hostId: parseHostIdParam(data.hostId),
+        expectedRevision: requirePositiveInt(data.expectedRevision),
+      }
     case 'rename':
     case 'renameDevice': {
       checkAllowedKeys(data, RENAME_KEYS)
@@ -460,6 +675,197 @@ function parseRequest(data: unknown): ParsedRequest {
         action: 'pairRelay',
         candidateId: parseCandidateIdParam(data.candidateId),
         revision: requirePositiveInt(data.revision),
+      }
+    case 'pairRelayAll': {
+      checkAllowedKeys(data, PAIR_RELAY_ALL_KEYS)
+      if (!Object.hasOwn(data, 'revision')) {
+        throw new PreviewError('invalid_request')
+      }
+      let candidateIds: string[] | undefined
+      if (data.candidateIds !== undefined) {
+        if (!Array.isArray(data.candidateIds) || data.candidateIds.length > MAX_GROUP_HOSTS) {
+          throw new PreviewError('invalid_request')
+        }
+        const seen = new Set<string>()
+        candidateIds = []
+        for (const item of data.candidateIds) {
+          const parsed = parseCandidateIdParam(item)
+          if (!seen.has(parsed)) {
+            seen.add(parsed)
+            candidateIds.push(parsed)
+          }
+        }
+      }
+      return {
+        action: 'pairRelayAll',
+        revision: requirePositiveInt(data.revision),
+        ...(candidateIds !== undefined ? { candidateIds } : {}),
+      }
+    }
+    case 'matchPairing':
+      checkAllowedKeys(data, MATCH_PAIRING_KEYS)
+      if (typeof data.match !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.reverse !== undefined && typeof data.reverse !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'matchPairing',
+        pairId: requirePositiveInt(data.pairId),
+        match: data.match,
+        reverse: data.reverse === true,
+      }
+    case 'matchPairingAll':
+      checkAllowedKeys(data, MATCH_PAIRING_ALL_KEYS)
+      if (typeof data.match !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'matchPairingAll',
+        match: data.match,
+      }
+    case 'cancelPairingAll':
+      checkAllowedKeys(data, CANCEL_PAIRING_ALL_KEYS)
+      return { action: 'cancelPairingAll' }
+    case 'dismissPairingAll':
+      checkAllowedKeys(data, DISMISS_PAIRING_ALL_KEYS)
+      return { action: 'dismissPairingAll' }
+    case 'wslDistros':
+      checkAllowedKeys(data, WSL_DISTROS_KEYS)
+      return { action: 'wslDistros' }
+    case 'addWsl':
+      checkAllowedKeys(data, ADD_WSL_KEYS)
+      return {
+        action: 'addWsl',
+        distro: parseWslDistroParam(data.distro),
+        startup: data.startup === undefined ? 'on_demand' : parseWslStartupParam(data.startup),
+      }
+    case 'cancelWslAdd':
+      checkAllowedKeys(data, CANCEL_WSL_ADD_KEYS)
+      return {
+        action: 'cancelWslAdd',
+        pairId: requirePositiveInt(data.pairId),
+      }
+    case 'dismissWslAdd':
+      checkAllowedKeys(data, DISMISS_WSL_ADD_KEYS)
+      return {
+        action: 'dismissWslAdd',
+        ...(data.distro !== undefined ? { distro: parseWslDistroParam(data.distro) } : {}),
+      }
+    case 'wakeWsl':
+      checkAllowedKeys(data, WAKE_WSL_KEYS)
+      return { action: 'wakeWsl', hostId: parseHostIdParam(data.hostId) }
+    case 'disconnectWsl':
+      checkAllowedKeys(data, DISCONNECT_WSL_KEYS)
+      return { action: 'disconnectWsl', hostId: parseHostIdParam(data.hostId) }
+    case 'setWslStartup':
+      checkAllowedKeys(data, SET_WSL_STARTUP_KEYS)
+      return {
+        action: 'setWslStartup',
+        hostId: parseHostIdParam(data.hostId),
+        startup: parseWslStartupParam(data.startup),
+      }
+    case 'uninstallWsl':
+      checkAllowedKeys(data, UNINSTALL_WSL_KEYS)
+      if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.data !== undefined && typeof data.data !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'uninstallWsl',
+        hostId: parseHostIdParam(data.hostId),
+        data: data.data === true,
+      }
+    case 'remoteDevices':
+      checkAllowedKeys(data, REMOTE_DEVICES_KEYS)
+      return { action: 'remoteDevices', hostId: parseHostIdParam(data.hostId) }
+    case 'remoteDeviceActivity':
+      checkAllowedKeys(data, REMOTE_DEVICE_ACTIVITY_KEYS)
+      if (typeof data.deviceId !== 'string' || !DEVICE_ID.test(data.deviceId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'remoteDeviceActivity',
+        hostId: parseHostIdParam(data.hostId),
+        deviceId: data.deviceId,
+      }
+    case 'remoteRenameDevice':
+      checkAllowedKeys(data, REMOTE_RENAME_DEVICE_KEYS)
+      if (
+        typeof data.deviceId !== 'string' ||
+        !DEVICE_ID.test(data.deviceId) ||
+        typeof data.name !== 'string' ||
+        !isDeviceName(data.name)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'remoteRenameDevice',
+        hostId: parseHostIdParam(data.hostId),
+        deviceId: data.deviceId,
+        name: data.name,
+      }
+    case 'remoteRemoveDevice':
+      checkAllowedKeys(data, REMOTE_REMOVE_DEVICE_KEYS)
+      if (
+        typeof data.deviceId !== 'string' ||
+        !DEVICE_ID.test(data.deviceId) ||
+        !Object.hasOwn(data, 'confirmed') ||
+        data.confirmed !== true
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'remoteRemoveDevice',
+        hostId: parseHostIdParam(data.hostId),
+        deviceId: data.deviceId,
+      }
+    case 'remotePairStart':
+      checkAllowedKeys(data, REMOTE_PAIR_START_KEYS)
+      return { action: 'remotePairStart', hostId: parseHostIdParam(data.hostId) }
+    case 'remotePairAnswer':
+      checkAllowedKeys(data, REMOTE_PAIR_ANSWER_KEYS)
+      if (typeof data.add !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.name !== undefined && typeof data.name !== 'string') {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.add && (typeof data.name !== 'string' || !isDeviceName(data.name))) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'remotePairAnswer',
+        hostId: parseHostIdParam(data.hostId),
+        codeId: requirePositiveInt(data.codeId),
+        add: data.add,
+        name: typeof data.name === 'string' ? data.name : '',
+      }
+    case 'remotePairClose':
+      checkAllowedKeys(data, REMOTE_PAIR_CLOSE_KEYS)
+      return {
+        action: 'remotePairClose',
+        hostId: parseHostIdParam(data.hostId),
+        ...(data.codeId !== undefined ? { codeId: requirePositiveInt(data.codeId) } : {}),
+      }
+    case 'remotePairShortCode':
+      checkAllowedKeys(data, REMOTE_PAIR_SHORT_CODE_KEYS)
+      return {
+        action: 'remotePairShortCode',
+        hostId: parseHostIdParam(data.hostId),
+        codeId: requirePositiveInt(data.codeId),
+      }
+    case 'fleetTopology':
+      checkAllowedKeys(data, FLEET_TOPOLOGY_KEYS)
+      if (!Object.hasOwn(data, 'active') || typeof data.active !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'fleetTopology',
+        active: data.active,
       }
     default:
       throw new PreviewError('invalid_request')
@@ -551,20 +957,23 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
   const online = detail
     ? detail.connection.state === 'online'
     : row.online === true && state === 'online'
+  const disconnected = isHostExplicitlyDisconnected(detail)
 
   const stopReason = detail?.connection.state === 'stopped' ? detail.connection.reason : undefined
   const relayProblem = detail?.connection.state === 'offline' ? detail.connection.relay : undefined
+  const wslPaused = detail?.connection.state === 'offline' ? detail.connection.wslPaused : undefined
 
   const isSsh = Boolean(detail?.ssh)
   const sshTarget = detail?.ssh?.target
     ? (sanitizeText(detail.ssh.target, MAX_LABEL_CHARS) ?? undefined)
     : undefined
-  const via = sanitizeText(row.via, MAX_VIA_CHARS) ?? (isSsh ? 'ssh' : undefined)
+  const wsl = projectWslRoute(detail?.wsl)
+  const via = sanitizeText(row.via, MAX_VIA_CHARS) ?? (isSsh ? 'ssh' : wsl ? 'wsl' : undefined)
   const lastOnlineAt = detail ? sanitizeTimestamp(detail.lastOnlineAt) : null
   const deviceName = sanitizeText(detail?.deviceName, MAX_LABEL_CHARS)
   const addedAt = sanitizeTimestamp(detail?.addedAt)
   const directAddresses =
-    !isSsh && Array.isArray(detail?.addresses)
+    !isSsh && !wsl && Array.isArray(detail?.addresses)
       ? detail.addresses.flatMap((raw) => {
           const addr = parseDirectAddress(raw)
           return addr ? [addressText(addr)] : []
@@ -578,12 +987,15 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
     platform,
     online,
     state,
+    ...(disconnected ? { disconnected: true } : {}),
     ...(stopReason !== undefined ? { stopReason } : {}),
     ...(relayProblem !== undefined ? { relayProblem } : {}),
     version,
     ...(via !== undefined ? { via } : {}),
     isSsh,
     ...(sshTarget !== undefined ? { sshTarget } : {}),
+    ...(wsl !== undefined ? { wsl } : {}),
+    ...(wslPaused !== undefined ? { wslPaused } : {}),
     lastOnlineAt,
     ...(addedAt !== null ? { addedAt } : {}),
     ...(deviceName ? { deviceName } : {}),
@@ -600,13 +1012,20 @@ export class HostsService {
   private revision = 0
   private nextPairId = 0
   private activePairing: WirePairing | null = null
+  private activeConnectAll: ActiveConnectAll | null = null
+  private nextConnectAllId = 0
   private redeeming: AbortController | null = null
   private suppressEmit = false
   private lastBody: SnapshotBody | null = null
   private displayedRoutes = new Map<string, string[]>()
   private shownHostIds = new Set<string>()
   private readonly fleet: FleetUpdates
+  private readonly fleetTopology: FleetTopologyStatuses
+  private readonly workspace: LiveWorkspaceIndex
   private readonly files: HostFiles
+  private readonly wsl: HostWslController
+  private readonly ssh: HostSshController
+  private readonly remoteAdmin: RemoteHostAdminController
   private shownRelayCandidateIds = new Set<string>()
   private relayOpSeq = 0
 
@@ -618,13 +1037,60 @@ export class HostsService {
       signal: AbortSignal,
     ) => Promise<RedeemShortPairingResult>,
     private readonly settings?: LiveSettings,
+    options?: {
+      fleetPollMs?: number
+      workspacePageSize?: number
+      workspaceTimeoutMs?: number
+      listWslDistros?: ListWslDistrosFn
+      listSshConfig?: ListSshConfigFn
+      platform?: NodeJS.Platform
+      shortCodes?: () => Pick<AccountService, 'issuePairingCode' | 'revokePairingCode'>
+    },
   ) {
     this.fleet = new FleetUpdates(
       hub,
       (host) => this.shownHostIds.has(host),
       this.settings ? { profile: ctx.profile, settings: this.settings } : undefined,
     )
+    this.fleetTopology = new FleetTopologyStatuses({
+      readStatus: (hostId) =>
+        typeof this.hub.readRemoteStatus === 'function'
+          ? this.hub.readRemoteStatus(hostId)
+          : Promise.reject(new PreviewError('operation_restricted')),
+      currentGeneration: (hostId) => this.onlineHostGeneration(hostId),
+      onChanged: () => this.emitIfChanged(),
+      ...(options?.fleetPollMs !== undefined ? { pollMs: options.fleetPollMs } : {}),
+    })
+    this.workspace = new LiveWorkspaceIndex({
+      getPort: (hostId) => this.workspacePortFor(hostId),
+      currentGeneration: (hostId) => this.onlineHostGeneration(hostId),
+      locale: () => this.ctx.locale(),
+      onChanged: (hostId, kind) => this.emitWorkspaceChanged(hostId, kind),
+      ...(options?.workspacePageSize !== undefined ? { pageSize: options.workspacePageSize } : {}),
+      ...(options?.workspaceTimeoutMs !== undefined
+        ? { requestTimeoutMs: options.workspaceTimeoutMs }
+        : {}),
+    })
     this.files = new HostFiles(hub)
+    this.wsl = new HostWslController({
+      ...(options?.listWslDistros ? { listWslDistros: options.listWslDistros } : {}),
+      ...(options?.platform ? { platform: options.platform } : {}),
+    })
+    this.ssh = new HostSshController({
+      ...(options?.listSshConfig ? { listSshConfig: options.listSshConfig } : {}),
+    })
+    this.remoteAdmin = new RemoteHostAdminController(
+      hub,
+      (payload) => {
+        if (!this.closed && this.started) {
+          this.ctx.emit(0, payload)
+        }
+      },
+      {
+        cloud: () => this.ctx.cloud(),
+        ...(options?.shortCodes ? { shortCodes: options.shortCodes } : {}),
+      },
+    )
   }
 
   private getRelay(): RelayDiscoveryController | null {
@@ -660,6 +1126,9 @@ export class HostsService {
           if (!this.unsubscribe) {
             this.unsubscribe = this.hub.subscribe((event) => this.onRemoteEvent(event))
           }
+          if (this.fleetTopology.isActive()) {
+            this.fleetTopology.syncOnline(this.onlineHostGenerations())
+          }
         })
         .catch((error: unknown) => {
           throw new PreviewError(toSafeErrorCode(error, 'host_start_failed'))
@@ -682,6 +1151,53 @@ export class HostsService {
     }
   }
 
+  private onlineHostGeneration(hostId: string): number | null {
+    if (this.closed || !this.started) return null
+    const client = this.hub.client()
+    const detail = typeof client.statusOf === 'function' ? client.statusOf(hostId) : null
+    if (!detail || detail.removed || detail.connection.state !== 'online') return null
+    return typeof this.hub.settingsGeneration === 'function'
+      ? this.hub.settingsGeneration(hostId)
+      : null
+  }
+
+  private onlineHostGenerations(): Map<string, number> {
+    const online = new Map<string, number>()
+    if (this.closed || !this.started) return online
+    for (const row of this.hub.list()) {
+      if (!row || typeof row.id !== 'string' || online.has(row.id)) continue
+      const generation = this.onlineHostGeneration(row.id)
+      if (generation !== null) online.set(row.id, generation)
+    }
+    return online
+  }
+
+  private workspacePortFor(hostId: string) {
+    if (this.closed) throw new PreviewError('session_closed')
+    // Never start RemoteHub or open new connections from workspace aggregation reads.
+    if (!this.started) throw new PreviewError('agent_unavailable')
+    if (!this.shownHostIds.has(hostId) && !this.isLiveHostId(hostId)) {
+      throw new PreviewError('not_found')
+    }
+    if (typeof this.hub.workspacePort === 'function') {
+      return this.hub.workspacePort(hostId)
+    }
+    const generation = this.onlineHostGeneration(hostId)
+    if (generation === null) throw new PreviewError('agent_unavailable')
+    if (typeof this.hub.port !== 'function') throw new PreviewError('operation_restricted')
+    return { generation, port: this.hub.port(hostId) }
+  }
+
+  private emitWorkspaceChanged(hostId: string, kind?: WorkspacePageKind): void {
+    if (this.closed || !this.started) return
+    const payload: WorkspaceChangedEvent = {
+      event: 'workspaceChanged',
+      hostId,
+      ...(kind ? { kind } : {}),
+    }
+    this.ctx.emit(0, payload)
+  }
+
   private collectHosts(
     nodes?: ClientRelayNodes,
     displayedRoutes?: Map<string, string[]>,
@@ -696,11 +1212,33 @@ export class HostsService {
       const detail = typeof client.statusOf === 'function' ? client.statusOf(row.id) : null
       const projected = projectHostRow(row, detail)
       if (!projected) continue
-      if (detail && !detail.ssh && !detail.removed)
+      if (detail && !detail.ssh && !detail.wsl && !detail.removed)
         projected.routes = hostRoutes(detail, nodes, sanitizeRelayText, displayedRoutes)
+      const canProjectLink =
+        detail &&
+        detail.connection.state === 'online' &&
+        (detail.ssh ||
+          'peer' in detail.connection ||
+          'relay' in detail.connection ||
+          ('address' in detail.connection && detail.connection.address !== undefined))
+      const link = canProjectLink
+        ? projectHostLink(detail, nodes, this.ctx.locale(), sanitizeRelayText)
+        : undefined
+      if (link) projected.link = link
       if (projected.online) {
         const generation = this.hub.settingsGeneration(projected.id)
-        if (generation !== null) projected.generation = generation
+        if (generation !== null) {
+          projected.generation = generation
+          const remoteStatus = this.fleetTopology.statusFor(projected.id, generation)
+          if (remoteStatus) {
+            projected.fleetStatus = projectFleetStatus(
+              remoteStatus,
+              nodes,
+              this.ctx.locale(),
+              sanitizeRelayText,
+            )
+          }
+        }
       }
       hosts.push(projected)
       if (hosts.length >= MAX_HOSTS) break
@@ -738,7 +1276,21 @@ export class HostsService {
             sanitizeRelayText,
           )
         : undefined
+    const selfDeviceId =
+      this.started && typeof this.hub.deviceId === 'function'
+        ? (sanitizeText(this.hub.deviceId(), MAX_HOST_ID_CHARS) ?? undefined)
+        : undefined
+    const wslAdds = this.wsl.snapshotAdds()
+    const connectAll: WireConnectAllBatch | undefined = this.activeConnectAll
+      ? {
+          ...(this.activeConnectAll.groupCode
+            ? { groupCode: this.activeConnectAll.groupCode }
+            : {}),
+          entries: this.activeConnectAll.entries.map((entry) => ({ ...entry })),
+        }
+      : undefined
     const body: SnapshotBody = {
+      ...(selfDeviceId ? { selfDeviceId } : {}),
       hosts,
       ...(choices?.relayNodes.length ? choices : {}),
       ...(this.settings && hosts.some((h) => h.isSsh)
@@ -747,6 +1299,8 @@ export class HostsService {
       pairing: this.activePairing ? { ...this.activePairing } : null,
       identity: this.readIdentityStatus(),
       ...(relay !== undefined ? { relay } : {}),
+      ...(wslAdds.length > 0 ? { wslAdds } : {}),
+      ...(connectAll !== undefined ? { connectAll } : {}),
     }
     return { body, displayedRoutes }
   }
@@ -806,15 +1360,44 @@ export class HostsService {
   private onRemoteEvent(event: RemoteEvent): void {
     if (this.closed || !this.started) return
     switch (event.type) {
-      case 'changed':
-      case 'closed':
-      case 'resync':
+      case 'changed': {
+        const online = this.onlineHostGenerations()
+        this.fleetTopology.syncOnline(online)
+        this.workspace.syncGenerations(online)
         this.emitIfChanged()
         return
+      }
+      case 'closed': {
+        this.fleetTopology.invalidateHost(event.hostId)
+        this.fleetTopology.syncOnline(this.onlineHostGenerations())
+        this.workspace.invalidateHost(event.hostId, null)
+        this.remoteAdmin.onHostClosed(event.hostId)
+        this.emitIfChanged()
+        return
+      }
+      case 'resync': {
+        const online = this.onlineHostGenerations()
+        this.fleetTopology.invalidateHost(event.hostId)
+        this.fleetTopology.syncOnline(online)
+        this.workspace.invalidateHost(event.hostId, online.get(event.hostId) ?? null)
+        this.remoteAdmin.onHostClosed(event.hostId)
+        this.emitIfChanged()
+        return
+      }
       case 'pairing':
+        if (this.wsl.applyPairingEvent(event.pairId, event.state)) {
+          this.emitIfChanged()
+          return
+        }
+        if (this.applyConnectAllPairingEvent(event.pairId, event.state)) {
+          this.emitIfChanged()
+          return
+        }
         this.applyPairingEvent(event.pairId, event.state)
         return
       case 'event':
+        this.workspace.onHostEvent(event.hostId, event.event)
+        this.remoteAdmin.onHostEvent(event.hostId, event.event)
         return
     }
   }
@@ -898,6 +1481,7 @@ export class HostsService {
           mode: current.mode,
           phase: 'confirm',
           confirmCode: state.code,
+          ...(state.matched ? { matched: true } : {}),
         }
         break
     }
@@ -908,16 +1492,125 @@ export class HostsService {
     }
   }
 
+  private isConnectAllInFlight(): boolean {
+    return Boolean(
+      this.activeConnectAll?.entries.some(
+        (entry) => entry.phase === 'connecting' || entry.phase === 'confirm',
+      ),
+    )
+  }
+
+  private applyConnectAllPairingEvent(pairId: number, rawState: HostPairingState): boolean {
+    const batch = this.activeConnectAll
+    if (!batch) return false
+    const index = batch.entries.findIndex((entry) => entry.pairId === pairId)
+    if (index === -1) return false
+    const current = batch.entries[index]
+    if (current.phase !== 'connecting' && current.phase !== 'confirm') return false
+
+    const state = parseHostPairingState(rawState)
+    if (!state) return false
+
+    let next: WireConnectAllEntry
+    switch (state.state) {
+      case 'connecting':
+        next = {
+          candidateId: current.candidateId,
+          name: current.name,
+          platform: current.platform,
+          pairId,
+          phase: 'connecting',
+        }
+        break
+      case 'compare': {
+        next = {
+          candidateId: current.candidateId,
+          name: current.name,
+          platform: current.platform,
+          pairId,
+          phase: 'confirm',
+          confirmCode: state.code,
+          ...(state.matched || current.matched ? { matched: true } : {}),
+        }
+        const relayId = batch.relayIds.get(pairId)
+        if (relayId && state.transcript) {
+          batch.transcripts.set(relayId, state.transcript)
+        }
+        break
+      }
+      case 'added': {
+        const addedHostId = sanitizeText(state.host.id, MAX_HOST_ID_CHARS) ?? undefined
+        const addedHostName =
+          sanitizeText(hostDisplayName(state.host), MAX_LABEL_CHARS) ?? addedHostId
+        next = {
+          candidateId: current.candidateId,
+          name: current.name,
+          platform: current.platform,
+          pairId,
+          phase: 'added',
+          ...(addedHostId ? { addedHostId } : {}),
+          ...(addedHostName ? { addedHostName } : {}),
+        }
+        break
+      }
+      case 'failed':
+        next = {
+          candidateId: current.candidateId,
+          name: current.name,
+          platform: current.platform,
+          pairId,
+          phase: 'failed',
+          reason: state.reason,
+        }
+        break
+      default:
+        return false
+    }
+
+    batch.entries[index] = next
+    this.maybeComputeConnectAllGroupCode(batch)
+    return true
+  }
+
+  private maybeComputeConnectAllGroupCode(batch: ActiveConnectAll): void {
+    if (batch.groupCode || batch.relayIds.size < 2) return
+    const allRelayIds = [...batch.relayIds.values()].sort()
+    if (allRelayIds.length < 2) return
+    for (const relayId of allRelayIds) {
+      if (!batch.transcripts.has(relayId)) return
+    }
+    const batchId = batch.id
+    const transcripts = new Map(batch.transcripts)
+    void groupCodeOf(allRelayIds, transcripts)
+      .then((code) => {
+        if (!code || this.closed || this.activeConnectAll?.id !== batchId) return
+        if (this.activeConnectAll.groupCode !== code) {
+          this.activeConnectAll.groupCode = code
+          this.emitIfChanged()
+        }
+      })
+      .catch(() => {
+        // Individual confirm codes remain usable if group code calculation fails.
+      })
+  }
+
   // The client also checks that the payload belongs to this host before dialing.
   private canUpdateRelay(hostId: string): boolean {
     const row = this.lastBody?.hosts.find((item) => item.id === hostId)
-    if (!row || row.isSsh || row.stopReason === 'removed' || row.stopReason === 'other_account')
+    if (
+      !row ||
+      row.isSsh ||
+      row.wsl ||
+      row.stopReason === 'removed' ||
+      row.stopReason === 'other_account'
+    )
       return false
     const host = this.hub.client().statusOf(hostId)
     return (
       !!host &&
       host.id === hostId &&
       !host.ssh &&
+      !host.wsl &&
       !host.removed &&
       (host.connection.state !== 'stopped' ||
         (host.connection.reason !== 'removed' && host.connection.reason !== 'other_account'))
@@ -1108,6 +1801,40 @@ export class HostsService {
     return this.commitSnapshot(this.buildBody(), true)!
   }
 
+  private async disconnectHost(
+    hostId: string,
+    expectedRevision: number,
+  ): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    if (this.revision === 0 || expectedRevision !== this.revision) {
+      throw new PreviewError('conflict')
+    }
+    if (!this.shownHostIds.has(hostId)) {
+      throw new PreviewError('not_found')
+    }
+    if (!this.isLiveHostId(hostId)) {
+      throw new PreviewError('conflict')
+    }
+    const client = this.hub.client()
+    if (typeof client.disconnect !== 'function') {
+      throw new PreviewError('operation_restricted')
+    }
+    const detail = typeof client.statusOf === 'function' ? client.statusOf(hostId) : null
+    if (
+      detail?.removed ||
+      (detail?.connection.state === 'stopped' && detail.connection.reason === 'removed')
+    ) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (!client.disconnect(hostId)) {
+      throw new PreviewError('conflict')
+    }
+    this.fleetTopology.invalidateHost(hostId)
+    this.fleetTopology.syncOnline(this.onlineHostGenerations())
+    this.workspace.invalidateHost(hostId, null)
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
   // Canonical names live on the computer itself. HostClient.rename changes the
   // connecting device name instead, so the Settings action uses settings.update.
   private async renameHost({
@@ -1183,9 +1910,11 @@ export class HostsService {
       !host ||
       !displayed ||
       host.ssh ||
+      host.wsl ||
       host.removed ||
       host.id !== hostId ||
       displayed.isSsh ||
+      displayed.wsl ||
       displayed.stopReason === 'other_account'
     )
       throw new PreviewError('operation_restricted')
@@ -1263,6 +1992,9 @@ export class HostsService {
     if (!removed) {
       throw new PreviewError('conflict')
     }
+    this.fleetTopology.invalidateHost(hostId)
+    this.fleetTopology.syncOnline(this.onlineHostGenerations())
+    this.workspace.forgetHost(hostId)
     if (this.activePairing?.addedHostId === hostId) {
       this.activePairing = null
     }
@@ -1329,6 +2061,20 @@ export class HostsService {
           }
         }
       }
+      if (this.activeConnectAll) {
+        for (const entry of this.activeConnectAll.entries) {
+          if (entry.phase === 'connecting' || entry.phase === 'confirm') {
+            entry.phase = 'cancelled'
+            if (this.started) {
+              try {
+                this.hub.client().closePairing(entry.pairId)
+              } catch {
+                // Best-effort cancellation of in-flight batch pairing on explicit stop.
+              }
+            }
+          }
+        }
+      }
     } finally {
       this.suppressEmit = false
     }
@@ -1340,7 +2086,7 @@ export class HostsService {
     expectedRevision: number,
   ): Promise<WireHostsSnapshot> {
     const relay = this.requireRelay()
-    if (isPairingInFlight(this.activePairing)) {
+    if (isPairingInFlight(this.activePairing) || this.isConnectAllInFlight()) {
       throw new PreviewError('session_busy')
     }
     await this.ensureStarted()
@@ -1381,13 +2127,345 @@ export class HostsService {
     return this.commitSnapshot(this.buildBody(), true)!
   }
 
+  private async pairRelayAll(
+    expectedRevision: number,
+    requestedIds?: string[],
+  ): Promise<WireHostsSnapshot> {
+    const relay = this.requireRelay()
+    if (isPairingInFlight(this.activePairing) || this.isConnectAllInFlight()) {
+      throw new PreviewError('session_busy')
+    }
+    await this.ensureStarted()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.revision === 0 || expectedRevision !== this.revision) {
+      throw new PreviewError('conflict')
+    }
+    if (this.readIdentityStatus().keyFailed) {
+      throw new PreviewError('host_start_failed')
+    }
+    const currentRelay = this.readOptionalRelaySnapshot()
+    if (!currentRelay?.enabled) {
+      throw new PreviewError('operation_restricted')
+    }
+    const byId = new Map(currentRelay.candidates.map((c) => [c.id, c]))
+    const selected: WireRelayCandidate[] = []
+    if (requestedIds) {
+      for (const candidateId of requestedIds) {
+        if (!this.shownRelayCandidateIds.has(candidateId)) {
+          throw new PreviewError('not_found')
+        }
+        const candidate = byId.get(candidateId)
+        if (!candidate) {
+          throw new PreviewError('conflict')
+        }
+        selected.push(candidate)
+      }
+    } else {
+      for (const candidate of currentRelay.candidates) {
+        if (this.shownRelayCandidateIds.has(candidate.id)) {
+          selected.push(candidate)
+          if (selected.length >= MAX_GROUP_HOSTS) break
+        }
+      }
+    }
+    if (selected.length === 0) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    const pairs = selected.map((candidate) => ({
+      candidate,
+      pairId: ++this.nextPairId,
+    }))
+    const batch: ActiveConnectAll = {
+      id: ++this.nextConnectAllId,
+      entries: pairs.map(({ candidate, pairId }) => ({
+        candidateId: candidate.id,
+        name: candidate.name,
+        platform: candidate.platform,
+        pairId,
+        phase: 'connecting',
+      })),
+      relayIds: new Map(),
+      transcripts: new Map(),
+    }
+    const previous = this.activeConnectAll
+    this.activeConnectAll = batch
+    this.suppressEmit = true
+    try {
+      if (typeof relay.pairGroup === 'function' && pairs.length >= 2) {
+        const mapped = await relay.pairGroup(
+          pairs.map((p) => ({ pairId: p.pairId, candidateId: p.candidate.id })),
+          DEVICE_MODEL,
+        )
+        for (const [pairId, relayId] of mapped.entries()) {
+          batch.relayIds.set(pairId, relayId)
+        }
+        this.maybeComputeConnectAllGroupCode(batch)
+      } else {
+        for (const { pairId, candidate } of pairs) {
+          relay.pair(pairId, candidate.id, DEVICE_MODEL)
+        }
+      }
+    } catch (error) {
+      for (const { pairId } of pairs) {
+        try {
+          this.hub.client().closePairing(pairId)
+        } catch {
+          // Best-effort rollback on partial failure.
+        }
+      }
+      this.activeConnectAll = previous
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    } finally {
+      this.suppressEmit = false
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async matchPairing(
+    pairId: number,
+    match: boolean,
+    reverse: boolean,
+  ): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    const client = this.hub.client()
+    if (typeof client.matchPairing !== 'function') {
+      throw new PreviewError('unsupported_op')
+    }
+    if (
+      this.activePairing &&
+      this.activePairing.pairId === pairId &&
+      this.activePairing.mode === 'relay' &&
+      this.activePairing.phase === 'confirm'
+    ) {
+      client.matchPairing(pairId, match, reverse)
+      this.activePairing = match
+        ? { ...this.activePairing, matched: true }
+        : { pairId, mode: 'relay', phase: 'cancelled' }
+      return this.commitSnapshot(this.buildBody(), true)!
+    }
+    const entry = this.activeConnectAll?.entries.find((item) => item.pairId === pairId)
+    if (entry && entry.phase === 'confirm') {
+      client.matchPairing(pairId, match, reverse)
+      if (match) {
+        entry.matched = true
+      } else {
+        entry.phase = 'cancelled'
+      }
+      return this.commitSnapshot(this.buildBody(), true)!
+    }
+    throw new PreviewError('not_found')
+  }
+
+  private async matchPairingAll(match: boolean): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    const batch = this.activeConnectAll
+    if (!batch) throw new PreviewError('not_found')
+    const client = this.hub.client()
+    if (typeof client.matchPairing !== 'function') {
+      throw new PreviewError('unsupported_op')
+    }
+    let touched = 0
+    for (const entry of batch.entries) {
+      if (entry.phase !== 'confirm') continue
+      if (match && entry.matched) continue
+      client.matchPairing(entry.pairId, match, false)
+      touched += 1
+      if (match) {
+        entry.matched = true
+      } else {
+        entry.phase = 'cancelled'
+      }
+    }
+    if (touched === 0) throw new PreviewError('conflict')
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async cancelPairingAll(): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    const batch = this.activeConnectAll
+    if (!batch) throw new PreviewError('not_found')
+    for (const entry of batch.entries) {
+      if (entry.phase === 'connecting' || entry.phase === 'confirm') {
+        entry.phase = 'cancelled'
+        try {
+          this.hub.client().closePairing(entry.pairId)
+        } catch {
+          // Best-effort cancellation.
+        }
+      }
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async dismissPairingAll(): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    if (this.isConnectAllInFlight()) {
+      throw new PreviewError('session_busy')
+    }
+    this.activeConnectAll = null
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async listWslDistros(): Promise<WireWslDistrosReply> {
+    await this.ensureStarted()
+    const client = this.hub.client() as unknown as WslHostClientLike
+    const known = typeof client.knownHosts === 'function' ? client.knownHosts() : []
+    return await this.wsl.listDistros(known)
+  }
+
+  private async addWslDistro(distro: string, startup: WslStartupMode): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    if (this.readIdentityStatus().keyFailed) {
+      throw new PreviewError('host_start_failed')
+    }
+    const client = this.hub.client() as unknown as WslHostClientLike
+    const pairId = ++this.nextPairId
+    this.suppressEmit = true
+    try {
+      this.wsl.startAdd(client, pairId, distro, startup, DEVICE_MODEL)
+    } finally {
+      this.suppressEmit = false
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async cancelWslAdd(pairId: number): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    const client = this.hub.client() as unknown as WslHostClientLike
+    if (!this.wsl.cancelAdd(client, pairId)) {
+      throw new PreviewError('not_found')
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async dismissWslAdd(distro?: string): Promise<WireHostsSnapshot> {
+    await this.ensureStarted()
+    this.wsl.dismissAdd(distro)
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async readSshConfig(): Promise<WireSshConfigReply> {
+    await this.ensureStarted()
+    const client = this.hub.client() as unknown as SshHostClientLike
+    const known = typeof client.knownHosts === 'function' ? client.knownHosts() : []
+    return this.ssh.readConfig(known)
+  }
+
+  private async manageSshHost(
+    hostId: string,
+    action: WireSshManageReply['action'],
+    manageAction: { kind: 'address'; address: SshAddress } | { kind: 'uninstall'; data: boolean },
+  ): Promise<WireSshManageReply> {
+    await this.ensureStarted()
+    if (this.revision === 0 || !this.shownHostIds.has(hostId)) {
+      throw new PreviewError('not_found')
+    }
+    const client = this.hub.client()
+    const detail = typeof client.statusOf === 'function' ? client.statusOf(hostId) : null
+    if (!detail?.ssh || detail.removed) {
+      throw new PreviewError('operation_restricted')
+    }
+    const reply = await this.ssh.manage(
+      client as unknown as SshHostClientLike,
+      hostId,
+      action,
+      manageAction,
+    )
+    if (reply.ok && action === 'uninstallSsh') {
+      this.fleetTopology.invalidateHost(hostId)
+      this.fleetTopology.syncOnline(this.onlineHostGenerations())
+      this.workspace.forgetHost(hostId)
+      this.remoteAdmin.onHostClosed(hostId)
+    }
+    this.emitIfChanged()
+    return reply
+  }
+
+  private async manageWslHost(
+    hostId: string,
+    action: WireWslManageReply['action'],
+    manageAction:
+      | { kind: 'wake' }
+      | { kind: 'disconnect' }
+      | { kind: 'startup'; startup: WslStartupMode }
+      | { kind: 'uninstall'; data: boolean },
+  ): Promise<WireWslManageReply> {
+    await this.ensureStarted()
+    if (this.revision === 0 || !this.shownHostIds.has(hostId)) {
+      throw new PreviewError('not_found')
+    }
+    const client = this.hub.client()
+    const detail = typeof client.statusOf === 'function' ? client.statusOf(hostId) : null
+    if (!detail?.wsl || detail.removed) {
+      throw new PreviewError('operation_restricted')
+    }
+    const reply = await this.wsl.manage(
+      client as unknown as WslHostClientLike,
+      hostId,
+      action,
+      manageAction,
+    )
+    if (reply.ok && (action === 'disconnectWsl' || action === 'uninstallWsl')) {
+      this.fleetTopology.invalidateHost(hostId)
+      this.fleetTopology.syncOnline(this.onlineHostGenerations())
+      if (action === 'uninstallWsl') {
+        this.workspace.forgetHost(hostId)
+      } else {
+        this.workspace.invalidateHost(hostId, null)
+      }
+      this.remoteAdmin.onHostClosed(hostId)
+    }
+    this.emitIfChanged()
+    return reply
+  }
+
+  private requireShownHostForAdmin(hostId: string): void {
+    if (!this.started || !this.shownHostIds.has(hostId)) {
+      throw new PreviewError('operation_restricted')
+    }
+  }
+
+  private setFleetTopology(active: boolean): WireFleetTopologyReply {
+    // Never start RemoteHub or open new connections; only poll already-online hosts.
+    const changed = this.fleetTopology.setActive(active, this.onlineHostGenerations())
+    if (changed) {
+      this.emitIfChanged()
+    }
+    return { active }
+  }
+
   async handle(
     id: number,
     _token: number,
     data: unknown,
-  ): Promise<WireHostsSnapshot | HostSettingsView | FleetView | HostFilesView> {
+  ): Promise<
+    | WireHostsSnapshot
+    | HostSettingsView
+    | FleetView
+    | HostFilesView
+    | WireFleetTopologyReply
+    | WorkspacePageResponse
+    | WireWslDistrosReply
+    | WireWslManageReply
+    | WireSshConfigReply
+    | WireSshManageReply
+    | WireRemoteDevicesSnapshot
+    | WireRemoteDeviceActivityReply
+    | WireRemotePairSession
+    | WireRemotePairShortCodeReply
+    | { action: 'remoteRemoveDevice'; hostId: string; deviceId: string; removed: boolean }
+  > {
     if (this.closed) throw new PreviewError('operation_restricted')
     if (!Number.isSafeInteger(id) || id < 0) throw new PreviewError('invalid_session_id')
+    if (isRecord(data) && data.action === 'workspacePage') {
+      if (id !== 0) throw new PreviewError('invalid_session_id')
+      try {
+        return await this.workspace.handle(data)
+      } catch (error) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+    }
     if (isRecord(data) && data.action === 'fleetUpdates') {
       if (id !== 0) throw new PreviewError('invalid_session_id')
       try {
@@ -1422,7 +2500,8 @@ export class HostsService {
     }
     const request = parseRequest(data)
     if (
-      (request.action === 'rename' ||
+      (request.action === 'disconnect' ||
+        request.action === 'rename' ||
         request.action === 'renameDevice' ||
         request.action === 'sshAutoUpdate' ||
         request.action === 'hostAddresses' ||
@@ -1432,7 +2511,32 @@ export class HostsService {
         request.action === 'enableRelay' ||
         request.action === 'refreshRelay' ||
         request.action === 'disableRelay' ||
-        request.action === 'pairRelay') &&
+        request.action === 'pairRelay' ||
+        request.action === 'pairRelayAll' ||
+        request.action === 'matchPairing' ||
+        request.action === 'matchPairingAll' ||
+        request.action === 'cancelPairingAll' ||
+        request.action === 'dismissPairingAll' ||
+        request.action === 'sshConfig' ||
+        request.action === 'changeSsh' ||
+        request.action === 'uninstallSsh' ||
+        request.action === 'wslDistros' ||
+        request.action === 'addWsl' ||
+        request.action === 'cancelWslAdd' ||
+        request.action === 'dismissWslAdd' ||
+        request.action === 'wakeWsl' ||
+        request.action === 'disconnectWsl' ||
+        request.action === 'setWslStartup' ||
+        request.action === 'uninstallWsl' ||
+        request.action === 'remoteDevices' ||
+        request.action === 'remoteDeviceActivity' ||
+        request.action === 'remoteRenameDevice' ||
+        request.action === 'remoteRemoveDevice' ||
+        request.action === 'remotePairStart' ||
+        request.action === 'remotePairAnswer' ||
+        request.action === 'remotePairClose' ||
+        request.action === 'remotePairShortCode' ||
+        request.action === 'fleetTopology') &&
       id !== 0
     ) {
       throw new PreviewError('invalid_session_id')
@@ -1442,6 +2546,9 @@ export class HostsService {
         case 'list':
         case 'refresh':
           await this.ensureStarted()
+          if (this.fleetTopology.isActive()) {
+            this.fleetTopology.syncOnline(this.onlineHostGenerations())
+          }
           return this.commitSnapshot(this.buildBody(), true)!
         case 'sshAutoUpdate':
           return await this.setSshAutoUpdate(request.expectedRevision, request.enabled)
@@ -1457,12 +2564,26 @@ export class HostsService {
           return await this.startLinkPairing(request.link, request)
         case 'addSsh':
           return await this.startSshAdd(request.address)
+        case 'sshConfig':
+          return await this.readSshConfig()
+        case 'changeSsh':
+          return await this.manageSshHost(request.hostId, 'changeSsh', {
+            kind: 'address',
+            address: request.address,
+          })
+        case 'uninstallSsh':
+          return await this.manageSshHost(request.hostId, 'uninstallSsh', {
+            kind: 'uninstall',
+            data: request.data,
+          })
         case 'cancelPairing':
           return await this.cancelPairing(request.pairId)
         case 'dismissPairing':
           return await this.dismissPairing()
         case 'reconnect':
           return await this.reconnectHost(request.hostId)
+        case 'disconnect':
+          return await this.disconnectHost(request.hostId, request.expectedRevision)
         case 'rename':
         case 'renameDevice':
           return await this.renameHost(request)
@@ -1476,6 +2597,69 @@ export class HostsService {
           return this.disableRelay()
         case 'pairRelay':
           return await this.pairRelay(request.candidateId, request.revision)
+        case 'pairRelayAll':
+          return await this.pairRelayAll(request.revision, request.candidateIds)
+        case 'matchPairing':
+          return await this.matchPairing(request.pairId, request.match, request.reverse)
+        case 'matchPairingAll':
+          return await this.matchPairingAll(request.match)
+        case 'cancelPairingAll':
+          return await this.cancelPairingAll()
+        case 'dismissPairingAll':
+          return await this.dismissPairingAll()
+        case 'wslDistros':
+          return await this.listWslDistros()
+        case 'addWsl':
+          return await this.addWslDistro(request.distro, request.startup)
+        case 'cancelWslAdd':
+          return await this.cancelWslAdd(request.pairId)
+        case 'dismissWslAdd':
+          return await this.dismissWslAdd(request.distro)
+        case 'wakeWsl':
+          return await this.manageWslHost(request.hostId, 'wakeWsl', { kind: 'wake' })
+        case 'disconnectWsl':
+          return await this.manageWslHost(request.hostId, 'disconnectWsl', { kind: 'disconnect' })
+        case 'setWslStartup':
+          return await this.manageWslHost(request.hostId, 'setWslStartup', {
+            kind: 'startup',
+            startup: request.startup,
+          })
+        case 'uninstallWsl':
+          return await this.manageWslHost(request.hostId, 'uninstallWsl', {
+            kind: 'uninstall',
+            data: request.data,
+          })
+        case 'remoteDevices':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.readDevices(request.hostId)
+        case 'remoteDeviceActivity':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.readDeviceActivity(request.hostId, request.deviceId)
+        case 'remoteRenameDevice':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.renameDevice(request.hostId, request.deviceId, request.name)
+        case 'remoteRemoveDevice':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.removeSelfDevice(request.hostId, request.deviceId, true)
+        case 'remotePairStart':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.startPair(request.hostId)
+        case 'remotePairAnswer':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.answerPair(
+            request.hostId,
+            request.codeId,
+            request.add,
+            request.name,
+          )
+        case 'remotePairClose':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.closePair(request.hostId, request.codeId)
+        case 'remotePairShortCode':
+          this.requireShownHostForAdmin(request.hostId)
+          return await this.remoteAdmin.createShortCode(request.hostId, request.codeId)
+        case 'fleetTopology':
+          return this.setFleetTopology(request.active)
       }
     } catch (error) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -1486,13 +2670,21 @@ export class HostsService {
     if (this.closed) return
     this.closed = true
     this.fleet.close()
+    this.fleetTopology.close()
+    this.workspace.close()
     ++this.relayOpSeq
     this.shownRelayCandidateIds.clear()
     const inFlightPairId =
       !this.redeeming && isPairingInFlight(this.activePairing) ? this.activePairing!.pairId : null
+    const inFlightBatchPairIds = this.activeConnectAll
+      ? this.activeConnectAll.entries
+          .filter((entry) => entry.phase === 'connecting' || entry.phase === 'confirm')
+          .map((entry) => entry.pairId)
+      : []
     this.redeeming?.abort()
     this.redeeming = null
     this.activePairing = null
+    this.activeConnectAll = null
     this.unsubscribe?.()
     this.unsubscribe = null
     const relay = this.getRelay()
@@ -1503,13 +2695,24 @@ export class HostsService {
         // Best-effort relay cleanup during shutdown.
       }
     }
-    if (inFlightPairId !== null && this.started) {
+    const client = this.started ? this.hub.client() : null
+    this.wsl.close(client as unknown as WslHostClientLike | null)
+    if (inFlightPairId !== null && client) {
       try {
-        this.hub.client().closePairing(inFlightPairId)
+        client.closePairing(inFlightPairId)
       } catch {
         // Best-effort cleanup during shutdown.
       }
     }
+    for (const pairId of inFlightBatchPairIds) {
+      if (!client) break
+      try {
+        client.closePairing(pairId)
+      } catch {
+        // Best-effort cleanup during shutdown.
+      }
+    }
+    await this.remoteAdmin.close()
     await this.files.close()
   }
 }

@@ -55,12 +55,17 @@ fn checked_ago(t: Theme, timestamp: i64, now: i64) -> Option<String> {
 
 pub(super) fn subtitle(t: Theme, server: &SshServer) -> String {
     let mut parts = vec![address(server)];
-    if let Some(os) = match server.remote_os.as_deref() {
-        Some("linux") => Some("Linux"),
-        Some("darwin") => Some("macOS"),
-        Some("windows") => Some("Windows"),
-        _ => None,
-    } {
+    if let Some(os) = server
+        .remote_os_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(match server.remote_os.as_deref() {
+            Some("linux") => Some("Linux"),
+            Some("darwin") => Some("macOS"),
+            Some("windows") => Some("Windows"),
+            _ => None,
+        })
+    {
         parts.push(os.to_owned());
     }
     if let Some(ago) = server.checked_at.and_then(|timestamp| {
@@ -74,6 +79,9 @@ pub(super) fn subtitle(t: Theme, server: &SshServer) -> String {
             t.setting("sshServers.edit.checkedAgo")
                 .replace("{{ago}}", &ago),
         );
+    }
+    if let Some(ms) = server.latency_ms.filter(|&ms| ms > 0) {
+        parts.push(format!("{ms} ms"));
     }
     parts.join(" · ")
 }

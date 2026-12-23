@@ -3,21 +3,28 @@
 // outbound-only HostClient (direct link and SSH, never inbound remote control), and exposes
 // generation-isolated, bounded HostRequester ports plus normalized RemoteEvent notifications.
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { access, constants as fsConstants, lstat, mkdir, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import process from 'node:process'
 import { clearTimeout, setTimeout } from 'node:timers'
 import type { HostEvent, HostMethod, HostParams, HostResult } from '@shared/agent-host'
+import type { HarnessId } from '@shared/agents'
 import { isControlStep, type SurfaceControl } from '@shared/control'
 import { writeLog } from '@shared/log/process-log'
 import { platformName } from '@shared/platform'
 import type { PortChannel } from '@shared/port-channel'
 import { PortRequestError, type PortError, type PortErrorCode } from '@shared/port-rpc'
 import { MAX_DEVICE_FIELD, normalizeDeviceName } from '@shared/remote/device'
+import type { LaneTarget } from '@shared/remote/data-lane'
+import type { MuxStream } from '@shared/remote/stream-mux'
 import type { RunningWork } from '@shared/ipc'
 import type { RemoteStatus } from '@shared/remote/status'
+import type { RemoteMarketAdmin } from './live-market-servers'
 import type { HostAdminParams, HostInfo, HostSettingsPart } from '@shared/remote/host-admin'
+import type { HostInboxStatus } from '@shared/remote/inbox'
+import type { DiscoveredLoopbackPort, UserForwardsStatus } from '@shared/remote/user-forwards'
 import type { SettingsPatch } from '@shared/settings'
 import type { UpdateConfirmationAction, UpdateStatus } from '@shared/updates'
 import {
@@ -52,6 +59,7 @@ import {
   type HostClientOptions,
   type RelayClient,
 } from '../../../src/remote-host/client'
+import type { OpenDataStreamOptions } from '../../../src/remote-host/data-lane'
 import { HostStore } from '../../../src/remote-host/hosts'
 import { installNodeRemoteRuntime } from '../../../src/remote-host/node-channel'
 import { loadPeers } from '../../../src/remote-host/peers'
@@ -75,6 +83,17 @@ export type RemoteEvent =
   | { type: 'pairing'; pairId: number; state: HostPairingState }
   | { type: 'event'; hostId: string; event: HostEvent }
   | { type: 'closed' | 'resync'; hostId: string }
+
+export interface RemoteDataControlPort {
+  readonly generation: number
+  info(): Promise<HostInfo>
+  settingsGet(): Promise<HostSettingsPart>
+  settingsUpdate(patch: SettingsPatch): Promise<HostSettingsPart>
+  forwardsStatus(): Promise<UserForwardsStatus>
+  disconnectAllForwards(): Promise<UserForwardsStatus>
+  listHostPorts(): Promise<DiscoveredLoopbackPort[]>
+  inboxStatus(): Promise<HostInboxStatus>
+}
 
 export interface RemoteTerminalPort extends Pick<TerminalsApi, 'request' | 'onEvent'> {
   allowed(): boolean
@@ -557,6 +576,30 @@ class RemoteHostPort implements PortChannel, HostRequester {
       get: () => request(),
       update: (patch: SettingsPatch, expectedComputerApps?: Update['expectedComputerApps']) =>
         request(expectedComputerApps === undefined ? { patch } : { patch, expectedComputerApps }),
+      setAgentBinary: (harnessId: HarnessId, path: string): Promise<HostSettingsPart> => {
+        if (this.closed || !this.hooks.isActive()) throw new PreviewError('session_closed')
+        if (!this.hooks.isOnline()) throw new PreviewError('agent_unavailable')
+        return this.enqueueRequest(
+          'settings.setAgentBinary',
+          { harnessId, path },
+          false,
+        ) as Promise<HostSettingsPart>
+      },
+    }
+  }
+
+  asMarketAdminPort(): RemoteMarketAdmin {
+    const settings = this.asSettingsPort()
+    return {
+      getSettings: settings.get,
+      updateSettings: settings.update,
+      setKeys: async (patch) => {
+        if (this.closed || !this.hooks.isActive()) throw new PreviewError('session_closed')
+        if (!this.hooks.isOnline()) throw new PreviewError('agent_unavailable')
+        return this.enqueueRequest('marketplace.setKeys', { patch }, false) as ReturnType<
+          RemoteMarketAdmin['setKeys']
+        >
+      },
     }
   }
 
@@ -587,6 +630,36 @@ class RemoteHostPort implements PortChannel, HostRequester {
       confirm: (requestId: string, action: UpdateConfirmationAction) =>
         request('updates.confirm', { requestId, action }),
     }
+  }
+
+  // Keep the host-admin scope finite. Never forward a method supplied by the view.
+  asDataControlPort(): RemoteDataControlPort {
+    const request = <T>(method: string, params?: unknown): Promise<T> => {
+      if (this.closed || !this.hooks.isActive()) throw new PreviewError('session_closed')
+      if (!this.hooks.isOnline()) throw new PreviewError('agent_unavailable')
+      return this.enqueueRequest(method, params, false) as Promise<T>
+    }
+    return {
+      generation: this.generation,
+      info: () => request<HostInfo>('host.info'),
+      settingsGet: () => request<HostSettingsPart>('settings.get'),
+      settingsUpdate: (patch: SettingsPatch) =>
+        request<HostSettingsPart>('settings.update', { patch }),
+      forwardsStatus: () => request<UserForwardsStatus>('forwards.status'),
+      disconnectAllForwards: () => request<UserForwardsStatus>('forwards.disconnectAll'),
+      listHostPorts: () => request<DiscoveredLoopbackPort[]>('forwards.listPorts'),
+      inboxStatus: () => request<HostInboxStatus>('inbox.status'),
+    }
+  }
+
+  readRemoteStatus(): Promise<RemoteStatus> {
+    if (this.closed || !this.hooks.isActive()) {
+      return Promise.reject(new PreviewError('session_closed'))
+    }
+    if (!this.hooks.isOnline()) {
+      return Promise.reject(new PreviewError('agent_unavailable'))
+    }
+    return this.enqueueRequest('remote.status', undefined, false) as Promise<RemoteStatus>
   }
 
   asTerminalPort(): RemoteTerminalPort {
@@ -939,6 +1012,7 @@ class RemoteHostPort implements PortChannel, HostRequester {
 export class RemoteHub {
   readonly relay: LiveRemoteRelay
   private hostClient: HostClient | null = null
+  private clientDeviceId: string | null = null
   private rtcFactory: RtcFactory | null = null
   private starting: Promise<void> | null = null
   private closing: Promise<void> | null = null
@@ -1011,6 +1085,71 @@ export class RemoteHub {
     return this.hostClient.list().map(toRemoteHostRow)
   }
 
+  /** Returns the local outbound device ID once started, or null while stopped/closed. */
+  deviceId(): string | null {
+    return this.closed || !this.hostClient ? null : this.clientDeviceId
+  }
+
+  /** Returns known paired host statuses from the active HostClient without auto-starting it. */
+  knownHosts(): HostStatus[] {
+    if (this.closed || !this.hostClient) return []
+    return this.hostClient.list()
+  }
+
+  /** Reports whether an online paired host is reached directly or over a relay. */
+  viaOfHost(hostId: string): 'direct' | 'relay' {
+    if (this.closed || !this.hostClient) return 'relay'
+    const status = this.hostClient.statusOf(hostId)
+    return status !== null && status.connection.state === 'online' && 'address' in status.connection
+      ? 'direct'
+      : 'relay'
+  }
+
+  /** Opens a data-lane MuxStream to an already-online paired host without auto-starting RemoteHub. */
+  openDataStream(
+    hostId: string,
+    target: LaneTarget,
+    meta?: Record<string, unknown>,
+    options?: OpenDataStreamOptions,
+  ): Promise<MuxStream> {
+    if (this.closed) return Promise.reject(new PreviewError('session_closed'))
+    if (typeof hostId !== 'string' || hostId.length === 0 || hostId.length > MAX_HOST_ID_CHARS) {
+      return Promise.reject(new PreviewError('invalid_request'))
+    }
+    if (!this.hostClient || !this.hostClient.online(hostId)) {
+      return Promise.reject(new PreviewError('agent_unavailable'))
+    }
+    if (typeof this.hostClient.openDataStream !== 'function') {
+      return Promise.reject(new PreviewError('operation_restricted'))
+    }
+    return this.hostClient.openDataStream(hostId, target, meta, options)
+  }
+
+  /**
+   * Opens a data-lane MuxStream only when `hostId` is still online on the exact `generation`.
+   * Prevents stale tunnel or port-discovery requests from binding to a reconnected session.
+   */
+  openDataStreamForGeneration(
+    hostId: string,
+    generation: number,
+    target: LaneTarget,
+    meta?: Record<string, unknown>,
+    options?: OpenDataStreamOptions,
+  ): Promise<MuxStream> {
+    if (!Number.isSafeInteger(generation) || generation <= 0) {
+      return Promise.reject(new PreviewError('invalid_request'))
+    }
+    try {
+      const active = this.activeOnlinePort(hostId)
+      if (active.generation !== generation) {
+        return Promise.reject(new PreviewError('session_closed'))
+      }
+    } catch (error) {
+      return Promise.reject(error)
+    }
+    return this.openDataStream(hostId, target, meta, options)
+  }
+
   client(): HostClient {
     if (this.closed) throw new PreviewError('session_closed')
     if (!this.hostClient) throw new PreviewError('session_not_started')
@@ -1021,11 +1160,27 @@ export class RemoteHub {
     return this.activeOnlinePort(hostId).asRequester()
   }
 
+  /**
+   * Returns a HostRequester bound to the host's current online port and connection generation,
+   * without starting RemoteHub or opening any new connection.
+   */
+  workspacePort(hostId: string): { generation: number; port: HostRequester } {
+    const active = this.activeOnlinePort(hostId)
+    return {
+      generation: active.generation,
+      port: active.asRequester(),
+    }
+  }
+
   settingsGeneration(hostId: string): number | null {
     const port = this.ports.get(hostId)
     return !this.closed && this.hostClient?.online(hostId) && port && !port.isClosed
       ? port.generation
       : null
+  }
+
+  marketAdminPort(hostId: string): RemoteMarketAdmin {
+    return this.activeOnlinePort(hostId).asMarketAdminPort()
   }
 
   settingsPort(hostId: string) {
@@ -1034,6 +1189,21 @@ export class RemoteHub {
 
   updatesPort(hostId: string) {
     return this.activeOnlinePort(hostId).asUpdatesPort()
+  }
+
+  dataControlPort(hostId: string): RemoteDataControlPort {
+    return this.activeOnlinePort(hostId).asDataControlPort()
+  }
+
+  /**
+   * Reads `remote.status` over an already-online paired host connection without starting
+   * RemoteHub or initiating any new connection. Returns the active port generation so callers
+   * can reject stale replies after reconnects or disconnects.
+   */
+  async readRemoteStatus(hostId: string): Promise<{ generation: number; status: RemoteStatus }> {
+    const port = this.activeOnlinePort(hostId)
+    const status = await port.readRemoteStatus()
+    return { generation: port.generation, status }
   }
 
   terminalPort(hostId: string): RemoteTerminalPort {
@@ -1087,6 +1257,7 @@ export class RemoteHub {
       this.ports.clear()
       const client = this.hostClient
       this.hostClient = null
+      this.clientDeviceId = null
       this.rtcFactory = null
       try {
         await client?.stop()
@@ -1121,11 +1292,13 @@ export class RemoteHub {
     if (this.closed) throw new PreviewError('session_closed')
 
     let key: Awaited<ReturnType<typeof importKeyPair>>
+    let ownDeviceId: string
     let hosts: HostStore
     let platform: string
     try {
       await checkHostsStore(this.profile)
       key = await importKeyPair(Buffer.from(deviceIdentity.privateKey, 'base64'))
+      ownDeviceId = createHash('sha256').update(key.publicKey).digest('hex').slice(0, 32)
       const loadHosts = this.options.loadHosts ?? ((dir, log) => HostStore.load(dir, log))
       hosts = await loadHosts(this.profile, hostStoreLog)
       platform = await (this.options.platform ?? defaultPlatform)()
@@ -1206,12 +1379,14 @@ export class RemoteHub {
     }
 
     this.hostClient = hostClient
+    this.clientDeviceId = ownDeviceId
     this.ready = false
     this.startingClient = true
     try {
       hostClient.start()
     } catch (error) {
       this.hostClient = null
+      this.clientDeviceId = null
       this.rtcFactory = null
       await hostClient.stop().catch(() => {})
       throw error instanceof PreviewError ? error : new PreviewError('host_start_failed')

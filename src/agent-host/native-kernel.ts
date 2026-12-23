@@ -88,6 +88,8 @@ export interface HostKernel
   sha256(data: Buffer): Promise<string>
   crc32Update(crc: number, chunk: Uint8Array): number
   windowsCodePages(): number[]
+  monitorPower(listener: (state: 'suspend' | 'resume') => void): { close(): void }
+  setIdleSleepBlocked(active: boolean): void
   encodeEntryJson(json: string): string | null
   decodeEntryJson(raw: string): string | null
   compactEdit(before: string, after: string): Promise<string | null>

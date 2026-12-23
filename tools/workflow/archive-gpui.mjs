@@ -50,6 +50,11 @@ try {
     'runtime/session-router.cjs',
     'runtime/agy-worker.cjs',
     'runtime/cline-host.cjs',
+    'runtime/plugin-host.cjs',
+    'runtime/agents-cli.cjs',
+    'runtime/kettu-mcp-bridge' + suffix,
+    ...(process.platform === 'win32' ? [] : ['runtime/kettu-web-surface']),
+    'runtime/quickjs.wasm',
   ]) {
     const stat = statSync(join(desktop, file))
     assert(stat.isFile() && stat.size > 0, `Expected a nonempty ${file}`)

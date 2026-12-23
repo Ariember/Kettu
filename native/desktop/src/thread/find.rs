@@ -1,0 +1,1206 @@
+//! In-page conversation find bar and store (`Ctrl+F` / `Cmd+F`), aligned with
+//! upstream `stores/find.ts` (`shown` / `revealed` / `asked`) and `FindInSession`.
+//! Provides live match counting, Prev/Next/Close controls, exact occurrence scroll
+//! positioning, automatic unfolding of hidden code/tool blocks, and real-time
+//! text highlighting in the conversation body without closing on outside click.
+use std::{ops::Range, sync::Arc};
+
+use gpui::{
+    AnyElement, BoxShadow, Context, Entity, Focusable as _, KeyDownEvent, MouseButton,
+    Subscription, Window, div, prelude::*, px,
+};
+use gpui_component::{
+    input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
+
+use crate::{
+    Message, Page, Workbench,
+    keys::{is_ime_preedit, matches_binding},
+    session::Session,
+    ui::{Theme, icon, row},
+};
+
+use super::selection::FindMarks;
+
+const MIN_QUERY_CHARS: usize = 2;
+const MAX_OCCURRENCES_PER_ENTRY: usize = 2_000;
+const MAX_TOTAL_OCCURRENCES: usize = 5_000;
+const PREFILL_MAX_CHARS: usize = 100;
+
+/// One matching message in the active session and how many occurrences it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FindEntryMatch {
+    pub(super) msg_ix: usize,
+    pub(super) occurrences: usize,
+}
+
+/// Active occurrence cursor across `matches` (oldest first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FindCursor {
+    match_slot: usize,
+    occurrence: usize,
+}
+
+/// Target entry asked to unfold and scroll into view (mirrors upstream `FindReveal`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FindReveal {
+    pub(super) msg_ix: usize,
+    pub(super) occurrence: usize,
+    pub(super) nonce: u64,
+    pub(super) words: Arc<[String]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionStamp {
+    session_ix: usize,
+    len: usize,
+    history_revision: u64,
+    tail_revision: u64,
+}
+
+impl SessionStamp {
+    fn of(session_ix: usize, session: &Session) -> Self {
+        Self {
+            session_ix,
+            len: session.messages.len(),
+            history_revision: session.history_revision,
+            tail_revision: session.tail_revision,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ThreadFind {
+    open: bool,
+    session_ix: Option<usize>,
+    input: Option<Entity<InputState>>,
+    input_sub: Option<Subscription>,
+    last_zh: Option<bool>,
+    query: String,
+    words: Arc<[String]>,
+    ready: bool,
+    matches: Vec<FindEntryMatch>,
+    total_occurrences: usize,
+    capped: bool,
+    cursor: Option<FindCursor>,
+    reveal: Option<FindReveal>,
+    pending_scroll_nonce: u64,
+    nonce_seq: u64,
+    stamp: Option<SessionStamp>,
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7a3 | 0xf900..=0xfaff
+    )
+}
+
+/// Splits and case-folds query text into non-empty search terms.
+pub(super) fn query_words(raw: &str) -> Vec<String> {
+    raw.split_whitespace()
+        .map(|part| part.to_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Mirrors upstream `@shared/search-fold#longEnough`: requires >=2 chars total
+/// across terms, or >=1 CJK character so single-character Chinese/Japanese/Korean
+/// searches work immediately.
+pub(super) fn query_long_enough(words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let mut chars = 0usize;
+    for word in words {
+        for ch in word.chars() {
+            if is_cjk(ch) {
+                return true;
+            }
+            chars += 1;
+            if chars >= MIN_QUERY_CHARS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Finds all case-insensitive match byte ranges in `raw` for `words`, skipping
+/// `pad_bytes` (inline code pill padding spaces in `SelectableText`) and safely
+/// preserving UTF-8 char boundaries even when `char::to_lowercase` changes length.
+pub(super) fn find_match_ranges(
+    raw: &str,
+    words: &[String],
+    pad_bytes: &[usize],
+    limit: usize,
+) -> Vec<Range<usize>> {
+    if raw.is_empty() || words.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let mut unique: Vec<&str> = Vec::with_capacity(words.len());
+    for word in words {
+        if !word.is_empty() && !unique.contains(&word.as_str()) {
+            unique.push(word.as_str());
+        }
+    }
+    if unique.is_empty() {
+        return Vec::new();
+    }
+
+    // Build folded lowercase string + byte-offset map back into `raw`.
+    let mut folded = String::with_capacity(raw.len());
+    let mut orig_starts: Vec<usize> = Vec::with_capacity(raw.len() + 1);
+    let mut orig_ends: Vec<usize> = Vec::with_capacity(raw.len() + 1);
+
+    for (orig_start, ch) in raw.char_indices() {
+        if !pad_bytes.is_empty() && pad_bytes.binary_search(&orig_start).is_ok() {
+            continue;
+        }
+        let orig_end = orig_start + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            let len = lower_ch.len_utf8();
+            folded.push(lower_ch);
+            for _ in 0..len {
+                orig_starts.push(orig_start);
+                orig_ends.push(orig_end);
+            }
+        }
+    }
+    if folded.is_empty() {
+        return Vec::new();
+    }
+
+    let folded_ranges = folded_match_spans(&folded, &unique, limit);
+    let mut mapped: Vec<Range<usize>> = Vec::with_capacity(folded_ranges.len());
+    for span in folded_ranges {
+        let Some(&start) = orig_starts.get(span.start) else {
+            continue;
+        };
+        let Some(&end) = orig_ends.get(span.end.saturating_sub(1)) else {
+            continue;
+        };
+        if start >= end || end > raw.len() {
+            continue;
+        }
+        if let Some(last) = mapped.last_mut()
+            && start <= last.end
+        {
+            if end > last.end {
+                last.end = end;
+            }
+        } else {
+            mapped.push(start..end);
+        }
+    }
+    mapped
+}
+
+fn folded_match_spans(folded: &str, unique: &[&str], limit: usize) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    if unique.len() == 1 {
+        let needle = unique[0];
+        let mut from = 0;
+        while out.len() < limit
+            && let Some(rel) = folded[from..].find(needle)
+        {
+            let s = from + rel;
+            let e = s + needle.len();
+            out.push(s..e);
+            from = e;
+        }
+        return out;
+    }
+
+    let mut positions: Vec<Option<usize>> = unique.iter().map(|w| folded.find(w)).collect();
+    loop {
+        let mut best_idx = None;
+        let mut best_pos = usize::MAX;
+        for (idx, pos) in positions.iter().enumerate() {
+            if let Some(p) = *pos
+                && p < best_pos
+            {
+                best_pos = p;
+                best_idx = Some(idx);
+            }
+        }
+        let Some(idx) = best_idx else {
+            break;
+        };
+        let word = unique[idx];
+        let end = best_pos + word.len();
+        if let Some(last) = out.last_mut()
+            && best_pos < last.end
+        {
+            if end > last.end {
+                last.end = end;
+            }
+        } else {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(best_pos..end);
+        }
+        positions[idx] = folded
+            .get(end..)
+            .and_then(|rest| rest.find(word).map(|r| end + r));
+    }
+    out
+}
+
+fn message_match_count(msg: &Message, words: &[String], limit: usize) -> Option<usize> {
+    if words.is_empty() || limit == 0 {
+        return None;
+    }
+    let combined;
+    let text: &str = match msg {
+        Message::User(s) | Message::Assistant(s) => s.as_str(),
+        Message::Tool { title, body, .. } => {
+            if body.trim().is_empty() {
+                title.as_str()
+            } else {
+                combined = format!("{title}\n{body}");
+                combined.as_str()
+            }
+        }
+        Message::Permission { title, detail, .. } => {
+            if detail.trim().is_empty() {
+                title.as_str()
+            } else {
+                combined = format!("{title}\n{detail}");
+                combined.as_str()
+            }
+        }
+        Message::Deck => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let folded = text.to_lowercase();
+    if !words.iter().all(|word| folded.contains(word.as_str())) {
+        return None;
+    }
+    let mut unique: Vec<&str> = Vec::with_capacity(words.len());
+    for word in words {
+        if !word.is_empty() && !unique.contains(&word.as_str()) {
+            unique.push(word.as_str());
+        }
+    }
+    let count = folded_match_spans(&folded, &unique, limit).len();
+    (count > 0).then_some(count)
+}
+
+fn prefill_from_selection(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > PREFILL_MAX_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn find_bar_icon_btn(
+    id: &'static str,
+    glyph: &'static str,
+    tip: &'static str,
+    enabled: bool,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    row()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(tip)
+        .size(px(26.))
+        .flex_shrink_0()
+        .justify_center()
+        .rounded(px(7.))
+        .when(enabled, |s| {
+            s.cursor_pointer()
+                .hover(|h| h.bg(t.c("bg-hover")))
+                .active(|a| a.bg(t.c("bg-selected")))
+        })
+        .when(!enabled, |s| s.opacity(0.36))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(icon(glyph, 14., t.c("text-secondary")))
+}
+
+fn find_bar_shadow(t: Theme) -> Vec<BoxShadow> {
+    let edge = t
+        .c("border-default")
+        .opacity(if t.dark { 0.85 } else { 0.65 });
+    vec![
+        BoxShadow::new(px(0.), px(1.), edge).blur_radius(px(2.)),
+        BoxShadow::new(px(0.), px(10.), t.c("shell-scrim")).blur_radius(px(24.)),
+    ]
+}
+
+impl ThreadFind {
+    pub(crate) fn is_open_for(&self, session_ix: usize) -> bool {
+        self.open && self.session_ix == Some(session_ix)
+    }
+
+    pub(super) fn input_value(&self, cx: &gpui::App) -> String {
+        self.input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn clear_if_not_session(&mut self, session_ix: usize) {
+        if self.open && self.session_ix != Some(session_ix) {
+            self.clear_state();
+        }
+    }
+
+    pub(super) fn active_target(&self) -> Option<(usize, usize)> {
+        let cur = self.cursor?;
+        let entry = self.matches.get(cur.match_slot)?;
+        let occ = cur.occurrence.min(entry.occurrences.saturating_sub(1));
+        Some((entry.msg_ix, occ))
+    }
+
+    pub(super) fn resolved_global_index(&self) -> Option<usize> {
+        let cur = self.cursor?;
+        let entry = self.matches.get(cur.match_slot)?;
+        let mut offset = 0usize;
+        for m in self.matches.iter().take(cur.match_slot) {
+            offset += m.occurrences;
+        }
+        let clamped = cur.occurrence.min(entry.occurrences.saturating_sub(1));
+        Some(offset + clamped)
+    }
+
+    pub(super) fn build_find_marks(&self, session_ix: usize, t: Theme) -> Option<FindMarks> {
+        if !self.is_open_for(session_ix) || !self.ready || self.words.is_empty() {
+            return None;
+        }
+        let (active_msg_ix, active_occurrence) = self
+            .active_target()
+            .map_or((None, 0), |(m, o)| (Some(m), o));
+        Some(FindMarks {
+            words: self.words.clone(),
+            active_msg_ix,
+            active_occurrence,
+            match_color: t.c("match"),
+            active_color: t
+                .c("attention-dot")
+                .opacity(if t.dark { 0.48 } else { 0.36 }),
+        })
+    }
+
+    /// Takes a newly armed reveal once per `nonce` so `render_thread` expands hidden
+    /// blocks and scrolls to the exact occurrence without fighting user scrolling.
+    pub(super) fn take_pending_scroll_reveal(&mut self, session_ix: usize) -> Option<FindReveal> {
+        if !self.is_open_for(session_ix) {
+            return None;
+        }
+        let reveal = self.reveal.as_ref()?;
+        if reveal.nonce == self.pending_scroll_nonce {
+            return None;
+        }
+        self.pending_scroll_nonce = reveal.nonce;
+        Some(reveal.clone())
+    }
+
+    pub(super) fn on_messages_changed(&mut self, session_ix: usize, from: usize, prepended: usize) {
+        if self.session_ix != Some(session_ix) {
+            return;
+        }
+        if prepended > 0 {
+            for entry in &mut self.matches {
+                if entry.msg_ix >= from {
+                    entry.msg_ix += prepended;
+                }
+            }
+            if let Some(reveal) = &mut self.reveal
+                && reveal.msg_ix >= from
+            {
+                reveal.msg_ix += prepended;
+            }
+        }
+        self.stamp = None;
+    }
+
+    pub(super) fn clear_state(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.words = Arc::from([]);
+        self.ready = false;
+        self.matches.clear();
+        self.total_occurrences = 0;
+        self.capped = false;
+        self.cursor = None;
+        self.reveal = None;
+        self.pending_scroll_nonce = 0;
+        self.stamp = None;
+    }
+
+    fn arm_reveal(&mut self, msg_ix: usize, occurrence: usize) {
+        self.nonce_seq = self.nonce_seq.wrapping_add(1).max(1);
+        self.reveal = Some(FindReveal {
+            msg_ix,
+            occurrence,
+            nonce: self.nonce_seq,
+            words: self.words.clone(),
+        });
+    }
+
+    /// Synchronizes match list with `session` for `raw_query`. Returns `true` if a
+    /// fresh query selected a new match that should be scrolled into view.
+    pub(super) fn sync(&mut self, session_ix: usize, session: &Session, raw_query: &str) -> bool {
+        let next_stamp = SessionStamp::of(session_ix, session);
+        let trimmed = raw_query.trim();
+        let same_query = self.session_ix == Some(session_ix) && self.query == trimmed;
+        if same_query && self.stamp == Some(next_stamp) {
+            return false;
+        }
+
+        let prev_target = if same_query {
+            self.active_target()
+        } else {
+            None
+        };
+        self.session_ix = Some(session_ix);
+        self.query = trimmed.to_owned();
+        self.stamp = Some(next_stamp);
+
+        let words_vec = query_words(trimmed);
+        self.ready = query_long_enough(&words_vec);
+        self.words = Arc::from(words_vec);
+        self.matches.clear();
+        self.total_occurrences = 0;
+        self.capped = false;
+
+        if !self.ready {
+            self.cursor = None;
+            self.reveal = None;
+            return false;
+        }
+
+        for (msg_ix, msg) in session.messages.iter().enumerate() {
+            let remaining = MAX_TOTAL_OCCURRENCES.saturating_sub(self.total_occurrences);
+            if remaining == 0 {
+                self.capped = true;
+                break;
+            }
+            let Some(occ) =
+                message_match_count(msg, &self.words, remaining.min(MAX_OCCURRENCES_PER_ENTRY))
+            else {
+                continue;
+            };
+            self.matches.push(FindEntryMatch {
+                msg_ix,
+                occurrences: occ,
+            });
+            self.total_occurrences += occ;
+            if self.total_occurrences >= MAX_TOTAL_OCCURRENCES {
+                self.capped = true;
+                break;
+            }
+        }
+
+        if self.matches.is_empty() {
+            self.cursor = None;
+            self.reveal = None;
+            return false;
+        }
+
+        if let Some((prev_msg, prev_occ)) = prev_target
+            && let Some(slot) = self.matches.iter().position(|m| m.msg_ix == prev_msg)
+        {
+            let clamped = prev_occ.min(self.matches[slot].occurrences.saturating_sub(1));
+            self.cursor = Some(FindCursor {
+                match_slot: slot,
+                occurrence: clamped,
+            });
+            return false;
+        }
+
+        // Fresh query: land on the newest matching message (first occurrence),
+        // matching upstream `FindInSession`.
+        let newest = self.matches.len() - 1;
+        let msg_ix = self.matches[newest].msg_ix;
+        self.cursor = Some(FindCursor {
+            match_slot: newest,
+            occurrence: 0,
+        });
+        self.arm_reveal(msg_ix, 0);
+        true
+    }
+
+    /// Steps active cursor forward (`direction >= 0`) or backward (`direction < 0`)
+    /// across occurrences and messages with wrap-around.
+    pub(super) fn step(&mut self, direction: isize) -> Option<(usize, usize)> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let next = match self.cursor {
+            None => {
+                if direction >= 0 {
+                    FindCursor {
+                        match_slot: 0,
+                        occurrence: 0,
+                    }
+                } else {
+                    let last = self.matches.len() - 1;
+                    FindCursor {
+                        match_slot: last,
+                        occurrence: self.matches[last].occurrences.saturating_sub(1),
+                    }
+                }
+            }
+            Some(cur) => {
+                let slot = cur.match_slot.min(self.matches.len() - 1);
+                let count = self.matches[slot].occurrences.max(1);
+                let occ = cur.occurrence.min(count - 1);
+                if direction >= 0 {
+                    if occ + 1 < count {
+                        FindCursor {
+                            match_slot: slot,
+                            occurrence: occ + 1,
+                        }
+                    } else {
+                        FindCursor {
+                            match_slot: (slot + 1) % self.matches.len(),
+                            occurrence: 0,
+                        }
+                    }
+                } else if occ > 0 {
+                    FindCursor {
+                        match_slot: slot,
+                        occurrence: occ - 1,
+                    }
+                } else {
+                    let prev_slot = (slot + self.matches.len() - 1) % self.matches.len();
+                    FindCursor {
+                        match_slot: prev_slot,
+                        occurrence: self.matches[prev_slot].occurrences.saturating_sub(1),
+                    }
+                }
+            }
+        };
+        self.cursor = Some(next);
+        let msg_ix = self.matches[next.match_slot].msg_ix;
+        self.arm_reveal(msg_ix, next.occurrence);
+        Some((msg_ix, next.occurrence))
+    }
+
+    /// Mirrors upstream `askFindMatch`: selects a specific matching message and arms reveal.
+    pub(super) fn select_message(&mut self, msg_ix: usize) -> Option<(usize, usize)> {
+        let slot = self.matches.iter().position(|m| m.msg_ix == msg_ix)?;
+        self.cursor = Some(FindCursor {
+            match_slot: slot,
+            occurrence: 0,
+        });
+        self.arm_reveal(msg_ix, 0);
+        Some((msg_ix, 0))
+    }
+}
+
+impl Workbench {
+    pub(crate) fn is_thread_find_open(&self) -> bool {
+        self.page == Page::Chat && self.thread.find.is_open_for(self.active)
+    }
+
+    pub(crate) fn thread_find_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.is_thread_find_open()
+            && self
+                .thread
+                .find
+                .input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn ensure_thread_find_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if self.thread.find.input.is_none() {
+            let entity = cx.new(|cx| InputState::new(window, cx));
+            let sub = cx.subscribe_in(
+                &entity,
+                window,
+                |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change if this.is_thread_find_open() => {
+                        let raw = input.read(cx).value().to_string();
+                        let active = this.active;
+                        if let Some(session) = this.sessions.get(active) {
+                            this.thread.find.sync(active, session, &raw);
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { shift, .. }
+                        if this.is_thread_find_open() && !input.read(cx).is_composing() =>
+                    {
+                        this.step_thread_find(if *shift { -1 } else { 1 }, window, cx);
+                    }
+                    _ => {}
+                },
+            );
+            self.thread.find.input_sub = Some(sub);
+            self.thread.find.input = Some(entity);
+            self.thread.find.last_zh = None;
+        }
+        let zh = self.theme.zh;
+        let input = self.thread.find.input.clone().unwrap();
+        if self.thread.find.last_zh != Some(zh) {
+            self.thread.find.last_zh = Some(zh);
+            let placeholder = self.theme.tr("Find in conversation", "在会话中查找");
+            input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        input
+    }
+
+    fn selected_thread_prefill(&self, session_ix: usize) -> Option<String> {
+        let (start, end) = self.thread.selection.borrow().ordered_range()?;
+        let catalog = self.build_range_catalog(session_ix, start.node.msg_ix..=end.node.msg_ix);
+        let selected = self
+            .thread
+            .selection
+            .borrow()
+            .extract_selected_text(&catalog);
+        prefill_from_selection(&selected)
+    }
+
+    /// Opens or refocuses the in-page conversation Find bar (`Ctrl+F` / `Cmd+F`).
+    pub(crate) fn open_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Chat || self.active >= self.sessions.len() {
+            return;
+        }
+        let active = self.active;
+        let switched_session = self.thread.find.session_ix != Some(active);
+        let prefill = self.selected_thread_prefill(active);
+        let input = self.ensure_thread_find_input(window, cx);
+
+        self.thread.find.open = true;
+        self.thread.find.session_ix = Some(active);
+        if switched_session {
+            self.thread.find.cursor = None;
+            self.thread.find.reveal = None;
+            self.thread.find.stamp = None;
+        }
+
+        if let Some(prefill_text) = prefill {
+            input.update(cx, |state, cx| {
+                state.set_value(prefill_text, window, cx);
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+        } else if switched_session {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+                state.focus(window, cx);
+            });
+        } else {
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+        }
+
+        let raw = input.read(cx).value().to_string();
+        if let Some(session) = self.sessions.get(active) {
+            self.thread.find.sync(active, session, &raw);
+        }
+        cx.notify();
+    }
+
+    /// Closes the in-page conversation Find bar and clears highlights/reveals.
+    pub(crate) fn close_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.thread.find.open {
+            return;
+        }
+        self.thread.find.clear_state();
+        self.thread.selection.borrow_mut().find_marks = None;
+        if let Some(input) = self.thread.find.input.clone() {
+            input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
+        if let Some(handle) = self.thread.focus_handle.clone() {
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Steps to the next (`1`) or previous (`-1`) match in the active conversation.
+    pub(crate) fn step_thread_find(
+        &mut self,
+        direction: isize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_thread_find_open() {
+            return;
+        }
+        let active = self.active;
+        let raw = self.thread.find.input_value(cx);
+        if let Some(session) = self.sessions.get(active) {
+            self.thread.find.sync(active, session, &raw);
+        }
+        self.thread.find.step(direction);
+        cx.notify();
+    }
+
+    /// Handles in-page Find shortcuts (`Esc`, `Enter`/`Shift+Enter`, `F3`/`Shift+F3`,
+    /// `Mod+G`/`Mod+Shift+G`, `Mod+F`) while preserving Global Search (`Mod+K`),
+    /// Outline (`Mod+Shift+J`), and terminal/editor focus isolation.
+    pub(crate) fn handle_thread_find_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_thread_find_open() {
+            return false;
+        }
+        // Keep terminal and code editor shortcuts completely isolated.
+        if self.terminal_inner_focused(window, cx)
+            || self.live_files.projects.values().any(|ws| {
+                ws.documents.values().any(|doc| match doc {
+                    crate::files_live::Document::Text(text) => {
+                        text.editor.read(cx).focus_handle(cx).is_focused(window)
+                    }
+                    _ => false,
+                })
+            })
+        {
+            return false;
+        }
+        if let Some(input) = &self.thread.find.input
+            && input.read(cx).is_composing()
+        {
+            return false;
+        }
+        let stroke = &event.keystroke;
+        if is_ime_preedit(stroke) {
+            return false;
+        }
+
+        let input_focused = self.thread_find_input_focused(window, cx);
+        if matches_binding(stroke, "Esc") {
+            if !event.is_held {
+                self.close_thread_find(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if matches_binding(stroke, "Mod+F") {
+            if !event.is_held {
+                self.open_thread_find(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if matches_binding(stroke, "Mod+G") || matches_binding(stroke, "F3") {
+            self.step_thread_find(1, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if matches_binding(stroke, "Mod+Shift+G") || matches_binding(stroke, "Shift+F3") {
+            self.step_thread_find(-1, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if input_focused && stroke.key.as_str() == "enter" {
+            let m = stroke.modifiers;
+            if !m.control && !m.platform && !m.alt {
+                self.step_thread_find(if m.shift { -1 } else { 1 }, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Renders the floating top-right in-page Find bar over the focused thread pane.
+    pub(crate) fn render_thread_find_bar(
+        &mut self,
+        session_ix: usize,
+        available_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.thread.find.is_open_for(session_ix) {
+            return None;
+        }
+        let input = self.ensure_thread_find_input(window, cx);
+        let raw_query = input.read(cx).value().to_string();
+        if let Some(session) = self.sessions.get(session_ix) {
+            self.thread.find.sync(session_ix, session, &raw_query);
+        }
+
+        let t = self.theme;
+        let ready = self.thread.find.ready;
+        let total = self.thread.find.total_occurrences;
+        let capped = self.thread.find.capped;
+        let current_num = self
+            .thread
+            .find
+            .resolved_global_index()
+            .map_or(0, |ix| ix + 1);
+        let trimmed_non_empty = !raw_query.trim().is_empty();
+
+        let (count_label, is_no_match) = if !ready {
+            if trimmed_non_empty {
+                (t.tr("2+ chars", "至少2字").to_owned(), false)
+            } else {
+                (String::new(), false)
+            }
+        } else if total > 0 {
+            let plus = if capped { "+" } else { "" };
+            (format!("{current_num} / {total}{plus}"), false)
+        } else {
+            (t.tr("No matches", "无匹配").to_owned(), true)
+        };
+
+        let bar_w = (available_width - 28.).clamp(240., 348.);
+        let field = Input::new(&input)
+            .appearance(false)
+            .aria_label(t.tr("Find in conversation", "在会话中查找"));
+        let clear_input = input.clone();
+        let can_step = ready && total > 0;
+
+        let bar = row()
+            .id("thread-inpage-find-bar")
+            .w(px(bar_w))
+            .h(px(36.))
+            .pl(px(10.))
+            .pr(px(5.))
+            .gap(px(4.))
+            .rounded(px(11.))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .shadow(find_bar_shadow(t))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().mr(px(3.)).flex_shrink_0().child(icon(
+                "Search01Icon",
+                14.,
+                t.c("text-tertiary"),
+            )))
+            .child(div().flex_1().min_w_0().child(field))
+            .when(!raw_query.is_empty(), |el| {
+                let clear_tip = t.tr("Clear", "清空");
+                el.child(
+                    row()
+                        .id("thread-find-clear")
+                        .role(gpui::Role::Button)
+                        .aria_label(clear_tip)
+                        .size(px(22.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .tooltip(move |window, cx| Tooltip::new(clear_tip).build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            clear_input.update(cx, |state, cx| {
+                                state.set_value(String::new(), window, cx);
+                                state.focus(window, cx);
+                            });
+                            this.thread.find.query.clear();
+                            this.thread.find.words = Arc::from([]);
+                            this.thread.find.ready = false;
+                            this.thread.find.matches.clear();
+                            this.thread.find.total_occurrences = 0;
+                            this.thread.find.capped = false;
+                            this.thread.find.cursor = None;
+                            this.thread.find.reveal = None;
+                            this.thread.find.pending_scroll_nonce = 0;
+                            this.thread.find.stamp = None;
+                            this.thread.selection.borrow_mut().find_marks = None;
+                            cx.notify();
+                        }))
+                        .child(icon("CancelCircleIcon", 13., t.c("text-disabled"))),
+                )
+            })
+            .when(!count_label.is_empty(), |el| {
+                el.child(
+                    div()
+                        .min_w(px(44.))
+                        .pr(px(3.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(px(12.))
+                        .text_color(if is_no_match {
+                            t.c("danger")
+                        } else {
+                            t.c("text-tertiary")
+                        })
+                        .child(count_label),
+                )
+            })
+            .child(
+                find_bar_icon_btn(
+                    "thread-find-prev",
+                    "ArrowUp01Icon",
+                    t.tr("Previous match (Shift+Enter)", "上一个（Shift+Enter）"),
+                    can_step,
+                    t,
+                )
+                .when(can_step, |b| {
+                    b.on_click(cx.listener(|this, _, window, cx| {
+                        this.step_thread_find(-1, window, cx);
+                    }))
+                }),
+            )
+            .child(
+                find_bar_icon_btn(
+                    "thread-find-next",
+                    "ArrowDown01Icon",
+                    t.tr("Next match (Enter)", "下一个（Enter）"),
+                    can_step,
+                    t,
+                )
+                .when(can_step, |b| {
+                    b.on_click(cx.listener(|this, _, window, cx| {
+                        this.step_thread_find(1, window, cx);
+                    }))
+                }),
+            )
+            .child(
+                find_bar_icon_btn(
+                    "thread-find-close",
+                    "Cancel01Icon",
+                    t.tr("Close (Esc)", "关闭（Esc）"),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_thread_find(window, cx);
+                })),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .top(px(10.))
+                .right(px(14.))
+                .child(bar)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_session(messages: Vec<Message>) -> Session {
+        let mut session = Session::new("~/proj".to_owned(), "Find test", "Claude Code", messages);
+        session.history_revision = 1;
+        session.tail_revision = 1;
+        session
+    }
+
+    #[test]
+    fn query_words_and_long_enough_handle_ascii_and_cjk() {
+        assert!(!query_long_enough(&query_words("")));
+        assert!(!query_long_enough(&query_words("   ")));
+        assert!(!query_long_enough(&query_words("a")));
+        assert!(query_long_enough(&query_words("ab")));
+        assert!(query_long_enough(&query_words("a b")));
+        assert!(query_long_enough(&query_words("错")));
+        assert_eq!(query_words("  Foo   BAR "), vec!["foo", "bar"]);
+    }
+
+    #[test]
+    fn find_match_ranges_handles_unicode_case_folding_multiword_and_pad_bytes() {
+        let text = "İstanbul error and ERROR in 代码";
+        let words = query_words("error");
+        let ranges = find_match_ranges(text, &words, &[], 32);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "error");
+        assert_eq!(&text[ranges[1].clone()], "ERROR");
+
+        // Inline code pill pad bytes inside raw_text are skipped cleanly.
+        let padded = "use  foo  now";
+        let pad_bytes = vec![4, 8];
+        let padded_ranges = find_match_ranges(padded, &query_words("foo"), &pad_bytes, 16);
+        assert_eq!(padded_ranges.len(), 1);
+        assert_eq!(&padded[padded_ranges[0].clone()], "foo");
+
+        // Multi-word matching highlights every word in sorted order.
+        let multi = find_match_ranges("alpha beta alpha", &query_words("beta alpha"), &[], 16);
+        assert_eq!(
+            multi
+                .iter()
+                .map(|r| &("alpha beta alpha")[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta", "alpha"]
+        );
+    }
+
+    #[test]
+    fn step_cursor_walks_multiple_occurrences_and_wraps_forward_and_backward() {
+        let session = mk_session(vec![
+            Message::User("error once and error twice".to_owned()),
+            Message::Assistant("no hit here".to_owned()),
+            Message::Assistant("final error here".to_owned()),
+        ]);
+        let mut find = ThreadFind {
+            open: true,
+            ..Default::default()
+        };
+        assert!(find.sync(0, &session, "error"));
+        assert_eq!(find.total_occurrences, 3);
+        // Fresh query starts on the newest matching message (msg 2, occ 0).
+        assert_eq!(find.active_target(), Some((2, 0)));
+        assert_eq!(find.resolved_global_index(), Some(2));
+        assert_eq!(find.matches.len(), 2);
+
+        // Step forward wraps to oldest msg 0 occ 0 -> msg 0 occ 1 -> msg 2 occ 0.
+        assert_eq!(find.step(1), Some((0, 0)));
+        assert_eq!(find.resolved_global_index(), Some(0));
+        assert_eq!(find.step(1), Some((0, 1)));
+        assert_eq!(find.resolved_global_index(), Some(1));
+        assert_eq!(find.step(1), Some((2, 0)));
+
+        // Step backward moves to msg 0 occ 1 -> msg 0 occ 0 -> wraps to msg 2 occ 0.
+        assert_eq!(find.step(-1), Some((0, 1)));
+        assert_eq!(find.step(-1), Some((0, 0)));
+        assert_eq!(find.step(-1), Some((2, 0)));
+    }
+
+    #[test]
+    fn prepend_shift_and_same_query_sync_preserve_cursor_and_close_clears_state() {
+        let mut session = mk_session(vec![
+            Message::User("first token".to_owned()),
+            Message::Assistant("second token".to_owned()),
+        ]);
+        let mut find = ThreadFind {
+            open: true,
+            ..Default::default()
+        };
+        assert!(find.sync(0, &session, "token"));
+        assert_eq!(find.active_target(), Some((1, 0)));
+        assert_eq!(find.step(-1), Some((0, 0)));
+        assert_eq!(find.reveal.as_ref().map(|r| r.msg_ix), Some(0));
+
+        // Prepend 3 older messages and verify cursor/reveal shift seamlessly.
+        find.on_messages_changed(0, 0, 3);
+        assert_eq!(find.active_target(), Some((3, 0)));
+        assert_eq!(find.reveal.as_ref().map(|r| r.msg_ix), Some(3));
+
+        // Append a streaming reply and re-sync same query: cursor stays on msg 0.
+        session
+            .messages
+            .push(Message::Assistant("third token".to_owned()));
+        session.tail_revision += 1;
+        find.on_messages_changed(0, 2, 0);
+        // Reset matches to align with 3-message session after synthetic prepend test.
+        find.cursor = Some(FindCursor {
+            match_slot: 0,
+            occurrence: 0,
+        });
+        find.matches = vec![
+            FindEntryMatch {
+                msg_ix: 0,
+                occurrences: 1,
+            },
+            FindEntryMatch {
+                msg_ix: 1,
+                occurrences: 1,
+            },
+        ];
+        assert!(!find.sync(0, &session, "token"));
+        assert_eq!(find.active_target(), Some((0, 0)));
+        assert_eq!(find.total_occurrences, 3);
+
+        // ask_find_match-style direct selection arms a new reveal nonce.
+        let prev_nonce = find.reveal.as_ref().map_or(0, |r| r.nonce);
+        assert_eq!(find.select_message(2), Some((2, 0)));
+        assert!(find.reveal.as_ref().unwrap().nonce > prev_nonce);
+
+        // Closing clears shown & reveal state completely.
+        find.clear_state();
+        assert!(find.matches.is_empty());
+        assert!(find.reveal.is_none());
+        assert_eq!(find.active_target(), None);
+    }
+
+    #[test]
+    fn prefill_rejects_multiline_or_overlong_selection() {
+        assert_eq!(
+            prefill_from_selection("  hello world "),
+            Some("hello world".to_owned())
+        );
+        assert_eq!(prefill_from_selection("   "), None);
+        assert_eq!(prefill_from_selection("line1\nline2"), None);
+        assert_eq!(
+            prefill_from_selection(&"x".repeat(PREFILL_MAX_CHARS + 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn folded_code_indices_matching_locates_long_code_blocks_only() {
+        let long_lines: String = (0..28)
+            .map(|i| {
+                if i == 22 {
+                    "  let needle_target = 42;\n".to_owned()
+                } else {
+                    format!("  let line_{i} = {i};\n")
+                }
+            })
+            .collect();
+        let md = format!(
+            "```rs\nlet needle_target = 1;\n```\n\n- nested:\n\n  ```rs\n{long_lines}  ```\n"
+        );
+        let mut doc = super::super::markdown::CachedMarkdown::default();
+        doc.sync(&md);
+        assert_eq!(
+            doc.folded_code_indices_matching(&query_words("needle_target")),
+            vec![1]
+        );
+        assert!(
+            doc.folded_code_indices_matching(&query_words("absent"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn selection_find_marks_and_thread_state_reveal_stay_in_sync() {
+        let mut sel = super::super::selection::SelectionState {
+            find_marks: Some(FindMarks {
+                words: Arc::from(query_words("needle")),
+                active_msg_ix: Some(2),
+                active_occurrence: 1,
+                match_color: gpui::transparent_black(),
+                active_color: gpui::transparent_black(),
+            }),
+            ..Default::default()
+        };
+        sel.shift_from(1, 3);
+        assert_eq!(
+            sel.find_marks.as_ref().and_then(|m| m.active_msg_ix),
+            Some(5)
+        );
+        sel.clamp_len(4);
+        assert_eq!(sel.find_marks.as_ref().and_then(|m| m.active_msg_ix), None);
+
+        let session = mk_session(vec![
+            Message::User("needle zero".to_owned()),
+            Message::Assistant("no hit".to_owned()),
+            Message::Assistant("needle two".to_owned()),
+        ]);
+        let mut thread = super::super::ThreadState::default();
+        thread.find.open = true;
+        assert!(thread.find.sync(0, &session, "needle"));
+        assert_eq!(thread.find.active_target(), Some((2, 0)));
+
+        thread.request_reveal(0, 0);
+        assert_eq!(thread.find.active_target(), Some((0, 0)));
+
+        thread.changed(0, 0, 2);
+        assert_eq!(thread.find.active_target(), Some((2, 0)));
+    }
+}

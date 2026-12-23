@@ -221,6 +221,7 @@ fn demo_entry_view(
     MarketEntryView {
         id: SharedString::from(format!("{id_prefix}-{}", item.id)),
         tile: item.tile,
+        image: None,
         title: SharedString::from(item.name(t)),
         publisher: SharedString::from(item.publisher),
         verified: item.verified,

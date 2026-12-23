@@ -7,8 +7,8 @@ use super::super::view::{
     BannerTone, PillTone, empty_card, ghost_btn, render_banner, status_pill, styled_input,
 };
 use super::{
-    ActionNotice, HostState, PairedDevice, Snapshot, device_platform_icon, device_platform_label,
-    now_unix_ms, power, safe_error_message,
+    ActionNotice, DeviceSession, HostState, PairedDevice, Snapshot, device_platform_icon,
+    device_platform_label, now_unix_ms, power, safe_error_message, session_via_short,
 };
 use crate::{
     Workbench,
@@ -45,12 +45,31 @@ pub(super) fn item(t: Theme, first: bool) -> Div {
         })
 }
 
-fn render_notice_banner(t: Theme, narrow: bool, name: &str, cx: &mut Context<Workbench>) -> Div {
-    let title = if t.zh {
-        format!("已撤销设备“{name}”的访问权限")
-    } else {
-        format!("Removed access for {name}")
+fn render_notice_banner(
+    t: Theme,
+    narrow: bool,
+    notice: &ActionNotice,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let title = match notice {
+        ActionNotice::DeviceRevoked(name) => {
+            if t.zh {
+                format!("已撤销设备“{name}”的访问权限")
+            } else {
+                format!("Removed access for {name}")
+            }
+        }
+        ActionNotice::DeviceDisconnected(name) => {
+            if t.zh {
+                format!("已断开与“{name}”的连接")
+            } else {
+                format!("Disconnected {name}")
+            }
+        }
+        ActionNotice::InviteCopied => t.tr("Invite link copied", "已复制邀请链接").to_owned(),
     };
+    let detail = matches!(notice, ActionNotice::DeviceDisconnected(_))
+        .then(|| t.setting("remote.topology.disconnect.deviceDone"));
     let actions = row().child(ghost_btn(
         t,
         "live-hosting-dismiss-notice",
@@ -68,7 +87,7 @@ fn render_notice_banner(t: Theme, narrow: bool, name: &str, cx: &mut Context<Wor
             glyph: "CheckmarkCircle02Icon",
         },
         &title,
-        None,
+        detail,
         None,
         actions,
     )
@@ -455,6 +474,7 @@ fn last_connection(t: Theme, d: &PairedDevice, now: i64) -> String {
 fn render_device_row(
     app: &Workbench,
     d: &PairedDevice,
+    session: Option<&DeviceSession>,
     i: usize,
     now: i64,
     cx: &mut Context<Workbench>,
@@ -463,15 +483,40 @@ fn render_device_row(
     let narrow = app.settings.narrow_page;
     let id = d.id.clone();
     let glyph = device_type(t, d).0;
-    let chip = status_pill(
-        t,
-        if d.online {
-            PillTone::Success
+    let (tone, status_text) = if d.online {
+        let text = if let Some(sess) = session {
+            let path = session_via_short(t, &sess.via);
+            match sess.rtt {
+                Some(rtt) => format!(
+                    "{path} · {}",
+                    t.setting("remote.topology.ms")
+                        .replace("{{ms}}", &rtt.to_string())
+                ),
+                None => path.to_owned(),
+            }
         } else {
-            PillTone::Neutral
-        },
-        &last_connection(t, d, now),
-    );
+            last_connection(t, d, now)
+        };
+        (PillTone::Success, text)
+    } else if d.other_account {
+        (
+            PillTone::Warning,
+            t.setting("remote.devices.otherAccount").to_owned(),
+        )
+    } else if let Some(left) = super::days_to_removal(d, now) {
+        let key = if left == 1 && !t.zh {
+            "remote.devices.removedIn_one"
+        } else {
+            "remote.devices.removedIn_other"
+        };
+        (
+            PillTone::Warning,
+            t.setting(key).replace("{{count}}", &left.to_string()),
+        )
+    } else {
+        (PillTone::Neutral, last_connection(t, d, now))
+    };
+    let chip = status_pill(t, tone, &status_text);
     let title = col()
         .min_w_0()
         .flex_1()
@@ -593,7 +638,7 @@ fn render_devices(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) ->
         .take(DEVICES_PER_PAGE)
         .enumerate()
     {
-        list = list.child(render_device_row(app, d, i, now, cx));
+        list = list.child(render_device_row(app, d, s.session(&d.id), i, now, cx));
     }
     block = block.child(list);
     if pages > 1 {
@@ -625,6 +670,31 @@ fn render_devices(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) ->
         }
         block = block.child(buttons);
     }
+    let stale: Vec<(&PairedDevice, i64)> = s
+        .devices
+        .iter()
+        .filter(|d| !d.online)
+        .filter_map(|d| super::days_to_removal(d, now).map(|left| (d, left)))
+        .collect();
+    let stale_note = match stale.as_slice() {
+        [] => t.setting("remote.devices.removalNote").to_owned(),
+        [(device, left)] => {
+            let key = if *left == 1 && !t.zh {
+                "remote.devices.staleOne_one"
+            } else {
+                "remote.devices.staleOne_other"
+            };
+            let days = super::days_unseen(device, now).unwrap_or(0);
+            t.setting(key)
+                .replace("{{name}}", &device.name)
+                .replace("{{days}}", &days.to_string())
+                .replace("{{count}}", &left.to_string())
+        }
+        many => t
+            .setting("remote.devices.staleMany")
+            .replace("{{count}}", &many.len().to_string()),
+    };
+    block = block.child(description(t, stale_note).mt(px(8.)));
     block.when(!s.enabled, |el| {
         el.child(description(t, t.setting("remote.devices.addOff")).mt(px(10.)))
     })
@@ -787,9 +857,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         if self.live.is_some() {
+            self.load_live_hosts(cx);
             self.load_live_hosting(cx);
             self.load_live_sharing(cx);
             self.ensure_hosting_ports(cx);
+            self.ensure_listen_choices(cx);
         }
         self.sync_hosting_inputs(window, cx, None, None);
         let t = self.theme;
@@ -820,7 +892,16 @@ impl Workbench {
                 )))
             };
         };
-        let mut section = col().w_full().min_w_0().child(render_identity(self, s, cx));
+        let outbound_hosts = self
+            .live_hosts
+            .snapshot
+            .as_ref()
+            .map_or(0, |hosts| hosts.hosts.len());
+        let mut section = col().w_full().min_w_0();
+        if should_show_topology_card(s.enabled, s.devices.len(), outbound_hosts) {
+            section = section.child(self.render_topology_card(s, cx));
+        }
+        section = section.child(render_identity(self, s, cx));
         if let Some(code) = &state.last_error {
             section = section.child(render_error_banner(
                 t,
@@ -829,10 +910,17 @@ impl Workbench {
                 state.is_busy(),
                 cx,
             ));
-        } else if let Some(ActionNotice::DeviceRevoked(name)) = &state.last_notice
+        } else if let Some(
+            notice @ (ActionNotice::DeviceRevoked(_) | ActionNotice::DeviceDisconnected(_)),
+        ) = &state.last_notice
             && !state.pair.open
         {
-            section = section.child(render_notice_banner(t, self.settings.narrow_page, name, cx));
+            section = section.child(render_notice_banner(
+                t,
+                self.settings.narrow_page,
+                notice,
+                cx,
+            ));
         }
         if s.plain_text_key {
             let warning = t.tr(
@@ -856,5 +944,26 @@ impl Workbench {
                 .child(self.render_remote_permissions(s, cx));
         }
         section
+    }
+}
+
+fn should_show_topology_card(
+    inbound_enabled: bool,
+    inbound_devices: usize,
+    outbound_hosts: usize,
+) -> bool {
+    inbound_enabled || inbound_devices > 0 || outbound_hosts > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_card_is_shown_for_outbound_hosts_even_when_inbound_is_off() {
+        assert!(!should_show_topology_card(false, 0, 0));
+        assert!(should_show_topology_card(false, 0, 1));
+        assert!(should_show_topology_card(false, 1, 0));
+        assert!(should_show_topology_card(true, 0, 0));
     }
 }

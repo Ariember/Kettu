@@ -6,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 
 function makeHostStatus(id, overrides = {}) {
   return {
@@ -31,7 +32,11 @@ function makeHostRow(status) {
   }
 }
 
-export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClient) {
+export async function verifyLiveRemoteWorkspace(
+  RemoteWorkspaceService,
+  LiveClient,
+  protocolHelpers = {},
+) {
   const localPortCalls = []
   const emitted = []
   const ctx = {
@@ -287,6 +292,7 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
               projectPath,
               repo: { root: projectPath },
               head: { branch: 'main', oid: 'a'.repeat(40), detached: false },
+              defaultBranch: 'main',
               upstream: null,
               remote: null,
               push: null,
@@ -306,6 +312,7 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
             }
           case 'git.changes':
             return []
+          case 'git.watch':
           case 'git.unwatch':
             return
           case 'sessions.search':
@@ -322,7 +329,17 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
               indexing: null,
             }
           case 'decisions.answer':
+          case 'devices.answerAccess':
+          case 'host.load.unwatch':
             return
+          case 'host.load.watch':
+            return {
+              load: {
+                at: 4200,
+                cpu: { percent: 24, cores: 8 },
+                memory: { used: 4_000_000_000, total: 16_000_000_000, state: 'normal' },
+              },
+            }
           case 'fs.roots':
             return {
               home: isLinux ? '/home/alice' : 'C:\\Users\\bob',
@@ -824,42 +841,103 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
     'POSIX path must be rejected on Windows remote workspace',
   )
 
-  // 6. Strict whitelist enforcement: reject addproject, attachments, forbidden services, arbitrary ops.
-  await assert.rejects(
-    () =>
-      service.handle(0, 14, {
-        action: 'send',
-        workspaceId: linuxWsId,
-        generation: 1,
-        request: { v: 1, id: 0, op: 'addproject', path: '/home/alice/other' },
-      }),
-    { code: 'operation_restricted' },
-  )
-  await assert.rejects(
-    () =>
-      service.handle(0, 15, {
-        action: 'send',
-        workspaceId: linuxWsId,
-        generation: 1,
-        request: {
-          v: 1,
-          id: 1,
-          op: 'prompt',
-          text: 'leak file',
-          attachments: [{ kind: 'file', path: 'secret.txt', size: 10, modified: 1 }],
-        },
-      }),
-    { code: 'operation_restricted' },
-  )
+  // 6. Remote protocol authorization: align with src/remote-host/server.ts (allow host-backed
+  // services and ops; reject desktop-local-only services, local-disk attachments, and unknown ops).
+  if (protocolHelpers.isRemoteHostMethodAllowed) {
+    const { isRemoteHostMethodAllowed, ALLOWED_REMOTE_SERVICES, DESKTOP_LOCAL_SERVICES } =
+      protocolHelpers
+    for (const allowedMethod of [
+      ['market.catalog', undefined],
+      ['admin.settings', undefined],
+      ['artifacts.list', undefined],
+      ['bots.list', undefined],
+      ['routines.list', undefined],
+      ['sessions.listArchived', { limit: 100, includeDescendants: true }],
+      ['sessions.search', { query: 'deploy', includeArchived: true }],
+      ['plugins.slotSearch', { pluginId: 'p0123456789ab', entryId: 'issues', query: 'deploy' }],
+      [
+        'plugins.slotRun',
+        { pluginId: 'p0123456789ab', entryId: 'issues', subject: { kind: 'result', id: 'ISS-42' } },
+      ],
+      ['plugins.viewData', { pluginId: 'p0123456789ab', viewId: 'issue-detail' }],
+      ['devices.answerAccess', { deviceId: 'ios:123', decision: 'decline' }],
+      ['host.load.watch', undefined],
+      ['host.load.unwatch', undefined],
+      [
+        'attachments.add',
+        { source: { name: 'note.txt', mimeType: 'text/plain', bytes: new ArrayBuffer(2) } },
+      ],
+      [
+        'files.upload',
+        { source: { name: 'note.txt', mimeType: 'text/plain', bytes: new ArrayBuffer(2) } },
+      ],
+    ]) {
+      assert.equal(
+        isRemoteHostMethodAllowed(allowedMethod[0], allowedMethod[1]),
+        true,
+        `remote host protocol must allow ${allowedMethod[0]}`,
+      )
+    }
+    for (const forbiddenMethod of [
+      ['media.open', { path: '/tmp/a.png' }],
+      ['media.authorize', { path: '/tmp/a.png' }],
+      ['artifacts.content', { id: 'a' }],
+      ['artifacts.runtime', { id: 'a' }],
+      ['attachments.add', { source: { grantId: 'g-1' } }],
+      ['files.upload', { source: { grantId: 'g-1' } }],
+    ]) {
+      assert.equal(
+        isRemoteHostMethodAllowed(forbiddenMethod[0], forbiddenMethod[1]),
+        false,
+        `remote host protocol must forbid ${forbiddenMethod[0]}`,
+      )
+    }
+    assert.equal(isRemoteHostMethodAllowed('protocolBridge.ensure', undefined), true)
+    for (const hostService of [
+      'providerBridge',
+      'market',
+      'admin',
+      'artifacts',
+      'bots',
+      'access',
+      'usage',
+      'inbox',
+    ]) {
+      assert.equal(ALLOWED_REMOTE_SERVICES.has(hostService), true)
+      assert.equal(DESKTOP_LOCAL_SERVICES.has(hostService), false)
+    }
+    for (const localService of [
+      'settings',
+      'account',
+      'hosts',
+      'hosting',
+      'remote',
+      'rd',
+      'ssh',
+      'sharing',
+      'devices',
+      'linkpreview',
+      'drafts',
+    ]) {
+      assert.equal(DESKTOP_LOCAL_SERVICES.has(localService), true)
+      assert.equal(ALLOWED_REMOTE_SERVICES.has(localService), false)
+    }
+  }
+
+  // Desktop-local services stay rejected; host-backed services (market/admin/artifacts/access/etc.)
+  // are forwarded without artificial client-side downgrade.
   for (const forbidden of [
     'settings',
     'account',
     'drafts',
     'linkpreview',
-    'access',
-    'admin',
-    'artifacts',
+    'hosts',
+    'hosting',
     'remote',
+    'rd',
+    'ssh',
+    'sharing',
+    'devices',
   ]) {
     await assert.rejects(
       () =>
@@ -879,6 +957,58 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
       { code: 'operation_restricted' },
     )
   }
+  for (const hostService of ['market', 'admin', 'artifacts', 'access', 'bots', 'usage', 'inbox']) {
+    const res = await service.handle(0, 1601, {
+      action: 'send',
+      workspaceId: linuxWsId,
+      generation: 1,
+      request: {
+        v: 1,
+        id: 0,
+        op: 'service',
+        service: hostService,
+        token: 41,
+        data: { action: 'list' },
+      },
+    })
+    assert.deepEqual(res, { action: 'send', ok: true })
+  }
+  await service.drain()
+
+  // Remote host load watch/unwatch and live host.load event forwarding.
+  emitted.length = 0
+  const watchedLoad = await service.handle(0, 1602, {
+    action: 'loadWatch',
+    workspaceId: linuxWsId,
+    generation: 1,
+  })
+  assert.equal(watchedLoad.action, 'loadWatch')
+  assert.equal(watchedLoad.load.cpu.percent, 24)
+  assert.ok(remoteCalls.some((c) => c.hostId === 'host-linux' && c.method === 'host.load.watch'))
+  for (const listener of listeners) {
+    listener({
+      type: 'event',
+      hostId: 'host-linux',
+      event: {
+        type: 'host.load',
+        load: {
+          at: 6200,
+          cpu: { percent: 31, cores: 8 },
+          memory: { used: 4_100_000_000, total: 16_000_000_000, state: 'normal' },
+        },
+      },
+    })
+  }
+  const loadEvent = emitted.find((item) => item.data.event === 'hostLoad')
+  assert.equal(loadEvent?.data.workspaceId, linuxWsId)
+  assert.equal(loadEvent?.data.load.cpu.percent, 31)
+  const unwatchedLoad = await service.handle(0, 1603, {
+    action: 'loadUnwatch',
+    workspaceId: linuxWsId,
+    generation: 1,
+  })
+  assert.deepEqual(unwatchedLoad, { action: 'loadUnwatch', ok: true })
+  assert.ok(remoteCalls.some((c) => c.hostId === 'host-linux' && c.method === 'host.load.unwatch'))
 
   // Remote terminal is explicitly denied when host permission is off (never falls back locally).
   emitted.length = 0
@@ -1045,23 +1175,20 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
       data: { action: 'search', query: 'remote' },
     },
   })
-  await assert.rejects(
-    () =>
-      service.handle(0, 167, {
-        action: 'send',
-        workspaceId: linuxWsId,
-        generation: 1,
-        request: {
-          v: 1,
-          id: 0,
-          op: 'service',
-          service: 'search',
-          token: 167,
-          data: { action: 'resources', kinds: ['tasks'] },
-        },
-      }),
-    { code: 'operation_restricted' },
-  )
+  const resourceSearchSend = await service.handle(0, 167, {
+    action: 'send',
+    workspaceId: linuxWsId,
+    generation: 1,
+    request: {
+      v: 1,
+      id: 0,
+      op: 'service',
+      service: 'search',
+      token: 167,
+      data: { action: 'resources', kinds: ['tasks'] },
+    },
+  })
+  assert.deepEqual(resourceSearchSend, { action: 'send', ok: true })
   await service.drain()
   const searchReply = emitted.find(
     (item) =>
@@ -1072,7 +1199,8 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
   assert.ok(searchReply && !searchReply.error, 'remote conversation search should succeed')
   assert.equal(searchReply.data.hits.length, 1)
 
-  // Review: in-session decision succeeds; cross-device device_access is blocked by fencedPort.
+  // Review: both in-session decisions and device_access requests forward to the remote host so
+  // server-side authorization decides instead of a hardcoded client-side blocklist.
   const decisionRow = threadFrame.messages.find(
     (m) => m.kind === 'tool' && m.info?.review?.kind === 'decision',
   )
@@ -1098,7 +1226,6 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
         digest: decisionRow.info.review.digest,
         decision: 'pick',
         optionId: 'opt-a',
-        confirmed: true,
       },
     },
   })
@@ -1127,7 +1254,7 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
       item.data.frame.op === 'service' &&
       item.data.frame.token === 168,
   )?.data.frame
-  const reviewBlocked = emitted.find(
+  const deviceReviewOk = emitted.find(
     (item) =>
       item.data.event === 'frame' &&
       item.data.frame.op === 'service' &&
@@ -1135,12 +1262,13 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
   )?.data.frame
   assert.ok(reviewOk && !reviewOk.error, 'in-session decision review should succeed')
   assert.ok(remoteCalls.some((c) => c.hostId === 'host-linux' && c.method === 'decisions.answer'))
-  assert.equal(
-    reviewBlocked?.error,
-    'operation_restricted',
-    'cross-device review authorization must be blocked on remote fencedPort',
+  assert.ok(
+    deviceReviewOk && !deviceReviewOk.error,
+    'device_access review should forward to remote host authorization',
   )
-  assert.ok(!remoteCalls.some((c) => c.method === 'devices.answerAccess'))
+  assert.ok(
+    remoteCalls.some((c) => c.hostId === 'host-linux' && c.method === 'devices.answerAccess'),
+  )
 
   // Remote folder browse/choose via projects service: directories only, issued handles only.
   emitted.length = 0
@@ -1248,6 +1376,56 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
   assert.equal(chosenReply.data.project.path, '/home/alice/new-app')
   assert.ok(remoteCalls.some((c) => c.hostId === 'host-linux' && c.method === 'projects.add'))
 
+  // browsePath navigates directly by typed remote absolute path and rejects invalid/relative paths.
+  emitted.length = 0
+  await service.handle(0, 174, {
+    action: 'send',
+    workspaceId: linuxWsId,
+    generation: 1,
+    request: {
+      v: 1,
+      id: 0,
+      op: 'service',
+      service: 'projects',
+      token: 174,
+      data: { action: 'browsePath', path: 'relative/path' },
+    },
+  })
+  await service.handle(0, 175, {
+    action: 'send',
+    workspaceId: linuxWsId,
+    generation: 1,
+    request: {
+      v: 1,
+      id: 0,
+      op: 'service',
+      service: 'projects',
+      token: 175,
+      data: { action: 'browsePath', path: '/home/alice' },
+    },
+  })
+  await service.drain()
+  const badPathReply = emitted.find(
+    (item) =>
+      item.data.event === 'frame' &&
+      item.data.frame.op === 'service' &&
+      item.data.frame.token === 174,
+  )?.data.frame
+  const okPathReply = emitted.find(
+    (item) =>
+      item.data.event === 'frame' &&
+      item.data.frame.op === 'service' &&
+      item.data.frame.token === 175,
+  )?.data.frame
+  assert.equal(badPathReply?.error, 'invalid_request')
+  assert.ok(okPathReply && !okPathReply.error)
+  assert.equal(okPathReply.data.action, 'browseDir')
+  assert.equal(okPathReply.data.current.path, '/home/alice')
+  assert.deepEqual(
+    okPathReply.data.entries.map((e) => e.name),
+    ['new-app'],
+  )
+
   // Local LiveClient (remote=false) must reject remote browse actions.
   const localFrames = []
   const localClient = new LiveClient(
@@ -1283,12 +1461,24 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
     { code: 'unsupported_op' },
   )
 
-  // Direct LiveClient(remote=true) defense-in-depth check.
+  // Direct LiveClient(remote=true) protocol check: remote addproject & host services forward
+  // without touching local disk; desktop-local services & ungranted terminal stay restricted.
   const directFrames = []
+  const directCalls = []
   const directClient = new LiveClient(
     {
-      async request(method) {
-        throw new Error(`should not call ${method}`)
+      async request(method, params) {
+        directCalls.push([method, params])
+        if (method === 'projects.add') {
+          return {
+            name: 'a',
+            path: params.path,
+            missing: false,
+            pinnedAt: null,
+            archivedAt: null,
+          }
+        }
+        throw new Error(`unexpected direct remote call ${method}`)
       },
     },
     (f) => directFrames.push(f),
@@ -1312,30 +1502,68 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
       v: 1,
       id: 0,
       op: 'service',
-      service: 'search',
-      token: 2,
-      data: { action: 'resources', kinds: ['tasks'] },
-    }),
-  )
-  directClient.processLine(
-    JSON.stringify({
-      v: 1,
-      id: 0,
-      op: 'service',
       service: 'terminal',
       token: 3,
       data: { action: 'list', project: '/home/a' },
     }),
   )
-  assert.equal(directFrames[0].op, 'failure')
-  assert.equal(directFrames[0].error, 'operation_restricted')
-  assert.equal(directFrames[1].op, 'service')
-  assert.equal(directFrames[1].error, 'operation_restricted')
-  assert.equal(directFrames[2].op, 'service')
-  assert.equal(directFrames[2].error, 'operation_restricted')
-  assert.equal(directFrames[3].op, 'service')
-  assert.equal(directFrames[3].error, 'operation_restricted')
+  await directClient.drain()
+  assert.ok(
+    directCalls.some(([m, p]) => m === 'projects.add' && p?.path === '/home/a'),
+    'remote addproject must forward to projects.add without local disk stat/realpath',
+  )
+  assert.ok(
+    directFrames.some((f) => f.op === 'project' && f.project?.path === '/home/a'),
+    'remote addproject must emit added project frame',
+  )
+  assert.equal(
+    directFrames.find((f) => f.op === 'service' && f.service === 'settings')?.error,
+    'operation_restricted',
+  )
+  assert.equal(
+    directFrames.find((f) => f.op === 'service' && f.service === 'terminal')?.error,
+    'operation_restricted',
+  )
   await directClient.close()
+
+  // Fenced remoteAdmin adapter helper check (for upcoming remoteAdmin marketplace wiring).
+  if (protocolHelpers.createRemoteMarketAdmin) {
+    let slotOpen = true
+    const adminCalls = []
+    const adapter = protocolHelpers.createRemoteMarketAdmin(
+      {
+        marketAdminPort: (hostId) => ({
+          getSettings: async () => {
+            adminCalls.push(['getSettings', hostId])
+            return { marketplace: { mcp: [] } }
+          },
+          updateSettings: async (patch) => {
+            adminCalls.push(['updateSettings', hostId, patch])
+            return { marketplace: { mcp: [] } }
+          },
+          setKeys: async (patch) => {
+            adminCalls.push(['setKeys', hostId, patch])
+            return { keys: {} }
+          },
+        }),
+      },
+      'host-linux',
+      () => slotOpen,
+    )
+    assert.ok(adapter)
+    await adapter.getSettings()
+    await adapter.updateSettings({ marketplace: {} })
+    await adapter.setKeys({ serverId: 's1', values: {} })
+    assert.equal(adminCalls.length, 3)
+    slotOpen = false
+    await assert.rejects(() => adapter.getSettings(), { code: 'session_closed' })
+    await assert.rejects(() => adapter.updateSettings({ marketplace: {} }), {
+      code: 'session_closed',
+    })
+    await assert.rejects(() => adapter.setKeys({ serverId: 's1', values: {} }), {
+      code: 'session_closed',
+    })
+  }
 
   // 7. Generation fencing, no tail frames on disconnect/resync, and no replay of unconfirmed prompts.
   // Start an in-flight unconfirmed prompt on linuxWsId.
@@ -1435,7 +1663,7 @@ export async function verifyLiveRemoteWorkspace(RemoteWorkspaceService, LiveClie
   )
 }
 
-async function verifyRemoteCloseLifecycle(RemoteWorkspaceService) {
+export async function verifyRemoteCloseLifecycle(RemoteWorkspaceService) {
   const calls = []
   const localCalls = []
   const emitted = []
@@ -1551,6 +1779,7 @@ async function verifyRemoteCloseLifecycle(RemoteWorkspaceService) {
                 projectPath,
                 repo: { root: projectPath },
                 head: { branch: 'main', oid: 'a'.repeat(40), detached: false },
+                defaultBranch: 'main',
                 upstream: null,
                 remote: null,
                 push: null,
@@ -1846,7 +2075,7 @@ async function verifyRemoteCloseLifecycle(RemoteWorkspaceService) {
   await service.close()
 }
 
-async function verifyRemoteTerminalWiring(RemoteWorkspaceService) {
+export async function verifyRemoteTerminalWiring(RemoteWorkspaceService) {
   const hostCalls = []
   const terminalCalls = []
   const localCalls = []
@@ -2147,31 +2376,363 @@ async function verifyRemoteTerminalWiring(RemoteWorkspaceService) {
   await service.close()
 }
 
-if (import.meta.main) {
-  const { build } = await import('vite')
-  const outDir = await mkdtemp(path.join(tmpdir(), 'kettu-live-remote-workspace-'))
-  try {
-    await build({
-      configFile: path.join(import.meta.dirname, 'vite.config.mts'),
-      envDir: false,
-      logLevel: 'silent',
-      build: {
-        outDir,
-        rolldownOptions: {
-          input: {
-            'live-remote-workspace': path.join(import.meta.dirname, 'live-remote-workspace.ts'),
+async function verifyRemoteTunnelsWiring(RemoteWorkspaceService) {
+  const localCalls = []
+  const servers = []
+  let nextLocalPort = 43000
+  let streamSeq = 0
+  const hostOnline = true
+  const remoteSettings = {
+    remote: { allowUserForwards: true, allowLanForwards: false },
+  }
+
+  const fakeListenLoopback = async (onConn) => {
+    const port = nextLocalPort++
+    let closed = false
+    const server = {
+      address: () => ({ address: '127.0.0.1', family: 'IPv4', port }),
+      close: (cb) => {
+        closed = true
+        cb?.()
+      },
+      on: () => server,
+      once: () => server,
+      off: () => server,
+      removeListener: () => server,
+      emit: () => false,
+      triggerConn: onConn,
+      isClosed: () => closed,
+    }
+    servers.push(server)
+    return { server, port }
+  }
+
+  const hubListeners = new Set()
+  const hub = {
+    async start() {},
+    client() {
+      return {
+        statusOf(id) {
+          return id === 'host-linux'
+            ? makeHostStatus('host-linux', {
+                connection: hostOnline
+                  ? { state: 'online', address: '127.0.0.1:4444' }
+                  : { state: 'offline' },
+              })
+            : null
+        },
+      }
+    },
+    list() {
+      return [
+        {
+          id: 'host-linux',
+          name: 'Dev Linux',
+          platform: 'Ubuntu 24.04',
+          online: hostOnline,
+          state: hostOnline ? 'online' : 'offline',
+          version: '2.0.0',
+          via: 'direct',
+        },
+      ]
+    },
+    subscribe(fn) {
+      hubListeners.add(fn)
+      return () => hubListeners.delete(fn)
+    },
+    settingsGeneration(hostId) {
+      return hostId === 'host-linux' && hostOnline ? 2 : null
+    },
+    viaOfHost() {
+      return 'direct'
+    },
+    port(hostId) {
+      if (hostId !== 'host-linux' || !hostOnline) {
+        const err = new Error('host offline')
+        err.code = 'agent_unavailable'
+        throw err
+      }
+      return {
+        async request(method) {
+          if (method === 'projects.list') return []
+          if (method === 'agents.list') return []
+          if (method === 'agents.options') return []
+          if (method === 'sessions.list') return []
+          return null
+        },
+      }
+    },
+    terminalPort(hostId) {
+      if (hostId !== 'host-linux' || !hostOnline) {
+        const err = new Error('host offline')
+        err.code = 'agent_unavailable'
+        throw err
+      }
+      return {
+        allowed: () => false,
+        onEvent: () => () => {},
+        onAllowedChange: () => () => {},
+        async request() {
+          throw new Error('unexpected terminal RPC')
+        },
+      }
+    },
+    workspacePort(hostId) {
+      if (hostId !== 'host-linux' || !hostOnline) {
+        const err = new Error('host offline')
+        err.code = 'agent_unavailable'
+        throw err
+      }
+      return {
+        generation: 2,
+        port: {
+          async request(method) {
+            if (method === 'projects.list') return []
+            if (method === 'agents.list') return []
+            if (method === 'agents.options') return []
+            if (method === 'sessions.list') return []
+            return null
           },
         },
+      }
+    },
+    dataControlPort(hostId) {
+      if (hostId !== 'host-linux' || !hostOnline) {
+        const err = new Error('host offline')
+        err.code = 'agent_unavailable'
+        throw err
+      }
+      return {
+        generation: 2,
+        async info() {
+          return { remoteDataControl: true }
+        },
+        async settingsGet() {
+          return structuredClone(remoteSettings)
+        },
+        async settingsUpdate(patch) {
+          Object.assign(remoteSettings.remote, patch.remote ?? {})
+          return structuredClone(remoteSettings)
+        },
+        async forwardsStatus() {
+          return { enabled: remoteSettings.remote.allowUserForwards, activeTunnels: [] }
+        },
+        async disconnectAllForwards() {
+          return { disconnected: 0 }
+        },
+        async listHostPorts() {
+          return [{ port: 3000, host: '127.0.0.1', process: 'vite' }]
+        },
+        async inboxStatus() {
+          return { dir: '/tmp/inbox', freeBytes: 0, recent: [] }
+        },
+      }
+    },
+    async openDataStreamForGeneration(hostId, generation, target) {
+      if (
+        hostId !== 'host-linux' ||
+        generation !== 2 ||
+        target.kind !== 'core' ||
+        target.service !== 'forward'
+      ) {
+        const err = new Error('stale generation')
+        err.code = 'session_closed'
+        throw err
+      }
+      let closed = false
+      return {
+        id: `s-${++streamSeq}`,
+        get closed() {
+          return closed
+        },
+        localEnded: false,
+        sendCredit: 65536,
+        onData: () => () => {},
+        onEnd: () => () => {},
+        onClose: () => () => {},
+        consume: () => {},
+        write: async () => {},
+        end: async () => {
+          closed = true
+        },
+        cancel: async () => {
+          closed = true
+        },
+      }
+    },
+  }
+
+  const ctx = {
+    profile: '/never-used-profile',
+    locale: () => 'en',
+    cloud: () => false,
+    port: {
+      async request(method, params) {
+        localCalls.push([method, params])
+        throw new Error('local port must never be used for remote workspace tunnels')
       },
+    },
+    emit() {},
+  }
+
+  const service = new RemoteWorkspaceService(ctx, hub, {
+    tunnelsOptions: {
+      listenLoopback: fakeListenLoopback,
+      isBlockedLocalPort: () => false,
+    },
+  })
+
+  const openedWs = await service.handle(0, 1, {
+    action: 'open',
+    hostId: 'host-linux',
+    generation: 2,
+  })
+  await service.drain()
+
+  // Caller-supplied hostId must be rejected on workspace-scoped tunnels action.
+  await assert.rejects(
+    () =>
+      service.handle(0, 2, {
+        action: 'tunnels',
+        workspaceId: openedWs.workspaceId,
+        generation: 2,
+        hostId: 'host-other',
+        op: 'status',
+      }),
+    (err) => err.code === 'unexpected_field',
+  )
+
+  // Stale generation must be rejected.
+  await assert.rejects(
+    () =>
+      service.handle(0, 3, {
+        action: 'tunnels',
+        workspaceId: openedWs.workspaceId,
+        generation: 99,
+        op: 'status',
+      }),
+    (err) => err.code === 'session_closed',
+  )
+
+  // Status returns snapshot for the workspace's host without touching local port.
+  const status = await service.handle(0, 4, {
+    action: 'tunnels',
+    workspaceId: openedWs.workspaceId,
+    generation: 2,
+    op: 'status',
+  })
+  assert.equal(status.hostId, 'host-linux')
+  assert.equal(status.remoteDataControl, true)
+  assert.equal(status.ports.length, 1)
+  assert.equal(status.ports[0].port, 3000)
+
+  // Open & close a client tunnel through workspace tunnels action.
+  const openRes = await service.handle(0, 5, {
+    action: 'tunnels',
+    workspaceId: openedWs.workspaceId,
+    generation: 2,
+    op: 'openTunnel',
+    target: '3000',
+  })
+  assert.equal(openRes.opened.remotePort, 3000)
+  assert.equal(openRes.snapshot.clientTunnels.length, 1)
+
+  const closeRes = await service.handle(0, 6, {
+    action: 'tunnels',
+    workspaceId: openedWs.workspaceId,
+    generation: 2,
+    op: 'closeTunnel',
+    tunnelId: openRes.opened.id,
+  })
+  assert.equal(closeRes.closedId, openRes.opened.id)
+  assert.equal(closeRes.snapshot.clientTunnels.length, 0)
+
+  // Re-open one tunnel and verify service.close() disposes owned tunnels cleanly.
+  await service.handle(0, 7, {
+    action: 'tunnels',
+    workspaceId: openedWs.workspaceId,
+    generation: 2,
+    op: 'openTunnel',
+    target: '127.0.0.1:8080',
+  })
+  await service.close()
+  assert.equal(localCalls.length, 0)
+  assert.ok(servers.length === 2 && servers.every((s) => s.isClosed()))
+}
+
+if (import.meta.main) {
+  const prebuiltKernel = process.env.KETTU_TEST_KERNEL_FILE
+  if (prebuiltKernel) {
+    const { runnerImport } = await import('vite')
+    const sharedAlias = path.resolve(import.meta.dirname, '../../../src/shared')
+    const commonOpts = {
+      configFile: false,
+      envDir: false,
+      resolve: { alias: { '@shared': sharedAlias } },
+      define: { __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) },
+      plugins: [
+        {
+          name: 'kettu-test-virtual-page-runtime',
+          resolveId(id) {
+            return id === 'virtual:kettu-page-runtime' ? '\0virtual:kettu-page-runtime' : null
+          },
+          load(id) {
+            return id === '\0virtual:kettu-page-runtime' ? 'export default ""\n' : null
+          },
+        },
+      ],
+      logLevel: 'silent',
+    }
+    const { module: remoteMod } = await runnerImport(
+      path.join(import.meta.dirname, 'live-remote-workspace.ts'),
+      commonOpts,
+    )
+    const { module: clientMod } = await runnerImport(
+      path.join(import.meta.dirname, 'live-client.ts'),
+      commonOpts,
+    )
+    await verifyLiveRemoteWorkspace(remoteMod.RemoteWorkspaceService, clientMod.LiveClient, {
+      isRemoteHostMethodAllowed: remoteMod.isRemoteHostMethodAllowed,
+      ALLOWED_REMOTE_SERVICES: remoteMod.ALLOWED_REMOTE_SERVICES,
+      DESKTOP_LOCAL_SERVICES: remoteMod.DESKTOP_LOCAL_SERVICES,
+      createRemoteMarketAdmin: remoteMod.createRemoteMarketAdmin,
     })
-    const require = createRequire(import.meta.url)
-    const remoteMod = require(path.join(outDir, 'live-remote-workspace.cjs'))
-    const clientMod = require(path.join(outDir, 'live-client.cjs'))
-    await verifyLiveRemoteWorkspace(remoteMod.RemoteWorkspaceService, clientMod.LiveClient)
     await verifyRemoteCloseLifecycle(remoteMod.RemoteWorkspaceService)
     await verifyRemoteTerminalWiring(remoteMod.RemoteWorkspaceService)
+    await verifyRemoteTunnelsWiring(remoteMod.RemoteWorkspaceService)
     console.log('Live remote workspace checks passed.')
-  } finally {
-    await rm(outDir, { recursive: true, force: true })
+  } else {
+    const { build } = await import('vite')
+    const outDir = await mkdtemp(path.join(tmpdir(), 'kettu-live-remote-workspace-'))
+    try {
+      await build({
+        configFile: path.join(import.meta.dirname, 'vite.config.mts'),
+        envDir: false,
+        logLevel: 'silent',
+        build: {
+          outDir,
+          rolldownOptions: {
+            input: {
+              'live-remote-workspace': path.join(import.meta.dirname, 'live-remote-workspace.ts'),
+            },
+          },
+        },
+      })
+      const require = createRequire(import.meta.url)
+      const remoteMod = require(path.join(outDir, 'live-remote-workspace.cjs'))
+      const clientMod = require(path.join(outDir, 'live-client.cjs'))
+      await verifyLiveRemoteWorkspace(remoteMod.RemoteWorkspaceService, clientMod.LiveClient, {
+        isRemoteHostMethodAllowed: remoteMod.isRemoteHostMethodAllowed,
+        ALLOWED_REMOTE_SERVICES: remoteMod.ALLOWED_REMOTE_SERVICES,
+        DESKTOP_LOCAL_SERVICES: remoteMod.DESKTOP_LOCAL_SERVICES,
+        createRemoteMarketAdmin: remoteMod.createRemoteMarketAdmin,
+      })
+      await verifyRemoteCloseLifecycle(remoteMod.RemoteWorkspaceService)
+      await verifyRemoteTerminalWiring(remoteMod.RemoteWorkspaceService)
+      await verifyRemoteTunnelsWiring(remoteMod.RemoteWorkspaceService)
+      console.log('Live remote workspace checks passed.')
+    } finally {
+      await rm(outDir, { recursive: true, force: true })
+    }
   }
 }

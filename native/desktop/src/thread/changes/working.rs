@@ -160,6 +160,34 @@ impl Turn {
         app.open_live_git_diff(self.0, path, window, cx);
     }
 
+    pub(super) fn open_live_git_commit(
+        self,
+        app: &mut Workbench,
+        window: &mut gpui::Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        if app.live.is_none() {
+            return;
+        }
+        self.focus_if_eligible(app, window, cx);
+        let Some(paths) = self.files(app).map(|files| {
+            files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>()
+        }) else {
+            app.notice(
+                app.theme.tr(
+                    "This turn no longer has changes to review.",
+                    "该轮已没有可查看的改动。",
+                ),
+                cx,
+            );
+            return;
+        };
+        app.open_live_git_commit_for_files(self.0, &paths, window, cx);
+    }
+
     fn open_working_path(
         self,
         path: &str,

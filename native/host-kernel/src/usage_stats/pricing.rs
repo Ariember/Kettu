@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use napi_derive::napi;
 use serde::Deserialize;
 
-use crate::usage_records::common::{NativeUsageRow, normalize_model};
+use crate::usage_records::common::{NativeUsageRow, canonical_model, normalize_model};
 
 const PRICES_JSON: &str = include_str!("../../../../src/agent-host/usage/prices.json");
 
@@ -433,7 +433,8 @@ pub(crate) fn build_turn_usage_core(
             cache_write_1h: row.cache_write_1h,
             reported_cost: row.cost,
         });
-        if let Some(&idx) = index.get(&row.model) {
+        let model = canonical_model(&row.model);
+        if let Some(&idx) = index.get(&model) {
             let existing = &mut items[idx];
             existing.input += row.input;
             existing.output += row.output;
@@ -451,9 +452,9 @@ pub(crate) fn build_turn_usage_core(
             }
         } else {
             let idx = items.len();
-            index.insert(row.model.clone(), idx);
+            index.insert(model.clone(), idx);
             items.push(Grouped {
-                model: row.model.clone(),
+                model,
                 input: row.input,
                 output: row.output,
                 reasoning,
@@ -597,6 +598,11 @@ pub struct NativeTurnUsage {
 }
 
 #[napi]
+pub fn usage_canonical_model(model: String) -> String {
+    canonical_model(&model)
+}
+
+#[napi]
 pub fn usage_normalize_model(name: Option<String>) -> String {
     normalize_model(name.as_deref())
 }
@@ -697,6 +703,7 @@ pub fn usage_record_rows(turn: NativeRecordedTurn) -> Vec<NativeUsageRow> {
                 cache_write_hour: 0.0,
                 turn: 0,
                 cost: None,
+                copied: None,
             });
             &mut rows[idx]
         };

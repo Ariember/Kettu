@@ -1,4 +1,4 @@
-//! Sidebar workflow task rows and session worktree status badges / read-only detail jumps.
+//! Sidebar workflow task rows and session worktree status badges / detail jumps.
 
 use gpui::{
     Context, Div, FontWeight, Hsla, Role, SharedString, Stateful, Window, div, prelude::*, px,
@@ -34,6 +34,10 @@ pub(crate) struct WorktreeBadge {
 impl WorktreeBadge {
     pub(crate) fn is_abnormal(&self) -> bool {
         self.kind != WorktreeBadgeKind::Ready
+    }
+
+    pub(crate) fn can_remove(&self) -> bool {
+        !matches!(self.state, "removed" | "gone" | "creating" | "setup")
     }
 
     pub(crate) fn icon_name(&self) -> &'static str {
@@ -119,6 +123,7 @@ pub(super) struct TaskRowParams<'a> {
     pub(super) indented: bool,
     pub(super) subtitle: Option<String>,
     pub(super) is_active: bool,
+    pub(super) completed_pick: bool,
     pub(super) m: Metrics,
 }
 
@@ -134,10 +139,31 @@ fn render_error_dot(t: Theme) -> Div {
 
 impl Workbench {
     /// Switch to the exact target session if needed, verify it became active and still
-    /// owns a valid worktree, and open the read-only worktree inspection panel.
+    /// owns a valid worktree, and open the live worktree panel.
     pub(crate) fn open_session_worktree_info(
         &mut self,
         index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_session_worktree_panel(index, false, window, cx);
+    }
+
+    /// Switch to the exact target session and open the worktree panel directly into
+    /// the upstream-matching Remove worktree confirmation card.
+    pub(crate) fn open_session_worktree_remove(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_session_worktree_panel(index, true, window, cx);
+    }
+
+    fn open_session_worktree_panel(
+        &mut self,
+        index: usize,
+        open_remove: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -180,7 +206,11 @@ impl Workbench {
         {
             return;
         }
-        self.open_live_worktree_info(window, cx);
+        if open_remove {
+            self.open_live_worktree_remove(window, cx);
+        } else {
+            self.open_live_worktree_info(window, cx);
+        }
     }
 
     pub(super) fn render_worktree_badge(
@@ -238,12 +268,20 @@ impl Workbench {
         let scope = params.scope;
         let m = params.m;
         let has_sub = params.subtitle.is_some();
-        let row_fg = if params.is_active || task.unread {
+        let task_id = task.id.to_owned();
+        let completed_pick = params.completed_pick;
+        let completed_selecting =
+            completed_pick && self.sidebar.completed_selection.borrow().is_active();
+        let completed_picked = completed_pick
+            && self.sidebar.completed_selection.borrow().contains(
+                &super::completed_archive::CompletedKey::Task(task_id.clone()),
+            );
+        let is_selected = params.is_active || completed_picked;
+        let row_fg = if is_selected || task.unread {
             t.c("shell-ink")
         } else {
             t.c("shell-row")
         };
-        let task_id = task.id.to_owned();
         let hover = super::HoveredItem::Task(task_id.clone(), scope);
         let progress_text =
             (task.step_total > 0).then(|| format!("{}/{}", task.step_done, task.step_total));
@@ -267,13 +305,13 @@ impl Workbench {
         } else {
             None
         };
-        let has_end = progress_text.is_some() || indicator.is_some();
+        let has_end = progress_text.is_some() || indicator.is_some() || completed_selecting;
 
         row()
             .id(SharedString::from(format!("task-row:{scope}:{}", task.id)))
             .role(Role::Button)
             .aria_label(aria_title)
-            .aria_selected(params.is_active)
+            .aria_selected(is_selected)
             .when(task.error, |el| el.aria_description(t.tr("Error", "异常")))
             .when(!task.error && task.needs_you, |el| {
                 el.aria_description(t.tr("Waiting for you", "等你处理"))
@@ -301,8 +339,8 @@ impl Workbench {
             .tab_stop(true)
             .focus_visible(|s| s.bg(t.c("control-on-tint")))
             .text_color(row_fg)
-            .when(params.is_active, |el| el.bg(t.c("shell-select")))
-            .when(!params.is_active, |el| {
+            .when(is_selected, |el| el.bg(t.c("shell-select")))
+            .when(!is_selected, |el| {
                 el.hover(|s| s.text_color(t.c("shell-ink")))
                     .when(self.sidebar.hovered.as_ref() == Some(&hover), |el| {
                         el.child(self.sidebar.hover_fill.target())
@@ -311,8 +349,20 @@ impl Workbench {
                         this.set_hovered(hover.clone(), over, cx)
                     }))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 this.sidebar.close_popups();
+                if completed_pick
+                    && this.handle_completed_row_click(
+                        Some(super::completed_archive::CompletedKey::Task(
+                            task_id.clone(),
+                        )),
+                        ev.modifiers(),
+                        cx,
+                    )
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 this.hide_archives();
                 this.open_live_tasks(Some(task_id.clone()), window, cx);
             }))
@@ -374,7 +424,14 @@ impl Workbench {
                                     .child(prog),
                             )
                         })
-                        .when_some(indicator, |end, mark| end.child(mark)),
+                        .when_some(indicator, |end, mark| end.child(mark))
+                        .when(completed_selecting, |end| {
+                            end.child(super::completed_archive::render_completed_pick_mark(
+                                completed_picked,
+                                true,
+                                t,
+                            ))
+                        }),
                 )
             })
     }

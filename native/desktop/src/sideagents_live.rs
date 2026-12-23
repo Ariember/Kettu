@@ -31,6 +31,15 @@ pub(crate) enum SteerOutcome {
     Queued,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SideOverrides {
+    pub(crate) agent_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) fast: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowState {
     pub(crate) session_key: String,
@@ -39,6 +48,9 @@ pub(crate) struct RowState {
     pub(crate) agents: Vec<SideAgentOption>,
     pub(crate) list_error: Option<String>,
     pub(crate) selected_agent: Option<String>,
+    pub(crate) selected_model: Option<String>,
+    pub(crate) selected_effort: Option<String>,
+    pub(crate) selected_fast: Option<bool>,
     pub(crate) picker_open: bool,
     pub(crate) stale: bool,
     pub(crate) steering: Option<(u32, String)>,
@@ -81,6 +93,20 @@ impl RowState {
             return Some(persisted.to_owned());
         }
         None
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn effective_overrides(
+        &self,
+        route: Route,
+        answer_agent: Option<&str>,
+    ) -> SideOverrides {
+        SideOverrides {
+            agent_id: self.effective_selected_agent(route, answer_agent),
+            model: self.selected_model.clone(),
+            effort: self.selected_effort.clone(),
+            fast: self.selected_fast,
+        }
     }
 }
 
@@ -172,6 +198,7 @@ impl State {
         match agent_id {
             None => {
                 row.selected_agent = None;
+                row.selected_model = None;
                 row.picker_open = false;
                 true
             }
@@ -179,11 +206,76 @@ impl State {
                 if !row.allows_agent(&target) {
                     return false;
                 }
+                if row.selected_agent.as_deref() != Some(target.as_str()) {
+                    row.selected_model = None;
+                    row.selected_effort = None;
+                    row.selected_fast = None;
+                }
                 row.selected_agent = Some(target);
                 row.picker_open = false;
                 true
             }
         }
+    }
+
+    #[allow(dead_code)]
+    fn set_overrides(
+        &mut self,
+        id: usize,
+        session_key: &str,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+        fast: Option<Option<bool>>,
+    ) -> bool {
+        let row = self.row_for_mut(id, session_key);
+        let mut changed = false;
+        if let Some(next_model) = model {
+            let normalized = next_model.and_then(|v| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+            if row.selected_model != normalized {
+                row.selected_model = normalized;
+                changed = true;
+            }
+        }
+        if let Some(next_effort) = effort {
+            let normalized = next_effort.and_then(|v| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+            if row.selected_effort != normalized {
+                row.selected_effort = normalized;
+                changed = true;
+            }
+        }
+        if let Some(next_fast) = fast
+            && row.selected_fast != next_fast
+        {
+            row.selected_fast = next_fast;
+            changed = true;
+        }
+        changed
+    }
+
+    #[allow(dead_code)]
+    fn reset_overrides(&mut self, id: usize, session_key: &str) -> bool {
+        let Some(row) = self
+            .rows
+            .get_mut(&id)
+            .filter(|row| row.session_key == session_key)
+        else {
+            return false;
+        };
+        let had_any = row.selected_agent.is_some()
+            || row.selected_model.is_some()
+            || row.selected_effort.is_some()
+            || row.selected_fast.is_some();
+        row.selected_agent = None;
+        row.selected_model = None;
+        row.selected_effort = None;
+        row.selected_fast = None;
+        had_any
     }
 
     fn toggle_picker(&mut self, id: usize, session_key: &str) -> (bool, bool) {
@@ -384,12 +476,12 @@ pub(crate) fn error_label(code: &str, t: Theme) -> &'static str {
             "该排队问题已不在队列中。",
         ),
         "disconnected" => t.tr(
-            "Local services are disconnected. Reconnect before retrying.",
-            "本机服务已断开，请重新连接后再试。",
+            "Host services are disconnected. Reconnect before retrying.",
+            "主机服务已断开，请重新连接后再试。",
         ),
         "agent_unavailable" => t.tr(
-            "Selected local agent is currently unavailable.",
-            "所选本机智能体当前不可用。",
+            "Selected agent is currently unavailable.",
+            "所选智能体当前不可用。",
         ),
         other => live::label(other, t),
     }
@@ -499,6 +591,56 @@ impl Workbench {
 
     pub(crate) fn close_side_agent_picker(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.live_sideagents.close_picker(id) {
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn effective_side_overrides(&self, id: usize) -> SideOverrides {
+        let Some(key) = self.live_side_session_key(id) else {
+            return SideOverrides::default();
+        };
+        let Some(row) = self.live_sideagents.row_for(id, &key) else {
+            return SideOverrides::default();
+        };
+        let Some(chat) = self.sessions.get(id).map(|s| &s.side_chat.chat) else {
+            return SideOverrides::default();
+        };
+        row.effective_overrides(chat.route, chat.answer_agent.as_deref())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_side_overrides(
+        &mut self,
+        id: usize,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+        fast: Option<Option<bool>>,
+        cx: &mut Context<Self>,
+    ) {
+        if id != self.active {
+            return;
+        }
+        let Some(key) = self.live_side_session_key(id) else {
+            return;
+        };
+        if self
+            .live_sideagents
+            .set_overrides(id, &key, model, effort, fast)
+        {
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reset_side_overrides(&mut self, id: usize, cx: &mut Context<Self>) {
+        if id != self.active {
+            return;
+        }
+        let Some(key) = self.live_side_session_key(id) else {
+            return;
+        };
+        if self.live_sideagents.reset_overrides(id, &key) {
             cx.notify();
         }
     }
@@ -853,5 +995,54 @@ mod tests {
             ApplyOutcome::Updated
         );
         assert!(state.row_for(2, "sess-2").is_none());
+    }
+
+    #[test]
+    fn side_overrides_track_model_effort_fast_and_reset_on_agent_switch() {
+        let mut state = State::default();
+        assert!(state.begin_list(0, "sess-ov", 1));
+        state.apply_response(
+            0,
+            1,
+            Some("sess-ov"),
+            true,
+            Ok(json!({
+                "action": "list",
+                "ownAgentId": "codex",
+                "agents": [
+                    { "agentId": "claude-code", "name": "Claude Code" },
+                    { "agentId": "opencode", "name": "OpenCode" }
+                ]
+            })),
+        );
+        assert!(state.set_overrides(
+            0,
+            "sess-ov",
+            Some(Some("  gpt-5.4  ".into())),
+            Some(Some("high".into())),
+            Some(Some(true)),
+        ));
+        let ov = state
+            .row_for(0, "sess-ov")
+            .unwrap()
+            .effective_overrides(Route::Codex, None);
+        assert_eq!(ov.agent_id, None);
+        assert_eq!(ov.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(ov.effort.as_deref(), Some("high"));
+        assert_eq!(ov.fast, Some(true));
+
+        // Switching to a different cross-agent clears incompatible model/effort/fast overrides.
+        assert!(state.select_agent(0, "sess-ov", Some("claude-code".into())));
+        let switched = state
+            .row_for(0, "sess-ov")
+            .unwrap()
+            .effective_overrides(Route::Codex, None);
+        assert_eq!(switched.agent_id.as_deref(), Some("claude-code"));
+        assert_eq!(switched.model, None);
+        assert_eq!(switched.effort, None);
+        assert_eq!(switched.fast, None);
+
+        assert!(state.reset_overrides(0, "sess-ov"));
+        assert!(!state.reset_overrides(0, "sess-ov"));
     }
 }

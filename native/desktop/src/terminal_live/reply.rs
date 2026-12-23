@@ -1,7 +1,10 @@
-//! Local live reply-command confirmation, request tracking, and session-switch isolation.
+//! Local live reply-command direct execution, Put-in-terminal, live tail preview,
+//! request tracking, and session-switch isolation.
 //!
-//! Only local started live sessions are eligible. Remote workspaces, preview/demo mode, drafts,
-//! archived sessions, and streaming assistant messages are rejected. No raw commands, secrets, or
+//! Aligns with upstream `command-bar.tsx`: clicking Run on a shell block in a completed
+//! local assistant reply executes immediately (with optional notify toggle / Run only /
+//! Put in terminal without Enter). Remote workspaces, preview/demo mode, drafts, archived
+//! sessions, and streaming assistant messages are rejected. No raw commands, secrets, or
 //! terminal contents are logged.
 
 use std::{collections::HashMap, time::Duration};
@@ -46,14 +49,26 @@ pub(crate) struct PendingRun {
     pub key: BlockKey,
     pub msg_ix: usize,
     pub project: String,
+    pub command: String,
     pub token: u32,
     pub notify: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabRunSnapshot {
+    pub name: String,
+    pub busy: bool,
+    pub waiting_password: bool,
+    pub exit_code: Option<i32>,
+    pub tail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RunOutcome {
     Ran {
         terminal: String,
+        command: String,
+        started_at: u64,
         notified: bool,
         requested_notify: bool,
         focused_flash: bool,
@@ -80,12 +95,41 @@ pub(crate) enum ReplyReceiveEvent {
 #[derive(Default)]
 pub(crate) struct State {
     pub confirm: Option<ConfirmDraft>,
+    pub open_menu: Option<(BlockKey, usize, String)>,
     pub pending: Option<PendingRun>,
     pub outcomes: HashMap<BlockKey, RunOutcome>,
     next_flash_seq: u64,
 }
 
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 impl State {
+    pub(crate) fn toggle_menu(
+        &mut self,
+        key: BlockKey,
+        msg_ix: usize,
+        command: String,
+    ) -> Option<(usize, usize)> {
+        if self.pending.is_some() {
+            return None;
+        }
+        if self.open_menu.as_ref().is_some_and(|(k, _, _)| *k == key) {
+            self.open_menu = None;
+            return Some((key.row, msg_ix));
+        }
+        let prev = self.open_menu.take().map(|(k, m, _)| (k.row, m));
+        self.open_menu = Some((key, msg_ix, command));
+        prev
+    }
+
+    pub(crate) fn close_menu(&mut self) -> Option<(usize, usize)> {
+        self.open_menu.take().map(|(k, m, _)| (k.row, m))
+    }
+    #[cfg(test)]
     pub(crate) fn open_confirm(
         &mut self,
         key: BlockKey,
@@ -131,9 +175,11 @@ impl State {
     }
 
     pub(crate) fn on_active_session_changed(&mut self) -> Option<(usize, usize)> {
+        let menu = self.open_menu.take().map(|(k, m, _)| (k.row, m));
         self.confirm
             .take()
             .map(|draft| (draft.key.row, draft.msg_ix))
+            .or(menu)
     }
 
     pub(crate) fn start_pending(
@@ -141,15 +187,18 @@ impl State {
         key: BlockKey,
         msg_ix: usize,
         project: String,
+        command: String,
         token: u32,
         notify: bool,
     ) {
         self.confirm = None;
+        self.open_menu = None;
         self.outcomes.remove(&key);
         self.pending = Some(PendingRun {
             key,
             msg_ix,
             project,
+            command,
             token,
             notify,
         });
@@ -200,6 +249,8 @@ impl State {
                     pending.key.clone(),
                     RunOutcome::Ran {
                         terminal,
+                        command: pending.command,
+                        started_at: now_unix_ms(),
                         notified,
                         requested_notify: pending.notify,
                         focused_flash: true,
@@ -244,10 +295,10 @@ impl State {
         session: &str,
         anchor: &str,
         t: Theme,
-        mut has_terminal: F,
+        mut inspect_tab: F,
     ) -> HashMap<usize, ReplyBlockUiState>
     where
-        F: FnMut(&str) -> bool,
+        F: FnMut(&str) -> Option<TabRunSnapshot>,
     {
         let mut out = HashMap::new();
         for (key, outcome) in &self.outcomes {
@@ -257,17 +308,29 @@ impl State {
             let state = match outcome {
                 RunOutcome::Ran {
                     terminal,
+                    command,
+                    started_at,
                     notified,
                     requested_notify,
                     focused_flash,
                     ..
-                } => ReplyBlockUiState::Ran {
-                    terminal: terminal.clone(),
-                    tab_exists: has_terminal(terminal),
-                    notified: *notified,
-                    requested_notify: *requested_notify,
-                    focused_flash: *focused_flash,
-                },
+                } => {
+                    let snap = inspect_tab(terminal);
+                    ReplyBlockUiState::Ran {
+                        terminal: terminal.clone(),
+                        terminal_name: snap.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
+                        command: command.clone(),
+                        tab_exists: snap.is_some(),
+                        busy: snap.as_ref().is_some_and(|s| s.busy),
+                        waiting_password: snap.as_ref().is_some_and(|s| s.waiting_password),
+                        exit_code: snap.as_ref().and_then(|s| s.exit_code),
+                        started_at: *started_at,
+                        tail: snap.and_then(|s| s.tail),
+                        notified: *notified,
+                        requested_notify: *requested_notify,
+                        focused_flash: *focused_flash,
+                    }
+                }
                 RunOutcome::Failed { code } => ReplyBlockUiState::Failed {
                     message: error_message(code, t).into(),
                 },
@@ -405,9 +468,25 @@ impl Workbench {
             &anchor,
             self.theme,
             |terminal_id| {
-                panel.is_some_and(|p| p.tabs.iter().any(|tab| tab.info.terminal == terminal_id))
+                panel.and_then(|p| {
+                    let tab = p.tabs.iter().find(|tab| tab.info.terminal == terminal_id)?;
+                    Some(TabRunSnapshot {
+                        name: tab.info.name.clone(),
+                        busy: tab.info.busy,
+                        waiting_password: tab.info.waiting_password,
+                        exit_code: tab.info.exit_code,
+                        tail: extract_tail_lines(&tab.screen.lines, 5),
+                    })
+                })
             },
         );
+        let open_menu = self
+            .live_terminal
+            .reply
+            .open_menu
+            .as_ref()
+            .filter(|(k, _, _)| k.row == session_ix && k.session == session && k.anchor == anchor)
+            .map(|(k, _, cmd)| (k.code_ix, cmd.clone()));
         Some(ReplyCommandContext {
             row: session_ix,
             session: session.to_owned(),
@@ -415,11 +494,14 @@ impl Workbench {
             agent_label: session_agent_label(self, session_ix),
             narrow: width < 440.0,
             any_pending: self.live_terminal.reply.pending.is_some(),
+            open_menu,
             blocks,
         })
     }
 
-    pub(crate) fn open_reply_command_confirm(
+    /// Toggles the upstream split-menu options (`Run` / `Run only` / `Put in terminal`) for a
+    /// runnable shell block inside the active local assistant reply.
+    pub(crate) fn toggle_reply_command_menu(
         &mut self,
         session_ix: usize,
         msg_ix: usize,
@@ -431,6 +513,52 @@ impl Workbench {
             || self.is_remote_workspace()
             || !self.services_ready()
             || session_ix != self.active
+            || self.live_terminal.reply.pending.is_some()
+        {
+            return;
+        }
+        let Some(session) = self
+            .sessions
+            .get(session_ix)
+            .and_then(|r| r.live.session_key())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(anchor) = self.live_reply_anchor(session_ix, msg_ix) else {
+            return;
+        };
+        let key = BlockKey {
+            row: session_ix,
+            session,
+            anchor,
+            code_ix,
+        };
+        if let Some((prev_row, prev_msg)) =
+            self.live_terminal.reply.toggle_menu(key, msg_ix, command)
+        {
+            self.remeasure_reply_row(prev_row, prev_msg);
+        }
+        self.remeasure_reply_row(session_ix, msg_ix);
+        cx.notify();
+    }
+
+    /// Execute a runnable shell code block from a completed local assistant reply directly
+    /// (matching upstream `command-bar.tsx`, without an extra confirmation drawer).
+    pub(crate) fn run_reply_command(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        code_ix: usize,
+        command: String,
+        notify: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || self.is_remote_workspace()
+            || !self.services_ready()
+            || session_ix != self.active
+            || self.live_terminal.reply.pending.is_some()
             || reply_command_problem(&command).is_some()
         {
             return;
@@ -438,6 +566,15 @@ impl Workbench {
         let Some((project, session)) = self.sessions.get(session_ix).and_then(|row| {
             let streaming = row.running && !row.waiting && msg_ix + 1 == row.messages.len();
             if row.archived || row.live.is_draft() || !row.live.current() || streaming {
+                return None;
+            }
+            let Some(Message::Assistant(raw_md)) = row.messages.get(msg_ix) else {
+                return None;
+            };
+            if extract_reply_command_from_markdown(raw_md, code_ix, cfg!(target_os = "windows"))
+                .as_deref()
+                != Some(command.as_str())
+            {
                 return None;
             }
             Some((
@@ -453,20 +590,91 @@ impl Workbench {
         let key = BlockKey {
             row: session_ix,
             session,
-            anchor,
+            anchor: anchor.clone(),
             code_ix,
         };
-        let prev_msg = self
-            .live_terminal
-            .reply
-            .open_confirm(key, msg_ix, project, command);
-        if let Some(prev) = prev_msg
-            && prev != msg_ix
-        {
-            self.remeasure_reply_row(session_ix, prev);
+
+        // Ensure a local panel binding exists before sending runReply.
+        self.load_terminals(cx);
+        let token = self.terminal_request_token(
+            Action::RunReply,
+            None,
+            json!({
+                "anchor": anchor,
+                "command": command,
+                "notify": notify,
+            }),
+            cx,
+        );
+        if let Some(token) = token {
+            self.live_terminal
+                .reply
+                .start_pending(key, msg_ix, project, command, token, notify);
+        } else {
+            self.live_terminal.reply.fail_immediate(key, "unavailable");
         }
         self.remeasure_reply_row(session_ix, msg_ix);
         cx.notify();
+    }
+
+    /// Put a reply command into a new local terminal without pressing Enter
+    /// (matching upstream `Put in terminal` / `run-in-terminal`).
+    pub(crate) fn put_reply_command_in_terminal(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        code_ix: usize,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || self.is_remote_workspace()
+            || !self.services_ready()
+            || session_ix != self.active
+            || reply_command_problem(&command).is_some()
+        {
+            return;
+        }
+        let verified = self.sessions.get(session_ix).is_some_and(|row| {
+            let streaming = row.running && !row.waiting && msg_ix + 1 == row.messages.len();
+            if row.archived || row.live.is_draft() || !row.live.current() || streaming {
+                return false;
+            }
+            let Some(Message::Assistant(raw_md)) = row.messages.get(msg_ix) else {
+                return false;
+            };
+            extract_reply_command_from_markdown(raw_md, code_ix, cfg!(target_os = "windows"))
+                .as_deref()
+                == Some(command.as_str())
+        });
+        if !verified {
+            return;
+        }
+        if let Some((menu_row, menu_msg)) = self.live_terminal.reply.close_menu() {
+            self.remeasure_reply_row(menu_row, menu_msg);
+        }
+        self.show_pane(Some(Pane::Terminal), cx);
+        self.create_live_terminal_with(false, None, Some(command), cx);
+        self.focus_terminal_pane(window, cx);
+        cx.notify();
+    }
+
+    /// Interrupts a running reply terminal with Ctrl+C (matching upstream `RunArea` Stop button).
+    pub(crate) fn stop_reply_command_terminal(&mut self, terminal: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || self.is_remote_workspace() {
+            return;
+        }
+        let id = self.active;
+        if let Some(tab_id) = self
+            .live_terminal
+            .panels
+            .get(&id)
+            .and_then(|panel| panel.tabs.iter().find(|t| t.info.terminal == terminal))
+            .map(|t| t.id)
+        {
+            self.interrupt_live_terminal(tab_id, cx);
+        }
     }
 
     pub(crate) fn toggle_reply_command_notify(&mut self, key: BlockKey, cx: &mut Context<Self>) {
@@ -557,7 +765,6 @@ impl Workbench {
                 "anchor": draft.key.anchor,
                 "command": draft.command,
                 "notify": draft.notify,
-                "confirmed": true,
             }),
             cx,
         );
@@ -566,6 +773,7 @@ impl Workbench {
                 draft.key,
                 msg_ix,
                 draft.project,
+                draft.command,
                 token,
                 draft.notify,
             );
@@ -645,8 +853,27 @@ impl Workbench {
         }
         for panel in self.live_terminal.panels.values_mut() {
             panel.held_input_notice = None;
+            panel.confirm_close_all = None;
         }
     }
+}
+
+pub(crate) fn extract_tail_lines(lines: &[String], max_lines: usize) -> Option<String> {
+    if max_lines == 0 {
+        return None;
+    }
+    let mut tail: Vec<&str> = lines
+        .iter()
+        .rev()
+        .map(|line| line.trim_end())
+        .filter(|line| !line.trim().is_empty())
+        .take(max_lines)
+        .collect();
+    if tail.is_empty() {
+        return None;
+    }
+    tail.reverse();
+    Some(tail.join("\n"))
 }
 
 #[cfg(test)]
@@ -693,7 +920,7 @@ mod tests {
     fn switching_sessions_or_rebinding_ignores_stale_run_reply_response() {
         let mut state = State::default();
         let k = key(0, "sess-a", "anchor-1", 0);
-        state.start_pending(k.clone(), 3, "/repo".into(), 11, true);
+        state.start_pending(k.clone(), 3, "/repo".into(), "echo hi".into(), 11, true);
 
         // User switched active session from row 0 to row 1 before response arrived.
         let stale = state.receive_response(
@@ -710,7 +937,7 @@ mod tests {
         assert!(state.outcomes.is_empty());
 
         // Same row but rebound to a different session or remote workspace is also ignored.
-        state.start_pending(k.clone(), 3, "/repo".into(), 12, true);
+        state.start_pending(k.clone(), 3, "/repo".into(), "echo hi".into(), 12, true);
         let rebound = state.receive_response(
             0,
             12,
@@ -723,7 +950,7 @@ mod tests {
         assert!(rebound.is_none());
         assert!(state.outcomes.is_empty());
 
-        state.start_pending(k, 3, "/repo".into(), 13, true);
+        state.start_pending(k, 3, "/repo".into(), "echo hi".into(), 13, true);
         let remote = state.receive_response(
             0,
             13,
@@ -741,7 +968,7 @@ mod tests {
     fn active_run_reply_records_focus_flash_notified_warning_and_failure_states() {
         let mut state = State::default();
         let k = key(0, "sess-a", "anchor-1", 1);
-        state.start_pending(k.clone(), 4, "/repo".into(), 21, true);
+        state.start_pending(k.clone(), 4, "/repo".into(), "npm test".into(), 21, true);
 
         let event = state
             .receive_response(
@@ -759,24 +986,49 @@ mod tests {
         };
 
         let blocks = state.blocks_for_message(0, "sess-a", "anchor-1", test_theme(false), |id| {
-            id == "term-9"
-        });
-        assert_eq!(
-            blocks.get(&1),
-            Some(&ReplyBlockUiState::Ran {
-                terminal: "term-9".into(),
-                tab_exists: true,
-                notified: false,
-                requested_notify: true,
-                focused_flash: true,
+            (id == "term-9").then(|| TabRunSnapshot {
+                name: "npm test".into(),
+                busy: true,
+                waiting_password: false,
+                exit_code: None,
+                tail: Some("PASS a.test.ts".into()),
             })
-        );
+        });
+        match blocks.get(&1) {
+            Some(ReplyBlockUiState::Ran {
+                terminal,
+                terminal_name,
+                command,
+                tab_exists,
+                busy,
+                waiting_password,
+                exit_code,
+                tail,
+                notified,
+                requested_notify,
+                focused_flash,
+                ..
+            }) => {
+                assert_eq!(terminal, "term-9");
+                assert_eq!(terminal_name, "npm test");
+                assert_eq!(command, "npm test");
+                assert!(*tab_exists);
+                assert!(*busy);
+                assert!(!*waiting_password);
+                assert_eq!(*exit_code, None);
+                assert_eq!(tail.as_deref(), Some("PASS a.test.ts"));
+                assert!(!*notified);
+                assert!(*requested_notify);
+                assert!(*focused_flash);
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
 
         assert!(state.clear_flash(&k, flash_seq));
         assert!(!state.clear_flash(&k, flash_seq));
 
         // Failure is visible with localized safe message (never leaking raw error details).
-        state.start_pending(k.clone(), 4, "/repo".into(), 22, false);
+        state.start_pending(k.clone(), 4, "/repo".into(), "npm test".into(), 22, false);
         let failed = state.receive_response(
             0,
             22,
@@ -788,7 +1040,7 @@ mod tests {
         );
         assert!(matches!(failed, Some(ReplyReceiveEvent::Failed { .. })));
         let zh_blocks =
-            state.blocks_for_message(0, "sess-a", "anchor-1", test_theme(true), |_| false);
+            state.blocks_for_message(0, "sess-a", "anchor-1", test_theme(true), |_| None);
         assert_eq!(
             zh_blocks.get(&1),
             Some(&ReplyBlockUiState::Failed {
@@ -803,8 +1055,7 @@ mod tests {
         let k = key(0, "sess-a", "anchor-1", 0);
         state.open_confirm(k.clone(), 2, "/repo".into(), "pnpm test".into());
 
-        let before =
-            state.blocks_for_message(0, "sess-a", "anchor-1", test_theme(false), |_| false);
+        let before = state.blocks_for_message(0, "sess-a", "anchor-1", test_theme(false), |_| None);
         assert!(matches!(
             before.get(&0),
             Some(ReplyBlockUiState::Confirming { notify: true, .. })
@@ -812,8 +1063,32 @@ mod tests {
 
         assert_eq!(state.on_active_session_changed(), Some((0, 2)));
         assert!(state.confirm.is_none());
-        let after = state.blocks_for_message(0, "sess-a", "anchor-1", test_theme(false), |_| false);
+        let after = state.blocks_for_message(0, "sess-a", "anchor-1", test_theme(false), |_| None);
         assert!(after.is_empty());
         assert_eq!(state.on_active_session_changed(), None);
+
+        // Split menu toggles on/off and clears when switching sessions.
+        assert_eq!(state.toggle_menu(k.clone(), 2, "pnpm test".into()), None);
+        assert!(state.open_menu.is_some());
+        assert_eq!(state.on_active_session_changed(), Some((0, 2)));
+        assert!(state.open_menu.is_none());
+    }
+
+    #[test]
+    fn extract_tail_lines_skips_blank_padding_and_keeps_latest_lines_in_order() {
+        let lines = vec![
+            "$ npm test".into(),
+            "PASS a.test.ts".into(),
+            "PASS b.test.ts".into(),
+            "Done in 1.2s".into(),
+            "   ".into(),
+            String::new(),
+        ];
+        assert_eq!(
+            extract_tail_lines(&lines, 3).as_deref(),
+            Some("PASS a.test.ts\nPASS b.test.ts\nDone in 1.2s")
+        );
+        assert_eq!(extract_tail_lines(&[String::new(), "  ".into()], 3), None);
+        assert_eq!(extract_tail_lines(&lines, 0), None);
     }
 }

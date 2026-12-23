@@ -7,7 +7,8 @@ import { aliases, rows } from './settings-rows.mjs'
 
 function messages(locale) {
   const file = readFileSync('../../src/shared/locales/' + locale + '/settings.json', 'utf8')
-  const result = new Map()
+  const labels = JSON.parse(readFileSync('./assets/settings-labels.json', 'utf8'))
+  const result = new Map(Object.entries(labels).map(([name, value]) => [name, value[locale]]))
   function collect(object, prefix) {
     for (const [id, value] of Object.entries(object)) {
       const name = prefix + id
@@ -70,6 +71,39 @@ export async function compileSettings(output, sources, platform) {
   })
   for (const path of dependencies) console.log('cargo:rerun-if-changed=' + path)
   const { CATALOG, keywordKeys, platformKey, sectionOfPart } = module
+  // Search opens the section that actually renders the GPUI control.
+  const desktopSection = (id, part) => {
+    const section = sectionOfPart(part)
+    if (section === 'layout' || id === 'appearance.always-on-top') return 'appearance'
+    if (section === 'hosts') return 'remote'
+    if (section === 'ssh-servers' || id.startsWith('terminal.font-')) return 'devtools'
+    if (id.startsWith('migration.')) return 'migration'
+    if (id.startsWith('usage.')) return 'usage'
+    if (
+      id === 'bots.mcp-tools' ||
+      id.startsWith('agents.bots-') ||
+      id === 'conversation.auto-archive-finished-bot-work'
+    )
+      return 'bots'
+    if (id === 'agents.workflow-custom-models') return 'workflows'
+    if (id === 'browser.remembered-sites') return 'browser'
+    if (
+      id === 'general.prompt-cache-drop-notice' ||
+      id === 'conversation.prompt-cache-expiry-notice'
+    )
+      return 'conversation'
+    if (
+      [
+        'general.session-titles',
+        'general.localize-upstream-titles',
+        'general.session-title-constraints',
+        'general.prompt-suggestions',
+        'general.thinking-translation-model',
+      ].includes(id)
+    )
+      return 'agents'
+    return section
+  }
   const hostTable = await runnerImport('./preview/host-setting-fields.ts', { configFile: false })
   for (const path of hostTable.dependencies) console.log('cargo:rerun-if-changed=' + path)
   const scoped = new Set()
@@ -77,7 +111,7 @@ export async function compileSettings(output, sources, platform) {
     for (const id of keys) {
       if (
         !CATALOG[id] ||
-        sectionOfPart(CATALOG[id].section) !== section ||
+        desktopSection(id, CATALOG[id].section) !== section ||
         scoped.has(id) ||
         !rows.some(([key, live]) => key === id && live)
       ) {
@@ -92,12 +126,18 @@ export async function compileSettings(output, sources, platform) {
     const item = CATALOG[id]
     if (!item || seen.has(id)) throw new Error('Invalid settings row: ' + id)
     seen.add(id)
+    if (id === 'appearance.mac-sync-app-bundle-icon' && platform !== 'darwin') continue
     if (id === 'appearance.toolbar-pin' && platform !== 'darwin') continue
     if (id === 'terminal.ctrl-copy-paste' && platform === 'darwin') continue
     if (id.startsWith('system-permissions.') && platform !== 'darwin') continue
+    if (
+      ['computer-use.accessibility', 'computer-use.screen-recording'].includes(id) &&
+      platform !== 'darwin'
+    )
+      continue
     if (id === 'computer-use.windows' && platform !== 'win32') continue
     if (id === 'computer-use.desktop' && platform !== 'linux') continue
-    const scope = sectionOfPart(item.section)
+    const scope = desktopSection(id, item.section)
     const section = scope[0].toUpperCase() + scope.slice(1)
     const params = item.params?.(platform) ?? {}
     const words = (dict, key) => {

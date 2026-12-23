@@ -1,5 +1,5 @@
 //! Live usage state, host service responses and pure analytics for GPUI `--live`.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{Context, Window};
 use serde::Deserialize;
@@ -19,6 +19,45 @@ const RESETS_AHEAD_MS: i64 = 7 * DAY_MS;
 const RESETS_AHEAD_MAX: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LiveUsageView {
+    #[default]
+    Usage,
+    Quota,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum QuotaSortMode {
+    #[default]
+    Risk,
+    Reset,
+    Name,
+    Custom,
+}
+
+impl QuotaSortMode {
+    pub(crate) const ALL: [Self; 4] = [Self::Risk, Self::Reset, Self::Name, Self::Custom];
+
+    pub(crate) fn as_wire(self) -> &'static str {
+        match self {
+            Self::Risk => "risk",
+            Self::Reset => "reset",
+            Self::Name => "name",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Risk => t.tr("Risk", "按风险"),
+            Self::Reset => t.tr("Soonest reset", "按重置时间"),
+            Self::Name => t.tr("Name", "按名称"),
+            Self::Custom => t.tr("Custom order", "自定义顺序"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LiveRange {
     Today,
     #[default]
@@ -27,6 +66,7 @@ pub(crate) enum LiveRange {
     Days90,
     Year,
     All,
+    Custom,
 }
 
 impl LiveRange {
@@ -47,6 +87,7 @@ impl LiveRange {
             Self::Days90 => "90",
             Self::Year => "365",
             Self::All => "all",
+            Self::Custom => "custom",
         }
     }
 
@@ -58,6 +99,7 @@ impl LiveRange {
             Self::Days90 => t.tr("90d", "90 天"),
             Self::Year => t.tr("1y", "1 年"),
             Self::All => t.tr("All", "全部"),
+            Self::Custom => t.tr("Custom", "自定义"),
         }
     }
 }
@@ -111,6 +153,8 @@ pub(crate) enum TrendUnit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UsageQuery {
     pub(crate) range: LiveRange,
+    pub(crate) custom_from: Option<i64>,
+    pub(crate) custom_to: Option<i64>,
     pub(crate) scope: LiveScope,
     pub(crate) model: Option<String>,
     pub(crate) project: Option<String>,
@@ -122,6 +166,12 @@ impl UsageQuery {
         let mut obj = serde_json::Map::new();
         obj.insert("action".into(), json!(if sync { "sync" } else { "load" }));
         obj.insert("range".into(), json!(self.range.as_wire()));
+        if self.range == LiveRange::Custom
+            && let (Some(from), Some(to)) = (self.custom_from, self.custom_to)
+        {
+            obj.insert("from".into(), json!(from));
+            obj.insert("to".into(), json!(to));
+        }
         obj.insert("scope".into(), json!(self.scope.as_wire()));
         obj.insert("firstDay".into(), json!(self.first_day));
         if let Some(model) = &self.model {
@@ -322,6 +372,66 @@ pub(crate) struct PlanLimit {
     pub(crate) scope: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuotaProvenance {
+    #[serde(default)]
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) winner: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardProvenanceMeta {
+    pub(crate) provenance: Vec<QuotaProvenance>,
+    pub(crate) merged_external_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePlanCardMeta {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    agent_id: String,
+    #[serde(default)]
+    provenance: Vec<QuotaProvenance>,
+    #[serde(default)]
+    merged_external_count: usize,
+}
+
+fn extract_card_provenance(value: &Value) -> BTreeMap<String, CardProvenanceMeta> {
+    let mut out = BTreeMap::new();
+    let Some(items) = value.get("limits").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let Ok(meta) = serde_json::from_value::<WirePlanCardMeta>(item.clone()) else {
+            continue;
+        };
+        if meta.provenance.is_empty() && meta.merged_external_count == 0 {
+            continue;
+        }
+        let key = if meta.id.is_empty() {
+            meta.agent_id
+        } else {
+            meta.id
+        };
+        if !key.is_empty() {
+            out.insert(
+                key,
+                CardProvenanceMeta {
+                    provenance: meta.provenance,
+                    merged_external_count: meta.merged_external_count,
+                },
+            );
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanCard {
@@ -337,6 +447,69 @@ pub(crate) struct PlanCard {
     pub(crate) limits: Vec<PlanLimit>,
     #[serde(default)]
     pub(crate) balances: Vec<PlanBalance>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExternalQuotaSource {
+    pub(crate) source_key: String,
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) provider_id: Option<String>,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) read_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) has_error: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExternalQuotaCard {
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) brand: Option<String>,
+    #[serde(default)]
+    pub(crate) tier: Option<String>,
+    #[serde(default)]
+    pub(crate) pooled_count: Option<u32>,
+    #[serde(default)]
+    pub(crate) limits: Vec<PlanLimit>,
+    #[serde(default)]
+    pub(crate) balances: Vec<PlanBalance>,
+    #[serde(default)]
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) has_error: bool,
+    #[serde(default)]
+    pub(crate) active_route: bool,
+    #[serde(default)]
+    pub(crate) provenance: Vec<QuotaProvenance>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExternalQuotaGroup {
+    pub(crate) source: ExternalQuotaSource,
+    #[serde(default)]
+    pub(crate) cards: Vec<ExternalQuotaCard>,
+    #[serde(default)]
+    pub(crate) merged_count: usize,
+    #[serde(default)]
+    pub(crate) hidden_because_all_merged: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExternalQuotas {
+    #[serde(default)]
+    pub(crate) groups: Vec<ExternalQuotaGroup>,
+    #[serde(default)]
+    pub(crate) hidden_merged_count: usize,
+    #[serde(default)]
+    pub(crate) total_merged_count: usize,
 }
 
 impl PlanCard {
@@ -356,13 +529,49 @@ impl PlanCard {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuotaPrefs {
+    #[serde(default)]
+    pub(crate) quota_sort: QuotaSortMode,
+    #[serde(default)]
+    pub(crate) card_order: Vec<String>,
+    #[serde(default)]
+    pub(crate) ring_sources: Vec<String>,
+    #[serde(default)]
+    pub(crate) collapsed_sources: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LimitsResponse {
     #[serde(default)]
     limits: Vec<PlanCard>,
     #[serde(default)]
+    external_quotas: ExternalQuotas,
+    #[serde(default)]
+    quota_prefs: Option<QuotaPrefs>,
+    #[serde(default)]
     agent_names: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalQuotasResponse {
+    #[serde(default)]
+    limits: Vec<PlanCard>,
+    #[serde(default)]
+    external_quotas: ExternalQuotas,
+    #[serde(default)]
+    quota_prefs: Option<QuotaPrefs>,
+    #[serde(default)]
+    agent_names: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveQuotaPrefsResponse {
+    quota_prefs: QuotaPrefs,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -392,6 +601,10 @@ pub(crate) struct UsageSnapshot {
     #[serde(default)]
     pub(crate) limits: Vec<PlanCard>,
     #[serde(default)]
+    pub(crate) external_quotas: ExternalQuotas,
+    #[serde(default)]
+    pub(crate) quota_prefs: Option<QuotaPrefs>,
+    #[serde(default)]
     pub(crate) unreported_agents: Vec<String>,
     #[serde(default)]
     pub(crate) agent_names: BTreeMap<String, String>,
@@ -416,6 +629,7 @@ impl UsageSnapshot {
 #[serde(tag = "event", rename_all = "camelCase")]
 enum PushEvent {
     Changed,
+    ExternalQuotasChanged,
     Status {
         status: UsageStatus,
     },
@@ -441,11 +655,18 @@ pub(crate) struct InFlight {
 pub(crate) enum UsagePicker {
     Agent,
     Source,
+    QuotaSort,
+    DateRange,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) view: LiveUsageView,
     pub(crate) range: LiveRange,
+    pub(crate) custom_from_ms: Option<i64>,
+    pub(crate) custom_to_ms: Option<i64>,
+    pub(crate) custom_draft_from_ms: Option<i64>,
+    pub(crate) custom_calendar_ym: Option<(i32, u8)>,
     pub(crate) scope: LiveScope,
     pub(crate) metric: LiveMetric,
     pub(crate) agent_filter: Option<String>,
@@ -459,9 +680,18 @@ pub(crate) struct State {
     pub(crate) picker: Option<(UsagePicker, gpui::Point<gpui::Pixels>)>,
     pub(crate) snapshot: Option<UsageSnapshot>,
     pub(crate) plan_cards: Vec<PlanCard>,
+    pub(crate) plan_card_provenance: BTreeMap<String, CardProvenanceMeta>,
     pub(crate) plan_agent_names: BTreeMap<String, String>,
+    pub(crate) external_quotas: ExternalQuotas,
+    pub(crate) quota_sort: QuotaSortMode,
+    pub(crate) card_order: Vec<String>,
+    pub(crate) collapsed_external_sources: BTreeSet<String>,
+    pub(crate) ring_external_sources: BTreeSet<String>,
+    pub(crate) prefs_in_flight: Option<(u32, usize)>,
     pub(crate) limits_in_flight: Option<(u32, usize)>,
+    pub(crate) external_in_flight: Option<(u32, usize)>,
     pub(crate) limits_loaded: bool,
+    pub(crate) external_dirty: bool,
     pub(crate) last_expired_refresh: Option<String>,
     pub(crate) status_override: Option<UsageStatus>,
     pub(crate) error: Option<String>,
@@ -478,14 +708,48 @@ impl State {
             .map_or(self.plan_cards.as_slice(), |s| s.limits.as_slice())
     }
 
+    pub(crate) fn card_provenance(&self, card_key: &str) -> Option<&CardProvenanceMeta> {
+        self.plan_card_provenance.get(card_key)
+    }
+
+    pub(crate) fn external_quotas(&self) -> &ExternalQuotas {
+        self.snapshot
+            .as_ref()
+            .map_or(&self.external_quotas, |s| &s.external_quotas)
+    }
+
+    pub(crate) fn is_refreshing_quotas(&self) -> bool {
+        self.limits_in_flight.is_some() || self.external_in_flight.is_some()
+    }
+
     pub(crate) fn current_query(&self) -> UsageQuery {
+        let (range, custom_from, custom_to) =
+            match (self.range, self.custom_from_ms, self.custom_to_ms) {
+                (LiveRange::Custom, Some(from), Some(to)) => {
+                    (LiveRange::Custom, Some(from), Some(to))
+                }
+                (LiveRange::Custom, _, _) => (LiveRange::Days7, None, None),
+                (other, _, _) => (other, None, None),
+            };
         UsageQuery {
-            range: self.range,
+            range,
+            custom_from,
+            custom_to,
             scope: self.scope,
             model: self.model_filter.clone(),
             project: self.project_filter.clone(),
             first_day: 1,
         }
+    }
+
+    fn apply_quota_prefs(&mut self, prefs: QuotaPrefs) {
+        if self.prefs_in_flight.is_some() {
+            return;
+        }
+        self.quota_sort = prefs.quota_sort;
+        self.card_order = prefs.card_order;
+        self.ring_external_sources = prefs.ring_sources.into_iter().collect();
+        self.collapsed_external_sources = prefs.collapsed_sources.into_iter().collect();
     }
 
     pub(crate) fn status(&self) -> Option<&UsageStatus> {
@@ -522,23 +786,69 @@ impl State {
             return self.apply_push_event(value);
         }
 
-        if self.limits_in_flight == Some((token, id)) {
-            self.limits_in_flight = None;
+        if self.prefs_in_flight == Some((token, id)) {
+            self.prefs_in_flight = None;
             if let Ok(value) = result
-                && let Ok(parsed) = serde_json::from_value::<LimitsResponse>(value)
+                && let Ok(parsed) = serde_json::from_value::<SaveQuotaPrefsResponse>(value)
             {
-                self.plan_cards = parsed.limits.clone();
-                self.plan_agent_names = parsed.agent_names.clone();
-                self.limits_loaded = true;
-                if let Some(snap) = &mut self.snapshot {
-                    snap.limits = parsed.limits;
-                    for (k, v) in parsed.agent_names {
-                        snap.agent_names.insert(k, v);
-                    }
-                }
+                self.apply_quota_prefs(parsed.quota_prefs);
                 return true;
             }
             return false;
+        }
+
+        if self.limits_in_flight == Some((token, id)) {
+            self.limits_in_flight = None;
+            if let Ok(value) = result {
+                let provenance = extract_card_provenance(&value);
+                if let Ok(parsed) = serde_json::from_value::<LimitsResponse>(value) {
+                    self.plan_cards = parsed.limits.clone();
+                    self.plan_card_provenance = provenance;
+                    self.plan_agent_names = parsed.agent_names.clone();
+                    self.external_quotas = parsed.external_quotas.clone();
+                    if let Some(prefs) = parsed.quota_prefs {
+                        self.apply_quota_prefs(prefs);
+                    }
+                    self.limits_loaded = true;
+                    self.external_dirty = false;
+                    if let Some(snap) = &mut self.snapshot {
+                        snap.limits = parsed.limits;
+                        snap.external_quotas = parsed.external_quotas;
+                        for (k, v) in parsed.agent_names {
+                            snap.agent_names.insert(k, v);
+                        }
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if self.external_in_flight == Some((token, id)) {
+            self.external_in_flight = None;
+            if let Ok(value) = result {
+                let provenance = extract_card_provenance(&value);
+                if let Ok(parsed) = serde_json::from_value::<ExternalQuotasResponse>(value) {
+                    self.plan_cards = parsed.limits.clone();
+                    self.plan_card_provenance = provenance;
+                    self.plan_agent_names = parsed.agent_names.clone();
+                    self.external_quotas = parsed.external_quotas.clone();
+                    if let Some(prefs) = parsed.quota_prefs {
+                        self.apply_quota_prefs(prefs);
+                    }
+                    self.limits_loaded = true;
+                    self.external_dirty = false;
+                    if let Some(snap) = &mut self.snapshot {
+                        snap.limits = parsed.limits;
+                        snap.external_quotas = parsed.external_quotas;
+                        for (k, v) in parsed.agent_names {
+                            snap.agent_names.insert(k, v);
+                        }
+                    }
+                    return true;
+                }
+            }
+            return true;
         }
 
         let Some(pending) = &self.in_flight else {
@@ -551,29 +861,38 @@ impl State {
         self.in_flight = None;
 
         match result {
-            Ok(value) => match serde_json::from_value::<UsageSnapshot>(value) {
-                Ok(snapshot) => {
-                    if let Some(agent_id) = &self.agent_filter
-                        && !snapshot.summary.agents.iter().any(|a| a == agent_id)
-                    {
-                        self.agent_filter = None;
+            Ok(value) => {
+                let provenance = extract_card_provenance(&value);
+                match serde_json::from_value::<UsageSnapshot>(value) {
+                    Ok(snapshot) => {
+                        if let Some(agent_id) = &self.agent_filter
+                            && !snapshot.summary.agents.iter().any(|a| a == agent_id)
+                        {
+                            self.agent_filter = None;
+                        }
+                        if let Some(prefs) = snapshot.quota_prefs.clone() {
+                            self.apply_quota_prefs(prefs);
+                        }
+                        self.status_override = Some(snapshot.status.clone());
+                        self.plan_cards = snapshot.limits.clone();
+                        self.plan_card_provenance = provenance;
+                        self.plan_agent_names = snapshot.agent_names.clone();
+                        self.external_quotas = snapshot.external_quotas.clone();
+                        self.limits_loaded = true;
+                        self.external_dirty = false;
+                        self.snapshot = Some(snapshot);
+                        self.loaded_query = Some(query);
+                        self.failed_query = None;
+                        self.error = None;
+                        true
                     }
-                    self.status_override = Some(snapshot.status.clone());
-                    self.plan_cards = snapshot.limits.clone();
-                    self.plan_agent_names = snapshot.agent_names.clone();
-                    self.limits_loaded = true;
-                    self.snapshot = Some(snapshot);
-                    self.loaded_query = Some(query);
-                    self.failed_query = None;
-                    self.error = None;
-                    true
+                    Err(_) => {
+                        self.failed_query = Some(query);
+                        self.error = Some("invalid_response".into());
+                        true
+                    }
                 }
-                Err(_) => {
-                    self.failed_query = Some(query);
-                    self.error = Some("invalid_response".into());
-                    true
-                }
-            },
+            }
             Err(code) => {
                 self.failed_query = Some(query);
                 self.error = Some(code);
@@ -589,6 +908,10 @@ impl State {
         match event {
             PushEvent::Changed => {
                 self.dirty = true;
+                true
+            }
+            PushEvent::ExternalQuotasChanged => {
+                self.external_dirty = true;
                 true
             }
             PushEvent::Status { status } => {
@@ -737,6 +1060,80 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Loads the cached external quota snapshot from the host without forcing upstream reads.
+    pub(crate) fn load_live_external_quotas(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_usage.external_in_flight.is_some()
+        {
+            return;
+        }
+        self.live_usage.external_dirty = false;
+        let id = self.active;
+        if let Some(token) =
+            self.send_service("usage", id, json!({ "action": "externalQuotas" }), cx)
+        {
+            self.live_usage.external_in_flight = Some((token, id));
+        }
+    }
+
+    /// Actively refreshes one or all external quota sources on the host.
+    pub(crate) fn refresh_live_external_quotas(
+        &mut self,
+        source_key: Option<&str>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        self.live_usage.external_dirty = false;
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("refreshExternalQuotas"));
+        if let Some(sk) = source_key.filter(|s| !s.is_empty()) {
+            payload.insert("sourceKey".into(), json!(sk));
+        }
+        if force {
+            payload.insert("force".into(), json!(true));
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("usage", id, Value::Object(payload), cx) {
+            self.live_usage.external_in_flight = Some((token, id));
+            cx.notify();
+        }
+    }
+
+    /// Persists quota sort mode, custom card order, and external-source ring/collapse preferences
+    /// to the profile's dedicated `usage-quota-prefs.json` without changing shared settings schema.
+    pub(crate) fn save_live_quota_prefs(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let ring_sources: Vec<String> = self
+            .live_usage
+            .ring_external_sources
+            .iter()
+            .cloned()
+            .collect();
+        let collapsed_sources: Vec<String> = self
+            .live_usage
+            .collapsed_external_sources
+            .iter()
+            .cloned()
+            .collect();
+        let payload = json!({
+            "action": "saveQuotaPrefs",
+            "quotaSort": self.live_usage.quota_sort.as_wire(),
+            "cardOrder": self.live_usage.card_order,
+            "ringSources": ring_sources,
+            "collapsedSources": collapsed_sources,
+        });
+        let id = self.active;
+        if let Some(token) = self.send_service("usage", id, payload, cx) {
+            self.live_usage.prefs_in_flight = Some((token, id));
+        }
+    }
+
     pub(crate) fn receive_usage(
         &mut self,
         id: usize,
@@ -746,11 +1143,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.live_usage.apply_response(id, token, result) {
-            if self.page == Page::Usage
-                && self.live_usage.dirty
-                && self.live_usage.in_flight.is_none()
-            {
-                self.ensure_live_usage_loaded(cx);
+            if self.page == Page::Usage {
+                if self.live_usage.dirty && self.live_usage.in_flight.is_none() {
+                    self.ensure_live_usage_loaded(cx);
+                }
+                if self.live_usage.external_dirty && self.live_usage.external_in_flight.is_none() {
+                    self.load_live_external_quotas(cx);
+                }
             }
             cx.notify();
         }
@@ -1726,6 +2125,267 @@ pub(crate) fn compute_resets_ahead<'a>(
     entries
 }
 
+#[derive(Clone, Copy)]
+struct CardRiskMetrics {
+    tier: u8,
+    uncovered_reached: usize,
+    covered_reached: usize,
+    earliest_out_at: i64,
+    max_percent_bps: i64,
+    soonest_reset_at: i64,
+}
+
+fn card_risk_metrics(card: &PlanCard, now_ms: i64) -> CardRiskMetrics {
+    let mut uncovered_reached = 0usize;
+    let mut covered_reached = 0usize;
+    let mut earliest_out_at = i64::MAX;
+    let mut max_percent = -1.0_f64;
+    let mut soonest_reset_at = i64::MAX;
+
+    for lim in &card.limits {
+        let expired = lim.resets_at.is_some_and(|r| r <= now_ms);
+        let pct = if expired {
+            0.0
+        } else {
+            lim.used_percent.unwrap_or(0.0).clamp(0.0, 100.0)
+        };
+        let reached = !expired && (lim.state == "reached" || pct.round() >= 100.0);
+        if reached {
+            if lim.extra_usage {
+                covered_reached += 1;
+            } else {
+                uncovered_reached += 1;
+            }
+        }
+        if !reached
+            && let Some(out_at) = compute_window_pace(lim, now_ms).and_then(|p| p.out_at)
+            && out_at < earliest_out_at
+        {
+            earliest_out_at = out_at;
+        }
+        if pct > max_percent {
+            max_percent = pct;
+        }
+        if let Some(r) = lim.resets_at.filter(|r| *r > now_ms)
+            && r < soonest_reset_at
+        {
+            soonest_reset_at = r;
+        }
+    }
+
+    let tier = if uncovered_reached > 0 {
+        0
+    } else if covered_reached > 0 {
+        1
+    } else if earliest_out_at < i64::MAX {
+        2
+    } else if !card.limits.is_empty() {
+        3
+    } else {
+        4
+    };
+
+    CardRiskMetrics {
+        tier,
+        uncovered_reached,
+        covered_reached,
+        earliest_out_at,
+        max_percent_bps: (max_percent * 100.0).round() as i64,
+        soonest_reset_at,
+    }
+}
+
+fn compare_cards_by_risk(
+    a: (&PlanCard, CardRiskMetrics, usize),
+    b: (&PlanCard, CardRiskMetrics, usize),
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (ca, ra, ia) = a;
+    let (cb, rb, ib) = b;
+    let name_cmp = || {
+        ca.name
+            .to_lowercase()
+            .cmp(&cb.name.to_lowercase())
+            .then_with(|| ia.cmp(&ib))
+    };
+    match ra.tier.cmp(&rb.tier) {
+        Ordering::Equal => match ra.tier {
+            0 => rb
+                .uncovered_reached
+                .cmp(&ra.uncovered_reached)
+                .then_with(|| rb.covered_reached.cmp(&ra.covered_reached))
+                .then_with(|| rb.max_percent_bps.cmp(&ra.max_percent_bps))
+                .then_with(name_cmp),
+            1 => rb
+                .covered_reached
+                .cmp(&ra.covered_reached)
+                .then_with(|| ra.earliest_out_at.cmp(&rb.earliest_out_at))
+                .then_with(|| rb.max_percent_bps.cmp(&ra.max_percent_bps))
+                .then_with(name_cmp),
+            2 => ra
+                .earliest_out_at
+                .cmp(&rb.earliest_out_at)
+                .then_with(|| rb.max_percent_bps.cmp(&ra.max_percent_bps))
+                .then_with(name_cmp),
+            3 => rb
+                .max_percent_bps
+                .cmp(&ra.max_percent_bps)
+                .then_with(|| ra.soonest_reset_at.cmp(&rb.soonest_reset_at))
+                .then_with(name_cmp),
+            _ => name_cmp(),
+        },
+        other => other,
+    }
+}
+
+/// Sorts plan-quota cards identically to upstream `@shared/plan-quota::sortQuotaCards`.
+pub(crate) fn sort_plan_cards<'a>(
+    cards: &[&'a PlanCard],
+    mode: QuotaSortMode,
+    now_ms: i64,
+    custom_order: &[String],
+) -> Vec<&'a PlanCard> {
+    let mut entries: Vec<(&'a PlanCard, CardRiskMetrics, usize)> = cards
+        .iter()
+        .enumerate()
+        .map(|(idx, &card)| (card, card_risk_metrics(card, now_ms), idx))
+        .collect();
+
+    match mode {
+        QuotaSortMode::Risk => {
+            entries.sort_by(|&a, &b| compare_cards_by_risk(a, b));
+        }
+        QuotaSortMode::Reset => {
+            entries.sort_by(|&a, &b| {
+                a.1.soonest_reset_at
+                    .cmp(&b.1.soonest_reset_at)
+                    .then_with(|| compare_cards_by_risk(a, b))
+            });
+        }
+        QuotaSortMode::Name => {
+            entries.sort_by(|&(ca, _, ia), &(cb, _, ib)| {
+                ca.name
+                    .to_lowercase()
+                    .cmp(&cb.name.to_lowercase())
+                    .then_with(|| {
+                        ca.tier
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .cmp(&cb.tier.as_deref().unwrap_or("").to_lowercase())
+                    })
+                    .then_with(|| ca.card_key().cmp(cb.card_key()))
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+        QuotaSortMode::Custom => {
+            let pos: BTreeMap<&str, usize> = custom_order
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_str(), i))
+                .collect();
+            entries.sort_by(
+                |&a, &b| match (pos.get(a.0.card_key()), pos.get(b.0.card_key())) {
+                    (Some(pa), Some(pb)) => pa.cmp(pb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => compare_cards_by_risk(a, b),
+                },
+            );
+        }
+    }
+
+    entries.into_iter().map(|(card, _, _)| card).collect()
+}
+
+/// Moves `visible_keys[from]` to `to` while preserving hidden/offline keys in `current_order`.
+pub(crate) fn reorder_card_keys(
+    visible_keys: &[String],
+    current_order: &[String],
+    from: usize,
+    to: usize,
+) -> Vec<String> {
+    if from >= visible_keys.len() || to >= visible_keys.len() || from == to {
+        return current_order.to_vec();
+    }
+    let mut moved = visible_keys.to_vec();
+    let item = moved.remove(from);
+    moved.insert(to, item);
+
+    let visible_set: BTreeSet<&str> = moved.iter().map(String::as_str).collect();
+    let mut next: Vec<String> = Vec::with_capacity(moved.len() + current_order.len());
+    let mut placed_visible = 0usize;
+    for key in current_order {
+        if visible_set.contains(key.as_str()) {
+            if let Some(k) = moved.get(placed_visible) {
+                next.push(k.clone());
+                placed_visible += 1;
+            }
+        } else if !next.contains(key) {
+            next.push(key.clone());
+        }
+    }
+    while let Some(k) = moved.get(placed_visible) {
+        if !next.contains(k) {
+            next.push(k.clone());
+        }
+        placed_visible += 1;
+    }
+    next
+}
+
+pub(crate) fn local_day_start_ms(year: i32, month: u8, day: u8) -> Option<i64> {
+    let m = time::Month::try_from(month).ok()?;
+    let date = time::Date::from_calendar_date(year, m, day).ok()?;
+    Some(local_midnight_ms(date))
+}
+
+pub(crate) fn local_add_days_ms(day_ms: i64, delta_days: i64) -> i64 {
+    let date = local_datetime(day_ms).date();
+    let shifted = date + time::Duration::days(delta_days);
+    local_midnight_ms(shifted)
+}
+
+/// Returns `(first_weekday_mon0, days_in_month)` for a calendar year and month (1..=12).
+pub(crate) fn calendar_month_days(year: i32, month: u8) -> (usize, u8) {
+    let Ok(m) = time::Month::try_from(month) else {
+        return (0, 30);
+    };
+    let Ok(first) = time::Date::from_calendar_date(year, m, 1) else {
+        return (0, 30);
+    };
+    let lead = first.weekday().number_days_from_monday() as usize;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    };
+    (lead, days)
+}
+
+pub(crate) fn shift_year_month(year: i32, month: u8, delta_months: i32) -> (i32, u8) {
+    let total = year * 12 + i32::from(month.clamp(1, 12) - 1) + delta_months;
+    let next_year = total.div_euclid(12);
+    let next_month = (total.rem_euclid(12) + 1) as u8;
+    (next_year, next_month)
+}
+
+pub(crate) fn format_custom_range_label(from_ms: i64, to_ms_inclusive: i64, t: Theme) -> String {
+    let a = format_local_month_day(from_ms, t);
+    if from_ms == to_ms_inclusive {
+        return a;
+    }
+    let b = format_local_month_day(to_ms_inclusive, t);
+    format!("{a} – {b}")
+}
+
 fn local_month_key(ms: i64) -> i64 {
     let dt = local_datetime(ms);
     i64::from(dt.year()) * 12 + i64::from(dt.month() as u8)
@@ -2083,6 +2743,172 @@ mod tests {
             }))
         ));
         assert!(state.snapshot.as_ref().unwrap().limits.is_empty());
+
+        // External quota push event marks external_dirty and response updates external_quotas.
+        assert!(state.apply_response(0, 0, Ok(json!({ "event": "externalQuotasChanged" }))));
+        assert!(state.external_dirty);
+
+        state.external_in_flight = Some((9, 0));
+        assert!(state.apply_response(
+            0,
+            9,
+            Ok(json!({
+                "action": "externalQuotas",
+                "limits": [],
+                "agentNames": {},
+                "externalQuotas": {
+                    "groups": [{
+                        "source": {
+                            "sourceKey": "provider:relay-1",
+                            "kind": "provider",
+                            "providerId": "relay-1",
+                            "title": "Relay Gateway",
+                            "state": "ready",
+                            "readAt": 1_800_000_020_000_i64,
+                            "hasError": false
+                        },
+                        "cards": [{
+                            "title": "Team Pool",
+                            "brand": "claude",
+                            "tier": "Max",
+                            "pooledCount": 4,
+                            "limits": [{
+                                "window": "five_hour",
+                                "label": "5-hour",
+                                "state": "ok",
+                                "usedPercent": 44.0,
+                                "resetsAt": 1_800_020_000_000_i64,
+                                "observedAt": 1_800_000_020_000_i64
+                            }],
+                            "balances": [{ "label": "Credit", "amount": 25.5, "currency": "USD" }],
+                            "state": "ready",
+                            "hasError": false,
+                            "activeRoute": true,
+                            "provenance": []
+                        }],
+                        "mergedCount": 1,
+                        "hiddenBecauseAllMerged": false
+                    }],
+                    "hiddenMergedCount": 0,
+                    "totalMergedCount": 1
+                }
+            }))
+        ));
+        assert!(!state.external_dirty);
+        assert!(state.external_in_flight.is_none());
+        assert_eq!(state.external_quotas().groups.len(), 1);
+        assert_eq!(state.external_quotas().total_merged_count, 1);
+        assert_eq!(
+            state.external_quotas().groups[0].cards[0].pooled_count,
+            Some(4)
+        );
+
+        // Persisted quota preferences hydrate on saveQuotaPrefs response.
+        state.prefs_in_flight = Some((10, 0));
+        assert!(state.apply_response(
+            0,
+            10,
+            Ok(json!({
+                "action": "saveQuotaPrefs",
+                "quotaPrefs": {
+                    "quotaSort": "custom",
+                    "cardOrder": ["codex", "claude-code"],
+                    "ringSources": ["provider:relay-1"],
+                    "collapsedSources": ["plugin:quota-ext:main"]
+                }
+            }))
+        ));
+        assert_eq!(state.quota_sort, QuotaSortMode::Custom);
+        assert_eq!(
+            state.card_order,
+            vec!["codex".to_owned(), "claude-code".to_owned()]
+        );
+        assert!(state.ring_external_sources.contains("provider:relay-1"));
+        assert!(
+            state
+                .collapsed_external_sources
+                .contains("plugin:quota-ext:main")
+        );
+
+        // Custom range serializes from/to in UsageQuery payload.
+        state.range = LiveRange::Custom;
+        state.custom_from_ms = Some(1_700_000_000_000);
+        state.custom_to_ms = Some(1_700_172_800_000);
+        let custom_payload = state.current_query().to_payload(false);
+        assert_eq!(custom_payload["range"], json!("custom"));
+        assert_eq!(custom_payload["from"], json!(1_700_000_000_000_i64));
+        assert_eq!(custom_payload["to"], json!(1_700_172_800_000_i64));
+    }
+
+    #[test]
+    fn quota_sorting_reordering_and_calendar_helpers_work() {
+        let now = 1_800_000_000_000_i64;
+        let card_ok = PlanCard {
+            id: "alpha".into(),
+            agent_id: "alpha".into(),
+            harness_id: "claude-code".into(),
+            agent_name: Some("Alpha".into()),
+            name: "Alpha".into(),
+            tier: None,
+            limits: vec![PlanLimit {
+                window: "five_hour".into(),
+                label: "5-hour".into(),
+                state: "ok".into(),
+                used_percent: Some(20.0),
+                resets_at: Some(now + 3 * HOUR_MS),
+                observed_at: now,
+                ..Default::default()
+            }],
+            balances: Vec::new(),
+        };
+        let card_reached = PlanCard {
+            id: "zeta".into(),
+            agent_id: "zeta".into(),
+            harness_id: "codex".into(),
+            agent_name: Some("Zeta".into()),
+            name: "Zeta".into(),
+            tier: None,
+            limits: vec![PlanLimit {
+                window: "five_hour".into(),
+                label: "5-hour".into(),
+                state: "reached".into(),
+                used_percent: Some(100.0),
+                resets_at: Some(now + HOUR_MS),
+                observed_at: now,
+                ..Default::default()
+            }],
+            balances: Vec::new(),
+        };
+        let cards = vec![&card_ok, &card_reached];
+
+        let by_risk = sort_plan_cards(&cards, QuotaSortMode::Risk, now, &[]);
+        assert_eq!(by_risk[0].card_key(), "zeta");
+
+        let by_name = sort_plan_cards(&cards, QuotaSortMode::Name, now, &[]);
+        assert_eq!(by_name[0].card_key(), "alpha");
+
+        let by_reset = sort_plan_cards(&cards, QuotaSortMode::Reset, now, &[]);
+        assert_eq!(by_reset[0].card_key(), "zeta");
+
+        let custom_order = vec!["alpha".to_owned(), "zeta".to_owned()];
+        let by_custom = sort_plan_cards(&cards, QuotaSortMode::Custom, now, &custom_order);
+        assert_eq!(by_custom[0].card_key(), "alpha");
+
+        let reordered = reorder_card_keys(
+            &["alpha".to_owned(), "zeta".to_owned()],
+            &["alpha".to_owned(), "hidden".to_owned(), "zeta".to_owned()],
+            0,
+            1,
+        );
+        assert_eq!(
+            reordered,
+            vec!["zeta".to_owned(), "hidden".to_owned(), "alpha".to_owned()]
+        );
+
+        assert_eq!(calendar_month_days(2024, 2).1, 29);
+        assert_eq!(calendar_month_days(2025, 2).1, 28);
+        assert_eq!(shift_year_month(2025, 1, -1), (2024, 12));
+        assert_eq!(shift_year_month(2025, 12, 1), (2026, 1));
     }
 
     #[test]

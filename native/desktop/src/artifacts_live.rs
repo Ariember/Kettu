@@ -12,9 +12,17 @@ use serde_json::{Value, json};
 use crate::{Page, Pane, Workbench, ui::Theme};
 
 pub(crate) mod annotations;
+pub(crate) mod capture;
+pub(crate) mod comments_ops;
 pub(crate) mod deck;
+pub(crate) mod editing;
 pub(crate) mod export;
+pub(crate) mod frame;
+pub(crate) mod frame_window;
 pub(crate) mod images;
+pub(crate) mod import;
+pub(crate) mod office;
+pub(crate) mod runtime;
 pub(crate) mod sync;
 
 pub(crate) const ARTIFACT_TITLE_MAX_CHARS: usize = 120;
@@ -275,6 +283,8 @@ pub(crate) struct CanvasNote {
     pub(crate) color: String,
     pub(crate) text: String,
     pub(crate) done: bool,
+    #[serde(default)]
+    pub(crate) locked: bool,
     pub(crate) by_agent: bool,
     pub(crate) x: i64,
     pub(crate) y: i64,
@@ -288,6 +298,8 @@ pub(crate) struct CanvasOverview {
     pub(crate) source: String,
     pub(crate) legacy: bool,
     #[serde(default)]
+    pub(crate) seq: u64,
+    #[serde(default)]
     pub(crate) canvases: Vec<CanvasSheet>,
     #[serde(default)]
     pub(crate) pages: Vec<CanvasPage>,
@@ -299,13 +311,21 @@ pub(crate) struct CanvasOverview {
     pub(crate) truncated: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WebOverview {
     pub(crate) entry_path: String,
     pub(crate) page_title: Option<String>,
     #[serde(default)]
     pub(crate) headings: Vec<String>,
+    #[serde(default)]
+    pub(crate) text_blocks: Vec<String>,
+    #[serde(default)]
+    pub(crate) params: Vec<editing::PageParam>,
+    #[serde(default)]
+    pub(crate) elements: Vec<editing::HtmlElement>,
+    #[serde(default)]
+    pub(crate) html_files: Vec<String>,
     pub(crate) file_count: usize,
     pub(crate) total_bytes: u64,
 }
@@ -340,7 +360,7 @@ pub(crate) struct VersionChanges {
     pub(crate) truncated: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ArtifactContent {
     Document {
@@ -364,12 +384,16 @@ pub(crate) enum ArtifactContent {
         total_slides: usize,
         truncated: bool,
         slides: Vec<Slide>,
+        #[serde(default, rename = "rawJson")]
+        raw_json: Option<String>,
     },
     Sheet {
         #[serde(rename = "totalSheets")]
         total_sheets: usize,
         truncated: bool,
         sheets: Vec<Sheet>,
+        #[serde(default, rename = "rawJson")]
+        raw_json: Option<String>,
     },
     Canvas(Box<CanvasOverview>),
     Web(Box<WebOverview>),
@@ -385,8 +409,14 @@ pub(crate) enum ArtifactContent {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommentMessage {
+    #[serde(default)]
+    pub(crate) n: usize,
     pub(crate) by_agent: bool,
+    #[serde(default)]
+    pub(crate) by_owner: bool,
     pub(crate) created_at: i64,
+    #[serde(default)]
+    pub(crate) sent_at: Option<i64>,
     pub(crate) body: String,
 }
 
@@ -420,7 +450,7 @@ pub(crate) struct CommentThread {
     pub(crate) comments: Vec<CommentMessage>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArtifactDetail {
     pub(crate) summary: ArtifactSummary,
@@ -444,6 +474,8 @@ pub(crate) struct ArtifactDetail {
     #[serde(default)]
     pub(crate) comments_truncated: bool,
     pub(crate) comments_error: Option<String>,
+    #[serde(default)]
+    pub(crate) position: Option<Value>,
 }
 
 /// Pre-parsed Markdown block cached off the render path so GPUI never re-parses per frame.
@@ -930,6 +962,10 @@ pub(crate) struct ListPayload {
     pub(crate) items: Vec<ArtifactSummary>,
     pub(crate) deleted: Vec<ArtifactSummary>,
     #[serde(default)]
+    pub(crate) hidden_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) hidden_count: usize,
+    #[serde(default)]
     pub(crate) items_truncated: bool,
     #[serde(default)]
     pub(crate) deleted_truncated: bool,
@@ -942,10 +978,14 @@ struct ReadPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RestoreVersionPayload {
+struct DetailListPayload {
     detail: ArtifactDetail,
     items: Vec<ArtifactSummary>,
     deleted: Vec<ArtifactSummary>,
+    #[serde(default)]
+    hidden_ids: Vec<String>,
+    #[serde(default)]
+    hidden_count: usize,
     #[serde(default)]
     items_truncated: bool,
     #[serde(default)]
@@ -968,18 +1008,125 @@ struct ThreadPayload {
 }
 
 #[derive(Deserialize)]
+struct DeleteCommentMessagePayload {
+    id: String,
+    #[serde(rename = "threadId")]
+    thread_id: String,
+    thread: Option<CommentThread>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SaveToProjectPayload {
     id: String,
     path: String,
+    #[serde(default)]
+    sync: bool,
+    #[serde(default)]
+    items: Vec<ArtifactSummary>,
+    #[serde(default)]
+    deleted: Vec<ArtifactSummary>,
+    #[serde(default)]
+    hidden_ids: Vec<String>,
+    #[serde(default)]
+    hidden_count: usize,
+    #[serde(default)]
+    items_truncated: bool,
+    #[serde(default)]
+    deleted_truncated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenOfficePayload {
+    id: String,
+    items: Vec<ArtifactSummary>,
+    deleted: Vec<ArtifactSummary>,
+    #[serde(default)]
+    hidden_ids: Vec<String>,
+    #[serde(default)]
+    hidden_count: usize,
+    #[serde(default)]
+    items_truncated: bool,
+    #[serde(default)]
+    deleted_truncated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveBackPayload {
+    id: String,
+    path: String,
+    items: Vec<ArtifactSummary>,
+    deleted: Vec<ArtifactSummary>,
+    #[serde(default)]
+    hidden_ids: Vec<String>,
+    #[serde(default)]
+    hidden_count: usize,
+    #[serde(default)]
+    items_truncated: bool,
+    #[serde(default)]
+    deleted_truncated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeConsentPayload {
+    rows: Vec<runtime::ConsentRow>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 enum PushEvent {
     Changed,
-    Version { id: String, version: u64 },
-    Seen { id: String, version: u64 },
-    Comments { id: String },
+    Version {
+        id: String,
+        version: u64,
+    },
+    Seen {
+        id: String,
+        version: u64,
+    },
+    Comments {
+        id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SyncStopped {
+        id: String,
+        path: String,
+    },
+    Writing {
+        id: String,
+        #[serde(default)]
+        writing: Option<runtime::WritingPlace>,
+    },
+    Activity {
+        id: String,
+        #[serde(default)]
+        viewers: usize,
+        #[serde(default)]
+        sessions: Vec<runtime::ActivitySession>,
+        #[serde(default)]
+        clients: Vec<runtime::ActivityClient>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Canvas {
+        id: String,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        overview: Option<CanvasOverview>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConsentAsked {
+        ask: runtime::ConsentAsk,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConsentSettled {
+        request_id: String,
+    },
+    ConsentsChanged,
+    Runtime {},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -998,13 +1145,70 @@ pub(crate) struct PendingRead {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActionKind {
     Rename,
-    Trash,
+    Trash {
+        id: String,
+        title: String,
+    },
+    Erase {
+        id: String,
+    },
     Restore,
-    RestoreVersion { id: String },
-    Comment { id: String },
-    Reply { id: String, thread_id: String },
-    Resolve { id: String, thread_id: String },
-    SaveToProject { id: String, path: String },
+    RestoreVersion {
+        id: String,
+    },
+    Comment {
+        id: String,
+    },
+    Reply {
+        id: String,
+        thread_id: String,
+    },
+    Resolve {
+        id: String,
+        thread_id: String,
+    },
+    DeleteComment {
+        id: String,
+        thread_id: String,
+    },
+    DeleteCommentMessage {
+        id: String,
+        thread_id: String,
+    },
+    Repin {
+        id: String,
+        thread_id: String,
+    },
+    MarkSent {
+        id: String,
+    },
+    SaveToProject {
+        id: String,
+        path: String,
+    },
+    OpenOfficeFile,
+    SaveBack {
+        id: String,
+        version: u64,
+        file: office::OfficeFileLink,
+        sync: bool,
+    },
+    SetParams {
+        id: String,
+    },
+    EditElement {
+        id: String,
+    },
+    CanvasConvert {
+        id: String,
+    },
+    WriteContent {
+        id: String,
+    },
+    Consent {
+        request_id: String,
+    },
+    RevokeConsent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1021,19 +1225,19 @@ pub(crate) struct RenameDraft {
     pub(crate) input: Entity<InputState>,
 }
 
+/// Confirmed permanent erase from Recently deleted (matches upstream `EraseDialog`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ConfirmTrash {
+pub(crate) struct ConfirmErase {
     pub(crate) id: String,
     pub(crate) title: String,
+    pub(crate) versions: u64,
 }
 
+/// Notice after immediate soft-delete to Recently deleted, offering one-click Undo.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ConfirmRestoreVersion {
+pub(crate) struct TrashedNotice {
     pub(crate) id: String,
     pub(crate) title: String,
-    pub(crate) target_version: u64,
-    pub(crate) target_created_at: i64,
-    pub(crate) base_version: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1142,6 +1346,7 @@ pub(crate) struct SaveToProjectDraft {
     pub(crate) version: u64,
     pub(crate) project_name: String,
     pub(crate) input: Entity<InputState>,
+    pub(crate) sync: bool,
     pub(crate) conflict_path: Option<String>,
 }
 
@@ -1151,7 +1356,10 @@ pub(crate) struct State {
     pub(crate) dirty: bool,
     pub(crate) items: Vec<ArtifactSummary>,
     pub(crate) deleted: Vec<ArtifactSummary>,
+    pub(crate) hidden_ids: Vec<String>,
+    pub(crate) hidden_count: usize,
     pub(crate) synced_files: HashMap<String, String>,
+    pub(crate) office_files: HashMap<String, office::OfficeFileLink>,
     pub(crate) items_truncated: bool,
     pub(crate) deleted_truncated: bool,
     pub(crate) list_error: Option<String>,
@@ -1164,6 +1372,8 @@ pub(crate) struct State {
     pub(crate) search_input: Option<Entity<InputState>>,
 
     pub(crate) selected_id: Option<String>,
+    pub(crate) watched_artifact_id: Option<String>,
+    pub(crate) last_kept_position_key: Option<String>,
     pub(crate) detail: Option<ArtifactDetail>,
     pub(crate) markdown_cache: Option<CachedMarkdown>,
     pub(crate) doc_scroll: ScrollHandle,
@@ -1190,26 +1400,67 @@ pub(crate) struct State {
     pub(crate) canvas_zoom_pct: u16,
     pub(crate) canvas_focus: Option<FocusHandle>,
     pub(crate) canvas_filter_input: Option<Entity<InputState>>,
+    pub(crate) canvas_client_id: String,
+    pub(crate) canvas_client_seq: u64,
+    pub(crate) canvas_ops_in_flight: Option<PendingRequest>,
+    pub(crate) canvas_undo: Vec<editing::CanvasUndoStep>,
+    pub(crate) canvas_redo: Vec<editing::CanvasUndoStep>,
+    pub(crate) canvas_note_draft: Option<editing::CanvasNoteDraft>,
+    pub(crate) canvas_rename_draft: Option<editing::CanvasRenameDraft>,
     pub(crate) side_tab: DetailTab,
     pub(crate) images: images::ImageCache,
     pub(crate) deck: deck::DeckState,
+    pub(crate) frame: frame::ArtifactFrameState,
+    pub(crate) plugin_menu_open: bool,
     pub(crate) opened_from_session_idx: Option<usize>,
     pub(crate) mark_seen_on_restore: bool,
 
+    // HTML / Params / Element / Typed-content direct editing
+    pub(crate) inspected_html: Option<editing::HtmlInspection>,
+    pub(crate) inspect_html_in_flight: Option<PendingRequest>,
+    pub(crate) inspect_html_error: Option<String>,
+    pub(crate) element_edit: Option<editing::ElementEditDraft>,
+    pub(crate) param_drafts: editing::ParamDrafts,
+    pub(crate) doc_edit: Option<editing::DocumentEditDraft>,
+    pub(crate) slide_edit: Option<editing::SlideEditDraft>,
+    pub(crate) sheet_cell_edit: Option<editing::SheetCellEditDraft>,
+
+    // Office file round-trip
+    pub(crate) open_office: Option<office::OpenOfficeDraft>,
+    pub(crate) office_summary_in_flight: Option<PendingRequest>,
+    pub(crate) confirm_save_back: Option<office::ConfirmSaveBack>,
+    pub(crate) sync_stopped_notice: Option<String>,
+
+    // Presence & runtime consents
+    pub(crate) writing_by_id: HashMap<String, runtime::WritingPlace>,
+    pub(crate) activity_by_id: HashMap<String, runtime::ArtifactActivity>,
+    pub(crate) consent_asks: Vec<runtime::ConsentAsk>,
+    pub(crate) consents: Vec<runtime::ConsentRow>,
+    pub(crate) consents_open: bool,
+    pub(crate) consents_loaded: bool,
+    pub(crate) consents_in_flight: Option<PendingRequest>,
+    pub(crate) consents_error: Option<String>,
+
+    // Mutations & confirmations
     pub(crate) renaming: Option<RenameDraft>,
-    pub(crate) confirm_trash: Option<ConfirmTrash>,
-    pub(crate) confirm_restore_version: Option<ConfirmRestoreVersion>,
+    pub(crate) confirm_erase: Option<ConfirmErase>,
+    pub(crate) trashed_notice: Option<TrashedNotice>,
     pub(crate) saving_to_project: Option<SaveToProjectDraft>,
     pub(crate) saved_notice: Option<String>,
     pub(crate) export_in_flight: Option<export::PendingExport>,
     pub(crate) export_generation: u64,
     pub(crate) export_notice: Option<String>,
     pub(crate) export_error: Option<String>,
-    pub(crate) confirm_stop_sync: Option<sync::ConfirmStopSync>,
+    pub(crate) import_in_flight: Option<import::PendingImport>,
+    pub(crate) capture_in_flight: Option<capture::PendingCapture>,
+    pub(crate) capture_generation: u64,
+    pub(crate) last_captured_image: Option<capture::CapturedPageImage>,
     pub(crate) stop_sync_in_flight: Option<sync::PendingStopSync>,
     pub(crate) stop_sync_notice: Option<String>,
     pub(crate) stop_sync_error: Option<String>,
     pub(crate) new_comment: Option<NewCommentDraft>,
+    pub(crate) confirm_delete_comment: Option<comments_ops::ConfirmDeleteComment>,
+    pub(crate) repinning_thread_id: Option<String>,
     pub(crate) action_in_flight: Option<PendingAction>,
     pub(crate) action_error: Option<String>,
     pub(crate) reply_thread_id: Option<String>,
@@ -1247,6 +1498,36 @@ impl State {
         self.export_in_flight = None;
         self.export_notice = None;
         self.export_error = None;
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.capture_in_flight = None;
+    }
+
+    pub(crate) fn matches_import_token(&self, token: u32) -> bool {
+        token != 0
+            && self
+                .import_in_flight
+                .as_ref()
+                .is_some_and(|p| p.token == token)
+    }
+
+    pub(crate) fn finish_import_response(
+        &mut self,
+        id: usize,
+        token: u32,
+        active_row: usize,
+        result: Result<Value, String>,
+    ) -> import::ImportOutcome {
+        let Some(pending) = self.import_in_flight.take() else {
+            return import::ImportOutcome::Stale;
+        };
+        if pending.token != token {
+            self.import_in_flight = Some(pending);
+            return import::ImportOutcome::Stale;
+        }
+        if id != pending.row_id || active_row != pending.row_id {
+            return import::ImportOutcome::Stale;
+        }
+        import::parse_import_response(&pending, result)
     }
 
     pub(crate) fn matches_export_token(&self, token: u32) -> bool {
@@ -1302,7 +1583,20 @@ impl State {
             self.selected_canvas_note_id = None;
             self.canvas_focus_selected = false;
             self.comments_only_current_page = false;
+            self.inspected_html = None;
+            self.inspect_html_error = None;
+            self.element_edit = None;
+            self.param_drafts = Default::default();
+            self.doc_edit = None;
+            self.slide_edit = None;
+            self.sheet_cell_edit = None;
+            self.canvas_note_draft = None;
+            self.canvas_rename_draft = None;
+            self.repinning_thread_id = None;
+            self.confirm_delete_comment = None;
+            self.confirm_save_back = None;
         }
+        let saved_position = detail.position.clone();
         if !matches!(&detail.content, ArtifactContent::Slides { .. }) {
             self.slides_presenting = false;
             self.slides_grid = false;
@@ -1348,6 +1642,8 @@ impl State {
             self.canvas_focus_selected = false;
             self.canvas_note_filter = CanvasNoteFilter::All;
             self.canvas_zoom_pct = 100;
+            self.canvas_undo.clear();
+            self.canvas_redo.clear();
         }
         if let Some(item) = self
             .items
@@ -1360,11 +1656,87 @@ impl State {
         self.detail_error = None;
         self.selected_slide = 0;
         self.selected_sheet = 0;
+        if target_changed && let Some(pos) = saved_position.as_ref() {
+            self.apply_saved_position(pos);
+        }
+    }
+
+    fn apply_saved_position(&mut self, pos: &Value) {
+        let Some(place) = pos.get("place") else {
+            return;
+        };
+        let kind = place.get("kind").and_then(Value::as_str).unwrap_or("");
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        match (kind, &detail.content) {
+            ("slide", ArtifactContent::Slides { slides, .. }) => {
+                if let Some(num) = place.get("number").and_then(Value::as_u64) {
+                    let idx = (num as usize).saturating_sub(1);
+                    if idx < slides.len() {
+                        self.selected_slide = idx;
+                    }
+                }
+            }
+            ("page", ArtifactContent::Canvas(ov)) => {
+                if let Some(cid) = place.get("id").and_then(Value::as_str)
+                    && ov.canvases.iter().any(|c| c.id == cid)
+                {
+                    self.selected_canvas_id = Some(cid.to_owned());
+                    self.selected_canvas_page_id = ov
+                        .pages
+                        .iter()
+                        .find(|p| p.canvas_id == cid)
+                        .map(|p| p.id.clone());
+                }
+                if let Some(z) = pos
+                    .get("camera")
+                    .and_then(|c| c.get("z"))
+                    .and_then(Value::as_f64)
+                {
+                    self.canvas_zoom_pct = ((z * 100.0).round() as i64).clamp(50, 200) as u16;
+                }
+            }
+            ("frame", ArtifactContent::Canvas(ov)) => {
+                if let Some(pid) = place.get("id").and_then(Value::as_str)
+                    && let Some(page) = ov.pages.iter().find(|p| p.id == pid)
+                {
+                    self.selected_canvas_id = Some(page.canvas_id.clone());
+                    self.selected_canvas_page_id = Some(page.id.clone());
+                }
+            }
+            ("range", ArtifactContent::Sheet { sheets, .. }) => {
+                if let Some(name) = place.get("sheet").and_then(Value::as_str)
+                    && let Some(idx) = sheets.iter().position(|s| s.name == name)
+                {
+                    self.selected_sheet = idx;
+                }
+            }
+            ("section", ArtifactContent::Document { .. }) => {
+                if let Some(slug) = place.get("slug").and_then(Value::as_str)
+                    && let Some(cache) = self.markdown_cache.as_mut()
+                {
+                    let needle = slug.replace('-', " ").to_lowercase();
+                    if let Some((idx, _, _)) = cache
+                        .headings()
+                        .into_iter()
+                        .find(|(_, _, text)| text.to_lowercase().contains(&needle))
+                    {
+                        cache.ensure_visible(idx);
+                        self.focused_doc_block = Some(idx);
+                        self.doc_scroll.scroll_to_item(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn apply_list_payload(&mut self, payload: ListPayload) {
         self.items = payload.items;
         self.deleted = payload.deleted;
+        self.hidden_ids = payload.hidden_ids;
+        self.hidden_count = payload.hidden_count.max(self.hidden_ids.len());
         self.items_truncated = payload.items_truncated;
         self.deleted_truncated = payload.deleted_truncated;
         self.loaded = true;
@@ -1421,9 +1793,11 @@ impl State {
             match result {
                 Ok(value) => {
                     let synced = sync::extract_synced_files_from_list(&value);
+                    let office = office::extract_office_files_from_list(&value);
                     match serde_json::from_value::<ListPayload>(value) {
                         Ok(payload) => {
                             self.synced_files = synced;
+                            self.office_files = office;
                             self.apply_list_payload(payload);
                         }
                         Err(_) => self.list_error = Some("invalid_response".into()),
@@ -1445,6 +1819,7 @@ impl State {
             match result {
                 Ok(value) => {
                     let detail_synced = sync::extract_detail_synced_file(&value);
+                    let detail_office = office::extract_detail_office_file(&value);
                     match serde_json::from_value::<ReadPayload>(value) {
                         Ok(payload) => {
                             if payload.detail.summary.id != pending.artifact_id {
@@ -1458,6 +1833,16 @@ impl State {
                                     }
                                     None => {
                                         self.synced_files.remove(&sid);
+                                    }
+                                }
+                            }
+                            if let Some((sid, of)) = detail_office {
+                                match of {
+                                    Some(link) => {
+                                        self.office_files.insert(sid, link);
+                                    }
+                                    None => {
+                                        self.office_files.remove(&sid);
                                     }
                                 }
                             }
@@ -1514,19 +1899,54 @@ impl State {
             }
             let is_reply = matches!(pending.kind, ActionKind::Reply { .. });
             match pending.kind {
-                ActionKind::Rename | ActionKind::Trash | ActionKind::Restore => match result {
+                ActionKind::Rename => match result {
                     Ok(value) => {
                         let synced = sync::extract_synced_files_from_list(&value);
+                        let office = office::extract_office_files_from_list(&value);
                         match serde_json::from_value::<ListPayload>(value) {
                             Ok(payload) => {
                                 self.synced_files = synced;
+                                self.office_files = office;
                                 self.apply_list_payload(payload);
                                 self.action_error = None;
-                                if matches!(pending.kind, ActionKind::Rename) {
-                                    self.renaming = None;
-                                }
-                                if matches!(pending.kind, ActionKind::Trash) {
-                                    self.confirm_trash = None;
+                                self.renaming = None;
+                            }
+                            Err(_) => self.action_error = Some("invalid_response".into()),
+                        }
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::Trash { id: art_id, title } => match result {
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        let office = office::extract_office_files_from_list(&value);
+                        match serde_json::from_value::<ListPayload>(value) {
+                            Ok(payload) => {
+                                self.synced_files = synced;
+                                self.office_files = office;
+                                self.apply_list_payload(payload);
+                                self.action_error = None;
+                                self.trashed_notice = Some(TrashedNotice { id: art_id, title });
+                            }
+                            Err(_) => self.action_error = Some("invalid_response".into()),
+                        }
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::Erase { id: art_id } => match result {
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        let office = office::extract_office_files_from_list(&value);
+                        match serde_json::from_value::<ListPayload>(value) {
+                            Ok(payload) => {
+                                self.synced_files = synced;
+                                self.office_files = office;
+                                self.apply_list_payload(payload);
+                                self.confirm_erase = None;
+                                self.action_error = None;
+                                if self.selected_id.as_deref() == Some(art_id.as_str()) {
+                                    self.selected_id = None;
+                                    self.detail = None;
                                 }
                             }
                             Err(_) => self.action_error = Some("invalid_response".into()),
@@ -1534,32 +1954,53 @@ impl State {
                     }
                     Err(code) => self.action_error = Some(code),
                 },
-                ActionKind::RestoreVersion { id: art_id } => match result {
+                ActionKind::Restore => match result {
                     Ok(value) => {
                         let synced = sync::extract_synced_files_from_list(&value);
-                        match serde_json::from_value::<RestoreVersionPayload>(value) {
+                        let office = office::extract_office_files_from_list(&value);
+                        match serde_json::from_value::<ListPayload>(value) {
+                            Ok(payload) => {
+                                self.synced_files = synced;
+                                self.office_files = office;
+                                self.apply_list_payload(payload);
+                                self.trashed_notice = None;
+                                self.action_error = None;
+                            }
+                            Err(_) => self.action_error = Some("invalid_response".into()),
+                        }
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::RestoreVersion { id: art_id }
+                | ActionKind::SetParams { id: art_id }
+                | ActionKind::EditElement { id: art_id }
+                | ActionKind::CanvasConvert { id: art_id }
+                | ActionKind::WriteContent { id: art_id } => match result {
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        let office = office::extract_office_files_from_list(&value);
+                        match serde_json::from_value::<DetailListPayload>(value) {
                             Ok(payload) if payload.detail.summary.id == art_id => {
                                 self.synced_files = synced;
+                                self.office_files = office;
                                 self.apply_list_payload(ListPayload {
                                     items: payload.items,
                                     deleted: payload.deleted,
+                                    hidden_ids: payload.hidden_ids,
+                                    hidden_count: payload.hidden_count,
                                     items_truncated: payload.items_truncated,
                                     deleted_truncated: payload.deleted_truncated,
                                 });
                                 if self.selected_id.as_deref() == Some(art_id.as_str()) {
                                     self.set_detail(payload.detail);
                                 }
-                                self.confirm_restore_version = None;
                                 self.action_error = None;
                             }
                             Ok(_) => return false,
                             Err(_) => self.action_error = Some("invalid_response".into()),
                         }
                     }
-                    Err(code) => {
-                        self.confirm_restore_version = None;
-                        self.action_error = Some(code);
-                    }
+                    Err(code) => self.action_error = Some(code),
                 },
                 ActionKind::Comment { id: art_id } => match result {
                     Ok(value) => match serde_json::from_value::<ThreadPayload>(value) {
@@ -1589,6 +2030,10 @@ impl State {
                 | ActionKind::Resolve {
                     id: art_id,
                     thread_id,
+                }
+                | ActionKind::Repin {
+                    id: art_id,
+                    thread_id,
                 } => match result {
                     Ok(value) => match serde_json::from_value::<ThreadPayload>(value) {
                         Ok(payload) if payload.id == art_id => {
@@ -1607,22 +2052,97 @@ impl State {
                                 self.reply_thread_id = None;
                                 self.reply_input = None;
                             }
+                            self.repinning_thread_id = None;
                         }
                         Ok(_) => return false,
                         Err(_) => self.action_error = Some("invalid_response".into()),
                     },
                     Err(code) => self.action_error = Some(code),
                 },
-                ActionKind::SaveToProject { id: art_id, path } => match result {
-                    Ok(value) => match serde_json::from_value::<SaveToProjectPayload>(value) {
-                        Ok(payload) if payload.id == art_id => {
-                            self.saving_to_project = None;
-                            self.action_error = None;
-                            self.saved_notice = Some(payload.path);
+                ActionKind::DeleteComment {
+                    id: art_id,
+                    thread_id,
+                } => match result {
+                    Ok(_) => {
+                        self.action_error = None;
+                        self.confirm_delete_comment = None;
+                        if let Some(detail) = &mut self.detail
+                            && detail.summary.id == art_id
+                            && let Some(threads) = &mut detail.comments
+                        {
+                            threads.retain(|t| t.id != thread_id);
                         }
-                        Ok(_) => return false,
-                        Err(_) => self.action_error = Some("invalid_response".into()),
-                    },
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::DeleteCommentMessage {
+                    id: art_id,
+                    thread_id,
+                } => match result {
+                    Ok(value) => {
+                        match serde_json::from_value::<DeleteCommentMessagePayload>(value) {
+                            Ok(payload) if payload.id == art_id => {
+                                self.action_error = None;
+                                if let Some(detail) = &mut self.detail
+                                    && detail.summary.id == art_id
+                                    && let Some(threads) = &mut detail.comments
+                                {
+                                    if let Some(updated) = payload.thread {
+                                        if let Some(slot) =
+                                            threads.iter_mut().find(|t| t.id == payload.thread_id)
+                                        {
+                                            *slot = updated;
+                                        }
+                                    } else {
+                                        threads.retain(|t| t.id != thread_id);
+                                    }
+                                }
+                            }
+                            Ok(_) => return false,
+                            Err(_) => self.action_error = Some("invalid_response".into()),
+                        }
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::MarkSent { id: art_id } => match result {
+                    Ok(_) => {
+                        self.action_error = None;
+                        if self.detail.as_ref().is_some_and(|d| d.summary.id == art_id) {
+                            self.dirty = true;
+                        }
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::SaveToProject { id: art_id, path } => match result {
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        let office = office::extract_office_files_from_list(&value);
+                        match serde_json::from_value::<SaveToProjectPayload>(value) {
+                            Ok(payload) if payload.id == art_id => {
+                                if !payload.items.is_empty() || !synced.is_empty() {
+                                    self.synced_files = synced;
+                                    self.office_files = office;
+                                    self.apply_list_payload(ListPayload {
+                                        items: payload.items,
+                                        deleted: payload.deleted,
+                                        hidden_ids: payload.hidden_ids,
+                                        hidden_count: payload.hidden_count,
+                                        items_truncated: payload.items_truncated,
+                                        deleted_truncated: payload.deleted_truncated,
+                                    });
+                                }
+                                self.saving_to_project = None;
+                                self.action_error = None;
+                                self.saved_notice = Some(if payload.sync {
+                                    format!("{} (syncing)", payload.path)
+                                } else {
+                                    payload.path
+                                });
+                            }
+                            Ok(_) => return false,
+                            Err(_) => self.action_error = Some("invalid_response".into()),
+                        }
+                    }
                     Err(code) if code == "conflict" => {
                         if let Some(draft) = &mut self.saving_to_project
                             && draft.id == art_id
@@ -1631,6 +2151,98 @@ impl State {
                         }
                         self.action_error = None;
                     }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::OpenOfficeFile => match result {
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        let office = office::extract_office_files_from_list(&value);
+                        match serde_json::from_value::<OpenOfficePayload>(value) {
+                            Ok(payload) => {
+                                self.synced_files = synced;
+                                self.office_files = office;
+                                self.apply_list_payload(ListPayload {
+                                    items: payload.items,
+                                    deleted: payload.deleted,
+                                    hidden_ids: payload.hidden_ids,
+                                    hidden_count: payload.hidden_count,
+                                    items_truncated: payload.items_truncated,
+                                    deleted_truncated: payload.deleted_truncated,
+                                });
+                                self.open_office = None;
+                                self.action_error = None;
+                                self.selected_id = Some(payload.id);
+                                self.detail = None;
+                            }
+                            Err(_) => self.action_error = Some("invalid_response".into()),
+                        }
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::SaveBack {
+                    id: art_id,
+                    version,
+                    file,
+                    sync,
+                } => match result {
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        let office = office::extract_office_files_from_list(&value);
+                        match serde_json::from_value::<SaveBackPayload>(value) {
+                            Ok(payload) if payload.id == art_id => {
+                                self.synced_files = synced;
+                                self.office_files = office;
+                                self.apply_list_payload(ListPayload {
+                                    items: payload.items,
+                                    deleted: payload.deleted,
+                                    hidden_ids: payload.hidden_ids,
+                                    hidden_count: payload.hidden_count,
+                                    items_truncated: payload.items_truncated,
+                                    deleted_truncated: payload.deleted_truncated,
+                                });
+                                self.confirm_save_back = None;
+                                self.sync_stopped_notice = None;
+                                self.action_error = None;
+                                self.saved_notice = Some(payload.path);
+                            }
+                            Ok(_) => return false,
+                            Err(_) => self.action_error = Some("invalid_response".into()),
+                        }
+                    }
+                    Err(code) if code == "conflict" => {
+                        self.confirm_save_back = Some(office::ConfirmSaveBack {
+                            id: art_id,
+                            version,
+                            file,
+                            sync,
+                            changed: true,
+                            dont_ask: false,
+                        });
+                        self.action_error = None;
+                    }
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::Consent { request_id } => match result {
+                    Ok(_) => {
+                        self.settle_consent_ask(&request_id);
+                        self.action_error = None;
+                    }
+                    Err(code) => {
+                        self.settle_consent_ask(&request_id);
+                        if code != "not_found" {
+                            self.action_error = Some(code);
+                        }
+                    }
+                },
+                ActionKind::RevokeConsent => match result {
+                    Ok(value) => match serde_json::from_value::<RevokeConsentPayload>(value) {
+                        Ok(payload) => {
+                            self.consents = payload.rows;
+                            self.consents_loaded = true;
+                            self.action_error = None;
+                        }
+                        Err(_) => self.action_error = Some("invalid_response".into()),
+                    },
                     Err(code) => self.action_error = Some(code),
                 },
             }
@@ -1674,6 +2286,71 @@ impl State {
                 .detail
                 .as_ref()
                 .is_some_and(|detail| detail.summary.id == id),
+            PushEvent::SyncStopped { id, path } => {
+                if let Some(link) = self.office_files.get_mut(&id) {
+                    link.sync = false;
+                    link.stopped = Some("changed".into());
+                }
+                if self.selected_id.as_deref() == Some(id.as_str()) {
+                    self.sync_stopped_notice = Some(path);
+                }
+                self.dirty = true;
+                true
+            }
+            PushEvent::Writing { id, writing } => {
+                match writing {
+                    Some(place) => {
+                        self.writing_by_id.insert(id, place);
+                    }
+                    None => {
+                        self.writing_by_id.remove(&id);
+                    }
+                }
+                true
+            }
+            PushEvent::Activity {
+                id,
+                viewers,
+                sessions,
+                clients,
+            } => {
+                self.activity_by_id.insert(
+                    id,
+                    runtime::ArtifactActivity {
+                        viewers,
+                        sessions,
+                        clients,
+                    },
+                );
+                true
+            }
+            PushEvent::Canvas { id, seq, overview } => {
+                if let Some(detail) = &mut self.detail
+                    && detail.summary.id == id
+                {
+                    if let Some(ov) = overview {
+                        detail.content = ArtifactContent::Canvas(Box::new(ov));
+                        return true;
+                    } else if let ArtifactContent::Canvas(ov) = &mut detail.content {
+                        ov.seq = ov.seq.max(seq);
+                        return true;
+                    }
+                }
+                false
+            }
+            PushEvent::ConsentAsked { ask } => {
+                self.push_consent_ask(ask);
+                true
+            }
+            PushEvent::ConsentSettled { request_id } => {
+                self.settle_consent_ask(&request_id);
+                true
+            }
+            PushEvent::ConsentsChanged => {
+                self.consents_loaded = false;
+                true
+            }
+            PushEvent::Runtime {} => false,
         }
     }
 }
@@ -1689,8 +2366,16 @@ pub(crate) fn artifact_error_label(code: &str, t: Theme) -> &'static str {
             "该产物状态或版本已变化，请刷新后重试。",
         ),
         "invalid_path" => t.tr(
-            "Enter a relative .md path inside the project (no .. or .git).",
-            "请输入项目内的相对 .md 路径（不可包含 .. 或 .git）。",
+            "Enter a valid relative project path (no .. or .git).",
+            "请输入项目内的有效相对路径（不可包含 .. 或 .git）。",
+        ),
+        "text_too_long" => t.tr(
+            "The content exceeds the allowed size limit.",
+            "内容超出了允许的大小上限。",
+        ),
+        "session_not_started" => t.tr(
+            "No active session is available for this artifact.",
+            "当前没有可用于该产物的活跃会话。",
         ),
         "project_unavailable" => t.tr(
             "This artifact’s project is not authorized or unavailable.",
@@ -1839,7 +2524,17 @@ impl Workbench {
             .reply_input
             .as_ref()
             .is_some_and(|inp| !inp.read(cx).value().trim().is_empty());
-        renaming_dirty || comment_dirty || reply_dirty
+        let doc_edit_dirty = self.live_artifacts.doc_edit.is_some();
+        let slide_edit_dirty = self.live_artifacts.slide_edit.is_some();
+        let sheet_edit_dirty = self.live_artifacts.sheet_cell_edit.is_some();
+        let elem_edit_dirty = self.live_artifacts.element_edit.is_some();
+        renaming_dirty
+            || comment_dirty
+            || reply_dirty
+            || doc_edit_dirty
+            || slide_edit_dirty
+            || sheet_edit_dirty
+            || elem_edit_dirty
     }
 
     pub(crate) fn restore_live_artifact_detail(
@@ -1868,6 +2563,7 @@ impl Workbench {
                     return;
                 }
                 self.reset_live_artifact_detail_transient();
+                self.watch_live_artifact(artifact_id.to_owned(), cx);
                 self.live_artifacts.selected_id = Some(artifact_id.to_owned());
                 if self
                     .live_artifacts
@@ -1903,6 +2599,7 @@ impl Workbench {
             }
             None => {
                 if self.live_artifacts.selected_id.is_some() {
+                    self.unwatch_live_artifact(cx);
                     self.reset_live_artifact_detail_transient();
                     self.live_artifacts.selected_id = None;
                     self.live_artifacts.detail = None;
@@ -1945,6 +2642,7 @@ impl Workbench {
     }
 
     pub(crate) fn close_live_artifact_detail(&mut self, cx: &mut Context<Self>) {
+        self.unwatch_live_artifact(cx);
         self.record_live_detail_transition(Page::Artifacts, crate::actions::SubPage::Root, None);
         self.reset_live_artifact_detail_transient();
         self.live_artifacts.selected_id = None;
@@ -2067,12 +2765,12 @@ impl Workbench {
         self.live_artifacts.detail_error = None;
         self.live_artifacts.action_error = None;
         self.live_artifacts.renaming = None;
-        self.live_artifacts.confirm_trash = None;
-        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.confirm_erase = None;
         self.live_artifacts.saving_to_project = None;
         self.live_artifacts.saved_notice = None;
         self.live_artifacts.focused_doc_block = None;
         self.live_artifacts.focused_thread_id = None;
+        self.live_artifacts.plugin_menu_open = false;
         self.live_artifacts.invalidate_export();
         self.live_artifacts.invalidate_stop_sync();
         self.live_artifacts.slides_presenting = false;
@@ -2080,6 +2778,111 @@ impl Workbench {
         self.live_artifacts.new_comment = None;
         self.live_artifacts.reply_thread_id = None;
         self.live_artifacts.reply_input = None;
+        self.live_artifacts.confirm_delete_comment = None;
+        self.live_artifacts.repinning_thread_id = None;
+        self.live_artifacts.inspected_html = None;
+        self.live_artifacts.inspect_html_error = None;
+        self.live_artifacts.element_edit = None;
+        self.live_artifacts.param_drafts = Default::default();
+        self.live_artifacts.doc_edit = None;
+        self.live_artifacts.slide_edit = None;
+        self.live_artifacts.sheet_cell_edit = None;
+        self.live_artifacts.canvas_note_draft = None;
+        self.live_artifacts.canvas_rename_draft = None;
+        self.live_artifacts.confirm_save_back = None;
+        self.live_artifacts.sync_stopped_notice = None;
+        self.live_artifacts.last_kept_position_key = None;
+        self.live_artifacts.frame.close();
+    }
+
+    pub(crate) fn watch_live_artifact(&mut self, artifact_id: String, cx: &mut Context<Self>) {
+        if self.live_artifacts.watched_artifact_id.as_deref() == Some(artifact_id.as_str()) {
+            return;
+        }
+        self.unwatch_live_artifact(cx);
+        if self.live.is_none() || !self.services_ready() || artifact_id.is_empty() {
+            return;
+        }
+        let row_id = self.active;
+        let _ = self.send_service(
+            "artifacts",
+            row_id,
+            json!({ "action": "watch", "id": artifact_id }),
+            cx,
+        );
+        self.live_artifacts.watched_artifact_id = Some(artifact_id);
+    }
+
+    pub(crate) fn unwatch_live_artifact(&mut self, cx: &mut Context<Self>) {
+        let Some(prev) = self.live_artifacts.watched_artifact_id.take() else {
+            return;
+        };
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let row_id = self.active;
+        let _ = self.send_service(
+            "artifacts",
+            row_id,
+            json!({ "action": "unwatch", "id": prev }),
+            cx,
+        );
+    }
+
+    pub(crate) fn report_live_canvas_view(
+        &mut self,
+        page_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let Some(art_id) = self.live_artifacts.selected_id.clone() else {
+            return;
+        };
+        let row_id = self.active;
+        let _ = self.send_service(
+            "artifacts",
+            row_id,
+            json!({ "action": "view", "id": art_id, "page": page_id }),
+            cx,
+        );
+    }
+
+    pub(crate) fn keep_live_artifact_position(
+        &mut self,
+        place: Value,
+        camera: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let Some(art_id) = self
+            .live_artifacts
+            .detail
+            .as_ref()
+            .filter(|d| d.summary.deleted_at.is_none())
+            .map(|d| d.summary.id.clone())
+        else {
+            return;
+        };
+        let position = json!({
+            "place": place,
+            "camera": camera.unwrap_or(Value::Null),
+        });
+        let key = format!("{art_id}:{position}");
+        if self.live_artifacts.last_kept_position_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.live_artifacts.last_kept_position_key = Some(key);
+        let row_id = self.active;
+        let _ = self.send_service(
+            "artifacts",
+            row_id,
+            json!({ "action": "keepPosition", "id": art_id, "position": position }),
+            cx,
+        );
     }
 
     pub(crate) fn ensure_live_artifacts_loaded(&mut self, cx: &mut Context<Self>) {
@@ -2114,6 +2917,7 @@ impl Workbench {
         );
         self.live_artifacts.selected_id = Some(artifact_id.clone());
         self.reset_live_artifact_detail_transient();
+        self.watch_live_artifact(artifact_id.clone(), cx);
         if self
             .live_artifacts
             .detail
@@ -2163,7 +2967,6 @@ impl Workbench {
                 artifact_id,
             });
             self.live_artifacts.detail_error = None;
-            self.live_artifacts.confirm_restore_version = None;
             cx.notify();
         }
     }
@@ -2227,8 +3030,7 @@ impl Workbench {
             input: entity,
         });
         self.live_artifacts.action_error = None;
-        self.live_artifacts.confirm_trash = None;
-        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.confirm_erase = None;
         self.live_artifacts.saving_to_project = None;
         cx.notify();
     }
@@ -2270,41 +3072,75 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn ask_live_artifact_trash(
+    /// Moves an active artifact to Recently deleted immediately (reversible for 30 days, with Undo),
+    /// matching upstream behavior for unpublished artifacts.
+    pub(crate) fn trash_live_artifact(
         &mut self,
         artifact_id: String,
         title: String,
         cx: &mut Context<Self>,
     ) {
+        if self.live_artifacts.is_action_busy() || !self.services_ready() {
+            return;
+        }
+        let row_id = self.active;
+        if let Some(token) = self.send_service(
+            "artifacts",
+            row_id,
+            json!({ "action": "trash", "id": artifact_id }),
+            cx,
+        ) {
+            self.live_artifacts.action_in_flight = Some(PendingAction {
+                token,
+                row_id,
+                kind: ActionKind::Trash {
+                    id: artifact_id,
+                    title,
+                },
+            });
+            self.live_artifacts.action_error = None;
+            cx.notify();
+        }
+    }
+
+    /// Asks confirmation before permanently erasing an artifact from Recently deleted
+    /// (matches upstream `EraseDialog`).
+    pub(crate) fn ask_live_artifact_erase(
+        &mut self,
+        artifact_id: String,
+        title: String,
+        versions: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.live_artifacts.renaming = None;
-        self.live_artifacts.confirm_restore_version = None;
         self.live_artifacts.saving_to_project = None;
         self.live_artifacts.action_error = None;
-        self.live_artifacts.confirm_trash = Some(ConfirmTrash {
+        self.live_artifacts.confirm_erase = Some(ConfirmErase {
             id: artifact_id,
             title,
+            versions,
         });
         cx.notify();
     }
 
-    pub(crate) fn confirm_live_artifact_trash(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_live_artifact_erase(&mut self, cx: &mut Context<Self>) {
         if self.live_artifacts.is_action_busy() || !self.services_ready() {
             return;
         }
-        let Some(confirm) = self.live_artifacts.confirm_trash.clone() else {
+        let Some(confirm) = self.live_artifacts.confirm_erase.clone() else {
             return;
         };
         let row_id = self.active;
         if let Some(token) = self.send_service(
             "artifacts",
             row_id,
-            json!({ "action": "trash", "id": confirm.id, "confirm": true }),
+            json!({ "action": "erase", "id": confirm.id, "confirm": true }),
             cx,
         ) {
             self.live_artifacts.action_in_flight = Some(PendingAction {
                 token,
                 row_id,
-                kind: ActionKind::Trash,
+                kind: ActionKind::Erase { id: confirm.id },
             });
             self.live_artifacts.action_error = None;
             cx.notify();
@@ -2332,56 +3168,39 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn ask_live_artifact_restore_version(
+    /// Restores an earlier version directly as a new latest version (non-destructive, matches upstream).
+    pub(crate) fn restore_live_artifact_version(
         &mut self,
         target_version: u64,
-        target_created_at: i64,
         cx: &mut Context<Self>,
     ) {
+        if self.live_artifacts.is_action_busy() || !self.services_ready() {
+            return;
+        }
         let Some(detail) = self.live_artifacts.detail.as_ref() else {
             return;
         };
         if detail.summary.deleted_at.is_some() || target_version >= detail.latest_version {
             return;
         }
-        self.live_artifacts.renaming = None;
-        self.live_artifacts.confirm_trash = None;
-        self.live_artifacts.saving_to_project = None;
-        self.live_artifacts.action_error = None;
-        self.live_artifacts.confirm_restore_version = Some(ConfirmRestoreVersion {
-            id: detail.summary.id.clone(),
-            title: detail.title.clone(),
-            target_version,
-            target_created_at,
-            base_version: detail.latest_version,
-        });
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_live_artifact_restore_version(&mut self, cx: &mut Context<Self>) {
-        if self.live_artifacts.is_action_busy() || !self.services_ready() {
-            return;
-        }
-        let Some(confirm) = self.live_artifacts.confirm_restore_version.clone() else {
-            return;
-        };
+        let art_id = detail.summary.id.clone();
+        let base_version = detail.latest_version;
         let row_id = self.active;
         if let Some(token) = self.send_service(
             "artifacts",
             row_id,
             json!({
                 "action": "restoreVersion",
-                "id": confirm.id,
-                "version": confirm.target_version,
-                "baseVersion": confirm.base_version,
-                "confirm": true,
+                "id": art_id,
+                "version": target_version,
+                "baseVersion": base_version,
             }),
             cx,
         ) {
             self.live_artifacts.action_in_flight = Some(PendingAction {
                 token,
                 row_id,
-                kind: ActionKind::RestoreVersion { id: confirm.id },
+                kind: ActionKind::RestoreVersion { id: art_id },
             });
             self.live_artifacts.action_error = None;
             cx.notify();
@@ -2501,8 +3320,7 @@ impl Workbench {
         );
         self.live_artifacts.subscriptions.push(sub);
         self.live_artifacts.renaming = None;
-        self.live_artifacts.confirm_trash = None;
-        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.confirm_erase = None;
         self.live_artifacts.saved_notice = None;
         self.live_artifacts.action_error = None;
         self.live_artifacts.saving_to_project = Some(SaveToProjectDraft {
@@ -2510,6 +3328,7 @@ impl Workbench {
             version,
             project_name,
             input: entity,
+            sync: true,
             conflict_path: None,
         });
         cx.notify();
@@ -2534,15 +3353,18 @@ impl Workbench {
         }
         let art_id = draft.id.clone();
         let version = draft.version;
+        let sync = draft.sync;
+        let already_synced =
+            self.live_artifacts.synced_project_file(&art_id) == Some(path.as_str());
         let row_id = self.active;
         let mut payload = serde_json::Map::new();
         payload.insert("action".into(), json!("saveToProject"));
         payload.insert("id".into(), json!(art_id));
         payload.insert("version".into(), json!(version));
         payload.insert("path".into(), json!(path));
-        if replace {
+        payload.insert("sync".into(), json!(sync));
+        if replace || already_synced {
             payload.insert("replace".into(), json!(true));
-            payload.insert("confirmReplace".into(), json!(true));
         }
         if let Some(token) = self.send_service("artifacts", row_id, Value::Object(payload), cx) {
             self.live_artifacts.action_in_flight = Some(PendingAction {
@@ -2666,6 +3488,9 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.receive_artifact_plugin_export_source(id, token, &result, cx) {
+            return;
+        }
         if self.live_artifacts.matches_export_token(token) {
             let outcome = self.live_artifacts.finish_export_response(
                 id,
@@ -2676,6 +3501,17 @@ impl Workbench {
             );
             self.handle_live_export_outcome(outcome, cx);
             cx.notify();
+            return;
+        }
+        if self.live_artifacts.matches_import_token(token) {
+            let outcome =
+                self.live_artifacts
+                    .finish_import_response(id, token, self.active, result);
+            self.handle_live_import_outcome(outcome, cx);
+            cx.notify();
+            return;
+        }
+        if self.handle_live_artifact_capture_response(id, token, result.clone(), cx) {
             return;
         }
         if self.live_artifacts.matches_stop_sync_token(token) {
@@ -2712,6 +3548,82 @@ impl Workbench {
             }
             return;
         }
+        if self.handle_live_artifact_frame_response(id, token, result.clone(), cx) {
+            return;
+        }
+        if self
+            .live_artifacts
+            .apply_office_summary_response(id, token, self.active, result.clone())
+        {
+            cx.notify();
+            return;
+        }
+        if self
+            .live_artifacts
+            .apply_inspect_html_response(id, token, self.active, result.clone())
+        {
+            cx.notify();
+            return;
+        }
+        if self
+            .live_artifacts
+            .apply_canvas_ops_response(id, token, self.active, result.clone())
+        {
+            cx.notify();
+            return;
+        }
+        if self
+            .live_artifacts
+            .apply_consents_response(id, token, self.active, result.clone())
+        {
+            cx.notify();
+            return;
+        }
+        let was_open_office = self
+            .live_artifacts
+            .action_in_flight
+            .as_ref()
+            .is_some_and(|p| p.token == token && matches!(p.kind, ActionKind::OpenOfficeFile));
+        let was_mark_sent = self
+            .live_artifacts
+            .action_in_flight
+            .as_ref()
+            .is_some_and(|p| p.token == token && matches!(p.kind, ActionKind::MarkSent { .. }));
+        let was_version_edit = self
+            .live_artifacts
+            .action_in_flight
+            .as_ref()
+            .is_some_and(|p| {
+                p.token == token
+                    && matches!(
+                        p.kind,
+                        ActionKind::EditElement { .. }
+                            | ActionKind::SetParams { .. }
+                            | ActionKind::WriteContent { .. }
+                            | ActionKind::RestoreVersion { .. }
+                            | ActionKind::CanvasConvert { .. }
+                    )
+            });
+        let was_comment_change = self
+            .live_artifacts
+            .comments_in_flight
+            .is_some_and(|p| p.token == token)
+            || self
+                .live_artifacts
+                .action_in_flight
+                .as_ref()
+                .is_some_and(|p| {
+                    p.token == token
+                        && matches!(
+                            p.kind,
+                            ActionKind::Comment { .. }
+                                | ActionKind::Reply { .. }
+                                | ActionKind::Resolve { .. }
+                                | ActionKind::DeleteComment { .. }
+                                | ActionKind::DeleteCommentMessage { .. }
+                                | ActionKind::Repin { .. }
+                        )
+                });
         let is_comments_push = token == 0
             && result
                 .as_ref()
@@ -2719,14 +3631,42 @@ impl Workbench {
                 .and_then(|v| v.get("event"))
                 .and_then(Value::as_str)
                 == Some("comments");
+        let is_consents_changed_push = token == 0
+            && result
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("event"))
+                .and_then(Value::as_str)
+                == Some("consentsChanged");
         let changed = self
             .live_artifacts
             .apply_response(id, token, self.active, result);
         if !changed {
             return;
         }
-        if is_comments_push && self.page == Page::Artifacts {
+        if was_comment_change {
+            self.sync_live_artifact_frame_threads();
+        }
+        if was_version_edit
+            && let Some(art_id) = self
+                .live_artifacts
+                .detail
+                .as_ref()
+                .map(|d| d.summary.id.clone())
+            && self.live_artifacts.frame.is_open_for(&art_id)
+        {
+            let path = self.live_artifacts.frame.path.clone();
+            self.open_live_artifact_frame((!path.is_empty()).then_some(path), cx);
+        }
+        if was_open_office
+            && let Some(new_id) = self.live_artifacts.selected_id.clone()
+            && self.live_artifacts.detail.is_none()
+        {
+            self.open_live_artifact(new_id, cx);
+        } else if (is_comments_push || was_mark_sent) && self.page == Page::Artifacts {
             self.retry_live_artifact_comments(cx);
+        } else if is_consents_changed_push && self.live_artifacts.consents_open {
+            self.request_live_artifact_consents(cx);
         } else if self.live_artifacts.dirty
             && (self.page == Page::Artifacts
                 || matches!(self.pane, Some(Pane::Artifacts | Pane::Deck)))
@@ -3237,5 +4177,275 @@ mod tests {
         cache.visible_limit = 1;
         cache.ensure_visible(3);
         assert!(cache.visible_limit >= 4);
+    }
+
+    #[test]
+    fn hidden_ids_office_file_and_save_back_conflict_transitions() {
+        let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D8";
+        let mut summary = sample_summary(id, "Quarterly Report", 2, None);
+        summary["officeFile"] = json!({
+            "path": "reports/q4.docx",
+            "format": "docx",
+            "sync": true,
+            "ask": true,
+            "stopped": null,
+        });
+        let mut state = State {
+            list_in_flight: Some(PendingRequest {
+                token: 51,
+                row_id: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(state.apply_response(
+            0,
+            51,
+            0,
+            Ok(json!({
+                "items": [summary],
+                "deleted": [],
+                "hiddenIds": ["art_hidden_1", "art_hidden_2"],
+                "hiddenCount": 2,
+                "itemsTruncated": false,
+                "deletedTruncated": false,
+            }))
+        ));
+        assert_eq!(state.hidden_count, 2);
+        assert_eq!(state.hidden_ids.len(), 2);
+        let office = state.office_file(id).expect("office link extracted");
+        assert_eq!(office.path, "reports/q4.docx");
+        assert!(office.sync);
+
+        // External conflict during saveBack opens confirmed conflict prompt.
+        let link = office.clone();
+        state.action_in_flight = Some(PendingAction {
+            token: 52,
+            row_id: 0,
+            kind: ActionKind::SaveBack {
+                id: id.into(),
+                version: 2,
+                file: link,
+                sync: true,
+            },
+        });
+        assert!(state.apply_response(0, 52, 0, Err("conflict".into())));
+        let confirm = state
+            .confirm_save_back
+            .as_ref()
+            .expect("conflict triggers SaveBack confirmation");
+        assert!(confirm.changed);
+        assert_eq!(confirm.version, 2);
+
+        // Push event syncStopped clears sync flag and shows notice when selected.
+        state.selected_id = Some(id.into());
+        assert!(state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "syncStopped",
+                "id": id,
+                "path": "reports/q4.docx",
+            }))
+        ));
+        assert!(!state.office_file(id).unwrap().sync);
+        assert_eq!(
+            state.office_file(id).unwrap().stopped.as_deref(),
+            Some("changed")
+        );
+        assert_eq!(
+            state.sync_stopped_notice.as_deref(),
+            Some("reports/q4.docx")
+        );
+    }
+
+    #[test]
+    fn push_events_handle_presence_consents_and_runtime() {
+        let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D9";
+        let mut state = State {
+            loaded: true,
+            ..Default::default()
+        };
+
+        assert!(state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "writing",
+                "id": id,
+                "writing": { "placeKind": "section", "name": "Summary" },
+            }))
+        ));
+        assert_eq!(
+            state.writing_by_id.get(id).and_then(|w| w.name.as_deref()),
+            Some("Summary")
+        );
+        assert!(state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "writing", "id": id, "writing": null }))
+        ));
+        assert!(!state.writing_by_id.contains_key(id));
+
+        assert!(state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "activity",
+                "id": id,
+                "viewers": 2,
+                "sessions": [{ "sessionId": "s1", "agentId": "claude", "editing": true, "doing": "write", "page": "p1" }],
+                "clients": [{ "kind": "phone", "label": "iPhone", "page": "Overview" }],
+            }))
+        ));
+        let act = state.activity_by_id.get(id).expect("activity stored");
+        assert_eq!(act.viewers, 2);
+        assert_eq!(act.sessions.len(), 1);
+        assert_eq!(act.clients.len(), 1);
+
+        assert!(state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "consentAsked",
+                "ask": {
+                    "requestId": "req-1",
+                    "artifactId": id,
+                    "title": "Dashboard",
+                    "project": "/repo/app",
+                    "projectName": "app",
+                    "capability": "files",
+                }
+            }))
+        ));
+        assert_eq!(state.consent_asks.len(), 1);
+        assert!(state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "consentSettled",
+                "requestId": "req-1",
+                "artifactId": id,
+                "reload": true,
+            }))
+        ));
+        assert!(state.consent_asks.is_empty());
+
+        // Runtime stream event deserializes cleanly and does not force a redraw.
+        assert!(!state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "runtime", "stream": "s1", "answer": { "ok": true } }))
+        ));
+    }
+
+    #[test]
+    fn saved_position_restores_slide_and_canvas_state() {
+        let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2DA";
+        let mut state = State {
+            selected_id: Some(id.into()),
+            read_in_flight: Some(PendingRead {
+                token: 61,
+                row_id: 0,
+                artifact_id: id.into(),
+            }),
+            ..Default::default()
+        };
+        assert!(state.apply_response(
+            0,
+            61,
+            0,
+            Ok(json!({
+                "detail": {
+                    "summary": sample_summary(id, "Deck", 2, None),
+                    "version": 2,
+                    "latestVersion": 2,
+                    "title": "Deck",
+                    "files": [],
+                    "position": { "place": { "kind": "slide", "number": 2, "slug": null }, "camera": null },
+                    "content": {
+                        "kind": "slides",
+                        "deckTitle": "Deck",
+                        "totalSlides": 2,
+                        "truncated": false,
+                        "slides": [
+                            { "index": 1, "layout": "title", "title": "One", "subtitle": null, "notes": null },
+                            { "index": 2, "layout": "bullets", "title": "Two", "subtitle": null, "notes": null }
+                        ]
+                    },
+                    "versions": [],
+                    "comments": [],
+                    "commentsError": null
+                }
+            }))
+        ));
+        assert_eq!(state.selected_slide, 1);
+    }
+
+    #[test]
+    fn comments_history_and_typed_json_patch_helpers_work() {
+        let fresh_thread = CommentThread {
+            id: "thr_1".into(),
+            resolved: false,
+            anchor_text: "Heading".into(),
+            anchor_path: "document.md".into(),
+            anchor_version: 1,
+            anchor_offset: Some(0),
+            anchor_page: None,
+            anchor_tag: None,
+            anchor_page_name: None,
+            anchor_page_number: None,
+            anchor_missing: false,
+            resolved_at: None,
+            sent_to: None,
+            sent_at: None,
+            comments: vec![CommentMessage {
+                n: 0,
+                by_agent: false,
+                by_owner: true,
+                created_at: 100,
+                body: "Tighten copy".into(),
+                sent_at: None,
+            }],
+        };
+        assert!(!comments_ops::thread_has_history(&fresh_thread));
+        assert!(comments_ops::thread_has_unsent_owner_comment(&fresh_thread));
+        let formatted =
+            comments_ops::format_comments_for_session("art_1", "Spec", &[&fresh_thread]);
+        assert!(formatted.contains("Tighten copy"));
+
+        let legacy_sent = CommentThread {
+            sent_at: Some(200),
+            ..fresh_thread.clone()
+        };
+        assert!(comments_ops::thread_has_history(&legacy_sent));
+        assert!(!comments_ops::thread_has_unsent_owner_comment(&legacy_sent));
+
+        // Slide JSON patching and slide structure mutations.
+        let deck = r#"{"slides":[{"layout":"bullets","title":"Old","bullets":["A"]}]}"#;
+        let patched = editing::patch_slide_json(deck, 0, "New", "Sub", "One\nTwo", "Note")
+            .expect("slide patched");
+        let parsed: Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(parsed["slides"][0]["title"], "New");
+        assert_eq!(parsed["slides"][0]["bullets"].as_array().unwrap().len(), 2);
+        let (added, idx) = editing::mutate_deck_slides_json(&patched, "add", 0).unwrap();
+        assert_eq!(idx, 1);
+        let added_val: Value = serde_json::from_str(&added).unwrap();
+        assert_eq!(added_val["slides"].as_array().unwrap().len(), 2);
+
+        // Sheet cell patching handles formulas, numbers, and deletions.
+        let wb = r#"{"sheets":[{"name":"S1","cells":{"A1":10}}]}"#;
+        let wb2 = editing::patch_sheet_cell_json(wb, 0, "B2", "=SUM(A1:A1)").unwrap();
+        let wb2_val: Value = serde_json::from_str(&wb2).unwrap();
+        assert_eq!(wb2_val["sheets"][0]["cells"]["B2"]["f"], "=SUM(A1:A1)");
+        let wb3 = editing::patch_sheet_cell_json(&wb2, 0, "A1", "").unwrap();
+        let wb3_val: Value = serde_json::from_str(&wb3).unwrap();
+        assert!(wb3_val["sheets"][0]["cells"].get("A1").is_none());
     }
 }

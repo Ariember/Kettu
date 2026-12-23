@@ -92,7 +92,8 @@ export async function verifyDeviceWorker(mod) {
   }
 
   // 2. attachDeviceWorker enforces local-only init, rejects pre-init and remote ports,
-  //    clamps allowDevices/windowsVisible, and dispatches shutdown idempotently on close.
+  //    clamps allowDevices=false while forwarding windowsVisible & endedSessionIds,
+  //    and dispatches shutdown idempotently on close.
   {
     const parent = makeFakeParentPort()
     const controlMessages = []
@@ -117,7 +118,8 @@ export async function verifyDeviceWorker(mod) {
     assert.equal(preInitPort.closed, true)
     assert.equal(connected.length, 0)
 
-    // Init strips socketPath, forces allowDevices=false & windowsVisible=false, uses fallback resourcesPath.
+    // Init strips socketPath, forces allowDevices=false, preserves windowsVisible=true,
+    // sanitizes endedSessionIds, and uses fallback resourcesPath.
     parent.emit('message', {
       type: 'device-host:init',
       platform: 'win32',
@@ -128,6 +130,7 @@ export async function verifyDeviceWorker(mod) {
       resourcesPath: null,
       allowDevices: true,
       windowsVisible: true,
+      endedSessionIds: ['s-old-1', '', 'bad\nid', 's-old-1', 's-old-2'],
       socketPath: '/tmp/forbidden.sock',
     })
     assert.equal(controlMessages.length, 1)
@@ -140,7 +143,8 @@ export async function verifyDeviceWorker(mod) {
       dataDir: '/isolated/profile',
       resourcesPath: '/bundle/dir',
       allowDevices: false,
-      windowsVisible: false,
+      windowsVisible: true,
+      endedSessionIds: ['s-old-1', 's-old-2'],
     })
 
     // Duplicate init is ignored.
@@ -174,9 +178,10 @@ export async function verifyDeviceWorker(mod) {
     assert.equal(connected[0].windowId, 1)
     assert.equal(connected[0].device, null)
 
-    // Remote-allow and auto-poll flags are always clamped false.
+    // Remote-allow stays clamped false; windows-visible toggles pass through for local watchList polling.
     parent.emit('message', { type: 'device-host:allow-devices', allowed: true })
     parent.emit('message', { type: 'device-host:windows-visible', visible: true })
+    parent.emit('message', { type: 'device-host:windows-visible', visible: false })
     parent.emit('message', { type: 'device-host:locale', locale: 'en' })
     parent.emit('message', { type: 'device-host:turn-ended', sessionId: 's1' })
     parent.emit('message', { type: 'device-host:sessions-ended', sessionIds: ['s1'] })
@@ -188,6 +193,7 @@ export async function verifyDeviceWorker(mod) {
 
     assert.deepEqual(controlMessages.slice(1), [
       { type: 'device-host:allow-devices', allowed: false },
+      { type: 'device-host:windows-visible', visible: true },
       { type: 'device-host:windows-visible', visible: false },
       { type: 'device-host:locale', locale: 'en' },
       { type: 'device-host:turn-ended', sessionId: 's1' },
@@ -207,6 +213,33 @@ export async function verifyDeviceWorker(mod) {
     parent.emit('message', { type: 'device-host:shutdown' })
     parent.emit('close')
     assert.equal(controlMessages.filter((m) => m.type === 'device-host:shutdown').length, 1)
+  }
+
+  // 2b. Explicit windowsVisible=false on init is respected (no forced true).
+  {
+    const parent = makeFakeParentPort()
+    const controlMessages = []
+    attachDeviceWorker(
+      parent.port,
+      (control) => {
+        control.onMessage((msg) => controlMessages.push(msg))
+        return { connect() {} }
+      },
+      '/bundle/dir',
+    )
+    parent.emit('message', {
+      type: 'device-host:init',
+      platform: 'darwin',
+      appVersion: '1.0.0',
+      locale: 'en',
+      nodeRuntime: { command: 'node', env: {} },
+      dataDir: '/isolated/profile',
+      resourcesPath: '/bundle/dir',
+      allowDevices: false,
+      windowsVisible: false,
+    })
+    assert.equal(controlMessages.length, 1)
+    assert.equal(controlMessages[0].windowsVisible, false)
   }
 
   // 3. Synchronous init failure reports device-host:stopped instead of crashing silently.

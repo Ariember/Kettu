@@ -10,7 +10,11 @@ use crate::{Theme, Workbench};
 
 use super::LiveAgentsOverview;
 
-pub(crate) const DEFAULT_MAX_PINNED_MODELS: usize = 4;
+#[path = "agents_controls.rs"]
+mod controls;
+pub(crate) use controls::*;
+
+pub(crate) const DEFAULT_MAX_PINNED_MODELS: usize = 8;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct AgentSignInMethod {
@@ -283,6 +287,7 @@ pub(crate) struct LiveAgentsExtra {
     pub(crate) task_confirm_token: Option<(u32, String, bool)>,
     pub(crate) task_run: Option<LiveAgentTaskRun>,
     pub(crate) task_cancel: Option<LiveAgentTaskCancel>,
+    pub(crate) controls: LiveAgentControlsState,
 }
 
 impl LiveAgentsExtra {
@@ -310,6 +315,7 @@ impl LiveAgentsExtra {
         self.task_confirm_token = None;
         self.task_run = None;
         self.task_cancel = None;
+        self.controls.clear();
     }
 
     pub(crate) fn has_running_task(&self) -> bool {
@@ -648,8 +654,14 @@ pub(crate) fn localize_agent_error(code: &str, kind: Option<&str>, t: Theme) -> 
             .to_owned(),
         "conflict" if kind == Some("setPinned") => t
             .tr(
-                "At most 4 favorite models can be pinned.",
-                "最多只能固定 4 个常用模型。",
+                "Maximum number of favorite models reached.",
+                "常用固定模型数量已达上限。",
+            )
+            .to_owned(),
+        "conflict" if kind == Some("useFoundBinary") => t
+            .tr(
+                "The program found on PATH changed. Refresh and try again.",
+                "PATH 中找到的程序已变化，请刷新后重试。",
             )
             .to_owned(),
         "conflict" if matches!(kind, Some("install" | "update" | "skipUpdate")) => t
@@ -684,6 +696,21 @@ pub(crate) fn localize_agent_error(code: &str, kind: Option<&str>, t: Theme) -> 
                 )
                 .to_owned(),
         },
+        "invalid_path" => t
+            .tr(
+                "Selected file is not a runnable program or supported Node script, or points to a desktop app.",
+                "所选文件不是可运行的程序或受支持的 Node 脚本，或指向了桌面应用。",
+            )
+            .to_owned(),
+        "operation_restricted"
+            if matches!(kind, Some("setBinary" | "resetBinary" | "useFoundBinary")) =>
+        {
+            t.tr(
+                "This harness does not take a custom program.",
+                "该 Harness 不支持自定义程序路径。",
+            )
+            .to_owned()
+        }
         "invalid_request" => t
             .tr(
                 "Invalid agent configuration parameter.",
@@ -749,6 +776,93 @@ pub(crate) fn localize_agent_error(code: &str, kind: Option<&str>, t: Theme) -> 
                 .tr(
                     "Could not change the skipped update state.",
                     "无法更改当前更新的跳过状态。",
+                )
+                .to_owned(),
+            Some("proxyTest") => t
+                .tr("Could not test proxy connection.", "无法测试代理连接。")
+                .to_owned(),
+            Some("clearCredentials") => t
+                .tr(
+                    "Could not clear local expired credentials.",
+                    "无法清除本地过期凭据。",
+                )
+                .to_owned(),
+            Some("checkSharedAccount") => t
+                .tr(
+                    "Could not check shared account state.",
+                    "无法检测共享账号状态。",
+                )
+                .to_owned(),
+            Some("providerAction") => t
+                .tr(
+                    "Could not update provider credentials.",
+                    "无法更新提供商凭据。",
+                )
+                .to_owned(),
+            Some("spendReset") => t
+                .tr("Could not spend reset credit.", "无法使用重置额度。")
+                .to_owned(),
+            Some("claudeSettings") => t
+                .tr(
+                    "Could not read Claude Code settings.",
+                    "无法读取 Claude Code 设置。",
+                )
+                .to_owned(),
+            Some("setClaudeSetting") => t
+                .tr(
+                    "Could not save Claude Code setting.",
+                    "无法保存 Claude Code 设置。",
+                )
+                .to_owned(),
+            Some("codebuddySettings") => t
+                .tr(
+                    "Could not read Codebuddy settings.",
+                    "无法读取 Codebuddy 设置。",
+                )
+                .to_owned(),
+            Some("setCodebuddySite") => t
+                .tr(
+                    "Could not save Codebuddy site.",
+                    "无法保存 Codebuddy 站点。",
+                )
+                .to_owned(),
+            Some("listSessions") => t
+                .tr("Could not list agent sessions.", "无法读取智能体会话列表。")
+                .to_owned(),
+            Some("agentProgram") => t
+                .tr("Could not read program details.", "无法读取程序详情。")
+                .to_owned(),
+            Some("setBinary") => t
+                .tr("Could not save the selected program.", "无法保存所选程序。")
+                .to_owned(),
+            Some("resetBinary") => t
+                .tr(
+                    "Could not reset the program to default.",
+                    "无法恢复默认程序。",
+                )
+                .to_owned(),
+            Some("useFoundBinary") => t
+                .tr(
+                    "Could not switch to the program found on PATH.",
+                    "无法改用 PATH 中的程序。",
+                )
+                .to_owned(),
+            Some("draftReport") => t
+                .tr("Could not draft problem report.", "无法生成问题报告草稿。")
+                .to_owned(),
+            Some("revealPlace") => t
+                .tr("Could not open this location.", "无法打开该位置。")
+                .to_owned(),
+            Some("setAgentEnv") => t
+                .tr(
+                    "Could not save the environment variable.",
+                    "无法保存环境变量。",
+                )
+                .to_owned(),
+            Some("piPermissionModes") => t
+                .tr(
+                    "Could not update Pi permission modes.",
+                    "无法更新 Pi 权限模式设置。",
                 )
                 .to_owned(),
             _ => t
@@ -930,6 +1044,9 @@ impl Workbench {
         result: &Result<Value, String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.handle_agent_controls_response(token, result, cx) {
+            return true;
+        }
         let extra = &mut self.live_settings.agents_extra;
         if extra.auth_cancel == Some(token) {
             extra.auth_cancel = None;

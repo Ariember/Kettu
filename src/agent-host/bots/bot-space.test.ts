@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { BOT_SPACE_ADD_MAX_BYTES, BOT_SPACE_TEMP_KEEP_MS } from '@shared/bots'
+import type { Platform } from '@shared/platform'
 import {
   BotStorage,
   resolveSpaceFileName,
@@ -14,6 +15,7 @@ import {
 
 const BOT = 'bot-space01'
 const DAY_MS = 24 * 60 * 60_000
+const PLATFORM = process.platform as Platform
 
 describe('BotStorage space', () => {
   let tmpDir: string
@@ -27,6 +29,7 @@ describe('BotStorage space', () => {
   })
 
   afterEach(async () => {
+    await storage.close()
     await rm(tmpDir, { recursive: true, force: true })
   })
 
@@ -37,7 +40,7 @@ describe('BotStorage space', () => {
     await writeFile(path.join(root, '.hidden'), 'x')
     await writeFile(path.join(root, 'tmp', 'out.log'), 'log')
 
-    const space = await storage.listSpace(BOT, 'darwin')
+    const space = await storage.listSpace(BOT, PLATFORM)
     expect(space.notes.map((e) => e.name).sort()).toEqual(['loose.txt', 'plan.md'])
     expect(space.inbox).toEqual([])
     expect(space.temp.map((e) => e.name)).toEqual(['out.log'])
@@ -51,19 +54,19 @@ describe('BotStorage space', () => {
     await rm(path.join(root, 'inbox'), { recursive: true })
     await symlink(outside, path.join(root, 'inbox'))
 
-    const space = await storage.listSpace(BOT, 'darwin')
+    const space = await storage.listSpace(BOT, PLATFORM)
     expect(space.inbox).toEqual([])
-    await expect(storage.addToSpace(BOT, 'a.txt', new Uint8Array([1]), 'darwin')).rejects.toThrow()
+    await expect(storage.addToSpace(BOT, 'a.txt', new Uint8Array([1]), PLATFORM)).rejects.toThrow()
     expect(await readdir(outside)).toEqual(['secret.txt'])
   })
 
   it('saves handed files into the inbox under a name of their own', async () => {
-    const a = await storage.addToSpace(BOT, 'report.pdf', new Uint8Array([1, 2, 3]), 'darwin')
+    const a = await storage.addToSpace(BOT, 'report.pdf', new Uint8Array([1, 2, 3]), PLATFORM)
     expect(a.name).toBe('report.pdf')
     // The same name and size is the same file.
-    const same = await storage.addToSpace(BOT, 'report.pdf', new Uint8Array([1, 2, 3]), 'darwin')
+    const same = await storage.addToSpace(BOT, 'report.pdf', new Uint8Array([1, 2, 3]), PLATFORM)
     expect(same.name).toBe('report.pdf')
-    const other = await storage.addToSpace(BOT, 'report.pdf', new Uint8Array([9]), 'darwin')
+    const other = await storage.addToSpace(BOT, 'report.pdf', new Uint8Array([9]), PLATFORM)
     expect(other.name).toBe('report (2).pdf')
     expect((await readdir(path.join(root, 'inbox'))).sort()).toEqual([
       'report (2).pdf',
@@ -73,7 +76,7 @@ describe('BotStorage space', () => {
   })
 
   it('keeps a handed file inside the inbox whatever its name says', async () => {
-    const saved = await storage.addToSpace(BOT, '../../escape.txt', new Uint8Array([1]), 'darwin')
+    const saved = await storage.addToSpace(BOT, '../../escape.txt', new Uint8Array([1]), PLATFORM)
     expect(saved.name).not.toContain('/')
     expect(await readdir(path.join(root, 'inbox'))).toEqual([saved.name])
     await expect(readdir(path.join(tmpDir, 'escape.txt'))).rejects.toThrow()
@@ -81,7 +84,7 @@ describe('BotStorage space', () => {
 
   it('refuses a file larger than the limit', async () => {
     await expect(
-      storage.addToSpace(BOT, 'big.bin', new Uint8Array(BOT_SPACE_ADD_MAX_BYTES + 1), 'darwin'),
+      storage.addToSpace(BOT, 'big.bin', new Uint8Array(BOT_SPACE_ADD_MAX_BYTES + 1), PLATFORM),
     ).rejects.toMatchObject({ code: 'invalid_params' })
   })
 
@@ -100,7 +103,7 @@ describe('BotStorage space', () => {
     const sixDays = (now - 6 * DAY_MS) / 1000
     await utimes(path.join(temp, 'fresh.log'), sixDays, sixDays)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin')
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, PLATFORM)
     expect(removed).toBe(2)
     expect(await readdir(temp)).toEqual(['fresh.log'])
     expect(await readdir(path.join(root, 'notes'))).toEqual(['old-note.md'])
@@ -113,7 +116,7 @@ describe('BotStorage space', () => {
     const link = path.join(root, 'tmp', 'link')
     await symlink(outside, link)
     const now = Date.now()
-    const removed = await storage.sweepTemp(BOT, now + 8 * DAY_MS, BOT_SPACE_TEMP_KEEP_MS, 'darwin')
+    const removed = await storage.sweepTemp(BOT, now + 8 * DAY_MS, BOT_SPACE_TEMP_KEEP_MS, PLATFORM)
     expect(removed).toBe(1)
     expect(await readdir(path.join(root, 'tmp'))).toEqual([])
     expect(await readdir(outside)).toEqual(['keep.txt'])
@@ -121,7 +124,7 @@ describe('BotStorage space', () => {
     // A temporary part that is itself a link is left alone.
     await rm(path.join(root, 'tmp'), { recursive: true })
     await symlink(outside, path.join(root, 'tmp'))
-    expect(await storage.sweepTemp(BOT, now + 8 * DAY_MS, BOT_SPACE_TEMP_KEEP_MS, 'darwin')).toBe(0)
+    expect(await storage.sweepTemp(BOT, now + 8 * DAY_MS, BOT_SPACE_TEMP_KEEP_MS, PLATFORM)).toBe(0)
     expect(await readdir(outside)).toEqual(['keep.txt'])
   })
 
@@ -130,7 +133,7 @@ describe('BotStorage space', () => {
       BOT,
       '图片 1',
       new Uint8Array([1, 2, 3]),
-      'darwin',
+      PLATFORM,
       'IMAGE/PNG; charset=binary',
     )
     expect(first.name).toBe('图片 1.png')
@@ -141,7 +144,7 @@ describe('BotStorage space', () => {
       BOT,
       '图片 1',
       new Uint8Array([1, 2, 3]),
-      'darwin',
+      PLATFORM,
       'image/png',
     )
     expect(duplicate.name).toBe('图片 1.png')
@@ -151,7 +154,7 @@ describe('BotStorage space', () => {
       BOT,
       '图片 1',
       new Uint8Array([4, 5, 6, 7]),
-      'darwin',
+      PLATFORM,
       'image/png',
     )
     expect(second.name).toBe('图片 1 (2).png')
@@ -160,7 +163,7 @@ describe('BotStorage space', () => {
       BOT,
       'image',
       new Uint8Array([10, 20]),
-      'darwin',
+      PLATFORM,
       'image/jpeg',
     )
     expect(jpeg.name).toBe('image.jpg')
@@ -188,39 +191,39 @@ describe('BotStorage space', () => {
     const mp3FrameBytes = new Uint8Array([0xff, 0xfb, 0x90, 0x00])
     const pdfBytes = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n')
 
-    expect((await storage.addToSpace(BOT, 'clip-png', pngBytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-png', pngBytes, PLATFORM)).name).toBe(
       'clip-png.png',
     )
     expect(
-      (await storage.addToSpace(BOT, 'clip-jpg', jpegBytes, 'darwin', 'application/octet-stream'))
+      (await storage.addToSpace(BOT, 'clip-jpg', jpegBytes, PLATFORM, 'application/octet-stream'))
         .name,
     ).toBe('clip-jpg.jpg')
-    expect((await storage.addToSpace(BOT, 'clip-gif', gifBytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-gif', gifBytes, PLATFORM)).name).toBe(
       'clip-gif.gif',
     )
-    expect((await storage.addToSpace(BOT, 'clip-webp', webpBytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-webp', webpBytes, PLATFORM)).name).toBe(
       'clip-webp.webp',
     )
-    expect((await storage.addToSpace(BOT, 'clip-bmp', bmpBytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-bmp', bmpBytes, PLATFORM)).name).toBe(
       'clip-bmp.bmp',
     )
-    expect((await storage.addToSpace(BOT, 'clip-svg', svgBytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-svg', svgBytes, PLATFORM)).name).toBe(
       'clip-svg.svg',
     )
-    expect((await storage.addToSpace(BOT, 'clip-wav', wavBytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-wav', wavBytes, PLATFORM)).name).toBe(
       'clip-wav.wav',
     )
-    expect((await storage.addToSpace(BOT, 'clip-mp3', mp3Id3Bytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-mp3', mp3Id3Bytes, PLATFORM)).name).toBe(
       'clip-mp3.mp3',
     )
     expect(sniffSpaceFileExtension(mp3FrameBytes)).toBe('.mp3')
-    expect((await storage.addToSpace(BOT, 'clip-pdf', pdfBytes, 'darwin')).name).toBe(
+    expect((await storage.addToSpace(BOT, 'clip-pdf', pdfBytes, PLATFORM)).name).toBe(
       'clip-pdf.pdf',
     )
 
     // 普通以 BM 开头的文本不满足 BMP 文件头结构，不应误判为 .bmp。
     const plainBmText = new TextEncoder().encode('BM benchmark summary text')
-    expect((await storage.addToSpace(BOT, 'NOTES', plainBmText, 'darwin')).name).toBe('NOTES')
+    expect((await storage.addToSpace(BOT, 'NOTES', plainBmText, PLATFORM)).name).toBe('NOTES')
   })
 
   it('does not double-append extensions and preserves safe filename boundaries', async () => {
@@ -317,22 +320,22 @@ describe('BotStorage space', () => {
     await mkdir(deepDir, { recursive: true })
     await writeFile(path.join(deepDir, 'seed.txt'), '1234567890')
 
-    const first = await cachedStorage.listSpace(BOT, 'darwin')
+    const first = await cachedStorage.listSpace(BOT, PLATFORM)
     expect(first.totalBytes).toBe(10)
 
     // 在 TTL 内修改深层子目录内容（不影响顶层 4 目录 mtime 指纹），应命中缓存而不全盘重扫。
     await writeFile(path.join(deepDir, 'seed.txt'), '12345678901234567890')
-    const hit = await cachedStorage.listWorkspace(BOT, undefined, 'darwin')
+    const hit = await cachedStorage.listWorkspace(BOT, undefined, PLATFORM)
     expect(hit.totalBytes).toBe(10)
 
     // 超过 TTL 后应重新扫描并反映最新字节数。
     clock += 31_000
-    const refreshed = await cachedStorage.listSpace(BOT, 'darwin')
+    const refreshed = await cachedStorage.listSpace(BOT, PLATFORM)
     expect(refreshed.totalBytes).toBe(20)
 
     // addToSpace 写入新文件后，即使时钟未前进也应立即失效缓存并返回新字节数。
-    await cachedStorage.addToSpace(BOT, 'drop.txt', new Uint8Array([1, 2, 3, 4, 5]), 'darwin')
-    const afterAdd = await cachedStorage.listSpace(BOT, 'darwin')
+    await cachedStorage.addToSpace(BOT, 'drop.txt', new Uint8Array([1, 2, 3, 4, 5]), PLATFORM)
+    const afterAdd = await cachedStorage.listSpace(BOT, PLATFORM)
     expect(afterAdd.totalBytes).toBe(25)
 
     // sweepTemp 移除过期临时文件后立即失效缓存。
@@ -341,13 +344,13 @@ describe('BotStorage space', () => {
     const expiredSec = (clock - 8 * DAY_MS) / 1000
     await utimes(oldLog, expiredSec, expiredSec)
     cachedStorage.invalidateWorkspaceBytesCache(BOT)
-    expect((await cachedStorage.listSpace(BOT, 'darwin')).totalBytes).toBe(32)
-    expect(await cachedStorage.sweepTemp(BOT, clock, BOT_SPACE_TEMP_KEEP_MS, 'darwin')).toBe(1)
-    expect((await cachedStorage.listSpace(BOT, 'darwin')).totalBytes).toBe(25)
+    expect((await cachedStorage.listSpace(BOT, PLATFORM)).totalBytes).toBe(32)
+    expect(await cachedStorage.sweepTemp(BOT, clock, BOT_SPACE_TEMP_KEEP_MS, PLATFORM)).toBe(1)
+    expect((await cachedStorage.listSpace(BOT, PLATFORM)).totalBytes).toBe(25)
 
     // cleanWorkspace 清理后即使在同一毫秒也立即失效缓存。
-    await cachedStorage.cleanWorkspace(BOT, undefined, 'darwin')
-    const afterClean = await cachedStorage.listWorkspace(BOT, undefined, 'darwin')
+    await cachedStorage.cleanWorkspace(BOT, undefined, PLATFORM)
+    const afterClean = await cachedStorage.listWorkspace(BOT, undefined, PLATFORM)
     expect(afterClean.totalBytes).toBe(0)
   })
 
@@ -364,11 +367,11 @@ describe('BotStorage space', () => {
     )
 
     // 并发发起扫描与清空操作，确保旧扫描结果绝不会覆盖清理后的 0 字节状态。
-    const staleScan = cachedStorage.listSpace(BOT, 'darwin')
-    await cachedStorage.cleanWorkspace(BOT, undefined, 'darwin')
+    const staleScan = cachedStorage.listSpace(BOT, PLATFORM)
+    await cachedStorage.cleanWorkspace(BOT, undefined, PLATFORM)
     await staleScan
 
-    const afterClean = await cachedStorage.listSpace(BOT, 'darwin')
+    const afterClean = await cachedStorage.listSpace(BOT, PLATFORM)
     expect(afterClean.totalBytes).toBe(0)
   })
 })

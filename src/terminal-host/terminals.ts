@@ -31,7 +31,7 @@ import { DeviceFlow, FlowControl } from './flow'
 import { OutputScanner } from './output-scanner'
 import { looksLikePasswordPrompt, readsPassword, type TtyModes } from './password'
 import { plainTail } from '@shared/terminal-text'
-import type { ProjectRegistry } from './projects'
+import type { ProjectMatch, ProjectRegistry } from './projects'
 import { ReplayBuffer } from './replay'
 import { SensitiveOutputGuard } from './sensitive-output'
 import {
@@ -48,6 +48,13 @@ import {
 } from './shell'
 import type { NativeUnixBusyTerminalResult } from './native-process'
 import { formatUnixBusyTerminals, type LiveUnixTerminal } from './unix-busy'
+import { hasRunningChildProcess, type WindowsProcess } from './windows-busy'
+import {
+  cursorLine,
+  hasNativeChildren,
+  MIN_CHECK_GAP_MS,
+  WindowsCommandWatch,
+} from './windows-command'
 
 /** The PTY process interface the manager uses, so tests can drive it with a fake. */
 export interface PtyProcess {
@@ -118,6 +125,8 @@ export interface TerminalManagerOptions {
   log?: ShellLog
   /** Returns the subset of Windows shell PIDs with running non-helper children, or null when unavailable. */
   busyWindowsShells?: (shellPids: readonly number[]) => Promise<ReadonlySet<number> | null>
+  /** Reads the Windows process table once per check, or null when it cannot be read. */
+  windowsProcesses?: (timeoutMs?: number) => Promise<readonly WindowsProcess[] | null>
   /** Evaluates live Unix terminals in the native host kernel; returns null when unavailable. */
   unixBusyTerminals?: (
     terminals: readonly LiveUnixTerminal[],
@@ -154,6 +163,8 @@ const READY_LIMIT_MS = 3000
 const WINDOWS_BUSY_INITIAL_DELAY_MS = 200
 const WINDOWS_BUSY_POLL_MS = 500
 const WINDOWS_BUSY_START_TIMEOUT_MS = 10_000
+// Reading the process table in the background may take longer than a quit can wait for it.
+const WINDOWS_COMMAND_LIST_TIMEOUT_MS = 10_000
 // Stay safely inside the 6000 ms host shutdown window (`stopMs` in UtilityHost / ForkedHost)
 // so a wedged `taskkill` cannot stall shutdown past the parent's force-kill deadline.
 export const WINDOWS_DISPOSE_TIMEOUT_MS = 4500
@@ -166,6 +177,9 @@ const PASSWORD_CHECK_MS = 300
 // keep an active password prompt intact while those redraw chunks settle.
 const WINDOWS_RESIZE_REDRAW_MS = 1000
 const WAIT_POLL_MS = 200
+// A home folder sign-in no client shows has no tab to come back to. The wait lets a device whose
+// connection dropped return to it.
+const SIGN_IN_ORPHAN_MS = 2 * 60 * 1000
 // A wait that saw no command start in this long finds the terminal idle at its prompt.
 const IDLE_AFTER_MS = 1500
 // The output kept to read the line the cursor waits on; large enough to survive ConPTY padding.
@@ -173,6 +187,9 @@ const TAIL_CHARS = 8192
 // Keys that submit or abort a password prompt (Enter, Ctrl+C, Ctrl+D).
 // eslint-disable-next-line no-control-regex
 const PASSWORD_END_INPUT = /[\r\n\x03\x04]/
+// A bracketed paste, whose line ends do not submit what is typed.
+// eslint-disable-next-line no-control-regex
+const PASTED = /\x1b\[200~[\s\S]*?\x1b\[201~/g
 // An agent's command and text are typed as they are; a control character could act as a key.
 // eslint-disable-next-line no-control-regex
 const AGENT_CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/
@@ -219,10 +236,18 @@ interface Terminal {
   autoRun: boolean
   /** 是否为 Kettu 发起的 Agent 登录命令终端（用于代理透传与 Windows 登录结束追踪）。 */
   authCommand: boolean
+  /** Ends a home folder sign-in that no port shows any more. */
+  orphanTimer: NodeJS.Timeout | null
   /** Windows 下是否正在通过进程表追踪登录命令子进程何时结束。 */
   watchWindowsBusy: boolean
   /** 开始追踪 Windows 登录子进程的时间戳。 */
   windowsBusyStartedAt: number
+  /** Follows the command typed into a Windows shell until the shell is back at its prompt. */
+  windowsCommand: WindowsCommandWatch | null
+  /** The Windows shell's prompt as the first key of the next command found it. */
+  windowsPrompt: string | null
+  /** Processes earlier commands left running behind the Windows shell's prompt. */
+  windowsBackground: ReadonlySet<number>
   readyTimer: NodeJS.Timeout | null
   readyLimit: NodeJS.Timeout | null
   /** A failed write differs from a shell refusing bracketed paste. */
@@ -279,6 +304,10 @@ interface PendingPtyTeardown {
   forceKillPty(): void
 }
 
+type WindowsBusySnapshot =
+  | { kind: 'processes'; processes: readonly WindowsProcess[] }
+  | { kind: 'shells'; busyShells: ReadonlySet<number> }
+
 /** Owns every pty: spawning, output batching, flow control, replay, titles and exit. */
 export class TerminalManager {
   private readonly terminals = new Map<string, Terminal>()
@@ -294,6 +323,9 @@ export class TerminalManager {
   private proxy: ProxySettings = { mode: 'environment' }
   private windowsBusyTimer: NodeJS.Timeout | null = null
   private windowsBusyInFlight = false
+  private windowsCommandTimer: NodeJS.Timeout | null = null
+  private windowsCommandInFlight = false
+  private windowsCommandCheckedAt = -Infinity
   private busyProbeUnavailable = false
   private spawnPty: Promise<PtySpawn> | null = null
   private disposed = false
@@ -379,6 +411,22 @@ export class TerminalManager {
     return this.open(params, port, null)
   }
 
+  /** Runs one of the agent host's own sign-in commands in the home folder, with no project. */
+  async signIn(port: string, params: TerminalParams<'terminals.signIn'>): Promise<TerminalInfo> {
+    if (!this.authCommands.has(params.command)) {
+      throw new TerminalError('restricted', t('terminal.notSignIn'))
+    }
+    const home = await this.options.projects.home()
+    if (!home) throw new TerminalError('internal', t('terminal.noHome'))
+    const { command, cols, rows } = params
+    return this.open(
+      { projectPath: home.projectPath, cols, rows, command: { text: command, run: true } },
+      port,
+      null,
+      { home },
+    )
+  }
+
   /**
    * Starts a terminal for a window's or device's port, or for an agent when `owner` is set, with
    * the name the agent gave it and the command it runs as its first title.
@@ -392,6 +440,8 @@ export class TerminalManager {
       namedBy?: 'user' | 'agent' | null
       title?: string
       autoRun?: boolean
+      /** The home folder a sign-in runs in, in place of a project. */
+      home?: ProjectMatch
     } = {},
   ): Promise<TerminalInfo> {
     let pending: PendingCreate | null = null
@@ -411,7 +461,7 @@ export class TerminalManager {
       }
     }
     try {
-      const project = await this.options.projects.match(params.projectPath)
+      const project = naming.home ?? (await this.options.projects.match(params.projectPath))
       if (!project) {
         throw new TerminalError('restricted', t('terminal.unknownProject'))
       }
@@ -445,6 +495,7 @@ export class TerminalManager {
           waiting: null,
           waitingSource: null,
           localUrl: null,
+          ...(naming.home ? { signIn: true as const } : {}),
         },
         cwd,
         shell,
@@ -472,8 +523,12 @@ export class TerminalManager {
         commandSource: owner !== null && !owner.fromReply ? 'agent' : 'user',
         autoRun: (owner !== null || naming.autoRun === true) && params.command !== undefined,
         authCommand,
+        orphanTimer: null,
         watchWindowsBusy: false,
         windowsBusyStartedAt: 0,
+        windowsCommand: null,
+        windowsPrompt: null,
+        windowsBackground: new Set(),
         readyTimer: null,
         readyLimit: null,
         typed: null,
@@ -502,6 +557,7 @@ export class TerminalManager {
       }
       this.opening.delete(terminal)
       this.terminals.set(terminal.info.id, terminal)
+      this.watchOrphan(terminal)
       this.options.sink.info(this.view(terminal))
       return this.view(terminal)
     } finally {
@@ -520,7 +576,9 @@ export class TerminalManager {
     const all = [...this.terminals.values()].map((terminal) => this.view(terminal))
     if (projectPath === undefined) return all
     const project = await this.options.projects.match(projectPath)
-    return project ? all.filter((info) => info.projectPath === project.projectPath) : []
+    return project
+      ? all.filter((info) => !info.signIn && info.projectPath === project.projectPath)
+      : []
   }
 
   /** Hands the project's terminals that belong to no session yet to `sessionId`. */
@@ -528,7 +586,11 @@ export class TerminalManager {
     const project = await this.options.projects.match(projectPath)
     if (!project) return
     for (const terminal of this.terminals.values()) {
-      if (terminal.info.projectPath !== project.projectPath || terminal.info.sessionId !== null) {
+      if (
+        terminal.info.signIn ||
+        terminal.info.projectPath !== project.projectPath ||
+        terminal.info.sessionId !== null
+      ) {
         continue
       }
       terminal.info.sessionId = sessionId
@@ -556,6 +618,7 @@ export class TerminalManager {
     if (!this.options.isPortOpen || this.options.isPortOpen(port)) {
       terminal.ports.add(port)
       if (this.isDevice(port)) terminal.devices.reset(port)
+      this.watchOrphan(terminal)
     }
     return {
       replay: terminal.replay.snapshot(),
@@ -568,6 +631,7 @@ export class TerminalManager {
   detachTerminal(port: string, id: string): void {
     const terminal = this.terminals.get(id)
     if (!terminal || !terminal.ports.delete(port)) return
+    this.watchOrphan(terminal)
     terminal.devices.removePort(port)
     this.applyFlow(terminal, terminal.flow.removePort(port))
   }
@@ -598,6 +662,7 @@ export class TerminalManager {
     if (PASSWORD_END_INPUT.test(data)) {
       this.clearPasswordWaiting(terminal, true)
     }
+    this.noteWindowsInput(terminal, data)
     terminal.pty?.write(data)
   }
 
@@ -680,6 +745,7 @@ export class TerminalManager {
             if (call.enter || PASSWORD_END_INPUT.test(data)) {
               this.clearPasswordWaiting(terminal, true)
             }
+            this.noteWindowsInput(terminal, data)
             terminal.pty.write(data)
             return { kind: 'terminal', terminal: agentView(terminal) }
           })
@@ -826,18 +892,17 @@ export class TerminalManager {
     const allAgents = this.agentTerminals()
 
     // 仅在会话已有 Agent 终端或全局达到上限时按需采样 Windows 进程表，平时零额外开销。
-    const winBusyShells =
+    const winState =
       this.options.platform === 'win32' &&
-      this.options.busyWindowsShells &&
       (sessionAgents.length > 0 || allAgents.length >= maxTotal)
-        ? await this.queryBusyWindowsShells(
+        ? await this.queryWindowsBusySnapshot(
             allAgents.length >= maxTotal ? allAgents : sessionAgents,
           )
         : undefined
 
     // 顺手释放同会话内已经跑完命令回到提示符的旧 Agent 终端接管态，避免整排挂着运行动效。
     for (const candidate of sessionAgents) {
-      if (this.isTerminalIdle(candidate, winBusyShells, { forReuse: false })) {
+      if (this.isTerminalIdle(candidate, winState, { forReuse: false })) {
         this.releaseIdleAgentControl(candidate)
       }
     }
@@ -850,7 +915,7 @@ export class TerminalManager {
         (candidate) =>
           candidate.cwd === project.cwd &&
           candidate.info.namedBy !== 'user' &&
-          this.isTerminalIdle(candidate, winBusyShells, { forReuse: true }),
+          this.isTerminalIdle(candidate, winState, { forReuse: true }),
       )
       .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
     const exactMatch = idleCandidates.find((candidate) =>
@@ -868,7 +933,7 @@ export class TerminalManager {
       const evicted = this.evictIdleAgentTerminals(
         sessionAgents,
         sessionAgents.length - maxSession + 1,
-        winBusyShells,
+        winState,
         call.sessionId,
       )
       if (sessionAgents.length - evicted >= maxSession) {
@@ -885,7 +950,7 @@ export class TerminalManager {
       const evicted = this.evictIdleAgentTerminals(
         liveAllAgents,
         liveAllAgents.length - maxTotal + 1,
-        winBusyShells,
+        winState,
         call.sessionId,
       )
       if (liveAllAgents.length - evicted >= maxTotal) {
@@ -942,6 +1007,17 @@ export class TerminalManager {
     if (this.options.platform !== 'win32') {
       this.refreshInfo(target)
       if (target.info.busy) {
+        return failure(
+          'failed',
+          `Terminal ${terminalId} is still running "${target.info.title}". Stop it first, pass another terminalId, or omit terminalId to open a new terminal.`,
+        )
+      }
+    } else if (this.options.windowsProcesses) {
+      const processes = await this.queryWindowsProcesses()
+      if (
+        processes &&
+        hasRunningChildProcess(target.pty.pid, processes, target.windowsBackground)
+      ) {
         return failure(
           'failed',
           `Terminal ${terminalId} is still running "${target.info.title}". Stop it first, pass another terminalId, or omit terminalId to open a new terminal.`,
@@ -1015,6 +1091,7 @@ export class TerminalManager {
         terminal.info.namedBy = null
       }
     }
+    this.noteWindowsInput(terminal, `${command}\r`)
     terminal.pty!.write(`${command}\r`)
     this.options.sink.info(this.view(terminal))
     return { kind: 'terminal', terminal: agentView(terminal), reused: true }
@@ -1039,7 +1116,7 @@ export class TerminalManager {
   /** 判断终端是否处于空闲（可安全自动复用或超限回收），绝不干扰运行中、等待中或用户接管的终端。 */
   private isTerminalIdle(
     terminal: Terminal,
-    winBusyShells: ReadonlySet<number> | null | undefined,
+    winState: WindowsBusySnapshot | null | undefined,
     options: { forReuse: boolean },
   ): boolean {
     if (terminal.command !== null || terminal.info.waiting !== null || terminal.waiters > 0) {
@@ -1067,8 +1144,14 @@ export class TerminalManager {
       if (terminal.info.busy) return false
       return terminal.commandCompleted || quietLongEnough
     }
-    if (winBusyShells) {
-      if (winBusyShells.has(terminal.pty.pid)) return false
+    if (winState) {
+      if (winState.kind === 'processes') {
+        // Closing the terminal ends what runs behind its prompt too, so only a reuse ignores that.
+        const background = options.forReuse ? terminal.windowsBackground : undefined
+        if (hasRunningChildProcess(terminal.pty.pid, winState.processes, background)) return false
+      } else if (winState.busyShells.has(terminal.pty.pid)) {
+        return false
+      }
       return (
         terminal.commandCompleted ||
         (terminal.commandTypedAt !== null && now - terminal.commandTypedAt >= IDLE_AFTER_MS)
@@ -1083,12 +1166,12 @@ export class TerminalManager {
   private evictIdleAgentTerminals(
     candidates: readonly Terminal[],
     needed: number,
-    winBusyShells: ReadonlySet<number> | null | undefined,
+    winState: WindowsBusySnapshot | null | undefined,
     preferKeepSessionId: string,
   ): number {
     if (needed <= 0) return 0
     const victims = candidates
-      .filter((terminal) => this.isTerminalIdle(terminal, winBusyShells, { forReuse: false }))
+      .filter((terminal) => this.isTerminalIdle(terminal, winState, { forReuse: false }))
       .sort((a, b) => {
         const aOther = sessionOf(a) !== preferKeepSessionId ? 0 : 1
         const bOther = sessionOf(b) !== preferKeepSessionId ? 0 : 1
@@ -1222,13 +1305,15 @@ export class TerminalManager {
           if (tracked) tracked.waiters = Math.max(0, tracked.waiters - 1)
           tracked = terminal
           tracked.waiters += 1
+          this.scheduleWindowsCommands()
         }
         const now = this.now()
         terminal.lastUsedAt = now
         const { info } = terminal
-        // Windows tells no foreground process, so there a command's end shows only as quiet.
-        const knowsBusy = this.options.platform !== 'win32'
-        sawBusy ||= info.busy
+        // Without Windows' process table, a command's end shows there only as quiet.
+        const knowsBusy = this.options.platform !== 'win32' || !!this.options.windowsProcesses
+        const busy = runsCommand(terminal)
+        sawBusy ||= busy
         if (this.controls.state(terminal.info.id).kind === 'you') {
           wasHeld = true
           if (now >= deadline) {
@@ -1248,7 +1333,7 @@ export class TerminalManager {
         }
         if (info.exitCode !== null) reason = 'exited'
         else if (info.waiting === 'password') reason = 'password'
-        else if (knowsBusy && sawBusy && !info.busy) reason = 'ended'
+        else if (knowsBusy && sawBusy && !busy) reason = 'ended'
         else if (
           knowsBusy &&
           !sawBusy &&
@@ -1402,6 +1487,8 @@ export class TerminalManager {
   kill(id: string): void {
     const terminal = this.get(id)
     terminal.closed = true
+    if (terminal.orphanTimer) clearTimeout(terminal.orphanTimer)
+    terminal.orphanTimer = null
     terminal.command = null
     this.stopWindowsBusyWatch(terminal)
     this.stopPty(terminal)
@@ -1543,13 +1630,21 @@ export class TerminalManager {
       )
       return formatUnixBusyTerminals(liveSnapshot, summaries, stillAlive)
     }
-    const busyShells = await this.queryBusyWindowsShells(live)
+    const busyShells = this.options.busyWindowsShells
+      ? await this.queryBusyWindowsShells(live)
+      : null
+    const processes =
+      !this.options.busyWindowsShells && this.options.windowsProcesses
+        ? await this.queryWindowsProcesses()
+        : null
     return live
       .filter((terminal) => {
         if (!terminal.pty || !this.terminals.has(terminal.info.id)) return false
         // If enumeration fails, fall back to known busy state rather than falsely treating an
         // idle shell at its prompt as busy (matching macOS and Linux semantics).
-        return busyShells ? busyShells.has(terminal.pty.pid) : terminal.info.busy
+        if (busyShells) return busyShells.has(terminal.pty.pid)
+        if (processes) return hasRunningChildProcess(terminal.pty.pid, processes)
+        return terminal.info.busy
       })
       .map(({ info }) => ({ id: info.id, projectPath: info.projectPath, title: info.title }))
   }
@@ -1581,6 +1676,28 @@ export class TerminalManager {
     return this.queryBusy(() => probe(shellPids))
   }
 
+  private async queryWindowsProcesses(
+    timeoutMs?: number,
+  ): Promise<readonly WindowsProcess[] | null> {
+    const probe = this.options.windowsProcesses
+    if (!probe) return null
+    return this.queryBusy(() => probe(timeoutMs))
+  }
+
+  private async queryWindowsBusySnapshot(
+    terminals: readonly Terminal[],
+  ): Promise<WindowsBusySnapshot | null> {
+    if (this.options.windowsProcesses) {
+      const processes = await this.queryWindowsProcesses()
+      return processes ? { kind: 'processes', processes } : null
+    }
+    if (this.options.busyWindowsShells) {
+      const busyShells = await this.queryBusyWindowsShells(terminals)
+      return busyShells ? { kind: 'shells', busyShells } : null
+    }
+    return null
+  }
+
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise
     this.disposed = true
@@ -1588,20 +1705,34 @@ export class TerminalManager {
       clearTimeout(this.windowsBusyTimer)
       this.windowsBusyTimer = null
     }
+    if (this.windowsCommandTimer) {
+      clearTimeout(this.windowsCommandTimer)
+      this.windowsCommandTimer = null
+    }
     for (const entries of this.pendingCreates.values()) {
       for (const entry of entries) entry.detached = true
     }
     this.pendingCreates.clear()
     for (const terminal of this.opening) {
       terminal.closed = true
+      if (terminal.orphanTimer) clearTimeout(terminal.orphanTimer)
+      terminal.orphanTimer = null
       terminal.watchWindowsBusy = false
+      terminal.windowsCommand = null
+      terminal.windowsPrompt = null
+      terminal.windowsBackground = new Set()
       terminal.sensitive.reset()
       this.stopPty(terminal)
     }
     this.opening.clear()
     for (const terminal of this.terminals.values()) {
       terminal.closed = true
+      if (terminal.orphanTimer) clearTimeout(terminal.orphanTimer)
+      terminal.orphanTimer = null
       terminal.watchWindowsBusy = false
+      terminal.windowsCommand = null
+      terminal.windowsPrompt = null
+      terminal.windowsBackground = new Set()
       terminal.sensitive.reset()
       this.stopPty(terminal)
     }
@@ -1617,8 +1748,20 @@ export class TerminalManager {
 
   private removePortFromTerminal(terminal: Terminal, port: string): void {
     if (!terminal.ports.delete(port)) return
+    this.watchOrphan(terminal)
     terminal.devices.removePort(port)
     this.applyFlow(terminal, terminal.flow.removePort(port))
+  }
+
+  /** Counts down to ending a home folder sign-in while no port shows it. */
+  private watchOrphan(terminal: Terminal): void {
+    if (terminal.orphanTimer) clearTimeout(terminal.orphanTimer)
+    terminal.orphanTimer = null
+    if (!terminal.info.signIn || terminal.closed || terminal.ports.size > 0) return
+    terminal.orphanTimer = setTimeout(() => {
+      if (this.terminals.get(terminal.info.id) === terminal) this.kill(terminal.info.id)
+    }, SIGN_IN_ORPHAN_MS)
+    terminal.orphanTimer.unref?.()
   }
 
   private isDevice(port: string): boolean {
@@ -1819,6 +1962,10 @@ export class TerminalManager {
       terminal.tail = (terminal.tail + data).slice(-TAIL_CHARS)
     }
     terminal.lastOutputAt = this.now()
+    if (terminal.windowsCommand) {
+      terminal.windowsCommand.output(data)
+      this.scheduleWindowsCommands()
+    }
     terminal.quietSeq++
     if (terminal.scanner.alternateScreen) {
       this.clearPasswordWaiting(terminal, true)
@@ -1997,21 +2144,37 @@ export class TerminalManager {
         return false
       }
     }
+    const writeWithWindowsWatch = (data: string, watch: boolean): boolean => {
+      const prevWatch = terminal.windowsCommand
+      const prevPrompt = terminal.windowsPrompt
+      if (watch) this.noteWindowsInput(terminal, data)
+      if (write(data)) return true
+      if (watch) {
+        terminal.windowsCommand = prevWatch
+        terminal.windowsPrompt = prevPrompt
+      }
+      return false
+    }
     if (terminal.autoRun && command.text.includes('\n')) {
       const ok = terminal.scanner.bracketedPaste
       if (ok) {
         const text = command.text.replace(/\r?\n/g, '\r')
-        if (!write(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}\r`)) return
+        const typedText = `${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}\r`
+        if (!writeWithWindowsWatch(typedText, true)) return
       }
       typed?.(ok)
       return
     }
     if (terminal.autoRun || isAuthRun) {
-      if (!write(`${command.text}\r`)) return
+      const followsLogin =
+        isAuthRun &&
+        this.options.platform === 'win32' &&
+        Boolean(this.options.busyWindowsShells || this.options.windowsProcesses)
+      if (!writeWithWindowsWatch(`${command.text}\r`, !followsLogin)) return
       terminal.commandTypedAt = this.now()
       terminal.commandCompleted = false
       typed?.(true)
-      if (isAuthRun && this.options.platform === 'win32' && this.options.busyWindowsShells) {
+      if (followsLogin) {
         terminal.watchWindowsBusy = true
         terminal.windowsBusyStartedAt = this.now()
         this.scheduleWindowsBusyPoll(true)
@@ -2019,7 +2182,7 @@ export class TerminalManager {
       return
     }
     if (!command.text.includes('\n')) {
-      write(command.text)
+      writeWithWindowsWatch(command.text, true)
       return
     }
     // Without bracketed paste each newline would run a line; the user must press Enter.
@@ -2028,7 +2191,7 @@ export class TerminalManager {
       return
     }
     const text = command.text.replace(/\r?\n/g, '\r')
-    write(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}`)
+    writeWithWindowsWatch(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}`, true)
   }
 
   private exited(terminal: Terminal, exitCode: number, signal: number | undefined): void {
@@ -2057,6 +2220,9 @@ export class TerminalManager {
   /** 停止追踪指定终端的 Windows 子进程状态，并在已无追踪目标时释放轮询定时器。 */
   private stopWindowsBusyWatch(terminal: Terminal): void {
     terminal.watchWindowsBusy = false
+    terminal.windowsCommand = null
+    terminal.windowsPrompt = null
+    terminal.windowsBackground = new Set()
     if (!this.windowsBusyTimer) return
     for (const candidate of this.terminals.values()) {
       if (candidate.watchWindowsBusy) return
@@ -2067,7 +2233,13 @@ export class TerminalManager {
 
   /** 按需调度 Windows 登录终端子进程快照轮询（仅在存在被追踪的登录终端时触发）。 */
   private scheduleWindowsBusyPoll(immediate: boolean): void {
-    if (this.windowsBusyTimer || this.windowsBusyInFlight || !this.options.busyWindowsShells) return
+    if (
+      this.windowsBusyTimer ||
+      this.windowsBusyInFlight ||
+      (!this.options.busyWindowsShells && !this.options.windowsProcesses)
+    ) {
+      return
+    }
     let hasWatched = false
     for (const terminal of this.terminals.values()) {
       if (terminal.watchWindowsBusy && terminal.pty && terminal.info.exitCode === null) {
@@ -2086,14 +2258,25 @@ export class TerminalManager {
 
   /** 合并检测所有被追踪的 Windows 登录终端，将前台子进程起停同步到 `info.busy`。 */
   private async pollWindowsBusy(): Promise<void> {
-    if (this.windowsBusyInFlight || !this.options.busyWindowsShells) return
+    if (
+      this.windowsBusyInFlight ||
+      (!this.options.busyWindowsShells && !this.options.windowsProcesses)
+    ) {
+      return
+    }
     const watched = [...this.terminals.values()].filter(
       (terminal) => terminal.watchWindowsBusy && terminal.pty && terminal.info.exitCode === null,
     )
     if (watched.length === 0) return
     this.windowsBusyInFlight = true
     try {
-      const busyShells = await this.queryBusyWindowsShells(watched)
+      const busyShells = this.options.busyWindowsShells
+        ? await this.queryBusyWindowsShells(watched)
+        : null
+      const processes =
+        !this.options.busyWindowsShells && this.options.windowsProcesses
+          ? await this.queryWindowsProcesses()
+          : null
       const now = this.now()
       const startTimeoutMs = this.options.windowsBusyStartTimeoutMs ?? WINDOWS_BUSY_START_TIMEOUT_MS
       for (const terminal of watched) {
@@ -2105,13 +2288,15 @@ export class TerminalManager {
         ) {
           continue
         }
-        if (!busyShells) {
+        if (!busyShells && !processes) {
           if (!terminal.info.busy && now - terminal.windowsBusyStartedAt >= startTimeoutMs) {
             terminal.watchWindowsBusy = false
           }
           continue
         }
-        const running = busyShells.has(terminal.pty.pid)
+        const running = busyShells
+          ? busyShells.has(terminal.pty.pid)
+          : hasRunningChildProcess(terminal.pty.pid, processes!)
         if (running) {
           if (!terminal.info.busy) {
             terminal.info.busy = true
@@ -2129,6 +2314,100 @@ export class TerminalManager {
       this.windowsBusyInFlight = false
       this.scheduleWindowsBusyPoll(false)
     }
+  }
+
+  /** Before `data` is typed: an Enter at the prompt of a Windows shell starts a command. */
+  private noteWindowsInput(terminal: Terminal, data: string): void {
+    if (this.options.platform !== 'win32' || !this.options.windowsProcesses) return
+    if (!terminal.pty || terminal.watchWindowsBusy || !hasUserKeystroke(data)) return
+    this.flush(terminal)
+    const { windowsCommand } = terminal
+    // Typed into the program that runs, not at the prompt.
+    if (windowsCommand && !windowsCommand.atPrompt(terminal.tail)) return
+    terminal.windowsPrompt ??= cursorLine(terminal.tail)
+    if (!data.replace(PASTED, '').includes('\r')) return
+    terminal.windowsCommand = new WindowsCommandWatch(
+      terminal.shell.name,
+      this.now(),
+      terminal.windowsPrompt,
+      terminal.windowsBackground,
+    )
+    terminal.windowsPrompt = null
+    this.scheduleWindowsCommands()
+  }
+
+  private windowsCommandDueAt(terminal: Terminal): number {
+    if (!terminal.windowsCommand || !terminal.pty) return Infinity
+    const { tail, lastOutputAt, waiters } = terminal
+    const due = terminal.windowsCommand.dueAt({ tail, lastOutputAt, waited: waiters > 0 })
+    return Math.max(due, this.windowsCommandCheckedAt + MIN_CHECK_GAP_MS)
+  }
+
+  /** Sets the one timer for the next check of the commands in Windows shells. */
+  private scheduleWindowsCommands(): void {
+    if (this.windowsCommandInFlight || this.disposed) return
+    if (this.windowsCommandTimer) clearTimeout(this.windowsCommandTimer)
+    this.windowsCommandTimer = null
+    let due = Infinity
+    for (const terminal of this.terminals.values()) {
+      due = Math.min(due, this.windowsCommandDueAt(terminal))
+    }
+    if (due === Infinity) return
+    this.windowsCommandTimer = setTimeout(
+      () => {
+        this.windowsCommandTimer = null
+        void this.checkWindowsCommands()
+      },
+      Math.max(0, due - this.now()),
+    )
+  }
+
+  /** Reads the process table once for every command that is due, and settles their state. */
+  private async checkWindowsCommands(): Promise<void> {
+    const at = this.now()
+    const due = [...this.terminals.values()]
+      .filter((terminal) => this.windowsCommandDueAt(terminal) <= at)
+      .map((terminal) => ({ terminal, command: terminal.windowsCommand! }))
+    if (due.length === 0) return this.scheduleWindowsCommands()
+    this.windowsCommandInFlight = true
+    this.windowsCommandCheckedAt = at
+    try {
+      const processes = due.some(({ terminal }) => hasNativeChildren(terminal.shell.name))
+        ? await this.queryWindowsProcesses(WINDOWS_COMMAND_LIST_TIMEOUT_MS)
+        : null
+      for (const { terminal, command } of due) {
+        if (terminal.windowsCommand !== command || !terminal.pty) continue
+        this.flush(terminal)
+        const verdict = command.check(at, terminal.tail, terminal.pty.pid, processes)
+        if (verdict === 'idle') {
+          this.windowsCommandEnded(terminal, command)
+          continue
+        }
+        // Without a reading to go by, a command that has not come back to a prompt still runs; one
+        // reading without a process only waits for the next.
+        const runs =
+          verdict === 'running' ||
+          (!command.atPrompt(terminal.tail) &&
+            (!processes || !hasNativeChildren(terminal.shell.name)))
+        if (runs && !terminal.info.busy) {
+          terminal.info.busy = true
+          this.options.sink.info(this.view(terminal))
+        }
+      }
+    } finally {
+      this.windowsCommandInFlight = false
+      this.scheduleWindowsCommands()
+    }
+  }
+
+  private windowsCommandEnded(terminal: Terminal, command: WindowsCommandWatch): void {
+    const wasBusy = terminal.info.busy
+    terminal.windowsCommand = null
+    terminal.windowsBackground = command.background
+    terminal.info.busy = false
+    terminal.commandCompleted = true
+    if (this.releaseIdleAgentControl(terminal)) return
+    if (wasBusy) this.options.sink.info(this.view(terminal))
   }
 
   private clearTimers(terminal: Terminal): void {
@@ -2231,16 +2510,20 @@ export class TerminalManager {
   }
 }
 
+/** Whether a command runs in it, or may: one whose end is not confirmed counts as running. */
+function runsCommand(terminal: Terminal): boolean {
+  return terminal.info.busy || terminal.windowsCommand !== null || terminal.watchWindowsBusy
+}
+
 function agentView(terminal: Terminal): AgentTerminal {
-  const { id, shell, title, name, namedBy, busy, exitCode, waiting, owner, agentAllowed } =
-    terminal.info
+  const { id, shell, title, name, namedBy, exitCode, waiting, owner, agentAllowed } = terminal.info
   return {
     id,
     shell,
     title,
     name,
     namedBy,
-    busy,
+    busy: runsCommand(terminal),
     exitCode,
     password: waiting === 'password',
     opener: owner === null ? 'user' : owner.fromReply ? 'reply' : 'agent',

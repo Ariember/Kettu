@@ -65,7 +65,8 @@ try {
   for (const [text, code] of [
     ['@import "https://example.invalid";', 'css-import'],
     ['body { background: url("https://example.invalid"); }', 'css-url'],
-    ['a:before { content: "forbidden"; }', 'css-content'],
+    ['a:before { content: url("https://example.invalid"); }', 'css-url'],
+    ['a { --x: attr(data-secret); }', 'css-syntax'],
     ['body { background: url("assets/missing.png"); }', 'missing-asset'],
     ['</style><script>', 'css-syntax'],
     ['a'.repeat(512 * 1024 + 1), 'file-too-large'],

@@ -14,7 +14,6 @@ use gpui_component::tooltip::Tooltip;
 impl Workbench {
     fn rollup(&self, id: Section) -> String {
         let t = self.theme;
-        let group = &self.board.groups[id.index()];
         let shown = self.board.section_shown_len(id);
         let history = self.board.section_history_len(id);
         let count = shown + history;
@@ -31,23 +30,43 @@ impl Workbench {
                     t.tr(if n == 1 { "artifact" } else { "artifacts" }, "个产物")
                 )
             }
-            Section::Status => format!(
-                "{count} {}",
-                t.tr(
-                    if count == 1 {
-                        "reference"
-                    } else {
-                        "references"
-                    },
-                    "条引用"
-                )
-            ),
+            Section::Status => {
+                let plugin_count = self.board.plugin_status.len();
+                let ref_count = count.saturating_sub(plugin_count);
+                if plugin_count == 0 {
+                    format!(
+                        "{count} {}",
+                        t.tr(
+                            if count == 1 {
+                                "reference"
+                            } else {
+                                "references"
+                            },
+                            "条引用"
+                        )
+                    )
+                } else if ref_count == 0 {
+                    format!(
+                        "{plugin_count} {}",
+                        t.tr(
+                            if plugin_count == 1 {
+                                "status item"
+                            } else {
+                                "status items"
+                            },
+                            "条状态"
+                        )
+                    )
+                } else {
+                    format!("{count} {}", t.tr("items", "条状态"))
+                }
+            }
             _ if self.board.section_history_only(id) => {
                 format!("{count} {}", t.tr("ended", "条历史"))
             }
             _ => {
                 let mut parts = Vec::new();
-                let waiting = group.waiting;
+                let waiting = self.board.section_waiting_len(id);
                 let running = shown.saturating_sub(waiting);
                 if waiting > 0 {
                     parts.push(format!("{waiting} {}", t.tr("waiting", "待答")));
@@ -64,11 +83,15 @@ impl Workbench {
         let t = self.theme;
         let group = &self.board.groups[id.index()];
         let shown_len = self.board.section_shown_len(id);
+        let waiting_len = self.board.section_waiting_len(id);
         let failed = self.board.section_failed(id);
         let open = self.board.open(id);
         let first = self.board.visible.first() == Some(&id) && self.board.plan.is_none();
         let multi = self.board.visible.len() > 1;
-        let dot = if group.waiting > 0 || (id == Section::Git && self.board.project.behind > 0) {
+        let dot = if waiting_len > 0
+            || (id == Section::Git && self.board.project.behind > 0)
+            || (id == Section::Status && self.board.plugin_status_attention && !failed)
+        {
             Some(t.c("attention-dot"))
         } else if (matches!(id, Section::Agents | Section::Terminals) && shown_len > 0)
             || (id == Section::Git
@@ -151,7 +174,7 @@ impl Workbench {
                         .child(
                             hint(self.rollup(id), t)
                                 .truncate()
-                                .when(group.waiting > 0, |d| d.text_color(t.c("attention"))),
+                                .when(waiting_len > 0, |d| d.text_color(t.c("attention"))),
                         ),
                 )
             });
@@ -183,6 +206,29 @@ impl Workbench {
             );
         }
         top = top.child(title);
+        if id == Section::Status {
+            let active = self.active;
+            let urls = self.board.github_reference_urls();
+            if self.live.is_some()
+                && !urls.is_empty()
+                && self
+                    .sessions
+                    .get(active)
+                    .is_some_and(|s| s.live.current() && !s.is_draft())
+            {
+                top = top.child(
+                    icon_button(
+                        "board-github-refresh",
+                        "RefreshIcon",
+                        t.tr("Refresh GitHub status", "刷新 GitHub 状态"),
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.refresh_board_github(active, urls.clone(), true, cx);
+                    })),
+                );
+            }
+        }
         if id == Section::Terminals {
             let active = self.active;
             if self.live.is_some()
@@ -262,6 +308,9 @@ impl Workbench {
         let open = self.board.drawer_open(id);
         let label = match id {
             Section::Artifacts => t.tr("More artifacts", "展开其余产物"),
+            Section::Status if !self.board.plugin_status_history.is_empty() => {
+                t.tr("More", "展开其余")
+            }
             Section::Status => t.tr("More references", "展开其余引用"),
             _ => t.tr("Ended", "已结束"),
         };

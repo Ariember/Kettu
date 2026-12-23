@@ -272,6 +272,7 @@ export async function verifyLiveMarketCalls({
   try {
     await mkdir(profile)
     let cloud = false
+    let catalog = false
     let tokenSeq = 0
     let currentAccess = `${CANARY_TOKEN}-1`
     let expireNextToken = false
@@ -350,6 +351,7 @@ export async function verifyLiveMarketCalls({
       profile,
       locale: () => 'en',
       cloud: () => cloud,
+      marketplaceCatalog: () => cloud || catalog,
       emit() {},
       port: {
         async request() {
@@ -401,6 +403,24 @@ export async function verifyLiveMarketCalls({
     assert.equal((await mock.waitCall(102)).error.code, 'signed_out')
     assert.equal(requests.length, 0)
     assert.deepEqual(await readdir(profile), [])
+
+    // Local mode may opt into the public catalog without an account or an account store.
+    catalog = true
+    marketCalls.handle(mock.host, {
+      type: 'host:market-call',
+      callId: 201,
+      call: { kind: 'directory' },
+    })
+    marketCalls.handle(mock.host, { type: 'host:market-call', callId: 202, call: { kind: 'mine' } })
+    assert.deepEqual(await mock.waitCall(201), { result: { items: [], next: null } })
+    assert.equal((await mock.waitCall(202)).error.code, 'signed_out')
+    assert.deepEqual(
+      requests.map(({ pathname, auth }) => [pathname, auth]),
+      [['/api/v1/marketplace/directory', null]],
+    )
+    assert.deepEqual(await readdir(profile), [])
+    catalog = false
+    requests.length = 0
 
     // 4c. Cloud ON + signed out: public directory works anonymously, private mine returns signed_out.
     cloud = true

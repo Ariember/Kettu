@@ -42,6 +42,13 @@ export interface PermissionRequest {
   options: PendingPermission['options']
   /** An ask's questions, answered together; `options` then serves a client that lacks them. */
   questions?: PendingQuestion[]
+  /** The card shows all of `questions` at once, instead of one at a time. */
+  questionsTogether?: true
+  /**
+   * The user's own rules want this request asked, so no saved allow answers it and the card
+   * offers none.
+   */
+  mustAsk?: true
   /** A plan to approve, as Markdown; the host numbers it among the session's plans. */
   plan?: string
   /** An MCP server's request: a form, answered with its values, or a page to open. */
@@ -56,9 +63,10 @@ export interface PermissionRequest {
   autoReview?: ToolAutoReview
   /**
    * Authoritative MCP origin when this permission request is for a concrete MCP tool call
-   * (used for Bot-level persistent MCP tool authorization across harnesses).
+   * (used for Bot-level persistent MCP tool authorization across harnesses). Null when the call
+   * has no single configured server: no lasting grant is offered or applied.
    */
-  mcpTool?: { server: string; tool: string; rawInput?: unknown }
+  mcpTool?: { server: string; tool: string; rawInput?: unknown } | null
   /**
    * The agent does not wait for the answer, so its turn goes on or ends and the card stays until
    * the user answers it or the session closes.
@@ -66,14 +74,31 @@ export interface PermissionRequest {
   nonBlocking?: true
   /** True when the adapter already passed this request through `checkPermissionPlugin`. */
   pluginChecked?: true
+  /** A plugin wants the user asked before the tool runs, so no permission mode answers it. */
+  askedByPlugin?: true
 }
+
+/**
+ * What became of a tool shown to plugins before it ran: the user approved it when one had them
+ * asked, or it does not run and the agent reads `stop` instead.
+ */
+export type ToolStop = { stop: string } | { approved: true }
 
 /** `note` is set only for an option that takes one, and only when the user wrote something. */
 export type PermissionAnswer =
   | { optionId: string; note?: string }
   | { answers: QuestionAnswer[] }
   | { values: FormValues }
+  | { unsupported: string }
   | 'cancelled'
+
+/** Error thrown by question-card bridges when interactive prompts are unavailable in the current turn. */
+export class UnsupportedQuestionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'UnsupportedQuestionError'
+  }
+}
 
 /** An answer that picks an option, which is all a request without questions or a form gets. */
 export type OptionAnswer = { optionId: string; note?: string } | 'cancelled'
@@ -100,13 +125,20 @@ export interface SessionTarget {
   /** 当前会话是否存在订阅 `session.permissionRequested` 预检钩子的插件（用于 0 开销跳过未装插件会话）。 */
   hasPermissionPlugins?(): boolean
   /**
-   * 在自动放行前执行已安装插件的权限预检钩子（PLUG-7）：插件可拒绝但不能批准。
+   * 在自动放行前执行已安装插件的权限预检钩子（PLUG-7）：此处只返回拒绝；批准仅在请求将展示给用户时生效。
    * 未被插件拒绝时返回 null，被拒绝时记录插件拒绝条目并返回拒绝答复。
    */
   checkPermissionPlugin?(
     request: PermissionRequest,
     signal: AbortSignal,
   ): Promise<PermissionAnswer | null>
+  /** Whether a plugin looks at every tool before it runs, so nothing is worked out when none does. */
+  hasToolPlugins?(): boolean
+  /**
+   * Shows a tool about to run to those plugins, whether or not it needs a permission; null lets it
+   * go on as it would. Only the agents in `TOOL_STOP_AGENTS` can wait for it.
+   */
+  beforeTool?(request: PermissionRequest, signal: AbortSignal): Promise<ToolStop | null>
   /**
    * Sends `text` as the user's own message, such as the note that sends a plan back: at once when
    * the session can start a turn, else behind its queue. With `approval`, the message is the
@@ -173,6 +205,12 @@ export interface ConnectionHooks {
   limitsObserved?(limits: PlanLimit[], now: number): void
   /** Observed an administrator-managed quota summary with no numeric buckets (e.g. Workspace Team `/usage`). */
   limitsAdminManaged?(now: number): void
+  /**
+   * Called when a shared agent process is confirmed unresponsive (for example, a liveness probe
+   * timed out while a control-plane RPC stayed wedged) and should be terminated and replaced.
+   * Returns whether that was done; a report nothing acted on is made again.
+   */
+  unresponsive?(reason: string): boolean
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -401,6 +439,8 @@ export interface SideAnswerEvents {
 }
 
 export interface SideAnswer {
+  /** The hidden session that answered, when it had one of its own. */
+  sessionId?: string
   text: string
   /** True when the agent gave a note in place of an answer. */
   synthetic: boolean
@@ -699,6 +739,8 @@ export interface SessionOptions {
   botContext?: string
   /** Extra authorized directories outside `cwd` granted to this session. */
   additionalDirectories?: readonly string[]
+  /** Remote session ID carried by a Tier B imported session (for example ZCode `zcodeSid`). */
+  importedRemoteSessionId?: string
   /**
    * Kettu's guide and memory worded for an agent with `systemPromptAppend`, which adds them to the
    * system prompt of a session it starts; the agent keeps them with the session, so only
@@ -717,6 +759,11 @@ export interface SessionOptions {
    * configuration instead of overriding it with a hardcoded default.
    */
   initialMode?: string
+  /**
+   * Explicit initial model override when creating a fresh thread (for example when renewing a
+   * Codex thread onto a newly selected model so `thread/start` opens directly on that model).
+   */
+  initialModel?: string
   /** Ask the agent for a guess at the user's next message after each turn, where it offers one. */
   suggestions?: boolean
   /** Antigravity next-message suggestion route chosen for this attach, persisted on `session/new`. */
@@ -915,7 +962,8 @@ export interface AgentConnection {
     options?: SessionOptions,
     point?: ForkPoint,
   ): Promise<OpenedSession>
-  closeSession(sessionId: string): Promise<void>
+  /** `waitExit`: settles only once a process of the session's own has exited, or rejects. */
+  closeSession(sessionId: string, options?: { waitExit?: boolean }): Promise<void>
   deleteSession(sessionId: string): Promise<void>
   /** Marks a session archived upstream when `capabilities.archiveSession` is true. */
   archiveSession?(sessionId: string): Promise<void>
@@ -1140,4 +1188,9 @@ export interface AgentConnection {
    * used to reconcile a turn whose thread ended with `agent_stopped` before its reply reached Kettu.
    */
   readLatestTurnReplies?(sessionId: string): Promise<LatestTurnReply[] | null>
+  /**
+   * Actively probes whether a shared agent process still answers lightweight local control-plane
+   * requests. Returns `true` when alive (or already closed) and `false` when the probe timed out.
+   */
+  probeLiveness?(timeoutMs?: number): Promise<boolean>
 }

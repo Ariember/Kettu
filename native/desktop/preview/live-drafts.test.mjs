@@ -606,6 +606,184 @@ export async function verifyLiveDrafts({
       )
       assert.equal(await fileExists(lazyStore), false)
       await racyService.close()
+
+      // 11. Restart recovery for quote chips and quoted manual stash.
+      await rm(lazyStore, { recursive: true, force: true })
+      const richCtx = { ...ctx, profile: lazyProfile }
+      const richSettings = { snapshot: () => ({ general: { restoreLastSession: true } }) }
+      const rich1 = new DraftsService(richCtx, richSettings)
+      const sampleQuotes = [
+        {
+          id: 'q1',
+          text: '/usr/local/bin/kettu --check\n第二行 🦊',
+          start: 0,
+          end: 34,
+          turnNumber: 2,
+        },
+      ]
+      const sampleQuotedStash = [
+        {
+          text: '',
+          quotes: [{ id: 'q9', text: 'stashed quote only', turnNumber: 4 }],
+        },
+      ]
+      assert.deepEqual(
+        await rich1.handle(0, 1, {
+          action: 'save',
+          draft: '',
+          stash: ['Plain stash'],
+          quotes: sampleQuotes,
+          quotedStash: sampleQuotedStash,
+        }),
+        { action: 'save', saved: true },
+      )
+      await rich1.close()
+
+      // Restarted service restores quote-only draft and quoted stash.
+      const rich2 = new DraftsService(richCtx, richSettings)
+      assert.deepEqual(await rich2.handle(0, 2, { action: 'load' }), {
+        action: 'load',
+        enabled: true,
+        draft: null,
+        stash: ['Plain stash'],
+        quotes: sampleQuotes,
+        quotedStash: sampleQuotedStash,
+      })
+
+      // clearDraft clears active draft + quotes while preserving stash & quotedStash.
+      assert.deepEqual(await rich2.handle(0, 3, { action: 'clearDraft' }), {
+        action: 'clearDraft',
+        cleared: true,
+      })
+      assert.deepEqual(await rich2.handle(0, 4, { action: 'clearDraft' }), {
+        action: 'clearDraft',
+        cleared: false,
+      })
+      assert.deepEqual(await rich2.handle(0, 5, { action: 'load' }), {
+        action: 'load',
+        enabled: true,
+        draft: null,
+        stash: ['Plain stash'],
+        quotedStash: sampleQuotedStash,
+      })
+
+      // Sensitive secret in quotes/quotedStash is blocked and never resurrects earlier safe quotes.
+      await rich2.handle(0, 6, {
+        action: 'save',
+        draft: 'Keep safe',
+        stash: [],
+        quotes: sampleQuotes,
+      })
+      assert.deepEqual(
+        await rich2.handle(0, 7, {
+          action: 'save',
+          draft: '',
+          stash: [],
+          quotes: [{ id: 'q2', text: `Leaked ${SECRET_SK}` }],
+          quotedStash: [{ text: 'stash', quotes: [{ id: 'q3', text: SECRET_SK }] }],
+        }),
+        { action: 'save', saved: false, skipped: 'sensitive' },
+      )
+      assert.equal(
+        await fileExists(lazyStore),
+        false,
+        'empty store after skipping sensitive quotes',
+      )
+      assert.deepEqual(await rich2.handle(0, 8, { action: 'load' }), {
+        action: 'load',
+        enabled: true,
+        draft: null,
+        stash: [],
+      })
+
+      // Oversize quote (>32 KiB) is skipped with too_large; bad IDs / extra keys fail cleanly.
+      assert.deepEqual(
+        await rich2.handle(0, 9, {
+          action: 'save',
+          draft: 'ok',
+          stash: [],
+          quotes: [{ id: 'q_big', text: 'z'.repeat(MAX_ITEM_BYTES + 1) }],
+        }),
+        { action: 'save', saved: false, skipped: 'too_large' },
+      )
+      await assert.rejects(
+        () =>
+          rich2.handle(0, 10, {
+            action: 'save',
+            draft: '',
+            stash: [],
+            quotes: [{ id: 'bad id!', text: 'ok' }],
+          }),
+        { code: 'invalid_request' },
+      )
+      await assert.rejects(
+        () =>
+          rich2.handle(0, 11, {
+            action: 'save',
+            draft: '',
+            stash: [],
+            quotes: [{ id: 'q1', text: 'ok', extra: 1 }],
+          }),
+        { code: 'unexpected_field' },
+      )
+
+      // Host-held attachments persist alongside drafts, reload cleanly, and clear on clearDraft.
+      const attThumb = 'data:image/png;base64,iVBORw0KGgo='
+      assert.deepEqual(
+        await rich2.handle(0, 12, {
+          action: 'save',
+          draft: '',
+          stash: [],
+          attachments: [
+            {
+              id: 'att-draft-1',
+              type: 'image',
+              name: 'screenshot.png',
+              mimeType: 'image/png',
+              size: 4096,
+              thumb: attThumb,
+            },
+          ],
+        }),
+        { action: 'save', saved: true },
+      )
+      assert.deepEqual(await rich2.handle(0, 13, { action: 'load' }), {
+        action: 'load',
+        enabled: true,
+        draft: null,
+        stash: [],
+        attachments: [
+          {
+            id: 'att-draft-1',
+            type: 'image',
+            name: 'screenshot.png',
+            mimeType: 'image/png',
+            size: 4096,
+            thumb: attThumb,
+          },
+        ],
+      })
+      assert.deepEqual(await rich2.handle(0, 14, { action: 'clearDraft' }), {
+        action: 'clearDraft',
+        cleared: true,
+      })
+      assert.deepEqual(await rich2.handle(0, 15, { action: 'load' }), {
+        action: 'load',
+        enabled: true,
+        draft: null,
+        stash: [],
+      })
+      await assert.rejects(
+        () =>
+          rich2.handle(0, 16, {
+            action: 'save',
+            draft: '',
+            stash: [],
+            attachments: [{ id: '../bad', type: 'file', name: 'x.txt' }],
+          }),
+        { code: 'invalid_request' },
+      )
+      await rich2.close()
     } finally {
       await rm(lazyProfile, { recursive: true, force: true, maxRetries: 3 })
     }

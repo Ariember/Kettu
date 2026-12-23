@@ -50,6 +50,10 @@ export const PROJECT_TRUST_VARIABLE = 'KETTU_PROJECT_TRUST'
 export const SKILL_ROOTS_FILE_VARIABLE = 'KETTU_SKILL_ROOTS_FILE'
 /** Internal confirm dialog title reserved for Kettu's tool permission gate. */
 export const PERMISSION_TITLE = '__kettu_permission__'
+/** Set for a session whose every tool call goes past Kettu's plugins before it runs. */
+export const TOOL_CHECK_VARIABLE = 'KETTU_TOOL_CHECK'
+/** Internal input dialog title a tool about to run is shown under; a value is why it must not. */
+export const TOOL_CHECK_TITLE = '__kettu_tool_check__'
 /** Internal confirm dialog title used in `before_agent_start` to check whether Plan mode is active. */
 export const PLAN_CHECK_TITLE = '__kettu_plan_mode__'
 /** Internal input dialog title used by `exit_plan_mode` to present Kettu's Plan approval card. */
@@ -357,6 +361,7 @@ export default function kettu(pi) {
     permissionGate: env.${PERMISSION_GATE_VARIABLE} === '1',
     permissionModes: env.${PERMISSION_MODES_VARIABLE} === '1',
     permissionEnforced: env.${PERMISSION_ENFORCED_VARIABLE} === '1',
+    toolCheck: env.${TOOL_CHECK_VARIABLE} === '1',
     permissionNonce: typeof env.${PERMISSION_NONCE_VARIABLE} === 'string' ? env.${PERMISSION_NONCE_VARIABLE} : '',
     autoAllow: new Set(
       parse(env.${PERMISSION_AUTO_ALLOW_VARIABLE}).filter((name) => typeof name === 'string'),
@@ -376,6 +381,7 @@ export default function kettu(pi) {
   delete env.${PERMISSION_GATE_VARIABLE}
   delete env.${PERMISSION_MODES_VARIABLE}
   delete env.${PERMISSION_ENFORCED_VARIABLE}
+  delete env.${TOOL_CHECK_VARIABLE}
   delete env.${PERMISSION_NONCE_VARIABLE}
   delete env.${PERMISSION_AUTO_ALLOW_VARIABLE}
   delete env.${PROJECT_TRUST_VARIABLE}
@@ -558,6 +564,38 @@ export default function kettu(pi) {
       return { systemPrompt: base ? base + '\\n\\n' + guidance : guidance }
     })
   }
+  if (held.toolCheck && typeof pi.on === 'function') {
+    pi.on('tool_call', async (event, ctx) => {
+      const toolName = typeof event?.toolName === 'string' ? event.toolName : ''
+      if (
+        toolName === '' ||
+        toolName === ${JSON.stringify(EXIT_PLAN_TOOL)} ||
+        !held.permissionNonce ||
+        !ctx?.hasUI ||
+        typeof ctx?.ui?.input !== 'function'
+      ) {
+        return undefined
+      }
+      try {
+        const reason = await ctx.ui.input(
+          ${JSON.stringify(TOOL_CHECK_TITLE)},
+          JSON.stringify({
+            nonce: held.permissionNonce,
+            toolCallId: typeof event?.toolCallId === 'string' ? event.toolCallId : '',
+            toolName,
+            input: event?.input ?? {},
+            parentToolCallId:
+              typeof event?.parentToolCallId === 'string' && event.parentToolCallId !== ''
+                ? event.parentToolCallId
+                : null,
+          }),
+        )
+        return typeof reason === 'string' && reason !== '' ? { block: true, reason } : undefined
+      } catch {
+        return undefined
+      }
+    })
+  }
   if (held.permissionGate && typeof pi.on === 'function') {
     pi.on('tool_call', async (event, ctx) => {
       const toolName = typeof event?.toolName === 'string' ? event.toolName : ''
@@ -643,7 +681,9 @@ export default function kettu(pi) {
       if (held.scope && !held.scopeSent) {
         held.scopeSent = true
         const scoped = Array.isArray(ctx.scopedModels) ? ctx.scopedModels : []
-        const models = scoped.map((entry) => entry.model.provider + '/' + entry.model.id)
+        const models = scoped
+          .filter((entry) => entry?.model?.provider && entry?.model?.id)
+          .map((entry) => entry.model.provider + '/' + entry.model.id)
         try {
           ctx.ui.setStatus(${JSON.stringify(SCOPE_STATUS)}, JSON.stringify({ models }))
         } catch (error) {

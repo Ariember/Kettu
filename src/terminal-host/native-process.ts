@@ -15,6 +15,12 @@ export function isValidUnixPid(pid: number): boolean {
   return Number.isSafeInteger(pid) && pid > 0 && pid <= MAX_UNIX_PID
 }
 
+export interface NativeWindowsProcess {
+  pid: number
+  parentPid: number
+  name: string
+}
+
 export interface NativeUnixBusyTerminalInput {
   shellPid: number
   busy: boolean
@@ -152,6 +158,7 @@ export interface NativeProcessTreeKernel {
 
 export interface NativeTerminalProcessKernel extends NativeProcessTreeKernel {
   findBusyWindowsShells(shellPids: number[]): Promise<number[]>
+  listWindowsProcesses(): Promise<NativeWindowsProcess[]>
   collectUnixBusyTerminals(
     terminals: NativeUnixBusyTerminalInput[],
     excludePids?: number[],

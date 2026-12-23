@@ -15,11 +15,12 @@ import {
   type BrowserCallRequest,
   type BrowserDeviceCall,
   type BrowserForward,
+  type BrowserToolName,
   type BrowserUploadApprovalRequest,
   type BrowserUploadFileInfo,
 } from '@shared/browser'
 import type { PortDevice } from '@shared/remote/device'
-import type { TurnSender } from './sessions'
+import type { TurnSender } from './sessions/live'
 
 const ERROR_CODES = new Set([
   'user_has_control',
@@ -216,8 +217,10 @@ export function browserTarget(
 /**
  * Whether a browser call answer proves the target holds live browser state or a pending approval
  * for the session, so subsequent cross-device messages must not overwrite its browser route.
+ * Read-only target inspection (`browser_targets`) creates no browser state and never binds a route.
  */
-export function shouldBindBrowserRoute(answer: BrowserCallAnswer): boolean {
+export function shouldBindBrowserRoute(answer: BrowserCallAnswer, tool?: BrowserToolName): boolean {
+  if (tool === 'browser_targets') return false
   if ('result' in answer) return true
   return answer.error.code === 'needs_allow' || answer.error.code === 'user_has_control'
 }

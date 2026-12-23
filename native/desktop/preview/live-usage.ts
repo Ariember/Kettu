@@ -1,8 +1,23 @@
 // Live usage service for GPUI --live mode. Reads real host usage and plan-limit data
 // with strict parameter validation and credential-free wire payloads.
+import { randomUUID } from 'node:crypto'
+import { lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { platform } from 'node:process'
 import type { AgentStatus, HostEvent, PlanLimit } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
+import {
+  reconcileExternalQuotas,
+  type ExternalQuotaCard,
+  type ExternalQuotaSnapshot,
+  type ExternalQuotaSourceKind,
+  type ExternalQuotaSourceRef,
+  type ExternalQuotaSourceState,
+  type MergedQuotaProvenance,
+  type NativeDedupCardInput,
+} from '@shared/external-quotas'
 import { formatPlanPoolTitle, groupPlanCardModelPools, windowParts } from '@shared/plan-limits'
+import { isQuotaSortMode, type QuotaSortMode } from '@shared/plan-quota'
 import type {
   ClockRequest,
   ClockZone,
@@ -16,8 +31,15 @@ import type {
   UsageStatus,
   UsageSummary,
 } from '@shared/usage'
+import { isAbsolutePath, isInside } from '../../../src/agent-host/paths'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
+
+export const USAGE_QUOTA_PREFS_FILE = 'usage-quota-prefs.json'
+const MAX_PREFS_FILE_BYTES = 128 * 1024
+const MAX_CARD_ORDER_ITEMS = 256
+const MAX_SOURCE_PREF_ITEMS = 128
+const MAX_CARD_KEY_CHARS = 200
 
 const DAY_MS = 86_400_000
 const HOUR_MS = 3_600_000
@@ -30,12 +52,38 @@ const MAX_PROJECT_CHARS = 32_768
 const MAX_DISPLAY_CHARS = 160
 const MAX_ARRAY_ITEMS = 20_000
 
-const RANGE_KINDS = new Set(['1', '7', '30', '90', '365', 'all'] as const)
-type RangeKind = '1' | '7' | '30' | '90' | '365' | 'all'
+const RANGE_KINDS = new Set(['1', '7', '30', '90', '365', 'all', 'custom'] as const)
+type RangeKind = '1' | '7' | '30' | '90' | '365' | 'all' | 'custom'
 
-const LOAD_KEYS = new Set(['action', 'range', 'scope', 'model', 'project', 'firstDay'])
+const LOAD_KEYS = new Set([
+  'action',
+  'range',
+  'from',
+  'to',
+  'scope',
+  'model',
+  'project',
+  'firstDay',
+])
 const STATUS_KEYS = new Set(['action'])
 const LIMITS_KEYS = new Set(['action', 'refresh', 'agentId'])
+const EXTERNAL_QUOTAS_KEYS = new Set(['action'])
+const REFRESH_EXTERNAL_QUOTAS_KEYS = new Set(['action', 'sourceKey', 'force'])
+const SAVE_QUOTA_PREFS_KEYS = new Set([
+  'action',
+  'quotaSort',
+  'cardOrder',
+  'ringSources',
+  'collapsedSources',
+])
+const SOURCE_KEY_RE = /^(plugin:[A-Za-z0-9._:/-]{1,120}|provider:[a-z0-9][a-z0-9_-]{0,63})$/
+const EXTERNAL_SOURCE_STATES: ReadonlySet<string> = new Set<ExternalQuotaSourceState>([
+  'ready',
+  'reading',
+  'needs_setup',
+  'disabled',
+  'error',
+])
 
 interface DayRange {
   from: number
@@ -45,6 +93,8 @@ interface DayRange {
 interface ParsedLoadRequest {
   action: 'load' | 'sync'
   range: RangeKind
+  from?: number
+  to?: number
   scope: UsageScope
   model?: string
   project?: string
@@ -57,7 +107,28 @@ type ParsedLimitsRequest = {
   agentId?: string
 }
 
-type ParsedRequest = { action: 'status' } | ParsedLimitsRequest | ParsedLoadRequest
+type ParsedExternalQuotasRequest =
+  | { action: 'externalQuotas' }
+  | { action: 'refreshExternalQuotas'; sourceKey?: string; force?: boolean }
+
+export interface WireUsageQuotaPrefs {
+  quotaSort: QuotaSortMode
+  cardOrder: string[]
+  ringSources: string[]
+  collapsedSources: string[]
+}
+
+type ParsedSaveQuotaPrefsRequest = {
+  action: 'saveQuotaPrefs'
+  prefs: WireUsageQuotaPrefs
+}
+
+type ParsedRequest =
+  | { action: 'status' }
+  | ParsedLimitsRequest
+  | ParsedExternalQuotasRequest
+  | ParsedSaveQuotaPrefsRequest
+  | ParsedLoadRequest
 
 export interface WireTokenParts {
   input: number
@@ -152,6 +223,14 @@ export interface WirePlanLimit {
   scope?: string | null
 }
 
+export interface WireQuotaProvenance {
+  kind: 'native' | ExternalQuotaSourceKind
+  sourceKey: string
+  title: string
+  observedAt: number | null
+  winner: boolean
+}
+
 export interface WirePlanCard {
   id: string
   agentId: string
@@ -161,6 +240,56 @@ export interface WirePlanCard {
   tier: string | null
   limits: WirePlanLimit[]
   balances?: WirePlanBalance[]
+  provenance?: WireQuotaProvenance[]
+  mergedExternalCount?: number
+}
+
+export interface WireExternalQuotaSource {
+  sourceKey: string
+  kind: ExternalQuotaSourceKind
+  id: string
+  pluginId?: string
+  providerId?: string
+  title: string
+  description?: string | null
+  state: ExternalQuotaSourceState
+  readAt: number | null
+  hasError: boolean
+  minRefreshSeconds: number
+}
+
+export interface WireExternalQuotaCard {
+  key: string
+  id: string
+  sourceKey: string
+  sourceKind: ExternalQuotaSourceKind
+  sourceTitle: string
+  title: string
+  brand: string | null
+  tier: string | null
+  pooledCount: number | null
+  limits: WirePlanLimit[]
+  balances: WirePlanBalance[]
+  state: 'ready' | 'stale' | 'error'
+  hasError: boolean
+  observedAt: number
+  activeRoute: boolean
+  providerId?: string
+  provenance: WireQuotaProvenance[]
+}
+
+export interface WireExternalQuotaGroup {
+  source: WireExternalQuotaSource
+  cards: WireExternalQuotaCard[]
+  mergedCount: number
+  hiddenBecauseAllMerged: boolean
+}
+
+export interface WireExternalQuotas {
+  groups: WireExternalQuotaGroup[]
+  hiddenMergedCount: number
+  totalMergedCount: number
+  updatedAt: number
 }
 
 export interface WireUsageSnapshot {
@@ -183,6 +312,8 @@ export interface WireUsageSnapshot {
   sameTimeSummary: WireUsageSummary | null
   status: WireUsageStatus
   limits: WirePlanCard[]
+  externalQuotas: WireExternalQuotas
+  quotaPrefs: WireUsageQuotaPrefs
   unreportedAgents: string[]
   agentNames: Record<string, string>
 }
@@ -566,7 +697,15 @@ function heatmapRange(today: number, firstDay: number): DayRange {
   }
 }
 
-function rangeOf(kind: RangeKind, today: number, first: number | null): DayRange {
+function rangeOf(
+  kind: RangeKind,
+  today: number,
+  first: number | null,
+  custom?: { from: number; to: number },
+): DayRange {
+  if (kind === 'custom' && custom) {
+    return { from: dayOf(custom.from), to: addDays(dayOf(custom.to), 1) }
+  }
   const to = addDays(today, 1)
   if (kind === 'all') {
     const earliestAllowed = addDays(today, -(MAX_USAGE_DAYS - 1))
@@ -574,6 +713,10 @@ function rangeOf(kind: RangeKind, today: number, first: number | null): DayRange
     return { from: Math.max(rawFrom, earliestAllowed), to }
   }
   return { from: addDays(today, 1 - Number(kind)), to }
+}
+
+function isOneLocalDay(span: DayRange): boolean {
+  return dayOf(span.from) === span.from && addDays(span.from, 1) === span.to
 }
 
 function dayStarts(span: DayRange): number[] {
@@ -632,6 +775,9 @@ function comparison(
     }
   }
   const days = Math.max(1, dayStarts(range).length - 1)
+  if (kind === 'custom' && days > 365) {
+    return { kind: 'since', from: range.from, to: range.to }
+  }
   return { kind: 'before', from: addDays(range.from, -days), to: range.from }
 }
 
@@ -693,11 +839,401 @@ function summaryParams(
   }
 }
 
+const EMPTY_EXTERNAL_QUOTAS: ExternalQuotaSnapshot = {
+  sources: [],
+  cards: [],
+  updatedAt: 0,
+}
+
+function isUnsupportedMethodError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : isRecord(error) && typeof error.message === 'string'
+          ? error.message
+          : ''
+  return /unknown method|not implemented|method not found|unsupported/i.test(message)
+}
+
+function sanitizeProvenance(items: readonly MergedQuotaProvenance[]): WireQuotaProvenance[] {
+  const out: WireQuotaProvenance[] = []
+  for (const item of items.slice(0, 16)) {
+    const title = safeDisplayLabel(item.title, 80)
+    const sourceKey = safeDisplayLabel(item.sourceKey, 160)
+    if (!title || !sourceKey) continue
+    out.push({
+      kind: item.kind,
+      sourceKey,
+      title,
+      observedAt: optTimestamp(item.observedAt),
+      winner: item.winner === true,
+    })
+  }
+  return out
+}
+
+function sanitizeExternalSource(raw: ExternalQuotaSourceRef): WireExternalQuotaSource | null {
+  if (!isRecord(raw)) return null
+  if (raw.kind !== 'plugin' && raw.kind !== 'provider') return null
+  if (typeof raw.sourceKey !== 'string' || !SOURCE_KEY_RE.test(raw.sourceKey)) return null
+  const id = safeDisplayLabel(raw.id, 96)
+  const title = safeDisplayLabel(raw.title, 120)
+  if (!id || !title) return null
+  const state: ExternalQuotaSourceState =
+    typeof raw.state === 'string' && EXTERNAL_SOURCE_STATES.has(raw.state)
+      ? (raw.state as ExternalQuotaSourceState)
+      : 'error'
+  const pluginId = raw.pluginId ? safeDisplayLabel(raw.pluginId, 120) : null
+  const providerId = raw.providerId ? safeDisplayLabel(raw.providerId, 80) : null
+  const description = raw.description ? safeDisplayLabel(raw.description, 200) : null
+  const minRefreshSeconds =
+    typeof raw.minRefreshSeconds === 'number' &&
+    Number.isSafeInteger(raw.minRefreshSeconds) &&
+    raw.minRefreshSeconds > 0
+      ? raw.minRefreshSeconds
+      : 60
+  return {
+    sourceKey: raw.sourceKey,
+    kind: raw.kind,
+    id,
+    ...(pluginId ? { pluginId } : {}),
+    ...(providerId ? { providerId } : {}),
+    title,
+    ...(description ? { description } : {}),
+    state,
+    readAt: optTimestamp(raw.readAt),
+    hasError: typeof raw.error === 'string' && raw.error.trim().length > 0,
+    minRefreshSeconds,
+  }
+}
+
+function sanitizeExternalCard(
+  raw: ExternalQuotaCard,
+  provenance: readonly MergedQuotaProvenance[],
+): WireExternalQuotaCard | null {
+  if (!isRecord(raw)) return null
+  if (typeof raw.sourceKey !== 'string' || !SOURCE_KEY_RE.test(raw.sourceKey)) return null
+  const key = safeDisplayLabel(raw.key, 200)
+  const id = safeDisplayLabel(raw.id, 96)
+  const title = safeDisplayLabel(raw.title, 120)
+  const sourceTitle = safeDisplayLabel(raw.sourceTitle, 120)
+  if (!key || !id || !title || !sourceTitle) return null
+  const limits = (Array.isArray(raw.limits) ? raw.limits : [])
+    .map(sanitizeLimit)
+    .filter((item): item is WirePlanLimit => item !== null)
+    .sort((a, b) => windowSortRank(a.window) - windowSortRank(b.window))
+  const balances = sanitizeBalances(raw.balances) ?? []
+  const state: 'ready' | 'stale' | 'error' =
+    raw.state === 'ready' || raw.state === 'stale' || raw.state === 'error' ? raw.state : 'ready'
+  const brand = raw.brand ? safeDisplayLabel(raw.brand, 32) : null
+  const tier = raw.tier ? safeDisplayLabel(raw.tier, 48) : null
+  const pooledCount =
+    raw.pooled &&
+    typeof raw.pooled.count === 'number' &&
+    Number.isSafeInteger(raw.pooled.count) &&
+    raw.pooled.count >= 2
+      ? raw.pooled.count
+      : null
+  const providerId = raw.route?.providerId ? safeDisplayLabel(raw.route.providerId, 80) : null
+  return {
+    key,
+    id,
+    sourceKey: raw.sourceKey,
+    sourceKind: raw.sourceKind,
+    sourceTitle,
+    title,
+    brand,
+    tier,
+    pooledCount,
+    limits: withPools(limits),
+    balances,
+    state,
+    hasError: typeof raw.error === 'string' && raw.error.trim().length > 0,
+    observedAt: nonNegInt(raw.observedAt),
+    activeRoute: raw.route?.active === true,
+    ...(providerId ? { providerId } : {}),
+    provenance: sanitizeProvenance(provenance),
+  }
+}
+
+function buildReconciledQuotas(
+  rawAgents: readonly AgentStatus[],
+  rawExternal: ExternalQuotaSnapshot | null,
+): {
+  limits: WirePlanCard[]
+  externalQuotas: WireExternalQuotas
+  agentNames: Record<string, string>
+} {
+  const agentNames: Record<string, string> = {}
+  const limits: WirePlanCard[] = []
+  const nativeInputs: NativeDedupCardInput[] = []
+
+  for (const agent of rawAgents) {
+    if (isRealAgent(agent.id)) {
+      const display = safeDisplayLabel(agent.name, 80)
+      if (display) agentNames[agent.id] = display
+    }
+    const cards = sanitizeAgentLimits(agent)
+    limits.push(...cards)
+    if (
+      cards.length > 0 &&
+      agent.account?.kind === 'account' &&
+      typeof agent.account.email === 'string'
+    ) {
+      const rawLimits = Array.isArray(agent.limits) ? agent.limits : []
+      const readAt = rawLimits.reduce<number | null>(
+        (max, l) =>
+          typeof l.observedAt === 'number' && l.observedAt > 0
+            ? max === null
+              ? l.observedAt
+              : Math.max(max, l.observedAt)
+            : max,
+        null,
+      )
+      for (const card of cards) {
+        if (card.id !== agent.id) continue
+        nativeInputs.push({
+          key: card.id,
+          harnessId: agent.harnessId,
+          name: card.name,
+          email: agent.account.email,
+          hostId: null,
+          limits: rawLimits,
+          balances: agent.balances,
+          readAt,
+        })
+      }
+    }
+  }
+
+  const ext = rawExternal && isRecord(rawExternal) ? rawExternal : EMPTY_EXTERNAL_QUOTAS
+  const rawSources = Array.isArray(ext.sources) ? ext.sources : []
+  const rawCards = Array.isArray(ext.cards) ? ext.cards : []
+
+  const reconciled = reconcileExternalQuotas({
+    nativeCards: nativeInputs,
+    externalSources: rawSources.map((source) => ({ hostId: null, source })),
+    externalCards: rawCards.map((card) => ({ hostId: null, card })),
+  })
+
+  for (const card of limits) {
+    const overlay = reconciled.nativeOverlays.get(card.id)
+    if (!overlay) continue
+    const mergedLimits = overlay.limits
+      .map(sanitizeLimit)
+      .filter((item): item is WirePlanLimit => item !== null)
+      .sort((a, b) => windowSortRank(a.window) - windowSortRank(b.window))
+    if (mergedLimits.length > 0) {
+      card.limits = withPools(mergedLimits)
+    }
+    if ((!card.balances || card.balances.length === 0) && overlay.balances.length > 0) {
+      const mergedBalances = sanitizeBalances(overlay.balances)
+      if (mergedBalances) card.balances = mergedBalances
+    }
+    const prov = sanitizeProvenance(overlay.provenance)
+    if (prov.length > 0) card.provenance = prov
+    if (overlay.mergedExternalCount > 0) card.mergedExternalCount = overlay.mergedExternalCount
+  }
+
+  const groups: WireExternalQuotaGroup[] = []
+  for (const group of reconciled.groups) {
+    const source = sanitizeExternalSource(group.source)
+    if (!source || source.state === 'disabled') continue
+    const cards: WireExternalQuotaCard[] = []
+    for (const entry of group.cards) {
+      const wire = sanitizeExternalCard(entry.card, entry.provenance)
+      if (wire) cards.push(wire)
+    }
+    groups.push({
+      source,
+      cards,
+      mergedCount: nonNegInt(group.mergedCount),
+      hiddenBecauseAllMerged: group.hiddenBecauseAllMerged === true,
+    })
+  }
+
+  return {
+    limits,
+    externalQuotas: {
+      groups,
+      hiddenMergedCount: reconciled.hiddenMergedSources.length,
+      totalMergedCount: nonNegInt(reconciled.totalMergedCount),
+      updatedAt: nonNegInt(ext.updatedAt),
+    },
+    agentNames,
+  }
+}
+
+const DEFAULT_QUOTA_PREFS: WireUsageQuotaPrefs = {
+  quotaSort: 'risk',
+  cardOrder: [],
+  ringSources: [],
+  collapsedSources: [],
+}
+
+function cloneQuotaPrefs(prefs: WireUsageQuotaPrefs): WireUsageQuotaPrefs {
+  return {
+    quotaSort: prefs.quotaSort,
+    cardOrder: [...prefs.cardOrder],
+    ringSources: [...prefs.ringSources],
+    collapsedSources: [...prefs.collapsedSources],
+  }
+}
+
+function sanitizeCardOrder(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= MAX_CARD_ORDER_ITEMS) break
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.length > MAX_CARD_KEY_CHARS || hasForbiddenChars(trimmed)) continue
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function sanitizeSourceKeys(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= MAX_SOURCE_PREF_ITEMS) break
+    if (typeof item !== 'string' || !SOURCE_KEY_RE.test(item)) continue
+    if (seen.has(item)) continue
+    seen.add(item)
+    out.push(item)
+  }
+  return out
+}
+
+function parseStrictCardOrder(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_CARD_ORDER_ITEMS) {
+    throw new PreviewError('invalid_request')
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new PreviewError('invalid_request')
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.length > MAX_CARD_KEY_CHARS || hasForbiddenChars(trimmed)) {
+      throw new PreviewError('invalid_request')
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+function parseStrictSourceKeys(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_SOURCE_PREF_ITEMS) {
+    throw new PreviewError('invalid_request')
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string' || !SOURCE_KEY_RE.test(item)) {
+      throw new PreviewError('invalid_request')
+    }
+    if (!seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function resolvePrefsPath(profile: string): string | null {
+  if (typeof profile !== 'string' || !profile.trim() || !isAbsolutePath(profile, platform)) {
+    return null
+  }
+  const filePath = join(profile, USAGE_QUOTA_PREFS_FILE)
+  return isInside(filePath, profile, platform) ? filePath : null
+}
+
+async function readQuotaPrefsFile(profile: string): Promise<WireUsageQuotaPrefs> {
+  const filePath = resolvePrefsPath(profile)
+  if (!filePath) return cloneQuotaPrefs(DEFAULT_QUOTA_PREFS)
+  try {
+    const info = await lstat(filePath)
+    if (
+      !info.isFile() ||
+      info.isSymbolicLink() ||
+      info.nlink > 1 ||
+      info.size > MAX_PREFS_FILE_BYTES
+    ) {
+      return cloneQuotaPrefs(DEFAULT_QUOTA_PREFS)
+    }
+    const raw = await readFile(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (!isRecord(parsed) || parsed.version !== 1) return cloneQuotaPrefs(DEFAULT_QUOTA_PREFS)
+    return {
+      quotaSort: isQuotaSortMode(parsed.quotaSort) ? parsed.quotaSort : 'risk',
+      cardOrder: sanitizeCardOrder(parsed.cardOrder),
+      ringSources: sanitizeSourceKeys(parsed.ringSources),
+      collapsedSources: sanitizeSourceKeys(parsed.collapsedSources),
+    }
+  } catch {
+    return cloneQuotaPrefs(DEFAULT_QUOTA_PREFS)
+  }
+}
+
+async function writeQuotaPrefsFile(profile: string, prefs: WireUsageQuotaPrefs): Promise<void> {
+  const filePath = resolvePrefsPath(profile)
+  if (!filePath) return
+  await mkdir(dirname(filePath), { recursive: true })
+  try {
+    const info = await lstat(filePath)
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink > 1) {
+      throw new PreviewError('operation_restricted')
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code !== 'ENOENT') throw error
+  }
+  const payload = JSON.stringify({ version: 1, ...prefs }, null, 2) + '\n'
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`
+  let handle: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    handle = await open(tmpPath, 'wx', 0o600)
+    await handle.writeFile(payload, 'utf8')
+    await handle.sync()
+    await handle.close()
+    handle = null
+    await rename(tmpPath, filePath)
+  } catch (error) {
+    if (handle) await handle.close().catch(() => {})
+    await unlink(tmpPath).catch(() => {})
+    throw error
+  }
+}
+
 export class UsageService {
   private readonly knownProjects = new Set<string>()
+  private cachedPrefs: WireUsageQuotaPrefs | null = null
   private closing = false
 
   constructor(private readonly ctx: ServiceContext) {}
+
+  private async readQuotaPrefs(): Promise<WireUsageQuotaPrefs> {
+    if (!this.cachedPrefs) {
+      this.cachedPrefs = await readQuotaPrefsFile(this.ctx.profile)
+    }
+    return cloneQuotaPrefs(this.cachedPrefs)
+  }
+
+  private async saveQuotaPrefs(prefs: WireUsageQuotaPrefs): Promise<WireUsageQuotaPrefs> {
+    await writeQuotaPrefsFile(this.ctx.profile, prefs)
+    this.cachedPrefs = cloneQuotaPrefs(prefs)
+    return cloneQuotaPrefs(prefs)
+  }
 
   private parseRequest(data: unknown): ParsedRequest {
     if (!isRecord(data)) throw new PreviewError('invalid_request')
@@ -728,6 +1264,54 @@ export class UsageService {
       return { action: 'limits', refresh, agentId }
     }
 
+    if (action === 'externalQuotas') {
+      for (const key of Object.keys(data)) {
+        if (!EXTERNAL_QUOTAS_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      return { action: 'externalQuotas' }
+    }
+
+    if (action === 'refreshExternalQuotas') {
+      for (const key of Object.keys(data)) {
+        if (!REFRESH_EXTERNAL_QUOTAS_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      let sourceKey: string | undefined
+      if (data.sourceKey !== undefined) {
+        if (typeof data.sourceKey !== 'string' || !SOURCE_KEY_RE.test(data.sourceKey)) {
+          throw new PreviewError('invalid_request')
+        }
+        sourceKey = data.sourceKey
+      }
+      let force: boolean | undefined
+      if (data.force !== undefined) {
+        if (typeof data.force !== 'boolean') throw new PreviewError('invalid_request')
+        force = data.force
+      }
+      return {
+        action: 'refreshExternalQuotas',
+        ...(sourceKey ? { sourceKey } : {}),
+        ...(force !== undefined ? { force } : {}),
+      }
+    }
+
+    if (action === 'saveQuotaPrefs') {
+      for (const key of Object.keys(data)) {
+        if (!SAVE_QUOTA_PREFS_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (!isQuotaSortMode(data.quotaSort)) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'saveQuotaPrefs',
+        prefs: {
+          quotaSort: data.quotaSort,
+          cardOrder: parseStrictCardOrder(data.cardOrder),
+          ringSources: parseStrictSourceKeys(data.ringSources),
+          collapsedSources: parseStrictSourceKeys(data.collapsedSources),
+        },
+      }
+    }
+
     if (action !== 'load' && action !== 'sync') {
       throw new PreviewError('unsupported_op')
     }
@@ -740,6 +1324,35 @@ export class UsageService {
       throw new PreviewError('invalid_request')
     }
     const range = data.range as RangeKind
+
+    let from: number | undefined
+    let to: number | undefined
+    if (range === 'custom') {
+      if (
+        typeof data.from !== 'number' ||
+        !Number.isSafeInteger(data.from) ||
+        data.from < 0 ||
+        typeof data.to !== 'number' ||
+        !Number.isSafeInteger(data.to) ||
+        data.to < 0
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      const fromDay = dayOf(data.from)
+      const toDay = dayOf(data.to)
+      const today = dayOf(Date.now())
+      if (fromDay > toDay || toDay > addDays(today, 1)) {
+        throw new PreviewError('invalid_request')
+      }
+      const dayCount = Math.round((addDays(toDay, 1) - fromDay) / DAY_MS)
+      if (dayCount < 1 || dayCount > MAX_USAGE_DAYS) {
+        throw new PreviewError('invalid_request')
+      }
+      from = fromDay
+      to = toDay
+    } else if (data.from !== undefined || data.to !== undefined) {
+      throw new PreviewError('unexpected_field')
+    }
 
     let scope: UsageScope = 'computer'
     if (data.scope !== undefined) {
@@ -794,7 +1407,38 @@ export class UsageService {
       firstDay = data.firstDay
     }
 
-    return { action, range, scope, model, project, firstDay }
+    return {
+      action,
+      range,
+      ...(from !== undefined ? { from } : {}),
+      ...(to !== undefined ? { to } : {}),
+      scope,
+      model,
+      project,
+      firstDay,
+    }
+  }
+
+  private async fetchExternalQuotas(refresh?: {
+    sourceKey?: string
+    force?: boolean
+  }): Promise<ExternalQuotaSnapshot> {
+    try {
+      if (refresh) {
+        const params =
+          refresh.sourceKey !== undefined || refresh.force !== undefined
+            ? {
+                ...(refresh.sourceKey !== undefined ? { sourceKey: refresh.sourceKey } : {}),
+                ...(refresh.force !== undefined ? { force: refresh.force } : {}),
+              }
+            : undefined
+        return await this.ctx.port.request('usage.refreshExternalQuotas', params)
+      }
+      return await this.ctx.port.request('usage.externalQuotas', undefined)
+    } catch (error) {
+      if (isUnsupportedMethodError(error)) return EMPTY_EXTERNAL_QUOTAS
+      throw error
+    }
   }
 
   private async loadSnapshot(req: ParsedLoadRequest): Promise<WireUsageSnapshot> {
@@ -802,25 +1446,23 @@ export class UsageService {
     const today = dayOf(now)
     const heat = heatmapRange(today, req.firstDay)
 
-    const [rawStatus, rawAgents] = await Promise.all([
+    const [rawStatus, rawAgents, rawExternal, quotaPrefs] = await Promise.all([
       this.ctx.port.request('usage.status', undefined),
       this.ctx.port.request('agents.list', undefined),
+      this.fetchExternalQuotas().catch(() => EMPTY_EXTERNAL_QUOTAS),
+      this.readQuotaPrefs(),
     ])
 
     const status = sanitizeStatus(rawStatus)
-    const agentNames: Record<string, string> = {}
-    const limits: WirePlanCard[] = []
-    for (const agent of rawAgents) {
-      if (isRealAgent(agent.id)) {
-        const display = safeDisplayLabel(agent.name, 80)
-        if (display) agentNames[agent.id] = display
-      }
-      limits.push(...sanitizeAgentLimits(agent))
-    }
+    const { limits, externalQuotas, agentNames } = buildReconciledQuotas(rawAgents, rawExternal)
+    const customRange =
+      req.range === 'custom' && req.from !== undefined && req.to !== undefined
+        ? { from: req.from, to: req.to }
+        : undefined
 
     let first: number | null = null
     for (let pass = 0; pass < 2; pass++) {
-      const range = rangeOf(req.range, today, first)
+      const range = rangeOf(req.range, today, first, customRange)
       const cmp = comparison(req.range, range, today, now)
       const earliestAllowed = addDays(today, -(MAX_USAGE_DAYS - 1))
       const spanFrom = Math.max(
@@ -829,7 +1471,10 @@ export class UsageService {
       )
       const spanTo = Math.max(range.to, heat.to)
       const starts = dayStarts({ from: spanFrom, to: spanTo })
-      const hourly = req.range === '1' ? hourStarts(range) : null
+      const hourly =
+        req.range === '1' || (req.range === 'custom' && isOneLocalDay(range))
+          ? hourStarts(range)
+          : null
       const clockRange = hourly ? { from: addDays(range.to, -CLOCK_DAYS), to: range.to } : range
       const sameTimeSpan = cmp.kind === 'sameTime' ? { from: cmp.from, to: cmp.to } : null
 
@@ -860,7 +1505,7 @@ export class UsageService {
       ])
 
       const summary = sanitizeSummary(rawSummary, this.knownProjects)
-      if (pass === 0 && rangeOf(req.range, today, summary.first).from !== range.from) {
+      if (pass === 0 && rangeOf(req.range, today, summary.first, customRange).from !== range.from) {
         first = summary.first
         continue
       }
@@ -906,6 +1551,8 @@ export class UsageService {
         sameTimeSummary,
         status,
         limits,
+        externalQuotas,
+        quotaPrefs,
         unreportedAgents,
         agentNames,
       }
@@ -914,21 +1561,37 @@ export class UsageService {
     throw new PreviewError('request_failed')
   }
 
+  private async loadExternalQuotas(refresh?: { sourceKey?: string; force?: boolean }): Promise<{
+    action: 'externalQuotas'
+    limits: WirePlanCard[]
+    externalQuotas: WireExternalQuotas
+    quotaPrefs: WireUsageQuotaPrefs
+    agentNames: Record<string, string>
+  }> {
+    const [rawAgents, rawExternal, quotaPrefs] = await Promise.all([
+      this.ctx.port.request('agents.list', undefined),
+      this.fetchExternalQuotas(refresh),
+      this.readQuotaPrefs(),
+    ])
+    const { limits, externalQuotas, agentNames } = buildReconciledQuotas(rawAgents, rawExternal)
+    return { action: 'externalQuotas', limits, externalQuotas, quotaPrefs, agentNames }
+  }
+
   private async loadLimits(req: ParsedLimitsRequest): Promise<{
     action: 'limits'
     limits: WirePlanCard[]
+    externalQuotas: WireExternalQuotas
+    quotaPrefs: WireUsageQuotaPrefs
     agentNames: Record<string, string>
   }> {
-    const rawAgents = await this.ctx.port.request('agents.list', undefined)
-    const agentNames: Record<string, string> = {}
-    const limits: WirePlanCard[] = []
-    for (const agent of rawAgents) {
-      if (isRealAgent(agent.id)) {
-        const display = safeDisplayLabel(agent.name, 80)
-        if (display) agentNames[agent.id] = display
-      }
-      limits.push(...sanitizeAgentLimits(agent))
-    }
+    const [rawAgents, rawExternal, quotaPrefs] = await Promise.all([
+      this.ctx.port.request('agents.list', undefined),
+      this.fetchExternalQuotas(req.refresh && !req.agentId ? { force: true } : undefined).catch(
+        () => EMPTY_EXTERNAL_QUOTAS,
+      ),
+      this.readQuotaPrefs(),
+    ])
+    const { limits, externalQuotas, agentNames } = buildReconciledQuotas(rawAgents, rawExternal)
     if (req.refresh) {
       for (const agent of rawAgents) {
         if (
@@ -961,7 +1624,7 @@ export class UsageService {
         void this.ctx.port.request('agents.refreshLimits', { agentId: agent.id }).catch(() => {})
       }
     }
-    return { action: 'limits', limits, agentNames }
+    return { action: 'limits', limits, externalQuotas, quotaPrefs, agentNames }
   }
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
@@ -974,6 +1637,16 @@ export class UsageService {
       }
       if (req.action === 'limits') {
         return await this.loadLimits(req)
+      }
+      if (req.action === 'externalQuotas') {
+        return await this.loadExternalQuotas()
+      }
+      if (req.action === 'refreshExternalQuotas') {
+        return await this.loadExternalQuotas({ sourceKey: req.sourceKey, force: req.force })
+      }
+      if (req.action === 'saveQuotaPrefs') {
+        const quotaPrefs = await this.saveQuotaPrefs(req.prefs)
+        return { action: 'saveQuotaPrefs', quotaPrefs }
       }
       if (req.action === 'sync') {
         await this.ctx.port.request('usage.sync', undefined)
@@ -988,6 +1661,10 @@ export class UsageService {
     if (this.closing) return
     if (event.type === 'usage.changed') {
       this.ctx.emit(0, { event: 'changed' })
+      return
+    }
+    if (event.type === 'usage.externalQuotasChanged') {
+      this.ctx.emit(0, { event: 'externalQuotasChanged' })
       return
     }
     if (event.type === 'usage.status') {

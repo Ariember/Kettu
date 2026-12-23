@@ -3,6 +3,11 @@
 // from Kettu's shared thread model and UI.
 
 import * as acp from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import {
+  formatRawToolFailureOutput,
+  parseHookFailureTitle,
+  rawOutputHookCommand,
+} from '@shared/hook-failure'
 import type { Platform } from '@shared/platform'
 import type {
   ConfigOption,
@@ -60,7 +65,13 @@ import {
   type MapperOutput,
   type SubagentState,
 } from '../../session-updates'
-import { CARRIED_DATA_LIMIT, cachedInInput, isAcpCommandSkill, normalizeUsageCost } from '../mapper'
+import {
+  CARRIED_DATA_LIMIT,
+  cachedInInput,
+  isAcpCommandSkill,
+  markStackable,
+  normalizeUsageCost,
+} from '../mapper'
 import { parseAcpRetryUpdate } from '../agy-stream-retry'
 import type { V2TerminalTracker } from './terminals'
 
@@ -284,6 +295,8 @@ export interface V2MapOptions {
   sessionId?: string
   terminals?: V2TerminalTracker
   skills?: ReadonlySet<string>
+  /** The agent's commands that stack at the start of a message. */
+  stackable?: readonly string[]
   /** Message IDs submitted by this client in the live turn, whose echoed updates are skipped. */
   echoedUserMessages?: ReadonlySet<string>
 }
@@ -650,6 +663,33 @@ function mapToolCallUpdate(
   }
   if (question !== undefined) changes.question = question
 
+  const rawOutput = (update as { rawOutput?: unknown }).rawOutput
+  const effectiveTitle = changes.title ?? (existing?.kind === 'tool' ? existing.title : undefined)
+  const effectiveStatus =
+    changes.status ?? (existing?.kind === 'tool' ? existing.status : undefined)
+  const rawOutputCommand = rawOutputHookCommand(rawOutput)
+  if (
+    rawOutputCommand &&
+    !changes.rawInput &&
+    !(existing?.kind === 'tool' && existing.rawInput) &&
+    effectiveTitle &&
+    parseHookFailureTitle(effectiveTitle) !== null
+  ) {
+    changes.rawInput = toLf(rawOutputCommand)
+  }
+  const effectiveContent = changes.content ?? (existing?.kind === 'tool' ? existing.content : [])
+  if (effectiveStatus === 'failed' && effectiveContent.length === 0 && rawOutput != null) {
+    const hasRawCommand = Boolean(
+      changes.rawInput ?? (existing?.kind === 'tool' ? existing.rawInput : undefined),
+    )
+    const failureText = formatRawToolFailureOutput(rawOutput, {
+      includeCommand: !hasRawCommand,
+    })
+    if (failureText !== null) {
+      changes.content = [{ type: 'markdown', markdown: toLf(failureText) }]
+    }
+  }
+
   if (existing?.kind === 'tool') {
     if (Object.keys(changes).length > 0) {
       out.patches.push({ op: 'entry.update', id, changes: changes as EntryChanges })
@@ -838,6 +878,7 @@ export function mapV2Config(
 export function mapV2Commands(
   commands: readonly acp.AvailableCommand[] | null | undefined,
   skills?: ReadonlySet<string>,
+  stackable?: readonly string[],
 ): SlashCommand[] {
   const listed = new Map<string, SlashCommand>()
   for (const command of commands ?? []) {
@@ -875,7 +916,7 @@ export function mapV2Commands(
       })
     }
   }
-  return [...listed.values()]
+  return markStackable([...listed.values()], stackable)
 }
 
 export function mapV2AuthMethod(method: acp.AuthMethod): AuthMethodInfo {
@@ -1164,7 +1205,9 @@ export function mapV2SessionUpdate(
   if (acp.SessionUpdate.isAvailableCommandsUpdate(update)) {
     out.patches.push({
       op: 'session.update',
-      changes: { commands: mapV2Commands(update.availableCommands, options?.skills) },
+      changes: {
+        commands: mapV2Commands(update.availableCommands, options?.skills, options?.stackable),
+      },
     })
     return out
   }

@@ -8,13 +8,6 @@ fn main() {
     let version = package["version"].as_str().expect("Kettu version");
     assert!(!version.trim().is_empty() && !version.contains(['\r', '\n']));
     println!("cargo:rustc-env=KETTU_APP_VERSION={version}");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=kettu.rc");
-        println!("cargo:rerun-if-changed=../../build/icon.ico");
-        embed_resource::compile("kettu.rc", embed_resource::NONE)
-            .manifest_required()
-            .expect("Could not embed the Kettu window icon");
-    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for name in ["inter", "manrope", "jetbrains-mono", "source-serif-4"] {
         let path = format!(
@@ -33,6 +26,7 @@ fn main() {
     for path in [
         "src",
         "assets.mjs",
+        "web-surface",
         "badge-image.mjs",
         "settings-assets.mjs",
         "settings-rows.mjs",
@@ -76,4 +70,13 @@ fn main() {
         .status()
         .expect("Node.js is required to compile desktop assets");
     assert!(status.success(), "Could not compile desktop assets");
+    // embed-resource mutates INCLUDE on MSVC. Run it after the nested Cargo
+    // build so desktop fixtures and Node tests can reuse the same kernel.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=kettu.rc");
+        println!("cargo:rerun-if-changed=../../build/icon.ico");
+        embed_resource::compile("kettu.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("Could not embed the Kettu window icon");
+    }
 }

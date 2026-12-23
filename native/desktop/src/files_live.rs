@@ -1,18 +1,95 @@
 //! Project-scoped live Files state. Nothing in this module accesses the filesystem.
 mod conflict;
+mod diff;
+mod history;
+mod hover;
+mod markdown_find;
+mod media;
+mod media_audio;
 mod mentions;
+mod multi_root;
+mod operations;
+mod plugin_slot;
 mod preview;
+mod review;
 mod search;
+mod upload;
 
-pub(crate) use conflict::{DiskStatus, evaluate_probe, short_version};
-pub(crate) use mentions::Matches;
-pub(crate) use preview::{
-    DecodedPreview, ImageDoc, MediaDoc, MediaKind, PreviewReason, decode_preview,
-    is_media_preview_path,
+#[allow(unused_imports)]
+pub(crate) use conflict::{
+    ConflictState, DiskKind, DiskStatus, copy_file_name, evaluate_probe, next_copy_path,
+    short_version,
 };
-pub(crate) use search::{SearchRow, SearchState, SearchStatus, parse_search, split_highlight};
+#[allow(unused_imports)]
+pub(crate) use diff::{
+    ChangeStatus, ChangesIndex, DiffContent, DiffDoc, DiffHunk, DiffLine, DiffLineKind,
+    DiffViewStyle, FileChange, ShownDiffEncoding, SplitRow, TooLargeReason, parse_diff,
+    project_split_rows,
+};
+pub(crate) use history::{
+    FileCommitEntry, FileHistoryState, format_commit_time, parse_file_history,
+};
+pub(crate) use hover::{
+    FILE_HOVER_CLOSE_DELAY_MS, FILE_HOVER_MAX_FOLDER_ITEMS, FILE_HOVER_OPEN_DELAY_MS, HoverEntry,
+    HoverState, HoverTarget, slice_preview_text,
+};
+pub(crate) use markdown_find::{
+    MAX_MARKDOWN_FIND_MATCHES, MarkdownFindState, MarkdownPreviewFindGate,
+    can_trigger_markdown_preview_find, clamp_markdown_match, find_markdown_matches,
+    step_markdown_match,
+};
+#[allow(unused_imports)]
+pub(crate) use media::{
+    AttachmentMeta, AudioDoc, DocxBlock, DocxPreview, OfficeArtifactFormat, OfficeDoc, PdfDoc,
+    PdfPage, PptxPreview, SheetPreview, SlidePreview, VideoDoc, XlsxPreview, format_duration_ms,
+    office_artifact_format,
+};
+#[allow(unused_imports)]
+pub(crate) use media_audio::{
+    is_audio_preview_sequence_active, start_audio_preview_playback, stop_audio_preview_playback,
+};
+pub(crate) use mentions::Matches;
+pub(crate) use multi_root::{
+    MultiRootBuildCtx, MultiRootRow, MultiRootState, WorkspaceRoot, parse_root_file_tab_id,
+    root_file_display_path, root_file_tab_id,
+};
+#[allow(unused_imports)]
+pub(crate) use operations::{
+    BatchClipboard, DirectDeletePrompt, ExtendedAction, LinkFolderAdd, OperationsState,
+    OutsidePathStat, PendingExtended, ProjectLinkTarget, ShownEncoding, StatKind, TextEncoding,
+    TreeEditResolution, UnsavedAnswer, UnsavedCloseQueue, find_duplicate_batch_move_target,
+    find_self_contained_batch_target, outermost_paths, parse_link_target, parse_outside_stat,
+    remap_moved_path, resolve_moved_pairs, resolve_tree_edit_target, should_restore_cut_clipboard,
+};
+pub(crate) use plugin_slot::{
+    KETTU_NATIVE_PREVIEW, PLUGIN_CODE_CHARS, PluginSlotUiState, SlotFacts, document_byte_size,
+    file_exceeds_plugin_bytes, file_preview_revision, file_preview_subject,
+    match_file_preview_entries, preview_extension_key, resolve_file_preview_choice, slot_shows,
+    strip_host_prefix,
+};
+#[allow(unused_imports)]
+pub(crate) use preview::{
+    DEFAULT_FILE_READ_LIMIT, DecodedPreview, HTML_PREVIEW_LIMIT, HTML_PREVIEW_WARN_BYTES, ImageDoc,
+    ImageSurface, ImageViewport, MediaDoc, MediaKind, PANE_FIT_MARGIN, PreviewReason,
+    decode_preview, file_read_limit, image_surface, is_html_path, is_large_html_preview,
+    is_media_preview_path, is_svg_path, validate_html_preview_url,
+};
+pub(crate) use review::{
+    FileReviewItem, FileReviewState, QUOTE_LIMIT, ReviewComposer, extract_lines_text,
+    format_file_reviews_prompt, line_ref,
+};
+#[allow(unused_imports)]
+pub(crate) use search::{
+    SearchRow, SearchState, SearchStatus, TruncationNotice, parse_search, split_all_highlights,
+    split_highlight, truncation_notice, visible_search_rows,
+};
+#[allow(unused_imports)]
+pub(crate) use upload::{
+    ReplaceAsk, ReplaceChoice, UploadFailure, UploadItem, UploadQueue, UploadRequest, UploadSource,
+    UploadStep, UploadSummary,
+};
 
-use gpui::{Entity, SharedString, Subscription, UniformListScrollHandle};
+use gpui::{Entity, Pixels, Point, SharedString, Subscription, UniformListScrollHandle};
 use gpui_component::input::EditorState;
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,15 +98,67 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct ExternalEditor {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Default)]
+pub(crate) struct ExternalEditorsState {
+    pub loading: bool,
+    pub loaded: bool,
+    pub editors: Vec<ExternalEditor>,
+    pub last: Option<String>,
+}
+
+impl ExternalEditorsState {
+    pub(crate) fn last_editor_name(&self) -> Option<&str> {
+        let last = self.last.as_deref()?;
+        self.editors
+            .iter()
+            .find(|e| e.id == last)
+            .map(|e| e.name.as_str())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.loading = false;
+        self.loaded = false;
+        self.editors.clear();
+        self.last = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FilesContextMenu {
+    Tree {
+        target: Option<String>,
+        is_folder: bool,
+        root: Option<String>,
+        position: Point<Pixels>,
+        editors_open: bool,
+    },
+    Tab {
+        tab_index: usize,
+        path: String,
+        position: Point<Pixels>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub projects: HashMap<usize, Workspace>,
+    pub plugin_slots: PluginSlotUiState,
+    pub editors: ExternalEditorsState,
 }
 
 impl State {
     pub(crate) fn disconnect(&mut self) {
+        stop_audio_preview_playback();
+        self.editors.clear();
         for workspace in self.projects.values_mut() {
             workspace.pending.clear();
+            workspace.ext_pending.clear();
             workspace.reset_tree();
             workspace.search.clear();
             workspace.pending_lines.clear();
@@ -39,6 +168,31 @@ impl State {
             workspace.stale_docs.clear();
             workspace.stale_probes.clear();
             workspace.pending_reveal = None;
+            workspace.changes.clear();
+            workspace.changes_loaded = false;
+            workspace.diffs.clear();
+            workspace.upload.clear();
+            workspace.operations.clear_transient();
+            workspace.conflicts.clear();
+            workspace.image_viewports.clear();
+            workspace.stage_menu_open = false;
+            workspace.encoding_menu_open = false;
+            workspace.editors_menu_open = false;
+            workspace.preview_menu_open = false;
+            workspace.context_menu = None;
+            workspace.external_notice_open = false;
+            workspace.closing_after_save.clear();
+            workspace.rail_scope = RailScope::All;
+            workspace.last_cut_clipboard = None;
+            workspace.agent_folder = None;
+            workspace.agent_tabs.clear();
+            workspace.outside_focus = None;
+            workspace.attachment_inspector = None;
+            workspace.last_held_attachments = None;
+            workspace.multi_root.clear();
+            workspace.reviews.clear_transient();
+            workspace.hover.clear();
+            workspace.history.clear();
             workspace.documents.retain(|_, doc| doc.dirty());
         }
     }
@@ -48,6 +202,22 @@ impl State {
 pub(crate) struct FileClipboard {
     pub path: String,
     pub cut: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TreeMoveDrag {
+    pub(crate) index: usize,
+    pub(crate) workspace: String,
+    pub(crate) paths: Vec<String>,
+    pub(crate) folders: Vec<bool>,
+    pub(crate) tab_from_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RailScope {
+    #[default]
+    All,
+    Changed,
 }
 
 #[derive(Default)]
@@ -74,6 +244,56 @@ pub(crate) struct Workspace {
     pub refresh: bool,
     pub wide: Option<bool>,
     pub visible: Option<Visible>,
+    #[allow(dead_code)]
+    pub ext_pending: HashMap<u32, PendingExtended>,
+    #[allow(dead_code)]
+    pub changes: ChangesIndex,
+    #[allow(dead_code)]
+    pub changes_loaded: bool,
+    #[allow(dead_code)]
+    pub diffs: HashMap<String, DiffDoc>,
+    #[allow(dead_code)]
+    pub upload: UploadQueue,
+    #[allow(dead_code)]
+    pub operations: OperationsState,
+    #[allow(dead_code)]
+    pub conflicts: HashMap<String, ConflictState>,
+    #[allow(dead_code)]
+    pub html_large_dismissed: BTreeSet<String>,
+    #[allow(dead_code)]
+    pub svg_source: bool,
+    #[allow(dead_code)]
+    pub collapsed_search_files: BTreeSet<String>,
+    #[allow(dead_code)]
+    pub image_viewports: HashMap<String, ImageViewport>,
+    #[allow(dead_code)]
+    pub stage_menu_open: bool,
+    #[allow(dead_code)]
+    pub encoding_menu_open: bool,
+    pub editors_menu_open: bool,
+    pub preview_menu_open: bool,
+    pub context_menu: Option<FilesContextMenu>,
+    pub rail_scope: RailScope,
+    pub closing_after_save: BTreeSet<String>,
+    #[allow(dead_code)]
+    pub external_notice_open: bool,
+    #[allow(dead_code)]
+    pub last_cut_clipboard: Option<BatchClipboard>,
+    #[allow(dead_code)]
+    pub agent_folder: Option<Option<String>>,
+    #[allow(dead_code)]
+    pub agent_tabs: BTreeSet<String>,
+    #[allow(dead_code)]
+    pub outside_focus: Option<OutsidePathStat>,
+    #[allow(dead_code)]
+    pub attachment_inspector: Option<crate::composer::attachments::AttachmentInspector>,
+    #[allow(dead_code)]
+    pub last_held_attachments: Option<Vec<String>>,
+    pub multi_root: MultiRootState,
+    pub reviews: FileReviewState,
+    pub hover: HoverState,
+    pub history: FileHistoryState,
+    pub markdown_find: MarkdownFindState,
 }
 
 pub(crate) struct Pending {
@@ -128,10 +348,6 @@ pub(crate) enum Confirm {
     Discard {
         path: String,
         close: bool,
-    },
-    Overwrite {
-        path: String,
-        disk_version: String,
     },
 }
 
@@ -200,9 +416,62 @@ pub(crate) struct Copied {
     pub paths: Vec<String>,
 }
 
+#[allow(dead_code)]
+#[derive(Deserialize)]
+pub(crate) struct Moved {
+    pub paths: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum DirectDeleteStatus {
+    Done,
+    NoTrash,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+pub(crate) struct DirectDeleted {
+    pub status: DirectDeleteStatus,
+    pub paths: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+pub(crate) struct SavedCopy {
+    pub path: String,
+    pub version: String,
+    pub size: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+pub(crate) struct Uploaded {
+    pub path: String,
+    pub size: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+pub(crate) struct StatResult {
+    pub kind: StatKind,
+    pub path: String,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+pub(crate) struct HtmlPreviewUrl {
+    pub url: String,
+}
+
 pub(crate) enum Document {
     Text(Text),
     Image(ImageDoc),
+    Audio(AudioDoc),
+    Video(VideoDoc),
+    Pdf(PdfDoc),
+    Office(OfficeDoc),
     Media(MediaDoc),
     Binary(u64),
     TooLarge { size: u64, limit: Option<u64> },
@@ -358,11 +627,23 @@ impl Workspace {
             .any(|p| matches!(&p.action, Action::Write{path: file, ..} if file == path))
     }
 
+    pub fn saving_under(&self, path: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(&p.action, Action::Write { path: file, .. } if inside(file, path)))
+    }
+
     pub fn reading(&self, path: &str) -> bool {
         self.pending.values().any(|p| {
             matches!(
                 &p.action,
                 Action::Read(file) | Action::Preview(file) if file == path
+            )
+        }) || self.ext_pending.values().any(|p| {
+            matches!(
+                &p.action,
+                ExtendedAction::ReadAgentFile(file) | ExtendedAction::MediaOpen(file)
+                    if file == path
             )
         })
     }
@@ -391,6 +672,11 @@ impl Workspace {
     }
 
     pub fn forget(&mut self, path: &str) {
+        if self.documents.iter().any(|(p, doc)| {
+            inside(p, path) && matches!(doc, Document::Audio(a) if a.playing_seq.is_some())
+        }) {
+            stop_audio_preview_playback();
+        }
         self.pending.retain(|_, pending| {
             !matches!(
                 &pending.action,
@@ -401,6 +687,83 @@ impl Workspace {
         self.stale_docs.retain(|p| !inside(p, path));
         self.stale_probes.retain(|p| !inside(p, path));
         self.pending_lines.retain(|p, _| !inside(p, path));
+        self.conflicts.retain(|p, _| !inside(p, path));
+        self.diffs.retain(|p, _| !inside(p, path));
+        self.image_viewports.retain(|p, _| !inside(p, path));
+        self.agent_tabs.retain(|p| !inside(p, path));
+        self.closing_after_save.retain(|p| !inside(p, path));
+    }
+
+    /// Remaps open dirty documents and auxiliary per-path state after rename/move,
+    /// while dropping clean documents so they reload cleanly under their new names.
+    pub fn remap_moved_documents(&mut self, pairs: &[(String, String)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let mut next_docs = HashMap::with_capacity(self.documents.len());
+        for (path, doc) in std::mem::take(&mut self.documents) {
+            let mapped = remap_moved_path(&path, pairs);
+            if mapped == path {
+                next_docs.insert(path, doc);
+            } else if doc.dirty() {
+                next_docs.insert(mapped, doc);
+            }
+        }
+        self.documents = next_docs;
+        self.stale_docs = std::mem::take(&mut self.stale_docs)
+            .into_iter()
+            .map(|p| remap_moved_path(&p, pairs))
+            .collect();
+        self.stale_probes = std::mem::take(&mut self.stale_probes)
+            .into_iter()
+            .map(|p| remap_moved_path(&p, pairs))
+            .collect();
+        self.pending_lines = std::mem::take(&mut self.pending_lines)
+            .into_iter()
+            .map(|(p, line)| (remap_moved_path(&p, pairs), line))
+            .collect();
+        self.conflicts = std::mem::take(&mut self.conflicts)
+            .into_iter()
+            .map(|(p, state)| (remap_moved_path(&p, pairs), state))
+            .collect();
+        self.image_viewports = std::mem::take(&mut self.image_viewports)
+            .into_iter()
+            .map(|(p, vp)| (remap_moved_path(&p, pairs), vp))
+            .collect();
+        self.html_large_dismissed = std::mem::take(&mut self.html_large_dismissed)
+            .into_iter()
+            .map(|p| remap_moved_path(&p, pairs))
+            .collect();
+        self.closing_after_save = std::mem::take(&mut self.closing_after_save)
+            .into_iter()
+            .map(|p| remap_moved_path(&p, pairs))
+            .collect();
+        for (from, _) in pairs {
+            self.diffs.retain(|p, _| !inside(p, from));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn claim_ext(&mut self, id: usize, project: &str, token: u32) -> Option<ExtendedAction> {
+        let pending = self.ext_pending.get(&token)?;
+        if pending.id != id || pending.project != project {
+            return None;
+        }
+        self.ext_pending.remove(&token).map(|p| p.action)
+    }
+
+    #[allow(dead_code)]
+    pub fn busy_any(&self) -> bool {
+        self.busy()
+            || self.ext_pending.values().any(|p| {
+                matches!(
+                    p.action,
+                    ExtendedAction::Move { .. }
+                        | ExtendedAction::Upload { .. }
+                        | ExtendedAction::DirectDelete { .. }
+                        | ExtendedAction::SaveCopy { .. }
+                )
+            })
     }
 
     pub fn watch_session_stale(&self, owner_current: impl Fn(usize) -> bool) -> bool {
@@ -409,12 +772,12 @@ impl Workspace {
 
     pub fn mark_changed(&mut self, active_path: Option<&str>) {
         self.refresh = true;
+        self.changes_loaded = false;
+        self.diffs.clear();
+        self.hover.invalidate_cache();
         if matches!(self.confirm, Some(Confirm::Delete { .. })) || self.preparing_delete() {
             self.cancel_delete();
             self.error = Some(Failure::Changed);
-        }
-        if matches!(self.confirm, Some(Confirm::Overwrite { .. })) {
-            self.confirm = None;
         }
         let saving_paths: BTreeSet<String> = self
             .pending
@@ -521,12 +884,22 @@ pub(crate) fn relative_path(root: &str, input: &str) -> Option<String> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Listing {
+    #[serde(default)]
     paths: Vec<String>,
+    #[serde(default)]
     folders: Vec<String>,
+    #[serde(default)]
     ignored: Vec<String>,
+    #[serde(default)]
     ignored_folders: Vec<String>,
+    #[serde(default)]
+    partial_folders: Vec<String>,
+    #[serde(default)]
     external_symlinks: Vec<String>,
+    #[serde(default)]
     truncated: bool,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -569,6 +942,12 @@ pub(crate) enum Note {
 pub(crate) struct Tree {
     pub children: HashMap<String, Vec<Entry>>,
     pub lazy: BTreeSet<String>,
+    #[allow(dead_code)]
+    pub partial_folders: BTreeSet<String>,
+    #[allow(dead_code)]
+    pub external_symlinks: Vec<String>,
+    #[allow(dead_code)]
+    pub digest: Option<String>,
     pub truncated: bool,
     names: Vec<(String, Entry)>,
     mentions: Option<Matches>,
@@ -625,14 +1004,23 @@ impl Tree {
         let list: Listing = serde_json::from_value(value).map_err(|_| Failure::Failed)?;
         let mut tree = Self {
             truncated: list.truncated,
+            digest: list.digest,
             ..Self::default()
         };
         let mut entries = HashMap::<String, (Kind, bool)>::new();
         let root = folder.unwrap_or_default();
         tree.children.entry(root.to_owned()).or_default();
+        for partial in &list.partial_folders {
+            tree.lazy.insert(partial.clone());
+            tree.partial_folders.insert(partial.clone());
+        }
+        tree.external_symlinks = list.external_symlinks.clone();
+        tree.external_symlinks.sort();
+        tree.external_symlinks.dedup();
         for (paths, kind, ignored) in [
             (list.paths, Kind::File, false),
             (list.folders, Kind::Folder, false),
+            (list.partial_folders, Kind::Folder, false),
             (list.ignored, Kind::File, true),
             (list.ignored_folders, Kind::Folder, true),
             (list.external_symlinks, Kind::External, false),
@@ -677,11 +1065,61 @@ impl Tree {
         Ok(tree)
     }
 
+    /// Returns `Ok(None)` when the host confirmed the previously cached `digest` is unchanged.
+    #[allow(dead_code)]
+    pub fn parse_if_changed(value: Value) -> Result<Option<Self>, Failure> {
+        if value.get("unchanged").and_then(Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        Self::parse(value, None).map(Some)
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.truncated |= other.truncated;
         self.lazy.extend(other.lazy);
+        self.partial_folders.extend(other.partial_folders);
+        for link in other.external_symlinks {
+            if !self.external_symlinks.contains(&link) {
+                self.external_symlinks.push(link);
+            }
+        }
+        self.external_symlinks.sort();
         self.children.extend(other.children);
         self.names.extend(other.names);
+    }
+
+    #[allow(dead_code)]
+    pub fn has_entry(&self, path: &str) -> bool {
+        self.kind(path).is_some()
+            || self.partial_folders.contains(path)
+            || self.lazy.contains(path)
+            || self.children.contains_key(path)
+    }
+
+    #[allow(dead_code)]
+    pub fn visible_external_symlinks(&self, show_ignored: bool) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .external_symlinks
+            .iter()
+            .filter(|link| show_ignored || !self.is_ignored(link))
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn format_external_symlink_preview(
+        paths: &[String],
+        max_items: usize,
+    ) -> (Vec<String>, usize) {
+        if max_items == 0 {
+            return (Vec::new(), paths.len());
+        }
+        let visible = paths.iter().take(max_items).cloned().collect();
+        let overflow = paths.len().saturating_sub(max_items);
+        (visible, overflow)
     }
 
     /// Ranks matching files by fuzzy subsequence score (favoring consecutive runs,
@@ -1020,18 +1458,18 @@ mod tests {
             Some(Confirm::Discard { ref path, close: false }) if path == "saving.bin"
         ));
 
-        // Overwrite confirmation is invalidated when disk changes again.
-        ws.confirm = Some(Confirm::Overwrite {
-            path: "active.bin".into(),
-            disk_version: "b".repeat(64),
-        });
-        ws.mark_changed(Some("active.bin"));
-        assert!(ws.confirm.is_none());
-
         // Controlled probe queue consumes once (no polling/refresh loop).
         ws.queue_probe("active.bin");
         assert!(ws.take_stale_probe("active.bin"));
         assert!(!ws.take_stale_probe("active.bin"));
+
+        // Remapping moved paths preserves auxiliary state for moved entries and clears diffs.
+        ws.pending_lines.insert("src/a.rs".into(), 42);
+        ws.closing_after_save.insert("src/a.rs".into());
+        ws.remap_moved_documents(&[("src".into(), "pkg/src".into())]);
+        assert_eq!(ws.pending_lines.get("pkg/src/a.rs"), Some(&42));
+        assert!(ws.closing_after_save.contains("pkg/src/a.rs"));
+        assert!(!ws.pending_lines.contains_key("src/a.rs"));
     }
 
     #[test]
@@ -1168,5 +1606,85 @@ mod tests {
             "late-nonce".into(),
         ));
         assert!(ws.revealing());
+    }
+
+    #[test]
+    fn parses_partial_folders_optional_fields_unchanged_digest_and_ext_pending() {
+        // Minimal listing without optional ignored/external fields must parse cleanly.
+        let minimal =
+            Tree::parse(json!({"paths": ["README.md"], "truncated": false}), None).unwrap();
+        assert_eq!(minimal.kind("README.md"), Some(Kind::File));
+
+        // Unchanged digest short-circuits tree rebuild.
+        assert!(
+            Tree::parse_if_changed(json!({"unchanged": true, "digest": "d1"}))
+                .unwrap()
+                .is_none()
+        );
+
+        // Partial folders register as lazy non-ignored folders.
+        let with_partial = Tree::parse(
+            json!({
+                "paths": ["src/a.rs"],
+                "partialFolders": ["huge"],
+                "externalSymlinks": ["ext-a", "ext-b"],
+                "truncated": true,
+                "digest": "d2"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(with_partial.digest.as_deref(), Some("d2"));
+        assert!(with_partial.lazy.contains("huge"));
+        assert!(with_partial.partial_folders.contains("huge"));
+        assert!(with_partial.has_entry("huge"));
+        let (shown, overflow) = Tree::format_external_symlink_preview(
+            &with_partial.visible_external_symlinks(false),
+            1,
+        );
+        assert_eq!(shown, vec!["ext-a"]);
+        assert_eq!(overflow, 1);
+
+        // Extended pending tokens enforce exact session & project isolation and clear on disconnect.
+        let mut state = State::default();
+        let ws = state.projects.entry(0).or_default();
+        ws.ext_pending.insert(
+            77,
+            PendingExtended {
+                id: 2,
+                project: "wt".into(),
+                action: ExtendedAction::Move {
+                    paths: vec!["a.rs".into()],
+                    folder: "dst".into(),
+                },
+            },
+        );
+        assert!(ws.busy_any());
+        assert!(ws.claim_ext(1, "wt", 77).is_none());
+        assert!(ws.claim_ext(2, "other", 77).is_none());
+        assert!(matches!(
+            ws.claim_ext(2, "wt", 77),
+            Some(ExtendedAction::Move { .. })
+        ));
+        ws.ext_pending.insert(
+            78,
+            PendingExtended {
+                id: 2,
+                project: "wt".into(),
+                action: ExtendedAction::MediaOpen("/tmp/shot.png".into()),
+            },
+        );
+        ws.ext_pending.insert(
+            79,
+            PendingExtended {
+                id: 2,
+                project: "wt".into(),
+                action: ExtendedAction::ReadAgentFile("/home/u/.agent/plan.md".into()),
+            },
+        );
+        assert!(ws.reading("/tmp/shot.png"));
+        assert!(ws.reading("/home/u/.agent/plan.md"));
+        assert!(!ws.reading("other.png"));
+        assert!(!ws.busy_any());
     }
 }

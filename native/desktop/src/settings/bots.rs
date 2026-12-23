@@ -6,7 +6,7 @@ use super::{
     Settings,
     controls::{
         card, first_group_head, group_head, page_header, primary_btn, secondary_btn,
-        setting_block_row, setting_row, switch_btn,
+        setting_block_row, setting_content, setting_row, switch_btn,
     },
 };
 use crate::{
@@ -186,6 +186,7 @@ pub(super) fn render(
     let input = this.bot_limit_input(window, cx);
     let state = this.settings.row_state();
     let invalid = this.settings.bot_limit.invalid;
+    let can_import = this.services_ready() && !this.is_remote_workspace();
     let manage = row()
         .gap(px(8.))
         .flex_wrap()
@@ -197,6 +198,19 @@ pub(super) fn render(
             cx,
             |this, window, cx| this.open_channel_plugins(window, cx),
         ))
+        .when(can_import, |el| {
+            el.child(secondary_btn(
+                t,
+                "settings-bot-import",
+                t.tr("Import Bot…", "导入 Bot…"),
+                Some("InboxDownloadIcon"),
+                cx,
+                |this, window, cx| {
+                    this.close_settings(window, cx);
+                    this.open_migration_bot_import_entry(window, cx);
+                },
+            ))
+        })
         .child(
             primary_btn(
                 t,
@@ -216,15 +230,12 @@ pub(super) fn render(
             .border_1()
             .border_color(t.c("control-on").opacity(0.17)),
         );
+    let sorted = this.live_bots.sorted_bots();
+    let total_bots = sorted.len();
     let mut quick = row().flex_wrap().gap(px(6.));
-    for (i, bot) in this.live_bots.sorted_bots().into_iter().take(3).enumerate() {
+    for (i, bot) in sorted.into_iter().take(3).enumerate() {
         let id = bot.id.clone();
-        let avatar = crate::pages::kit::bot_avatar_box(
-            bot.avatar.palette(),
-            bot.avatar.badge_name(&bot.name),
-            16.,
-            t,
-        );
+        let avatar = this.render_live_bot_avatar_quiet(bot, 16.);
         quick = quick.child(
             secondary_btn(
                 t,
@@ -243,6 +254,24 @@ pub(super) fn render(
             .child(avatar)
             .child(bot.name.clone()),
         );
+    }
+    if total_bots > 3 {
+        let all_label = if t.zh {
+            format!("查看全部 ({total_bots})")
+        } else {
+            format!("All Bots ({total_bots})")
+        };
+        quick = quick.child(secondary_btn(
+            t,
+            "settings-bot-all",
+            &all_label,
+            None,
+            cx,
+            |this, window, cx| {
+                this.close_settings(window, cx);
+                this.navigate(Page::Bots, window, cx);
+            },
+        ));
     }
     let name = t.setting("agents.bots.manage.name");
     let description = t.setting("agents.bots.manage.description");
@@ -308,6 +337,59 @@ pub(super) fn render(
                     ),
             )
         });
+    let mcp_rows: Vec<(String, String, String, String)> = this
+        .live_bots
+        .sorted_bots()
+        .into_iter()
+        .flat_map(|bot| {
+            bot.mcp_tool_grants.iter().map(move |g| {
+                (
+                    bot.id.clone(),
+                    bot.name.clone(),
+                    g.server.clone(),
+                    g.tool.clone(),
+                )
+            })
+        })
+        .collect();
+    let mut mcp_card = card(t, false);
+    for (mi, (bot_id, bot_name, server, tool)) in mcp_rows.iter().enumerate() {
+        let title = format!("{server} · {tool}");
+        let sub = if t.zh {
+            format!("Bot：{bot_name}")
+        } else {
+            format!("Bot: {bot_name}")
+        };
+        let bid = bot_id.clone();
+        let srv = server.clone();
+        let tl = tool.clone();
+        let row = setting_content(
+            t,
+            state,
+            &title,
+            Some(sub.as_str()),
+            secondary_btn(
+                t,
+                ("settings-bot-mcp-revoke", mi),
+                t.tr("Revoke", "撤销"),
+                None,
+                cx,
+                move |this, _, cx| {
+                    let mut patch = serde_json::Map::new();
+                    patch.insert(
+                        "grantChanges".into(),
+                        serde_json::json!({
+                            "removeMcpTools": [{ "server": srv, "tool": tl }]
+                        }),
+                    );
+                    this.patch_live_bot(bid.clone(), patch, cx);
+                },
+            ),
+        )
+        .id(("settings-bot-mcp", mi));
+        mcp_card = mcp_card.child(state.apply(row, "bots-mcp-tools", t, mi == 0, &title));
+    }
+
     col()
         .child(page_header(
             t,
@@ -391,6 +473,16 @@ pub(super) fn render(
                 },
             ),
         )))
+        .when(!mcp_rows.is_empty(), |el| {
+            el.child(group_head(
+                t,
+                t.tr("Bot MCP tool grants", "Bot 持久 MCP 工具授权"),
+                None,
+                None,
+                None,
+            ))
+            .child(mcp_card)
+        })
 }
 
 #[cfg(test)]

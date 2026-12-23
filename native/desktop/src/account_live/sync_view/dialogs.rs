@@ -603,6 +603,16 @@ impl Workbench {
                         t.setting("sync.dialogs.key.title"),
                         t.setting("sync.dialogs.key.description"),
                     ))
+                    .when(snap.has_key, |el| {
+                        el.child(info_banner(
+                            t,
+                            "AlertCircleIcon",
+                            "settings-warn-bg",
+                            "settings-warn-ink",
+                            t.setting("sync.dialogs.key.receiveWarn").to_owned(),
+                            None,
+                        ))
+                    })
                     .child(
                         surface(t).child(self.handoff_panel(snap, cx).unwrap_or_else(|| {
                             div()
@@ -613,7 +623,11 @@ impl Workbench {
                     )
                     .child(key_footer(
                         t,
-                        (!snap.has_key
+                        ((!snap.has_key
+                            || matches!(
+                                snap.problem,
+                                Some(SyncProblem::Key | SyncProblem::Generation)
+                            ))
                             && snap.handoff.as_ref().is_none_or(|h| {
                                 h.status != super::super::sync::TransferStatus::Pending
                             }))
@@ -673,7 +687,12 @@ impl Workbench {
                         state.draft_error(),
                         cx,
                     ))
-                    .child(key_footer(t, Some(DialogKind::Receive), cx)),
+                    .child(key_footer(
+                        t,
+                        (!snap.has_key || snap.handoff_peers.is_some())
+                            .then_some(DialogKind::Receive),
+                        cx,
+                    )),
             ),
         };
         let panel = col()

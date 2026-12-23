@@ -12,6 +12,10 @@ use super::kit::{
 };
 use crate::{
     Page, Workbench,
+    bots_live::{
+        BotLevel,
+        avatar::{BotPreset, render_origami_tile},
+    },
     sidebar::agent_mark_color,
     ui::{col, icon, row},
 };
@@ -20,17 +24,21 @@ use crate::{
 struct CreatedBot {
     name: String,
     handle: String,
+    preset: BotPreset,
     palette: BotPalette,
     agent: &'static str,
+    chat_level: BotLevel,
     role: String,
     projects: Vec<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct BotsState {
+    preset: BotPreset,
     palette: BotPalette,
     palette_open: bool,
     agent_idx: usize,
+    chat_level: BotLevel,
     handle_touched: bool,
     granted_projects: Vec<String>,
     created: Option<CreatedBot>,
@@ -242,9 +250,9 @@ impl Workbench {
                 this.pages.bots.palette_open = !this.pages.bots.palette_open;
                 cx.notify();
             }))
-            .child(bot_avatar_box(
+            .child(render_origami_tile(
+                self.pages.bots.preset,
                 self.pages.bots.palette,
-                trimmed_name,
                 56.0,
                 t,
             ))
@@ -329,8 +337,44 @@ impl Workbench {
         }
 
         let palette_picker = self.pages.bots.palette_open.then(|| {
+            let cur_pal = self.pages.bots.palette;
             surface_card(t)
                 .p(px(10.0))
+                .gap(px(8.0))
+                .child(row().flex_wrap().gap(px(6.0)).children(
+                    BotPreset::ALL.into_iter().enumerate().map(|(i, preset)| {
+                        let active = self.pages.bots.preset == preset;
+                        row()
+                            .id(("bot-preset-swatch", i))
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .gap(px(5.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if active {
+                                t.c("border-strong")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if active {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-app")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pages.bots.preset = preset;
+                                cx.notify();
+                            }))
+                            .child(render_origami_tile(preset, cur_pal, 18.0, t))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-primary"))
+                                    .child(preset.label(t)),
+                            )
+                    }),
+                ))
                 .child(row().flex_wrap().gap(px(8.0)).children(
                     BotPalette::ALL.into_iter().enumerate().map(|(i, pal)| {
                         let active = self.pages.bots.palette == pal;
@@ -411,6 +455,46 @@ impl Workbench {
                             .child(agent_display_name(agent_mark)),
                     )
                     .child(icon("ArrowDown01Icon", 12.0, t.c("text-tertiary"))),
+            )
+            .child(
+                row()
+                    .id("bot-cycle-level")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if self.pages.bots.chat_level == BotLevel::Full {
+                        t.c("warning")
+                    } else {
+                        t.c("border-default")
+                    })
+                    .bg(t.c("bg-surface"))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pages.bots.chat_level = this.pages.bots.chat_level.next();
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "Shield01Icon",
+                        13.0,
+                        if self.pages.bots.chat_level == BotLevel::Full {
+                            t.c("warning")
+                        } else {
+                            t.c("icon-default")
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(if self.pages.bots.chat_level == BotLevel::Full {
+                                t.c("warning")
+                            } else {
+                                t.c("text-primary")
+                            })
+                            .child(self.pages.bots.chat_level.label(t)),
+                    ),
             );
 
         // Role section with example templates & real multiline Textarea
@@ -791,8 +875,10 @@ impl Workbench {
                             this.pages.bots.created = Some(CreatedBot {
                                 name,
                                 handle,
+                                preset: this.pages.bots.preset,
                                 palette: this.pages.bots.palette,
                                 agent: BOT_AGENTS[this.pages.bots.agent_idx % BOT_AGENTS.len()],
+                                chat_level: this.pages.bots.chat_level,
                                 role,
                                 projects: this.pages.bots.granted_projects.clone(),
                             });
@@ -869,6 +955,15 @@ impl Workbench {
                 t.tr("This computer", "本机"),
                 t.c("bg-subtle"),
                 t.c("text-secondary"),
+            ))
+            .child(pill_badge(
+                bot.chat_level.label(t),
+                t.c("bg-subtle"),
+                if bot.chat_level == BotLevel::Full {
+                    t.c("warning")
+                } else {
+                    t.c("text-secondary")
+                },
             ));
         for p in &bot.projects {
             grants_row = grants_row.child(pill_badge(
@@ -920,7 +1015,7 @@ impl Workbench {
                     .child(
                         row()
                             .gap(px(10.0))
-                            .child(bot_avatar_box(bot.palette, &bot.name, 34.0, t))
+                            .child(render_origami_tile(bot.preset, bot.palette, 34.0, t))
                             .child(
                                 col()
                                     .child(
@@ -980,7 +1075,7 @@ impl Workbench {
                     .px(px(24.0))
                     .py(px(36.0))
                     .gap(px(10.0))
-                    .child(bot_avatar_box(bot.palette, &bot.name, 56.0, t))
+                    .child(render_origami_tile(bot.preset, bot.palette, 56.0, t))
                     .child(
                         div()
                             .font_family("Manrope")

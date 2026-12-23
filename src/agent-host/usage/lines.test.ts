@@ -114,6 +114,19 @@ describe('eachLine (native Rust line scanner)', () => {
     )
     expect(longSeen).toEqual([2 * 64 * 1024 + 7])
     expect(longEnd).toBe(2 * 64 * 1024 + 8)
+
+    const multiSeen: string[] = []
+    await eachLine(
+      chunkSource([
+        Buffer.from('skip me\n{"type":"cost-st'),
+        Buffer.from('ate","v":1}\n{"us'),
+        Buffer.from('age":2}\nignored\n'),
+      ]),
+      0,
+      (text) => multiSeen.push(text),
+      { contains: ['"usage"', '{"type":"cost-state"'] },
+    )
+    expect(multiSeen).toEqual(['{"type":"cost-state","v":1}', '{"usage":2}'])
   })
 
   it('batches lines across the native boundary and propagates kernel errors loudly', async () => {
@@ -124,7 +137,7 @@ describe('eachLine (native Rust line scanner)', () => {
     const spyKernel: NativeUsageKernel = {
       NativeLineScanner: class implements LineScannerHandle {
         private readonly inner: LineScannerHandle
-        constructor(start: number, contains?: string) {
+        constructor(start: number, contains?: string | string[]) {
           this.inner = createLineScanner(start, contains)
         }
         get offset(): number {
@@ -235,7 +248,7 @@ describe('eachLine (native Rust line scanner)', () => {
     const abortKernel: NativeUsageKernel = {
       NativeLineScanner: class implements LineScannerHandle {
         private readonly inner: LineScannerHandle
-        constructor(start: number, contains?: string) {
+        constructor(start: number, contains?: string | string[]) {
           this.inner = createLineScanner(start, contains)
         }
         get offset(): number {
@@ -280,7 +293,7 @@ describe('eachLine (native Rust line scanner)', () => {
     const errorKernel: NativeUsageKernel = {
       NativeLineScanner: class implements LineScannerHandle {
         private readonly inner: LineScannerHandle
-        constructor(start: number, contains?: string) {
+        constructor(start: number, contains?: string | string[]) {
           this.inner = createLineScanner(start, contains)
         }
         get offset(): number {

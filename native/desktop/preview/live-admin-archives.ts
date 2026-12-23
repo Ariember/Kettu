@@ -15,6 +15,7 @@ import { longEnough, queryWords } from '@shared/search-fold'
 import { projectTranscriptEntries } from './live-bots'
 import { sameProjectPath } from './live-projects'
 import type { ThreadEntry } from '@shared/thread'
+import type { TaskSummary } from '@shared/workflow'
 import type { ServiceContext } from './live-services'
 import { parseEntryId, PreviewError } from './protocol'
 
@@ -151,6 +152,7 @@ export class ArchivedLibrary {
   private readonly rows = new Map<number, Target>()
   private readonly projectRows = new Map<number, Target>()
   private readonly searchRows = new Map<number, Target>()
+  private readonly archivedTasks = new Map<string, { projectName: string }>()
   private searchExpires = 0
   private history?: Transcript
   private readonly projects = new Map<number, string | null>()
@@ -161,6 +163,7 @@ export class ArchivedLibrary {
   private nextKey = randomInt(0x1000_0000, 0x8000_0000)
   private generation = 0
   private revision = 0
+  private tasksRevision = 0
   private cursor: string | null = null
   private filters = ''
   private applying = false
@@ -187,6 +190,7 @@ export class ArchivedLibrary {
     this.rows.clear()
     this.projectRows.clear()
     this.searchRows.clear()
+    this.archivedTasks.clear()
     this.history = undefined
     this.review = undefined
     this.removal = undefined
@@ -691,8 +695,109 @@ export class ArchivedLibrary {
     return JSON.stringify(children.map(signature).sort())
   }
 
+  private projectArchivedTasks(rawList: readonly TaskSummary[]) {
+    if (!Array.isArray(rawList)) throw new PreviewError('request_failed')
+    const projected: {
+      id: string
+      title: string
+      workflowName: string
+      status: string
+      projectName: string
+      archivedAt: number
+      stepDone: number
+      stepTotal: number
+    }[] = []
+    for (const t of rawList) {
+      if (!t || typeof t !== 'object') continue
+      if (t.archivedAt === null || t.archivedAt === undefined) continue
+      const id = parseEntryId(t.id)
+      if (!id) continue
+      const archivedAt =
+        typeof t.archivedAt === 'number' && Number.isFinite(t.archivedAt)
+          ? Math.trunc(t.archivedAt)
+          : typeof t.updatedAt === 'number' && Number.isFinite(t.updatedAt)
+            ? Math.trunc(t.updatedAt)
+            : 0
+      const rawPath = typeof t.projectPath === 'string' && t.projectPath ? t.projectPath : null
+      const projectName =
+        (rawPath && cleanLabel(this.ctx.projectDirectory?.get?.(rawPath)?.name)) ||
+        projectLabel(rawPath)
+      const status =
+        t.status === 'running' ||
+        t.status === 'done' ||
+        t.status === 'dropped' ||
+        t.status === 'cancelled'
+          ? t.status
+          : 'done'
+      const steps: TaskSummary['steps'] = Array.isArray(t.steps) ? t.steps : []
+      const stepDone = steps.filter((s) => s && typeof s === 'object' && s.state === 'done').length
+      projected.push({
+        id,
+        title: cleanLabel(t.title) || id,
+        workflowName: cleanLabel(t.workflowName) || '',
+        status,
+        projectName,
+        archivedAt,
+        stepDone,
+        stepTotal: steps.length,
+      })
+    }
+    projected.sort((a, b) => b.archivedAt - a.archivedAt)
+    this.archivedTasks.clear()
+    for (const item of projected) {
+      this.archivedTasks.set(item.id, { projectName: item.projectName })
+    }
+    return projected
+  }
+
+  private async listArchivedTasks(request: Row) {
+    exact(request)
+    const rawList = await this.ctx.port.request('tasks.list', undefined)
+    if (this.closed) throw new PreviewError('session_closed')
+    const tasks = this.projectArchivedTasks(rawList)
+    return {
+      action: 'archives',
+      request: 'listTasks',
+      revision: ++this.tasksRevision,
+      tasks,
+    }
+  }
+
+  private async restoreArchivedTask(request: Row) {
+    exact(request, 'taskId', 'confirmed')
+    if (request.confirmed !== true) throw new PreviewError('operation_restricted')
+    const taskId = parseEntryId(request.taskId)
+    if (!taskId) throw new PreviewError('invalid_request')
+    const tracked = this.archivedTasks.get(taskId)
+    if (!tracked) throw new PreviewError('operation_restricted')
+    const updated = await this.ctx.port.request('tasks.update', { taskId, archived: false })
+    if (this.closed) throw new PreviewError('session_closed')
+    if (
+      !updated ||
+      typeof updated !== 'object' ||
+      updated.id !== taskId ||
+      updated.archivedAt != null
+    ) {
+      throw new PreviewError('conflict')
+    }
+    const afterList = await this.ctx.port.request('tasks.list', undefined)
+    if (this.closed) throw new PreviewError('session_closed')
+    const tasks = this.projectArchivedTasks(afterList)
+    if (tasks.some((t) => t.id === taskId)) throw new PreviewError('conflict')
+    return {
+      action: 'archives',
+      request: 'restoreTask',
+      revision: ++this.tasksRevision,
+      taskId,
+      projectName: tracked.projectName,
+      tasks,
+    }
+  }
+
   async handle(request: Row) {
     if (this.closed) throw new PreviewError('session_closed')
+    if (request.request === 'listTasks') return this.listArchivedTasks(request)
+    if (request.request === 'restoreTask') return this.restoreArchivedTask(request)
     if (this.applying && !(this.reviewing && request.request === 'cancel'))
       throw new PreviewError('session_busy')
     if (request.request === 'list') return this.list(request)

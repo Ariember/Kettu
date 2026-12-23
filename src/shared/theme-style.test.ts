@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  BUILTIN_THEME_ID,
   contrastRatio,
   MIN_CONTRAST,
   parseColor,
@@ -9,6 +10,7 @@ import {
   type ThemeColors,
   type ThemeToken,
 } from './themes'
+import { emptyThemeTweak, resolveEffectiveTheme, type ThemeTweakRecord } from './theme-tweaks'
 import {
   GRADIENT_TARGET_SELECTORS,
   resolvePreviewColors,
@@ -16,6 +18,7 @@ import {
   resolveThemeColors,
   THEME_PREVIEW_TOKENS,
   themeCss,
+  themeReplacesPalette,
 } from './theme-style'
 
 function themeWith(darkColors: ThemeColors, lightColors: ThemeColors = {}): Theme {
@@ -26,6 +29,36 @@ function themeWith(darkColors: ThemeColors, lightColors: ThemeColors = {}): Them
     dark: { colors: darkColors },
   }
 }
+
+describe('themeReplacesPalette', () => {
+  const tweaked = (record: ThemeTweakRecord): boolean =>
+    themeReplacesPalette(
+      BUILTIN_THEME_ID,
+      resolveEffectiveTheme(
+        { installed: [], chosen: BUILTIN_THEME_ID, failed: null, tweaks: { kettu: record } },
+        BUILTIN_THEME_ID,
+      ),
+    )
+
+  it('keeps the built-in palette under tweaks that set no palette color', () => {
+    const tweak = emptyThemeTweak()
+    expect(tweaked({ tweak, hasCss: true })).toBe(false)
+    expect(tweaked({ tweak: { ...tweak, fonts: { prose: 'system' } } })).toBe(false)
+    expect(tweaked({ tweak: { ...tweak, light: { colors: { 'code-inline': '#1d63c4' } } } })).toBe(
+      false,
+    )
+    expect(tweaked({ tweak: { ...tweak, dark: { colors: { 'text-primary': '#eef2f6' } } } })).toBe(
+      true,
+    )
+  })
+
+  it('follows an installed theme that sets colors or has CSS, and nothing while none shows', () => {
+    expect(themeReplacesPalette('aurora', themeWith({ 'text-primary': '#102030' }))).toBe(true)
+    expect(themeReplacesPalette('aurora', themeWith({}), true)).toBe(true)
+    expect(themeReplacesPalette('aurora', themeWith({}))).toBe(false)
+    expect(themeReplacesPalette(BUILTIN_THEME_ID, null)).toBe(false)
+  })
+})
 
 describe('themeCss gradient background tokens', () => {
   it('defines gradient target selectors and emits rules for every THEME_BACKGROUND_TOKENS entry', () => {
@@ -360,5 +393,105 @@ describe('resolvePreviewColors and resolveThemeColors (#8070)', () => {
     for (const token of THEME_PREVIEW_TOKENS) {
       expect(fromUndefined[token]).toBe(LIGHT_BUILTIN[token])
     }
+  })
+
+  it('derives promoted renderer and area tokens from base palette tokens when omitted (#8591)', () => {
+    const paletteOnly: ThemeColors = {
+      'bg-app': '#eceff4',
+      'bg-surface': '#eceff4',
+      'bg-subtle': '#d8dee9',
+      'bg-code-block': '#e5e9f0',
+      'text-primary': '#2e3440',
+      'text-tertiary': '#4c566a',
+      attention: '#9a5641',
+      'attention-dot': '#d08770',
+      info: '#42638c',
+      warning: '#816424',
+      danger: '#9e444e',
+      success: '#576f41',
+      merged: '#6f4d69',
+      'ansi-blue': '#42638c',
+      'ansi-cyan': '#456f6f',
+      'ansi-magenta': '#6f4d69',
+    }
+    const resolved = resolveThemeColors(paletteOnly, LIGHT_BUILTIN)
+    expect(resolved['limit-ok']).toBe('#42638c')
+    expect(resolved['limit-warn']).toBe('#816424')
+    expect(resolved['limit-bad']).toBe('#9e444e')
+    expect(resolved['diff-bg']).toBe('#e5e9f0')
+    expect(resolved['diff-modified']).toBe('#9a5641')
+    expect(resolved['diff-gutter-fg']).toBe('#4c566a')
+    expect(resolved['diff-separator-bg']).toBe('#d8dee9')
+    expect(resolved['terminal-match-fg']).toBe('#2e3440')
+    expect(resolved['terminal-match-active']).toBe('#9a5641')
+    expect(resolved['terminal-match-active-fg']).toBe('#eceff4')
+    expect(resolved['diagram-node-bg']).toBe('#eceff4')
+    expect(resolved['diagram-cluster-bg']).toBe('#d8dee9')
+    expect(resolved['tray-ink']).toBe('#2e3440')
+    expect(resolved['tray-accent']).toBe('#9a5641')
+    expect(resolved['kind-web']).toBe('#456f6f')
+    expect(resolved['kind-document']).toBe('#42638c')
+    expect(resolved['bot-avatar-fox-paper']).toBe('#d08770')
+    expect(resolved['pane-asks']).toBe('#6f4d69')
+    expect(resolved['composer-ultra-text']).toBe('#6f4d69')
+  })
+
+  it('derives toast-* tokens from the theme surface palette only when bg-surface is set and toast is omitted', () => {
+    const tinted = resolveThemeColors(
+      {
+        'bg-surface': '#eceff4',
+        'text-primary': '#2e3440',
+        'text-tertiary': '#4c566a',
+        success: '#576f41',
+        warning: '#816424',
+        info: '#42638c',
+      },
+      LIGHT_BUILTIN,
+    )
+    expect(tinted.toast).toBe('#eceff4')
+    expect(tinted['toast-foreground']).toBe('#2e3440')
+    expect(tinted['toast-muted']).toBe('#4c566a')
+    expect(tinted['toast-success']).toBe('#576f41')
+    expect(tinted['toast-warning']).toBe('#816424')
+    expect(tinted['toast-info']).toBe('#42638c')
+
+    // Explicit toast color keeps its own polarity instead of inheriting light text-primary.
+    const customToast = resolveThemeColors(
+      {
+        'bg-surface': '#ffffff',
+        'text-primary': '#1c1b18',
+        toast: '#221144',
+        'toast-foreground': '#f7eefc',
+      },
+      LIGHT_BUILTIN,
+    )
+    expect(customToast.toast).toBe('#221144')
+    expect(customToast['toast-foreground']).toBe('#f7eefc')
+
+    // Minimal theme omitting bg-surface keeps the built-in toast pair intact.
+    const minimal = resolveThemeColors(
+      {
+        'bg-app': '#fff8ee',
+        'text-primary': '#221a10',
+      },
+      builtinPalette({
+        toast: '#161c24',
+        'toast-foreground': '#e9edf2',
+      }),
+    )
+    expect(minimal.toast).toBe('#161c24')
+    expect(minimal['toast-foreground']).toBe('#e9edf2')
+  })
+})
+
+describe('themeCss heights', () => {
+  it('scales the heights a theme sets with the interface text size, and nothing else', () => {
+    const css = themeCss({
+      ...themeWith({}),
+      tokens: { 'row-height': 34, 'top-bar': 48, radius: 8 },
+    })
+    expect(css).toContain('--row-height: calc(34px * var(--ui-scale, 1))')
+    expect(css).toContain('--top-bar: 48px')
+    expect(css).toContain('--radius: 8px')
   })
 })

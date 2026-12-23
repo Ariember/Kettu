@@ -239,6 +239,8 @@ export interface SyncConflictCopy {
   id: string
   domain: ConfigSyncDomain
   itemId: string
+  /** The names that lead to the entry in conflict, when it is one entry of a setting. */
+  entry?: string[]
   detectedAt: number
   localUpdatedAt: number
   remoteUpdatedAt: number
@@ -285,6 +287,8 @@ export interface SyncBackupSnapshot {
   optionalDomains?: SyncOptionalDomains
   itemCount: number
   sizeBytes: number
+  /** Taken by a sync the user did not start. These have a limit of their own. */
+  automatic?: true
 }
 
 /** 可选同步扩展域的显式开关（模型服务商结构默认关闭）。 */
@@ -307,6 +311,11 @@ export const DEFAULT_SYNC_OPTIONAL_DOMAINS: Readonly<SyncOptionalDomains> = {
 export type SyncStateKind =
   'disabled' | 'locked' | 'idle' | 'syncing' | 'pro_required' | 'generation_mismatch' | 'error'
 
+/** Sync errors the settings page explains instead of showing their text. */
+export type SyncErrorCode =
+  /** Data in the cloud does not decrypt with this device's master key. */
+  'key_mismatch'
+
 /** 暴露给主进程与客户端的同步状态总览。 */
 export interface SyncStatusSummary {
   state: SyncStateKind
@@ -323,6 +332,7 @@ export interface SyncStatusSummary {
   enabledDomains: ConfigSyncDomain[]
   optionalDomains: SyncOptionalDomains
   error: string | null
+  errorCode?: SyncErrorCode
 }
 
 /** 远端密文库的状态响应。 */
@@ -569,6 +579,8 @@ export interface ConfigSyncConflictItem {
   id: string
   domain: ConfigSyncDomain
   itemId: string
+  /** Set when one entry of a setting is in conflict, of which only one side can be kept. */
+  entry?: string[]
   title: string
   detectedAt: number
   localUpdatedAt: number
@@ -684,6 +696,8 @@ export interface ConfigSyncState {
   onlinePeers: ConfigSyncOnlinePeer[]
   managePlanUrl: string
   error: string | null
+  /** Set when `error` has one; hosts before it was added leave it out. */
+  errorCode?: SyncErrorCode
 }
 
 /** 渲染层 `window.kettu.configSync` 统一接口契约。 */
@@ -931,8 +945,13 @@ export function resolveSyncHandoffDialogView(
     keyInitialized &&
     handoff?.direction === 'outgoing' &&
     handoff.status === 'completed'
-  const role: SyncHandoffDialogRole =
-    !keyInitialized || hasLiveOutgoingCompletion ? 'receive' : 'send'
+  // A device that has a key receives another one only when asked to, or while a request runs.
+  const receives =
+    preferredRole === 'receive' ||
+    (preferredRole === undefined &&
+      handoff?.direction === 'outgoing' &&
+      handoff.status === 'pending')
+  const role: SyncHandoffDialogRole = !keyInitialized || receives ? 'receive' : 'send'
   const pendingIncomingHandoff =
     handoff?.direction === 'incoming' && handoff.status === 'pending' ? handoff : null
   const outgoingHandoff =
@@ -946,7 +965,7 @@ export function resolveSyncHandoffDialogView(
     role,
     outgoingHandoff,
     pendingIncomingHandoff,
-    showPeerList: role === 'receive' && !keyInitialized,
+    showPeerList: role === 'receive' && !hasLiveOutgoingCompletion,
     showWaitingNewDeviceHint: role === 'send' && pendingIncomingHandoff === null,
   }
 }
@@ -963,6 +982,15 @@ export function resolveSyncPageMode(state: ConfigSyncState | null): SyncPageMode
     return state.keyInitialized ? 'active' : 'onboarding'
   }
   return 'free'
+}
+
+/**
+ * Returns whether Settings should show the live relay push acceleration toggle.
+ * Relay push only accelerates change wake-ups on top of an active sync backend with an
+ * initialized master key, so signed-out and onboarding views must not show it standalone.
+ */
+export function shouldShowSyncRelayPushRow(state: ConfigSyncState | null): boolean {
+  return resolveSyncPageMode(state) === 'active'
 }
 
 /** 推导未登录态下「自选存储后端」行应展示引导还是后端选择器。 */

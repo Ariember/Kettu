@@ -3680,6 +3680,7 @@ dependencies = [
  "brotli",
  "embed-resource",
  "fastrand",
+ "getrandom 0.3.4",
  "global-hotkey",
  "gpui-component",
  "gpui-kit-assets",
@@ -3687,6 +3688,9 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "kettu-markdown",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "psl",
  "pulldown-cmark",
  "qrcode",
@@ -3706,6 +3710,8 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "woff2-patched",
+ "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]

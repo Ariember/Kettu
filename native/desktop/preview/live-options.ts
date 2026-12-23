@@ -191,7 +191,7 @@ export class OptionsService {
       !expectedProjectPath ||
       !this.ctx.listed(sessionId) ||
       session.id !== sessionId ||
-      session.origin !== 'user' ||
+      session.origin !== (known.origin ?? 'user') ||
       !isAgentId(session.agentId) ||
       harnessOf(session.agentId) === 'fake-agent' ||
       session.agentId !== known.agentId ||

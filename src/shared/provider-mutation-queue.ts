@@ -8,7 +8,12 @@ import type {
   AgentProvidersConfig,
 } from './agent-providers'
 import { buildAgentProviderSelections } from './provider-agent-bind'
-import type { ModelProvider, ProviderModel, ProviderUpdatePatch } from './providers'
+import {
+  withProviderModels,
+  type ModelProvider,
+  type ProviderModel,
+  type ProviderUpdatePatch,
+} from './providers'
 
 export interface ItemReadToken {
   readonly consumer: string
@@ -407,10 +412,11 @@ export class HostMutationQueue<T> {
       if (this.isItemProtectedFromHostRead(host, consumerState, token, id)) {
         const item = host.items.get(id)
         const preserved = existing[id] ?? (item ? this.project(item) : undefined)
+        // A change sent before the host's first answer has nothing to keep, so the answer stands.
         if (preserved !== undefined) {
           merged[id] = preserved
+          continue
         }
-        continue
       }
       if (incoming[id] !== undefined) {
         const nextEntry = incoming[id]!
@@ -656,7 +662,7 @@ export function applyProviderPatchOptimistic(
   patch: ProviderUpdatePatch,
 ): ModelProvider {
   return {
-    ...provider,
+    ...(patch.models !== undefined ? withProviderModels(provider, patch.models) : provider),
     ...(patch.name !== undefined ? { name: patch.name } : {}),
     ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
     ...(patch.routeId !== undefined ? { routeId: patch.routeId } : {}),
@@ -669,6 +675,8 @@ export function applyProviderPatchOptimistic(
     ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
     ...(patch.balanceSpec !== undefined ? { balanceSpec: patch.balanceSpec } : {}),
     ...(patch.budget !== undefined ? { budget: patch.budget } : {}),
-    ...(patch.models !== undefined ? { models: [...patch.models] } : {}),
+    ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {}),
+    ...(patch.newModels !== undefined ? { newModels: patch.newModels ?? undefined } : {}),
+    ...(patch.turnedOn !== undefined ? { turnedOn: patch.turnedOn } : {}),
   }
 }

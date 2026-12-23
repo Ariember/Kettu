@@ -1,8 +1,9 @@
 //! Live rows keep their host identity across reconnects. A new subscription
 //! must replace the whole replica before the composer or reviews become active.
+mod linked;
 pub(crate) mod options;
-mod projects;
-mod sessions;
+pub(crate) mod projects;
+pub(crate) mod sessions;
 
 use super::{Request, Update, review};
 use crate::{Page, Session, Theme, Workbench};
@@ -136,8 +137,18 @@ pub(crate) enum Status {
 }
 
 #[derive(Deserialize)]
+struct LegacySessionPr {
+    number: u64,
+    #[serde(default)]
+    state: Option<crate::sidebar::rows::SessionPrState>,
+    url: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Summary {
+    #[serde(flatten)]
+    source: linked::Source,
     id: String,
     project_path: String,
     agent_id: String,
@@ -164,6 +175,10 @@ pub(super) struct Summary {
     worktree: Option<crate::composer::worktree::SessionWorktree>,
     #[serde(default)]
     cache: crate::session::SummaryCache,
+    #[serde(default)]
+    prs: Option<Vec<crate::sidebar::rows::SessionPullRequest>>,
+    #[serde(default)]
+    pr: Option<LegacySessionPr>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +204,10 @@ pub(crate) struct Live {
     pub(super) default_agent: Option<String>,
     pub error: Option<String>,
     pub archives: sessions::Archives,
+    linked: Option<linked::Pending>,
+    task_link: Option<linked::Pending>,
+    task_conversation: Option<String>,
+    target_routine: Option<String>,
     rows: HashMap<String, usize>,
     next_token: u32,
 }
@@ -238,6 +257,7 @@ pub(crate) struct AgentPreview {
 
 #[derive(Default)]
 pub(crate) struct Slot {
+    pub(crate) source: linked::Source,
     key: Option<String>,
     pub agent_id: String,
     pub checked: Option<Box<Agent>>,
@@ -260,6 +280,7 @@ pub(crate) struct Slot {
     summary_busy: bool,
     unlisted: bool,
     summary_cache: crate::session::SummaryCache,
+    prs: Vec<crate::sidebar::rows::SessionPullRequest>,
     change: Option<sessions::Pending>,
 }
 
@@ -268,9 +289,18 @@ impl Slot {
         self.summary_cache
     }
 
+    pub(crate) fn prs(&self) -> &[crate::sidebar::rows::SessionPullRequest] {
+        &self.prs
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_summary_cache(&mut self, cache: crate::session::SummaryCache) {
         self.summary_cache = cache;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_prs(&mut self, prs: Vec<crate::sidebar::rows::SessionPullRequest>) {
+        self.prs = prs;
     }
 
     fn accepts_agent(&self, token: u32) -> bool {
@@ -385,6 +415,7 @@ impl Session {
         self.live.agent_id = summary.agent_id;
         self.live.preview = None;
         self.live.key = Some(summary.id);
+        self.live.source = summary.source;
         self.live.checked = None;
         self.live.handle = summary.handle;
         self.live.created_at = summary.created_at;
@@ -419,6 +450,16 @@ impl Session {
         self.project = summary.project_path;
         self.worktree = summary.worktree;
         self.live.summary_cache = summary.cache;
+        self.live.prs = match summary.prs {
+            Some(prs) => crate::sidebar::rows::normalize_session_prs(prs),
+            None => summary
+                .pr
+                .and_then(|pr| {
+                    crate::sidebar::rows::parse_legacy_session_pr(pr.number, pr.state, &pr.url)
+                })
+                .into_iter()
+                .collect(),
+        };
         self.started_at = time::OffsetDateTime::from_unix_timestamp_nanos(
             i128::from(summary.created_at) * 1_000_000,
         )
@@ -545,7 +586,17 @@ impl Workbench {
         let agent = if !row.live.agent_id.is_empty() {
             live.initial_agent(Some(&row.live.agent_id), false)
         } else if local_settings {
-            live.initial_agent(self.settings.default_agent_id.as_deref(), menu_open)
+            live.initial_agent(
+                self.settings
+                    .default_agent_id
+                    .as_deref()
+                    .or(if self.settings.use_last_agent {
+                        self.settings.last_used_agent.as_deref()
+                    } else {
+                        None
+                    }),
+                menu_open,
+            )
         } else {
             live.initial_agent(live.default_agent.as_deref(), menu_open)
         };
@@ -662,15 +713,23 @@ impl Workbench {
             self.new_session(Some(path), window, cx);
             return;
         }
-        let session = &mut self.sessions[self.active];
-        if session.project != path {
-            session.project = path;
-            session.live.disconnect();
-            session.live.agent_id.clear();
-            session.agent = mark("");
-            if session.project.is_empty() {
-                self.composer.reset_launch_mode();
+        let project_changed = {
+            let session = &mut self.sessions[self.active];
+            if session.project != path {
+                session.project = path;
+                session.live.disconnect();
+                session.live.agent_id.clear();
+                session.agent = mark("");
+                if session.project.is_empty() {
+                    self.composer.reset_launch_mode();
+                }
+                true
+            } else {
+                false
             }
+        };
+        if project_changed {
+            self.discard_prepared_session(cx);
         }
         self.check_initial_agent(cx);
         self.composer.focus(window, cx);
@@ -735,6 +794,7 @@ impl Workbench {
             let worktree = self
                 .worktree_request_for_create(id)
                 .map_err(str::to_owned)?;
+            let _ = self.claim_prepared_handle_for_first_send(id, worktree.is_some(), false, false);
             let epoch = self.live.as_mut().unwrap().token();
             let session = &self.sessions[id];
             let checked = session.live.checked.as_ref().ok_or("select_agent")?;
@@ -757,9 +817,18 @@ impl Workbench {
         if self.live.is_none() || !self.host.as_ref().is_some_and(|host| host.ready) {
             return;
         }
+        if self.session_controls.is_new_session_visible()
+            && self.sessions.get(self.active).is_none_or(|s| !s.is_draft())
+        {
+            self.on_new_session_left(cx);
+        }
+        let task_row = self
+            .live_tasks_conversation_session_id()
+            .and_then(|key| self.live.as_ref()?.rows.get(key).copied());
         for id in 0..self.sessions.len() {
-            let visible = self.sessions[id]
-                .needs_live_thread(self.page, self.active == id || self.split.contains(id));
+            let visible = (task_row == Some(id) && self.sessions[id].session_available())
+                || self.sessions[id]
+                    .needs_live_thread(self.page, self.active == id || self.split.contains(id));
             let slot = &self.sessions[id].live;
             let Some(key) = slot.key.as_ref() else {
                 continue;
@@ -820,12 +889,15 @@ impl Workbench {
                 let selected = live.startup_project.clone();
                 self.update_session_catalog(sessions, window, cx)?;
                 self.sync_live_sessions(cx);
+                self.remove_empty_sessions(cx);
                 if let Some((id, path)) = selected
                     && !self.send_host_for(id, Request::AddProject { path }, cx)
                 {
                     self.live.as_mut().unwrap().startup_project = None;
                 }
                 self.load_live_settings(cx);
+                self.ensure_session_browser_overview(cx);
+                self.sync_session_browser_focus(cx);
             }
             Update::Agents {
                 agents,
@@ -908,6 +980,7 @@ impl Workbench {
                     row.live.install_agent(token, agent);
                     if self.active == id {
                         self.ensure_draft_options(cx);
+                        self.on_new_session_entered(id, cx);
                     }
                 } else {
                     row.live.checking = None;
@@ -933,6 +1006,8 @@ impl Workbench {
                     .ok_or("invalid_session_id")?
                     .prompt = None;
                 self.sync_live_sessions(cx);
+                self.settle_first_send_prepared(id, true, None, cx);
+                self.load_session_control_state(id, cx);
             }
             Update::Accepted { id } => {
                 host.sessions
@@ -1020,6 +1095,7 @@ impl Workbench {
                     row.live.error = Some(error.clone());
                 }
                 self.restore_prompt(id, window, cx);
+                self.settle_first_send_prepared(id, false, None, cx);
             }
             "prompt" => {
                 row.stash.discard_interrupted();
@@ -1168,6 +1244,10 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
             "会话同步失败，请重新打开。",
         ),
         "not_found" => t.tr("This item is no longer available.", "此项已不可用。"),
+        "conflict" => t.tr(
+            "This item changed. Refresh and try again.",
+            "此项已更改，请刷新后重试。",
+        ),
         "session_failed" => t.tr(
             "Agent failed. Check its installation and sign-in.",
             "智能体运行失败，请检查安装和登录状态。",
@@ -1197,6 +1277,10 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
         "invalid_branch_name" => t.tr(
             "Git can't take this as a branch name. Check the worktree branch name first.",
             "Git 不接受这个分支名，请先修改工作树分支名。",
+        ),
+        "select_worktree_repo" => t.tr(
+            "Select at least one repository for the worktree.",
+            "请至少选择一个要创建工作树的仓库。",
         ),
         "unsupported_op" => t.tr(
             "This feature is unavailable in local service mode.",
@@ -1503,6 +1587,164 @@ mod tests {
         assert_eq!(
             label("permission_browser_failed", en),
             "Request confirmed, but the browser could not be opened. Ask the agent to send the request again."
+        );
+    }
+
+    #[test]
+    fn summary_prs_sync_modern_legacy_and_clear_on_detach() {
+        use crate::sidebar::rows::{SessionPrState, summarize_session_prs};
+
+        let make = |extra: serde_json::Value| -> Summary {
+            let mut record = json!({
+                "id": "sess-pr",
+                "agentId": "codex",
+                "projectPath": "/project",
+                "title": "PR sync",
+                "createdAt": 2000,
+                "updatedAt": 4000,
+                "permissionCount": 0,
+                "status": "ready"
+            });
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            from_value(record).unwrap()
+        };
+
+        let mut row = draft();
+        // Modern `prs` list preserves state priority, failing flag, and deduplicates by URL.
+        let Update::Summary { session } = from_value::<Response>(json!({
+            "v": 1,
+            "op": "summary",
+            "session": {
+                "id": "sess-pr",
+                "agentId": "codex",
+                "projectPath": "/project",
+                "title": "PR sync",
+                "createdAt": 2000,
+                "updatedAt": 4000,
+                "permissionCount": 0,
+                "status": "ready",
+                "prs": [
+                    {
+                        "url": "https://github.com/octo/kettu/pull/42",
+                        "owner": "octo",
+                        "repo": "kettu",
+                        "number": 42,
+                        "state": "open",
+                        "failing": true
+                    },
+                    {
+                        "url": "https://github.com/octo/kettu/pull/42",
+                        "owner": "octo",
+                        "repo": "kettu",
+                        "number": 42,
+                        "state": "draft",
+                        "failing": false
+                    },
+                    {
+                        "url": "https://github.com/octo/kettu/pull/43",
+                        "owner": "octo",
+                        "repo": "kettu",
+                        "number": 43,
+                        "state": null,
+                        "failing": false
+                    }
+                ]
+            }
+        }))
+        .unwrap()
+        .update
+        else {
+            panic!("Expected summary")
+        };
+        row.apply_summary(session, "Untitled session");
+        assert_eq!(row.live.prs().len(), 2);
+        let badge = summarize_session_prs(row.live.prs()).expect("badge");
+        assert_eq!(badge.top_state, Some(SessionPrState::Open));
+        assert_eq!(badge.count, 2);
+        assert_eq!(badge.failing_count, 1);
+
+        // Explicit empty `prs: []` overrides legacy `pr` and clears the badge.
+        row.apply_summary(
+            make(json!({
+                "prs": [],
+                "pr": {
+                    "number": 18,
+                    "state": "merged",
+                    "url": "https://github.com/octo/kettu/pull/18"
+                }
+            })),
+            "Untitled session",
+        );
+        assert!(row.live.prs().is_empty());
+
+        // Legacy single `pr` populates the badge when `prs` is omitted.
+        row.apply_summary(
+            make(json!({
+                "pr": {
+                    "number": 18,
+                    "state": "merged",
+                    "url": "https://github.com/octo/kettu/pull/18"
+                }
+            })),
+            "Untitled session",
+        );
+        assert_eq!(row.live.prs().len(), 1);
+        assert_eq!(row.live.prs()[0].number, 18);
+        assert_eq!(row.live.prs()[0].state, Some(SessionPrState::Merged));
+
+        // Subsequent summary with neither `prs` nor `pr` clears the detached badge.
+        row.apply_summary(make(json!({})), "Untitled session");
+        assert!(row.live.prs().is_empty());
+    }
+
+    #[test]
+    fn create_request_serializes_multi_repo_worktree_and_select_repo_label() {
+        let req = Request::Create {
+            epoch: 3,
+            project: "/ws".into(),
+            agent: "codex".into(),
+            model: None,
+            mode: None,
+            worktree: Some(crate::composer::worktree::CreateWorktree::New {
+                base: "main".into(),
+                branch: Some("kettu/multi".into()),
+                repositories: Some(vec!["/ws/web".into(), "/ws/api".into()]),
+            }),
+            text: "build feature".into(),
+        };
+        let wire = to_value(CommandLine {
+            v: VERSION,
+            id: 7,
+            request: req,
+        })
+        .unwrap();
+        assert_eq!(
+            wire["worktree"],
+            json!({
+                "base": "main",
+                "branch": "kettu/multi",
+                "repositories": ["/ws/web", "/ws/api"]
+            })
+        );
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        assert_eq!(
+            label("select_worktree_repo", en),
+            "Select at least one repository for the worktree."
+        );
+        assert_eq!(
+            label("select_worktree_repo", zh),
+            "请至少选择一个要创建工作树的仓库。"
         );
     }
 }

@@ -21,6 +21,8 @@ use crate::{Page, Workbench, keys::is_ime_preedit, pages::kit::px_val, ui::Theme
 pub(super) const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_FRAME_DIM: u32 = 8_192;
 pub(super) const MAX_FRAME_PIXELS: u64 = 16_777_216;
+pub(super) const IDLE_SUSPEND_DURATION: Duration = Duration::from_secs(300);
+const MAX_RECENT_ACTIVITY: usize = 12;
 const MAX_INITIAL_DECODE_FAILURES: u8 = 5;
 const MAX_TEXT_BYTES: usize = 4_096;
 const MOUSE_MOVE_INTERVAL: Duration = Duration::from_millis(25);
@@ -31,8 +33,28 @@ pub(super) enum RdPhase {
     Connecting,
     P2p,
     Live,
+    Paused,
     Closed,
     Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RdActivityStatus {
+    Live,
+    Paused,
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RdActivityEntry {
+    pub id: u64,
+    pub host_id: String,
+    pub host_name: String,
+    pub route_kind: Option<String>,
+    pub started_at: Instant,
+    pub ended_at: Option<Instant>,
+    pub status: RdActivityStatus,
+    pub close_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -383,6 +405,9 @@ pub(super) struct RdViewerState {
     pub capture_shortcuts: bool,
     pub last_pointer_norm: Option<(f32, f32)>,
     pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub connected_at: Option<Instant>,
+    pub pause_expires_at: Option<Instant>,
+    pub activity_id: Option<u64>,
     last_received_frame_seq: Option<u32>,
     consecutive_decode_failures: u8,
     last_move_sent: Option<Instant>,
@@ -418,6 +443,9 @@ impl RdViewerState {
             capture_shortcuts: false,
             last_pointer_norm: None,
             viewport_bounds: Rc::new(Cell::new(None)),
+            connected_at: None,
+            pause_expires_at: None,
+            activity_id: None,
             last_received_frame_seq: None,
             consecutive_decode_failures: 0,
             last_move_sent: None,
@@ -488,9 +516,14 @@ pub(super) struct LiveRdState {
     pub hosts: Vec<RdHost>,
     pub selected_host_id: Option<String>,
     pub viewer: Option<RdViewerState>,
+    pub paused_sessions: Vec<RdViewerState>,
+    pub recent_activity: Vec<RdActivityEntry>,
+    next_activity_id: u64,
     list_token: Option<u32>,
     open_token: Option<(u32, String, String, RdQuality)>,
     mode_token: Option<(u32, u32)>,
+    pause_tokens: Vec<(u32, String, u32, bool)>,
+    pause_tick_task: Option<Task<()>>,
     pub stage_focus: Option<FocusHandle>,
     pub ime_input: Option<Entity<RdImeInput>>,
     pub focus_blur_sub: Option<Subscription>,
@@ -502,16 +535,225 @@ impl LiveRdState {
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.cancel_decode();
         }
+        for paused in &mut self.paused_sessions {
+            paused.cancel_decode();
+        }
         self.loaded = false;
         self.loading = false;
         self.list_error = None;
         self.hosts.clear();
         self.selected_host_id = None;
         self.viewer = None;
+        self.paused_sessions.clear();
+        self.recent_activity.clear();
         self.list_token = None;
         self.open_token = None;
         self.mode_token = None;
+        self.pause_tokens.clear();
+        self.pause_tick_task = None;
         self.window_was_active = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upsert_activity(
+        &mut self,
+        activity_id: &mut Option<u64>,
+        host_id: &str,
+        host_name: &str,
+        route_kind: Option<&str>,
+        started_at: Instant,
+        status: RdActivityStatus,
+        close_reason: Option<&str>,
+        now: Instant,
+    ) {
+        let id = match *activity_id {
+            Some(id) => id,
+            None => {
+                self.next_activity_id = self.next_activity_id.saturating_add(1).max(1);
+                let id = self.next_activity_id;
+                *activity_id = Some(id);
+                id
+            }
+        };
+        let existing_pos = self.recent_activity.iter().position(|e| e.id == id);
+        let next_entry = if let Some(pos) = existing_pos {
+            let prev = self.recent_activity.remove(pos);
+            RdActivityEntry {
+                id,
+                host_id: prev.host_id,
+                host_name: host_name.to_owned(),
+                route_kind: route_kind.map(ToOwned::to_owned).or(prev.route_kind),
+                started_at: prev.started_at,
+                ended_at: if status == RdActivityStatus::Closed {
+                    prev.ended_at.or(Some(now))
+                } else {
+                    None
+                },
+                status,
+                close_reason: close_reason.map(ToOwned::to_owned).or(prev.close_reason),
+            }
+        } else {
+            RdActivityEntry {
+                id,
+                host_id: host_id.to_owned(),
+                host_name: host_name.to_owned(),
+                route_kind: route_kind.map(ToOwned::to_owned),
+                started_at,
+                ended_at: (status == RdActivityStatus::Closed).then_some(now),
+                status,
+                close_reason: close_reason.map(ToOwned::to_owned),
+            }
+        };
+        self.recent_activity.insert(0, next_entry);
+        self.recent_activity.truncate(MAX_RECENT_ACTIVITY);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn close_activity_for(
+        &mut self,
+        activity_id: Option<u64>,
+        host_id: &str,
+        host_name: &str,
+        route_kind: Option<&str>,
+        connected_at: Option<Instant>,
+        reason: &str,
+        now: Instant,
+    ) {
+        let Some(started_at) = connected_at else {
+            return;
+        };
+        let mut id = activity_id;
+        if let Some(existing_id) = id
+            && self
+                .recent_activity
+                .iter()
+                .any(|e| e.id == existing_id && e.status == RdActivityStatus::Closed)
+        {
+            return;
+        }
+        self.upsert_activity(
+            &mut id,
+            host_id,
+            host_name,
+            route_kind,
+            started_at,
+            RdActivityStatus::Closed,
+            Some(reason),
+            now,
+        );
+    }
+
+    pub(super) fn pause_active_viewer(&mut self, now: Instant) -> Option<(String, u32)> {
+        let mut viewer = self.viewer.take()?;
+        if viewer.phase != RdPhase::Live || viewer.session_seq == 0 {
+            self.viewer = Some(viewer);
+            return None;
+        }
+        viewer.cancel_decode();
+        viewer.phase = RdPhase::Paused;
+        viewer.mode_switching = false;
+        viewer.hud_open = false;
+        viewer.stats.fps = 0;
+        viewer.stats.bitrate_kbps = 0;
+        viewer.pause_expires_at = Some(now + IDLE_SUSPEND_DURATION);
+        let started_at = viewer.connected_at.unwrap_or(now);
+        self.upsert_activity(
+            &mut viewer.activity_id,
+            &viewer.host_id,
+            &viewer.host_name,
+            viewer.route_kind.as_deref(),
+            started_at,
+            RdActivityStatus::Paused,
+            None,
+            now,
+        );
+        let host_id = viewer.host_id.clone();
+        let seq = viewer.session_seq;
+        self.paused_sessions.retain(|s| s.host_id != host_id);
+        self.paused_sessions.insert(0, viewer);
+        Some((host_id, seq))
+    }
+
+    pub(super) fn resume_paused_host(&mut self, host_id: &str, now: Instant) -> Option<u32> {
+        let pos = self.paused_sessions.iter().position(|s| {
+            s.host_id == host_id && s.phase == RdPhase::Paused && s.session_seq > 0
+        })?;
+        let mut session = self.paused_sessions.remove(pos);
+        session.phase = RdPhase::Live;
+        session.pause_expires_at = None;
+        session.mode_switching = false;
+        let started_at = session.connected_at.unwrap_or(now);
+        self.upsert_activity(
+            &mut session.activity_id,
+            &session.host_id,
+            &session.host_name,
+            session.route_kind.as_deref(),
+            started_at,
+            RdActivityStatus::Live,
+            None,
+            now,
+        );
+        let seq = session.session_seq;
+        self.viewer = Some(session);
+        Some(seq)
+    }
+
+    pub(super) fn take_expired_paused(&mut self, now: Instant) -> Vec<u32> {
+        let mut expired_seqs = Vec::new();
+        let mut remaining = Vec::with_capacity(self.paused_sessions.len());
+        let drained = std::mem::take(&mut self.paused_sessions);
+        for mut session in drained {
+            if session.pause_expires_at.is_some_and(|exp| now >= exp) {
+                session.cancel_decode();
+                if session.session_seq > 0 {
+                    expired_seqs.push(session.session_seq);
+                }
+                self.close_activity_for(
+                    session.activity_id,
+                    &session.host_id,
+                    &session.host_name,
+                    session.route_kind.as_deref(),
+                    session.connected_at,
+                    "idle_timeout",
+                    now,
+                );
+            } else {
+                remaining.push(session);
+            }
+        }
+        self.paused_sessions = remaining;
+        expired_seqs
+    }
+}
+
+pub(super) fn format_remaining(expires_at: Option<Instant>, now: Instant) -> String {
+    let Some(expires_at) = expires_at else {
+        return "00:00".to_owned();
+    };
+    let max_sec = IDLE_SUSPEND_DURATION.as_secs();
+    let rem_ms = expires_at.saturating_duration_since(now).as_millis();
+    let sec = rem_ms.div_ceil(1_000).min(u128::from(max_sec)) as u64;
+    let m = sec / 60;
+    let s = sec % 60;
+    format!("{m:02}:{s:02}")
+}
+
+pub(super) fn format_duration(
+    started_at: Instant,
+    ended_at: Option<Instant>,
+    now: Instant,
+) -> String {
+    let end = ended_at.unwrap_or(now);
+    let sec = end.saturating_duration_since(started_at).as_secs().max(1);
+    if sec < 60 {
+        return format!("{sec}s");
+    }
+    let min = sec / 60;
+    let rem = sec % 60;
+    if rem > 0 {
+        format!("{min}m {rem}s")
+    } else {
+        format!("{min}m")
     }
 }
 
@@ -540,12 +782,15 @@ struct WireSessionSummary {
     active_controller: Option<RdController>,
     #[serde(default)]
     agent_operator: Option<RdAgentOperator>,
+    #[serde(default)]
+    idle_remaining_ms: Option<u64>,
 }
 
 fn parse_phase(value: &str) -> RdPhase {
     match value {
         "p2p" => RdPhase::P2p,
         "live" => RdPhase::Live,
+        "paused" => RdPhase::Paused,
         "closed" => RdPhase::Closed,
         "error" => RdPhase::Error,
         _ => RdPhase::Connecting,
@@ -969,6 +1214,58 @@ impl Workbench {
         }
     }
 
+    pub(super) fn rd_resume_or_open_host(
+        &mut self,
+        host_id: String,
+        host_name: String,
+        quality: RdQuality,
+        bypass_p2p_backoff: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.pages.remote_desktop.live.viewer.is_some() {
+            self.rd_detach_viewer(cx);
+        }
+        let now = Instant::now();
+        if let Some(seq) = self
+            .pages
+            .remote_desktop
+            .live
+            .resume_paused_host(&host_id, now)
+        {
+            if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut()
+                && !host_name.is_empty()
+            {
+                viewer.host_name = host_name;
+            }
+            self.pages.remote_desktop.live.selected_host_id = Some(host_id.clone());
+            if let Some(token) = self.send_service(
+                "rd",
+                0,
+                json!({ "action": "pause", "sessionSeq": seq, "paused": false }),
+                cx,
+            ) {
+                self.pages
+                    .remote_desktop
+                    .live
+                    .pause_tokens
+                    .push((token, host_id, seq, false));
+            }
+            let _ = self.send_service(
+                "rd",
+                0,
+                json!({ "action": "requestKeyframe", "sessionSeq": seq }),
+                cx,
+            );
+            self.rd_sync_pause_tick(cx);
+            cx.notify();
+            return;
+        }
+        self.rd_open_host(host_id, host_name, quality, bypass_p2p_backoff, cx);
+    }
+
     pub(super) fn rd_open_host(
         &mut self,
         host_id: String,
@@ -980,9 +1277,39 @@ impl Workbench {
         if self.live.is_none() || !self.services_ready() {
             return;
         }
-        // Release any active viewer before opening a new host.
+        // Drop any stale paused session for the same host before opening a fresh one.
+        let stale_seq = {
+            let rd = &mut self.pages.remote_desktop.live;
+            rd.paused_sessions
+                .iter()
+                .position(|s| s.host_id == host_id)
+                .map(|idx| {
+                    let mut old = rd.paused_sessions.remove(idx);
+                    old.cancel_decode();
+                    old.session_seq
+                })
+                .filter(|&seq| seq > 0)
+        };
+        if let Some(seq) = stale_seq {
+            let _ = self.send_service("rd", 0, json!({ "action": "close", "sessionSeq": seq }), cx);
+        }
+        // Release any active viewer before opening a new host and close its activity entry.
         if let Some(prev) = self.pages.remote_desktop.live.viewer.as_mut() {
             prev.cancel_decode();
+            let act_id = prev.activity_id;
+            let prev_host_id = prev.host_id.clone();
+            let prev_host_name = prev.host_name.clone();
+            let prev_route = prev.route_kind.clone();
+            let prev_connected = prev.connected_at;
+            self.pages.remote_desktop.live.close_activity_for(
+                act_id,
+                &prev_host_id,
+                &prev_host_name,
+                prev_route.as_deref(),
+                prev_connected,
+                "host_disconnected",
+                Instant::now(),
+            );
         }
         let payload = json!({
             "action": "open",
@@ -996,25 +1323,167 @@ impl Workbench {
             rd.open_token = Some((token, host_id.clone(), host_name.clone(), quality));
             // Reserve session_seq = 0 until the open response confirms the real sessionSeq.
             rd.viewer = Some(RdViewerState::new(0, host_id, host_name, quality));
+            self.rd_sync_pause_tick(cx);
             cx.notify();
         }
     }
 
-    pub(super) fn rd_close_viewer(&mut self, return_to_hub: bool, cx: &mut Context<Self>) {
-        let session_seq = self
+    /// Detaches the viewer and returns to the Hub. Live sessions enter zero-bandwidth 5-minute
+    /// background keep-alive (`video.pause: true`), preserving their last frame as thumbnail;
+    /// half-open connections are cancelled cleanly.
+    pub(super) fn rd_detach_viewer(&mut self, cx: &mut Context<Self>) {
+        let phase = self
             .pages
             .remote_desktop
             .live
             .viewer
             .as_ref()
-            .map(|v| v.session_seq)
-            .filter(|&seq| seq > 0);
+            .map(|v| (v.phase, v.session_seq));
+        let Some((phase, seq)) = phase else {
+            return;
+        };
+        if phase == RdPhase::Live && seq > 0 {
+            self.rd_release_all(cx);
+            let now = Instant::now();
+            if let Some((host_id, paused_seq)) =
+                self.pages.remote_desktop.live.pause_active_viewer(now)
+            {
+                self.pages.remote_desktop.live.mode_token = None;
+                if let Some(token) = self.send_service(
+                    "rd",
+                    0,
+                    json!({ "action": "pause", "sessionSeq": paused_seq, "paused": true }),
+                    cx,
+                ) {
+                    self.pages
+                        .remote_desktop
+                        .live
+                        .pause_tokens
+                        .push((token, host_id, paused_seq, true));
+                }
+                self.rd_sync_pause_tick(cx);
+                cx.notify();
+                return;
+            }
+        }
+        if matches!(phase, RdPhase::Connecting | RdPhase::P2p) {
+            self.rd_close_viewer(true, cx);
+            return;
+        }
+        self.pages.remote_desktop.live.viewer = None;
+        self.pages.remote_desktop.live.open_token = None;
+        self.pages.remote_desktop.live.mode_token = None;
+        cx.notify();
+    }
+
+    pub(super) fn rd_disconnect_paused_host(
+        &mut self,
+        host_id: &str,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let removed = {
+            let rd = &mut self.pages.remote_desktop.live;
+            rd.paused_sessions
+                .iter()
+                .position(|s| s.host_id == host_id)
+                .map(|idx| rd.paused_sessions.remove(idx))
+        };
+        let Some(mut session) = removed else {
+            return;
+        };
+        session.cancel_decode();
+        let seq = session.session_seq;
+        self.pages.remote_desktop.live.close_activity_for(
+            session.activity_id,
+            &session.host_id,
+            &session.host_name,
+            session.route_kind.as_deref(),
+            session.connected_at,
+            reason,
+            now,
+        );
+        if seq > 0 && self.services_ready() {
+            let _ = self.send_service("rd", 0, json!({ "action": "close", "sessionSeq": seq }), cx);
+        }
+        self.rd_sync_pause_tick(cx);
+        cx.notify();
+    }
+
+    fn rd_sync_pause_tick(&mut self, cx: &mut Context<Self>) {
+        if self.pages.remote_desktop.live.paused_sessions.is_empty() {
+            self.pages.remote_desktop.live.pause_tick_task = None;
+            return;
+        }
+        if self.pages.remote_desktop.live.pause_tick_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let now = Instant::now();
+                        let expired = this.pages.remote_desktop.live.take_expired_paused(now);
+                        for seq in expired {
+                            if this.services_ready() {
+                                let _ = this.send_service(
+                                    "rd",
+                                    0,
+                                    json!({ "action": "close", "sessionSeq": seq }),
+                                    cx,
+                                );
+                            }
+                        }
+                        let still_paused =
+                            !this.pages.remote_desktop.live.paused_sessions.is_empty();
+                        if !still_paused {
+                            this.pages.remote_desktop.live.pause_tick_task = None;
+                        }
+                        cx.notify();
+                        still_paused
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self.pages.remote_desktop.live.pause_tick_task = Some(task);
+    }
+
+    pub(super) fn rd_close_viewer(&mut self, return_to_hub: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let meta = self.pages.remote_desktop.live.viewer.as_ref().map(|v| {
+            (
+                v.session_seq,
+                v.activity_id,
+                v.host_id.clone(),
+                v.host_name.clone(),
+                v.route_kind.clone(),
+                v.connected_at,
+            )
+        });
+        let session_seq = meta.as_ref().map(|m| m.0).filter(|&seq| seq > 0);
+        if let Some((_, activity_id, host_id, host_name, route_kind, connected_at)) = meta {
+            self.pages.remote_desktop.live.close_activity_for(
+                activity_id,
+                &host_id,
+                &host_name,
+                route_kind.as_deref(),
+                connected_at,
+                "host_disconnected",
+                now,
+            );
+        }
         if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
             viewer.cancel_decode();
             viewer.frame = None;
             viewer.mode = RdMode::View;
             viewer.mode_switching = false;
             viewer.hud_open = false;
+            viewer.pause_expires_at = None;
             if !return_to_hub {
                 viewer.phase = RdPhase::Closed;
                 viewer.closed_reason = Some("user".to_owned());
@@ -1612,11 +2081,62 @@ impl Workbench {
                     {
                         self.pages.remote_desktop.live.hosts = hosts;
                     }
-                    if let Some(sess_val) = val.get("session")
+                    let mut summaries = Vec::new();
+                    if let Some(list_val) = val.get("sessions").and_then(Value::as_array) {
+                        for item in list_val {
+                            if let Ok(summary) =
+                                serde_json::from_value::<WireSessionSummary>(item.clone())
+                            {
+                                summaries.push(summary);
+                            }
+                        }
+                    } else if let Some(sess_val) = val.get("session")
                         && !sess_val.is_null()
                         && let Ok(summary) =
                             serde_json::from_value::<WireSessionSummary>(sess_val.clone())
                     {
+                        summaries.push(summary);
+                    }
+                    let now = Instant::now();
+                    for summary in summaries {
+                        let idle_remaining = summary.idle_remaining_ms.map(|ms| {
+                            let capped = ms.min(IDLE_SUSPEND_DURATION.as_millis() as u64);
+                            now + Duration::from_millis(capped)
+                        });
+                        if let Some(paused) = self
+                            .pages
+                            .remote_desktop
+                            .live
+                            .paused_sessions
+                            .iter_mut()
+                            .find(|s| s.session_seq == summary.session_seq)
+                        {
+                            let keep_expiry = idle_remaining.or(paused.pause_expires_at);
+                            apply_summary(paused, summary);
+                            paused.phase = RdPhase::Paused;
+                            paused.pause_expires_at = keep_expiry;
+                            continue;
+                        }
+                        if parse_phase(&summary.phase) == RdPhase::Paused {
+                            let mut paused = RdViewerState::new(
+                                summary.session_seq,
+                                summary.host_id.clone(),
+                                summary.host_name.clone(),
+                                RdQuality::from_wire(&summary.quality),
+                            );
+                            apply_summary(&mut paused, summary);
+                            paused.phase = RdPhase::Paused;
+                            paused.connected_at = Some(now);
+                            paused.pause_expires_at =
+                                Some(idle_remaining.unwrap_or(now + IDLE_SUSPEND_DURATION));
+                            self.pages
+                                .remote_desktop
+                                .live
+                                .paused_sessions
+                                .retain(|s| s.host_id != paused.host_id);
+                            self.pages.remote_desktop.live.paused_sessions.push(paused);
+                            continue;
+                        }
                         if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
                             if viewer.session_seq == summary.session_seq || viewer.session_seq == 0
                             {
@@ -1633,6 +2153,7 @@ impl Workbench {
                             self.pages.remote_desktop.live.viewer = Some(viewer);
                         }
                     }
+                    self.rd_sync_pause_tick(cx);
                 }
                 Err(code) => {
                     self.pages.remote_desktop.live.list_error = Some(code);
@@ -1703,6 +2224,69 @@ impl Workbench {
             return;
         }
 
+        if let Some(pos) = self
+            .pages
+            .remote_desktop
+            .live
+            .pause_tokens
+            .iter()
+            .position(|(tok, _, _, _)| *tok == token)
+        {
+            let (_, host_id, seq, paused) = self.pages.remote_desktop.live.pause_tokens.remove(pos);
+            if let Err(code) = result {
+                if paused {
+                    // Backend does not support keep-alive pause or session already closed:
+                    // tear down cleanly so we never show a fake paused session card.
+                    let now = Instant::now();
+                    let removed = {
+                        let rd = &mut self.pages.remote_desktop.live;
+                        rd.paused_sessions
+                            .iter()
+                            .position(|s| s.host_id == host_id && s.session_seq == seq)
+                            .map(|idx| rd.paused_sessions.remove(idx))
+                    };
+                    if let Some(mut session) = removed {
+                        session.cancel_decode();
+                        self.pages.remote_desktop.live.close_activity_for(
+                            session.activity_id,
+                            &session.host_id,
+                            &session.host_name,
+                            session.route_kind.as_deref(),
+                            session.connected_at,
+                            "host_disconnected",
+                            now,
+                        );
+                        if code != "session_closed" && self.services_ready() {
+                            let _ = self.send_service(
+                                "rd",
+                                0,
+                                json!({ "action": "close", "sessionSeq": seq }),
+                                cx,
+                            );
+                        }
+                    }
+                    self.rd_sync_pause_tick(cx);
+                } else if code == "session_closed" {
+                    // Resumed session expired on host side: cleanly reconnect.
+                    let retry = self
+                        .pages
+                        .remote_desktop
+                        .live
+                        .viewer
+                        .as_ref()
+                        .filter(|v| v.session_seq == seq && v.host_id == host_id)
+                        .map(|v| (v.host_name.clone(), v.quality));
+                    if let Some((host_name, quality)) = retry {
+                        self.rd_open_host(host_id, host_name, quality, false, cx);
+                    }
+                } else {
+                    self.notice(safe_service_error_label(&code, t), cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         if let Err(code) = result
             && code != "session_closed"
             && code != "operation_restricted"
@@ -1723,8 +2307,39 @@ impl Workbench {
             if let Some(hosts_val) = value.get("hosts")
                 && let Ok(hosts) = serde_json::from_value::<Vec<RdHost>>(hosts_val.clone())
             {
-                self.pages.remote_desktop.live.hosts = hosts;
-                self.pages.remote_desktop.live.list_error = None;
+                let now = Instant::now();
+                let rd = &mut self.pages.remote_desktop.live;
+                let mut dropped = Vec::new();
+                let mut kept = Vec::with_capacity(rd.paused_sessions.len());
+                for mut session in std::mem::take(&mut rd.paused_sessions) {
+                    if let Some(host) = hosts.iter().find(|h| h.id == session.host_id) {
+                        session.host_name = host.name.clone();
+                        if host.online {
+                            kept.push(session);
+                        } else {
+                            session.cancel_decode();
+                            dropped.push(session);
+                        }
+                    } else {
+                        session.cancel_decode();
+                        dropped.push(session);
+                    }
+                }
+                rd.paused_sessions = kept;
+                for session in dropped {
+                    rd.close_activity_for(
+                        session.activity_id,
+                        &session.host_id,
+                        &session.host_name,
+                        session.route_kind.as_deref(),
+                        session.connected_at,
+                        "host_disconnected",
+                        now,
+                    );
+                }
+                rd.hosts = hosts;
+                rd.list_error = None;
+                self.rd_sync_pause_tick(cx);
                 cx.notify();
             }
             return;
@@ -1748,6 +2363,99 @@ impl Workbench {
         else {
             return;
         };
+
+        // Handle background lifecycle events for paused keep-alive sessions (including
+        // control revocation, display changes, notices, and closed/error termination).
+        if let Some(paused_idx) = self
+            .pages
+            .remote_desktop
+            .live
+            .paused_sessions
+            .iter()
+            .position(|s| s.session_seq == session_seq)
+        {
+            match event {
+                "closed" | "error" => {
+                    let reason = value
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("host_disconnected");
+                    let mut session = self
+                        .pages
+                        .remote_desktop
+                        .live
+                        .paused_sessions
+                        .remove(paused_idx);
+                    session.cancel_decode();
+                    self.pages.remote_desktop.live.close_activity_for(
+                        session.activity_id,
+                        &session.host_id,
+                        &session.host_name,
+                        session.route_kind.as_deref(),
+                        session.connected_at,
+                        reason,
+                        Instant::now(),
+                    );
+                    self.rd_sync_pause_tick(cx);
+                    cx.notify();
+                }
+                "mode" => {
+                    if let Some(session) = self
+                        .pages
+                        .remote_desktop
+                        .live
+                        .paused_sessions
+                        .get_mut(paused_idx)
+                    {
+                        if let Some(mode_str) = value.get("mode").and_then(Value::as_str) {
+                            session.mode = RdMode::from_wire(mode_str);
+                        }
+                        session.active_controller = value
+                            .get("activeController")
+                            .and_then(|v| serde_json::from_value::<RdController>(v.clone()).ok());
+                        session.mode_switching = false;
+                        cx.notify();
+                    }
+                }
+                "displays" => {
+                    if let Some(session) = self
+                        .pages
+                        .remote_desktop
+                        .live
+                        .paused_sessions
+                        .get_mut(paused_idx)
+                    {
+                        if let Some(displays_val) = value.get("displays")
+                            && let Ok(displays) =
+                                serde_json::from_value::<Vec<RdDisplay>>(displays_val.clone())
+                        {
+                            session.displays = displays;
+                        }
+                        if let Some(idx) = value.get("activeDisplayIndex").and_then(Value::as_u64) {
+                            session.active_display_index = idx as usize;
+                        }
+                        cx.notify();
+                    }
+                }
+                "notice" => {
+                    if let Some(session) = self
+                        .pages
+                        .remote_desktop
+                        .live
+                        .paused_sessions
+                        .get_mut(paused_idx)
+                    {
+                        session.notice_code = value
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
 
         let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() else {
             return;
@@ -1775,10 +2483,35 @@ impl Workbench {
                 if let Some(route) = value.get("routeKind").and_then(Value::as_str) {
                     viewer.route_kind = Some(route.to_owned());
                 }
+                if viewer.phase == RdPhase::Live {
+                    let now = Instant::now();
+                    viewer.pause_expires_at = None;
+                    let started_at = *viewer.connected_at.get_or_insert(now);
+                    let mut act_id = viewer.activity_id;
+                    let host_id = viewer.host_id.clone();
+                    let host_name = viewer.host_name.clone();
+                    let route_kind = viewer.route_kind.clone();
+                    self.pages.remote_desktop.live.upsert_activity(
+                        &mut act_id,
+                        &host_id,
+                        &host_name,
+                        route_kind.as_deref(),
+                        started_at,
+                        RdActivityStatus::Live,
+                        None,
+                        now,
+                    );
+                    if let Some(v) = self.pages.remote_desktop.live.viewer.as_mut() {
+                        v.activity_id = act_id;
+                    }
+                }
                 cx.notify();
             }
             "ready" => {
+                let now = Instant::now();
                 viewer.phase = RdPhase::Live;
+                viewer.pause_expires_at = None;
+                let started_at = *viewer.connected_at.get_or_insert(now);
                 if let Some(vid) = value.get("viewerId").and_then(Value::as_str)
                     && !vid.is_empty()
                 {
@@ -1813,6 +2546,23 @@ impl Workbench {
                     .get("agentOperator")
                     .and_then(|v| serde_json::from_value::<RdAgentOperator>(v.clone()).ok());
                 viewer.mode_switching = false;
+                let mut act_id = viewer.activity_id;
+                let host_id = viewer.host_id.clone();
+                let host_name = viewer.host_name.clone();
+                let route_kind = viewer.route_kind.clone();
+                self.pages.remote_desktop.live.upsert_activity(
+                    &mut act_id,
+                    &host_id,
+                    &host_name,
+                    route_kind.as_deref(),
+                    started_at,
+                    RdActivityStatus::Live,
+                    None,
+                    now,
+                );
+                if let Some(v) = self.pages.remote_desktop.live.viewer.as_mut() {
+                    v.activity_id = act_id;
+                }
                 cx.notify();
             }
             "displays" => {
@@ -1902,6 +2652,7 @@ impl Workbench {
                 viewer.mode = RdMode::View;
                 viewer.mode_switching = false;
                 viewer.hud_open = false;
+                viewer.pause_expires_at = None;
                 viewer.viewer_error = value
                     .get("error")
                     .and_then(|v| serde_json::from_value::<RdViewerError>(v.clone()).ok())
@@ -1913,6 +2664,20 @@ impl Workbench {
                             retry_after_ms: None,
                         })
                     });
+                let act_id = viewer.activity_id;
+                let host_id = viewer.host_id.clone();
+                let host_name = viewer.host_name.clone();
+                let route_kind = viewer.route_kind.clone();
+                let connected_at = viewer.connected_at;
+                self.pages.remote_desktop.live.close_activity_for(
+                    act_id,
+                    &host_id,
+                    &host_name,
+                    route_kind.as_deref(),
+                    connected_at,
+                    "host_disconnected",
+                    Instant::now(),
+                );
                 cx.notify();
             }
             "closed" => {
@@ -1921,10 +2686,26 @@ impl Workbench {
                 viewer.mode = RdMode::View;
                 viewer.mode_switching = false;
                 viewer.hud_open = false;
-                viewer.closed_reason = value
+                viewer.pause_expires_at = None;
+                let reason = value
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                viewer.closed_reason = reason.clone();
+                let act_id = viewer.activity_id;
+                let host_id = viewer.host_id.clone();
+                let host_name = viewer.host_name.clone();
+                let route_kind = viewer.route_kind.clone();
+                let connected_at = viewer.connected_at;
+                self.pages.remote_desktop.live.close_activity_for(
+                    act_id,
+                    &host_id,
+                    &host_name,
+                    route_kind.as_deref(),
+                    connected_at,
+                    reason.as_deref().unwrap_or("host_disconnected"),
+                    Instant::now(),
+                );
                 cx.notify();
             }
             _ => {}
@@ -1945,8 +2726,8 @@ impl Workbench {
             return;
         }
         let target = trimmed.to_owned();
-        // If a viewer is open for a different host, close it and return to the hub so the
-        // preselected target is shown without connecting to it automatically.
+        // If a viewer is open for a different host, detach (pause if live) and return to the
+        // hub so the preselected target is shown without connecting to it automatically.
         let switching_away_from_viewer = self
             .pages
             .remote_desktop
@@ -1955,7 +2736,7 @@ impl Workbench {
             .as_ref()
             .is_some_and(|v| v.host_id != target);
         if switching_away_from_viewer {
-            self.rd_close_viewer(true, cx);
+            self.rd_detach_viewer(cx);
         }
         self.pages.remote_desktop.live.selected_host_id = Some(target);
         if self.services_ready()
@@ -1973,18 +2754,17 @@ impl Workbench {
         self.pages.remote_desktop.live.reset_all();
     }
 
-    /// Called when navigating away from `Page::RemoteDesktop`; releases held inputs and closes
-    /// any active viewer session so remote Data Lanes and frame buffers are freed immediately.
+    /// Called when navigating away from `Page::RemoteDesktop`; releases held inputs and suspends
+    /// a live viewer into 5-minute background keep-alive (`video.pause: true`), or cancels an
+    /// in-flight connection cleanly.
     pub(crate) fn leave_rd(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() {
             return;
         }
-        let has_viewer = self.pages.remote_desktop.live.viewer.is_some();
-        if !has_viewer {
+        if self.pages.remote_desktop.live.viewer.is_none() {
             return;
         }
-        self.rd_release_all(cx);
-        self.rd_close_viewer(true, cx);
+        self.rd_detach_viewer(cx);
     }
 }
 
@@ -2190,5 +2970,118 @@ mod tests {
             Some(SelectedHostResolution::Unknown)
         );
         assert_eq!(resolve_selected_host(None, true, &hosts), None);
+    }
+
+    #[test]
+    fn keep_alive_pause_resume_expiry_and_recent_activity_lifecycle() {
+        let mut state = LiveRdState::default();
+        let t0 = Instant::now();
+
+        let mut viewer = RdViewerState::new(
+            7,
+            "host_a".to_owned(),
+            "Studio Mac".to_owned(),
+            RdQuality::Auto,
+        );
+        viewer.phase = RdPhase::Live;
+        viewer.route_kind = Some("lan-direct".to_owned());
+        viewer.connected_at = Some(t0);
+        viewer.stats.fps = 30;
+        viewer.stats.bitrate_kbps = 2_400;
+        state.upsert_activity(
+            &mut viewer.activity_id,
+            &viewer.host_id,
+            &viewer.host_name,
+            viewer.route_kind.as_deref(),
+            t0,
+            RdActivityStatus::Live,
+            None,
+            t0,
+        );
+        state.viewer = Some(viewer);
+
+        // Detaching a live viewer pauses it into the keep-alive pool with a 5-min expiry.
+        let t1 = t0 + Duration::from_secs(20);
+        assert_eq!(
+            state.pause_active_viewer(t1),
+            Some(("host_a".to_owned(), 7))
+        );
+        assert!(state.viewer.is_none());
+        assert_eq!(state.paused_sessions.len(), 1);
+        let paused = &state.paused_sessions[0];
+        assert_eq!(paused.phase, RdPhase::Paused);
+        assert_eq!(paused.stats.fps, 0);
+        assert_eq!(paused.stats.bitrate_kbps, 0);
+        assert_eq!(
+            format_remaining(paused.pause_expires_at, t1 + Duration::from_secs(65)),
+            "03:55"
+        );
+        assert_eq!(state.recent_activity.len(), 1);
+        assert_eq!(state.recent_activity[0].status, RdActivityStatus::Paused);
+
+        // Resuming moves the session back to active viewer and restores Live activity.
+        let t2 = t1 + Duration::from_secs(70);
+        assert_eq!(state.resume_paused_host("host_a", t2), Some(7));
+        assert!(state.paused_sessions.is_empty());
+        assert_eq!(state.viewer.as_ref().map(|v| v.phase), Some(RdPhase::Live));
+        assert_eq!(state.recent_activity[0].status, RdActivityStatus::Live);
+
+        // Pausing again and letting 5 minutes pass expires the session with idle_timeout.
+        assert_eq!(
+            state.pause_active_viewer(t2),
+            Some(("host_a".to_owned(), 7))
+        );
+        let expired = state.take_expired_paused(t2 + IDLE_SUSPEND_DURATION);
+        assert_eq!(expired, vec![7]);
+        assert!(state.paused_sessions.is_empty());
+        assert_eq!(state.recent_activity[0].status, RdActivityStatus::Closed);
+        assert_eq!(
+            state.recent_activity[0].close_reason.as_deref(),
+            Some("idle_timeout")
+        );
+
+        // Formatting helpers match upstream.
+        assert_eq!(format_remaining(None, t0), "00:00");
+        assert_eq!(
+            format_remaining(Some(t0 + Duration::from_secs(600)), t0),
+            "05:00"
+        );
+        assert_eq!(
+            format_duration(t0, Some(t0 + Duration::from_secs(42)), t0),
+            "42s"
+        );
+        assert_eq!(
+            format_duration(t0, Some(t0 + Duration::from_secs(120)), t0),
+            "2m"
+        );
+        assert_eq!(
+            format_duration(t0, Some(t0 + Duration::from_secs(135)), t0),
+            "2m 15s"
+        );
+    }
+
+    #[test]
+    fn wire_session_summary_parses_paused_phase_and_idle_remaining_ms() {
+        let summary: WireSessionSummary = serde_json::from_value(json!({
+            "sessionSeq": 9,
+            "hostId": "host_b",
+            "hostName": "Office PC",
+            "phase": "paused",
+            "mode": "control",
+            "quality": "crisp",
+            "routeKind": "p2p",
+            "viewerId": "v_9",
+            "displays": [],
+            "activeDisplayIndex": 0,
+            "width": 1920,
+            "height": 1080,
+            "activeController": null,
+            "agentOperator": null,
+            "idleRemainingMs": 120000
+        }))
+        .unwrap();
+        assert_eq!(parse_phase(&summary.phase), RdPhase::Paused);
+        assert_eq!(summary.idle_remaining_ms, Some(120_000));
+        assert_eq!(RdMode::from_wire(&summary.mode), RdMode::Control);
     }
 }

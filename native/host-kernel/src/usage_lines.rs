@@ -4,7 +4,7 @@
 
 use memchr::{memchr, memmem::Finder};
 use napi::Status;
-use napi::bindgen_prelude::{Error, Result, Uint8Array};
+use napi::bindgen_prelude::{Either, Error, Result, Uint8Array};
 use napi_derive::napi;
 
 const NEWLINE: u8 = b'\n';
@@ -311,7 +311,7 @@ type ScanResult = std::result::Result<(Vec<String>, Vec<f64>, usize), (usize, Sc
 
 struct LineState {
     offset: u64,
-    matcher: Option<Finder<'static>>,
+    matchers: Vec<Finder<'static>>,
     carry: Vec<u8>,
     max_batch_lines: usize,
     max_batch_bytes: usize,
@@ -320,16 +320,18 @@ struct LineState {
 impl LineState {
     fn new(
         start: u64,
-        contains: Option<String>,
+        contains: Vec<String>,
         max_batch_lines: usize,
         max_batch_bytes: usize,
     ) -> Self {
-        let matcher = contains
+        let matchers = contains
+            .into_iter()
             .filter(|value| !value.is_empty())
-            .map(|value| Finder::new(value.as_bytes()).into_owned());
+            .map(|value| Finder::new(value.as_bytes()).into_owned())
+            .collect();
         Self {
             offset: start,
-            matcher,
+            matchers,
             carry: Vec::new(),
             max_batch_lines: max_batch_lines.max(1),
             max_batch_bytes: max_batch_bytes.max(1),
@@ -337,9 +339,11 @@ impl LineState {
     }
 
     fn matches(&self, line: &[u8]) -> bool {
-        self.matcher
-            .as_ref()
-            .is_none_or(|finder| finder.find(line).is_some())
+        self.matchers.is_empty()
+            || self
+                .matchers
+                .iter()
+                .any(|finder| finder.find(line).is_some())
     }
 
     fn clear_carry(&mut self) {
@@ -439,10 +443,20 @@ struct LineScanner {
 }
 
 impl LineScanner {
+    #[cfg(test)]
     fn new(start: u64, contains: Option<String>) -> Self {
         Self::with_limits(start, contains, MAX_BATCH_LINES, MAX_BATCH_BYTES)
     }
 
+    fn new_multi(start: u64, contains: Vec<String>) -> Self {
+        Self {
+            state: LineState::new(start, contains, MAX_BATCH_LINES, MAX_BATCH_BYTES),
+            queued: Vec::new(),
+            queued_head: 0,
+        }
+    }
+
+    #[cfg(test)]
     fn with_limits(
         start: u64,
         contains: Option<String>,
@@ -450,7 +464,12 @@ impl LineScanner {
         max_batch_bytes: usize,
     ) -> Self {
         Self {
-            state: LineState::new(start, contains, max_batch_lines, max_batch_bytes),
+            state: LineState::new(
+                start,
+                contains.into_iter().collect(),
+                max_batch_lines,
+                max_batch_bytes,
+            ),
             queued: Vec::new(),
             queued_head: 0,
         }
@@ -577,10 +596,15 @@ pub struct NativeLineScanner {
 #[napi]
 impl NativeLineScanner {
     #[napi(constructor)]
-    pub fn new(start: f64, contains: Option<String>) -> Result<Self> {
+    pub fn new(start: f64, contains: Option<Either<String, Vec<String>>>) -> Result<Self> {
         let initial = parse_start_offset(start).map_err(to_napi_error)?;
+        let needles = match contains {
+            None => Vec::new(),
+            Some(Either::A(single)) => vec![single],
+            Some(Either::B(list)) => list,
+        };
         Ok(Self {
-            scanner: LineScanner::new(initial, contains),
+            scanner: LineScanner::new_multi(initial, needles),
         })
     }
 

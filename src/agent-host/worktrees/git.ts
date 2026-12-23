@@ -1,7 +1,7 @@
 // Host adapter for Git worktree operations. Multi-repository create, add, recreate, remove,
 // rollback, inspect, rename, and linked-worktree resolution run in the Rust host kernel.
 
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { MAX_BRANCH_LENGTH } from '@shared/branch-name'
 import type { WorktreeKeptRepository, WorktreeRepositoryRecord } from '@shared/git'
@@ -26,8 +26,8 @@ import type {
   BranchRename,
   LinkedWorktreeResolution,
   RecreateWorktreeOptions,
+  RemoveWorktreeOptions,
   RemoveWorktreeResult,
-  WorktreeBranchRemoval,
   WorktreeGit,
   WorktreeInspection,
   WorktreeRequest,
@@ -70,6 +70,8 @@ export interface WorktreeGitDeps {
   random?: () => string
   /** Retry backoff intervals in ms for transient Windows EBUSY locks; shortened in tests. */
   removeRetryDelaysMs?: readonly number[]
+  /** Waits before retrying `git worktree add` when another worktree's `commondir` is unreadable. */
+  addRetryDelaysMs?: readonly number[]
   /** Optional path canonicalization override for cross-platform tests. */
   realpath?: (value: string) => Promise<string>
   /** Optional `.git` pointer reader override for tests. */
@@ -205,6 +207,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   const control = deps.control ?? processControl(platform)
   const now = deps.now ?? Date.now
   const random = deps.random ?? (() => randomBytes(3).toString('hex'))
+  const mergeCacheId = randomUUID()
 
   function wantedBranch(
     request: Pick<WorktreeRequest, 'branch' | 'text' | 'template' | 'type' | 'issue'>,
@@ -220,14 +223,23 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
 
   async function runOp<T>(
     payload: Record<string, unknown>,
-    takenByPullRequest?: (branch: string) => boolean,
+    callbacks?: {
+      takenByPullRequest?: (branch: string) => boolean
+      stillWanted?: () => boolean
+    },
   ): Promise<T> {
+    const takenByPullRequest = callbacks?.takenByPullRequest
+    const stillWanted = callbacks?.stillWanted
     const run = (context?: NativeGitContext) =>
       runNativeWorktreeOp<T>(
         {
           request: {
             platform,
             homeDir,
+            mergeCacheId,
+            ...(deps.addRetryDelaysMs === undefined
+              ? {}
+              : { addRetryDelaysMs: [...deps.addRetryDelaysMs] }),
             ...(deps.removeRetryDelaysMs === undefined
               ? {}
               : { removeRetryDelaysMs: [...deps.removeRetryDelaysMs] }),
@@ -240,6 +252,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
                 }
               : { execMode: 'callback' }),
             hasTakenByPr: takenByPullRequest !== undefined,
+            hasStillWanted: stillWanted !== undefined,
             hasCustomRealpath: deps.realpath !== undefined,
             hasCustomReadDotGitPointer: deps.readDotGitPointer !== undefined,
             ...payload,
@@ -248,6 +261,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
           signal: context?.signal,
           exec,
           takenByPullRequest,
+          stillWanted,
           realpath: deps.realpath,
           readDotGitPointer: deps.readDotGitPointer,
           log: deps.log,
@@ -299,6 +313,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   async function create(request: WorktreeRequest): Promise<WorktreeRecord> {
     if (request.base !== undefined) checkWorktreeBase(request.base)
     const wanted = wantedBranch(request)
+    const randomSuffixes = Array.from({ length: 5 }, () => random().slice(0, 6))
     return runOp<WorktreeRecord>(
       {
         op: 'create',
@@ -307,6 +322,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         root: request.root,
         ...(request.base === undefined ? {} : { base: request.base }),
         wantedBranch: wanted,
+        randomSuffixes,
         ...(request.repositories === undefined ? {} : { repositories: request.repositories }),
         ...(request.projectRepositories === undefined
           ? {}
@@ -318,7 +334,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
           ? {}
           : { defaultRepositories: request.defaultRepositories }),
       },
-      request.takenByPullRequest,
+      { takenByPullRequest: request.takenByPullRequest },
     )
   }
 
@@ -337,7 +353,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         current,
         wanted,
       },
-      request.takenByPullRequest,
+      { takenByPullRequest: request.takenByPullRequest },
     )
   }
 
@@ -348,15 +364,20 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   async function remove(
     projectPath: string,
     record: WorktreeRecord,
-    options: { branch: WorktreeBranchRemoval; expected: WorktreeInspection },
+    options: RemoveWorktreeOptions,
   ): Promise<RemoveWorktreeResult> {
-    const raw = await runOp<NativeRemoveWorktreeOutput>({
-      op: 'remove',
-      projectPath,
-      record,
-      branchMode: options.branch,
-      expected: options.expected,
-    })
+    const raw = await runOp<NativeRemoveWorktreeOutput>(
+      {
+        op: 'remove',
+        projectPath,
+        record,
+        branchMode: options.branch,
+        expected: options.expected,
+        ...(options.onlySettled ? { onlySettled: true } : {}),
+        ...(options.finishLeftover ? { finishLeftover: true } : {}),
+      },
+      { stillWanted: options.stillWanted },
+    )
     if (!raw.kept || raw.kept.length === 0) {
       return { branchDeleted: raw.branchDeleted }
     }

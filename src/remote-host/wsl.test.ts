@@ -669,12 +669,9 @@ process.stdin.on('end', () => process.exit(0));
       { host: '127.0.0.1', port: 43210 },
       new AbortController().signal,
     )
-    try {
-      // connect resolves on spawn, before the recorder has necessarily written the bridge call.
-      await expect.poll(readInvocations, { timeout: 5_000 }).toHaveLength(4)
-    } finally {
-      transport.close()
-    }
+    // Closing kills the process after a moment, which may be before a slow one wrote its line.
+    await vi.waitFor(() => expect(readInvocations()).toHaveLength(4), { timeout: 5_000 })
+    transport.close()
 
     // 4. WslKeepalive (systemd) -> --exec /bin/sleep infinity (no shell `exec` builtin)
     const systemdKeepalive = new WslKeepalive({
@@ -873,7 +870,13 @@ process.stdin.on('end', () => process.exit(0));
         '--',
       ],
     }
-    const forward = new WslForward(refusedProgram, 'Ubuntu')
+    let exited!: () => void
+    const closed = new Promise<void>((resolve) => {
+      exited = resolve
+    })
+    const forward = new WslForward(refusedProgram, 'Ubuntu', (_pid, alive) => {
+      if (!alive) exited()
+    })
     await expect(
       forward.connect({ host: '10.0.0.2', port: 41234 }, new AbortController().signal),
     ).rejects.toThrow(/loopback/i)
@@ -886,7 +889,8 @@ process.stdin.on('end', () => process.exit(0));
       new AbortController().signal,
     )
     cleanups.push(() => transport.close())
-    await vi.waitFor(() => expect(forward.problem()).toBe('refused'))
+    await closed
+    expect(forward.problem()).toBe('refused')
     expect(forward.detail()).toContain('ECONNREFUSED')
 
     const missingForward = new WslForward(
@@ -918,14 +922,17 @@ process.stdin.on('end', () => process.exit(0));
 
     // Two exits within window, then jump past WSL_CIRCUIT_WINDOW_MS so history expires.
     keepalive.ensure()
-    await vi.waitFor(() => expect(exits.length).toBe(1))
+    await keepalive.waitForLiveExits()
+    expect(exits.length).toBe(1)
     nowMs += 1_000
     keepalive.ensure()
-    await vi.waitFor(() => expect(exits.length).toBe(2))
+    await keepalive.waitForLiveExits()
+    expect(exits.length).toBe(2)
 
     nowMs += WSL_CIRCUIT_WINDOW_MS + 5_000
     keepalive.ensure()
-    await vi.waitFor(() => expect(exits.length).toBe(3))
+    await keepalive.waitForLiveExits()
+    expect(exits.length).toBe(3)
     expect(exits.map((e) => e.tripped)).toEqual([false, false, false])
 
     // Explicit reset clears the exit above, so two more exits do not trip until the third.
@@ -933,7 +940,8 @@ process.stdin.on('end', () => process.exit(0));
     for (let i = 0; i < WSL_CIRCUIT_MAX_EXITS; i++) {
       nowMs += 500
       keepalive.ensure()
-      await vi.waitFor(() => expect(exits.length).toBe(4 + i))
+      await keepalive.waitForLiveExits()
+      expect(exits.length).toBe(4 + i)
     }
     expect(exits.slice(3).map((e) => e.tripped)).toEqual([false, false, true])
   })

@@ -31,9 +31,9 @@ pub struct NativeUnixBusyTerminalResult {
     pub background_roots: Vec<NativeUnixBackgroundProcess>,
 }
 
-#[cfg(any(windows, test))]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WindowsBusyProcessEntry {
+pub struct NativeWindowsProcess {
     pub pid: u32,
     pub parent_pid: u32,
     pub name: String,
@@ -71,7 +71,10 @@ pub(super) fn is_console_helper(name: &str) -> bool {
         .or_else(|| base.strip_suffix(".cmd"))
         .or_else(|| base.strip_suffix(".bat"))
         .unwrap_or(&base);
-    matches!(stem, "conhost" | "openconsole" | "winpty-agent")
+    matches!(
+        stem,
+        "conhost" | "openconsole" | "winpty-agent" | "conpty_console_list_agent"
+    )
 }
 
 /// Returns the subset of `shell_pids` that have at least one descendant process
@@ -80,13 +83,13 @@ pub(super) fn is_console_helper(name: &str) -> bool {
 #[cfg(any(windows, test))]
 pub(super) fn find_busy_windows_shell_pids(
     shell_pids: &[u32],
-    entries: &[WindowsBusyProcessEntry],
+    entries: &[NativeWindowsProcess],
 ) -> Vec<u32> {
     if shell_pids.is_empty() || entries.is_empty() {
         return Vec::new();
     }
 
-    let mut children_by_parent: HashMap<u32, Vec<&WindowsBusyProcessEntry>> = HashMap::new();
+    let mut children_by_parent: HashMap<u32, Vec<&NativeWindowsProcess>> = HashMap::new();
     for entry in entries {
         if entry.pid == 0 || entry.parent_pid == 0 || entry.pid == entry.parent_pid {
             continue;
@@ -296,54 +299,59 @@ mod tests {
     fn windows_busy_skips_console_helpers_traverses_through_them_and_handles_cycles() {
         let entries = vec![
             // Idle shell with only console helpers underneath.
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 1000,
                 parent_pid: 500,
                 name: "pwsh.exe".into(),
             },
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 1001,
                 parent_pid: 1000,
                 name: "C:\\Windows\\System32\\conhost.exe".into(),
             },
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 1002,
                 parent_pid: 1001,
                 name: "OpenConsole.EXE".into(),
             },
+            NativeWindowsProcess {
+                pid: 1003,
+                parent_pid: 1000,
+                name: "conpty_console_list_agent.exe".into(),
+            },
             // Busy shell with a user process underneath a console helper.
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 2000,
                 parent_pid: 500,
                 name: "pwsh.exe".into(),
             },
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 2001,
                 parent_pid: 2000,
                 name: "winpty-agent.exe".into(),
             },
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 2002,
                 parent_pid: 2001,
                 name: "node.exe".into(),
             },
             // Shell with a PID-reuse cycle among console helpers.
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 3000,
                 parent_pid: 500,
                 name: "pwsh.exe".into(),
             },
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 3001,
                 parent_pid: 3000,
                 name: "conhost.exe".into(),
             },
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 3002,
                 parent_pid: 3001,
                 name: "openconsole.exe".into(),
             },
-            WindowsBusyProcessEntry {
+            NativeWindowsProcess {
                 pid: 3001,
                 parent_pid: 3002,
                 name: "conhost.exe".into(),
@@ -353,6 +361,7 @@ mod tests {
         assert!(is_console_helper("conhost.exe"));
         assert!(is_console_helper("C:\\Tools\\OpenConsole.EXE"));
         assert!(is_console_helper("winpty-agent.cmd"));
+        assert!(is_console_helper("conpty_console_list_agent.exe"));
         assert!(!is_console_helper("node.exe"));
 
         let busy = find_busy_windows_shell_pids(&[1000, 2000, 3000, 2000], &entries);

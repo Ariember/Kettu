@@ -156,11 +156,9 @@ impl Workbench {
                 cx,
                 move |this, index, _, cx| {
                     if let Some(draft) = &mut this.live_ssh.server_draft
-                        && !draft.from_config
                         && let Some(id) = ids.get(index)
                     {
                         draft.jump_server_id = id.clone();
-                        draft.confirming = false;
                         cx.notify();
                     }
                 },
@@ -169,7 +167,7 @@ impl Workbench {
         field
     }
 
-    pub(super) fn server_credential_field(
+    pub(in crate::ssh_live) fn server_credential_field(
         &self,
         snap: &Snapshot,
         draft: &ServerDraft,
@@ -217,7 +215,7 @@ impl Workbench {
                         if let Some(draft) = &mut this.live_ssh.server_draft {
                             draft.credential_id =
                                 index.checked_sub(1).and_then(|i| ids.get(i).cloned());
-                            draft.confirming = false;
+                            this.live_ssh.draft_probe = None;
                             cx.notify();
                         }
                     },

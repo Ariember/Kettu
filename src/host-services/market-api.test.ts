@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { guardKettuFetch } from '@shared/kettu-hosts'
+import { listingField } from '@shared/listing-locale'
 import type { PublishManifest } from '@shared/market-publish'
 import {
   MarketApi,
@@ -340,6 +341,35 @@ describe('MarketApi versions', () => {
       ['1.5.0', 'live', undefined],
     ])
   })
+  it('reads the commit a version came from, and nothing that is not one', async () => {
+    const commit = 'a'.repeat(40)
+    const sources = [
+      { repository: 'ada/kit', folder: 'skills/tidy', tag: 'v1.0.0', commit },
+      { folder: '', commit },
+      { repository: 'https://evil.example', folder: '', commit },
+      { repository: 'ada/kit', folder: '', commit: 'main' },
+    ]
+    const versions = sources.map((source, i) => ({
+      ...LISTING.versions[0],
+      version: `1.0.${i}`,
+      source,
+    }))
+    const { fetch } = fake(() =>
+      json(200, {
+        publisher: null,
+        listings: [{ ...LISTING, versions }],
+        storage: { bytes: 1, limit: 2 },
+      }),
+    )
+    const read = (await api(fetch).mine()).listings[0]!.versions
+    expect(read.map((version) => version.source)).toEqual([
+      sources[0],
+      { folder: '', commit },
+      { folder: '', commit },
+      undefined,
+    ])
+  })
+
   it('parses version holdReason and findings while dropping malformed entries', async () => {
     const versions = [
       {
@@ -841,6 +871,7 @@ describe('runMarketCall', () => {
     const listing = await api(fetch).listing('abcdefgh23')
     expect(listing.locales).toEqual({
       'zh-CN': {
+        name: 'Telegram Bot',
         title: 'Telegram Bot',
         description: '通过本机直连长轮询接入 Kettu Bots。',
         about: '基于本机直连长轮询的双向 Telegram Bot 渠道插件。',
@@ -854,7 +885,141 @@ describe('runMarketCall', () => {
     expect(dir.items[0]?.locales).toEqual(listing.locales)
   })
 
-  it('maps workflow locale name keys to title while preferring explicit title (#5700)', async () => {
+  const PUBLIC = {
+    id: 'abcdefgh23',
+    handle: 'kettu-labs',
+    slug: 'notes',
+    name: 'Notes',
+    kind: 'skill',
+    description: 'Reads your notes.',
+    visibility: 'public',
+    official: false,
+    version: '1.0.0',
+    versions: ['1.0.0'],
+    installs: 3,
+    updatedAt: '2026-12-09T00:00:00Z',
+    mine: false,
+  }
+
+  it('reads a listing’s own language, examples, links, license, screenshots and categories', async () => {
+    const shot = `/api/v1/marketplace/listings/abcdefgh23/screenshots/${'b'.repeat(64)}`
+    const raw = {
+      ...PUBLIC,
+      language: 'en',
+      examples: ['Summarize my notes', 7, ''],
+      homepage: 'https://example.com',
+      license: 'MIT',
+      categories: ['dev', 'dev', 3, 'data', 'more'],
+      source: { url: 'javascript:alert(1)', repository: 'o/r' },
+      screenshots: [
+        { url: shot, sha256: 'b'.repeat(64), type: 'image/png' },
+        { url: 'https://evil.example/a.png', sha256: 'c'.repeat(64), type: 'image/png' },
+      ],
+      locales: {
+        'zh-CN': { readme: '说明', examples: ['总结笔记'], origin: 'machine', reviewed: true },
+      },
+    }
+    const { fetch } = fake(() => json(200, { listing: raw }))
+    const listing = await api(fetch).listing('abcdefgh23')
+    expect(listing).toMatchObject({
+      language: 'en',
+      examples: ['Summarize my notes'],
+      homepage: 'https://example.com',
+      license: 'MIT',
+      categories: ['dev', 'data'],
+      source: { repository: 'o/r' },
+      screenshots: [{ url: shot, sha256: 'b'.repeat(64), type: 'image/png' }],
+      locales: {
+        'zh-CN': { readme: '说明', examples: ['总结笔记'], origin: 'machine', reviewed: true },
+      },
+    })
+    expect(listing.source).not.toHaveProperty('url')
+  })
+
+  /** The listing as read from a body whose `locales` is this JSON, so `__proto__` is a key. */
+  const withLocales = async (locales: string) => {
+    const body = `{"listing":${JSON.stringify(PUBLIC).slice(0, -1)},"locales":${locales}}}`
+    return api(fake(() => new Response(body, { status: 200 })).fetch).listing('abcdefgh23')
+  }
+
+  it('keeps a language that has only example requests', async () => {
+    const { locales } = await withLocales('{"ja":{"examples":["Sum up"]},"ko":{"examples":[]}}')
+    expect(locales).toEqual({ ja: { examples: ['Sum up'] } })
+  })
+
+  it('reads languages by canonical tag, leaving out keys that are none', async () => {
+    const { locales } = await withLocales(
+      '{"__proto__":{"name":"Evil"},"not a tag":{"name":"Bad"},"zh_cn":{"name":"Notes ZH"}}',
+    )
+    expect(Object.getPrototypeOf(locales)).toBe(Object.prototype)
+    expect(Object.keys(locales!)).toEqual(['zh-CN'])
+    expect(locales!['zh-CN']?.name).toBe('Notes ZH')
+    expect((await withLocales('{"__proto__":{"name":"Evil"}}')).locales).toBeUndefined()
+  })
+
+  const inBothOrders = async (a: string, b: string) => [
+    await withLocales(`{${a},${b}}`),
+    await withLocales(`{${b},${a}}`),
+  ]
+
+  it('never gives one spelling’s text the origin of another', async () => {
+    const author = '{"name":"Author","origin":"author"}'
+    const machine = '{"name":"Machine","description":"Translated.","origin":"machine"}'
+    for (const [first, second] of [
+      [`"zh-cn":${machine}`, `"zh-CN":${author}`],
+      [`"zh-cn":${author}`, `"zh-CN":${machine}`],
+    ] as const) {
+      for (const listing of await inBothOrders(first, second)) {
+        expect(Object.keys(listing.locales!)).toEqual(['zh-CN'])
+        expect(listingField(listing, 'name', 'zh-CN')).toMatchObject({
+          value: 'Author',
+          machine: false,
+        })
+        // The translation's line is not taken for the author's: the original shows instead.
+        expect(listingField(listing, 'description', 'zh-CN')).toMatchObject({
+          value: PUBLIC.description,
+          machine: false,
+        })
+      }
+    }
+  })
+
+  it('fills the gaps between spellings of one origin, the canonical one first', async () => {
+    for (const listing of await inBothOrders(
+      '"zh-cn":{"name":"Other","description":"Line.","origin":"machine"}',
+      '"zh-CN":{"name":"Canonical","origin":"machine"}',
+    )) {
+      expect(listingField(listing, 'name', 'zh-CN')).toMatchObject({
+        value: 'Canonical',
+        machine: true,
+      })
+      expect(listingField(listing, 'description', 'zh-CN')).toMatchObject({
+        value: 'Line.',
+        machine: true,
+      })
+    }
+  })
+
+  it('reads Featured picks in order, and none from a service without the list', async () => {
+    const picked = { ...PUBLIC, id: 'pickedaa23' }
+    const { fetch } = fake(() =>
+      json(200, {
+        items: [
+          { type: 'listing', listing: picked },
+          { type: 'catalog', entry: {} },
+          { type: 'listing', listing: { id: 'broken' } },
+        ],
+      }),
+    )
+    expect((await api(fetch).featured()).map((item) => item.id)).toEqual(['pickedaa23'])
+    const empty = fake(() => json(200, { items: [] }))
+    expect(await api(empty.fetch).featured()).toEqual([])
+    const missing = fake(() => json(404, { error: 'not_found', message: 'Not found.' }))
+    expect(await api(missing.fetch).featured()).toEqual([])
+    expect(marketCallOf({ kind: 'featured' })).toEqual({ kind: 'featured' })
+  })
+
+  it('reads a locale’s name from title or name, preferring title, and keeps both (#5700)', async () => {
     const rawWorkflowListing = {
       id: 'wf23456723',
       handle: 'community',
@@ -897,14 +1062,17 @@ describe('runMarketCall', () => {
     const listing = await api(fetch).listing('wf23456723')
     expect(listing.locales).toEqual({
       'zh-CN': {
+        name: '代码审查',
         title: '代码审查',
         description: '安全审查改动。',
       },
       ja: {
+        name: 'コードレビュー',
         title: 'コードレビュー',
         description: '変更をレビューします。',
       },
       ko: {
+        name: '코드 리뷰',
         title: '코드 리뷰',
       },
     })
@@ -1114,5 +1282,190 @@ describe('marketCallOf', () => {
     }
     expect(authSent).toHaveLength(0)
     expect(anonSent).toHaveLength(6)
+  })
+})
+
+describe('the recalls of malicious plugins', () => {
+  const list = { version: 1, updatedAt: 1, recalls: [] }
+  const run = (etag: string | null, fetch: Fetch, catalogOn = true) =>
+    runMarketCall(
+      { kind: 'recalls', etag },
+      {
+        base: BASE,
+        fetch: () => Promise.reject(new Error('with the account')),
+        anonymousFetch: guardKettuFetch(fetch, () => false, [BASE], {
+          publicMarketplace: () => catalogOn,
+        }),
+        // Signed in, and still asked for without the account.
+        withToken: () => Promise.reject(new Error('the token was read')),
+        signedOut: () => false,
+        allowAnonymous: () => catalogOn,
+      },
+    )
+
+  it('are asked for without the account, and only when they changed', async () => {
+    const { fetch, sent } = fake(({ init }) =>
+      new Headers(init.headers).get('if-none-match') === '"v1"'
+        ? new Response(null, { status: 304 })
+        : new Response(JSON.stringify(list), { status: 200, headers: { etag: '"v1"' } }),
+    )
+    expect(await run(null, fetch)).toEqual({ result: { changed: true, list, etag: '"v1"' } })
+    expect(await run('"v1"', fetch)).toEqual({ result: { changed: false } })
+    expect(sent.map(({ url }) => url)).toEqual(
+      Array.from({ length: 2 }, () => `${BASE}/api/v1/marketplace/plugin-recalls`),
+    )
+    for (const { init } of sent) {
+      expect(init.credentials).toBe('omit')
+      expect(new Headers(init.headers).get('authorization')).toBeNull()
+    }
+  })
+
+  it('are not asked for while the catalog is off', async () => {
+    const { fetch, sent } = fake(() => json(200, list))
+    expect(await run(null, fetch, false)).toMatchObject({ error: { status: null } })
+    expect(sent).toHaveLength(0)
+  })
+
+  it('fail when the answer is no JSON, far too large or an error', async () => {
+    for (const answer of [
+      () => new Response('<html>', { status: 200 }),
+      () => new Response('x'.repeat(9 * 1024 * 1024), { status: 200 }),
+      () => json(404, {}),
+    ]) {
+      expect(await run(null, fake(answer).fetch)).toHaveProperty('error')
+    }
+  })
+})
+
+describe('a report of a plugin', () => {
+  const activity = [{ kind: 'network', target: 'a.example.com', count: 1, firstAt: 1, lastAt: 1 }]
+  const report = {
+    source: 'github',
+    repository: 'https://github.com/bea/kit',
+    fingerprint: 'ab'.repeat(32),
+    name: 'kit',
+    version: null,
+    category: 'steals_data',
+    reason: 'It sent my keys away.',
+  }
+
+  it('is taken only with what a report may hold', () => {
+    const call = (change: object) =>
+      marketCallOf({ kind: 'plugin-report', report: { ...report, ...change } })
+    expect(call({})).not.toBeNull()
+    expect(call({ activity })).not.toBeNull()
+    for (const bad of [
+      { source: 'kettu' },
+      { repository: 'https://evil.example/bea/kit' },
+      { fingerprint: 'short' },
+      { category: 'spam' },
+      { reason: '' },
+      { activity: [{ kind: 'network' }] },
+    ]) {
+      expect(call(bad), JSON.stringify(bad)).toBeNull()
+    }
+    const listed = { kind: 'report', id: 'abcdefgh23', message: 'x' }
+    expect(marketCallOf(listed)).not.toBeNull()
+    expect(marketCallOf({ ...listed, category: 'broken', activity })).not.toBeNull()
+    expect(marketCallOf({ ...listed, category: 'spam' })).toBeNull()
+  })
+
+  it('goes to the listing with the new fields beside the message, or by its package', async () => {
+    const { fetch, sent } = fake(() => json(201, {}))
+    await api(fetch).report('abcdefgh23', { message: 'x', category: 'broken' })
+    await api(fetch).reportPlugin(report as never)
+    expect(sent.map(({ url, init }) => [url, JSON.parse(init.body as string)])).toEqual([
+      [
+        `${BASE}/api/v1/marketplace/listings/abcdefgh23/reports`,
+        { message: 'x', category: 'broken' },
+      ],
+      [`${BASE}/api/v1/marketplace/plugin-reports`, report],
+    ])
+  })
+
+  it('says the Marketplace takes none yet when the service is older', async () => {
+    const { fetch } = fake(() => json(404, {}))
+    await expect(api(fetch).reportPlugin(report as never)).rejects.toMatchObject({
+      failure: { code: 'not_found', status: 404, message: expect.stringContaining('report') },
+    })
+  })
+})
+
+describe('publishing from GitHub', () => {
+  const manifest = { slug: 'x', version: '1.0.0' } as PublishManifest
+  const source = { repository: 'ada/kit', ref: 'a'.repeat(40) }
+
+  it('takes only a full commit of a repository on GitHub', () => {
+    const call = (change: object) =>
+      marketCallOf({ kind: 'publish-github', manifest, source: { ...source, ...change } })
+    expect(call({ folder: 'skills/a', follow: 'release', branch: 'main' })).not.toBeNull()
+    expect(call({ repository: 'https://github.com/ada/kit/releases/tag/v1' })).not.toBeNull()
+    for (const bad of [
+      { ref: 'main' },
+      { repository: 'https://evil.example/ada/kit' },
+      { repository: 'ada' },
+      { follow: 'tags' },
+      { folder: 3 },
+    ]) {
+      expect(call(bad), JSON.stringify(bad)).toBeNull()
+    }
+    expect(marketCallOf({ kind: 'github-access', repository: '../../x/y' })).toBeNull()
+  })
+
+  it('says what stands in the way, asking with a version that can never go out', async () => {
+    const install = 'https://github.com/apps/kettu/installations/new'
+    for (const [status, body, state] of [
+      [503, { error: 'github_unavailable' }, { state: 'unsupported' }],
+      [404, {}, { state: 'unsupported' }],
+      [502, { error: 'github_unavailable' }, { state: 'unknown' }],
+      [409, { error: 'no_publisher' }, { state: 'unknown' }],
+      [422, { error: 'check_failed' }, { state: 'ok' }],
+      [403, { error: 'github_not_linked' }, { state: 'connect' }],
+      [403, { error: 'github_permission', role: 'read' }, { state: 'only-you' }],
+      [
+        409,
+        { error: 'github_app_not_installed', installUrl: install },
+        { state: 'install', installUrl: install },
+      ],
+      [
+        409,
+        { error: 'github_app_not_installed', installUrl: 'https://evil.example/apps/kettu' },
+        { state: 'install' },
+      ],
+    ] as const) {
+      const { fetch, sent } = fake(() => json(status, body))
+      expect(await api(fetch).githubAccess('ada/kit')).toEqual(state)
+      expect(JSON.parse(sent[0]!.init.body as string)).toEqual({
+        manifest: {},
+        source: { repository: 'ada/kit', ref: 'HEAD' },
+      })
+    }
+    const signedOut = fake(() => json(401, { error: 'unauthorized' }))
+    await expect(api(signedOut.fetch).githubAccess('ada/kit')).rejects.toThrow(MarketUnauthorized)
+  })
+
+  it('reads what a listing follows, its pins and the versions waiting', async () => {
+    const listing = {
+      ...LISTING,
+      source: {
+        url: 'https://github.com/ada/kit',
+        repository: 'https://github.com/ada/kit',
+        follow: 'release',
+        authorization: 'revoked',
+      },
+      pins: ['name', 7],
+      drafts: [
+        { id: 'd1', reason: 'release', tag: 'v2', commit: 'nope', createdAt: '2026-12-01' },
+        { id: '../x', reason: 'release' },
+      ],
+    }
+    const { fetch } = fake(() => json(200, { listing }))
+    expect(await api(fetch).claim(LISTING.id)).toMatchObject({
+      source: { follow: 'release', authorization: 'revoked' },
+      pins: ['name'],
+      drafts: [{ id: 'd1', reason: 'release', tag: 'v2', createdAt: '2026-12-01' }],
+    })
+    await expect(api(fetch).unpin(LISTING.id, 'visibility')).rejects.toThrow('Not a field')
+    await expect(api(fetch).dismissDraft(LISTING.id, '../x')).rejects.toThrow('Not a draft')
   })
 })

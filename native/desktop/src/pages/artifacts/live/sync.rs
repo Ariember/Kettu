@@ -1,4 +1,4 @@
-//! Project file sync status strip and two-step confirmed `artifacts.stopSync` banners.
+//! Project file & Office file sync status strip and direct `artifacts.stopSync` feedback.
 use gpui::{Div, FontWeight, div, prelude::*, px};
 
 use crate::{
@@ -16,6 +16,9 @@ impl Workbench {
         detail: &ArtifactDetail,
         cx: &mut gpui::Context<Self>,
     ) -> Option<Div> {
+        if let Some(office) = self.live_artifacts.office_file(&detail.summary.id).cloned() {
+            return Some(self.render_live_office_strip(detail, &office, cx));
+        }
         let project_file = self
             .live_artifacts
             .synced_project_file(&detail.summary.id)?;
@@ -71,12 +74,12 @@ impl Workbench {
                         )
                         .child(
                             action_btn(
-                                "live-art-stop-sync-ask",
+                                "live-art-stop-sync-direct",
                                 Some("Cancel01Icon"),
                                 if busy {
                                     t.tr("Stopping…", "停止中…")
                                 } else {
-                                    t.tr("Stop syncing…", "停止同步…")
+                                    t.tr("Stop syncing", "停止同步")
                                 },
                                 false,
                                 t,
@@ -85,7 +88,7 @@ impl Workbench {
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if can_stop {
-                                        this.ask_live_artifact_stop_sync(cx);
+                                        this.stop_live_artifact_sync(cx);
                                     }
                                 },
                             )),
@@ -96,77 +99,11 @@ impl Workbench {
 
     pub(super) fn render_live_sync_banners(&self, cx: &mut gpui::Context<Self>) -> Option<Div> {
         let t = self.theme;
-        let busy = self.live_artifacts.stop_sync_in_flight.is_some();
         let mut stack = col().w_full().min_w_0().gap(px(8.0));
         let mut has_any = false;
 
-        if let Some(confirm) = self.live_artifacts.confirm_stop_sync.clone() {
-            has_any = true;
-            let body = if t.zh {
-                format!(
-                    "确认停止将「{}」(v{}) 同步到项目文件 {} 吗？后续版本将不再写入该文件；当前产物和项目中的本地文件均不会被删除。",
-                    confirm.title, confirm.version, confirm.project_file
-                )
-            } else {
-                format!(
-                    "Stop syncing “{}” (v{}) to {}? Future versions will no longer be written there; neither this artifact nor the local project file will be deleted.",
-                    confirm.title, confirm.version, confirm.project_file
-                )
-            };
-            stack = stack.child(notice_banner(
-                "InformationCircleIcon",
-                t.tr("Stop syncing to project file?", "停止同步到项目文件？"),
-                body,
-                false,
-                t,
-                Some(
-                    row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child(
-                            action_btn(
-                                "live-art-stop-sync-cancel",
-                                None,
-                                t.tr("Cancel", "取消"),
-                                false,
-                                t,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.live_artifacts.confirm_stop_sync = None;
-                                this.live_artifacts.stop_sync_error = None;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            action_btn(
-                                "live-art-stop-sync-confirm",
-                                Some("Cancel01Icon"),
-                                if busy {
-                                    t.tr("Stopping…", "停止中…")
-                                } else {
-                                    t.tr("Stop syncing", "确认停止同步")
-                                },
-                                true,
-                                t,
-                            )
-                            .when(busy, |el| el.opacity(0.55))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_live_artifact_stop_sync(cx);
-                            })),
-                        )
-                        .into_any_element(),
-                ),
-            ));
-        }
-
         if let Some(code) = self.live_artifacts.stop_sync_error.clone() {
             has_any = true;
-            let can_retry = self.live_artifacts.confirm_stop_sync.is_some() && !busy;
-            let retry_id = self
-                .live_artifacts
-                .detail
-                .as_ref()
-                .map(|d| d.summary.id.clone());
             stack = stack.child(notice_banner(
                 "Alert02Icon",
                 t.tr("Could not stop syncing", "无法停止同步"),
@@ -185,16 +122,9 @@ impl Workbench {
                                 false,
                                 t,
                             )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if can_retry {
-                                        this.confirm_live_artifact_stop_sync(cx);
-                                    } else if let Some(art_id) = retry_id.clone() {
-                                        this.live_artifacts.stop_sync_error = None;
-                                        this.request_live_artifact_read(art_id, None, false, cx);
-                                    }
-                                },
-                            )),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_live_artifact_sync(cx);
+                            })),
                         )
                         .child(
                             action_btn(

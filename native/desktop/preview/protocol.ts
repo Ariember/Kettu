@@ -22,6 +22,7 @@ import type {
   AnyToolContent,
   DiffHunk,
   FormField,
+  PendingInterSessionTask,
   PendingPermission,
   PendingQuestion,
   PermissionKind,
@@ -30,18 +31,45 @@ import type {
   QueuedPrompt,
   SessionStatus,
   SessionView,
+  StopReason,
   ThreadEntry,
   ThreadState,
   ToolEntry,
   UserContent,
 } from '@shared/thread'
-import { entryTextLineage, isToolContentDigest, toolContentItems } from '@shared/thread'
+import {
+  entryTextLineage,
+  isToolContentDigest,
+  sessionReportFrom,
+  toolContentItems,
+} from '@shared/thread'
+import { isTurnUsage, type TurnUsage } from '@shared/turn-usage'
 import type { WireRecords } from './records'
 import type { WireRequestsPage } from './requests'
 import { authorizationOrigin, validateMarketBrowserUrl } from './authorization-url'
 import { projectInterruption, type WireInterruption } from './live-recovery'
-import { projectReviewEntry, type WireReview } from './review-entries'
-import { isSideOp, sideIdentifier, SIDE_TEXT, type SideRequest, type WireSideChat } from './side'
+import {
+  parseWireImageSource,
+  projectToolImages,
+  projectUserImages,
+  type WireImageSource,
+  type WireThreadImage,
+  type WireThreadMediaResult,
+} from './live-thread-media'
+import { projectReviewEntry, type ComputerReviewScope, type WireReview } from './review-entries'
+import {
+  isSideOp,
+  parseSideImageInputs,
+  sideAskExceedsPromptBytes,
+  sideIdentifier,
+  SIDE_TEXT,
+  MAX_SIDE_MODEL,
+  MAX_SIDE_EFFORT,
+  validSideOverrideText,
+  validSideAskMode,
+  type SideRequest,
+  type WireSideChat,
+} from './side'
 import {
   displayCacheExpiry,
   displayContext,
@@ -167,6 +195,7 @@ export type AdapterRequest =
   | { v: 1; op: 'page'; id: number }
   | { v: 1; op: 'watch'; id: number }
   | { v: 1; op: 'requests'; id: number; token: number }
+  | { v: 1; op: 'threadmedia'; id: number; token: number; source: WireImageSource }
   | { v: 1; op: 'records'; id: number; token: number; turn: string }
   | { v: 1; op: 'workingdiff'; id: number; token: number; path: string }
   | { v: 1; op: 'context'; id: number }
@@ -196,6 +225,8 @@ interface WireToolInfo {
   path: string | null
   changes: WireFileChange[]
   review?: WireReview
+  images?: WireThreadImage[]
+  generatedImages?: true
 }
 
 export interface WirePermissionAuthorization {
@@ -204,8 +235,32 @@ export interface WirePermissionAuthorization {
   canOpen: boolean
 }
 
+export interface WireTurnModelUsage {
+  model: string
+  input: number
+  output: number
+  reasoning?: number
+  cacheRead: number
+  cacheWrite: number
+  costUsd: number | null
+}
+
+export interface WireTurnUsage {
+  models: WireTurnModelUsage[]
+  costUsd: number | null
+  partialCost?: true
+  subscription?: boolean
+}
+
+export interface WireTurnEnd {
+  stopReason: StopReason
+  durationMs: number
+  usage?: WireTurnUsage
+}
+
 export type WireMessage = { anchor?: string } & (
-  | { kind: 'user' | 'assistant'; text: string }
+  | { kind: 'user'; text: string; images?: WireThreadImage[]; turnEnd?: WireTurnEnd }
+  | { kind: 'assistant'; text: string; at?: number; turnEnd?: WireTurnEnd }
   | { kind: 'tool'; title: string; body: string; info?: WireToolInfo }
   | {
       kind: 'permission'
@@ -267,6 +322,13 @@ export type AdapterResponse =
       page: WireRequestsPage
       error?: SafeErrorCode
     }
+  | {
+      v: 1
+      op: 'threadmedia'
+      id: number
+      token: number
+      result: WireThreadMediaResult
+    }
   | { v: 1; op: 'queued'; id: number; token: number }
   | { v: 1; op: 'removed'; id: number; entry: string }
   | { v: 1; op: 'error'; id?: number; error: SafeErrorCode; token?: number; entry?: string }
@@ -282,13 +344,14 @@ export type AdapterResponse =
       more: boolean
       queue: WireQueueItem[]
       paused: boolean
+      pendingInterSession?: WirePendingInterSessionTask[]
     }
 
 export type ParseOutcome =
   | { ok: true; request: AdapterRequest }
   | {
       ok: false
-      op?: 'context' | 'records' | 'workingdiff' | SideRequest['op']
+      op?: 'context' | 'records' | 'workingdiff' | 'threadmedia' | SideRequest['op']
       id?: number
       error: SafeErrorCode
       token?: number
@@ -408,13 +471,21 @@ export function parseAdapterObject(raw: unknown, live = false): ParseOutcome {
   const op = record.op
   const queueToken = op === 'queue' ? parseU32(record.token) : undefined
   const readToken =
-    op === 'records' || op === 'workingdiff' || isSideOp(op) ? parseU32(record.token) : undefined
+    op === 'records' || op === 'workingdiff' || op === 'threadmedia' || isSideOp(op)
+      ? parseU32(record.token)
+      : undefined
   const unqueueEntry = op === 'unqueue' ? parseEntryId(record.entry) : undefined
 
   const fail = (error: SafeErrorCode): ParseOutcome => ({
     ok: false,
     ...(id !== undefined ? { id } : {}),
-    ...(op === 'context' || op === 'records' || op === 'workingdiff' || isSideOp(op) ? { op } : {}),
+    ...(op === 'context' ||
+    op === 'records' ||
+    op === 'workingdiff' ||
+    op === 'threadmedia' ||
+    isSideOp(op)
+      ? { op }
+      : {}),
     ...(readToken !== undefined ? { token: readToken } : {}),
     ...(queueToken !== undefined ? { token: queueToken } : {}),
     ...(unqueueEntry !== undefined ? { entry: unqueueEntry } : {}),
@@ -429,7 +500,7 @@ export function parseAdapterObject(raw: unknown, live = false): ParseOutcome {
     const token = readToken
     const allowed = ['v', 'op', 'id', 'token']
     if (op === 'sideask') {
-      allowed.push('question', 'quote')
+      allowed.push('question', 'quote', 'images', 'model', 'effort', 'mode', 'fast')
       if (live) allowed.push('agent')
     }
     if (op === 'sideclear') allowed.push('undo')
@@ -437,13 +508,27 @@ export function parseAdapterObject(raw: unknown, live = false): ParseOutcome {
     if (Object.keys(record).some((key) => !allowed.includes(key))) return fail('unexpected_field')
     switch (op) {
       case 'sideask': {
-        const { question, quote, agent } = record
+        const { question, quote, images, agent, model, effort, fast, mode } = record
+        if (
+          (model !== undefined && !validSideOverrideText(model, MAX_SIDE_MODEL)) ||
+          (effort !== undefined && !validSideOverrideText(effort, MAX_SIDE_EFFORT)) ||
+          (mode !== undefined && !validSideAskMode(mode)) ||
+          (fast !== undefined && typeof fast !== 'boolean')
+        )
+          return fail('invalid_request')
         if (typeof question !== 'string' || (quote !== undefined && typeof quote !== 'string')) {
           return fail('missing_text')
         }
         if (question.length > SIDE_TEXT || (quote?.length ?? 0) > SIDE_TEXT)
           return fail('text_too_long')
-        if (!question.trim()) return fail('empty_text')
+        const parsedImages = parseSideImageInputs(images)
+        if (!parsedImages.ok) {
+          return fail(parsedImages.tooLarge ? 'text_too_long' : 'invalid_request')
+        }
+        if (!question.trim() && parsedImages.images.length === 0) return fail('empty_text')
+        if (sideAskExceedsPromptBytes(question, quote, parsedImages.dataBytes)) {
+          return fail('text_too_long')
+        }
         // Reject isolated surrogates without rejecting non-BMP characters.
         if (/[\ud800-\udfff]/u.test(question) || /[\ud800-\udfff]/u.test(quote ?? '')) {
           return fail('invalid_request')
@@ -473,7 +558,12 @@ export function parseAdapterObject(raw: unknown, live = false): ParseOutcome {
             token,
             question,
             ...(quote === undefined ? {} : { quote }),
+            ...(parsedImages.images.length > 0 ? { images: parsedImages.images } : {}),
             ...(parsedAgent === undefined ? {} : { agent: parsedAgent }),
+            ...(model !== undefined && { model }),
+            ...(effort !== undefined && { effort }),
+            ...(fast !== undefined && { fast }),
+            ...(mode !== undefined && { mode }),
           },
         }
       }
@@ -495,6 +585,16 @@ export function parseAdapterObject(raw: unknown, live = false): ParseOutcome {
     if (readToken === undefined) return fail('invalid_token')
     if (!workingPath(record.path)) return fail('invalid_path')
     return { ok: true, request: { v: 1, op, id, token: readToken, path: record.path } }
+  }
+
+  if (op === 'threadmedia') {
+    if (Object.keys(record).some((key) => !['v', 'op', 'id', 'token', 'source'].includes(key))) {
+      return fail('unexpected_field')
+    }
+    if (readToken === undefined || readToken === 0) return fail('invalid_token')
+    const source = parseWireImageSource(record.source)
+    if (!source) return fail('invalid_request')
+    return { ok: true, request: { v: 1, op, id, token: readToken, source } }
   }
 
   if (op === 'records') {
@@ -734,15 +834,21 @@ export function isLargeHistoryPrompt(text: string): boolean {
   )
 }
 
-function userText(content: readonly UserContent[]): string {
+function userText(content: readonly UserContent[], includeImageAttachmentNames = false): string {
   const parts: string[] = []
   for (const item of content) {
     if (item.type === 'text') {
       if (item.text) parts.push(item.text)
     } else if (item.ref.kind === 'link') {
       parts.push(item.ref.name)
+    } else if (item.ref.kind === 'plugin') {
+      const mention = '@' + item.ref.word
+      if (!content.some((part) => part.type === 'text' && part.text.includes(mention)))
+        parts.push(mention)
     } else if (item.ref.kind === 'attachment') {
-      parts.push(item.ref.attachment.name)
+      if (includeImageAttachmentNames || item.ref.attachment.type !== 'image') {
+        parts.push(item.ref.attachment.name)
+      }
     }
   }
   return parts.join('\n')
@@ -831,11 +937,14 @@ function formatToolOutput(entry: ToolEntry, projectPath: string | null): string 
 // Derive both counts and visible lines from the same bounded edit script. Keep
 // common lines separate from edits in compact hunks and whole-file replacements.
 function toolInfo(entry: ToolEntry, projectPath: string | null): WireToolInfo {
+  const { images, generatedImages } = projectToolImages(entry, projectPath)
   const info: WireToolInfo = {
     kind: entry.toolKind,
     status: entry.status,
     path: entry.locations[0] ? relativeDisplayPath(entry.locations[0].path, projectPath) : null,
     changes: [],
+    ...(images.length > 0 ? { images } : {}),
+    ...(generatedImages ? { generatedImages: true as const } : {}),
   }
   if (entry.status !== 'completed' || entry.undone) return info
   for (const item of toolContentItems(entry)) {
@@ -1294,23 +1403,57 @@ function permissionMessage(
   }
 }
 
+export type ReviewCapabilities = Omit<ComputerReviewScope, 'generation' | 'sessionId'>
+
 function mapEntryUncached(
   entry: ThreadEntry,
   projectPath: string | null,
   liveSession?: string,
   canOpenAuthorization = false,
   computerGeneration?: (sessionId: string) => number | undefined,
+  reviewCapabilities?: ReviewCapabilities,
 ): WireMessage | null {
   switch (entry.kind) {
     case 'user': {
       if (entry.approval) return null
+      const handoff = sessionReportFrom(entry)?.handoff ?? entry.from?.handoff
+      if (handoff && liveSession) {
+        const projected = projectReviewEntry(
+          entry,
+          reviewCapabilities || computerGeneration
+            ? {
+                ...reviewCapabilities,
+                sessionId: liveSession,
+                generation: computerGeneration?.(liveSession),
+              }
+            : undefined,
+        )
+        if (projected) {
+          return {
+            kind: 'tool',
+            title: projected.title,
+            body: projected.body,
+            info: {
+              kind: 'other',
+              status: 'completed',
+              path: null,
+              changes: [],
+              review: projected.review,
+            },
+          }
+        }
+      }
       const text = userText(entry.content)
-      return text.length > 0 ? { kind: 'user', text } : null
-    }
-    case 'agent':
-      return entry.markdown.length > 0 || entry.streaming
-        ? { kind: 'assistant', text: entry.markdown }
+      const images = projectUserImages(entry)
+      return text.length > 0 || images.length > 0
+        ? { kind: 'user', text, ...(images.length > 0 ? { images } : {}) }
         : null
+    }
+    case 'agent': {
+      if (entry.markdown.length === 0 && !entry.streaming) return null
+      const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : undefined
+      return { kind: 'assistant', text: entry.markdown, ...(at !== undefined ? { at } : {}) }
+    }
     case 'tool': {
       if (entry.permission !== null || entry.permissionResult !== null) {
         return permissionMessage(entry, projectPath, liveSession, canOpenAuthorization)
@@ -1368,8 +1511,12 @@ function mapEntryUncached(
       if (!liveSession) return null
       const projected = projectReviewEntry(
         entry,
-        entry.kind === 'computer_app' && computerGeneration
-          ? { sessionId: liveSession, generation: computerGeneration(liveSession) }
+        reviewCapabilities || (entry.kind === 'computer_app' && computerGeneration)
+          ? {
+              ...reviewCapabilities,
+              sessionId: liveSession,
+              generation: computerGeneration?.(liveSession),
+            }
           : undefined,
       )
       if (!projected) return null
@@ -1416,6 +1563,13 @@ function appendableText(message: WireMessage): { kind: ThreadAppendKind; text: s
 
 function tryTailAppend(prev: WireMessage, next: WireMessage, index: number): ThreadAppend | null {
   if (!prev.anchor || prev.anchor !== next.anchor) return null
+  if (
+    prev.kind === 'assistant' &&
+    next.kind === 'assistant' &&
+    (prev.at !== next.at || !sameTurnEnd(prev.turnEnd, next.turnEnd))
+  ) {
+    return null
+  }
   const before = appendableText(prev)
   const after = appendableText(next)
   if (!before || !after || before.kind !== after.kind) return null
@@ -1462,6 +1616,7 @@ export class MessageMapper {
     private readonly live = false,
     private readonly canOpenAuthorization = false,
     private readonly computerGeneration?: (sessionId: string) => number | undefined,
+    private readonly reviewCapabilities?: ReviewCapabilities,
   ) {}
 
   private anchored<T extends WireMessage | null>(message: T, session: string, id: string): T {
@@ -1483,6 +1638,8 @@ export class MessageMapper {
     if (!this.live) return null
     switch (entry.kind) {
       case 'user':
+        if (!sessionReportFrom(entry)?.handoff && !entry.from?.handoff) return null
+        break
       case 'agent':
       case 'tool':
       case 'thought':
@@ -1497,6 +1654,7 @@ export class MessageMapper {
       sessionId,
       false,
       this.computerGeneration,
+      this.reviewCapabilities,
     )
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
@@ -1509,15 +1667,58 @@ export class MessageMapper {
       sessionId,
       this.live && this.canOpenAuthorization,
       this.computerGeneration,
+      this.reviewCapabilities,
     )
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
 
   mapThread(state: ThreadState): WireMessage[] {
     const messages: WireMessage[] = []
+    let turnUserIdx: number | null = null
+    let turnLastAssistantIdx: number | null = null
+    let turnEnded = false
     for (const id of state.order) {
       const entry = state.byId[id]
       if (!entry) continue
+      if (entry.kind === 'turn_end') {
+        if (!turnEnded) {
+          turnEnded = true
+          const wireEnd = projectTurnEnd(entry)
+          if (wireEnd) {
+            if (turnLastAssistantIdx !== null) {
+              const target = messages[turnLastAssistantIdx]!
+              if (target.kind === 'assistant') {
+                const updated: WireMessage = { ...target, turnEnd: wireEnd }
+                const lineage = wireLineage.get(target)
+                if (lineage !== undefined) wireLineage.set(updated, lineage)
+                messages[turnLastAssistantIdx] = updated
+              }
+            } else if (turnUserIdx !== null && wireEnd.stopReason !== 'end_turn') {
+              const target = messages[turnUserIdx]!
+              if (target.kind === 'user') {
+                messages[turnUserIdx] = { ...target, turnEnd: wireEnd }
+              }
+            }
+          }
+        }
+        continue
+      }
+      if (entry.kind === 'user' && !entry.approval && !entry.steered) {
+        turnUserIdx = null
+        turnLastAssistantIdx = null
+        turnEnded = false
+      } else if (
+        turnEnded &&
+        (entry.kind === 'agent' ||
+          entry.kind === 'tool' ||
+          entry.kind === 'thought' ||
+          entry.kind === 'compaction')
+      ) {
+        // Background wakeup continues without a new user message; start a fresh turn boundary.
+        turnUserIdx = null
+        turnLastAssistantIdx = null
+        turnEnded = false
+      }
       if (
         this.live &&
         entry.kind === 'tool' &&
@@ -1536,6 +1737,7 @@ export class MessageMapper {
           this.live ? state.session.id : undefined,
           this.live && this.canOpenAuthorization,
           this.computerGeneration,
+          this.reviewCapabilities,
         )
         if (this.live) this.anchored(mapped, state.session.id, entry.id)
         if (mapped !== null && (entry.kind === 'agent' || entry.kind === 'thought')) {
@@ -1543,10 +1745,104 @@ export class MessageMapper {
         }
         this.cache.set(entry, mapped)
       }
-      if (mapped !== null) messages.push(mapped)
+      if (mapped !== null) {
+        const idx = messages.length
+        messages.push(mapped)
+        if (entry.kind === 'user' && !entry.steered && mapped.kind === 'user') {
+          turnUserIdx = idx
+        } else if (
+          entry.kind === 'agent' &&
+          mapped.kind === 'assistant' &&
+          mapped.text.trim().length > 0
+        ) {
+          turnLastAssistantIdx = idx
+        }
+      }
     }
     return messages
   }
+}
+
+const VALID_STOP_REASONS: ReadonlySet<StopReason> = new Set([
+  'end_turn',
+  'cancelled',
+  'max_tokens',
+  'max_turn_requests',
+  'refusal',
+])
+
+function projectTurnUsage(usage: TurnUsage): WireTurnUsage {
+  return {
+    models: usage.models.map((m) => ({
+      model: m.model,
+      input: m.input,
+      output: m.output,
+      ...(m.reasoning !== undefined && m.reasoning > 0 ? { reasoning: m.reasoning } : {}),
+      cacheRead: m.cacheRead,
+      cacheWrite: m.cacheWrite,
+      costUsd: m.costUsd,
+    })),
+    costUsd: usage.costUsd,
+    ...(usage.partialCost ? { partialCost: true as const } : {}),
+    ...(usage.subscription !== undefined ? { subscription: usage.subscription } : {}),
+  }
+}
+
+function projectTurnEnd(
+  entry: Extract<ThreadEntry, { kind: 'turn_end' }>,
+): WireTurnEnd | undefined {
+  if (!VALID_STOP_REASONS.has(entry.stopReason)) return undefined
+  const durationMs =
+    typeof entry.durationMs === 'number' &&
+    Number.isFinite(entry.durationMs) &&
+    entry.durationMs >= 0
+      ? entry.durationMs
+      : 0
+  const usage = entry.usage && isTurnUsage(entry.usage) ? projectTurnUsage(entry.usage) : undefined
+  return {
+    stopReason: entry.stopReason,
+    durationMs,
+    ...(usage ? { usage } : {}),
+  }
+}
+
+function sameTurnUsage(a?: WireTurnUsage, b?: WireTurnUsage): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (
+    a.costUsd !== b.costUsd ||
+    a.partialCost !== b.partialCost ||
+    a.subscription !== b.subscription ||
+    a.models.length !== b.models.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < a.models.length; i++) {
+    const x = a.models[i]!
+    const y = b.models[i]!
+    if (
+      x.model !== y.model ||
+      x.input !== y.input ||
+      x.output !== y.output ||
+      x.reasoning !== y.reasoning ||
+      x.cacheRead !== y.cacheRead ||
+      x.cacheWrite !== y.cacheWrite ||
+      x.costUsd !== y.costUsd
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function sameTurnEnd(a?: WireTurnEnd, b?: WireTurnEnd): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.stopReason === b.stopReason &&
+    a.durationMs === b.durationMs &&
+    sameTurnUsage(a.usage, b.usage)
+  )
 }
 
 function sameOptions(a?: WirePermissionOption[], b?: WirePermissionOption[]): boolean {
@@ -1569,11 +1865,18 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
   if (a === b) return true
   if (a.kind !== b.kind || a.anchor !== b.anchor) return false
   switch (a.kind) {
-    case 'user':
-      return a.text === (b as typeof a).text
+    case 'user': {
+      const other = b as typeof a
+      return (
+        a.text === other.text &&
+        sameTurnEnd(a.turnEnd, other.turnEnd) &&
+        isDeepStrictEqual(a.images, other.images)
+      )
+    }
     case 'assistant': {
       const other = b as typeof a
       if (a.text.length !== other.text.length) return false
+      if (a.at !== other.at || !sameTurnEnd(a.turnEnd, other.turnEnd)) return false
       const lineageA = wireLineage.get(a)
       if (lineageA !== undefined && lineageA === wireLineage.get(other)) return true
       return a.text === other.text
@@ -1620,7 +1923,7 @@ export function mapSessionQueue(queue: readonly QueuedPrompt[], live = false): W
   const items: WireQueueItem[] = []
   for (const item of queue) {
     if (item.approval) continue
-    const text = userText(item.content) || item.comments?.text || ''
+    const text = userText(item.content, true) || item.comments?.text || ''
     // After a restart only a plain user message can be reconstructed from
     // the label. References, comments and sender metadata would be lost.
     const editable =
@@ -1637,6 +1940,81 @@ export function mapSessionQueue(queue: readonly QueuedPrompt[], live = false): W
     items.push({ entry: item.id, text, ...(editable && { editable: true as const }) })
   }
   return items
+}
+
+export interface WirePendingInterSessionTask {
+  id: string
+  order: number
+  summary: string
+  enqueuedAt: number
+  sourceLabel: string | null
+  sourceHostName?: string
+}
+
+const MAX_WIRE_INTER_SESSION_TASKS = 50
+const MAX_INTER_SESSION_TEXT_CHARS = 240
+const MAX_INTER_SESSION_LABEL_CHARS = 120
+
+function cleanSingleLineWire(value: string | null | undefined, limit: number): string {
+  if (typeof value !== 'string') return ''
+  return Array.from(value.replace(/\s+/g, ' ').trim())
+    .filter((ch) => {
+      const code = ch.codePointAt(0) ?? 0
+      return code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)
+    })
+    .slice(0, limit)
+    .join('')
+}
+
+export function mapPendingInterSession(
+  tasks: readonly PendingInterSessionTask[] | undefined,
+): WirePendingInterSessionTask[] {
+  if (!Array.isArray(tasks) || tasks.length === 0) return []
+  const out: WirePendingInterSessionTask[] = []
+  for (const task of tasks.slice(0, MAX_WIRE_INTER_SESSION_TASKS)) {
+    if (!task || typeof task.id !== 'string' || !task.id) continue
+    const order = Number.isInteger(task.order) && task.order > 0 ? task.order : out.length + 1
+    const enqueuedAt =
+      typeof task.enqueuedAt === 'number' && Number.isFinite(task.enqueuedAt)
+        ? Math.trunc(task.enqueuedAt)
+        : 0
+    const sourceLabel = cleanSingleLineWire(task.sourceLabel, MAX_INTER_SESSION_LABEL_CHARS) || null
+    const sourceHostName = cleanSingleLineWire(task.sourceHostName, MAX_INTER_SESSION_LABEL_CHARS)
+    out.push({
+      id: task.id.slice(0, MAX_ENTRY_ID_CHARS),
+      order,
+      summary: cleanSingleLineWire(task.summary, MAX_INTER_SESSION_TEXT_CHARS),
+      enqueuedAt,
+      sourceLabel,
+      ...(sourceHostName ? { sourceHostName } : {}),
+    })
+  }
+  return out
+}
+
+export function sameWirePendingInterSession(
+  a: readonly WirePendingInterSessionTask[] | undefined,
+  b: readonly WirePendingInterSessionTask[] | undefined,
+): boolean {
+  const left = a ?? []
+  const right = b ?? []
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    const x = left[i]!
+    const y = right[i]!
+    if (
+      x.id !== y.id ||
+      x.order !== y.order ||
+      x.summary !== y.summary ||
+      x.enqueuedAt !== y.enqueuedAt ||
+      x.sourceLabel !== y.sourceLabel ||
+      x.sourceHostName !== y.sourceHostName
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 export function sameWireQueue(a: readonly WireQueueItem[], b: readonly WireQueueItem[]): boolean {
@@ -2366,6 +2744,7 @@ export interface SentThreadSnapshot {
   more: boolean
   queue: WireQueueItem[]
   paused: boolean
+  pendingInterSession?: WirePendingInterSessionTask[]
 }
 
 /**
@@ -2397,7 +2776,8 @@ export function diffThreadMessages(
     previous.running === next.running &&
     previous.more === next.more &&
     previous.paused === next.paused &&
-    sameWireQueue(previous.queue, next.queue)
+    sameWireQueue(previous.queue, next.queue) &&
+    sameWirePendingInterSession(previous.pendingInterSession, next.pendingInterSession)
   ) {
     return null
   }

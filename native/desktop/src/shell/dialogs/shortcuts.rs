@@ -21,7 +21,7 @@ fn label(t: Theme, action: &str) -> &'static str {
     include!(concat!(env!("OUT_DIR"), "/shortcut_labels.rs"))
 }
 
-fn key_caps(keys: &str) -> Vec<String> {
+fn key_caps(keys: &str, t: Theme) -> Vec<String> {
     let mut caps = combo_to_caps(keys);
     if cfg!(target_os = "macos") {
         caps.sort_by_key(|key| match key.as_str() {
@@ -40,6 +40,7 @@ fn key_caps(keys: &str) -> Vec<String> {
             "Down" => "↓",
             "Up" => "↑",
             "1-9" => "1–9",
+            "Wheel" => label(t, "wheel"),
             _ => continue,
         };
         *cap = glyph.to_owned();
@@ -48,14 +49,24 @@ fn key_caps(keys: &str) -> Vec<String> {
 }
 
 fn groups(settings: &Settings, t: Theme, query: &str, live: bool) -> [Vec<Shortcut>; 4] {
+    groups_for_platform(settings, t, query, live, cfg!(target_os = "macos"))
+}
+
+fn groups_for_platform(
+    settings: &Settings,
+    t: Theme,
+    query: &str,
+    live: bool,
+    is_mac: bool,
+) -> [Vec<Shortcut>; 4] {
     let filter = query.trim().to_lowercase();
     let mut groups: [Vec<_>; 4] = Default::default();
-    let mut add = |group: usize, action: &str, keys: &str| {
-        if live && !crate::settings::live_shortcut(action) {
+    let mut push = |group: usize, action: &str, keys: &str, check_live: bool| {
+        if check_live && live && !crate::settings::live_shortcut(action) {
             return;
         }
         let title = label(t, action);
-        let caps = key_caps(keys);
+        let caps = key_caps(keys, t);
         if filter.is_empty()
             || title.to_lowercase().contains(&filter)
             || caps.join(" ").to_lowercase().contains(&filter)
@@ -72,14 +83,15 @@ fn groups(settings: &Settings, t: Theme, query: &str, live: bool) -> [Vec<Shortc
         "openProject",
         "settings",
         "toggleSidebar",
+        "toggleSidePanel",
         "toggleAlwaysOnTop",
     ] {
-        add(0, action, binding(action));
+        push(0, action, binding(action), true);
     }
     if let Some(keys) = settings.shortcuts.global_toggle() {
-        add(0, "toggleWindow", keys);
+        push(0, "toggleWindow", keys, true);
     }
-    add(
+    push(
         0,
         "back",
         if cfg!(target_os = "macos") {
@@ -87,8 +99,9 @@ fn groups(settings: &Settings, t: Theme, query: &str, live: bool) -> [Vec<Shortc
         } else {
             "Alt+Left"
         },
+        false,
     );
-    add(
+    push(
         0,
         "forward",
         if cfg!(target_os = "macos") {
@@ -96,8 +109,9 @@ fn groups(settings: &Settings, t: Theme, query: &str, live: bool) -> [Vec<Shortc
         } else {
             "Alt+Right"
         },
+        false,
     );
-    add(
+    push(
         0,
         "history",
         if cfg!(target_os = "macos") {
@@ -105,31 +119,33 @@ fn groups(settings: &Settings, t: Theme, query: &str, live: bool) -> [Vec<Shortc
         } else {
             "Mod+H"
         },
+        false,
     );
-    add(0, "zoomIn", "Mod+=");
-    add(0, "zoomOut", "Mod+-");
-    add(0, "resetZoom", "Mod+0");
-    add(0, "showShortcuts", binding("showShortcuts"));
-    add(0, "close", "Mod+W");
-    add(0, "quit", "Mod+Q");
-    add(1, "previousSession", binding("previousSession"));
-    add(1, "nextSession", binding("nextSession"));
-    add(1, "focusPane", "Mod+1-9");
-    add(1, "answerPermission", "1-9");
-    add(1, "cancelTurn", "Esc");
-    add(1, "findInSession", "Mod+F");
-    add(1, "jumpToMessage", binding("jumpToMessage"));
-    add(1, "toggleSwarm", binding("toggleSwarm"));
-    add(2, "toggleTerminal", binding("toggleTerminal"));
-    add(2, "newTerminal", "Ctrl+Shift+`");
-    add(2, "askSelection", "Mod+L");
+    push(0, "zoomIn", "Mod+=", false);
+    push(0, "zoomOut", "Mod+-", false);
+    push(0, "resetZoom", "Mod+0", false);
+    push(0, "wheelZoom", "Mod+Wheel", false);
+    push(0, "showShortcuts", binding("showShortcuts"), true);
+    push(0, "close", "Mod+W", false);
+    push(0, "quit", "Mod+Q", false);
+    push(1, "previousSession", binding("previousSession"), true);
+    push(1, "nextSession", binding("nextSession"), true);
+    push(1, "focusPane", "Mod+1-9", false);
+    push(1, "answerPermission", "1-9", false);
+    push(1, "cancelTurn", "Esc", false);
+    push(1, "findInSession", "Mod+F", false);
+    push(1, "jumpToMessage", binding("jumpToMessage"), true);
+    push(1, "toggleSwarm", binding("toggleSwarm"), true);
+    push(2, "toggleTerminal", binding("toggleTerminal"), true);
+    push(2, "newTerminal", "Ctrl+Shift+`", false);
+    push(2, "askSelection", "Mod+L", false);
     let (send, alternate, newline) = if settings.send_with_enter {
         ("Enter", "Mod+Enter", "Shift+Enter")
     } else {
         ("Mod+Enter", "Mod+Shift+Enter", "Enter")
     };
-    add(3, "send", send);
-    add(
+    push(3, "send", send, false);
+    push(
         3,
         if settings.queue_while_running {
             "sendNow"
@@ -137,13 +153,17 @@ fn groups(settings: &Settings, t: Theme, query: &str, live: bool) -> [Vec<Shortc
             "queue"
         },
         alternate,
+        false,
     );
-    add(3, "newLine", newline);
-    add(3, "focusComposer", binding("focusComposer"));
-    add(3, "sideChat", binding("sideChat"));
-    add(3, "addFiles", "Mod+U");
-    add(3, "addMenu", "Mod+Shift+A");
-    add(3, "stashPrompt", "Alt+Shift+S");
+    push(3, "newLine", newline, false);
+    push(3, "focusComposer", binding("focusComposer"), true);
+    push(3, "sideChat", binding("sideChat"), true);
+    push(3, "addFiles", "Mod+U", false);
+    push(3, "addMenu", "Mod+Shift+A", false);
+    if is_mac && let Some(keys) = settings.shortcuts.capture_area() {
+        push(3, "captureArea", keys, false);
+    }
+    push(3, "stashPrompt", "Alt+Shift+S", false);
     groups
 }
 
@@ -438,7 +458,7 @@ mod tests {
             .position(|d| d.row_id == "newSession")
             .unwrap();
         settings.shortcuts.bindings[index] = "Alt+Shift+Z".into();
-        let caps = key_caps("Alt+Shift+Z");
+        let caps = key_caps("Alt+Shift+Z", t);
         for filter in [
             " 新会话 ".to_string(),
             caps.join(" ").to_lowercase(),
@@ -457,13 +477,64 @@ mod tests {
     }
 
     #[test]
-    fn live_shortcut_help_includes_swarm_and_hides_global_window_toggle() {
+    fn live_shortcut_help_includes_swarm_side_panel_wheel_zoom_and_fixed_keys() {
         let settings = Settings::default();
         let t = sample_theme(false);
         let live = groups(&settings, t, "", true);
+        assert!(
+            live[0]
+                .iter()
+                .any(|s| s.title == label(t, "toggleSidePanel"))
+        );
+        let wheel = live[0]
+            .iter()
+            .find(|s| s.title == label(t, "wheelZoom"))
+            .expect("wheelZoom in live shortcut help");
+        assert_eq!(wheel.caps.last().map(String::as_str), Some("Scroll"));
+        assert!(live[1].iter().any(|s| s.title == label(t, "cancelTurn")));
         assert!(live[1].iter().any(|s| s.title == label(t, "toggleSwarm")));
         assert!(live[3].iter().any(|s| s.title == label(t, "sideChat")));
         assert!(live[0].iter().all(|s| s.title != label(t, "toggleWindow")));
+
+        let zh = sample_theme(true);
+        let live_zh = groups(&settings, zh, "", true);
+        let wheel_zh = live_zh[0]
+            .iter()
+            .find(|s| s.title == label(zh, "wheelZoom"))
+            .expect("wheelZoom in Chinese shortcut help");
+        assert_eq!(wheel_zh.caps.last().map(String::as_str), Some("滚轮"));
+    }
+
+    #[test]
+    fn capture_area_shortcut_appears_in_help_only_on_macos_when_configured() {
+        let mut settings = Settings::default();
+        let en = sample_theme(false);
+        let zh = sample_theme(true);
+        assert!(
+            groups_for_platform(&settings, en, "", true, true)[3]
+                .iter()
+                .all(|s| s.title != label(en, "captureArea"))
+        );
+
+        settings.shortcuts.set_capture_area("Mod+Alt+4");
+        let mac_en = groups_for_platform(&settings, en, "", true, true);
+        assert!(
+            mac_en[3]
+                .iter()
+                .any(|s| s.title == label(en, "captureArea"))
+        );
+        let mac_zh = groups_for_platform(&settings, zh, "", true, true);
+        assert!(
+            mac_zh[3]
+                .iter()
+                .any(|s| s.title == label(zh, "captureArea"))
+        );
+        let win_en = groups_for_platform(&settings, en, "", true, false);
+        assert!(
+            win_en[3]
+                .iter()
+                .all(|s| s.title != label(en, "captureArea"))
+        );
     }
 
     #[test]
@@ -473,13 +544,13 @@ mod tests {
         let default = groups(&settings, t, "", false);
         assert_eq!(default[3][0].caps, ["↵"]);
         assert_eq!(default[3][1].title, "Send now while running");
-        assert_eq!(default[3][1].caps, key_caps("Mod+Enter"));
+        assert_eq!(default[3][1].caps, key_caps("Mod+Enter", t));
         settings.send_with_enter = false;
         settings.queue_while_running = false;
         let modified = groups(&settings, t, "", false);
-        assert_eq!(modified[3][0].caps, key_caps("Mod+Enter"));
+        assert_eq!(modified[3][0].caps, key_caps("Mod+Enter", t));
         assert_eq!(modified[3][1].title, "Queue while running");
-        assert_eq!(modified[3][1].caps, key_caps("Mod+Shift+Enter"));
+        assert_eq!(modified[3][1].caps, key_caps("Mod+Shift+Enter", t));
         assert_eq!(modified[3][2].caps, ["↵"]);
     }
 

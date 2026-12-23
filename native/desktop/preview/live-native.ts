@@ -9,21 +9,31 @@ import { hostname } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import process from 'node:process'
 import { isDeepStrictEqual } from 'node:util'
-import type { HostToMain } from '@shared/host-control'
+import type { HostEvent } from '@shared/agent-host'
+import { ATTENTION_SETTING } from '@shared/attention'
+import type { HostActivitySnapshot, HostToMain } from '@shared/host-control'
+import type { IslandState } from '@shared/island'
+import type { Locale } from '@shared/locale'
 import { writeLog, type LogLevel } from '@shared/log/process-log'
 import {
   compareNativePluginVersions,
+  DYNAMIC_ISLAND_PLUGIN_ID,
   isNativePluginCompatible,
+  isNativePluginId,
   isSafeNativeBinaryName,
   PROTOCOL_BRIDGE_PLUGIN_ID,
   REMOTE_DESKTOP_PLUGIN_ID,
   type NativePluginId,
   type NativePluginInstallProgress,
   type NativePluginManifestEntry,
+  type NativePluginRecord,
   type NativePluginRunState,
+  type NativePluginsSnapshot,
   type SignedNativePluginChannelManifest,
   type SignedReleaseManifest,
 } from '@shared/native-plugins'
+import type { PluginRecallList } from '@shared/plugin-recalls'
+import type { PluginSlotKey } from '@shared/plugin-slot-key'
 import { PortRequestError } from '@shared/port-rpc'
 import type { Platform } from '@shared/platform'
 import { protocolBridgeFile, type ProtocolBridgeFailureCode } from '@shared/protocol-bridge'
@@ -32,15 +42,39 @@ import {
   REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
   type RemoteDesktopIndicatorState,
   type RemoteDesktopMode,
+  type RemoteDesktopPermissionKind,
   type RemoteDesktopSettings,
 } from '@shared/remote-desktop'
+import type { UpdateStatus } from '@shared/updates'
 import { version as PACKAGE_VERSION } from '../../../package.json'
 import type { AgentHost } from '../../../src/agent-host/host'
 import { isInside } from '../../../src/agent-host/paths'
+import {
+  islandHelperStrings,
+  setLocale as setHostI18nLocale,
+} from '../../../src/host-services/i18n'
+import {
+  IslandBridge,
+  type HelperProcess,
+  type IslandConnection,
+  type IslandLog,
+  type IslandTarget,
+} from '../../../src/host-services/island/bridge'
+import { spawnIslandHelper } from '../../../src/host-services/island/helper'
+import { ISLAND_HOST_EVENTS } from '../../../src/host-services/island/host-feed'
+import { InProcessIslandPort } from '../../../src/host-services/island/host-port'
+import type { NoticeAction } from '../../../src/host-services/island/notices'
+import type { ColorMode } from '../../../src/host-services/island/protocol'
+import {
+  islandSnapshotPath,
+  IslandSnapshotWriter,
+} from '../../../src/host-services/island/snapshot'
 import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-file'
 import {
   ClientNativePluginHost,
+  createDynamicIslandManifestEntry,
   createRemoteDesktopManifestEntry,
+  DEFAULT_DYNAMIC_ISLAND_VERSION,
   DEFAULT_REMOTE_DESKTOP_VERSION,
   type NativePluginDriver,
   type NativePluginLogger,
@@ -63,6 +97,7 @@ import {
 import {
   createProtocolBridgeManifestEntry,
   PROTOCOL_BRIDGE_VERSION,
+  protocolBridgeFailure,
   registerProtocolBridge,
 } from '../../../src/host-services/native-plugins/protocol-bridge'
 import {
@@ -89,7 +124,6 @@ const STATUS_KEYS = new Set(['action'])
 const INSTALL_KEYS = new Set(['action', 'confirmed', 'revision'])
 const START_KEYS = new Set(['action', 'confirmed', 'revision'])
 const STOP_KEYS = new Set(['action'])
-const CANCEL_KEYS = new Set(['action'])
 
 const OFFICIAL_REMOTE_DESKTOP_PERMISSIONS: ReadonlySet<string> = new Set([
   'remote.hosts',
@@ -111,6 +145,15 @@ const SILENT_PLUGIN_LOGGER: NativePluginLogger = {
   error: () => {},
 }
 
+const SILENT_ISLAND_LOGGER: IslandLog = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+}
+
+export type IslandLocalHost = Pick<AgentHost, 'connect' | 'setLiveActivityEnabled'>
+
 export type ProtocolBridgeCallHost = Pick<
   AgentHost,
   'protocolBridgeResult' | 'protocolBridgeProgress'
@@ -118,7 +161,12 @@ export type ProtocolBridgeCallHost = Pick<
 
 export type WireSharingState = 'off' | 'installing' | 'starting' | 'ready' | 'sharing' | 'failed'
 
-export type WireProviderBridgeState = 'idle' | 'installing' | 'ready' | 'failed'
+import type {
+  WireProviderBridgeState,
+  WireProviderBridgeReason,
+  WireProviderBridgeSnapshot,
+} from './live-provider-bridge'
+export type { WireProviderBridgeState, WireProviderBridgeSnapshot }
 
 export type WireSharingReason =
   | 'unsupported'
@@ -143,16 +191,6 @@ export interface WireSharingSnapshot {
   controller?: string
   mode?: RemoteDesktopMode
   state: WireSharingState
-  progress?: number
-  reason?: WireSharingReason
-}
-
-export interface WireProviderBridgeSnapshot {
-  revision: number
-  supported: boolean
-  installed: boolean
-  version: string
-  state: WireProviderBridgeState
   progress?: number
   reason?: WireSharingReason
 }
@@ -186,6 +224,8 @@ export interface LiveNativeOptions {
   fetcher?: NativePluginFetcher
   keys?: readonly string[]
   bridge?: RemoteDesktopPluginBridge
+  drivers?: readonly NativePluginDriver[]
+  recalls?: () => Promise<PluginRecallList | null>
   now?: () => number
   hostName?: () => string
   writeLog?: NativeLogWriter
@@ -193,6 +233,31 @@ export interface LiveNativeOptions {
   hostProtocolVersion?: (id: NativePluginId) => number | null
   /** Test-only hook to simulate a failure when disabling the plugin after install. */
   disableAfterInstall?: (host: ClientNativePluginHost) => Promise<void>
+  /** Test-only or platform override for spawning the macOS Dynamic Island helper. */
+  islandSpawn?: (resolveBinary: () => string | null) => Promise<HelperProcess | null>
+  /** Optional custom or disabled (`null`) Dynamic Island JSON snapshot writer. */
+  islandSnapshot?: IslandSnapshotWriter | null
+  /** Test-only override for connecting IslandBridge to the local AgentHost. */
+  islandConnectLocal?: (
+    onEvent: (event: HostEvent) => void,
+    onClose: () => void,
+  ) => IslandConnection | null
+  /** Color mode reader for Dynamic Island appearance updates. */
+  islandColorMode?: () => ColorMode
+  /** Window focus reader controlling whether Dynamic Island suppresses active-window pops. */
+  islandWindowFocused?: () => boolean
+  /** Callback when the Dynamic Island helper asks Kettu to focus a session, task, or new session. */
+  onIslandOpen?: (target: IslandTarget | null) => void
+  /** Callback when a Dynamic Island notice action is clicked. */
+  onIslandNoticeAction?: (action: NoticeAction) => void
+  /** Callback when the Dynamic Island runtime state changes. */
+  onIslandStateChange?: (state: IslandState) => void
+  /** Callback for `host:live-activity` snapshots produced by AgentHost. */
+  onLiveActivity?: (activity: HostActivitySnapshot) => void
+  /** Optional Kettu update status provider for Dynamic Island update notices. */
+  updateStatus?: () => UpdateStatus | null
+  /** Optional logger for IslandBridge diagnostics. */
+  islandLog?: IslandLog
 }
 
 type SnapshotBody = Omit<WireSharingSnapshot, 'revision'>
@@ -204,10 +269,7 @@ type ParsedSharingRequest =
   | { action: 'start'; revision: number }
   | { action: 'stop' }
 
-type ParsedProviderBridgeRequest =
-  { action: 'status' } | { action: 'install'; revision: number } | { action: 'cancel' }
-
-type ActiveInstallKind = 'remote-desktop' | 'protocol-bridge'
+type ActiveInstallKind = 'remote-desktop' | 'protocol-bridge' | 'native-plugin'
 
 type CachedSignedManifest = SignedNativePluginChannelManifest | SignedReleaseManifest
 
@@ -227,11 +289,13 @@ type DiskInspectionResult =
   | { kind: 'missing' }
   | { kind: 'corrupt'; reason: ComponentFailureReason }
 
+interface BridgeResolveResult {
+  path: string | null
+  error: { code: ProtocolBridgeFailureCode; message: string } | null
+}
+
 interface PendingBridgeCall {
-  settle(answer: {
-    path: string | null
-    error: { code: ProtocolBridgeFailureCode; message: string } | null
-  }): void
+  settle(answer: BridgeResolveResult): void
 }
 
 function defaultLogWriter(level: LogLevel, source: 'sharing', code: NativeLogCode): void {
@@ -282,28 +346,6 @@ function parseSharingRequest(data: unknown): ParsedSharingRequest {
     case 'stop':
       checkAllowedKeys(data, STOP_KEYS)
       return { action: 'stop' }
-    default:
-      throw new PreviewError('invalid_request')
-  }
-}
-
-function parseProviderBridgeRequest(data: unknown): ParsedProviderBridgeRequest {
-  if (!isRecord(data) || !Object.hasOwn(data, 'action') || typeof data.action !== 'string') {
-    throw new PreviewError('invalid_request')
-  }
-  switch (data.action) {
-    case 'status':
-      checkAllowedKeys(data, STATUS_KEYS)
-      return { action: 'status' }
-    case 'install':
-      checkAllowedKeys(data, INSTALL_KEYS)
-      if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
-        throw new PreviewError('invalid_request')
-      }
-      return { action: 'install', revision: requirePositiveInt(data.revision) }
-    case 'cancel':
-      checkAllowedKeys(data, CANCEL_KEYS)
-      return { action: 'cancel' }
     default:
       throw new PreviewError('invalid_request')
   }
@@ -434,7 +476,7 @@ function mapRunStateFailureToReason(runState: NativePluginRunState): WireSharing
   }
 }
 
-function mapInstallErrorToReason(error: unknown): WireSharingReason {
+function mapInstallErrorToReason(error: unknown): WireProviderBridgeReason {
   if (error instanceof NativePluginError) {
     switch (error.code) {
       case 'untrusted':
@@ -647,21 +689,40 @@ export class LiveNative {
   // Independent state for the official protocol-bridge installer (`providerBridge` service).
   private bridgePhase: WireProviderBridgeState = 'idle'
   private bridgeInstallProgress: number | undefined
-  private bridgeFailureReason: WireSharingReason | undefined
+  private bridgeFailureReason: WireProviderBridgeReason | undefined
   private verifiedProtocolBridge: VerifiedInstalledComponent | null = null
   private bridgeDiskReason: ComponentFailureReason | undefined
   private bridgeOperationGen = 0
   private bridgeInstallAbort: AbortController | null = null
-  private bridgeInstallInFlight: Promise<void> | null = null
+  private bridgeInstallInFlight: Promise<BridgeResolveResult> | null = null
+  private bridgeEnsureInFlight: Promise<BridgeResolveResult> | null = null
+  private readonly bridgeProgressListeners = new Set<(percent: number) => void>()
   private bridgeRevision = 0
   private lastBridgeBody: ProviderBridgeSnapshotBody | null = null
   private readonly bridgeSubscribers = new Set<(snapshot: WireProviderBridgeSnapshot) => void>()
+
+  private readonly nativePluginSubscribers = new Set<(snapshot: NativePluginsSnapshot) => void>()
+  private unsubNativePlugins: (() => void) | null = null
+  private nativePluginInstallAbort: AbortController | null = null
+  private nativePluginOpInFlight: Promise<void> | null = null
+
+  // macOS Dynamic Island runtime (lazy; zero I/O in constructor, strictly platform-gated).
+  private islandBridge: IslandBridge | null = null
+  private islandDriver: NativePluginDriver | null = null
+  private islandSnapshotWriter: IslandSnapshotWriter | null = null
+  private islandLocalHost: IslandLocalHost | null = null
+  private islandWindowShown = false
+  private islandSettingOverride: boolean | null = null
+  private syncingIslandSetting = false
+  private lastLiveActivity: HostActivitySnapshot | null = null
+  private readonly liveActivitySubscribers = new Set<(activity: HostActivitySnapshot) => void>()
 
   private readonly pendingBridgeCalls = new Set<PendingBridgeCall>()
 
   constructor(
     private readonly profile: string,
-    private readonly settings: Pick<LiveSettings, 'snapshot'>,
+    private readonly settings: Pick<LiveSettings, 'snapshot'> &
+      Partial<Pick<LiveSettings, 'applyExternalPatch' | 'locale'>>,
     private readonly options: LiveNativeOptions = {},
   ) {
     // Pure in-memory initialization: strictly zero filesystem, network, or subprocess I/O.
@@ -717,9 +778,308 @@ export class LiveNative {
     return normalizeDeviceName(raw) ?? 'Kettu'
   }
 
+  private resolveLocale(): Locale {
+    const fromSettings = this.settings.locale?.()
+    if (fromSettings) return fromSettings
+    return this.settings.snapshot().general.language === 'zh-CN' ? 'zh-CN' : 'en'
+  }
+
+  private resolveIslandColorMode(): ColorMode {
+    if (this.options.islandColorMode) return this.options.islandColorMode()
+    return this.settings.snapshot().appearance.theme === 'dark' ? 'dark' : 'light'
+  }
+
+  private effectiveIslandSettingEnabled(): boolean {
+    if (this.islandSettingOverride !== null) return this.islandSettingOverride
+    return this.settings.snapshot().notifications.island === true
+  }
+
+  private hasCustomDriver(id: NativePluginId): boolean {
+    return (this.options.drivers ?? []).some((driver) => driver.id === id)
+  }
+
+  private syncIslandNotificationSetting(active: boolean): void {
+    this.islandSettingOverride = active
+    const applyPatch = this.settings.applyExternalPatch
+    if (!applyPatch) return
+    if (this.settings.snapshot().notifications.island === active) return
+    this.syncingIslandSetting = true
+    void applyPatch({ notifications: { island: active } })
+      .catch(() => {})
+      .finally(() => {
+        this.syncingIslandSetting = false
+        if (this.islandSettingOverride === active) {
+          this.islandSettingOverride = null
+        }
+      })
+  }
+
+  private ensureIslandBridge(enableSnapshot = false): IslandBridge {
+    if (this.islandBridge) return this.islandBridge
+
+    if (this.options.islandSnapshot !== undefined) {
+      this.islandSnapshotWriter = this.options.islandSnapshot
+    } else if (enableSnapshot) {
+      this.islandSnapshotWriter = new IslandSnapshotWriter({
+        filePath: islandSnapshotPath(validateProfileRoot(this.profile)),
+        log: this.options.islandLog ?? SILENT_ISLAND_LOGGER,
+      })
+    }
+
+    const resolveBinary = (): string | null =>
+      this.pluginHost?.getInstalledBinaryPath(DYNAMIC_ISLAND_PLUGIN_ID) ?? null
+
+    const bridge = new IslandBridge({
+      enabled: () =>
+        this.platform === 'darwin' &&
+        !this.closed &&
+        Boolean(this.pluginHost?.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID)) &&
+        this.effectiveIslandSettingEnabled(),
+      allowed: (kind) => {
+        const notifications = this.settings.snapshot().notifications
+        return kind === 'update'
+          ? notifications.updates === true
+          : notifications[ATTENTION_SETTING[kind]] === true
+      },
+      windowFocused: () => this.options.islandWindowFocused?.() ?? false,
+      colorMode: () => this.resolveIslandColorMode(),
+      reduceMotion: () => this.settings.snapshot().appearance.reduceMotion,
+      style: () => this.settings.snapshot().notifications.islandStyle,
+      version: this.appVersion,
+      locale: () => {
+        const loc = this.resolveLocale()
+        setHostI18nLocale(loc)
+        return loc
+      },
+      limitView: () => this.settings.snapshot().usage.limits,
+      strings: () => {
+        setHostI18nLocale(this.resolveLocale())
+        return islandHelperStrings()
+      },
+      spawn: () => {
+        if (this.platform !== 'darwin' || this.closed) return Promise.resolve(null)
+        if (this.options.islandSpawn) return this.options.islandSpawn(resolveBinary)
+        return spawnIslandHelper({
+          platform: this.platform,
+          resolveBinary,
+        })
+      },
+      connectLocal: (onEvent, onClose) => {
+        if (this.options.islandConnectLocal) {
+          return this.options.islandConnectLocal(onEvent, onClose)
+        }
+        const host = this.islandLocalHost
+        if (!host) return null
+        const channel = new InProcessIslandPort(onEvent, onClose)
+        host.connect(channel, null, ISLAND_HOST_EVENTS)
+        return channel
+      },
+      callRemote: () => Promise.reject(new Error('Remote island relay is unavailable')),
+      openRemotes: () => [],
+      open: (target) => {
+        this.options.onIslandOpen?.(target)
+      },
+      updateStatus: () => this.options.updateStatus?.() ?? null,
+      pluginLines: () =>
+        Object.entries(this.settings.snapshot().appearance.pluginSlots)
+          .filter(([, shown]) => shown)
+          .map(([key]) => key as PluginSlotKey),
+      noticeAction: (action) => {
+        this.options.onIslandNoticeAction?.(action)
+      },
+      status: (state) => {
+        this.options.onIslandStateChange?.(state)
+        this.pluginHost?.notifyDriverStateChanged(DYNAMIC_ISLAND_PLUGIN_ID)
+        this.syncLiveActivityDemand()
+      },
+      log: this.options.islandLog ?? SILENT_ISLAND_LOGGER,
+      now: this.now,
+      localHostName: () => this.resolveHostName(),
+      localPlatform: this.platform,
+      snapshot: this.islandSnapshotWriter,
+    })
+
+    if (this.islandWindowShown) {
+      bridge.firstWindowShown()
+      if (this.islandLocalHost || this.options.islandConnectLocal) {
+        bridge.localHostReady()
+      }
+    }
+
+    this.islandBridge = bridge
+    return bridge
+  }
+
+  private createDynamicIslandDriver(): NativePluginDriver {
+    if (this.islandDriver) return this.islandDriver
+    const driver: NativePluginDriver = {
+      id: DYNAMIC_ISLAND_PLUGIN_ID,
+      getRunState: () => this.islandBridge?.state() ?? { state: 'off' },
+      sync: ({ installed, enabled }) => {
+        const active = installed && enabled
+        this.syncIslandNotificationSetting(active)
+        if (this.platform !== 'darwin') {
+          this.syncLiveActivityDemand()
+          return
+        }
+        if (active) {
+          this.islandWindowShown = true
+        }
+        if (active || this.islandBridge) {
+          const bridge = this.ensureIslandBridge()
+          if (this.islandWindowShown) bridge.firstWindowShown()
+          bridge.settingsChanged()
+        }
+        this.syncLiveActivityDemand()
+      },
+      restart: async ({ installed, enabled }) => {
+        if (!installed || this.platform !== 'darwin') return
+        if (enabled) {
+          this.islandWindowShown = true
+          this.syncIslandNotificationSetting(true)
+        }
+        const bridge = this.ensureIslandBridge()
+        if (this.islandWindowShown) bridge.firstWindowShown()
+        if (bridge.state().state === 'failed') {
+          bridge.retry()
+          return
+        }
+        await bridge.stopAndWait()
+        bridge.settingsChanged()
+      },
+      stop: async () => {
+        this.syncIslandNotificationSetting(false)
+        if (this.islandBridge) {
+          await this.islandBridge.stopAndWait()
+        }
+        this.syncLiveActivityDemand()
+      },
+    }
+    this.islandDriver = driver
+    return driver
+  }
+
+  /**
+   * Returns whether AgentHost should currently emit `host:live-activity` snapshots.
+   * Enabled when remote access, a live-activity consumer, or macOS Dynamic Island is active.
+   */
+  shouldEnableLiveActivity(): boolean {
+    if (this.closed) return false
+    if (this.options.onLiveActivity || this.liveActivitySubscribers.size > 0) return true
+    const snap = this.settings.snapshot()
+    if (snap.remote.enabled) return true
+    if (
+      this.platform === 'darwin' &&
+      this.effectiveIslandSettingEnabled() &&
+      Boolean(this.pluginHost?.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID))
+    ) {
+      return true
+    }
+    return false
+  }
+
+  /** Re-evaluates whether AgentHost needs to emit `host:live-activity` snapshots. */
+  syncLiveActivityDemand(): void {
+    if (this.closed || !this.islandLocalHost) return
+    this.islandLocalHost.setLiveActivityEnabled(this.shouldEnableLiveActivity())
+  }
+
+  /**
+   * Binds the live local `AgentHost` for macOS Dynamic Island feeds and `host:live-activity`.
+   * On macOS, initializes `ClientNativePluginHost` and starts Dynamic Island if already enabled.
+   * On non-macOS platforms, binds live-activity demand without spawning any island helper.
+   */
+  bindHost(host: IslandLocalHost): () => void {
+    this.islandLocalHost = host
+    this.islandWindowShown = true
+    this.syncLiveActivityDemand()
+
+    const initOnDarwin =
+      this.platform === 'darwin' && !this.closed && !this.hasCustomDriver(DYNAMIC_ISLAND_PLUGIN_ID)
+    if (initOnDarwin) {
+      void this.ensurePluginHostReady()
+        .then((plugins) => {
+          if (this.closed || this.islandLocalHost !== host) return
+          const hasSnapshot = this.options.islandSnapshot !== null
+          const enabled =
+            plugins.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID) && this.effectiveIslandSettingEnabled()
+          if (enabled || hasSnapshot) {
+            const bridge = this.ensureIslandBridge(hasSnapshot)
+            bridge.firstWindowShown()
+            bridge.localHostReady()
+          }
+          this.syncLiveActivityDemand()
+        })
+        .catch(() => {})
+    }
+
+    return () => {
+      if (this.islandLocalHost !== host) return
+      this.islandLocalHost = null
+      this.islandBridge?.localHostDown()
+    }
+  }
+
+  /** Notifies Dynamic Island and live-activity demand after notification or appearance edits. */
+  notifyIslandSettingsChanged(): void {
+    if (this.closed) return
+    if (!this.syncingIslandSetting) {
+      this.islandSettingOverride = null
+    }
+    setHostI18nLocale(this.resolveLocale())
+    this.islandBridge?.settingsChanged()
+    this.syncLiveActivityDemand()
+  }
+
+  /** Returns the current macOS Dynamic Island helper runtime state (`off` on non-macOS). */
+  islandState(): IslandState {
+    if (this.platform !== 'darwin' || this.closed) return { state: 'off' }
+    return this.islandBridge?.state() ?? { state: 'off' }
+  }
+
+  /** Retries a failed Dynamic Island helper after repeated crashes. */
+  retryDynamicIsland(): void {
+    if (this.platform !== 'darwin' || this.closed) return
+    this.islandBridge?.retry()
+  }
+
+  /** Subscribes to `host:live-activity` snapshots forwarded through `handleEvent`. */
+  subscribeLiveActivity(listener: (activity: HostActivitySnapshot) => void): () => void {
+    this.liveActivitySubscribers.add(listener)
+    this.syncLiveActivityDemand()
+    if (this.lastLiveActivity) {
+      listener(this.lastLiveActivity)
+    }
+    return () => {
+      this.liveActivitySubscribers.delete(listener)
+      this.syncLiveActivityDemand()
+    }
+  }
+
+  /** Returns the latest `host:live-activity` snapshot received from AgentHost, if any. */
+  latestLiveActivity(): HostActivitySnapshot | null {
+    return this.lastLiveActivity
+  }
+
+  /**
+   * Routes a local `host:attention` event to macOS Dynamic Island.
+   * Returns `true` when Dynamic Island is actively running and took over visual presentation
+   * (so callers may play sound without showing a duplicate desktop banner).
+   */
+  handleIslandAttention(message: HostToMain): boolean {
+    if (this.closed || this.platform !== 'darwin' || message.type !== 'host:attention') {
+      return false
+    }
+    const bridge = this.islandBridge
+    if (!bridge) return false
+    bridge.attention(message)
+    return bridge.shows(message)
+  }
+
   private activeInstallSignal(): AbortSignal | undefined {
     if (this.activeInstallKind === 'remote-desktop') return this.installAbort?.signal
     if (this.activeInstallKind === 'protocol-bridge') return this.bridgeInstallAbort?.signal
+    if (this.activeInstallKind === 'native-plugin') return this.nativePluginInstallAbort?.signal
     return undefined
   }
 
@@ -761,9 +1121,10 @@ export class LiveNative {
       supported: this.supported,
       platform: this.platform,
       getSettings: () => this.remoteDesktopSettings(),
-      // Remote agent desktop automation is strictly disabled in GPUI local desktop sharing.
-      getComputerUseEnabled: () => false,
-      getAllowRemoteAgentAutomation: () => false,
+      getComputerUseEnabled: () =>
+        !this.closed && this.settings.snapshot().computerUse?.enabled === true,
+      getAllowRemoteAgentAutomation: () =>
+        !this.closed && this.settings.snapshot().computerUse?.allowRemoteAgentAutomation === true,
       getHostName: () => this.resolveHostName(),
       getInstalledBinary: () => ({
         installed: this.verifiedRemoteDesktop !== null,
@@ -813,9 +1174,10 @@ export class LiveNative {
         this.platform,
         this.arch,
       )
-      // Restrict catalog strictly to Remote Desktop and Protocol Bridge.
-      // Return empty string (non-nullish) from bundledSource so ClientNativePluginHost never
-      // falls back to KETTU_REMOTE_DESKTOP_BIN or unverified local dev binaries.
+      const islandEntry = createDynamicIslandManifestEntry(DEFAULT_DYNAMIC_ISLAND_VERSION)
+      // Restrict catalog to official Tier 3 plugins (Remote Desktop, Dynamic Island on macOS,
+      // and Protocol Bridge). Return empty string (non-nullish) from bundledSource so
+      // ClientNativePluginHost never falls back to unverified local dev binaries.
       const host = new ClientNativePluginHost({
         baseDir,
         appVersion: this.appVersion,
@@ -827,9 +1189,10 @@ export class LiveNative {
         fetcher: this.createAbortableFetcher(),
         bundledSource: () => '',
         legacyDynamicIslandEnabled: () => false,
-        initialCatalog: [rdEntry],
-        channelPluginIds: [REMOTE_DESKTOP_PLUGIN_ID],
+        initialCatalog: [rdEntry, islandEntry],
+        channelPluginIds: [REMOTE_DESKTOP_PLUGIN_ID, DYNAMIC_ISLAND_PLUGIN_ID],
         hostProtocolVersion: (id) => this.hostProtocolVersionFn(id),
+        ...(this.options.recalls ? { recalls: this.options.recalls } : {}),
         log: SILENT_PLUGIN_LOGGER,
         now: this.now,
       })
@@ -839,6 +1202,15 @@ export class LiveNative {
         arch: this.arch,
       })
       host.registerDriver(this.remoteDesktopDriver ?? rdService.createNativePluginDriver())
+      if (!this.hasCustomDriver(DYNAMIC_ISLAND_PLUGIN_ID)) {
+        host.registerDriver(this.createDynamicIslandDriver())
+      }
+      for (const extraDriver of this.options.drivers ?? []) {
+        host.registerDriver(extraDriver)
+      }
+      this.unsubNativePlugins = host.onChanged((snapshot) => {
+        this.emitNativePluginsSnapshot(snapshot)
+      })
       this.pluginHost = host
     }
 
@@ -1177,7 +1549,7 @@ export class LiveNative {
       state = 'idle'
     }
 
-    const reason: WireSharingReason | undefined =
+    const reason: WireProviderBridgeReason | undefined =
       state === 'failed'
         ? (this.bridgeFailureReason ?? 'install_failed')
         : state === 'idle'
@@ -1410,13 +1782,594 @@ export class LiveNative {
     }
   }
 
+  /** Returns sanitized local platform, architecture, and host display name metadata. */
+  nativeHostInfo(): { platform: NodeJS.Platform; arch: string; hostName: string } {
+    return {
+      platform: this.platform,
+      arch: this.arch,
+      hostName: this.resolveHostName(),
+    }
+  }
+
+  private emitNativePluginsSnapshot(snapshot: NativePluginsSnapshot): void {
+    if (this.closed) return
+    for (const listener of [...this.nativePluginSubscribers]) {
+      try {
+        listener(snapshot)
+      } catch {
+        // Isolate subscriber errors from host state updates.
+      }
+    }
+  }
+
+  /** Subscribes to Tier 3 native plugin snapshots pushed by `ClientNativePluginHost`. */
+  subscribeNativePlugins(listener: (snapshot: NativePluginsSnapshot) => void): () => void {
+    this.nativePluginSubscribers.add(listener)
+    return () => {
+      this.nativePluginSubscribers.delete(listener)
+    }
+  }
+
+  private isAnyNativeInstallBusy(): boolean {
+    return (
+      this.activeInstallKind !== null ||
+      this.installInFlight !== null ||
+      this.bridgeInstallInFlight !== null ||
+      this.nativePluginOpInFlight !== null ||
+      this.startInFlight !== null ||
+      this.phase === 'installing' ||
+      this.phase === 'starting' ||
+      this.bridgePhase === 'installing'
+    )
+  }
+
+  /** Lists all Tier 3 native plugins compatible with this computer. */
+  async listNativePlugins(): Promise<NativePluginRecord[]> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    return host.list()
+  }
+
+  /** Returns a single Tier 3 native plugin record, or null if unknown/incompatible. */
+  async getNativePlugin(id: NativePluginId): Promise<NativePluginRecord | null> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id)) throw new PreviewError('invalid_request')
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    return host.get(id)
+  }
+
+  private async fetchVerifiedGenericChannelOrReleaseEntry(
+    pluginId: NativePluginId,
+    host: ClientNativePluginHost,
+    signal: AbortSignal,
+  ): Promise<
+    | { ok: true; entry: NativePluginManifestEntry; rawManifest: CachedSignedManifest }
+    | { ok: false; error: PreviewError }
+  > {
+    const fetcher = this.createAbortableFetcher()
+    const route = this.downloadRoute()
+    const hostProtocol = this.hostProtocolVersionFn(pluginId)
+    let networkErr = false
+
+    try {
+      const { manifest } = await fetchSignedChannelManifest({
+        pluginId,
+        appVersion: this.appVersion,
+        route,
+        keys: this.options.keys,
+        platform: this.platform,
+        arch: this.arch,
+        fetcher,
+        signal,
+      })
+      const compatible = selectCompatibleChannelRelease(manifest, {
+        platform: this.platform,
+        arch: this.arch,
+        headlessOnly: false,
+        hostProtocolVersion: hostProtocol,
+        appVersion: this.appVersion,
+      })
+      if (!compatible) return { ok: false, error: new PreviewError('conflict') }
+      if (!compatible.official || compatible.sha256.toLowerCase() === PLACEHOLDER_SHA256) {
+        return { ok: false, error: new PreviewError('operation_restricted') }
+      }
+      const applied = host.applySignedChannelManifest(manifest)
+      if (!applied) return { ok: false, error: new PreviewError('conflict') }
+      return { ok: true, entry: applied, rawManifest: manifest }
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) throw error
+      if (error instanceof NativePluginError && error.code === 'untrusted') {
+        return { ok: false, error: new PreviewError('operation_restricted') }
+      }
+      if (error instanceof NativePluginError && error.code === 'network') {
+        networkErr = true
+      }
+    }
+
+    try {
+      const { manifest } = await fetchSignedReleaseManifest({
+        kettuVersion: this.appVersion,
+        route,
+        keys: this.options.keys,
+        platform: this.platform,
+        arch: this.arch,
+        fetcher,
+        signal,
+      })
+      const matching = manifest.plugins.find(
+        (entry) =>
+          entry.id === pluginId &&
+          isNativePluginCompatible(entry, this.platform, this.arch, { headlessOnly: false }),
+      )
+      if (!matching) return { ok: false, error: new PreviewError('not_found') }
+      if (!matching.official || matching.sha256.toLowerCase() === PLACEHOLDER_SHA256) {
+        return { ok: false, error: new PreviewError('operation_restricted') }
+      }
+      host.registerEntry(matching, { signed: true })
+      return { ok: true, entry: matching, rawManifest: manifest }
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) throw error
+      if (error instanceof NativePluginError && error.code === 'untrusted') {
+        return { ok: false, error: new PreviewError('operation_restricted') }
+      }
+      if (networkErr || (error instanceof NativePluginError && error.code === 'network')) {
+        return { ok: false, error: new PreviewError('request_failed') }
+      }
+      return { ok: false, error: new PreviewError('request_failed') }
+    }
+  }
+
+  /** Applies an updated plugin recall list to `ClientNativePluginHost`. */
+  async applyNativePluginRecalls(list: PluginRecallList): Promise<void> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    await host.applyRecalls(list)
+  }
+
   /**
-   * Intercepts only `host:protocol-bridge`. Reuses an already-installed protocol converter only
-   * when backed by a valid Ed25519-signed official manifest matching the pinned version, filename,
-   * protocol, size, and SHA-256; otherwise replies immediately with an explicit error (never
-   * auto-downloads without prior explicit user authorization).
+   * Installs a compatible official Tier 3 native plugin through `ClientNativePluginHost`
+   * after Ed25519 manifest verification and SHA-256 verification. Preserves non-auto-enable
+   * invariants for Remote Desktop and Protocol Bridge.
+   */
+  async installNativePlugin(
+    id: NativePluginId,
+    onProgress?: (progress: NativePluginInstallProgress) => void,
+    acceptRecall?: string,
+  ): Promise<NativePluginRecord> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id)) throw new PreviewError('invalid_request')
+    if (this.isAnyNativeInstallBusy()) throw new PreviewError('session_busy')
+
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!host.get(id)) throw new PreviewError('not_found')
+    if (this.isAnyNativeInstallBusy()) throw new PreviewError('session_busy')
+
+    const controller = new AbortController()
+    this.activeInstallKind = 'native-plugin'
+    this.nativePluginInstallAbort = controller
+
+    let resultRecord: NativePluginRecord | null = null
+    const run = (async (): Promise<void> => {
+      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
+        const selected = await this.fetchVerifiedRemoteDesktopEntry(host, controller.signal)
+        if (!selected.ok) {
+          throw new PreviewError(
+            selected.reason === 'signature_invalid' ? 'operation_restricted' : 'request_failed',
+          )
+        }
+        await host.install(REMOTE_DESKTOP_PLUGIN_ID, onProgress, acceptRecall)
+        const disableFn =
+          this.options.disableAfterInstall ??
+          ((h: ClientNativePluginHost) =>
+            h.setEnabled(REMOTE_DESKTOP_PLUGIN_ID, false).then(() => {}))
+        await disableFn(host)
+        const persistedDisabled = await this.verifyRegistryDisabledOnDisk(REMOTE_DESKTOP_PLUGIN_ID)
+        if (!persistedDisabled) {
+          throw new PreviewError('request_failed')
+        }
+        await this.writeCachedSignedManifest(REMOTE_DESKTOP_PLUGIN_ID, selected.rawManifest)
+        await this.refreshInstalledStateFromDisk()
+        if (!this.verifiedRemoteDesktop) {
+          throw new PreviewError('request_failed')
+        }
+        this.emitIfChanged()
+      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+        const selected = await this.fetchVerifiedProtocolBridgeEntry(host, controller.signal)
+        if (!selected.ok) {
+          throw new PreviewError(
+            selected.reason === 'signature_invalid' ? 'operation_restricted' : 'request_failed',
+          )
+        }
+        await host.install(PROTOCOL_BRIDGE_PLUGIN_ID, onProgress, acceptRecall)
+        await host.setEnabled(PROTOCOL_BRIDGE_PLUGIN_ID, false)
+        const persistedDisabled = await this.verifyRegistryDisabledOnDisk(PROTOCOL_BRIDGE_PLUGIN_ID)
+        if (!persistedDisabled) {
+          throw new PreviewError('request_failed')
+        }
+        await this.writeCachedSignedManifest(PROTOCOL_BRIDGE_PLUGIN_ID, selected.rawManifest)
+        await this.refreshProtocolBridgeStateFromDisk()
+        if (!this.verifiedProtocolBridge) {
+          throw new PreviewError('request_failed')
+        }
+        this.emitBridgeIfChanged()
+      } else {
+        const selected = await this.fetchVerifiedGenericChannelOrReleaseEntry(
+          id,
+          host,
+          controller.signal,
+        )
+        if (!selected.ok) throw selected.error
+        await host.install(id, onProgress, acceptRecall)
+      }
+      resultRecord = host.get(id)
+    })()
+
+    this.nativePluginOpInFlight = run
+    try {
+      await run
+    } catch (error) {
+      if (error instanceof PreviewError) throw error
+      if (error instanceof NativePluginError) {
+        if (error.code === 'not_found') throw new PreviewError('not_found')
+        if (error.code === 'untrusted') throw new PreviewError('operation_restricted')
+        if (error.code === 'invalid') throw new PreviewError('invalid_request')
+      }
+      throw new PreviewError('request_failed')
+    } finally {
+      if (this.activeInstallKind === 'native-plugin') this.activeInstallKind = null
+      if (this.nativePluginInstallAbort === controller) this.nativePluginInstallAbort = null
+      if (this.nativePluginOpInFlight === run) this.nativePluginOpInFlight = null
+    }
+
+    if (this.closed || !resultRecord) throw new PreviewError('request_failed')
+    return resultRecord
+  }
+
+  /** Toggles an installed Tier 3 native plugin on or off. On-demand plugins reject toggling. */
+  async setNativePluginEnabled(
+    id: NativePluginId,
+    enabled: boolean,
+    acceptRecall?: string,
+  ): Promise<NativePluginRecord> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id) || typeof enabled !== 'boolean') {
+      throw new PreviewError('invalid_request')
+    }
+    if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+      throw new PreviewError('operation_restricted')
+    }
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const current = host.get(id)
+    if (!current) throw new PreviewError('not_found')
+    if (current.installState !== 'installed') {
+      throw new PreviewError('not_found')
+    }
+
+    if (id === REMOTE_DESKTOP_PLUGIN_ID) {
+      if (!enabled && (this.sharingEnabled || this.phase === 'starting')) {
+        await this.stop()
+      }
+      if (enabled) {
+        await this.refreshInstalledStateFromDisk()
+        if (!this.verifiedRemoteDesktop) {
+          throw new PreviewError('operation_restricted')
+        }
+      }
+    }
+
+    try {
+      return await host.setEnabled(id, enabled, acceptRecall)
+    } catch (error) {
+      if (error instanceof NativePluginError && error.code === 'not_found') {
+        throw new PreviewError('not_found')
+      }
+      if (error instanceof NativePluginError && error.code === 'untrusted') {
+        throw new PreviewError('operation_restricted')
+      }
+      throw new PreviewError('request_failed')
+    }
+  }
+
+  /** Restarts an installed Tier 3 native plugin. On-demand plugins reject manual restart. */
+  async restartNativePlugin(id: NativePluginId): Promise<NativePluginRecord> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id)) throw new PreviewError('invalid_request')
+    if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+      throw new PreviewError('operation_restricted')
+    }
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const current = host.get(id)
+    if (!current || current.installState !== 'installed') {
+      throw new PreviewError('not_found')
+    }
+    if (id === REMOTE_DESKTOP_PLUGIN_ID) {
+      await this.refreshInstalledStateFromDisk()
+      if (!this.verifiedRemoteDesktop) {
+        throw new PreviewError('operation_restricted')
+      }
+    }
+    try {
+      return await host.restart(id)
+    } catch (error) {
+      if (error instanceof NativePluginError && error.code === 'not_found') {
+        throw new PreviewError('not_found')
+      }
+      throw new PreviewError('request_failed')
+    }
+  }
+
+  /** Checks signed remote channels for updates to one or all compatible Tier 3 native plugins. */
+  async checkNativePluginUpdates(id?: NativePluginId): Promise<NativePluginRecord[]> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (id !== undefined && !isNativePluginId(id)) {
+      throw new PreviewError('invalid_request')
+    }
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (id !== undefined && !host.get(id)) {
+      throw new PreviewError('not_found')
+    }
+    try {
+      return await host.checkForUpdates(id)
+    } catch (error) {
+      if (error instanceof NativePluginError && error.code === 'untrusted') {
+        throw new PreviewError('operation_restricted')
+      }
+      throw new PreviewError('request_failed')
+    }
+  }
+
+  /** Updates an installed Tier 3 native plugin in place via `ClientNativePluginHost`. */
+  async updateNativePlugin(
+    id: NativePluginId,
+    onProgress?: (progress: NativePluginInstallProgress) => void,
+  ): Promise<NativePluginRecord> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id)) throw new PreviewError('invalid_request')
+    if (this.isAnyNativeInstallBusy()) throw new PreviewError('session_busy')
+
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const current = host.get(id)
+    if (!current || current.installState !== 'installed') {
+      throw new PreviewError('not_found')
+    }
+
+    const controller = new AbortController()
+    this.activeInstallKind = 'native-plugin'
+    this.nativePluginInstallAbort = controller
+
+    let updated: NativePluginRecord | null = null
+    const run = (async (): Promise<void> => {
+      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
+        if (this.sharingEnabled || this.phase === 'starting') {
+          await this.stop()
+        }
+        const selected = await this.fetchVerifiedRemoteDesktopEntry(host, controller.signal)
+        if (!selected.ok) {
+          throw new PreviewError(
+            selected.reason === 'signature_invalid' ? 'operation_restricted' : 'request_failed',
+          )
+        }
+        updated = await host.update(REMOTE_DESKTOP_PLUGIN_ID, onProgress)
+        await this.writeCachedSignedManifest(REMOTE_DESKTOP_PLUGIN_ID, selected.rawManifest)
+        await this.refreshInstalledStateFromDisk()
+        this.emitIfChanged()
+      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+        const selected = await this.fetchVerifiedProtocolBridgeEntry(host, controller.signal)
+        if (!selected.ok) {
+          throw new PreviewError(
+            selected.reason === 'signature_invalid' ? 'operation_restricted' : 'request_failed',
+          )
+        }
+        updated = await host.update(PROTOCOL_BRIDGE_PLUGIN_ID, onProgress)
+        await host.setEnabled(PROTOCOL_BRIDGE_PLUGIN_ID, false)
+        await this.writeCachedSignedManifest(PROTOCOL_BRIDGE_PLUGIN_ID, selected.rawManifest)
+        await this.refreshProtocolBridgeStateFromDisk()
+        this.emitBridgeIfChanged()
+      } else {
+        updated = await host.update(id, onProgress)
+      }
+    })()
+
+    this.nativePluginOpInFlight = run
+    try {
+      await run
+    } catch (error) {
+      if (error instanceof PreviewError) throw error
+      if (error instanceof NativePluginError) {
+        if (error.code === 'not_found') throw new PreviewError('not_found')
+        if (error.code === 'untrusted') throw new PreviewError('operation_restricted')
+      }
+      throw new PreviewError('request_failed')
+    } finally {
+      if (this.activeInstallKind === 'native-plugin') this.activeInstallKind = null
+      if (this.nativePluginInstallAbort === controller) this.nativePluginInstallAbort = null
+      if (this.nativePluginOpInFlight === run) this.nativePluginOpInFlight = null
+    }
+
+    if (this.closed || !updated) throw new PreviewError('request_failed')
+    return updated
+  }
+
+  /** Queues or cancels a deferred update while active sessions are running. */
+  async deferNativePluginUpdate(id: NativePluginId, defer: boolean): Promise<NativePluginRecord> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id) || typeof defer !== 'boolean') {
+      throw new PreviewError('invalid_request')
+    }
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!host.get(id)) throw new PreviewError('not_found')
+    try {
+      return host.deferUpdate(id, defer)
+    } catch (error) {
+      if (error instanceof NativePluginError && error.code === 'not_found') {
+        throw new PreviewError('not_found')
+      }
+      throw new PreviewError('request_failed')
+    }
+  }
+
+  /** Rolls back an installed Tier 3 native plugin to its retained previous version. */
+  async rollbackNativePlugin(id: NativePluginId): Promise<NativePluginRecord> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id)) throw new PreviewError('invalid_request')
+    if (this.isAnyNativeInstallBusy()) throw new PreviewError('session_busy')
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const current = host.get(id)
+    if (!current || current.installState !== 'installed') {
+      throw new PreviewError('not_found')
+    }
+    if (id === REMOTE_DESKTOP_PLUGIN_ID && (this.sharingEnabled || this.phase === 'starting')) {
+      await this.stop()
+    }
+    try {
+      const rolled = await host.rollback(id)
+      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
+        await this.refreshInstalledStateFromDisk()
+        this.emitIfChanged()
+      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+        await this.refreshProtocolBridgeStateFromDisk()
+        this.emitBridgeIfChanged()
+      }
+      return rolled
+    } catch (error) {
+      if (error instanceof NativePluginError && error.code === 'not_found') {
+        throw new PreviewError('not_found')
+      }
+      throw new PreviewError('request_failed')
+    }
+  }
+
+  /** Uninstalls a Tier 3 native plugin, stopping active sessions and removing managed files. */
+  async uninstallNativePlugin(id: NativePluginId): Promise<NativePluginRecord> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!isNativePluginId(id)) throw new PreviewError('invalid_request')
+    const host = await this.ensurePluginHostReady()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!host.get(id)) throw new PreviewError('not_found')
+
+    if (id === REMOTE_DESKTOP_PLUGIN_ID) {
+      await this.stop()
+      this.verifiedRemoteDesktop = null
+      this.diskReason = undefined
+    } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+      await this.cancelProviderBridgeInstall()
+      this.verifiedProtocolBridge = null
+      this.bridgeDiskReason = undefined
+    }
+
+    try {
+      const removed = await host.uninstall(id)
+      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
+        this.emitIfChanged()
+      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+        this.emitBridgeIfChanged()
+      }
+      return removed
+    } catch (error) {
+      if (error instanceof NativePluginError && error.code === 'not_found') {
+        throw new PreviewError('not_found')
+      }
+      throw new PreviewError('request_failed')
+    }
+  }
+
+  /** Probes macOS/Windows Remote Desktop permissions without exposing host internals. */
+  async probeRemoteDesktopPermissions(): Promise<{
+    supported: boolean
+    screenRecording: boolean
+    accessibility: boolean
+    permissionsReady: boolean
+  } | null> {
+    if (this.closed || !this.supported) return null
+    await this.refreshInstalledStateFromDisk()
+    if (this.closed || !this.verifiedRemoteDesktop) return null
+    const rd = this.ensureRemoteDesktopService()
+    try {
+      const status = (await rd.handleRequest(
+        LOCAL_CALLER,
+        'remoteDesktop.probePermissions',
+        {},
+      )) as {
+        permissions?: { screenRecording?: boolean; accessibility?: boolean }
+        permissionsReady?: boolean
+      }
+      return {
+        supported: true,
+        screenRecording: status?.permissions?.screenRecording === true,
+        accessibility: status?.permissions?.accessibility === true,
+        permissionsReady: status?.permissionsReady === true,
+      }
+    } catch {
+      const fallback = rd.getStatus()
+      return {
+        supported: true,
+        screenRecording: fallback.permissions.screenRecording,
+        accessibility: fallback.permissions.accessibility,
+        permissionsReady: fallback.permissionsReady,
+      }
+    }
+  }
+
+  /** Opens macOS System Settings for a Remote Desktop permission grant. */
+  async requestRemoteDesktopPermission(permission: RemoteDesktopPermissionKind): Promise<{
+    supported: boolean
+    screenRecording: boolean
+    accessibility: boolean
+    permissionsReady: boolean
+  } | null> {
+    if (this.closed || !this.supported || this.platform !== 'darwin') {
+      throw new PreviewError('operation_restricted')
+    }
+    await this.refreshInstalledStateFromDisk()
+    if (this.closed || !this.verifiedRemoteDesktop) {
+      throw new PreviewError('not_found')
+    }
+    const rd = this.ensureRemoteDesktopService()
+    const status = (await rd.handleRequest(LOCAL_CALLER, 'remoteDesktop.requestPermission', {
+      permission,
+    })) as {
+      permissions?: { screenRecording?: boolean; accessibility?: boolean }
+      permissionsReady?: boolean
+    }
+    return {
+      supported: true,
+      screenRecording: status?.permissions?.screenRecording === true,
+      accessibility: status?.permissions?.accessibility === true,
+      permissionsReady: status?.permissionsReady === true,
+    }
+  }
+
+  /**
+   * Intercepts `host:protocol-bridge` (aligned with upstream `main/agent-host.ts` and
+   * `ensureProtocolBridge`). Reuses a cryptographically verified cached binary at the pinned
+   * version with zero network; otherwise downloads, Ed25519/SHA-256 verifies, installs (replacing
+   * missing/corrupt/outdated files), streams `0..100` progress via `protocolBridgeProgress`, and
+   * settles every `callId` exactly once with upstream-consistent `ProtocolBridgeFailureCode`.
    */
   handleEvent(host: ProtocolBridgeCallHost, message: HostToMain): boolean {
+    if (message.type === 'host:live-activity') {
+      if (this.closed) return true
+      this.lastLiveActivity = message.activity
+      this.options.onLiveActivity?.(message.activity)
+      for (const listener of [...this.liveActivitySubscribers]) {
+        try {
+          listener(message.activity)
+        } catch {
+          // Isolate subscriber errors from host event dispatch.
+        }
+      }
+      return true
+    }
     if (message.type !== 'host:protocol-bridge') return false
     const { callId } = message
     if (typeof callId !== 'number' || !Number.isSafeInteger(callId)) return true
@@ -1447,36 +2400,69 @@ export class LiveNative {
     }
 
     this.pendingBridgeCalls.add(pending)
-    void this.resolveProtocolBridge().then(
+    const onProgress = (percent: number): void => {
+      if (settled || this.closed) return
+      try {
+        host.protocolBridgeProgress(callId, percent)
+      } catch {
+        // Ignore host progress errors during teardown.
+      }
+    }
+    void this.ensureProtocolBridgeResult(onProgress).then(
       (answer) => pending.settle(answer),
-      () =>
-        pending.settle({
-          path: null,
-          error: {
-            code: 'unknown',
-            message: 'Could not verify the protocol converter installation.',
-          },
-        }),
+      (error: unknown) => pending.settle({ path: null, error: protocolBridgeFailure(error) }),
     )
     return true
   }
 
-  private async resolveProtocolBridge(): Promise<{
-    path: string | null
-    error: { code: ProtocolBridgeFailureCode; message: string } | null
-  }> {
-    const entry = createProtocolBridgeManifestEntry(this.appVersion, this.platform, this.arch)
-    if (!isNativePluginCompatible(entry, this.platform, this.arch)) {
+  /**
+   * Ensures the official signed protocol converter matching the pinned version is installed
+   * and verified on disk, downloading/replacing it on demand and returning its binary path.
+   */
+  async ensureProtocolBridge(onProgress?: (percent: number) => void): Promise<string> {
+    const result = await this.ensureProtocolBridgeResult(onProgress)
+    if (result.path) return result.path
+    const failure = result.error ?? {
+      code: 'unknown' as const,
+      message: 'Could not install the protocol converter.',
+    }
+    if (failure.code === 'unknown') {
+      throw new Error(failure.message)
+    }
+    throw new NativePluginError(failure.code, failure.message)
+  }
+
+  /**
+   * Ensures the official signed protocol converter is installed and returns the resulting
+   * bridge snapshot (preserving any failure reason such as `signature_invalid` or `offline`).
+   */
+  async ensureProviderBridge(): Promise<WireProviderBridgeSnapshot> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    await this.ensureProtocolBridgeResult()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.bridgePhase === 'idle') {
       return {
-        path: null,
-        error: {
-          code: 'invalid',
-          message: 'The protocol converter does not run on this system.',
-        },
+        revision: this.bridgeRevision,
+        ...this.buildBridgeBody(),
       }
     }
+    return this.commitBridgeSnapshot(true)!
+  }
 
-    const inspected = await this.inspectInstalledComponent(PROTOCOL_BRIDGE_PLUGIN_ID)
+  private emitBridgeProgressPercent(percent: number): void {
+    const clamped = Math.max(0, Math.min(100, Math.round(percent)))
+    for (const listener of [...this.bridgeProgressListeners]) {
+      try {
+        listener(clamped)
+      } catch {
+        // Never allow a single progress listener failure to interrupt install.
+      }
+    }
+  }
+
+  private async ensureProtocolBridgeResult(
+    onProgress?: (percent: number) => void,
+  ): Promise<BridgeResolveResult> {
     if (this.closed) {
       return {
         path: null,
@@ -1486,50 +2472,128 @@ export class LiveNative {
         },
       }
     }
-
-    if (inspected.kind === 'ok') {
-      return { path: inspected.component.binaryPath, error: null }
-    }
-    if (inspected.kind === 'corrupt') {
-      if (inspected.reason === 'signature_invalid') {
-        this.logWriter('warn', 'sharing', 'protocol_bridge_untrusted')
-        return {
-          path: null,
-          error: {
-            code: 'untrusted',
-            message: 'Installed protocol converter lacks a valid official signed manifest.',
-          },
-        }
-      }
-      if (inspected.reason === 'version_mismatch') {
-        this.logWriter('warn', 'sharing', 'protocol_bridge_version_mismatch')
-        return {
-          path: null,
-          error: {
-            code: 'not_found',
-            message:
-              'Installed protocol converter version does not match this Kettu build. Automatic download is disabled.',
-          },
-        }
-      }
-      this.logWriter('warn', 'sharing', 'protocol_bridge_integrity_failed')
+    if (!this.bridgeSupported) {
       return {
         path: null,
         error: {
-          code: 'integrity',
-          message: 'Installed protocol converter failed integrity verification.',
+          code: 'invalid',
+          message: 'The protocol converter does not run on this system.',
         },
       }
     }
 
-    this.logWriter('info', 'sharing', 'protocol_bridge_not_installed')
-    return {
-      path: null,
-      error: {
-        code: 'not_found',
-        message:
-          'The official protocol converter is not installed. Automatic download is disabled.',
-      },
+    let listener: ((percent: number) => void) | null = null
+    if (onProgress) {
+      let lastPercent = -1
+      listener = (percent: number) => {
+        if (percent <= lastPercent) return
+        lastPercent = percent
+        onProgress(percent)
+      }
+      this.bridgeProgressListeners.add(listener)
+    }
+
+    try {
+      if (this.bridgeEnsureInFlight) {
+        return await this.bridgeEnsureInFlight
+      }
+
+      const startGen = this.bridgeOperationGen
+      const work = (async (): Promise<BridgeResolveResult> => {
+        // Wait for any unrelated native install touching shared registry.json before inspecting.
+        while (this.installInFlight !== null || this.nativePluginOpInFlight !== null) {
+          await Promise.allSettled([
+            this.installInFlight ?? Promise.resolve(),
+            this.nativePluginOpInFlight ?? Promise.resolve(),
+          ])
+          if (this.closed) {
+            return {
+              path: null,
+              error: {
+                code: 'not_found',
+                message: 'The protocol converter is unavailable while shutting down.',
+              },
+            }
+          }
+          if (this.bridgeOperationGen !== startGen) {
+            return {
+              path: null,
+              error: {
+                code: 'not_found',
+                message: 'Protocol converter installation was cancelled.',
+              },
+            }
+          }
+        }
+
+        // Reuse an already in-flight manual or automatic bridge install cleanly.
+        if (this.bridgeInstallInFlight) {
+          return await this.bridgeInstallInFlight
+        }
+
+        const inspected = await this.inspectInstalledComponent(PROTOCOL_BRIDGE_PLUGIN_ID)
+        if (this.closed) {
+          return {
+            path: null,
+            error: {
+              code: 'not_found',
+              message: 'The protocol converter is unavailable while shutting down.',
+            },
+          }
+        }
+        if (this.bridgeOperationGen !== startGen) {
+          return {
+            path: null,
+            error: {
+              code: 'not_found',
+              message: 'Protocol converter installation was cancelled.',
+            },
+          }
+        }
+
+        if (inspected.kind === 'ok') {
+          const recalled = this.pluginHost?.get(PROTOCOL_BRIDGE_PLUGIN_ID)?.recall?.stopped
+          if (recalled) {
+            this.logWriter('warn', 'sharing', 'protocol_bridge_untrusted')
+            return {
+              path: null,
+              error: {
+                code: 'untrusted',
+                message: 'The protocol converter has been recalled for safety.',
+              },
+            }
+          }
+          this.verifiedProtocolBridge = inspected.component
+          this.bridgeDiskReason = undefined
+          if (this.bridgePhase !== 'ready') {
+            this.bridgePhase = 'ready'
+            this.bridgeFailureReason = undefined
+            this.emitBridgeIfChanged()
+          }
+          return { path: inspected.component.binaryPath, error: null }
+        }
+
+        if (inspected.kind === 'corrupt') {
+          if (inspected.reason === 'signature_invalid') {
+            this.logWriter('warn', 'sharing', 'protocol_bridge_untrusted')
+          } else if (inspected.reason === 'version_mismatch') {
+            this.logWriter('warn', 'sharing', 'protocol_bridge_version_mismatch')
+          } else {
+            this.logWriter('warn', 'sharing', 'protocol_bridge_integrity_failed')
+          }
+        } else {
+          this.logWriter('info', 'sharing', 'protocol_bridge_not_installed')
+        }
+
+        return await this.executeProtocolBridgeInstall()
+      })().finally(() => {
+        if (this.bridgeEnsureInFlight === work) this.bridgeEnsureInFlight = null
+      })
+
+      this.bridgeEnsureInFlight = work
+      return await work
+    } finally {
+      if (listener) this.bridgeProgressListeners.delete(listener)
     }
   }
 
@@ -1890,9 +2954,9 @@ export class LiveNative {
   }
 
   /**
-   * Explicitly installs the official signed protocol converter matching the pinned repo version
-   * after user confirmation. Mutually exclusive with desktop sharing installation to keep the
-   * shared `registry.json` consistent, without blocking `stop()` on desktop sharing.
+   * Installs the official signed protocol converter matching the pinned repo version.
+   * Mutually exclusive with desktop sharing installation to keep the shared `registry.json`
+   * consistent, without blocking `stop()` on desktop sharing.
    */
   async installProviderBridge(revision: number): Promise<WireProviderBridgeSnapshot> {
     if (this.closed) throw new PreviewError('operation_restricted')
@@ -1918,6 +2982,43 @@ export class LiveNative {
       throw new PreviewError('conflict')
     }
 
+    await this.executeProtocolBridgeInstall()
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.bridgePhase === 'idle') {
+      return {
+        revision: this.bridgeRevision,
+        ...this.buildBridgeBody(),
+      }
+    }
+    return this.commitBridgeSnapshot(true)!
+  }
+
+  private async executeProtocolBridgeInstall(): Promise<BridgeResolveResult> {
+    if (this.closed) {
+      return {
+        path: null,
+        error: {
+          code: 'not_found',
+          message: 'The protocol converter is unavailable while shutting down.',
+        },
+      }
+    }
+    if (!this.bridgeSupported) {
+      this.bridgePhase = 'failed'
+      this.bridgeFailureReason = 'unsupported'
+      this.emitBridgeIfChanged()
+      return {
+        path: null,
+        error: {
+          code: 'invalid',
+          message: 'The protocol converter does not run on this system.',
+        },
+      }
+    }
+    if (this.bridgeInstallInFlight) {
+      return await this.bridgeInstallInFlight
+    }
+
     const gen = ++this.bridgeOperationGen
     const aborted = (): boolean => this.closed || gen !== this.bridgeOperationGen
     const controller = new AbortController()
@@ -1928,13 +3029,50 @@ export class LiveNative {
     this.bridgeFailureReason = undefined
     this.bridgeDiskReason = undefined
     this.emitBridgeIfChanged()
+    this.emitBridgeProgressPercent(0)
 
-    const run = (async (): Promise<void> => {
+    const run = (async (): Promise<BridgeResolveResult> => {
       const host = await this.ensurePluginHostReady()
-      if (aborted()) return
+      if (aborted()) {
+        return {
+          path: null,
+          error: {
+            code: 'not_found',
+            message: this.closed
+              ? 'The protocol converter is unavailable while shutting down.'
+              : 'Protocol converter installation was cancelled.',
+          },
+        }
+      }
+
+      const record = host.get(PROTOCOL_BRIDGE_PLUGIN_ID)
+      if (record?.recall?.stopped) {
+        this.bridgePhase = 'failed'
+        this.bridgeInstallProgress = undefined
+        this.bridgeFailureReason = 'signature_invalid'
+        this.logWriter('warn', 'sharing', 'protocol_bridge_untrusted')
+        this.emitBridgeIfChanged()
+        return {
+          path: null,
+          error: {
+            code: 'untrusted',
+            message: 'The protocol converter has been recalled for safety.',
+          },
+        }
+      }
 
       const selected = await this.fetchVerifiedProtocolBridgeEntry(host, controller.signal)
-      if (aborted()) return
+      if (aborted()) {
+        return {
+          path: null,
+          error: {
+            code: 'not_found',
+            message: this.closed
+              ? 'The protocol converter is unavailable while shutting down.'
+              : 'Protocol converter installation was cancelled.',
+          },
+        }
+      }
       if (!selected.ok) {
         this.bridgePhase = 'failed'
         this.bridgeInstallProgress = undefined
@@ -1944,18 +3082,23 @@ export class LiveNative {
           'sharing',
           selected.reason === 'version_mismatch'
             ? 'protocol_bridge_version_mismatch'
-            : 'protocol_bridge_install_failed',
+            : selected.reason === 'signature_invalid'
+              ? 'protocol_bridge_untrusted'
+              : 'protocol_bridge_install_failed',
         )
-        return
+        this.emitBridgeIfChanged()
+        return { path: null, error: protocolBridgeFailure(selected.error) }
       }
 
       const onProgress = (progress: NativePluginInstallProgress): void => {
         if (aborted() || this.bridgePhase !== 'installing') return
-        const normalized = Math.max(0, Math.min(1, Math.round(progress.percent) / 100))
+        const pct = Math.max(0, Math.min(100, Math.round(progress.percent)))
+        const normalized = pct / 100
         if (this.bridgeInstallProgress !== normalized) {
           this.bridgeInstallProgress = normalized
           this.emitBridgeIfChanged()
         }
+        this.emitBridgeProgressPercent(pct)
       }
 
       await host.install(PROTOCOL_BRIDGE_PLUGIN_ID, onProgress)
@@ -1967,78 +3110,158 @@ export class LiveNative {
         if (!persistedDisabled) {
           throw new NativePluginError('io', 'Failed to persist disabled state for protocol bridge')
         }
-      } catch {
+      } catch (error) {
         this.logWriter('error', 'sharing', 'protocol_bridge_disable_failed')
-        if (aborted()) return
+        if (aborted()) {
+          return {
+            path: null,
+            error: {
+              code: 'not_found',
+              message: this.closed
+                ? 'The protocol converter is unavailable while shutting down.'
+                : 'Protocol converter installation was cancelled.',
+            },
+          }
+        }
         this.verifiedProtocolBridge = null
         this.bridgePhase = 'failed'
         this.bridgeInstallProgress = undefined
         this.bridgeFailureReason = 'install_failed'
-        return
+        this.emitBridgeIfChanged()
+        return {
+          path: null,
+          error: protocolBridgeFailure(
+            error instanceof NativePluginError
+              ? error
+              : new NativePluginError('io', 'Failed to persist disabled state for protocol bridge'),
+          ),
+        }
       }
 
-      if (aborted()) return
+      if (aborted()) {
+        return {
+          path: null,
+          error: {
+            code: 'not_found',
+            message: this.closed
+              ? 'The protocol converter is unavailable while shutting down.'
+              : 'Protocol converter installation was cancelled.',
+          },
+        }
+      }
 
       try {
         await this.writeCachedSignedManifest(PROTOCOL_BRIDGE_PLUGIN_ID, selected.rawManifest)
-      } catch {
+      } catch (error) {
         this.logWriter('error', 'sharing', 'protocol_bridge_install_failed')
-        if (aborted()) return
+        if (aborted()) {
+          return {
+            path: null,
+            error: {
+              code: 'not_found',
+              message: this.closed
+                ? 'The protocol converter is unavailable while shutting down.'
+                : 'Protocol converter installation was cancelled.',
+            },
+          }
+        }
         this.verifiedProtocolBridge = null
         this.bridgePhase = 'failed'
         this.bridgeInstallProgress = undefined
         this.bridgeFailureReason = 'install_failed'
-        return
+        this.emitBridgeIfChanged()
+        return {
+          path: null,
+          error: protocolBridgeFailure(
+            error instanceof NativePluginError
+              ? error
+              : new NativePluginError('io', 'Could not cache the signed protocol bridge manifest.'),
+          ),
+        }
       }
 
-      if (aborted()) return
+      if (aborted()) {
+        return {
+          path: null,
+          error: {
+            code: 'not_found',
+            message: this.closed
+              ? 'The protocol converter is unavailable while shutting down.'
+              : 'Protocol converter installation was cancelled.',
+          },
+        }
+      }
 
       await this.refreshProtocolBridgeStateFromDisk()
-      if (aborted()) return
+      if (aborted()) {
+        return {
+          path: null,
+          error: {
+            code: 'not_found',
+            message: this.closed
+              ? 'The protocol converter is unavailable while shutting down.'
+              : 'Protocol converter installation was cancelled.',
+          },
+        }
+      }
 
       if (this.verifiedProtocolBridge === null) {
+        const diskReason = this.bridgeDiskReason ?? 'verification_failed'
         this.bridgePhase = 'failed'
         this.bridgeInstallProgress = undefined
-        this.bridgeFailureReason = this.bridgeDiskReason ?? 'verification_failed'
+        this.bridgeFailureReason = diskReason
         this.logWriter('warn', 'sharing', 'protocol_bridge_install_failed')
-        return
+        this.emitBridgeIfChanged()
+        const code: ProtocolBridgeFailureCode =
+          diskReason === 'signature_invalid'
+            ? 'untrusted'
+            : diskReason === 'version_mismatch'
+              ? 'invalid'
+              : 'integrity'
+        return {
+          path: null,
+          error: {
+            code,
+            message: 'Installed protocol converter failed post-install verification.',
+          },
+        }
       }
 
       this.bridgePhase = 'ready'
       this.bridgeInstallProgress = undefined
       this.bridgeFailureReason = undefined
-    })()
-
-    this.bridgeInstallInFlight = run
-    try {
-      await run
-    } catch (error) {
+      this.emitBridgeProgressPercent(100)
+      this.emitBridgeIfChanged()
+      return { path: this.verifiedProtocolBridge.binaryPath, error: null }
+    })().catch((error: unknown): BridgeResolveResult => {
       if (aborted() || isAbortError(error) || controller.signal.aborted) {
         this.logWriter('info', 'sharing', 'protocol_bridge_install_aborted')
-        if (this.closed) throw new PreviewError('operation_restricted')
         return {
-          revision: this.bridgeRevision,
-          ...this.buildBridgeBody(),
+          path: null,
+          error: {
+            code: 'not_found',
+            message: this.closed
+              ? 'The protocol converter is unavailable while shutting down.'
+              : 'Protocol converter installation was cancelled.',
+          },
         }
       }
       this.bridgePhase = 'failed'
       this.bridgeInstallProgress = undefined
       this.bridgeFailureReason = mapInstallErrorToReason(error)
       this.logWriter('warn', 'sharing', 'protocol_bridge_install_failed')
+      this.emitBridgeIfChanged()
+      return { path: null, error: protocolBridgeFailure(error) }
+    })
+
+    this.bridgeInstallInFlight = run
+    try {
+      return await run
     } finally {
       if (this.activeInstallKind === 'protocol-bridge') this.activeInstallKind = null
       if (this.bridgeInstallInFlight === run) this.bridgeInstallInFlight = null
       if (this.bridgeInstallAbort === controller) this.bridgeInstallAbort = null
     }
-
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (aborted()) {
-      return {
-        revision: this.bridgeRevision,
-        ...this.buildBridgeBody(),
-      }
-    }
-    return this.commitBridgeSnapshot(true)!
   }
 
   /** Cancels an in-flight protocol-bridge install without disturbing desktop sharing state. */
@@ -2063,7 +3286,7 @@ export class LiveNative {
     signal: AbortSignal,
   ): Promise<
     | { ok: true; entry: NativePluginManifestEntry; rawManifest: SignedReleaseManifest }
-    | { ok: false; reason: WireSharingReason }
+    | { ok: false; reason: WireProviderBridgeReason; error: NativePluginError }
   > {
     const fetcher = this.createAbortableFetcher()
     const route = this.downloadRoute()
@@ -2085,7 +3308,14 @@ export class LiveNative {
           isNativePluginCompatible(entry, this.platform, this.arch, { headlessOnly: false }),
       )
       if (!matching) {
-        return { ok: false, reason: 'version_mismatch' }
+        return {
+          ok: false,
+          reason: 'version_mismatch',
+          error: new NativePluginError(
+            'not_found',
+            'The release manifest does not include a protocol converter for this system.',
+          ),
+        }
       }
       const checked = validateVerifiedEntryCompatibility(
         matching,
@@ -2099,22 +3329,45 @@ export class LiveNative {
         },
       )
       if (!checked.ok) {
-        return { ok: false, reason: checked.reason }
+        const code: ProtocolBridgeFailureCode =
+          checked.reason === 'signature_invalid'
+            ? 'untrusted'
+            : checked.reason === 'version_mismatch'
+              ? 'invalid'
+              : 'integrity'
+        return {
+          ok: false,
+          reason: checked.reason,
+          error: new NativePluginError(
+            code,
+            'The protocol converter manifest entry does not match this Kettu build.',
+          ),
+        }
       }
       host.registerEntry(checked.entry, { signed: true })
       return { ok: true, entry: checked.entry, rawManifest: manifest }
     } catch (error) {
       if (signal.aborted || isAbortError(error)) throw error
-      if (error instanceof NativePluginError && error.code === 'untrusted') {
-        return { ok: false, reason: 'signature_invalid' }
+      if (error instanceof NativePluginError) {
+        if (error.code === 'untrusted') {
+          return { ok: false, reason: 'signature_invalid', error }
+        }
+        if (error.code === 'invalid') {
+          return { ok: false, reason: 'version_mismatch', error }
+        }
+        if (error.code === 'network') {
+          return { ok: false, reason: 'offline', error }
+        }
+        return { ok: false, reason: mapInstallErrorToReason(error), error }
       }
-      if (error instanceof NativePluginError && error.code === 'invalid') {
-        return { ok: false, reason: 'version_mismatch' }
+      return {
+        ok: false,
+        reason: mapInstallErrorToReason(error),
+        error: new NativePluginError(
+          'network',
+          error instanceof Error ? error.message : String(error),
+        ),
       }
-      if (error instanceof NativePluginError && error.code === 'network') {
-        return { ok: false, reason: 'offline' }
-      }
-      return { ok: false, reason: mapInstallErrorToReason(error) }
     }
   }
 
@@ -2252,6 +3505,21 @@ export class LiveNative {
   }
 
   /**
+   * Immediately disconnects all active remote viewers without turning off local desktop sharing
+   * or revoking Data Lane registration. Safe and idempotent across stop/revocation races.
+   */
+  async disconnectAllViewers(): Promise<WireSharingSnapshot> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const rd = this.remoteDesktop
+    if (rd) {
+      await rd.handleRequest(LOCAL_CALLER, 'remoteDesktop.disconnectAll', {})
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    this.emitIfChanged()
+    return this.commitSnapshot(true)!
+  }
+
+  /**
    * Immediately stops desktop sharing, revokes Data Lane registration, aborts any in-flight
    * install/start, disconnects all viewers/controllers, and stops the helper. Never requires
    * confirmation and never throws on helper teardown errors.
@@ -2286,6 +3554,8 @@ export class LiveNative {
     this.bridgeOperationGen++
     this.subscribers.clear()
     this.bridgeSubscribers.clear()
+    this.bridgeProgressListeners.clear()
+    this.nativePluginSubscribers.clear()
 
     const abort = this.installAbort
     this.installAbort = null
@@ -2294,6 +3564,10 @@ export class LiveNative {
     const bridgeAbort = this.bridgeInstallAbort
     this.bridgeInstallAbort = null
     bridgeAbort?.abort()
+
+    const nativeAbort = this.nativePluginInstallAbort
+    this.nativePluginInstallAbort = null
+    nativeAbort?.abort()
 
     this.attachedRouter = null
     this.attachmentToken++
@@ -2319,10 +3593,14 @@ export class LiveNative {
 
     this.unsubRunState?.()
     this.unsubRunState = null
+    this.unsubNativePlugins?.()
+    this.unsubNativePlugins = null
 
     await Promise.allSettled([
       this.installInFlight ?? Promise.resolve(),
       this.bridgeInstallInFlight ?? Promise.resolve(),
+      this.bridgeEnsureInFlight ?? Promise.resolve(),
+      this.nativePluginOpInFlight ?? Promise.resolve(),
       this.startInFlight ?? Promise.resolve(),
       this.teardownQueue,
     ])
@@ -2339,6 +3617,20 @@ export class LiveNative {
     this.pluginHostReady = null
     if (plugins) {
       await plugins.dispose().catch(() => {})
+    }
+
+    this.islandLocalHost = null
+    this.islandWindowShown = false
+    this.islandSettingOverride = null
+    this.lastLiveActivity = null
+    this.liveActivitySubscribers.clear()
+    const island = this.islandBridge
+    this.islandBridge = null
+    this.islandDriver = null
+    this.islandSnapshotWriter = null
+    if (island) {
+      await island.stopAndWait().catch(() => {})
+      island.quit()
     }
   }
 }
@@ -2394,51 +3686,6 @@ export class SharingService {
   }
 }
 
-export class ProviderBridgeService {
-  private closed = false
-  private closingPromise: Promise<void> | null = null
-  private readonly unsubscribe: () => void
-
-  constructor(
-    private readonly ctx: ServiceContext,
-    private readonly native: LiveNative,
-  ) {
-    this.unsubscribe = this.native.subscribeProviderBridge((snapshot) => {
-      if (!this.closed) {
-        this.ctx.emit(0, snapshot)
-      }
-    })
-  }
-
-  async handle(id: number, _token: number, data: unknown): Promise<unknown> {
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (id !== 0) throw new PreviewError('invalid_session_id')
-    const request = parseProviderBridgeRequest(data)
-    try {
-      switch (request.action) {
-        case 'status':
-          return await this.native.providerBridgeStatus()
-        case 'install':
-          return await this.native.installProviderBridge(request.revision)
-        case 'cancel':
-          return await this.native.cancelProviderBridgeInstall()
-      }
-    } catch (error) {
-      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
-    }
-  }
-
-  close(): Promise<void> {
-    return (this.closingPromise ??= this.closeOnce())
-  }
-
-  private async closeOnce(): Promise<void> {
-    this.closed = true
-    this.unsubscribe()
-    try {
-      await this.native.cancelProviderBridgeInstall()
-    } catch {
-      // LiveNative may already be closed during outer shutdown.
-    }
-  }
-}
+// Re-export the unified confirmation-free bridge service so existing callers keep working
+// until live-services.ts imports LiveProviderBridgeService directly.
+export { LiveProviderBridgeService as ProviderBridgeService } from './live-provider-bridge'

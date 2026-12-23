@@ -1,24 +1,20 @@
 // Managed skill references are separate from plugin-owned skills. The public
 // settings patch and the plugin-only edit API cannot replace either collection.
-import { join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import { harnessOf } from '@shared/agents'
 import { redactLogText } from '@shared/log/process-log'
 import { catalogSkillId, githubSkillUpdateUrl, type MarketSkill } from '@shared/marketplace'
 import type { SettingsFile } from '@shared/settings'
-import { skillFolder } from '../../../src/agent-host/marketplace/skills'
 import { githubSource } from '../../../src/agent-host/marketplace/tarball'
 import { mergeSettings, validateSettingsPatch } from '../../../src/host-services/settings-schema'
 import { PreviewError } from './protocol'
 
-function validSource(skill: MarketSkill, profile: string) {
+function validSource(skill: MarketSkill) {
   if (skill.agents !== 'all' && skill.agents.some((id) => harnessOf(id) === 'fake-agent'))
     return false
   if (skill.source === 'plugin' || skill.source === 'kettu') return true
   if (skill.source === 'local') {
-    return (
-      skill.version === null &&
-      skill.origin === join(profile, 'marketplace', 'skills', skillFolder(skill.id), skill.name)
-    )
+    return skill.version === null && isAbsolute(skill.origin) && !/[\0\r\n]/.test(skill.origin)
   }
   const url = URL.parse(skill.origin)
   if (
@@ -40,19 +36,18 @@ function validSource(skill: MarketSkill, profile: string) {
   )
 }
 
-function checked(skills: MarketSkill[], disabledBuiltinSkills: string[], profile: string) {
+function checked(skills: MarketSkill[], disabledBuiltinSkills: string[]) {
   const patch = validateSettingsPatch({ marketplace: { skills, disabledBuiltinSkills } })
-  if (!patch.marketplace?.skills?.every((item) => validSource(item, profile)))
-    throw new PreviewError('invalid_request')
+  if (!patch.marketplace?.skills?.every(validSource)) throw new PreviewError('invalid_request')
   return patch
 }
 
-export function managedSkillsForDisk(file: SettingsFile, profile: string) {
+export function managedSkillsForDisk(file: SettingsFile) {
   const { skills, disabledBuiltinSkills = [] } = file.marketplace
   const managed = skills.filter((s) => s.source !== 'plugin')
   if (!managed.length && !disabledBuiltinSkills.length) return undefined
   try {
-    checked(skills, disabledBuiltinSkills, profile)
+    checked(skills, disabledBuiltinSkills)
   } catch {
     throw new PreviewError('invalid_request')
   }
@@ -65,11 +60,7 @@ export function managedSkillsForDisk(file: SettingsFile, profile: string) {
   }
 }
 
-export function restoreManagedSkills(
-  current: SettingsFile,
-  value: unknown,
-  profile: string,
-): SettingsFile {
+export function restoreManagedSkills(current: SettingsFile, value: unknown): SettingsFile {
   try {
     if (
       !value ||
@@ -86,7 +77,7 @@ export function restoreManagedSkills(
     )
       throw new PreviewError('invalid_request')
     const all = [...current.marketplace.skills, ...skills]
-    const validated = checked(all, disabledBuiltinSkills, profile)
+    const validated = checked(all, disabledBuiltinSkills)
     const result = mergeSettings(current, validated)
     if (order !== undefined) {
       const items = new Map(result.marketplace.skills.map((s) => [s.id, s]))

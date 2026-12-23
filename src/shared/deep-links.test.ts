@@ -31,6 +31,10 @@ describe('parseNavigationDeepLink', () => {
       ok: true,
       target: { kind: 'session', sessionId: 'sess_abc-1', hostId: REMOTE_HOST },
     })
+    expect(parseNavigationDeepLink(`kettu://session/${REMOTE_HOST}/sess_abc-1`)).toEqual({
+      ok: true,
+      target: { kind: 'session', sessionId: 'sess_abc-1', hostId: REMOTE_HOST },
+    })
   })
 
   it('parses valid project navigation links by path, id, name, or path segment', () => {
@@ -64,7 +68,14 @@ describe('parseNavigationDeepLink', () => {
       ['kettu://session/sess-1?text=evil', 'invalid_params'],
       ['kettu://session/sess-1#prompt=evil', 'invalid_params'],
       ['kettu://session/', 'missing_target'],
-      ['kettu://session/a/b', 'invalid_target'],
+      ['kettu://session/a/b/c', 'invalid_target'],
+      ['kettu://session/a//b', 'invalid_target'],
+      ['kettu://session/../b', 'invalid_target'],
+      ['kettu://session/a%2Fb/c', 'invalid_target'],
+      ['kettu://session/a%00/b', 'invalid_target'],
+      [`kettu://session/${'h'.repeat(129)}/b`, 'invalid_target'],
+      ['kettu://session/a/b?host=a', 'invalid_params'],
+      ['kettu://session/a/b?prompt=evil', 'invalid_params'],
       ['kettu://session/..', 'invalid_target'],
       ['kettu://session/valid/../other', 'invalid_target'],
       ['kettu://session/sess%2F1', 'invalid_target'],
@@ -229,5 +240,50 @@ describe('read-only registered project and existing session resolvers', () => {
         ?.id,
     ).toBe('remote-1')
     expect(resolveExistingSessionTarget(byId, { sessionId: 'missing' }, hostOf)).toBeNull()
+  })
+
+  it('prefers primary-path project over an earlier project extra folder for id targets and session picking (#8361)', () => {
+    const projectA = {
+      path: '/data/hdsp-metadata',
+      name: 'hdsp-metadata',
+      folders: ['/data/hdsp-metadata', '/data/hdsp-agent', '/data/hdsp-ops'],
+      archivedAt: null,
+    }
+    const projectB = {
+      path: '/data/hdsp-ops',
+      name: 'hdsp-ops',
+      archivedAt: null,
+    }
+    const projects = [projectA, projectB]
+
+    expect(resolveRegisteredProjectTarget(projects, { id: '/data/hdsp-ops' }, hostHelpers)).toEqual(
+      {
+        ok: true,
+        project: projectB,
+      },
+    )
+
+    const sessions = [
+      {
+        id: 's-b-newer',
+        projectPath: '/data/hdsp-ops',
+        archivedAt: null,
+        origin: 'user' as const,
+        updatedAt: 500,
+        scratch: false,
+      },
+      {
+        id: 's-a-extra',
+        projectPath: '/data/hdsp-agent',
+        projectOwner: '/data/hdsp-metadata',
+        archivedAt: null,
+        origin: 'user' as const,
+        updatedAt: 200,
+        scratch: false,
+      },
+    ]
+
+    expect(pickProjectNavigationSession(sessions, projectA, projects)?.id).toBe('s-a-extra')
+    expect(pickProjectNavigationSession(sessions, projectB, projects)?.id).toBe('s-b-newer')
   })
 })

@@ -28,6 +28,7 @@ import {
   diffThreadMessages,
   displayInfo,
   isRunningStatus,
+  mapPendingInterSession,
   mapSessionQueue,
   messageAnchor,
   MessageMapper,
@@ -68,6 +69,7 @@ export interface ReplicaManagerOptions {
   live?: boolean
   openAuthorization?: (url: string) => Promise<boolean>
   computerGeneration?: (sessionId: string) => number | undefined
+  reviewCapabilities?: import('./protocol').ReviewCapabilities
   working?: WorkingProject
   emit: (response: AdapterResponse) => void
   batchWindowMs?: number
@@ -94,7 +96,8 @@ function isUrgentPatch(patch: Patch): boolean {
       patch.changes.context !== undefined ||
       'sideChat' in patch.changes ||
       patch.changes.queue !== undefined ||
-      patch.changes.queuePaused !== undefined
+      patch.changes.queuePaused !== undefined ||
+      patch.changes.pendingInterSession !== undefined
     )
   }
   if (patch.op === 'thread.reset' || patch.op === 'thread.truncate') {
@@ -203,6 +206,7 @@ export class ReplicaManager {
       this.live,
       !!this.openAuthorization,
       options.computerGeneration,
+      options.reviewCapabilities,
     )
     this.working = options.working?.project === options.projectPath ? options.working : undefined
     this.emit = options.emit
@@ -232,6 +236,16 @@ export class ReplicaManager {
 
   sessionIdOf(id: number): string | undefined {
     return this.slotsById.get(id)?.sessionId
+  }
+
+  sessionProjectPath(id: number): string | undefined {
+    return this.slotsById.get(id)?.state?.session.projectPath
+  }
+
+  findEntry(id: number, entryId: string): ThreadEntry | undefined {
+    const slot = this.slotsById.get(id)
+    if (!slot || this.closed || slot.suppressEmit) return undefined
+    return slot.state?.byId[entryId]
   }
 
   activeOptions(id: number): ActiveOptions | undefined {
@@ -1483,6 +1497,8 @@ export class ReplicaManager {
     if (slot.snapshotInFlight && slot.snapshotInFlight.gen === slot.gen) return
 
     const plan = this.plans.get(slot.state.session.agentId)
+    const pendingInterSession = mapPendingInterSession(slot.state.session.pendingInterSession)
+    const hadPendingInterSession = (slot.lastSent?.pendingInterSession?.length ?? 0) > 0
     const nextSnapshot: SentThreadSnapshot = {
       messages: this.mapper.mapThread(slot.state),
       info: displayInfo(
@@ -1494,6 +1510,7 @@ export class ReplicaManager {
       more: slot.older !== null,
       queue: mapSessionQueue(slot.state.session.queue, this.live),
       paused: slot.state.session.queuePaused,
+      ...(pendingInterSession.length > 0 ? { pendingInterSession } : {}),
     }
     if (this.live) {
       for (const [request, id] of slot.permissionReplies) {
@@ -1529,6 +1546,9 @@ export class ReplicaManager {
         more: nextSnapshot.more,
         queue: nextSnapshot.queue,
         paused: nextSnapshot.paused,
+        ...(pendingInterSession.length > 0 || hadPendingInterSession
+          ? { pendingInterSession }
+          : {}),
       })
     }
 

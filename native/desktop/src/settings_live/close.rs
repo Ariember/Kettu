@@ -183,6 +183,7 @@ impl Workbench {
             self.commit_live_settings_inputs(window, cx);
             self.sync_live_settings(cx);
             self.flush_all_live_drafts(cx);
+            self.window_bounds.flush_on_close(window, cx);
             self.move_to_background(window);
             return false;
         }
@@ -272,6 +273,9 @@ impl Workbench {
             return false;
         }
         let remote = self.is_remote_workspace();
+        if self.window_bounds.is_persistent() {
+            self.window_bounds.flush_on_close(window, cx);
+        }
         let (settings_writing, unsaved_settings) = if remote {
             (false, false)
         } else {

@@ -59,6 +59,8 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
   let offline = false
   let browserGate
   let exchangeGate
+  let botTokenGate
+  let tokenErrorMode = null
   let saving
   let token = 0
   let challenge
@@ -119,6 +121,15 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
           exchangeGate.entered.resolve()
           await exchangeGate.resume.promise
           throw new Error(hidden)
+        }
+        if (botTokenGate) {
+          const gate = botTokenGate
+          botTokenGate = undefined
+          gate.entered.resolve()
+          await gate.resume.promise
+        }
+        if (tokenErrorMode === 'rate_limited') {
+          return Response.json({ error: 'rate_limited' }, { status: 429 })
         }
         const form = init.body
         if (form.get('grant_type') === 'authorization_code') {
@@ -184,12 +195,18 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       throw new Error('Unexpected account call')
     }
   }
-  const start = () => {
-    const service = new Fixture(ctx)
+  const accountUpdates = []
+  const hostRuntime = {
+    settings: { snapshot: () => ({}) },
+    agentsReady: async () => {},
+    onHostAccount: (id, market) => accountUpdates.push({ id, market }),
+  }
+  const start = (runtime) => {
+    const service = new Fixture(ctx, runtime)
     instances.push(service)
     return service
   }
-  let service = start()
+  let service = start(hostRuntime)
   const send = async (action) => verifyPublic(await service.handle(3, ++token, { action }))
   const callback = (url, state = url.searchParams.get('state')) => {
     const redirect = new URL(url.searchParams.get('redirect_uri'))
@@ -209,6 +226,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       { action: 'agents.logout' },
       { action: 'sharingAccess' },
       { action: 'reportAccess' },
+      { action: 'botAccountToken' },
       { action: 'submitReport', bundle: hidden },
       { action: 'withToken' },
       { action: 'status', profile: hidden },
@@ -328,6 +346,10 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     const signedIn = frames.at(-1).account
     assert.equal(signedIn.state, 'signed-in')
     assert.equal(signedIn.name, 'Dev')
+    assert.deepEqual(accountUpdates.at(-1), {
+      id: hidden,
+      market: { name: 'Dev', email: 'dev@example.test' },
+    })
     assert.equal(signedIn.plan, 'Team')
     assert.equal(signedIn.points, 0)
     assert.equal(signedIn.storageBytes, 0)
@@ -348,7 +370,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     await assert.rejects(send('devices'), restricted)
     await service.close()
     await assert.rejects(send('status'), restricted)
-    service = start()
+    service = start(hostRuntime)
     cloud = false
     requests.length = 0
     assert.equal((await send('status')).account.name, 'Dev')
@@ -384,6 +406,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     offline = true
     const out = await send('sign-out')
     assert.equal(out.account.state, 'signed-out')
+    assert.deepEqual(accountUpdates.at(-1), { id: null, market: null })
     assert.equal(out.problem, 'revoke')
     assert.equal(requests.at(-1), '/api/oauth/revoke')
     await assert.rejects(stat(file), { code: 'ENOENT' })
@@ -526,7 +549,37 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     )
     assert.equal(service.relayAccountId(), null)
     await assert.rejects(() => service.relayGrant(), restricted)
+    assert.deepEqual(await service.botAccountToken(), { signedIn: false, accessToken: null })
     assert.equal(requests.length, 0)
+    cloud = true
+
+    // Host-only botAccountToken(): returns live token while signed in with cloud on, never emits.
+    const framesBeforeBotToken = frames.length
+    assert.deepEqual(await service.botAccountToken(), {
+      signedIn: true,
+      accessToken: hidden + '-access',
+    })
+    assert.equal(frames.length, framesBeforeBotToken)
+
+    // Mid-flight cloud disable during botAccountToken() refresh discards a late valid token.
+    const freshBotSvc = start()
+    cloud = true
+    const inflightBotGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
+    botTokenGate = inflightBotGate
+    const inflightBotToken = freshBotSvc.botAccountToken()
+    await inflightBotGate.entered.promise
+    cloud = false
+    inflightBotGate.resume.resolve()
+    assert.deepEqual(await inflightBotToken, { signedIn: false, accessToken: null })
+    await freshBotSvc.close()
+
+    // Non-revoked refresh failure keeps signedIn: true with accessToken: null (matches upstream).
+    const failedBotSvc = start()
+    cloud = true
+    tokenErrorMode = 'rate_limited'
+    assert.deepEqual(await failedBotSvc.botAccountToken(), { signedIn: true, accessToken: null })
+    tokenErrorMode = null
+    await failedBotSvc.close()
     cloud = true
 
     // Free accounts can use the sponsored pool without being granted premium access.
@@ -573,6 +626,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       },
     )
     assert.equal(service.relayAccountId(), null)
+    assert.deepEqual(await service.botAccountToken(), { signedIn: false, accessToken: null })
     await assert.rejects(() => service.relayGrant(), {
       name: 'PreviewError',
       code: 'auth_required',
@@ -590,6 +644,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(closeChanges, 1)
     assert.equal(service.relayAccountId(), null)
     await assert.rejects(() => service.relayGrant(), restricted)
+    assert.deepEqual(await service.botAccountToken(), { signedIn: false, accessToken: null })
 
     const redirected = path.join(root, 'redirected')
     await mkdir(redirected)
@@ -603,6 +658,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal((await send('status')).account.state, 'unavailable')
     await assert.rejects(send('sign-in'), restricted)
     await assert.rejects(() => service.relayGrant(), restricted)
+    assert.deepEqual(await service.botAccountToken(), { signedIn: false, accessToken: null })
     await service.close()
 
     // Config sync routing, deps creation, official backend isolation, and lifecycle invalidation.
@@ -1189,22 +1245,1832 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(requests.length, 0)
     assert.equal(syncHttpCalls.length, 0)
     await service.close()
+
+    // Reactive runtime.pluginRemote linkage: propagates plugin sync state to both
+    // LocalSyncBackends and createSyncDeps, invalidates & aborts on removal, and
+    // cleanly unsubscribes on AccountService.close().
+    const reactiveDir = path.join(root, 'reactive-plugin')
+    await mkdir(reactiveDir)
+    const pluginBId = 'p9876543210cd'
+    const pluginB = {
+      id: 'plugin:' + pluginBId + ':vault',
+      pluginId: pluginBId,
+      backendId: 'vault',
+      name: 'Mirror',
+    }
+    let livePluginList = [plugin]
+    const pluginListeners = new Set()
+    const pluginRemoteSource = {
+      pluginSyncBackends: () => livePluginList.map((entry) => ({ ...entry })),
+      subscribeSyncBackends(listener) {
+        pluginListeners.add(listener)
+        return () => pluginListeners.delete(listener)
+      },
+    }
+    const emitPluginBackends = (next) => {
+      livePluginList = next
+      for (const listener of [...pluginListeners]) {
+        listener(next.map((entry) => ({ ...entry })))
+      }
+    }
+    const reactiveRuntime = {
+      ...runtime,
+      profile: reactiveDir,
+      pluginRemote: pluginRemoteSource,
+      syncPlugins: {
+        // Deliberately empty fallback to prove LocalSyncBackends reads pluginRemote state.
+        list: () => [],
+        invoke: runtime.syncPlugins.invoke,
+      },
+    }
+    let reactiveSubAttached = false
+    class ReactiveSyncFixture extends GuestFixture {
+      async createSync(deps) {
+        const instance = await super.createSync(deps)
+        assert.equal(deps.pluginBackends, pluginRemoteSource)
+        const unsub = deps.pluginBackends?.subscribeSyncBackends(() => {})
+        reactiveSubAttached = true
+        return {
+          ...instance,
+          async close() {
+            unsub?.()
+            reactiveSubAttached = false
+            await instance.close()
+          },
+        }
+      }
+    }
+    syncInvalidations = 0
+    storageCalls.length = 0
+    service = new ReactiveSyncFixture({ ...ctx, profile: reactiveDir }, reactiveRuntime, {}, cipher)
+    instances.push(service)
+    assert.equal(pluginListeners.size, 1, 'LocalSyncBackends must subscribe to pluginRemote')
+
+    const reactiveMenu = verifyPublic(await service.handle(3, ++token, catalog))
+    assert.equal(reactiveMenu.selected, 0)
+    assert.deepEqual(
+      reactiveMenu.items.map((o) => o.name),
+      ['', 'Archive'],
+    )
+    const pickedReactive = verifyPublic(
+      await service.handle(3, ++token, {
+        ...catalog,
+        index: 1,
+        revision: reactiveMenu.revision,
+      }),
+    )
+    assert.equal(pickedReactive.selected, 1)
+    await service.handle(3, ++token, { action: 'syncStatus' })
+    assert.equal(reactiveSubAttached, true)
+    assert.equal(pluginListeners.size, 2, 'LocalSyncBackends and sync must both subscribe')
+
+    const reactiveScope = capturedDeps.accountId()
+    const reactiveBackend = capturedDeps.backend(
+      'device-reactive',
+      reactiveScope,
+      new globalThis.AbortController().signal,
+    )
+    await reactiveBackend.status()
+    assert.deepEqual(storageCalls, ['getStatus'])
+
+    // Adding an unrelated plugin invalidates stale menu revisions without aborting active sync.
+    const invBeforeUnrelated = syncInvalidations
+    emitPluginBackends([plugin, pluginB])
+    assert.equal(syncInvalidations, invBeforeUnrelated)
+    await assert.rejects(
+      service.handle(3, ++token, { ...catalog, index: 0, revision: pickedReactive.revision }),
+      { code: 'conflict' },
+    )
+    await reactiveBackend.status()
+    assert.equal(storageCalls.length, 2)
+    const menuWithTwo = verifyPublic(await service.handle(3, ++token, catalog))
+    assert.equal(menuWithTwo.selected, 1)
+    assert.deepEqual(
+      menuWithTwo.items.map((o) => o.name),
+      ['', 'Archive', 'Mirror'],
+    )
+
+    // Removing the selected plugin immediately invalidates sync, aborts backend, and clears selection.
+    const invBeforeRemove = syncInvalidations
+    emitPluginBackends([pluginB])
+    assert.equal(syncInvalidations, invBeforeRemove + 1)
+    await assert.rejects(() => reactiveBackend.status(), restricted)
+    const menuAfterRemove = verifyPublic(await service.handle(3, ++token, catalog))
+    assert.equal(menuAfterRemove.selected, null)
+    assert.deepEqual(
+      menuAfterRemove.items.map((o) => o.name),
+      ['', 'Mirror'],
+    )
+
+    // Re-enabling the selected plugin restores selection without recreating the vault scope.
+    emitPluginBackends([plugin, pluginB])
+    const menuRestored = verifyPublic(await service.handle(3, ++token, catalog))
+    assert.equal(menuRestored.selected, 1)
+
+    // Closing AccountService unsubscribes both LocalSyncBackends and LiveConfigSync cleanly.
+    await service.close()
+    assert.equal(pluginListeners.size, 0, 'close() must release all pluginRemote subscriptions')
+    assert.equal(reactiveSubAttached, false)
+    emitPluginBackends([])
+    assert.equal(syncInvalidations, invBeforeRemove + 1)
+
+    // Preserve anonymous marketplaceCatalog access & public request boundary on AccountService.
+    cloud = false
+    let catalogFlag = true
+    const marketRequests = []
+    class MarketFixture extends AccountService {
+      async request(url, init) {
+        marketRequests.push({ url, init })
+        return Response.json({ ok: true })
+      }
+    }
+    const marketSvc = new MarketFixture({
+      ...ctx,
+      cloud: () => cloud,
+      marketplaceCatalog: () => catalogFlag,
+    })
+    instances.push(marketSvc)
+    assert.equal(marketSvc.cloudEnabled(), false)
+    assert.equal(marketSvc.catalogEnabled(), true)
+    const pubRes = await marketSvc.marketFetch(
+      'https://www.kettu.sh/api/v1/marketplace/directory',
+      { method: 'GET' },
+      true,
+    )
+    assert.equal(pubRes.status, 200)
+    assert.equal(marketRequests.length, 1)
+    assert.equal(marketRequests[0].init.credentials, 'omit')
+    assert.equal(marketRequests[0].init.referrerPolicy, 'no-referrer')
+    assert.equal(marketRequests[0].init.cache, 'no-store')
+    assert.throws(
+      () =>
+        marketSvc.marketFetch(
+          'https://www.kettu.sh/api/v1/marketplace/directory',
+          { method: 'POST' },
+          true,
+        ),
+      restricted,
+    )
+    assert.throws(
+      () =>
+        marketSvc.marketFetch(
+          'https://www.kettu.sh/api/v1/marketplace/directory',
+          { method: 'GET' },
+          false,
+        ),
+      restricted,
+    )
+    catalogFlag = false
+    assert.equal(marketSvc.catalogEnabled(), false)
+    assert.throws(
+      () =>
+        marketSvc.marketFetch(
+          'https://www.kettu.sh/api/v1/marketplace/directory',
+          { method: 'GET' },
+          true,
+        ),
+      restricted,
+    )
+    await marketSvc.close()
   } finally {
     for (const instance of instances) await instance.close()
     await rm(root, { recursive: true, force: true })
   }
 }
 
+async function verifyRealPluginSync(deps) {
+  const {
+    AccountService,
+    LiveConfigSync,
+    LivePluginRemote,
+    PluginSyncBackendDispatcher,
+    PluginManager,
+    loadEngine,
+    HOST_FUNCTIONS,
+    pluginSyncBackendId,
+    syncBackendTrigger,
+  } = deps
+  const { createRequire } = await import('node:module')
+  const wasmPath = createRequire(import.meta.url).resolve(
+    '@jitl/quickjs-wasmfile-release-sync/wasm',
+  )
+  const engine = await loadEngine(new Uint8Array(await readFile(wasmPath)))
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-real-plugin-sync-'))
+  const profileA = path.join(root, 'device-a')
+  const profileB = path.join(root, 'device-b')
+  await mkdir(profileA, { recursive: true })
+  await mkdir(profileB, { recursive: true })
+
+  const pluginId = 'p1a2b3c4d5e6f'
+  const backendLocalId = 'qjs-vault'
+  const fullBackendId = pluginSyncBackendId(pluginId, backendLocalId)
+  const backendDecl = {
+    id: backendLocalId,
+    title: 'QuickJS Vault',
+    description: 'Zero-knowledge QuickJS storage backend',
+  }
+  const backendInfo = {
+    id: fullBackendId,
+    pluginId,
+    backendId: backendLocalId,
+    name: 'QuickJS Vault',
+    description: 'Zero-knowledge QuickJS storage backend',
+  }
+
+  // Real QuickJS sync-backend plugin implementing all 6 zero-knowledge sync.* events.
+  const pluginSource = `
+    let generation = 1
+    let nextRevision = 1
+    const items = new Map()
+    const observedPuts = []
+    const keyOf = (domain, itemId) => domain + '\\0' + itemId
+    const usedBytes = () => {
+      let sum = 0
+      for (const entry of items.values()) if (!entry.deleted) sum += entry.sizeBytes
+      return sum
+    }
+    const decodedBytes = (b64) => {
+      const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+      return Math.max(0, Math.floor((b64.length * 3) / 4) - pad)
+    }
+    kettu.on('sync.getStatus', () => ({
+      generation,
+      nextRevision,
+      itemCount: [...items.values()].filter((it) => !it.deleted).length,
+      usedBytes: usedBytes(),
+      quotaBytes: 4 * 1024 * 1024,
+    }))
+    kettu.on('sync.listItems', (req) => {
+      const since = req.sinceRevision || 0
+      const all = [...items.values()]
+        .filter((it) => it.revision > since)
+        .sort((a, b) => a.revision - b.revision)
+      const slice = all.slice(0, 1)
+      const latestRevision =
+        slice.length > 0 ? slice[slice.length - 1].revision : Math.max(since, nextRevision - 1)
+      return {
+        generation,
+        latestRevision,
+        hasMore: all.length > slice.length,
+        items: slice.map(({ ciphertextBase64, ...meta }) => meta),
+      }
+    })
+    kettu.on('sync.getItem', (req) => {
+      const entry = items.get(keyOf(req.domain, req.itemId))
+      return entry ? { ...entry } : null
+    })
+    kettu.on('sync.putItem', (req) => {
+      observedPuts.push({ ...req })
+      const key = keyOf(req.domain, req.itemId)
+      const existing = items.get(key)
+      if (req.expectedEtag === null && existing && !existing.deleted) {
+        return {
+          ok: false,
+          conflict: true,
+          currentEtag: existing.etag,
+          currentRevision: existing.revision,
+        }
+      }
+      if (
+        typeof req.expectedEtag === 'string' &&
+        existing &&
+        !existing.deleted &&
+        existing.etag !== req.expectedEtag
+      ) {
+        return {
+          ok: false,
+          conflict: true,
+          currentEtag: existing.etag,
+          currentRevision: existing.revision,
+        }
+      }
+      const revision = nextRevision++
+      const etag = 'qjs-etag-' + revision
+      const sizeBytes = decodedBytes(req.ciphertextBase64)
+      const updatedAt = 1700000000000 + revision
+      items.set(key, {
+        domain: req.domain,
+        itemId: req.itemId,
+        schemaVersion: req.schemaVersion,
+        etag,
+        revision,
+        updatedAt,
+        deleted: false,
+        tombstoneExpiresAt: null,
+        sizeBytes,
+        deviceId: req.deviceId || null,
+        ciphertextBase64: req.ciphertextBase64,
+      })
+      return { ok: true, etag, revision, sizeBytes, updatedAt }
+    })
+    kettu.on('sync.deleteItem', (req) => {
+      const key = keyOf(req.domain, req.itemId)
+      const existing = items.get(key)
+      if (
+        typeof req.expectedEtag === 'string' &&
+        existing &&
+        !existing.deleted &&
+        existing.etag !== req.expectedEtag
+      ) {
+        return {
+          ok: false,
+          conflict: true,
+          currentEtag: existing.etag,
+          currentRevision: existing.revision,
+        }
+      }
+      const revision = nextRevision++
+      const etag = 'qjs-del-' + revision
+      const tombstoneExpiresAt = 1700000000000 + revision + 86_400_000
+      items.set(key, {
+        domain: req.domain,
+        itemId: req.itemId,
+        schemaVersion: existing ? existing.schemaVersion : 1,
+        etag,
+        revision,
+        updatedAt: 1700000000000 + revision,
+        deleted: true,
+        tombstoneExpiresAt,
+        sizeBytes: 0,
+        deviceId: req.deviceId || null,
+        ciphertextBase64: '',
+      })
+      return { ok: true, revision, etag, tombstoneExpiresAt }
+    })
+    kettu.on('sync.resetVault', () => {
+      items.clear()
+      generation += 1
+      nextRevision = 1
+      return { generation, nextRevision, updatedAt: 1700000000000 }
+    })
+    exports.dumpObserved = () => observedPuts
+  `
+
+  let pluginEnabled = true
+  const scriptPath = `/${pluginId}.js`
+  const manager = new PluginManager({
+    engine,
+    functions: HOST_FUNCTIONS,
+    forward: async () => null,
+    readScript: async (file) => {
+      assert.equal(file, scriptPath)
+      return pluginSource
+    },
+    log: () => {},
+    onStatus: () => {},
+    limits: { callMs: 2_000, answerMs: 5_000, memoryBytes: 32 * 1024 * 1024 },
+  })
+  const pluginSpec = {
+    id: pluginId,
+    scriptPath,
+    activation: [syncBackendTrigger(backendLocalId)],
+  }
+  const dispatcher = new PluginSyncBackendDispatcher({
+    client: {
+      activate: (id, trigger) => {
+        assert.equal(id, pluginId)
+        return manager.activate(pluginSpec, trigger)
+      },
+      hookReply: (id, name, payload, deadline) => manager.hook(id, name, payload, deadline),
+    },
+    syncBackendOf: (id) => (pluginEnabled && id === pluginId ? backendDecl : null),
+    log: () => {},
+  })
+
+  const dummyHub = {
+    openDataStream: async () => {
+      throw new Error('unexpected remote hub call')
+    },
+    knownHosts: () => [],
+    deviceId: () => null,
+    viaOfHost: () => 'relay',
+  }
+  const pluginRemote = new LivePluginRemote(dummyHub)
+  let pluginRemoteListenerCount = 0
+  const countedPluginRemote = {
+    pluginSyncBackends: () => pluginRemote.pluginSyncBackends(),
+    subscribeSyncBackends(listener) {
+      pluginRemoteListenerCount += 1
+      const unsub = pluginRemote.subscribeSyncBackends(listener)
+      let active = true
+      return () => {
+        if (!active) return
+        active = false
+        pluginRemoteListenerCount -= 1
+        unsub()
+      }
+    },
+  }
+  const mockHost = {
+    pluginRemoteResult: () => {},
+    deliverPluginRemoteMessage: () => {},
+  }
+  pluginRemote.bind(mockHost)
+  pluginRemote.handle(mockHost, {
+    type: 'host:plugin-state',
+    syncBackends: [backendInfo],
+    permissions: {},
+    titles: { [pluginId]: 'QuickJS Vault' },
+  })
+
+  const makeCipher = () => {
+    const sealed = new Map()
+    return {
+      available: async () => true,
+      plainText: () => false,
+      async encrypt(text) {
+        const key = 'seal-' + sealed.size
+        sealed.set(key, text)
+        return Buffer.from(key)
+      },
+      async decrypt(buf) {
+        const result = sealed.get(buf.toString())
+        assert.equal(typeof result, 'string')
+        return { result }
+      },
+    }
+  }
+
+  const createDevice = (profileDir, initialSettings) => {
+    const state = {
+      settings: structuredClone(initialSettings),
+      appliedPatches: [],
+      copiedCodes: [],
+    }
+    const cipher = makeCipher()
+    const ctx = {
+      profile: profileDir,
+      locale: () => 'en',
+      cloud: () => false,
+      emit: () => {},
+      port: {
+        request: async () => [],
+      },
+    }
+    const runtime = {
+      profile: profileDir,
+      pluginRemote: countedPluginRemote,
+      settings: {
+        snapshot: () => structuredClone(state.settings),
+        applyExternalPatch: async (patch) => {
+          state.appliedPatches.push(structuredClone(patch))
+          for (const [section, fields] of Object.entries(patch)) {
+            if (fields && typeof fields === 'object') {
+              state.settings[section] = { ...(state.settings[section] ?? {}), ...fields }
+            }
+          }
+          return { applied: true }
+        },
+      },
+      agentsReady: async () => {},
+      syncRelaySecrets: () => {
+        throw new Error('unexpected relay credential read')
+      },
+      syncPlugins: {
+        list: () => (pluginEnabled ? [backendInfo] : []),
+        invoke: (call) => dispatcher.invoke(call),
+      },
+    }
+    class RealPluginAccount extends AccountService {
+      async request() {
+        throw new Error('unexpected network call to official Kettu Cloud')
+      }
+      async copyRecoveryCode(code) {
+        state.copiedCodes.push(code)
+      }
+      async createSync(syncDeps) {
+        return new LiveConfigSync({ ...syncDeps, cipher })
+      }
+    }
+    const service = new RealPluginAccount(ctx, runtime, undefined, cipher)
+    return { service, state }
+  }
+
+  let deviceA
+  let deviceB
+  let seq = 1000
+  try {
+    deviceA = createDevice(profileA, {
+      general: { language: 'zh-CN' },
+      appearance: { theme: 'light' },
+      remote: { ownRelays: [], relayOrder: [] },
+    })
+    deviceB = createDevice(profileB, {
+      general: { language: 'en' },
+      appearance: { theme: 'dark' },
+      remote: { ownRelays: [], relayOrder: [] },
+    })
+
+    // 1. Device A discovers and selects the real QuickJS sync backend via pluginRemote state.
+    const menuA = verifyPublic(await deviceA.service.handle(3, ++seq, { action: 'syncBackends' }))
+    assert.equal(menuA.selected, 0)
+    assert.deepEqual(
+      menuA.items.map((item) => ({ kind: item.kind, name: item.name })),
+      [
+        { kind: 'official', name: '' },
+        { kind: 'plugin', name: 'QuickJS Vault' },
+      ],
+    )
+    const pickedA = verifyPublic(
+      await deviceA.service.handle(3, ++seq, {
+        action: 'syncBackends',
+        index: 1,
+        revision: menuA.revision,
+      }),
+    )
+    assert.equal(pickedA.selected, 1)
+
+    // 2. Device A creates an E2EE key, copies recovery code, enables sync, and pushes encrypted settings.
+    const statusA0 = verifyPublic(await deviceA.service.handle(3, ++seq, { action: 'syncStatus' }))
+    assert.equal(statusA0.state, 'no-key')
+    assert.equal(statusA0.hasKey, false)
+
+    const createdA = verifyPublic(
+      await deviceA.service.handle(3, ++seq, {
+        action: 'syncCreate',
+        confirmed: true,
+        revision: statusA0.revision,
+      }),
+    )
+    assert.equal(createdA.state, 'ready')
+    assert.equal(createdA.hasKey, true)
+
+    const copiedA = verifyPublic(
+      await deviceA.service.handle(3, ++seq, {
+        action: 'syncCopy',
+        confirmed: true,
+        revision: createdA.revision,
+      }),
+    )
+    assert.equal(copiedA.copied, true)
+    assert.equal(deviceA.state.copiedCodes.length, 1)
+    const recoveryCode = deviceA.state.copiedCodes[0]
+    assert.ok(!JSON.stringify(copiedA).includes(recoveryCode))
+
+    const configuredA = verifyPublic(
+      await deviceA.service.handle(3, ++seq, {
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: copiedA.revision,
+        preferences: {
+          enabled: true,
+          relayPush: false,
+          settings: true,
+          clientPrefs: false,
+          layout: false,
+          usage: false,
+          terminal: false,
+        },
+      }),
+    )
+    assert.equal(configuredA.state, 'ready')
+    assert.ok(
+      (configuredA.pushed ?? 0) >= 1,
+      `Device A syncConfigure must push encrypted settings to QuickJS plugin, got ${JSON.stringify(configuredA)}`,
+    )
+
+    // Mutate a synced preference on Device A and push incrementally via explicit syncNow.
+    deviceA.state.settings.appearance.textSize = 15
+    const pushedA = verifyPublic(
+      await deviceA.service.handle(3, ++seq, {
+        action: 'syncNow',
+        confirmed: true,
+        revision: configuredA.revision,
+      }),
+    )
+    assert.equal(pushedA.state, 'ready')
+    assert.ok(
+      (pushedA.pushed ?? 0) >= 1,
+      `Device A syncNow must push updated setting to QuickJS plugin, got ${JSON.stringify(pushedA)}`,
+    )
+
+    // Zero-knowledge check: QuickJS plugin received only ciphertext, never plaintext or recovery code.
+    const observed = await manager.call(pluginId, 'dumpObserved', [], 'call')
+    assert.ok(Array.isArray(observed) && observed.length >= 1)
+    const observedText = JSON.stringify(observed)
+    assert.ok(!observedText.includes('zh-CN'))
+    assert.ok(!observedText.includes('light'))
+    assert.ok(!observedText.includes(recoveryCode))
+
+    // 3. Device B selects the same QuickJS plugin, restores with recovery code, and pulls settings.
+    const menuB = verifyPublic(await deviceB.service.handle(3, ++seq, { action: 'syncBackends' }))
+    const pickedB = verifyPublic(
+      await deviceB.service.handle(3, ++seq, {
+        action: 'syncBackends',
+        index: 1,
+        revision: menuB.revision,
+      }),
+    )
+    assert.equal(pickedB.selected, 1)
+
+    const statusB0 = verifyPublic(await deviceB.service.handle(3, ++seq, { action: 'syncStatus' }))
+    assert.equal(statusB0.state, 'no-key')
+
+    const restoredB = verifyPublic(
+      await deviceB.service.handle(3, ++seq, {
+        action: 'syncRestore',
+        confirmed: true,
+        revision: statusB0.revision,
+        recoveryCode,
+      }),
+    )
+    assert.equal(restoredB.state, 'ready')
+    assert.equal(restoredB.hasKey, true)
+
+    const configuredB = verifyPublic(
+      await deviceB.service.handle(3, ++seq, {
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: restoredB.revision,
+        preferences: {
+          enabled: true,
+          relayPush: false,
+          settings: true,
+          clientPrefs: false,
+          layout: false,
+          usage: false,
+          terminal: false,
+        },
+      }),
+    )
+    assert.equal(configuredB.state, 'ready')
+    assert.ok(
+      (configuredB.pulled ?? 0) >= 1,
+      `Device B must pull encrypted items from QuickJS plugin, got ${JSON.stringify(configuredB)}`,
+    )
+    assert.equal(deviceB.state.settings.general.language, 'zh-CN')
+    assert.equal(deviceB.state.settings.appearance.theme, 'light')
+    assert.equal(deviceB.state.settings.appearance.textSize, 15)
+
+    // 4. Disabling the plugin via host:plugin-state invalidates sync & blocks syncNow with zero cloud fallback.
+    pluginEnabled = false
+    pluginRemote.handle(mockHost, {
+      type: 'host:plugin-state',
+      syncBackends: [],
+      permissions: {},
+      titles: {},
+    })
+    await assert.rejects(
+      deviceA.service.handle(3, ++seq, {
+        action: 'syncBackends',
+        index: 0,
+        revision: pickedA.revision,
+      }),
+      { code: 'conflict' },
+    )
+    const menuAfterDisable = verifyPublic(
+      await deviceA.service.handle(3, ++seq, { action: 'syncBackends' }),
+    )
+    assert.equal(menuAfterDisable.selected, null)
+    assert.deepEqual(
+      menuAfterDisable.items.map((item) => item.kind),
+      ['official'],
+    )
+    const statusWhileDisabled = verifyPublic(
+      await deviceA.service.handle(3, ++seq, { action: 'syncStatus' }),
+    )
+    const failedSync = verifyPublic(
+      await deviceA.service.handle(3, ++seq, {
+        action: 'syncNow',
+        confirmed: true,
+        revision: statusWhileDisabled.revision,
+      }),
+    )
+    assert.equal(failedSync.state, 'error')
+    assert.equal(failedSync.problem, 'permissions')
+
+    // 5. Re-enabling the plugin via host:plugin-state restores menu selection and live sync.
+    pluginEnabled = true
+    pluginRemote.handle(mockHost, {
+      type: 'host:plugin-state',
+      syncBackends: [backendInfo],
+      permissions: {},
+      titles: { [pluginId]: 'QuickJS Vault' },
+    })
+    const menuAfterReenable = verifyPublic(
+      await deviceA.service.handle(3, ++seq, { action: 'syncBackends' }),
+    )
+    assert.equal(menuAfterReenable.selected, 1)
+    const statusAfterReenable = verifyPublic(
+      await deviceA.service.handle(3, ++seq, { action: 'syncStatus' }),
+    )
+    assert.equal(statusAfterReenable.state, 'ready')
+    const syncedAgain = verifyPublic(
+      await deviceA.service.handle(3, ++seq, {
+        action: 'syncNow',
+        confirmed: true,
+        revision: statusAfterReenable.revision,
+      }),
+    )
+    assert.equal(syncedAgain.state, 'ready')
+
+    // 6. Closing both AccountService instances releases every pluginRemote subscription.
+    assert.equal(pluginRemoteListenerCount, 4)
+    await deviceA.service.close()
+    await deviceB.service.close()
+    assert.equal(pluginRemoteListenerCount, 0)
+  } finally {
+    await deviceA?.service.close().catch(() => {})
+    await deviceB?.service.close().catch(() => {})
+    await pluginRemote.close().catch(() => {})
+    manager.clear()
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Verifies the full local `service: 'account'` -> `takeoverBot` closed loop through
+ * AccountService -> LiveConfigSync -> WorkspaceSync -> ConfigSyncManager -> DesktopLocalSyncAdapter:
+ *  - Synced remote backup takeover (restores persona + deferred Bot memory, claims ownership, pushes to vault, relocates former host)
+ *  - Synced backup takes precedence over stale fallback
+ *  - No synced backup + fallback with active sync key (instantiates locally, sanitizes image avatar, pushes claim)
+ *  - Cloud off / no sync key + fallback (direct local instantiation without requiring cloud)
+ *  - Missing backup without fallback fails cleanly with `not_found`
+ *  - Post-takeover network failure still succeeds locally (`synced: false`)
+ *  - Host apply failure surfaces `request_failed` without faking success
+ */
+export async function verifyBotTakeover(deps) {
+  const { AccountService, LiveConfigSync } = deps
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-account-takeover-'))
+  const profileA = path.join(root, 'device-a')
+  const profileB = path.join(root, 'device-b')
+  const profileOffline = path.join(root, 'device-offline')
+  await mkdir(profileA, { recursive: true })
+  await mkdir(profileB, { recursive: true })
+  await mkdir(profileOffline, { recursive: true })
+
+  const cipher = {
+    available: async () => true,
+    plainText: () => false,
+    encrypt: async (value) => globalThis.Buffer.from('sealed:' + value, 'utf8'),
+    decrypt: async (value) => {
+      const text = value.toString('utf8')
+      if (!text.startsWith('sealed:')) throw new Error('corrupt')
+      return { result: text.slice('sealed:'.length), shouldReEncrypt: false }
+    },
+  }
+
+  // In-memory encrypted cloud vault shared by Device A and Device B.
+  const vaultItems = new Map()
+  let vaultGen = 1
+  let vaultSeq = 0
+  let vaultPuts = 0
+  let failVaultWrites = false
+  const createVaultBackend = () => ({
+    id: 'kettu-cloud',
+    async status() {
+      return {
+        vaultGeneration: vaultGen,
+        usedBytes: 0,
+        quotaBytes: 1024 * 1024,
+        itemCount: [...vaultItems.values()].filter((e) => !e.deleted).length,
+      }
+    },
+    async list(params = {}) {
+      const since = params.since ?? 0
+      const items = [...vaultItems.values()]
+        .filter((e) => (!params.domain || e.domain === params.domain) && e.cursor > since)
+        .filter((e) => params.includeDeleted || !e.deleted)
+        .map((e) => ({
+          domain: e.domain,
+          itemId: e.itemId,
+          schemaVersion: e.schemaVersion,
+          revision: e.revision,
+          etag: e.etag,
+          updatedAt: e.updatedAt,
+          sizeBytes: e.ciphertext.byteLength,
+          deleted: e.deleted,
+        }))
+      return { vaultGeneration: vaultGen, nextCursor: vaultSeq, items }
+    },
+    async get(domain, itemId) {
+      const entry = vaultItems.get(`${domain}\0${itemId}`)
+      if (!entry) return null
+      if (entry.deleted) {
+        return {
+          deleted: true,
+          revision: entry.revision,
+          updatedAt: entry.updatedAt,
+          etag: entry.etag,
+        }
+      }
+      return {
+        domain: entry.domain,
+        itemId: entry.itemId,
+        schemaVersion: entry.schemaVersion,
+        revision: entry.revision,
+        etag: entry.etag,
+        updatedAt: entry.updatedAt,
+        sizeBytes: entry.ciphertext.byteLength,
+        deleted: false,
+        ciphertext: new Uint8Array(entry.ciphertext),
+      }
+    },
+    async put(params) {
+      if (failVaultWrites) throw new TypeError('network offline')
+      const key = `${params.domain}\0${params.itemId}`
+      const prev = vaultItems.get(key)
+      if (params.ifMatch && prev && prev.etag !== params.ifMatch) {
+        return { ok: false, reason: 'etag_mismatch', currentEtag: prev.etag }
+      }
+      if (params.ifNoneMatch === '*' && prev && !prev.deleted) {
+        return { ok: false, reason: 'etag_mismatch', currentEtag: prev.etag }
+      }
+      vaultSeq += 1
+      vaultPuts += 1
+      const etag = `etag-${vaultSeq}`
+      const revision = (prev?.revision ?? 0) + 1
+      const updatedAt = Date.now()
+      vaultItems.set(key, {
+        domain: params.domain,
+        itemId: params.itemId,
+        schemaVersion: params.schemaVersion,
+        ciphertext: new Uint8Array(params.ciphertext),
+        etag,
+        revision,
+        updatedAt,
+        deleted: false,
+        cursor: vaultSeq,
+      })
+      return { ok: true, etag, revision, updatedAt, vaultGeneration: vaultGen }
+    },
+    async delete(params) {
+      if (failVaultWrites) throw new TypeError('network offline')
+      const key = `${params.domain}\0${params.itemId}`
+      const prev = vaultItems.get(key)
+      vaultSeq += 1
+      const etag = `etag-${vaultSeq}`
+      const revision = (prev?.revision ?? 0) + 1
+      const updatedAt = Date.now()
+      if (prev) {
+        vaultItems.set(key, { ...prev, deleted: true, etag, revision, updatedAt, cursor: vaultSeq })
+      }
+      return { ok: true, etag, revision, updatedAt, vaultGeneration: vaultGen }
+    },
+    async reset() {
+      vaultItems.clear()
+      vaultGen += 1
+      return { vaultGeneration: vaultGen, usedBytes: 0 }
+    },
+  })
+
+  const createDevice = (profileDir, options) => {
+    const state = {
+      cloud: options.cloud ?? true,
+      accountId: options.accountId ?? 'acct-takeover-fixture',
+      bots: structuredClone(options.bots ?? []),
+      memories: structuredClone(options.memories ?? []),
+      appliedRequests: [],
+      copiedCodes: [],
+      emitted: [],
+      failNextBotApply: false,
+      settings: {
+        general: { language: 'en' },
+        appearance: { theme: 'light', thisComputerName: options.computerName },
+        remote: { ownRelays: [], relayOrder: [] },
+        marketplace: { disabledBuiltinSkills: [], skills: [], mcp: [] },
+        mcp: { kettu: { off: false, disabledGroups: [], disabledTools: [] } },
+      },
+    }
+    const ctx = {
+      profile: profileDir,
+      locale: () => 'en',
+      cloud: () => state.cloud,
+      emit(id, data) {
+        assert.equal(id, 0)
+        state.emitted.push(verifyPublic(data))
+      },
+      port: {
+        async request() {
+          return []
+        },
+      },
+    }
+    const runtime = {
+      profile: profileDir,
+      agentsReady: async () => {},
+      settings: {
+        snapshot: () => structuredClone(state.settings),
+        readTrustedSnapshot: async () => structuredClone(state.settings),
+        applyExternalPatch: async () => ({ applied: true }),
+      },
+      ...(options.withoutConfigSync
+        ? {}
+        : {
+            configSync: {
+              readSnapshot: async (scopes) => ({
+                unavailableScopes: [],
+                botPersonas: scopes?.has('optional.botPersonas') ? structuredClone(state.bots) : [],
+                memories: scopes?.has('memory') ? structuredClone(state.memories) : [],
+                deletedMemories: [],
+                plugins: [],
+                customSkills: [],
+                routines: [],
+                modelProviders: [],
+                projectMetas: [],
+                pluginWorkflowIds: [],
+              }),
+              applyChanges: async (request) => {
+                state.appliedRequests.push(structuredClone(request))
+                const botOutcomes = []
+                for (const item of request.botUpserts ?? []) {
+                  if (state.failNextBotApply) {
+                    state.failNextBotApply = false
+                    botOutcomes.push({ status: 'failed', reason: 'disk_full' })
+                    continue
+                  }
+                  const idx = state.bots.findIndex((b) => b.bot.id === item.id)
+                  const nextEntry = {
+                    bot: {
+                      id: item.id,
+                      name: item.name,
+                      handle: item.handle,
+                      description: item.description,
+                      avatar: structuredClone(item.avatar),
+                      agentId: item.agentId,
+                      model: item.model,
+                      effort: item.effort,
+                      limits: structuredClone(item.limits),
+                      grants: [],
+                      syncMode: item.syncMode,
+                      homeClaimedAt: item.homeClaimedAt,
+                      ...(item.relocatedTo
+                        ? { relocatedTo: structuredClone(item.relocatedTo) }
+                        : {}),
+                    },
+                    roleMarkdown: item.roleMarkdown,
+                  }
+                  if (idx >= 0) state.bots[idx] = nextEntry
+                  else state.bots.push(nextEntry)
+                  botOutcomes.push({ status: 'applied' })
+                }
+                const memoryOutcomes = []
+                for (const mem of request.memoryUpserts ?? []) {
+                  if (mem.layer === 'bot' && !state.bots.some((b) => b.bot.id === mem.botId)) {
+                    memoryOutcomes.push({ status: 'deferred', reason: 'bot_not_present' })
+                    continue
+                  }
+                  const idx = state.memories.findIndex(
+                    (m) => m.id === mem.id && m.layer === mem.layer && m.botId === mem.botId,
+                  )
+                  if (idx >= 0) state.memories[idx] = structuredClone(mem)
+                  else state.memories.push(structuredClone(mem))
+                  memoryOutcomes.push({ status: 'applied' })
+                }
+                return {
+                  warnings: [],
+                  outcomes: {
+                    ...(botOutcomes.length ? { botUpserts: botOutcomes } : {}),
+                    ...(memoryOutcomes.length ? { memoryUpserts: memoryOutcomes } : {}),
+                  },
+                }
+              },
+            },
+          }),
+    }
+
+    class TakeoverAccount extends AccountService {
+      async request() {
+        throw new Error('unexpected network request')
+      }
+      async copyRecoveryCode(code) {
+        state.copiedCodes.push(code)
+      }
+      async createSync(syncDeps) {
+        return new LiveConfigSync({
+          ...syncDeps,
+          cloud: () => state.cloud,
+          accountId: () => (state.cloud ? state.accountId : null),
+          deviceId: async () => options.deviceId,
+          backend: () => createVaultBackend(),
+          cipher,
+        })
+      }
+    }
+
+    const service = new TakeoverAccount(ctx, runtime)
+    return { service, state }
+  }
+
+  let devA
+  let devB
+  let devOffline
+  let devNoBridge
+  let seq = 2000
+
+  const botOpsId = 'bot-ops12345'
+  const botFallbackId = 'bot-fb123456'
+  const botOfflineId = 'bot-off12345'
+  const botFailApplyId = 'bot-err12345'
+  const botNetFailId = 'bot-net12345'
+
+  const makeRustFallback = (name, handle) => ({
+    name,
+    handle,
+    description: 'Cached offline summary',
+    avatar: { kind: 'image', file: 'local-only.png' },
+    agentId: 'codex',
+    model: 'gpt-5',
+    effort: 'high',
+    roleMarkdown: `# ${name}\nCached offline role.`,
+    limits: {
+      maxConcurrent: 2,
+      maxDaily: 40,
+      timeLimitMinutes: 30,
+      maxUnattendedRounds: 8,
+      inactivityLimitMinutes: null,
+    },
+  })
+
+  try {
+    devA = createDevice(profileA, {
+      deviceId: 'takeover-dev-a',
+      computerName: 'Studio Mac',
+      bots: [
+        {
+          bot: {
+            id: botOpsId,
+            name: 'Ops Coordinator',
+            handle: 'ops-coord',
+            description: 'Synced full description from Studio Mac',
+            avatar: { kind: 'preset', preset: 'owl', palette: 'indigo' },
+            agentId: 'claude-code',
+            model: 'claude-sonnet-4-5',
+            effort: 'medium',
+            limits: {
+              maxConcurrent: 2,
+              maxDaily: 50,
+              timeLimitMinutes: 30,
+              maxUnattendedRounds: 5,
+            },
+            grants: [],
+            syncMode: 'single_host',
+            homeClaimedAt: 1000,
+          },
+          roleMarkdown: '# Ops Coordinator\nAuthoritative synced role from Studio Mac.',
+        },
+      ],
+      memories: [
+        {
+          kind: 'memory',
+          layer: 'bot',
+          botId: botOpsId,
+          id: 'deploy-rule',
+          title: 'Deploy rule',
+          description: 'Always run smoke checks first',
+          body: 'Verify health endpoint before shifting traffic.',
+          source: { agentId: null, sessionId: null },
+          updatedAt: 1200,
+        },
+      ],
+    })
+    devB = createDevice(profileB, {
+      deviceId: 'takeover-dev-b',
+      computerName: 'Travel Laptop',
+    })
+    devOffline = createDevice(profileOffline, {
+      deviceId: 'takeover-dev-off',
+      computerName: 'Offline PC',
+      cloud: false,
+      accountId: null,
+    })
+    devNoBridge = createDevice(profileOffline, {
+      deviceId: 'takeover-dev-nobridge',
+      computerName: 'No Bridge PC',
+      withoutConfigSync: true,
+    })
+
+    // 1. Device A creates key, copies recovery code, enables botPersonas + memory sync, and uploads.
+    let statusA = verifyPublic(await devA.service.handle(3, ++seq, { action: 'syncStatus' }))
+    statusA = verifyPublic(
+      await devA.service.handle(3, ++seq, {
+        action: 'syncCreate',
+        confirmed: true,
+        revision: statusA.revision,
+      }),
+    )
+    statusA = verifyPublic(
+      await devA.service.handle(3, ++seq, {
+        action: 'syncCopy',
+        confirmed: true,
+        revision: statusA.revision,
+      }),
+    )
+    const recoveryCode = devA.state.copiedCodes[0]
+    assert.ok(recoveryCode)
+
+    const syncPrefs = {
+      enabled: true,
+      relayPush: false,
+      settings: false,
+      clientPrefs: false,
+      layout: false,
+      usage: false,
+      terminal: false,
+      collections: { botPersonas: true, memory: true },
+    }
+    statusA = verifyPublic(
+      await devA.service.handle(3, ++seq, {
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: statusA.revision,
+        preferences: syncPrefs,
+      }),
+    )
+    assert.equal(statusA.state, 'ready', JSON.stringify(statusA))
+    assert.equal(statusA.problem, undefined)
+    assert.equal(statusA.workspace?.changes, undefined)
+
+    // 2. Device B restores key and pulls remote backup + deferred Bot memory (0 local bots created).
+    let statusB = verifyPublic(await devB.service.handle(3, ++seq, { action: 'syncStatus' }))
+    statusB = verifyPublic(
+      await devB.service.handle(3, ++seq, {
+        action: 'syncRestore',
+        confirmed: true,
+        revision: statusB.revision,
+        recoveryCode,
+      }),
+    )
+    statusB = verifyPublic(
+      await devB.service.handle(3, ++seq, {
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: statusB.revision,
+        preferences: syncPrefs,
+      }),
+    )
+    assert.equal(statusB.state, 'ready', JSON.stringify(statusB))
+    assert.equal(statusB.problem, undefined)
+    assert.equal(statusB.workspace?.changes, undefined)
+    assert.equal(devB.state.bots.length, 0)
+    assert.equal(devB.state.memories.length, 0)
+
+    // 3. Device B takes over botOpsId passing a STALE fallback -> must prefer the synced backup + replay Bot memory + push claim.
+    const putsBeforeBackupTakeover = vaultPuts
+    const backupTakeover = verifyPublic(
+      await devB.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: botOpsId,
+        fallback: makeRustFallback('Stale Fallback Name', 'stale'),
+      }),
+    )
+    assert.equal(backupTakeover.action, 'takeoverBot')
+    assert.equal(backupTakeover.botId, botOpsId)
+    assert.equal(backupTakeover.source, 'backup')
+    assert.equal(backupTakeover.synced, true)
+    assert.equal(backupTakeover.sync?.state, 'ready')
+    assert.equal(backupTakeover.sync?.hasKey, true)
+    assert.ok(vaultPuts > putsBeforeBackupTakeover, 'takeover must push ownership claim to vault')
+    assert.equal(devB.state.bots.length, 1)
+    assert.equal(devB.state.bots[0].bot.name, 'Ops Coordinator')
+    assert.equal(
+      devB.state.bots[0].roleMarkdown,
+      '# Ops Coordinator\nAuthoritative synced role from Studio Mac.',
+    )
+    assert.equal(devB.state.memories.length, 1)
+    assert.equal(devB.state.memories[0].id, 'deploy-rule')
+
+    // Device A reconnects and syncs -> its former copy receives relocatedTo pointing at Travel Laptop.
+    statusA = verifyPublic(
+      await devA.service.handle(3, ++seq, {
+        action: 'syncNow',
+        confirmed: true,
+        revision: statusA.revision,
+        extras: ['collections', 'collectionsOnly'],
+      }),
+    )
+    if (statusA.problem === 'review') {
+      statusA = verifyPublic(
+        await devA.service.handle(3, ++seq, {
+          action: 'syncReview',
+          confirmed: true,
+          revision: statusA.revision,
+          choice: 'apply',
+          index: 0,
+        }),
+      )
+    }
+    assert.equal(statusA.state, 'ready', JSON.stringify(statusA))
+    assert.equal(devA.state.bots[0].bot.relocatedTo?.hostName, 'Travel Laptop')
+
+    // 4. Has sync key, NO synced backup, WITH fallback -> instantiates locally with sanitized avatar & pushes claim.
+    const putsBeforeFallbackTakeover = vaultPuts
+    const fallbackTakeover = verifyPublic(
+      await devB.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: botFallbackId,
+        fallback: makeRustFallback('Fallback Bot', 'fallback-bot'),
+      }),
+    )
+    assert.equal(fallbackTakeover.action, 'takeoverBot')
+    assert.equal(fallbackTakeover.botId, botFallbackId)
+    assert.equal(fallbackTakeover.source, 'fallback')
+    assert.equal(fallbackTakeover.synced, true)
+    assert.ok(vaultPuts > putsBeforeFallbackTakeover)
+    const createdFallback = devB.state.bots.find((b) => b.bot.id === botFallbackId)
+    assert.ok(createdFallback)
+    assert.equal(createdFallback.bot.name, 'Fallback Bot')
+    assert.deepEqual(createdFallback.bot.avatar, {
+      kind: 'preset',
+      preset: 'fox',
+      palette: 'fox',
+    })
+
+    // 5. Has sync key, NO synced backup, NO fallback -> observable `not_found` error.
+    await assert.rejects(
+      devB.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: 'bot-missing99',
+      }),
+      { name: 'PreviewError', code: 'not_found' },
+    )
+
+    // 6. Post-takeover network failure still succeeds locally (`synced: false`) and records pendingUpload.
+    failVaultWrites = true
+    const offlineNetTakeover = verifyPublic(
+      await devB.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: botNetFailId,
+        fallback: makeRustFallback('Net Fail Bot', 'net-fail'),
+      }),
+    )
+    failVaultWrites = false
+    assert.equal(offlineNetTakeover.action, 'takeoverBot')
+    assert.equal(offlineNetTakeover.botId, botNetFailId)
+    assert.equal(offlineNetTakeover.source, 'fallback')
+    assert.equal(offlineNetTakeover.synced, false)
+    assert.ok(devB.state.bots.some((b) => b.bot.id === botNetFailId))
+
+    // 7. Cloud OFF / no sync key + WITH fallback -> direct local takeover without cloud (`synced: false`).
+    const directFallback = verifyPublic(
+      await devOffline.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: botOfflineId,
+        fallback: makeRustFallback('Offline Fallback Bot', 'offline-bot'),
+      }),
+    )
+    assert.deepEqual(directFallback, {
+      action: 'takeoverBot',
+      botId: botOfflineId,
+      source: 'fallback',
+      synced: false,
+    })
+    assert.equal(devOffline.state.bots.length, 1)
+    assert.equal(devOffline.state.bots[0].bot.id, botOfflineId)
+    assert.equal(devOffline.state.bots[0].bot.name, 'Offline Fallback Bot')
+    const directReq = devOffline.state.appliedRequests.at(-1)
+    assert.equal(directReq.botUpserts[0].forceInstantiate, true)
+    assert.equal(directReq.botUpserts[0].homeHostName, 'Offline PC')
+
+    // 8. Cloud OFF / no sync key + NO fallback -> observable `not_found`.
+    await assert.rejects(
+      devOffline.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: 'bot-nobackup1',
+      }),
+      { name: 'PreviewError', code: 'not_found' },
+    )
+
+    // 9. Host apply failure must fail visibly (`request_failed`) rather than faking success.
+    devOffline.state.failNextBotApply = true
+    await assert.rejects(
+      devOffline.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: botFailApplyId,
+        fallback: makeRustFallback('Failing Apply Bot', 'failing-apply'),
+      }),
+      { name: 'PreviewError', code: 'request_failed' },
+    )
+    assert.ok(!devOffline.state.bots.some((b) => b.bot.id === botFailApplyId))
+
+    // 10. Authorization & validation checks.
+    await assert.rejects(
+      devNoBridge.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: botOfflineId,
+        fallback: makeRustFallback('Blocked Bot', 'blocked-bot'),
+      }),
+      { name: 'PreviewError', code: 'operation_restricted' },
+    )
+    await assert.rejects(
+      devOffline.service.handle(3, ++seq, {
+        action: 'takeoverBot',
+        botId: 'host-remote::bot-off12345',
+        fallback: makeRustFallback('Scoped Id Bot', 'scoped-id'),
+      }),
+      { name: 'PreviewError', code: 'invalid_request' },
+    )
+  } finally {
+    failVaultWrites = false
+    await devA?.service.close().catch(() => {})
+    await devB?.service.close().catch(() => {})
+    await devOffline?.service.close().catch(() => {})
+    await devNoBridge?.service.close().catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+export async function verifyAccountParityAndTokenIsolation(deps) {
+  const { AccountService, LiveConfigSync } = deps
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-account-parity-'))
+  let service = null
+  try {
+    const profile = path.join(root, 'profile')
+    await mkdir(path.join(profile, 'remote'), { recursive: true })
+    const proxyTokenCanary = 'proxy-secret-token-canary-9988'
+    await writeFile(
+      path.join(profile, 'remote', 'account.json'),
+      JSON.stringify({
+        version: 1,
+        profile: {
+          id: 'acct-parity',
+          email: 'parity@example.test',
+          name: 'Parity',
+          avatarUrl: null,
+        },
+        subscription: 'active',
+        token: proxyTokenCanary + '-refresh',
+        encrypted: false,
+        plainText: true,
+      }),
+      'utf8',
+    )
+
+    let hideAccount = true
+    let mode = 'ok'
+    const privacyListeners = new Set()
+    const appliedTakeoverRequests = []
+    const emitted = []
+    const runtime = {
+      profile,
+      hostId: async () => 'host-local-99',
+      agentsReady: async () => {},
+      settings: {
+        snapshot: () => ({
+          general: { language: 'en' },
+          appearance: { theme: 'light', thisComputerName: 'Parity Mac' },
+          privacy: { hideAccount },
+          remote: { ownRelays: [], relayOrder: [] },
+          marketplace: { disabledBuiltinSkills: [], skills: [], mcp: [] },
+          mcp: { kettu: { off: false, disabledGroups: [], disabledTools: [] } },
+        }),
+        readTrustedSnapshot: async () => ({
+          general: { language: 'en' },
+          appearance: { theme: 'light', thisComputerName: 'Parity Mac' },
+          privacy: { hideAccount },
+          remote: { ownRelays: [], relayOrder: [] },
+          marketplace: { disabledBuiltinSkills: [], skills: [], mcp: [] },
+          mcp: { kettu: { off: false, disabledGroups: [], disabledTools: [] } },
+        }),
+        onPrivacyChange(listener) {
+          privacyListeners.add(listener)
+          return () => privacyListeners.delete(listener)
+        },
+        applyExternalPatch: async () => ({}),
+      },
+      configSync: {
+        readSnapshot: async () => ({
+          unavailableScopes: [],
+          botPersonas: [],
+          memories: [],
+          deletedMemories: [],
+          plugins: [],
+          customSkills: [],
+          routines: [],
+          modelProviders: [],
+          projectMetas: [],
+          pluginWorkflowIds: [],
+        }),
+        applyChanges: async (req) => {
+          appliedTakeoverRequests.push(req)
+          return {
+            warnings: [],
+            outcomes: {
+              botUpserts: (req.botUpserts ?? []).map(() => ({ status: 'applied' })),
+            },
+          }
+        },
+        readThemeAvailability: async () => ({ installed: [] }),
+      },
+    }
+    const ctx = {
+      profile,
+      port: { request: async () => ({ agents: [] }) },
+      locale: () => 'en',
+      cloud: () => true,
+      emit: (_id, data) => emitted.push(data),
+    }
+
+    class ProxySecurityFixture extends AccountService {
+      async openBrowser() {
+        throw new Error('openBrowser must not be called in isolated test')
+      }
+      async request(url) {
+        const pathname = new URL(url).pathname
+        if (pathname === '/api/oauth/token') {
+          if (mode === 'redirect') {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://evil.example/steal?token=' + proxyTokenCanary },
+            })
+          }
+          return new Response(
+            JSON.stringify({
+              access_token: proxyTokenCanary + '-access',
+              refresh_token: proxyTokenCanary + '-refresh-2',
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (pathname === '/api/v1/relay/token') {
+          if (mode === 'relay-redirect') {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://evil.example/relay?token=' + proxyTokenCanary },
+            })
+          }
+          if (mode === 'malformed-token') {
+            return new Response(
+              JSON.stringify({
+                token: `${proxyTokenCanary}\nInjected-Header: 1`,
+                expiresAt: Date.now() + 60_000,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          if (mode === 'oversized-token') {
+            return new Response(
+              JSON.stringify({
+                token: 'x'.repeat(5000),
+                expiresAt: Date.now() + 60_000,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          return new Response(
+            JSON.stringify({
+              token: proxyTokenCanary + '-relay',
+              expiresAt: Date.now() + 60_000,
+              relayGroups: ['official'],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({ error: `leak ${proxyTokenCanary}` }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      async createSync(syncDeps) {
+        return new LiveConfigSync({
+          ...syncDeps,
+          cipher: {
+            plainText: () => false,
+            available: async () => false,
+            encrypt: async () => {
+              throw new Error('unavailable')
+            },
+            decrypt: async () => {
+              throw new Error('unavailable')
+            },
+          },
+        })
+      }
+    }
+
+    service = new ProxySecurityFixture(ctx, runtime)
+
+    // 1. privacy.hideAccount is projected onto account snapshot and pushed in real time.
+    const hiddenSnap = await service.handle(1, 1, { action: 'status' })
+    assert.equal(hiddenSnap.hideAccount, true)
+    assert.ok(!JSON.stringify(hiddenSnap).includes(proxyTokenCanary))
+    const emittedBeforePrivacy = emitted.length
+    hideAccount = false
+    for (const fn of privacyListeners) fn(false)
+    assert.equal(emitted.length, emittedBeforePrivacy + 1)
+    assert.equal(emitted.at(-1).hideAccount, false)
+    assert.ok(!JSON.stringify(emitted.at(-1)).includes(proxyTokenCanary))
+    const visibleSnap = await service.handle(1, 2, { action: 'status' })
+    assert.equal(visibleSnap.hideAccount, false)
+    assert.ok(!JSON.stringify(visibleSnap).includes(proxyTokenCanary))
+
+    // 2. Wire actions can never retrieve relay/access tokens directly.
+    for (const badAction of ['relayGrant', 'relayToken', 'botAccountToken', 'withAccessToken']) {
+      await assert.rejects(service.handle(1, 3, { action: badAction }), {
+        name: 'PreviewError',
+        code: 'invalid_request',
+      })
+    }
+
+    // 3. Remote proxy 3xx redirects on both token refresh and relay token endpoints are
+    //    rejected immediately without signing out or leaking Location/token headers.
+    mode = 'redirect'
+    await assert.rejects(
+      () => service.relayGrant(),
+      (err) => {
+        assert.equal(err.code, 'request_failed')
+        assert.ok(!String(err.message).includes(proxyTokenCanary))
+        return true
+      },
+    )
+    mode = 'relay-redirect'
+    await assert.rejects(
+      () => service.relayGrant(),
+      (err) => {
+        assert.equal(err.code, 'request_failed')
+        assert.ok(!String(err.message).includes(proxyTokenCanary))
+        return true
+      },
+    )
+
+    // 4. Malformed (whitespace/CRLF) and oversized proxy relay tokens are rejected without leaking.
+    mode = 'malformed-token'
+    await assert.rejects(
+      () => service.relayGrant(),
+      (err) => {
+        assert.equal(err.code, 'request_failed')
+        assert.ok(!String(err.message).includes(proxyTokenCanary))
+        return true
+      },
+    )
+    mode = 'oversized-token'
+    await assert.rejects(() => service.relayGrant(), {
+      name: 'PreviewError',
+      code: 'request_failed',
+    })
+
+    // 5. Valid relayGrant stays host-internal and never enters emitted wire snapshots.
+    mode = 'ok'
+    const grant = await service.relayGrant()
+    assert.equal(grant.token, proxyTokenCanary + '-relay')
+    assert.ok(!JSON.stringify(emitted).includes(proxyTokenCanary))
+
+    // 6. AccountRuntime.hostId + hostName flow through to LiveConfigSync.takeoverBot.
+    const takeoverRes = await service.handle(1, 10, {
+      action: 'takeoverBot',
+      botId: 'bot-hostid1',
+      fallback: {
+        name: 'HostId Bot',
+        handle: 'hostid-bot',
+        description: 'Verify hostId wiring',
+        avatar: { kind: 'preset', preset: 'fox' },
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        roleMarkdown: '# HostId',
+      },
+    })
+    assert.equal(takeoverRes.action, 'takeoverBot')
+    assert.equal(takeoverRes.botId, 'bot-hostid1')
+    assert.equal(appliedTakeoverRequests.length, 1)
+    assert.equal(appliedTakeoverRequests[0].botUpserts[0].homeHostId, 'host-local-99')
+    assert.equal(appliedTakeoverRequests[0].botUpserts[0].homeHostName, 'Parity Mac')
+    assert.ok(!JSON.stringify(takeoverRes).includes(proxyTokenCanary))
+  } finally {
+    await service?.close().catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+async function verifyBetaAccess({ AccountService }) {
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-account-beta-test-'))
+  const profile = path.join(root, 'Kettu GPUI Dev')
+  const remote = path.join(profile, 'remote')
+  let cloud = true
+  let tokenCounter = 0
+  let force401Once = true
+  const betaRequests = []
+  let betaResponseMode = 'ok'
+  let service
+  try {
+    await mkdir(remote, { recursive: true })
+    await writeFile(
+      path.join(remote, 'account.json'),
+      JSON.stringify({
+        version: 1,
+        profile: {
+          id: 'acct-beta-1',
+          email: 'beta@example.test',
+          name: 'Beta Tester',
+          avatarUrl: null,
+        },
+        subscription: 'active',
+        token: 'beta-refresh-initial',
+        encrypted: false,
+        plainText: true,
+      }),
+      'utf8',
+    )
+    const ctx = {
+      profile,
+      locale: () => 'en',
+      cloud: () => cloud,
+      emit: () => {},
+      port: { request: async () => ({ agents: [] }) },
+    }
+    class BetaAccessFixture extends AccountService {
+      async openBrowser() {
+        throw new Error('openBrowser must not be called in isolated test')
+      }
+      async request(url, init = {}) {
+        const parsed = new URL(url)
+        if (parsed.pathname === '/api/oauth/token') {
+          tokenCounter += 1
+          return new Response(
+            JSON.stringify({
+              access_token: `beta-access-${tokenCounter}`,
+              refresh_token: `beta-refresh-${tokenCounter}`,
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (parsed.pathname === '/api/v1/beta/status') {
+          betaRequests.push({
+            method: init.method,
+            url: String(url),
+            auth: init.headers?.authorization,
+          })
+          if (force401Once) {
+            force401Once = false
+            return new Response(JSON.stringify({ error: 'invalid_token', message: 'Expired' }), {
+              status: 401,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          if (betaResponseMode === '404') {
+            return new Response(JSON.stringify({ error: 'not_found', message: 'Not tracked' }), {
+              status: 404,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          return new Response(
+            JSON.stringify({
+              version: '0.1.5-beta.1',
+              isActiveBeta: true,
+              gateStatus: 'testing',
+              minActiveMinutes: 10,
+              summary: {
+                approves: 2,
+                blocks: 0,
+                totalVoters: 2,
+                approvalRate: 1,
+                minVoters: 5,
+                minApprovalRate: 0.8,
+                gateMet: false,
+              },
+              rewards: {
+                approveAccuratePoints: 2,
+                blockAccuratePoints: 3,
+                wrongConsolationPoints: 1,
+                settleObserveHours: 24,
+              },
+              myVote: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (parsed.pathname === '/api/v1/beta/vote') {
+          betaRequests.push({
+            method: init.method,
+            url: String(url),
+            auth: init.headers?.authorization,
+            body: JSON.parse(String(init.body ?? '{}')),
+          })
+          return new Response(
+            JSON.stringify({
+              version: '0.1.5-beta.1',
+              isActiveBeta: true,
+              gateStatus: 'testing',
+              minActiveMinutes: 10,
+              summary: {
+                approves: 3,
+                blocks: 0,
+                totalVoters: 3,
+                approvalRate: 1,
+                minVoters: 5,
+                minApprovalRate: 0.8,
+                gateMet: false,
+              },
+              rewards: {
+                approveAccuratePoints: 2,
+                blockAccuratePoints: 3,
+                wrongConsolationPoints: 1,
+                settleObserveHours: 24,
+              },
+              myVote: {
+                verdict: 'approve',
+                reason: null,
+                reportId: null,
+                activeMinutes: 12,
+                updatedAt: '2026-04-04T00:00:00Z',
+                settlementStatus: 'pending',
+                settledPoints: null,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        throw new Error(`Unexpected beta test URL: ${url}`)
+      }
+    }
+    service = new BetaAccessFixture(
+      ctx,
+      {
+        profile,
+        settings: {
+          snapshot: () => ({
+            cloud: { enabled: cloud },
+            proxy: { mode: 'environment' },
+            remote: { name: 'Test', relayPreference: 'auto' },
+          }),
+          onCloudDisable: () => () => {},
+          onCloudChange: () => () => {},
+        },
+        agentsReady: async () => {},
+      },
+      undefined,
+    )
+    const access = service.betaAccess()
+    assert.equal(await access.ensureSignedIn(), true)
+    assert.equal(access.isSignedIn(), true)
+
+    // 401 triggers single access-token refresh and succeeds.
+    const status = await access.fetchStatus('0.1.5-beta.1')
+    assert.equal(status.gateStatus, 'testing')
+    assert.equal(tokenCounter, 2)
+    assert.equal(betaRequests.length, 2)
+    assert.equal(betaRequests[0].method, 'GET')
+    assert.equal(betaRequests[1].auth, 'Bearer beta-access-2')
+
+    // 404 propagates AccountServiceError with status 404 so DesktopUpdates stays silent.
+    betaResponseMode = '404'
+    await assert.rejects(
+      () => access.fetchStatus('0.1.5-beta.1'),
+      (err) => err?.status === 404,
+    )
+
+    // POST /api/v1/beta/vote forwards sanitized payload with Bearer token.
+    betaResponseMode = 'ok'
+    const voted = await access.submitVote({
+      version: '0.1.5-beta.1',
+      verdict: 'approve',
+      os: 'win32',
+      arch: 'x64',
+      activeMinutes: 12,
+      reason: null,
+      reportId: null,
+    })
+    assert.equal(voted.myVote?.verdict, 'approve')
+    assert.equal(betaRequests.at(-1).method, 'POST')
+    assert.equal(betaRequests.at(-1).body.activeMinutes, 12)
+
+    // Disabling Cloud (Local mode) immediately refuses further beta calls without network I/O.
+    cloud = false
+    const beforeLocal = betaRequests.length
+    assert.equal(access.isSignedIn(), false)
+    assert.equal(await access.ensureSignedIn(), false)
+    await assert.rejects(() => access.fetchStatus('0.1.5-beta.1'))
+    assert.equal(betaRequests.length, beforeLocal)
+  } finally {
+    await service?.close().catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('./host-import.mjs')
-  const runnerOpts = {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
+  const { pathToFileURL } = await import('node:url')
+  const barrelDir = await mkdtemp(path.join(tmpdir(), 'kettu-account-barrel-'))
+  const barrelPath = path.join(barrelDir, 'entry.mjs')
+  const toUrl = (rel) => JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, rel)).href)
+  try {
+    await writeFile(
+      barrelPath,
+      [
+        `export { AccountService } from ${toUrl('live-account.ts')}`,
+        `export { LiveConfigSync } from ${toUrl('live-config-sync.ts')}`,
+        `export { LivePluginRemote } from ${toUrl('live-plugin-remote.ts')}`,
+        `export { PluginSyncBackendDispatcher } from ${toUrl('../../../src/agent-host/plugin-runtime/sync-backend.ts')}`,
+        `export { PluginManager } from ${toUrl('../../../src/plugin-host/plugins.ts')}`,
+        `export { loadEngine } from ${toUrl('../../../src/plugin-host/engine.ts')}`,
+        `export { HOST_FUNCTIONS } from ${toUrl('../../../src/plugin-host/host-functions.ts')}`,
+        `export { pluginSyncBackendId, syncBackendTrigger } from ${toUrl('../../../src/shared/plugin-sync.ts')}`,
+      ].join('\n'),
+      'utf8',
+    )
+    const { module: deps } = await runnerImport(barrelPath, {
+      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+      logLevel: 'silent',
+    })
+    await verifyLiveAccount(deps.AccountService, deps.LiveConfigSync)
+    await verifyRealPluginSync(deps)
+    await verifyBotTakeover(deps)
+    await verifyAccountParityAndTokenIsolation(deps)
+    await verifyBetaAccess(deps)
+  } finally {
+    await rm(barrelDir, { recursive: true, force: true })
   }
-  const [{ module }, { module: syncModule }] = await Promise.all([
-    runnerImport(path.join(import.meta.dirname, 'live-account.ts'), runnerOpts),
-    runnerImport(path.join(import.meta.dirname, 'live-config-sync.ts'), runnerOpts),
-  ])
-  await verifyLiveAccount(module.AccountService, syncModule.LiveConfigSync)
   console.log('Live account checks passed.')
 }

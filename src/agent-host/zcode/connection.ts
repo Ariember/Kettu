@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import type { Platform } from '@shared/platform'
 import type { ConfigOption } from '@shared/thread'
 import {
@@ -93,6 +94,8 @@ interface SessionState {
   mode: ZCodeMode
   activeTurn: AbortController | null
   activeMapper: ZCodeTurnMapper | null
+  /** The `collect()` runs in flight, each removed as it ends. */
+  readonly collects: Set<AbortController>
   hidden: boolean
   /** True once `deleteSession` or `removeHidden` ran so an in-flight turn never re-persists it. */
   deleted: boolean
@@ -342,7 +345,7 @@ export class ZCodeConnection implements AgentConnection {
     if (this._isClosed) return
     this._isClosed = true
     for (const session of this.sessions.values()) {
-      session.activeTurn?.abort()
+      this.abortRuns(session)
       session.activeTurn = null
       session.activeMapper = null
       void this.teardownSessionResources(session)
@@ -350,6 +353,12 @@ export class ZCodeConnection implements AgentConnection {
     this.sessions.clear()
     this.targets.clear()
     this.resolveClosed()
+  }
+
+  /** Stops every process that runs for the session: its turn's and its `collect()` runs'. */
+  private abortRuns(session: SessionState): void {
+    session.activeTurn?.abort()
+    for (const collect of session.collects) collect.abort()
   }
 
   private get supportsMcp(): boolean {
@@ -696,6 +705,7 @@ export class ZCodeConnection implements AgentConnection {
       mode,
       activeTurn: null,
       activeMapper: null,
+      collects: new Set(),
       hidden: options?.hidden !== undefined,
       deleted: false,
       provider: null,
@@ -745,13 +755,17 @@ export class ZCodeConnection implements AgentConnection {
     this.assertOpen()
     existing = this.sessions.get(sessionId)
     const mode: ZCodeMode = existing?.mode ?? resolveInitialMode(options)
+    const importedRemoteId = options?.importedRemoteSessionId?.trim() || null
+    const resolvedRemoteId =
+      persistedRemoteId ?? importedRemoteId ?? (sessionId.startsWith('zcode-') ? null : sessionId)
     const session: SessionState = existing ?? {
       id: sessionId,
-      remoteSessionId: persistedRemoteId ?? (sessionId.startsWith('zcode-') ? null : sessionId),
+      remoteSessionId: resolvedRemoteId,
       cwd,
       mode,
       activeTurn: null,
       activeMapper: null,
+      collects: new Set(),
       hidden: options?.hidden !== undefined,
       deleted: false,
       provider: null,
@@ -807,7 +821,7 @@ export class ZCodeConnection implements AgentConnection {
   async closeSession(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId)
     if (session) {
-      session.activeTurn?.abort()
+      this.abortRuns(session)
       session.activeTurn = null
       session.activeMapper = null
       this.sessions.delete(sessionId)
@@ -988,33 +1002,109 @@ export class ZCodeConnection implements AgentConnection {
       }
 
       const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const stdoutDecoder = new StringDecoder('utf8')
+        const stderrDecoder = new StringDecoder('utf8')
+        // Separate child teardown from user cancellation so stream-processing errors reject
+        // instead of being misclassified as `{ stopReason: 'cancelled' }`.
+        const childAbort = new AbortController()
+        const childSignal = AbortSignal.any([abort.signal, childAbort.signal])
+        let settled = false
+        let childClosed = false
+
         const child = this.context.spawn({
           command,
           args,
           cwd: session.cwd,
           env,
-          signal: abort.signal,
+          signal: childSignal,
         })
-        child.stdin?.end()
-        child.stdout?.on('data', (chunk: Buffer | string) => {
-          stdoutBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+
+        const terminateChild = (): void => {
+          childAbort.abort()
+          if (
+            !childClosed &&
+            typeof child.kill === 'function' &&
+            child.pid === undefined &&
+            child.exitCode == null &&
+            child.signalCode == null &&
+            !child.killed
+          ) {
+            try {
+              child.kill()
+            } catch {
+              // Process already exited or failed to start.
+            }
+          }
+        }
+
+        const resolveOnce = (code: number | null): void => {
+          if (settled) return
+          settled = true
+          resolve(code)
+        }
+
+        const failOnce = (error: unknown, terminate = false): void => {
+          if (settled) return
+          settled = true
+          if (terminate && !childClosed) terminateChild()
+          reject(error)
+        }
+
+        const safeProcessLine = (line: string): boolean => {
+          try {
+            processLine(line)
+            return true
+          } catch (error) {
+            failOnce(error, true)
+            return false
+          }
+        }
+
+        const drainStdoutLines = (): boolean => {
           let nl = stdoutBuffer.indexOf('\n')
           while (nl >= 0) {
             const line = stdoutBuffer.slice(0, nl)
             stdoutBuffer = stdoutBuffer.slice(nl + 1)
-            processLine(line)
+            if (!safeProcessLine(line)) return false
             nl = stdoutBuffer.indexOf('\n')
           }
+          return true
+        }
+
+        child.stdin?.end()
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          if (settled) return
+          stdoutBuffer += typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk)
+          drainStdoutLines()
+        })
+        child.stdout?.once('end', () => {
+          if (settled) return
+          stdoutBuffer += stdoutDecoder.end()
+          drainStdoutLines()
         })
         child.stderr?.on('data', (chunk: Buffer | string) => {
-          stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+          if (settled) return
+          stderr += typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk)
+        })
+        child.stderr?.once('end', () => {
+          if (settled) return
+          stderr += stderrDecoder.end()
         })
         child.once('error', (error) => {
-          reject(new AgentRequestError('agent_error', formatZCodeError(error.message)))
+          failOnce(new AgentRequestError('agent_error', formatZCodeError(error.message)))
         })
         child.once('close', (code) => {
-          if (stdoutBuffer.trim().length > 0) processLine(stdoutBuffer)
-          resolve(code)
+          childClosed = true
+          if (settled) return
+          stdoutBuffer += stdoutDecoder.end()
+          stderr += stderrDecoder.end()
+          if (!drainStdoutLines()) return
+          if (stdoutBuffer.trim().length > 0) {
+            const trailing = stdoutBuffer
+            stdoutBuffer = ''
+            if (!safeProcessLine(trailing)) return
+          }
+          resolveOnce(code)
         })
       })
 
@@ -1082,10 +1172,15 @@ export class ZCodeConnection implements AgentConnection {
     if (!session) return []
     const blocks: readonly PromptBlock[] =
       typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt
-    const materialized = await materializePrompt(blocks)
+    const abort = new AbortController()
+    session.collects.add(abort)
+    let materialized: Awaited<ReturnType<typeof materializePrompt>> | null = null
     try {
+      materialized = await materializePrompt(blocks)
       if (!materialized.text) return []
       const { command, baseArgs } = await this.resolveProgram()
+      this.assertOpen()
+      if (abort.signal.aborted) return []
       const env = this.launchEnv(session)
       const args = [
         ...baseArgs,
@@ -1105,21 +1200,82 @@ export class ZCodeConnection implements AgentConnection {
       let stdout = ''
       let stderr = ''
       await new Promise<void>((resolve, reject) => {
-        const child = this.context.spawn({ command, args, cwd: session.cwd, env })
+        const stdoutDecoder = new StringDecoder('utf8')
+        const stderrDecoder = new StringDecoder('utf8')
+        const childAbort = new AbortController()
+        let settled = false
+        let childClosed = false
+
+        const child = this.context.spawn({
+          command,
+          args,
+          cwd: session.cwd,
+          env,
+          signal: AbortSignal.any([abort.signal, childAbort.signal]),
+        })
+
+        const resolveOnce = (): void => {
+          if (settled) return
+          settled = true
+          resolve()
+        }
+
+        const failOnce = (error: unknown, terminate = false): void => {
+          if (settled) return
+          settled = true
+          if (terminate && !childClosed) {
+            childAbort.abort()
+            if (
+              !childClosed &&
+              typeof child.kill === 'function' &&
+              child.pid === undefined &&
+              child.exitCode == null &&
+              child.signalCode == null &&
+              !child.killed
+            ) {
+              try {
+                child.kill()
+              } catch {
+                // Process already exited or failed to start.
+              }
+            }
+          }
+          reject(error)
+        }
+
         child.stdin?.end()
         child.stdout?.on('data', (chunk: Buffer | string) => {
-          stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-          options?.onActivity?.()
+          if (settled) return
+          stdout += typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk)
+          try {
+            options?.onActivity?.()
+          } catch (error) {
+            failOnce(error, true)
+          }
+        })
+        child.stdout?.once('end', () => {
+          if (settled) return
+          stdout += stdoutDecoder.end()
         })
         child.stderr?.on('data', (chunk: Buffer | string) => {
-          stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+          if (settled) return
+          stderr += typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk)
+        })
+        child.stderr?.once('end', () => {
+          if (settled) return
+          stderr += stderrDecoder.end()
         })
         child.once('error', (error) => {
-          reject(new AgentRequestError('agent_error', formatZCodeError(error.message)))
+          failOnce(new AgentRequestError('agent_error', formatZCodeError(error.message)))
         })
         child.once('close', (code) => {
-          if (code === 0) {
-            resolve()
+          childClosed = true
+          if (settled) return
+          stdout += stdoutDecoder.end()
+          stderr += stderrDecoder.end()
+          // What a stopped child printed last says nothing of the sign-in or the model API.
+          if (code === 0 || abort.signal.aborted) {
+            resolveOnce()
             return
           }
           const detail = redactSessionSecrets(
@@ -1127,17 +1283,20 @@ export class ZCodeConnection implements AgentConnection {
             session,
           )
           if (session.provider) {
-            reject(providerFailure(detail, session.provider))
+            failOnce(providerFailure(detail, session.provider))
             return
           }
           if (isZCodeAuthError(detail)) {
             this.context.hooks.authState?.('unauthenticated')
-            reject(new AgentRequestError('auth_required', formatZCodeError(detail)))
+            failOnce(new AgentRequestError('auth_required', formatZCodeError(detail)))
             return
           }
-          reject(new AgentRequestError('agent_error', formatZCodeError(detail)))
+          failOnce(new AgentRequestError('agent_error', formatZCodeError(detail)))
         })
       })
+      // The session may be gone, or open again as another one, whose mapping this must not write.
+      this.assertOpen()
+      if (abort.signal.aborted || this.sessions.get(sessionId) !== session) return []
       let parsed: { response?: unknown; sessionId?: unknown }
       try {
         parsed = JSON.parse(stdout.trim()) as { response?: unknown; sessionId?: unknown }
@@ -1156,8 +1315,12 @@ export class ZCodeConnection implements AgentConnection {
       return typeof parsed.response === 'string' && parsed.response.trim()
         ? [parsed.response.trim()]
         : []
+    } catch (error) {
+      if (abort.signal.aborted && !this._isClosed) return []
+      throw error
     } finally {
-      await materialized.cleanup()
+      session.collects.delete(abort)
+      await materialized?.cleanup()
     }
   }
 
@@ -1166,7 +1329,8 @@ export class ZCodeConnection implements AgentConnection {
   }
 
   async cancel(sessionId: string): Promise<void> {
-    this.sessions.get(sessionId)?.activeTurn?.abort()
+    const session = this.sessions.get(sessionId)
+    if (session) this.abortRuns(session)
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {

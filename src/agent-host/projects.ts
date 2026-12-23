@@ -37,6 +37,7 @@ import {
 import { validateProjectScripts, type ProjectScript } from '@shared/project-scripts'
 import { DEFAULT_WORKTREE_SETTINGS, type ProjectWorktreeSettings } from '@shared/git'
 import type { Platform } from '@shared/platform'
+import type { LinkFolderAdd } from '@shared/files'
 import { invalidParams, notFound } from './errors'
 import type { Exec } from './git/exec'
 import { t } from './i18n'
@@ -71,6 +72,8 @@ export interface ProjectsDeps {
   /** Runs git, to leave out the found repositories a project's own repository ignores. */
   exec?: Exec
   rescanDebounceMs?: number
+  /** Optional guard run before registering a new project or adding a new project folder. */
+  checkFolder?: (canonical: string) => void
 }
 
 export interface ProjectUpdate {
@@ -80,6 +83,8 @@ export interface ProjectUpdate {
   ignoreRepositories?: string[]
   scripts?: ProjectScript[]
   groupId?: string | null
+  /** Checks the canonical path of each folder `folders` adds, and throws to refuse it. */
+  checkNewFolder?: (canonical: string) => Promise<void>
 }
 
 /** Most recent real activity timestamp (ms) per normalized project key and for scratch sessions. */
@@ -343,6 +348,9 @@ export class Projects {
         : Array.isArray(record.worktree?.repositories)
           ? { worktreeRepositories: [...record.worktree.repositories] }
           : {}),
+      ...(record.worktree?.botsOnCurrentBranch === true
+        ? { botsOnCurrentBranch: true as const }
+        : {}),
       ...this.repositoryField(record),
     }
   }
@@ -451,6 +459,11 @@ export class Projects {
   list(snapshot?: ProjectActivitySnapshot): Project[] {
     const effectiveSnapshot = snapshot ?? this.activityLookup?.()
     return this.ordered().map((record) => this.toProject(record, effectiveSnapshot))
+  }
+
+  /** Every project's folder and name, archived ones included, without working out anything else. */
+  named(): { path: string; name: string }[] {
+    return this.records.map(({ path, name }) => ({ path, name }))
   }
 
   /** The list with each project's repositories, scanning the projects not scanned yet. */
@@ -998,6 +1011,7 @@ export class Projects {
       this.changed()
       return this.toProject(existing)
     }
+    this.deps.checkFolder?.(canonical)
     const now = this.now()
     const places = this.records.flatMap((record) => record.order ?? [])
     const fallback = folderName(canonical, this.deps.platform)
@@ -1038,6 +1052,25 @@ export class Projects {
     const record = this.find(api.resolve(value))
     if (!record) throw notFound(t('project.noProject', { path: value }))
     return record
+  }
+
+  /** Whether the canonical folder `target`, which a link in the folder `root` leads to, can join its project. */
+  linkFolderAdd(root: string, target: string): LinkFolderAdd {
+    const record = this.find(root)
+    if (!record) return { state: 'no-project' }
+    const { platform } = this.deps
+    const within = this.foldersOf(record).find(
+      (folder) => samePath(target, folder, platform) || isInside(target, folder, platform),
+    )
+    if (within !== undefined) return { state: 'added', within }
+    const owner = this.find(target)
+    if (owner) return { state: 'other-project', name: owner.name }
+    try {
+      this.deps.checkFolder?.(target)
+    } catch {
+      return { state: 'restricted' }
+    }
+    return { state: 'ok' }
   }
 
   /**
@@ -1091,6 +1124,10 @@ export class Projects {
         const owner = this.find(canonical)
         if (owner && owner !== record) {
           throw invalidParams(t('project.folderInOtherProject', { path: raw, name: owner.name }))
+        }
+        if (existing === undefined) {
+          this.deps.checkFolder?.(canonical)
+          await changes.checkNewFolder?.(canonical)
         }
         seen.add(key)
         nextMissing.set(key, isMissing)
@@ -1278,6 +1315,7 @@ export class Projects {
       ...(storedDefault === 'local' || storedDefault === 'worktree'
         ? { defaultWorkspace: storedDefault }
         : {}),
+      botsOnCurrentBranch: stored.botsOnCurrentBranch === true,
     }
   }
 
@@ -1297,9 +1335,22 @@ export class Projects {
     if (settings.defaultWorkspace === 'local' || settings.defaultWorkspace === 'worktree') {
       differs.defaultWorkspace = settings.defaultWorkspace
     }
+    // A client that does not know the setting leaves it out, which must not change it.
+    if (settings.botsOnCurrentBranch ?? record.worktree?.botsOnCurrentBranch) {
+      differs.botsOnCurrentBranch = true
+    }
     if (Object.keys(differs).length > 0) record.worktree = differs
     else delete record.worktree
     this.changed()
+  }
+
+  /** Changes only the settings given, and gives them all as they are then. */
+  updateWorktreeSettings(
+    value: string,
+    changes: Partial<ProjectWorktreeSettings>,
+  ): ProjectWorktreeSettings {
+    this.setWorktreeSettings(value, { ...this.worktreeSettings(value), ...changes })
+    return this.worktreeSettings(value)
   }
 
   /** Scans common logo and favicon paths inside the project's primary folder. */

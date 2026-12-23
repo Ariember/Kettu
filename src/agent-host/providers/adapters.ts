@@ -46,6 +46,7 @@ import {
 import type { SealedConfigBackups } from '../config-backup'
 import { getEnv, type Env } from '../find-command'
 import { openCodeUserConfigFiles } from '../opencode/config-fingerprint'
+import { modelThinkingLevels } from '../pi/options'
 import { piAgentDir } from '../pi/session-files'
 import { isObject, readSettings } from '../settings-file'
 import {
@@ -53,7 +54,7 @@ import {
   hostLabelOf,
   managedProviderKey,
   matchPresetByEndpoint,
-  matchesEndpointMap,
+  matchExistingProvider,
   parseAnthropicCustomHeaders,
   redactKeyLast4,
   sanitizeCustomHeaders,
@@ -72,6 +73,7 @@ import {
   PROVIDER_EXTENSION_SOURCE,
   PROVIDER_EXTENSION_VARIABLE,
 } from './provider-extension'
+import { piClaudeTraits } from './pi-claude'
 import type { ProviderPresetHint } from './port'
 
 /** Claude Code 用于自定义模型服务商的环境变量列表。 */
@@ -106,6 +108,8 @@ export interface SessionProviderLaunchInput {
   apiKey: string | null
   /** Where the agent's own folders are, for a harness that is given a mirror of one. */
   user?: ProviderUserContext
+  /** What the user wrote for this provider in Pi's own `models.json`. */
+  piUserCompat?: PiUserCompat
 }
 
 export type PiThinkingLevelKey = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -129,6 +133,7 @@ export interface PiRegisteredProviderPayload {
     cost: { input: number; output: number; cacheRead: number; cacheWrite: number }
     contextWindow: number
     maxTokens: number
+    compat?: Record<string, unknown>
   }[]
 }
 
@@ -250,6 +255,10 @@ export interface TerminalClearParams extends TerminalConfigContext {
 export interface DiscoverContext extends TerminalConfigContext {
   presets: readonly ProviderPresetHint[]
   existingProviders: readonly ModelProvider[]
+  /** Reads a provider's key, to tell those sharing an address apart. */
+  readProviderKey?: (providerId: string) => Promise<string | null>
+  /** The providers the agent already uses. */
+  boundProviderIds?: readonly string[]
 }
 
 export interface DiscoveredSecret {
@@ -263,11 +272,19 @@ function pathMod(platform: Platform): path.PlatformPath {
 }
 
 function resolveHome(env: Env, platform: Platform, home?: string): string {
-  return (
-    home ??
-    getEnv(env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform)?.trim() ??
-    os.homedir()
-  )
+  const explicit = home?.trim()
+  if (explicit) return explicit
+  if (platform === 'win32') {
+    const profile = getEnv(env, 'USERPROFILE', platform)?.trim()
+    if (profile) return profile
+    const drive = getEnv(env, 'HOMEDRIVE', platform)?.trim()
+    const homePath = getEnv(env, 'HOMEPATH', platform)?.trim()
+    if (drive && homePath) return `${drive}${homePath}`
+    const posixHome = getEnv(env, 'HOME', platform)?.trim()
+    if (posixHome) return posixHome
+    return os.homedir()
+  }
+  return getEnv(env, 'HOME', platform)?.trim() || os.homedir()
 }
 
 /** 解析各智能体对应的终端配置文件路径。 */
@@ -431,12 +448,49 @@ function resolvePiMaxTokens(
   )
 }
 
+/** The `compat` fields a user added to a managed provider in Pi's `models.json`. */
+export interface PiUserCompat {
+  provider: Record<string, unknown>
+  models: ReadonlyMap<string, Record<string, unknown>>
+}
+
+function piUserCompatOf(entry: unknown): PiUserCompat {
+  const provider = isObject(entry) ? entry : {}
+  const models = new Map<string, Record<string, unknown>>()
+  for (const model of Array.isArray(provider.models) ? (provider.models as unknown[]) : []) {
+    if (!isObject(model) || typeof model.id !== 'string' || !isObject(model.compat)) continue
+    // Fields as Kettu writes them are its own from an earlier write, not the user's.
+    const written: Record<string, unknown> = { ...piClaudeTraits(model.id)?.compat }
+    const own = Object.entries(model.compat).filter(([key, value]) => written[key] !== value)
+    if (own.length > 0) models.set(model.id, Object.fromEntries(own))
+  }
+  return { provider: isObject(provider.compat) ? provider.compat : {}, models }
+}
+
+/** Reads the user's own `compat` for a managed provider; none when the file cannot be read. */
+export async function readPiUserCompat(
+  ctx: TerminalConfigContext,
+  providerId: string,
+): Promise<PiUserCompat | undefined> {
+  const file = terminalConfigPath(ctx)
+  if (ctx.harnessId !== 'pi' || !file) return undefined
+  try {
+    const { providers } = parseJsoncObject(file, await readTextOrEmpty(file))
+    return piUserCompatOf(isObject(providers) ? providers[managedProviderKey(providerId)] : null)
+  } catch {
+    // Pi reports a broken file itself.
+    return undefined
+  }
+}
+
 function buildPiModelEntry(
   m: Pick<ProviderModel, 'id' | 'name' | 'maxOutputTokens' | 'reasoning' | 'reasoningLevels'> & {
     contextWindow?: number | null
   },
   selectedModel: string,
   contextWindow: number | null,
+  protocol: ProviderProtocol,
+  userCompat?: PiUserCompat,
 ): PiRegisteredProviderPayload['models'][number] {
   const ctx =
     (m.id === selectedModel ? positiveSafeInt(contextWindow) : null) ??
@@ -445,7 +499,14 @@ function buildPiModelEntry(
   const hasExplicitLevels = Boolean(m.reasoningLevels && m.reasoningLevels.length > 0)
   const piLevels =
     m.reasoning !== false && hasExplicitLevels ? providerModelEffortLevels('pi', m) : []
-  const thinkingLevelMap = piLevels.length > 0 ? buildPiThinkingLevelMap(piLevels) : undefined
+  const claude = protocol === 'anthropic' ? piClaudeTraits(m.id) : null
+  const thinkingLevelMap =
+    piLevels.length > 0
+      ? buildPiThinkingLevelMap(piLevels)
+      : m.reasoning !== false
+        ? claude?.thinkingLevelMap
+        : undefined
+  const compat = { ...claude?.compat, ...userCompat?.provider, ...userCompat?.models.get(m.id) }
   return {
     id: m.id,
     name: m.name ?? m.id,
@@ -455,6 +516,7 @@ function buildPiModelEntry(
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: ctx,
     maxTokens: resolvePiMaxTokens(ctx, m.maxOutputTokens),
+    ...(Object.keys(compat).length > 0 ? { compat } : {}),
   }
 }
 
@@ -661,10 +723,10 @@ function buildExtensionLaunch(params: {
     provider.models.length > 0
       ? provider.models
       : [{ id: model, name: model, contextWindow: contextWindow ?? undefined }]
-  const models = listed.map((m) => buildPiModelEntry(m, model, contextWindow))
+  const models = listed.map((m) => buildPiModelEntry(m, model, contextWindow, protocol))
   if (!models.some((m) => m.id === model)) {
     models.unshift(
-      buildPiModelEntry({ id: model, name: model, contextWindow }, model, contextWindow),
+      buildPiModelEntry({ id: model, name: model, contextWindow }, model, contextWindow, protocol),
     )
   }
   const keyed = params.token !== null && provider.authKind !== 'none'
@@ -728,7 +790,10 @@ export function buildSessionProviderLaunch(
   const baseUrl = validateBaseUrl(input.baseUrl, input.protocol)
   const contextWindow = resolveBindingContextWindow(input.provider, input.binding, model)
   const modelMeta = input.provider.models.find((m) => m.id === model) ?? null
-  const effortLevels = providerModelEffortLevels(input.harnessId, modelMeta)
+  const effortLevels = providerModelEffortLevels(
+    input.harnessId,
+    modelMeta ?? (input.harnessId === 'antigravity' ? { id: model } : null),
+  )
   const providerKey = managedProviderKey(input.provider.id)
   const customHeaders = sanitizeCustomHeaders(input.provider.headers)
 
@@ -876,11 +941,11 @@ export function buildSessionProviderLaunch(
                 contextWindow: contextWindow ?? undefined,
               },
             ]
-      const piModels = listed.map((m) => buildPiModelEntry(m, model, contextWindow))
+      const entryOf = (m: Parameters<typeof buildPiModelEntry>[0]) =>
+        buildPiModelEntry(m, model, contextWindow, input.protocol, input.piUserCompat)
+      const piModels = listed.map(entryOf)
       if (!piModels.some((m) => m.id === model)) {
-        piModels.unshift(
-          buildPiModelEntry({ id: model, name: model, contextWindow }, model, contextWindow),
-        )
+        piModels.unshift(entryOf({ id: model, name: model, contextWindow }))
       }
       const headers: Record<string, string> = { ...customHeaders }
       if (token && input.provider.authKind === 'bearer' && input.protocol === 'anthropic') {
@@ -909,7 +974,13 @@ export function buildSessionProviderLaunch(
       return {
         env: { [PI_PROVIDERS_ENV]: JSON.stringify([payload]) },
         piProvider: payload,
-        effortLevels,
+        // The levels the entry offers, unless the user listed the model's own.
+        effortLevels: modelMeta?.reasoningLevels?.length
+          ? effortLevels
+          : modelThinkingLevels({
+              provider: providerKey,
+              ...piModels.find((m) => m.id === model)!,
+            }),
       }
     }
 
@@ -1133,6 +1204,21 @@ export function buildSessionProviderLaunch(
     }
 
     default: {
+      const modelEfforts: Record<string, readonly string[]> = {}
+      for (const entry of input.provider.models) {
+        if (!entry.enabled && entry.id !== model) continue
+        const levels = providerModelEffortLevels(input.harnessId, entry)
+        if (levels.length > 0) {
+          modelEfforts[entry.id] = levels
+        } else if (input.harnessId === 'hermes' && entry.reasoning === false) {
+          // Explicitly pin non-reasoning Hermes models to `none` so Hermes does not fall back to
+          // its full 8-level reasoning ladder on an empty per-model entry.
+          modelEfforts[entry.id] = ['none']
+        }
+      }
+      if (effortLevels.length > 0 && !(model in modelEfforts)) {
+        modelEfforts[model] = effortLevels
+      }
       const launch = buildAcpProviderLaunch({
         harnessId: input.harnessId,
         protocol: input.protocol,
@@ -1145,6 +1231,7 @@ export function buildSessionProviderLaunch(
         contextWindow,
         authKind: input.provider.authKind,
         efforts: effortLevels,
+        ...(Object.keys(modelEfforts).length > 0 ? { modelEfforts } : {}),
         ...(input.user ? { user: input.user } : {}),
       })
       if (!launch) return { env: {} }
@@ -1421,7 +1508,10 @@ export async function writeTerminalProviderConfig(
         }
 
         case 'pi': {
-          parseJsoncObject(file, text)
+          const { providers } = parseJsoncObject(file, text)
+          const previous = isObject(providers) ? providers[providerKey] : null
+          const kept = isObject(previous) ? previous : {}
+          const userCompat = piUserCompatOf(previous)
           const listed =
             params.provider.models.length > 0
               ? params.provider.models
@@ -1432,7 +1522,17 @@ export async function writeTerminalProviderConfig(
                     contextWindow: contextWindow ?? undefined,
                   },
                 ]
-          const piModels = listed.map((m) => buildPiModelEntry(m, model, contextWindow))
+          const piModels = listed.map((m) => {
+            const entry = buildPiModelEntry(m, model, contextWindow, params.protocol, userCompat)
+            // The provider's own `compat` stays where the user wrote it.
+            const own = userCompat.models.get(m.id) ?? {}
+            const compat = Object.fromEntries(
+              Object.entries(entry.compat ?? {}).filter(
+                ([key]) => key in own || !(key in userCompat.provider),
+              ),
+            )
+            return { ...entry, compat: Object.keys(compat).length > 0 ? compat : undefined }
+          })
           const headers: Record<string, string> = { ...customHeaders }
           if (token && params.provider.authKind === 'bearer' && params.protocol === 'anthropic') {
             if (!findHeaderInsensitive(headers, 'authorization')) {
@@ -1452,6 +1552,8 @@ export async function writeTerminalProviderConfig(
             ...(token && params.provider.authKind !== 'none' ? { apiKey: token } : {}),
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
             api: piApiForProtocol(params.protocol),
+            ...(isObject(kept.compat) ? { compat: kept.compat } : {}),
+            ...(isObject(kept.modelOverrides) ? { modelOverrides: kept.modelOverrides } : {}),
             models: piModels,
           }
           return applyJsoncChanges(text, [
@@ -1702,14 +1804,33 @@ function isOfficialAnthropicUrl(rawUrl: string): boolean {
   }
 }
 
-function enrichMatch(
+/**
+ * The key to tell providers apart by, or null when OpenCode's or Pi's file names a variable, file or
+ * command instead of holding the key itself.
+ */
+function comparableKey(key: string | null): string | null {
+  if (key === null) return null
+  const reference = /\{(?:env|file):|^[!$]|^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/
+  return reference.test(key) ? null : key
+}
+
+async function enrichMatch(
   baseUrl: string,
+  key: string | null,
   ctx: DiscoverContext,
-): Pick<
-  DiscoveredConfigProvider,
-  'matchedPresetId' | 'matchedPresetName' | 'matchedProviderId' | 'matchedProviderName'
+): Promise<
+  Pick<
+    DiscoveredConfigProvider,
+    'matchedPresetId' | 'matchedPresetName' | 'matchedProviderId' | 'matchedProviderName'
+  >
 > {
-  const existing = ctx.existingProviders.find((p) => matchesEndpointMap(baseUrl, p.endpoints))
+  const existing = await matchExistingProvider(
+    baseUrl,
+    key,
+    ctx.existingProviders,
+    ctx.readProviderKey ?? (async () => null),
+    ctx.boundProviderIds,
+  )
   const preset = matchPresetByEndpoint(baseUrl, ctx.presets)
   return {
     ...(preset ? { matchedPresetId: preset.id, matchedPresetName: preset.name } : {}),
@@ -1784,7 +1905,7 @@ export async function scanDiscoveredProvidersWithSecrets(
             fastModel,
             subagentModel,
             contextWindow,
-            ...enrichMatch(baseUrl, ctx),
+            ...(await enrichMatch(baseUrl, rawKey, ctx)),
           },
           key: rawKey,
         })
@@ -1858,7 +1979,7 @@ export async function scanDiscoveredProvidersWithSecrets(
             modelField: model ? 'model' : null,
             contextWindow: activeProvider === key ? contextWindow : null,
             configKey: key,
-            ...enrichMatch(baseUrl, ctx),
+            ...(await enrichMatch(baseUrl, rawKey, ctx)),
           },
           key: rawKey,
         })
@@ -1928,7 +2049,7 @@ export async function scanDiscoveredProvidersWithSecrets(
               model: models[0] ?? null,
               modelField: models[0] ? `provider.${key}.models` : null,
               configKey: key,
-              ...enrichMatch(baseUrl, ctx),
+              ...(await enrichMatch(baseUrl, comparableKey(rawKey), ctx)),
             },
             key: rawKey,
           })
@@ -1994,7 +2115,7 @@ export async function scanDiscoveredProvidersWithSecrets(
             model: firstModel,
             modelField: firstModel ? `providers.${key}.models` : null,
             configKey: key,
-            ...enrichMatch(baseUrl, ctx),
+            ...(await enrichMatch(baseUrl, comparableKey(rawKey), ctx)),
           },
           key: rawKey,
         })

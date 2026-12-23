@@ -2,9 +2,21 @@
 //! extraction, and Files-pane reference formatting. Pure UTF-8 byte-safe helpers.
 use crate::files_live::relative_path;
 use crate::session::Message;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 const MAX_SESSION_ACCESS_PATHS: usize = 128;
+const TERMINAL_SHORT_ID_CHARS: usize = 8;
+const TERMINAL_ID_CHARS: usize = 128;
+const TERMINAL_NAME_CHARS: usize = 256;
+const MAX_TERMINAL_REFS_PER_MESSAGE: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalMentionRef {
+    pub terminal_id: String,
+    pub name: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MentionSpan<'a> {
@@ -126,6 +138,94 @@ pub(crate) fn format_mention_token(
         return Some(format!("@{path}#L{lo}-{hi}"));
     }
     Some(format!("@{path}"))
+}
+
+/// Short alphanumeric token matching upstream `shortId(id)` in `composer/chips.ts`.
+pub(crate) fn terminal_short_id(id: &str) -> String {
+    let tail = id.rsplit_once(':').map_or(id, |(_, rest)| rest);
+    tail.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(TERMINAL_SHORT_ID_CHARS)
+        .collect()
+}
+
+/// Formats a terminal reference token (`@terminal:<shortId>`) matching upstream
+/// `surfaceMention('terminal', id)` so a terminal's display name with spaces never
+/// breaks the mention.
+pub(crate) fn format_terminal_mention_token(terminal_id: &str) -> Option<String> {
+    if terminal_id.is_empty()
+        || terminal_id.len() > TERMINAL_ID_CHARS
+        || terminal_id.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let short = terminal_short_id(terminal_id);
+    if short.is_empty() {
+        return None;
+    }
+    Some(format!("@terminal:{short}"))
+}
+
+fn sanitize_terminal_ref_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let source = if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    };
+    source.chars().take(TERMINAL_NAME_CHARS).collect()
+}
+
+/// Resolves `@terminal:<shortId>` mentions in `text` against the active session's
+/// live terminals, deduplicated by `terminal_id` in first-seen order.
+pub(crate) fn extract_terminal_refs(
+    text: &str,
+    terminals: &[(String, String)],
+) -> Vec<TerminalMentionRef> {
+    if text.is_empty() || terminals.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, ch) in text.char_indices() {
+        if out.len() >= MAX_TERMINAL_REFS_PER_MESSAGE {
+            break;
+        }
+        if !is_at_sign(ch) || !starts_word(text, idx) {
+            continue;
+        }
+        let Some(after) = text[idx + ch.len_utf8()..].strip_prefix("terminal:") else {
+            continue;
+        };
+        let short_len = after.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        if short_len == 0 {
+            continue;
+        }
+        let next = after[short_len..].chars().next();
+        if next.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':')) {
+            continue;
+        }
+        let short = &after[..short_len];
+        let Some((terminal_id, name)) = terminals.iter().find(|(id, _)| {
+            !id.is_empty()
+                && id.len() <= TERMINAL_ID_CHARS
+                && !id.chars().any(char::is_control)
+                && terminal_short_id(id) == short
+        }) else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|existing: &TerminalMentionRef| existing.terminal_id == *terminal_id)
+        {
+            continue;
+        }
+        out.push(TerminalMentionRef {
+            terminal_id: terminal_id.clone(),
+            name: sanitize_terminal_ref_name(name, terminal_id),
+        });
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,6 +717,42 @@ mod tests {
         assert_eq!(
             session_accessed_paths(&messages, root),
             vec!["src/new.rs", "src/old.rs"]
+        );
+    }
+
+    #[test]
+    fn terminal_mention_token_and_extraction_match_upstream_short_id() {
+        assert_eq!(terminal_short_id("term-9a8b7c6d-1234"), "term9a8b");
+        assert_eq!(terminal_short_id("local:pty_01ab23cd45"), "pty01ab2");
+        assert_eq!(
+            format_terminal_mention_token("term-9a8b7c6d-1234").as_deref(),
+            Some("@terminal:term9a8b")
+        );
+        assert_eq!(format_terminal_mention_token(""), None);
+        assert_eq!(format_terminal_mention_token("bad\nid"), None);
+        assert_eq!(format_terminal_mention_token("---"), None);
+
+        let tabs = vec![
+            ("term-9a8b7c6d-1234".to_owned(), "pnpm dev".to_owned()),
+            ("local:pty_01ab23cd45".to_owned(), "zsh".to_owned()),
+        ];
+        // Matches ASCII/CJK boundaries, deduplicates repeated mentions, ignores non-word email@ and unknown/extended tokens.
+        let refs = extract_terminal_refs(
+            "请查看@terminal:term9a8b，对比 @terminal:pty01ab2 和 @terminal:term9a8b；忽略 foo@terminal:pty01ab2 与 @terminal:term9a8bEXTRA",
+            &tabs,
+        );
+        assert_eq!(
+            refs,
+            vec![
+                TerminalMentionRef {
+                    terminal_id: "term-9a8b7c6d-1234".to_owned(),
+                    name: "pnpm dev".to_owned(),
+                },
+                TerminalMentionRef {
+                    terminal_id: "local:pty_01ab23cd45".to_owned(),
+                    name: "zsh".to_owned(),
+                },
+            ]
         );
     }
 }

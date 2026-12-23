@@ -927,6 +927,56 @@ pub(super) fn format_byte_size(bytes: usize) -> String {
     format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
+pub(super) fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub(super) fn format_short_duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 1 {
+        return "<1s".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rem_s = secs % 60;
+    if mins < 60 {
+        return if rem_s == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem_s}s")
+        };
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if rem_m == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {rem_m}m")
+    }
+}
+
+pub(super) fn format_task_metric(
+    started_at: u64,
+    ended_at: Option<u64>,
+    fire_at: Option<u64>,
+    running: bool,
+    now_ms: u64,
+) -> Option<String> {
+    if running && let Some(target) = fire_at {
+        let remaining = target.saturating_sub(now_ms);
+        return Some(format!("in {}", format_short_duration(remaining)));
+    }
+    if started_at == 0 {
+        return None;
+    }
+    let end = if running { now_ms } else { ended_at? };
+    Some(format_short_duration(end.saturating_sub(started_at)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,5 +1144,22 @@ mod tests {
         s.invalidate_messages(0);
         assert_eq!(Revision::new(0, &s).first_changed(Some(tail)), 0);
         assert_eq!(Revision::new(1, &s).first_changed(Some(tail)), 0);
+    }
+
+    #[test]
+    fn task_duration_and_countdown_metrics_format_cleanly() {
+        assert_eq!(format_short_duration(400), "<1s");
+        assert_eq!(format_short_duration(12_000), "12s");
+        assert_eq!(format_short_duration(125_000), "2m 5s");
+        assert_eq!(format_short_duration(3_660_000), "1h 1m");
+        assert_eq!(
+            format_task_metric(1000, None, Some(61_000), true, 11_000),
+            Some("in 50s".into())
+        );
+        assert_eq!(
+            format_task_metric(1000, Some(16_000), None, false, 99_000),
+            Some("15s".into())
+        );
+        assert_eq!(format_task_metric(0, None, None, true, 99_000), None);
     }
 }

@@ -1,3 +1,4 @@
+#![cfg_attr(test, recursion_limit = "256")]
 #![cfg_attr(
     all(windows, not(debug_assertions), not(feature = "visual-tests")),
     windows_subsystem = "windows"
@@ -12,11 +13,13 @@ mod base64;
 mod board;
 mod board_live;
 mod bots_live;
+mod browser_live;
 mod catalog;
 mod channels;
 mod commands_live;
 mod composer;
 mod deck;
+mod deep_links;
 mod devices_live;
 mod drafts_live;
 mod export;
@@ -32,6 +35,7 @@ mod linkpreview_live;
 mod links;
 mod market_live;
 mod memory_live;
+mod migration_live;
 mod onboarding;
 mod pages;
 mod panes;
@@ -46,6 +50,7 @@ mod roles_live;
 mod routines_live;
 mod search;
 mod session;
+mod session_controls;
 mod settings;
 mod settings_live;
 mod sharing_live;
@@ -59,11 +64,15 @@ mod surfaces;
 mod tasks_live;
 mod terminal_live;
 mod thread;
+mod thread_insights;
 mod turnundo_live;
 mod ui;
 mod usage_live;
 #[cfg(feature = "visual-tests")]
 mod visual_tests;
+#[cfg(any(not(windows), test))]
+mod web_surface;
+mod window_bounds;
 mod workflows_live;
 mod worktrees_live;
 
@@ -90,6 +99,7 @@ enum Page {
     Settings,
     RemoteDesktop,
     Bots,
+    PluginView,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +116,7 @@ enum Pane {
     Requests,
     Surfaces,
     Artifacts,
+    Plugin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +136,7 @@ struct Options {
     safe_theme: bool,
     width: f32,
     height: f32,
+    explicit_size: bool,
     dark: Option<bool>,
     zh: Option<bool>,
     scene: Scene,
@@ -136,10 +148,18 @@ struct Options {
 }
 
 impl Options {
-    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+    #[cfg(test)]
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        Self::parse_with_deep_link(args).map(|(options, _)| options)
+    }
+
+    fn parse_with_deep_link(
+        mut args: impl Iterator<Item = String>,
+    ) -> Result<(Self, Option<String>), String> {
         let mut result = Self {
             opened_at_login: false,
             safe_theme: false,
+            explicit_size: false,
             width: 1280.,
             height: 820.,
             dark: None,
@@ -157,6 +177,7 @@ impl Options {
         };
         let mut scene_selected = false;
         let mut debug_run = false;
+        let mut deep_link: Option<String> = None;
         while let Some(arg) = args.next() {
             if matches!(
                 arg.as_str(),
@@ -195,7 +216,14 @@ impl Options {
                     result.opened_at_login = true;
                 }
                 "--reduce-motion" => result.reduced = true,
-                "--" => break,
+                "--" => {
+                    for tail in args {
+                        if deep_link.is_none() && deep_links::is_kettu_deep_link(&tail) {
+                            deep_link = Some(tail.trim().to_owned());
+                        }
+                    }
+                    break;
+                }
                 "--safe-theme" | "--safe-mode" => result.safe_theme = true,
                 flag if flag.starts_with("--safe-theme=") || flag.starts_with("--safe-mode=") => {
                     let value = flag.split_once('=').unwrap().1.to_ascii_lowercase();
@@ -210,6 +238,7 @@ impl Options {
                     if w < 640 || h < 600 {
                         return Err(invalid());
                     }
+                    result.explicit_size = true;
                     result.width = w as f32;
                     result.height = h as f32;
                 }
@@ -226,6 +255,11 @@ impl Options {
                         "--capture-settings" => visual_tests::Suite::Settings,
                         _ => visual_tests::Suite::Initial,
                     };
+                }
+                link if deep_links::is_kettu_deep_link(link) => {
+                    if deep_link.is_none() {
+                        deep_link = Some(link.trim().to_owned());
+                    }
                 }
                 _ => return Err("Unknown option. Use --help to see supported options.".into()),
             }
@@ -264,7 +298,7 @@ impl Options {
                 "Service checks need --empty".into()
             });
         }
-        Ok(result)
+        Ok((result, deep_link))
     }
 }
 
@@ -325,10 +359,15 @@ struct Workbench {
     live_inbox: inbox_live::State,
     live_linkpreview: linkpreview_live::State,
     live_market: market_live::State,
+    live_export: export::State,
     live_memory: memory_live::State,
     live_providers: providers_live::State,
     live_queueundo: queueundo_live::State,
     live_recovery: recovery_live::State,
+    live_migration: migration_live::State,
+    session_controls: session_controls::State,
+    pub(crate) session_browser: browser_live::State,
+    thread_insights: thread_insights::State,
     live_remote: host::remote::State,
     live_review: review_live::State,
     live_rewind: rewind_live::State,
@@ -344,6 +383,8 @@ struct Workbench {
     live_usage: usage_live::State,
     live_workflows: workflows_live::State,
     live_worktrees: worktrees_live::State,
+    deep_links: deep_links::State,
+    window_bounds: window_bounds::Tracker,
     next_queue_token: u32,
 }
 
@@ -417,6 +458,11 @@ impl Workbench {
         if options.safe_theme {
             settings.launch_safe_theme();
         }
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.observe_hosting_window_activation(window, cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.color_mode == settings::ColorMode::System {
                 this.apply_color_mode(window, cx);
@@ -495,10 +541,15 @@ impl Workbench {
             live_inbox: Default::default(),
             live_linkpreview: Default::default(),
             live_market: Default::default(),
+            live_export: Default::default(),
             live_memory: Default::default(),
             live_providers: Default::default(),
             live_queueundo: Default::default(),
             live_recovery: Default::default(),
+            live_migration: Default::default(),
+            session_controls: Default::default(),
+            session_browser: Default::default(),
+            thread_insights: Default::default(),
             live_remote: Default::default(),
             live_review: Default::default(),
             live_rewind: Default::default(),
@@ -514,16 +565,35 @@ impl Workbench {
             live_usage: Default::default(),
             live_workflows: Default::default(),
             live_worktrees: Default::default(),
+            deep_links: Default::default(),
+            window_bounds: window_bounds::Tracker::isolated(),
             next_queue_token: 0,
         };
+        app.init_workspace_selection();
         if options.scene == Scene::Welcome {
             app.scan_commands(cx);
         }
+        let presence_window_id = window.window_handle().window_id().as_u64();
+        cx.on_release(move |this, cx| {
+            this.release_hosting_window_presence(presence_window_id, cx);
+        })
+        .detach();
+        let initial_presence_view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = initial_presence_view.update(cx, |app, cx| {
+                app.observe_hosting_window_activation(window, cx)
+            });
+        });
         if app.live.is_some() {
+            app.register_local_hosting_presence(window, cx);
             let view = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
-                view.update(cx, |app, cx| app.can_close_window(window, cx))
-                    .unwrap_or(true)
+                view.update(cx, |app, cx| {
+                    let allow = app.can_close_window(window, cx);
+                    app.handle_hosting_window_close(window, allow, cx);
+                    allow
+                })
+                .unwrap_or(true)
             });
         }
         if matches!(options.scene, Scene::Host | Scene::Live) {
@@ -583,7 +653,7 @@ fn main() -> ExitCode {
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         println!(
-            "Kettu GPUI desktop {}\n\n  --local | --live | --demo | --empty | --welcome | --history | --permissions\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n  --safe-theme | --safe-mode   Start with the built-in theme.\n  --version           Print the app version and build type.\n\n--local asks before connecting. --live connects immediately to local agents in a separate GPUI profile.",
+            "Kettu GPUI desktop {}\n\n  --local | --live | --demo | --empty | --welcome | --history | --permissions\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n  --safe-theme | --safe-mode   Start with the built-in theme.\n  --version           Print the app version and build type.\n\n--local asks on first connection and resumes a configured profile. --live connects immediately to local agents in a separate GPUI profile.",
             env!("KETTU_APP_VERSION")
         );
         if cfg!(feature = "bundled-host") {
@@ -599,95 +669,206 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    let options = match Options::parse(args.into_iter()) {
-        Ok(options) => options,
+    let (mut options, initial_deep_link) = match Options::parse_with_deep_link(args.into_iter()) {
+        Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::from(2);
         }
     };
+    let single_instance_eligible = {
+        #[cfg(feature = "visual-tests")]
+        let capturing = options.capture.is_some();
+        #[cfg(not(feature = "visual-tests"))]
+        let capturing = false;
+        matches!(options.scene, Scene::Local | Scene::Live) && !capturing
+    };
+    let mut _instance_guard = None;
+    let mut launch_rx = None;
+    let mut open_url_tx = None;
+    if single_instance_eligible
+        && let Some(profile) = deep_links::instance::ProfileIdentity::for_live_launch()
+    {
+        let initial_urls: Vec<String> = initial_deep_link.iter().cloned().collect();
+        if deep_links::instance::try_forward_to_existing(
+            &profile,
+            &initial_urls,
+            options.safe_theme,
+        ) == deep_links::instance::ForwardResult::Forwarded
+        {
+            return ExitCode::SUCCESS;
+        }
+        let (tx, rx) = deep_links::instance::launch_channel();
+        _instance_guard = deep_links::instance::bind_instance_listener_into(&profile, tx.clone());
+        open_url_tx = Some(tx);
+        launch_rx = Some(rx);
+    }
+    let state_path = window_bounds::persistence_allowed(single_instance_eligible, false, false)
+        .then(window_bounds::resolve_window_state_path)
+        .flatten();
+    if options.scene == Scene::Local
+        && state_path
+            .as_deref()
+            .is_some_and(onboarding::local_setup_complete)
+    {
+        options.scene = Scene::Live;
+    }
+    let state_path = state_path.filter(|_| !options.explicit_size);
+    let saved_bounds = state_path
+        .as_deref()
+        .and_then(window_bounds::load_saved_state);
+    let writer = state_path.and_then(|path| match window_bounds::WindowStateWriter::start(path) {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            eprintln!(
+                "Could not initialize window position storage ({:?})",
+                error.kind()
+            );
+            None
+        }
+    });
+    let tracker = writer
+        .as_ref()
+        .map(|writer| window_bounds::Tracker::for_profile(writer, saved_bounds));
     let result = Rc::new(Cell::new(ExitCode::SUCCESS));
     let exit = result.clone();
     let shutdown = host::Shutdown::default();
     let hosts = shutdown.clone();
-    gpui_platform::application()
-        .with_assets(ui::Assets)
-        .run(move |cx: &mut App| {
-            // Match the renderer's antialiasing on composited Windows surfaces.
-            #[cfg(windows)]
-            cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
-            if let Err(error) = ui::register_fonts(cx) {
-                eprintln!("Could not load Kettu fonts: {error}");
-                exit.set(ExitCode::FAILURE);
+    let app = gpui_platform::application().with_assets(ui::Assets);
+    if let Some(tx) = open_url_tx {
+        app.on_open_urls(move |urls| {
+            let kettu_urls: Vec<String> = urls
+                .into_iter()
+                .filter(|u| deep_links::is_kettu_deep_link(u))
+                .collect();
+            if !kettu_urls.is_empty() {
+                let _ = tx.try_send(deep_links::ForwardedLaunch {
+                    urls: kettu_urls,
+                    safe_theme: false,
+                    activate: true,
+                });
+            }
+        });
+    }
+    app.run(move |cx: &mut App| {
+        // Match the renderer's antialiasing on composited Windows surfaces.
+        #[cfg(windows)]
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+        if let Err(error) = ui::register_fonts(cx) {
+            eprintln!("Could not load Kettu fonts: {error}");
+            exit.set(ExitCode::FAILURE);
+            cx.quit();
+            return;
+        }
+        gpui_component::init(cx);
+        // While a review owns an empty composer, let raw key events
+        // (including the OS repeat flag) reach the workbench first.
+        let confirm = if cx.platform_info().is_mac() {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        cx.bind_keys(["enter", confirm, "escape"].map(|key| {
+            gpui::KeyBinding::new(key, gpui::NoAction {}, Some("WaitingComposer > Input"))
+        }));
+        // The window owns focus for the lifetime of the confirmation.
+        // Keep Tab out of the workbench's normal focus traversal.
+        cx.bind_keys(
+            ["tab", "shift-tab", "enter", "space", "escape"]
+                .map(|key| gpui::KeyBinding::new(key, gpui::NoAction {}, Some("LinkConfirmation"))),
+        );
+        let mut theme = Theme::system(cx);
+        theme.dark = options.dark.unwrap_or(theme.dark);
+        theme.zh = options.zh.unwrap_or(theme.zh);
+        theme.reduce_motion |= options.reduced;
+        theme.install(&settings::Settings::default(), cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
                 cx.quit();
+            }
+        })
+        .detach();
+        let (display_id, bounds) = if single_instance_eligible && !options.explicit_size {
+            let (display_id, bounds, _) =
+                window_bounds::resolve_gpui_startup_bounds(saved_bounds.as_ref(), None, cx);
+            (display_id, bounds)
+        } else {
+            (
+                None,
+                WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(options.width), px(options.height)),
+                    cx,
+                )),
+            )
+        };
+        let window_options = WindowOptions {
+            // Ordinary captures dispatch their own input. Avoid a foreground change
+            // and blur during shortcut recording. Host benchmarks need live presents.
+            #[cfg(all(windows, feature = "visual-tests"))]
+            focus: options.capture.is_none() || options.scene == Scene::Host,
+            display_id,
+            window_bounds: Some(bounds),
+            window_min_size: Some(size(px(640.), px(600.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Kettu · GPUI".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(18.), px(27.))),
+            }),
+            app_owns_titlebar_drag: true,
+            window_decorations: Some(WindowDecorations::Client),
+            app_id: Some("sh.kettu.gpui".into()),
+            ..Default::default()
+        };
+        #[cfg(feature = "visual-tests")]
+        let test_exit = exit.clone();
+        let opening = cx.open_window(window_options, move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Workbench::new(&options, theme, hosts, window, cx);
+                if let Some(tracker) = tracker {
+                    view.window_bounds = tracker;
+                    cx.observe_window_bounds(window, |this, window, cx| {
+                        this.window_bounds
+                            .schedule_capture(window, cx, |this, window, cx| {
+                                this.window_bounds.capture_now(window, cx)
+                            });
+                    })
+                    .detach();
+                    let weak = cx.weak_entity();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = weak.update(cx, |this, _| this.window_bounds.finish_restore());
+                    });
+                }
+                view
+            });
+            if let Some(rx) = launch_rx {
+                view.update(cx, |app, cx| app.attach_forwarded_launches(rx, window, cx));
+            }
+            if let Some(url) = initial_deep_link.as_deref() {
+                view.update(cx, |app, cx| {
+                    app.handle_deep_link(url, window, cx);
+                });
+            }
+            #[cfg(feature = "visual-tests")]
+            if let Some(path) = options.capture {
+                visual_tests::capture(path, &view, options.suite, window, cx, test_exit);
+            }
+            cx.new(|cx| Root::new(view, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(err) = opening.await {
+                eprintln!("Kettu could not open a GPUI window: {err:#}");
+                exit.set(ExitCode::FAILURE);
+                cx.update(|cx| cx.quit());
                 return;
             }
-            gpui_component::init(cx);
-            // While a review owns an empty composer, let raw key events
-            // (including the OS repeat flag) reach the workbench first.
-            let confirm = if cx.platform_info().is_mac() {
-                "cmd-enter"
-            } else {
-                "ctrl-enter"
-            };
-            cx.bind_keys(["enter", confirm, "escape"].map(|key| {
-                gpui::KeyBinding::new(key, gpui::NoAction {}, Some("WaitingComposer > Input"))
-            }));
-            // The window owns focus for the lifetime of the confirmation.
-            // Keep Tab out of the workbench's normal focus traversal.
-            cx.bind_keys(["tab", "shift-tab", "enter", "space", "escape"].map(|key| {
-                gpui::KeyBinding::new(key, gpui::NoAction {}, Some("LinkConfirmation"))
-            }));
-            let mut theme = Theme::system(cx);
-            theme.dark = options.dark.unwrap_or(theme.dark);
-            theme.zh = options.zh.unwrap_or(theme.zh);
-            theme.reduce_motion |= options.reduced;
-            theme.install(&settings::Settings::default(), cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-            let bounds = Bounds::centered(None, size(px(options.width), px(options.height)), cx);
-            let window_options = WindowOptions {
-                // Ordinary captures dispatch their own input. Avoid a foreground change
-                // and blur during shortcut recording. Host benchmarks need live presents.
-                #[cfg(all(windows, feature = "visual-tests"))]
-                focus: options.capture.is_none() || options.scene == Scene::Host,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(640.), px(600.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Kettu · GPUI".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(18.), px(27.))),
-                }),
-                app_owns_titlebar_drag: true,
-                window_decorations: Some(WindowDecorations::Client),
-                app_id: Some("sh.kettu.gpui".into()),
-                ..Default::default()
-            };
-            #[cfg(feature = "visual-tests")]
-            let test_exit = exit.clone();
-            let opening = cx.open_window(window_options, move |window, cx| {
-                let view = cx.new(|cx| Workbench::new(&options, theme, hosts, window, cx));
-                #[cfg(feature = "visual-tests")]
-                if let Some(path) = options.capture {
-                    visual_tests::capture(path, &view, options.suite, window, cx, test_exit);
-                }
-                cx.new(|cx| Root::new(view, window, cx))
-            });
-            cx.spawn(async move |cx| {
-                if let Err(err) = opening.await {
-                    eprintln!("Kettu could not open a GPUI window: {err:#}");
-                    exit.set(ExitCode::FAILURE);
-                    cx.update(|cx| cx.quit());
-                    return;
-                }
-                cx.update(|cx| cx.activate(true));
-            })
-            .detach();
-        });
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
+    });
+    if let Some(writer) = writer {
+        writer.finish();
+    }
     if let Err(reason) = shutdown.finish() {
         eprintln!("{reason}");
         return ExitCode::FAILURE;
@@ -801,5 +982,27 @@ mod tests {
         ] {
             assert!(parse(line).is_err());
         }
+    }
+
+    #[test]
+    fn cli_accepts_kettu_deep_links_without_breaking_scene_isolation() {
+        let parse_link = |values: &str| {
+            Options::parse_with_deep_link(values.split_whitespace().map(str::to_owned))
+        };
+        let (opts, link) = parse_link("--local kettu://session/sess-1").unwrap();
+        assert_eq!(opts.scene, Scene::Local);
+        assert_eq!(link.as_deref(), Some("kettu://session/sess-1"));
+
+        let (opts_live, link_live) =
+            parse_link("--live -- kettu://provider/import?preset=deepseek").unwrap();
+        assert_eq!(opts_live.scene, Scene::Live);
+        assert_eq!(
+            link_live.as_deref(),
+            Some("kettu://provider/import?preset=deepseek")
+        );
+
+        let (opts_demo, link_demo) = parse_link("--demo kettu://project/Kettu").unwrap();
+        assert_eq!(opts_demo.scene, Scene::Workbench);
+        assert_eq!(link_demo.as_deref(), Some("kettu://project/Kettu"));
     }
 }

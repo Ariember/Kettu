@@ -1,7 +1,8 @@
 // Live handoff service for GPUI --live mode: inspects real local agent targets,
-// delegation eligibility, and native session branches (Pi), then performs
-// host-reverified, explicitly confirmed switchAgent / delegate / switchBranch
-// actions without accepting arbitrary IDs, scripts, paths, or routing overrides.
+// delegation eligibility, cross-host paired computers, and native session
+// branches (Pi), then performs host-reverified, explicitly confirmed
+// switchAgent / delegate / crossHostDelegate / switchBranch actions without
+// accepting arbitrary IDs, scripts, paths, or routing overrides.
 import type {
   AgentStatus,
   DelegateAgentsResult,
@@ -15,10 +16,39 @@ import type {
 } from '@shared/agent-host'
 import { harnessOf, isAgentId, isFullAccessMode, type AgentId } from '@shared/agents'
 import { PortRequestError } from '@shared/port-rpc'
-import type { SessionStatus, SessionView } from '@shared/thread'
+import type { SessionSnapshot, SessionStatus, SessionView } from '@shared/thread'
+import {
+  buildCrossHostContextPreview,
+  buildCrossHostDispatchParams,
+  buildCrossHostSection,
+  defaultLocalHostName,
+  inspectCrossHostTarget,
+  MAX_CROSS_HOST_CONTEXT_CHARS,
+  projectCrossHostTargets,
+  type CachedCrossHostTargetData,
+  type CrossHostRemoteHub,
+  type HandoffCrossHostOptions,
+  type WireCrossHostAgent,
+  type WireCrossHostDelegateResult,
+  type WireCrossHostProject,
+  type WireCrossHostSection,
+  type WireCrossHostTarget,
+  type WireCrossHostTargetDataResult,
+} from './live-handoff-cross-host'
 import type { ServiceContext } from './live-services'
 import { userSession } from './live-sessions'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
+
+export type {
+  CrossHostRemoteHub,
+  HandoffCrossHostOptions,
+  WireCrossHostAgent,
+  WireCrossHostDelegateResult,
+  WireCrossHostProject,
+  WireCrossHostSection,
+  WireCrossHostTarget,
+  WireCrossHostTargetDataResult,
+}
 
 const MAX_U32 = 0xffff_ffff
 const MAX_HANDOFF_TEXT_CHARS = 64 * 1024
@@ -26,8 +56,10 @@ const MAX_BRANCH_NODES = 200
 const MAX_BRANCH_PREVIEW_CHARS = 200
 const MAX_BRANCH_LABEL_CHARS = 80
 const MAX_NAME_CHARS = 120
+const MAX_PATH_CHARS = 1024
 
 const INSPECT_KEYS = new Set(['action'])
+const BRANCHES_KEYS = new Set(['action'])
 const SWITCH_AGENT_KEYS = new Set([
   'action',
   'version',
@@ -38,6 +70,20 @@ const SWITCH_AGENT_KEYS = new Set([
 ])
 const DELEGATE_KEYS = new Set(['action', 'version', 'agentId', 'text', 'confirmed'])
 const SWITCH_BRANCH_KEYS = new Set(['action', 'version', 'branchId', 'confirmed'])
+const CROSS_HOST_TARGET_KEYS = new Set(['action', 'hostId'])
+const CROSS_HOST_DELEGATE_KEYS = new Set([
+  'action',
+  'version',
+  'targetHostId',
+  'targetProjectPath',
+  'targetAgentId',
+  'taskText',
+  'includeContext',
+  'contextText',
+  'mode',
+  'worktree',
+  'confirmed',
+])
 
 export type HandoffAgentState = 'available' | 'unchecked' | 'auth_required' | 'unavailable'
 export type HandoffIdleReason =
@@ -113,6 +159,13 @@ export interface WireHandoffSnapshot {
     hasBranches: boolean
     nodes: WireBranchNode[]
   }
+  crossHost: WireCrossHostSection
+}
+
+export interface WireBranchesResult {
+  action: 'branches'
+  version: number
+  branches: WireHandoffSnapshot['branches']
 }
 
 export interface WireSwitchAgentResult {
@@ -138,13 +191,33 @@ export interface WireSwitchBranchResult {
 }
 
 export type WireHandoffResult =
-  WireHandoffSnapshot | WireSwitchAgentResult | WireDelegateResult | WireSwitchBranchResult
+  | WireHandoffSnapshot
+  | WireBranchesResult
+  | WireSwitchAgentResult
+  | WireDelegateResult
+  | WireSwitchBranchResult
+  | WireCrossHostTargetDataResult
+  | WireCrossHostDelegateResult
 
 type ParsedRequest =
   | { action: 'inspect' }
+  | { action: 'branches' }
   | { action: 'switchAgent'; version: number; agentId: string; text: string; summarize: boolean }
   | { action: 'delegate'; version: number; agentId: string; text: string }
   | { action: 'switchBranch'; version: number; branchId: string }
+  | { action: 'crossHostTarget'; hostId: string }
+  | {
+      action: 'crossHostDelegate'
+      version: number
+      targetHostId: string
+      targetProjectPath: string | null
+      targetAgentId: string
+      taskText: string
+      includeContext: boolean
+      contextText: string
+      mode: 'default' | 'full-access'
+      worktree: boolean
+    }
 
 interface CachedSnapshot {
   rowId: number
@@ -155,6 +228,7 @@ interface CachedSnapshot {
   delegateTargets: Map<AgentId, { name: string; ready: boolean }>
   branchTargets: Map<string, { isCurrent: boolean }>
   supportsBranches: boolean
+  crossHostTargets: Map<string, WireCrossHostTarget>
 }
 
 const HOST_ERROR_CODES: Readonly<Record<string, SafeErrorCode>> = {
@@ -271,6 +345,29 @@ function sanitizeNullableDisplay(value: unknown, maxChars: number): string | nul
   return cleaned.length > 0 ? cleaned : null
 }
 
+function parseOptionalPath(value: unknown): string | null {
+  if (value === null || value === undefined) return null
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_PATH_CHARS ||
+    value.trim().length === 0 ||
+    /\p{Cc}/u.test(value) ||
+    /[\ud800-\udfff]/u.test(value)
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseContextText(value: unknown): string {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') throw new PreviewError('invalid_request')
+  if (value.length > MAX_CROSS_HOST_CONTEXT_CHARS) throw new PreviewError('text_too_long')
+  if (/[\0\ud800-\udfff]/u.test(value)) throw new PreviewError('invalid_request')
+  return value
+}
+
 function parseRequest(data: unknown): ParsedRequest {
   if (!isRecord(data)) throw new PreviewError('invalid_request')
   const action = data.action
@@ -278,6 +375,9 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'inspect':
       checkAllowedKeys(data, INSPECT_KEYS)
       return { action: 'inspect' }
+    case 'branches':
+      checkAllowedKeys(data, BRANCHES_KEYS)
+      return { action: 'branches' }
     case 'switchAgent': {
       checkAllowedKeys(data, SWITCH_AGENT_KEYS)
       if (data.confirmed !== true) throw new PreviewError('operation_restricted')
@@ -309,6 +409,47 @@ function parseRequest(data: unknown): ParsedRequest {
       const version = parseVersion(data.version)
       const branchId = parseOpaqueId(data.branchId)
       return { action: 'switchBranch', version, branchId }
+    }
+    case 'crossHostTarget': {
+      checkAllowedKeys(data, CROSS_HOST_TARGET_KEYS)
+      const hostId = parseOpaqueId(data.hostId)
+      return { action: 'crossHostTarget', hostId }
+    }
+    case 'crossHostDelegate': {
+      checkAllowedKeys(data, CROSS_HOST_DELEGATE_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('operation_restricted')
+      const version = parseVersion(data.version)
+      const targetHostId = parseOpaqueId(data.targetHostId)
+      const targetProjectPath = parseOptionalPath(data.targetProjectPath)
+      const targetAgentId = parseOpaqueId(data.targetAgentId)
+      const taskText = parseText(data.taskText)
+      if (data.includeContext !== undefined && typeof data.includeContext !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      const includeContext = data.includeContext === true
+      const contextText = parseContextText(data.contextText)
+      let mode: 'default' | 'full-access' = 'default'
+      if (data.mode !== undefined) {
+        if (data.mode !== 'default' && data.mode !== 'full-access') {
+          throw new PreviewError('invalid_request')
+        }
+        mode = data.mode
+      }
+      if (data.worktree !== undefined && typeof data.worktree !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'crossHostDelegate',
+        version,
+        targetHostId,
+        targetProjectPath,
+        targetAgentId,
+        taskText,
+        includeContext,
+        contextText,
+        mode,
+        worktree: data.worktree === true && targetProjectPath !== null,
+      }
     }
     default:
       throw new PreviewError('invalid_request')
@@ -347,6 +488,29 @@ function detectIdleReason(
 
 function isRewoundSession(view: SessionView | undefined): boolean {
   return view?.rewound != null
+}
+
+function detectBranchBlockReason(
+  summary: SessionSummary,
+  view: SessionView | undefined,
+  archived = false,
+): 'archived' | 'rewound' | 'starting' | 'running' | null {
+  if (archived || summary.archivedAt != null) return 'archived'
+  if (isRewoundSession(view)) return 'rewound'
+  const status = view?.status ?? summary.status
+  if (status === 'starting') return 'starting'
+  const waitingBackground =
+    status === 'running' &&
+    (view ? view.waitingBackground === true : summary.phase === 'waiting_background')
+  if (
+    (status === 'running' && !waitingBackground) ||
+    status === 'awaiting_permission' ||
+    summary.permissionCount > 0 ||
+    (view && Array.isArray(view.queue) && view.queue.length > 0)
+  ) {
+    return 'running'
+  }
+  return null
 }
 
 function isValidDelegatedSummary(
@@ -487,39 +651,82 @@ function projectDelegateTargets(agents: readonly DelegateTargetAgent[]): WireDel
 
 export class HandoffService {
   private readonly snapshots = new Map<number, CachedSnapshot>()
+  private readonly crossHostTargetCache = new Map<string, CachedCrossHostTargetData>()
   private readonly inFlight = new Set<string>()
+  private readonly unsubRemoteHub?: () => void
   private nextVersion = 0
   private closed = false
 
-  constructor(private readonly context: ServiceContext) {}
+  constructor(
+    private readonly context: ServiceContext,
+    private readonly crossHost?: HandoffCrossHostOptions,
+  ) {
+    const hub = crossHost?.remoteHub
+    if (hub?.on) {
+      this.unsubRemoteHub = hub.on((event) => {
+        if (this.closed) return
+        if (event.type === 'changed' || event.type === 'closed' || event.type === 'resync') {
+          this.crossHostTargetCache.clear()
+          for (const rowId of [...this.snapshots.keys()]) {
+            this.snapshots.delete(rowId)
+            this.context.emit(rowId, { event: 'changed' })
+          }
+        }
+      })
+    }
+  }
 
   private bumpVersion(): number {
     this.nextVersion = this.nextVersion >= MAX_U32 ? 1 : this.nextVersion + 1
     return this.nextVersion
   }
 
-  private resolveBoundSession(rowId: number): { sessionId: string; view: SessionView | undefined } {
+  private currentAccountId(): string | null {
+    try {
+      const id = this.crossHost?.accountId?.()
+      return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
+    } catch {
+      return null
+    }
+  }
+
+  private crossHostCacheKey(rowId: number, hostId: string): string {
+    return `${rowId}:${hostId}`
+  }
+
+  private resolveBoundSession(
+    rowId: number,
+    options?: { allowArchived?: boolean },
+  ): { sessionId: string; view: SessionView | undefined; archived: boolean } {
     const sessionId = this.context.session(rowId)
     if (typeof sessionId !== 'string' || !sessionId || !this.context.listed(sessionId)) {
       throw new PreviewError('session_not_started')
     }
     const dirSummary = this.context.sessionDirectory.get(sessionId)
-    if (dirSummary && dirSummary.archivedAt != null) {
+    const archived = dirSummary?.archivedAt != null
+    if (archived && !options?.allowArchived) {
       throw new PreviewError('session_closed')
     }
     const view = this.context.recoverySession?.(rowId)
     if (view && view.id !== sessionId) {
       throw new PreviewError('conflict')
     }
-    return { sessionId, view }
+    return { sessionId, view, archived }
   }
 
-  private async fetchLiveSessionSummary(sessionId: string): Promise<SessionSummary> {
-    const listed = await this.context.port.request('sessions.list', { excludeArchived: true })
+  private async fetchLiveSessionSummary(
+    sessionId: string,
+    options?: { allowArchived?: boolean },
+  ): Promise<SessionSummary> {
+    const listed = await this.context.port.request(
+      'sessions.list',
+      options?.allowArchived ? {} : { excludeArchived: true },
+    )
     if (!Array.isArray(listed)) throw new PreviewError('request_failed')
     const found = listed.find((item) => item.id === sessionId)
     if (!found) throw new PreviewError('not_found')
-    if (found.archivedAt != null) throw new PreviewError('session_closed')
+    if (found.archivedAt != null && !options?.allowArchived)
+      throw new PreviewError('session_closed')
     if (!userSession(found)) throw new PreviewError('operation_restricted')
     return found
   }
@@ -664,11 +871,9 @@ export class HandoffService {
         for (const node of projected.nodes) {
           branchLookup.set(node.id, { isCurrent: node.isCurrent })
         }
-        let reason: BranchUnavailableReason | null = null
-        if (rewound) reason = 'rewound'
-        else if (idleReason === 'starting') reason = 'starting'
-        else if (!idle) reason = 'running'
-        else if (projected.nodes.length === 0) reason = 'empty'
+        const branchBlock = detectBranchBlockReason(summary, view)
+        let reason: BranchUnavailableReason | null = branchBlock
+        if (reason === null && projected.nodes.length === 0) reason = 'empty'
 
         branchesSection = {
           supported: true,
@@ -689,6 +894,43 @@ export class HandoffService {
       }
     }
 
+    // 4. Cross-host paired computers and optional editable origin context preview.
+    const accountId = this.currentAccountId()
+    const remoteHub = this.crossHost?.remoteHub
+    const candidateHosts = remoteHub
+      ? projectCrossHostTargets(remoteHub.knownHosts(), accountId)
+      : []
+    let contextPreview = ''
+    if (candidateHosts.length > 0 && summary.archivedAt == null && summary.origin !== 'subagent') {
+      let threadSnapshot: SessionSnapshot | null
+      try {
+        threadSnapshot = await this.context.port.request('sessions.snapshot', { sessionId })
+      } catch {
+        threadSnapshot = null
+      }
+      const projectName = summary.scratch
+        ? null
+        : summary.projectPath
+            .replace(/[\\/]+$/, '')
+            .split(/[\\/]/)
+            .pop() || null
+      contextPreview = buildCrossHostContextPreview(threadSnapshot, {
+        sessionTitle: summary.title?.trim() || 'Session',
+        projectName,
+      })
+    }
+    const crossHostSection = buildCrossHostSection({
+      summary,
+      rewound,
+      remoteHub,
+      currentAccountId: accountId,
+      contextPreview,
+    })
+    const crossHostLookup = new Map<string, WireCrossHostTarget>()
+    for (const host of crossHostSection.hosts) {
+      crossHostLookup.set(host.hostId, host)
+    }
+
     const version = this.bumpVersion()
     this.snapshots.set(rowId, {
       rowId,
@@ -699,6 +941,7 @@ export class HandoffService {
       delegateTargets: delegateLookup,
       branchTargets: branchLookup,
       supportsBranches,
+      crossHostTargets: crossHostLookup,
     })
 
     return {
@@ -722,6 +965,222 @@ export class HandoffService {
       },
       delegate: delegateSection,
       branches: branchesSection,
+      crossHost: crossHostSection,
+    }
+  }
+
+  /**
+   * Lightweight branch tree fetch for the inline top-of-conversation Branch Navigator.
+   * Works even when the session is running, rewound, or archived (reporting the exact
+   * block reason while still letting the user inspect the branch tree).
+   */
+  private async inspectBranches(rowId: number): Promise<WireBranchesResult> {
+    const { sessionId, view, archived } = this.resolveBoundSession(rowId, { allowArchived: true })
+    const [summary, agentStatuses] = await Promise.all([
+      this.fetchLiveSessionSummary(sessionId, { allowArchived: true }),
+      this.context.port.request('agents.list', undefined),
+    ])
+    if (!Array.isArray(agentStatuses)) throw new PreviewError('request_failed')
+
+    const currentAgent = agentStatuses.find((item) => item.id === summary.agentId)
+    const supportsBranches =
+      currentAgent?.capabilities?.branches === true && summary.origin !== 'subagent'
+
+    let branchesSection: WireHandoffSnapshot['branches']
+    const branchLookup = new Map<string, { isCurrent: boolean }>()
+
+    if (summary.origin === 'subagent') {
+      branchesSection = {
+        supported: false,
+        reason: 'subagent',
+        activeLeafId: null,
+        branchCount: 0,
+        hasBranches: false,
+        nodes: [],
+      }
+    } else if (!supportsBranches) {
+      branchesSection = {
+        supported: false,
+        reason: 'unsupported',
+        activeLeafId: null,
+        branchCount: 0,
+        hasBranches: false,
+        nodes: [],
+      }
+    } else {
+      try {
+        const rawBranches = await this.context.port.request('sessions.branches', { sessionId })
+        const projected = projectBranchNodes(rawBranches)
+        for (const node of projected.nodes) {
+          branchLookup.set(node.id, { isCurrent: node.isCurrent })
+        }
+        const branchBlock = detectBranchBlockReason(summary, view, archived)
+        let reason: BranchUnavailableReason | null = branchBlock
+        if (reason === null && projected.nodes.length === 0) reason = 'empty'
+
+        branchesSection = {
+          supported: true,
+          reason,
+          ...projected,
+        }
+      } catch (error: unknown) {
+        const code = mapHostError(error, 'request_failed')
+        branchesSection = {
+          supported: code !== 'operation_restricted',
+          reason: code === 'operation_restricted' ? 'unsupported' : 'failed',
+          error: code,
+          activeLeafId: null,
+          branchCount: 0,
+          hasBranches: false,
+          nodes: [],
+        }
+      }
+    }
+
+    const existing = this.snapshots.get(rowId)
+    const version = this.bumpVersion()
+    this.snapshots.set(rowId, {
+      rowId,
+      sessionId,
+      version,
+      currentAgentId: summary.agentId,
+      switchTargets:
+        existing && existing.sessionId === sessionId ? existing.switchTargets : new Map(),
+      delegateTargets:
+        existing && existing.sessionId === sessionId ? existing.delegateTargets : new Map(),
+      branchTargets: branchLookup,
+      supportsBranches,
+      crossHostTargets:
+        existing && existing.sessionId === sessionId ? existing.crossHostTargets : new Map(),
+    })
+
+    return {
+      action: 'branches',
+      version,
+      branches: branchesSection,
+    }
+  }
+
+  private async runCrossHostTarget(
+    rowId: number,
+    req: Extract<ParsedRequest, { action: 'crossHostTarget' }>,
+  ): Promise<WireCrossHostTargetDataResult> {
+    const { sessionId } = this.resolveBoundSession(rowId)
+    const remoteHub = this.crossHost?.remoteHub
+    if (!remoteHub) throw new PreviewError('operation_restricted')
+    const summary = await this.fetchLiveSessionSummary(sessionId)
+    const { wire, cached } = await inspectCrossHostTarget({
+      remoteHub,
+      hostId: req.hostId,
+      originAgentId: summary.agentId,
+      currentAccountId: this.currentAccountId(),
+      timeoutMs: this.crossHost?.probeTimeoutMs,
+      mapError: mapHostError,
+    })
+    this.crossHostTargetCache.set(this.crossHostCacheKey(rowId, req.hostId), cached)
+    return wire
+  }
+
+  private async runCrossHostDelegate(
+    rowId: number,
+    req: Extract<ParsedRequest, { action: 'crossHostDelegate' }>,
+  ): Promise<WireCrossHostDelegateResult> {
+    const { sessionId, view } = this.resolveBoundSession(rowId)
+    const snapshot = this.requireSnapshot(rowId, sessionId, req.version)
+    const remoteHub = this.crossHost?.remoteHub
+    if (!remoteHub) throw new PreviewError('operation_restricted')
+    if (!isAgentId(req.targetAgentId) || harnessOf(req.targetAgentId) === 'fake-agent') {
+      throw new PreviewError('invalid_request')
+    }
+
+    const cachedHost = snapshot.crossHostTargets.get(req.targetHostId)
+    if (!cachedHost || !cachedHost.selectable) {
+      throw new PreviewError('operation_restricted')
+    }
+    const cachedTargetData = this.crossHostTargetCache.get(
+      this.crossHostCacheKey(rowId, req.targetHostId),
+    )
+    if (!cachedTargetData) {
+      throw new PreviewError('conflict')
+    }
+    const cachedAgent = cachedTargetData.agents.get(req.targetAgentId)
+    if (!cachedAgent || !cachedAgent.selectable) {
+      throw new PreviewError('operation_restricted')
+    }
+    let targetProjectName: string | null = null
+    if (req.targetProjectPath !== null) {
+      const cachedProject = cachedTargetData.projects.get(req.targetProjectPath)
+      if (!cachedProject || cachedProject.missing) {
+        throw new PreviewError('operation_restricted')
+      }
+      targetProjectName = cachedProject.name
+    }
+
+    if (this.inFlight.has(sessionId)) throw new PreviewError('session_busy')
+    this.inFlight.add(sessionId)
+    try {
+      const summary = await this.fetchLiveSessionSummary(sessionId)
+      if (summary.parentId != null || summary.origin === 'subagent') {
+        throw new PreviewError('operation_restricted')
+      }
+      if (isRewoundSession(view)) throw new PreviewError('operation_restricted')
+
+      // Re-verify the target host is still paired and online in RemoteHub before dispatching.
+      const freshHosts = projectCrossHostTargets(remoteHub.knownHosts(), this.currentAccountId())
+      const freshHost = freshHosts.find((item) => item.hostId === req.targetHostId)
+      if (!freshHost) throw new PreviewError('not_found')
+      if (!freshHost.selectable) throw new PreviewError('agent_unavailable')
+
+      const originHostName = this.crossHost?.selfName?.() || defaultLocalHostName()
+      const originSessionTitle = sanitizeNullableDisplay(summary.title, MAX_NAME_CHARS) ?? 'Session'
+      const params = buildCrossHostDispatchParams({
+        originSessionId: sessionId,
+        originHostName,
+        originSessionTitle,
+        targetHost: freshHost,
+        targetProjectPath: req.targetProjectPath,
+        targetProjectName,
+        targetAgentId: req.targetAgentId,
+        targetAgentName: cachedAgent.name,
+        taskText: req.taskText,
+        includeContext: req.includeContext,
+        contextText: req.contextText,
+        mode: req.mode,
+        worktree: req.worktree,
+        language: this.context.locale(),
+      })
+
+      const dispatched = await this.context.port.request('sessions.dispatchRemote', params)
+      // Invalidate snapshot version immediately after host accepted dispatch to prevent replay.
+      this.snapshots.delete(rowId)
+      if (
+        !isRecord(dispatched) ||
+        typeof dispatched.delegationId !== 'string' ||
+        !dispatched.delegationId.trim() ||
+        !isRecord(dispatched.summary) ||
+        typeof dispatched.summary.id !== 'string' ||
+        !dispatched.summary.id.trim()
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      const targetTitle =
+        sanitizeNullableDisplay(dispatched.summary.title, MAX_NAME_CHARS) ??
+        sanitizeDisplay(req.taskText, MAX_NAME_CHARS)
+
+      return {
+        action: 'crossHostDelegate',
+        delegationId: sanitizeDisplay(dispatched.delegationId, 128),
+        targetHostId: freshHost.hostId,
+        targetHostName: freshHost.name,
+        targetSessionId: sanitizeDisplay(dispatched.summary.id, 128),
+        targetProjectPath: req.targetProjectPath,
+        targetProjectName,
+        targetAgentId: req.targetAgentId,
+        targetAgentName: cachedAgent.name,
+        targetTitle,
+      }
+    } finally {
+      this.inFlight.delete(sessionId)
     }
   }
 
@@ -900,11 +1359,10 @@ export class HandoffService {
         this.fetchLiveSessionSummary(sessionId),
         this.context.port.request('sessions.branches', { sessionId }),
       ])
-      const idleReason = detectIdleReason(summary, view)
-      if (idleReason !== null) {
-        throw new PreviewError(idleReason === 'archived' ? 'session_closed' : 'session_busy')
-      }
-      if (isRewoundSession(view)) throw new PreviewError('operation_restricted')
+      const branchBlock = detectBranchBlockReason(summary, view)
+      if (branchBlock === 'archived') throw new PreviewError('session_closed')
+      if (branchBlock === 'rewound') throw new PreviewError('operation_restricted')
+      if (branchBlock !== null) throw new PreviewError('session_busy')
       const beforeProjected = projectBranchNodes(freshBranches)
       const freshNode = beforeProjected.nodes.find((node) => node.id === req.branchId)
       if (!freshNode) throw new PreviewError('conflict')
@@ -950,12 +1408,18 @@ export class HandoffService {
       switch (req.action) {
         case 'inspect':
           return await this.inspect(rowId)
+        case 'branches':
+          return await this.inspectBranches(rowId)
         case 'switchAgent':
           return await this.runSwitchAgent(rowId, req)
         case 'delegate':
           return await this.runDelegate(rowId, req)
         case 'switchBranch':
           return await this.runSwitchBranch(rowId, req)
+        case 'crossHostTarget':
+          return await this.runCrossHostTarget(rowId, req)
+        case 'crossHostDelegate':
+          return await this.runCrossHostDelegate(rowId, req)
       }
     } catch (error: unknown) {
       throw new PreviewError(mapHostError(error, 'request_failed'))
@@ -982,7 +1446,9 @@ export class HandoffService {
 
   async close(): Promise<void> {
     this.closed = true
+    this.unsubRemoteHub?.()
     this.snapshots.clear()
+    this.crossHostTargetCache.clear()
     this.inFlight.clear()
   }
 }

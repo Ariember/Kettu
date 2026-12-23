@@ -2,12 +2,17 @@
 //! agent detail subpage, and add-agent flow for both `--live` and isolated preview.
 mod add;
 pub(crate) use add::AddDialog;
+mod bridge_panels;
+mod capabilities;
 mod google;
+mod harness_settings;
 mod keys;
 pub(crate) use keys::KeyDialog;
 mod models;
+mod providers_panel;
 mod proxy;
 mod signin;
+mod usage_reset;
 pub(crate) use proxy::AgentProxyEditor;
 
 pub(super) use crate::ui::agents::agent_mark;
@@ -76,6 +81,7 @@ struct AgentViewItem {
     isolation_mode: Option<String>,
     isolation_shared_config: Option<bool>,
     takes_start_mode: bool,
+    takes_optional_permission_modes: bool,
     start_mode: Option<String>,
     modes: Vec<LiveSettingsChoice>,
     models: Vec<LiveSettingsChoice>,
@@ -138,6 +144,7 @@ impl From<&LiveSettingsAgent> for AgentViewItem {
             isolation_mode: a.isolation_mode.clone(),
             isolation_shared_config: a.isolation_shared_config,
             takes_start_mode: a.takes_start_mode,
+            takes_optional_permission_modes: a.takes_optional_permission_modes,
             start_mode: a.start_mode.clone(),
             modes: a.modes.clone(),
             models: a.models.clone(),
@@ -306,6 +313,7 @@ fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
             }
         }),
         takes_start_mode: true,
+        takes_optional_permission_modes: p.harness_id == "pi",
         start_mode: p.start_mode.clone(),
         modes: preview_modes_for(p.harness_id),
         models: preview_models_for(p.harness_id),
@@ -344,7 +352,17 @@ fn preview_addable(settings: &super::Settings) -> Vec<LiveAddableHarness> {
                 .preview_agents
                 .iter()
                 .any(|agent| agent.harness_id == h.id && agent.is_default);
-            let multi_agent = matches!(h.id.as_str(), "claude-code" | "codex" | "antigravity");
+            let multi_agent = matches!(
+                h.id.as_str(),
+                "claude-code"
+                    | "codex"
+                    | "deepseek"
+                    | "codebuddy"
+                    | "antigravity"
+                    | "zcode"
+                    | "kiro"
+                    | "trae"
+            );
             if !can_use_default && !multi_agent {
                 return None;
             }
@@ -1088,6 +1106,73 @@ fn render_agents_common(
 
             let open_id = agent.id.clone();
             let open_takes_compact = agent.takes_auto_compact;
+            let can_reorder = agents.len() > 1 && this.live_settings.agents_action_token.is_none();
+            let can_move_up = can_reorder && idx > 0 && agents[idx - 1].disabled == agent.disabled;
+            let can_move_down =
+                can_reorder && idx + 1 < agents.len() && agents[idx + 1].disabled == agent.disabled;
+            let all_ids: Vec<String> = agents.iter().map(|a| a.id.clone()).collect();
+            let reorder_controls = (agents.len() > 1).then(|| {
+                let ids_up = all_ids.clone();
+                let ids_down = all_ids.clone();
+                row()
+                    .flex_shrink_0()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .id(("agent-order-up", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(SharedString::from(t.tr("Move up", "上移")))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .justify_center()
+                            .rounded(px(5.))
+                            .when(!can_move_up, |el| el.opacity(0.25))
+                            .when(can_move_up, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(t.c("shell-hover")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let mut next = ids_up.clone();
+                                        next.swap(idx, idx - 1);
+                                        if live {
+                                            this.reorder_live_agents(next, cx);
+                                        } else {
+                                            this.settings.preview_agents.swap(idx, idx - 1);
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .child(icon("ArrowUp01Icon", 12., t.c("shell-muted"))),
+                    )
+                    .child(
+                        row()
+                            .id(("agent-order-down", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(SharedString::from(t.tr("Move down", "下移")))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .justify_center()
+                            .rounded(px(5.))
+                            .when(!can_move_down, |el| el.opacity(0.25))
+                            .when(can_move_down, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(t.c("shell-hover")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let mut next = ids_down.clone();
+                                        next.swap(idx, idx + 1);
+                                        if live {
+                                            this.reorder_live_agents(next, cx);
+                                        } else {
+                                            this.settings.preview_agents.swap(idx, idx + 1);
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .child(icon("ArrowDown01Icon", 12., t.c("shell-muted"))),
+                    )
+            });
+
             let row_el = row()
                 .id(("agent-list-row", idx))
                 .role(gpui::Role::Button)
@@ -1115,6 +1200,7 @@ fn render_agents_common(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_settings_agent(&open_id, live, open_takes_compact, cx);
                 }))
+                .when_some(reorder_controls, |el, ctrl| el.child(ctrl))
                 .child(
                     row()
                         .flex_1()
@@ -1256,7 +1342,13 @@ fn render_agents_common(
     let default_agent_label = default_agent_found
         .map(|a| a.name.clone())
         .or_else(|| default_agent_cur.clone())
-        .unwrap_or_else(|| t.setting("general.defaultAgent.askEachTime").to_owned());
+        .unwrap_or_else(|| {
+            if this.settings.use_last_agent {
+                t.setting("general.defaultAgent.lastUsed").to_owned()
+            } else {
+                t.setting("general.defaultAgent.askEachTime").to_owned()
+            }
+        });
     let default_agent_lead = default_agent_found.map(|a| agent_mark(&a.id, 15., t));
 
     let title_input_box = row()
@@ -1299,6 +1391,7 @@ fn render_agents_common(
             el.child(models::default_menu(
                 t,
                 default_agent_cur.as_deref(),
+                this.settings.use_last_agent,
                 agents,
                 cx,
             ))
@@ -1481,6 +1574,12 @@ fn render_agents_common(
         )
     };
 
+    let draft_report_panel = if live {
+        this.render_live_draft_report_panel(window, cx)
+    } else {
+        None
+    };
+
     let task_confirm_panel = if live && this.live_settings.agents_extra.task_confirm.is_some() {
         Some(render_agent_task_confirm_card(this, cx))
     } else {
@@ -1493,6 +1592,7 @@ fn render_agents_common(
             t.setting("sections.agents"),
             t.setting("pages.agents"),
         ))
+        .when_some(draft_report_panel, |el, panel| el.child(panel))
         .child(list_header)
         .when_some(task_confirm_panel, |el, panel| el.child(panel))
         .child(list_section)
@@ -1855,14 +1955,15 @@ fn render_idle_card(
     };
 
     let mut c = card(t, false);
-    if let Some(state) = idle_release {
+    if let Some(state) = idle_release
+        && !state.fallback.is_empty()
+    {
+        let mut notices = col().id("agents-idle-fallback");
         for (fi, ver) in state.fallback.iter().enumerate() {
-            let title = if t.zh {
-                format!("Claude Code {ver} 接回后 prompt cache 连续失效")
-            } else {
-                format!("Claude Code {ver} lost the prompt cache after resuming")
-            };
-            c = c.child(
+            let title = t
+                .setting("agents.idle.fallback.title")
+                .replace("{{version}}", ver);
+            notices = notices.child(
                 col()
                     .id(("idle-fallback-notice", fi))
                     .px(px(16.))
@@ -1883,13 +1984,17 @@ fn render_idle_card(
                             .text_size(px(t.ui - 1.))
                             .line_height(px(17.))
                             .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "Idle sessions keep their agent until their cache expires, over the settings below, until Claude Code updates to another version.",
-                                "现在空闲会话在缓存过期前不释放，不按下面的设置；Claude Code 更新到别的版本后恢复。",
-                            )),
+                            .child(t.setting("agents.idle.fallback.body")),
                     ),
             );
         }
+        c = c.child(flashed.apply(
+            notices,
+            "agents-idle-fallback",
+            t,
+            true,
+            t.setting("agents.idle.fallback.title"),
+        ));
     }
     let first_row = idle_release.is_none_or(|s| s.fallback.is_empty());
     c.child(setting_block_row(
@@ -1922,6 +2027,33 @@ fn render_idle_card(
             .into_any_element(),
         ),
         body,
+    ))
+    .child(setting_block_row(
+        t,
+        ("agents-idle-compact", flashed, false),
+        (
+            t.setting("agents.idle.compact.name"),
+            Some(t.setting("agents.idle.compact.description")),
+        ),
+        Some(
+            switch_btn(
+                t,
+                "sw-agents-idle-compact",
+                this.settings.idle_compact,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.idle_compact = !this.settings.idle_compact;
+                    cx.notify();
+                },
+            )
+            .into_any_element(),
+        ),
+        div()
+            .text_size(px(t.ui - 1.))
+            .line_height(px(17.))
+            .text_color(t.c("shell-muted"))
+            .child(t.setting("agents.idle.compact.support")),
     ))
 }
 
@@ -2021,6 +2153,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.live_settings.agents_extra.confirm_logout = None;
+        self.live_settings
+            .agents_extra
+            .controls
+            .clear_agent_detail_ephemeral();
         self.settings.subpage = Some(SubPage::AgentDetail(id.to_string()));
         self.settings.open_menu = None;
         self.live_settings.agents_extra.open_compact_menu = None;
@@ -2082,7 +2218,53 @@ fn render_agent_detail_page(
         this.load_live_agent_auto_compact(&agent.id, cx);
     }
 
+    if live {
+        let controls = &this.live_settings.agents_extra.controls;
+        let need_proxy_health = controls.proxy_health.is_none();
+        let need_panel = !controls.panels.contains_key(&agent.id);
+        let need_claude =
+            agent.harness_id == "claude-code" && !controls.claude_settings.contains_key(&agent.id);
+        let need_codebuddy =
+            agent.harness_id == "codebuddy" && !controls.codebuddy_settings.contains_key(&agent.id);
+        let need_program = !controls.agent_programs.contains_key(&agent.harness_id)
+            && this
+                .live_settings
+                .agents_overview
+                .as_ref()
+                .and_then(|o| o.harnesses.iter().find(|h| h.id == agent.harness_id))
+                .is_some_and(|h| h.missing_custom_program || h.has_found_program);
+        let aid = agent.id.clone();
+        let hid = agent.harness_id.clone();
+        if need_proxy_health {
+            this.load_live_proxy_status(cx);
+        }
+        if need_panel {
+            this.load_live_agent_panel(&aid, cx);
+        }
+        if need_claude {
+            this.load_live_claude_settings(&aid, cx);
+        }
+        if need_codebuddy {
+            this.load_live_codebuddy_settings(&aid, cx);
+        }
+        if need_program {
+            this.load_live_agent_program(&hid, cx);
+        }
+    }
+
     if !this.is_remote_workspace() {
+        if live {
+            let env_vars: Vec<String> = agent
+                .sign_in_methods
+                .iter()
+                .filter(|m| m.kind == "env")
+                .flat_map(|m| m.variables.iter().map(|v| v.name.clone()))
+                .collect();
+            if !env_vars.is_empty() {
+                let refs: Vec<&str> = env_vars.iter().map(String::as_str).collect();
+                this.ensure_agent_env_inputs(&agent.id, &refs, window, cx);
+            }
+        }
         let saved = if live {
             agent.proxy.clone()
         } else {
@@ -2094,8 +2276,31 @@ fn render_agent_detail_page(
         };
         this.ensure_agent_proxy(Some(&agent.id), saved, window, cx);
     }
+    let detail_draft_report_panel = if live {
+        this.render_live_draft_report_panel(window, cx)
+    } else {
+        None
+    };
     let provider_section =
         super::providers::agent_section(this, &agent.id, &agent.name, &agent.harness_id, cx);
+    let official_disabled = this
+        .live_providers
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| {
+            snapshot
+                .agents
+                .iter()
+                .any(|a| a.agent_id == agent.id && a.official_disabled)
+        });
+    let account_expanded = !official_disabled
+        || this
+            .live_settings
+            .agents_extra
+            .controls
+            .expanded_official_account
+            .as_deref()
+            == Some(agent.id.as_str());
     let flashed = this.settings.row_state();
     let open_menu = this.settings.open_menu;
     let show_left = this.settings.usage_show_left;
@@ -2178,6 +2383,10 @@ fn render_agent_detail_page(
                 this.settings.confirm_remove_agent = false;
                 this.settings.open_menu = None;
                 this.live_settings.agents_extra.open_compact_menu = None;
+                this.live_settings
+                    .agents_extra
+                    .controls
+                    .clear_agent_detail_ephemeral();
                 this.settings.scroll_epoch += 1;
                 cx.notify();
             }))
@@ -2507,124 +2716,219 @@ fn render_agent_detail_page(
         || agent.isolation_mode.is_some()
         || !agent.sign_in_methods.is_empty()
         || agent.google_sign_in.is_some()
-        || (agent.can_logout && agent.signed_in);
+        || agent.shares_sign_in
+        || (agent.can_logout && agent.signed_in)
+        || this
+            .live_settings
+            .agents_extra
+            .controls
+            .panels
+            .get(&agent.id)
+            .is_some_and(|p| p.can_clear_credentials || p.credential_expired || p.shares_sign_in);
 
-    let account_section = has_account_rows.then(|| {
-        let refresh_acc_id = agent.id.clone();
-        let mut acc_card = card(t, false);
-        let mut first = true;
-        if let Some(label) = &account_label {
-            let is_plan = agent.account_kind == "account" && agent.harness_id != "deepseek";
-            let full_label = join_plan_tier(label, agent.account_tier.as_deref());
-            acc_card = acc_card.child(setting_row(
-                t,
-                "agent-detail-plan",
-                flashed,
-                first,
-                if is_plan {
-                    t.setting("agents.plan")
-                } else {
-                    t.tr("Sign-in method", "登录方式")
-                },
-                None,
-                div()
-                    .text_size(px(t.ui))
-                    .text_color(t.c("shell-ink"))
-                    .child(SharedString::from(full_label)),
-            ));
-            first = false;
-        }
-        if let Some(email) = &agent.account_email {
-            acc_card = acc_card.child(setting_row(
-                t,
-                "agent-detail-email",
-                flashed,
-                first,
-                t.tr("Email", "邮箱"),
-                None,
-                div()
-                    .text_size(px(t.ui))
-                    .text_color(t.c("shell-ink"))
-                    .child(SharedString::from(email.clone())),
-            ));
-            first = false;
-        }
-        if let Some(iso) = &agent.isolation_mode {
-            let is_file = iso == "file";
-            acc_card = acc_card.child(setting_row(
-                t,
-                "agent-detail-isolation",
-                flashed,
-                first,
-                t.setting("agents.antigravity.isolationRow"),
-                Some(if is_file {
-                    t.setting("agents.antigravity.isolationFileHint")
-                } else {
-                    t.setting("agents.antigravity.isolationKeychainHint")
-                }),
-                status_pill(
+    let account_section = if official_disabled && !account_expanded {
+        let expand_id = agent.id.clone();
+        Some(
+            col()
+                .child(group_head(
                     t,
-                    if is_file {
-                        PillTone::Success
-                    } else {
-                        PillTone::Neutral
-                    },
-                    if is_file {
-                        t.setting("agents.antigravity.isolationBadgeFile")
-                    } else {
-                        t.setting("agents.antigravity.isolationBadgeKeychain")
-                    },
-                ),
-            ));
-            first = false;
-        }
-        if live
-            && !this.is_remote_workspace()
-            && let Some(key_set) = agent.api_key_set
-        {
-            let (description, buttons) = keys::controls(t, agent, key_set, busy, cx);
-            acc_card = acc_card.child(setting_row(
-                t,
-                "agent-detail-apikey",
-                flashed,
-                first,
-                t.setting("agents.key.row"),
-                Some(&description),
-                buttons,
-            ));
-            first = false;
-        }
-        if live && !agent.disabled {
-            acc_card = signin::rows(this, agent, acc_card, first, cx);
-        }
-        col()
-            .child(group_head(
-                t,
-                t.tr("Account", "账号"),
-                None,
-                live.then(|| {
-                    ghost_btn(
+                    t.tr("Account", "账号"),
+                    None,
+                    Some(
+                        ghost_btn(
+                            t,
+                            "btn-expand-official-account",
+                            t.setting("agents.modelProviders.expandAccount"),
+                            cx,
+                            move |this, _, cx| {
+                                this.live_settings
+                                    .agents_extra
+                                    .controls
+                                    .expanded_official_account = Some(expand_id.clone());
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element(),
+                    ),
+                    None,
+                ))
+                .child(card(t, false).child(setting_row(
+                    t,
+                    "agent-detail-account-bypassed",
+                    flashed,
+                    true,
+                    t.setting("agents.modelProviders.accountBypassedTitle"),
+                    Some(t.setting("agents.modelProviders.accountBypassedDesc")),
+                    status_pill(
                         t,
-                        "btn-refresh-account",
-                        t.tr("Refresh", "重新读取"),
-                        cx,
-                        move |this, _, cx| {
-                            this.run_live_agent_action(
-                                "refreshAccount",
-                                json!({"action": "agentRefreshAccount", "agentId": refresh_acc_id}),
-                                cx,
-                            );
+                        PillTone::Neutral,
+                        t.setting("agents.modelProviders.officialDisabledPill"),
+                    ),
+                ))),
+        )
+    } else {
+        has_account_rows.then(|| {
+            let refresh_acc_id = agent.id.clone();
+            let mut acc_card = card(t, false);
+            let mut first = true;
+            if let Some(label) = &account_label {
+                let is_plan = agent.account_kind == "account" && agent.harness_id != "deepseek";
+                let full_label = join_plan_tier(label, agent.account_tier.as_deref());
+                acc_card = acc_card.child(setting_row(
+                    t,
+                    "agent-detail-plan",
+                    flashed,
+                    first,
+                    if is_plan {
+                        t.setting("agents.plan")
+                    } else {
+                        t.tr("Sign-in method", "登录方式")
+                    },
+                    None,
+                    div()
+                        .text_size(px(t.ui))
+                        .text_color(t.c("shell-ink"))
+                        .child(SharedString::from(full_label)),
+                ));
+                first = false;
+            }
+            if let Some(email) = &agent.account_email {
+                acc_card = acc_card.child(setting_row(
+                    t,
+                    "agent-detail-email",
+                    flashed,
+                    first,
+                    t.tr("Email", "邮箱"),
+                    None,
+                    div()
+                        .text_size(px(t.ui))
+                        .text_color(t.c("shell-ink"))
+                        .child(SharedString::from(email.clone())),
+                ));
+                first = false;
+            }
+            if let Some(iso) = &agent.isolation_mode {
+                let is_file = iso == "file";
+                acc_card = acc_card.child(setting_row(
+                    t,
+                    "agent-detail-isolation",
+                    flashed,
+                    first,
+                    t.setting("agents.antigravity.isolationRow"),
+                    Some(if is_file {
+                        t.setting("agents.antigravity.isolationFileHint")
+                    } else {
+                        t.setting("agents.antigravity.isolationKeychainHint")
+                    }),
+                    status_pill(
+                        t,
+                        if is_file {
+                            PillTone::Success
+                        } else {
+                            PillTone::Neutral
                         },
-                    )
+                        if is_file {
+                            t.setting("agents.antigravity.isolationBadgeFile")
+                        } else {
+                            t.setting("agents.antigravity.isolationBadgeKeychain")
+                        },
+                    ),
+                ));
+                first = false;
+            }
+            if live
+                && !this.is_remote_workspace()
+                && let Some(key_set) = agent.api_key_set
+            {
+                let (description, buttons) = keys::controls(t, agent, key_set, busy, cx);
+                acc_card = acc_card.child(setting_row(
+                    t,
+                    "agent-detail-apikey",
+                    flashed,
+                    first,
+                    t.setting("agents.key.row"),
+                    Some(&description),
+                    buttons,
+                ));
+                first = false;
+            }
+            if live && !agent.disabled {
+                acc_card = signin::rows(this, agent, acc_card, first, cx);
+            }
+            let header_right = (live || official_disabled).then(|| {
+                row()
+                    .gap(px(4.))
+                    .when(official_disabled, |r| {
+                        r.child(ghost_btn(
+                            t,
+                            "btn-collapse-official-account",
+                            t.setting("agents.modelProviders.collapseAccount"),
+                            cx,
+                            |this, _, cx| {
+                                this.live_settings
+                                    .agents_extra
+                                    .controls
+                                    .expanded_official_account = None;
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .when(live, |r| {
+                        r.child(ghost_btn(
+                            t,
+                            "btn-refresh-account",
+                            t.tr("Refresh", "重新读取"),
+                            cx,
+                            move |this, _, cx| {
+                                this.run_live_agent_action(
+                                    "refreshAccount",
+                                    json!({"action": "agentRefreshAccount", "agentId": refresh_acc_id}),
+                                    cx,
+                                );
+                            },
+                        ))
+                    })
                     .into_any_element()
-                }),
-                None,
-            ))
-            .child(acc_card)
-    });
+            });
+            col()
+                .child(group_head(
+                    t,
+                    t.tr("Account", "账号"),
+                    None,
+                    header_right,
+                    None,
+                ))
+                .child(acc_card)
+        })
+    };
+
+    let native_providers_section = (live && account_expanded)
+        .then(|| {
+            this.live_settings
+                .agents_extra
+                .controls
+                .panels
+                .get(&agent.id)
+                .cloned()
+        })
+        .flatten()
+        .and_then(|panel| providers_panel::render(this, agent, &panel, cx));
+
+    let reset_credits_el = (live && !official_disabled)
+        .then(|| {
+            this.live_settings
+                .agents_extra
+                .controls
+                .panels
+                .get(&agent.id)
+                .cloned()
+        })
+        .flatten()
+        .and_then(|panel| usage_reset::render(this, agent, &panel, flashed, cx));
 
     // Plan usage section
     let show_usage = !agent.disabled
+        && !official_disabled
         && agent.account_kind != "api_key"
         && agent.account_kind != "gateway"
         && !(agent.harness_id == "deepseek" && agent.account_kind == "account");
@@ -2742,6 +3046,7 @@ fn render_agent_detail_page(
                 None,
             ))
             .child(body)
+            .when_some(reset_credits_el, |el, credits| el.child(credits))
             .when_some(agent.limits_error.as_ref(), |el, err| {
                 el.child(
                     div()
@@ -2754,7 +3059,8 @@ fn render_agent_detail_page(
             })
     });
 
-    // Favorite / pinned models section (aligned with upstream FavoriteModelsGroup)
+    // Favorite / pinned models section (aligned with upstream FavoriteModelsGroup:
+    // merges official models when official is enabled + bound model providers).
     let max_pinned = if live {
         this.live_settings
             .agents_overview
@@ -2764,8 +3070,26 @@ fn render_agent_detail_page(
     } else {
         DEFAULT_MAX_PINNED_MODELS
     };
-    let favorites_section = (!agent.models.is_empty())
-        .then(|| render_favorite_models_section(this, live, agent, max_pinned, busy, cx));
+    let favorite_options = collect_favorite_model_options(
+        agent,
+        this.live_providers.snapshot.as_ref(),
+        official_disabled,
+    );
+    let saved_custom_models: Vec<String> = this.settings.workflow.models(&agent.id).to_vec();
+    let show_custom_models = !agent.disabled;
+    let favorites_section =
+        (!favorite_options.is_empty() || !saved_custom_models.is_empty() || show_custom_models)
+            .then(|| {
+                render_favorite_models_section(
+                    this,
+                    live,
+                    agent,
+                    &favorite_options,
+                    max_pinned,
+                    busy,
+                    cx,
+                )
+            });
 
     // Configuration card
     let mut cfg_card = card(t, false).child(setting_row(
@@ -2793,6 +3117,7 @@ fn render_agent_detail_page(
                     move |this, _, cx| {
                         this.settings.open_section(SectionId::Harnesses);
                         this.settings.subpage = Some(SubPage::HarnessDetail(harness.clone()));
+                        this.load_live_agent_program(&harness, cx);
                         cx.notify();
                     }
                 },
@@ -2813,7 +3138,38 @@ fn render_agent_detail_page(
         ));
     }
 
-    if agent.takes_start_mode {
+    let pi_modes_enabled = if live {
+        this.live_settings
+            .agents_overview
+            .as_ref()
+            .map(|o| o.pi_permission_modes)
+            .unwrap_or(this.settings.pi_permission_modes)
+    } else {
+        this.settings.pi_permission_modes
+    };
+
+    if agent.takes_optional_permission_modes {
+        cfg_card = cfg_card.child(setting_row(
+            t,
+            "agent-detail-pi-permission-modes",
+            flashed,
+            false,
+            t.setting("agents.piPermissionModes.name"),
+            Some(t.setting("agents.piPermissionModes.description")),
+            switch_btn(
+                t,
+                "sw-agent-pi-permission-modes",
+                pi_modes_enabled,
+                busy || agent.disabled,
+                cx,
+                move |this, _, cx| {
+                    this.set_live_pi_permission_modes(!pi_modes_enabled, cx);
+                },
+            ),
+        ));
+    }
+
+    if agent.takes_start_mode && (!agent.takes_optional_permission_modes || pi_modes_enabled) {
         let follow_label = follow_start_mode_label(&agent.harness_id, t);
         let cur_mode_label = agent
             .start_mode
@@ -2859,6 +3215,20 @@ fn render_agent_detail_page(
         && let Some(proxy) = &this.settings.agent_proxy
     {
         cfg_card = cfg_card.child(proxy.detail(this, cx));
+    }
+
+    if live
+        && agent.harness_id == "claude-code"
+        && let Some(row) = harness_settings::claude_settings_row(this, &agent.id, flashed, cx)
+    {
+        cfg_card = cfg_card.child(row);
+    }
+
+    if live
+        && agent.harness_id == "codebuddy"
+        && let Some(row) = harness_settings::codebuddy_settings_row(this, &agent.id, flashed, cx)
+    {
+        cfg_card = cfg_card.child(row);
     }
 
     // Live auto-compact configuration (driven by real host capabilities + readback)
@@ -3004,11 +3374,53 @@ fn render_agent_detail_page(
     }
 
     // Config places loaded from `agents.details` in live mode
-    if let Some(places) = this.live_settings.agent_details.get(&agent.id) {
-        for place in places {
-            cfg_card = cfg_card.child(render_config_place_row(t, place));
+    if let Some(places) = this.live_settings.agent_details.get(&agent.id).cloned() {
+        for (idx, place) in places.iter().enumerate() {
+            cfg_card = cfg_card.child(render_config_place_row(
+                this, live, &agent.id, place, idx, cx,
+            ));
         }
     }
+
+    if this.page_available(crate::Page::Marketplace) {
+        cfg_card = cfg_card.child(setting_row(
+            t,
+            "agent-detail-mcp-servers",
+            flashed,
+            false,
+            t.setting("agents.mcpServers.name"),
+            Some(t.setting("agents.mcpServers.description")),
+            ghost_btn(
+                t,
+                "btn-agent-open-mcp-servers",
+                t.setting("agents.mcpServers.open"),
+                cx,
+                |this, window, cx| this.open_installed_mcp_servers(window, cx),
+            ),
+        ));
+    }
+
+    if live {
+        cfg_card = cfg_card.child(bridge_panels::render_diagnostics_row(
+            this, agent, flashed, cx,
+        ));
+    }
+
+    let sessions_bridge_section = live
+        .then(|| bridge_panels::render_sessions_bridge_section(this, agent, flashed, cx))
+        .flatten();
+
+    let capabilities_section = live
+        .then(|| {
+            this.live_settings
+                .agents_extra
+                .controls
+                .panels
+                .get(&agent.id)
+                .cloned()
+        })
+        .flatten()
+        .and_then(|panel| capabilities::render(this, agent, &panel, flashed, cx));
 
     // Danger / Color card
     let mut danger_card = card(t, false);
@@ -3184,14 +3596,167 @@ fn render_agent_detail_page(
         None
     };
 
+    let detail_missing_program_card = if live {
+        let harness_meta = this
+            .live_settings
+            .agents_overview
+            .as_ref()
+            .and_then(|o| o.harnesses.iter().find(|h| h.id == agent.harness_id));
+        let prog = this
+            .live_settings
+            .agents_extra
+            .controls
+            .agent_programs
+            .get(&agent.harness_id);
+        let show = harness_meta.is_some_and(|h| h.missing_custom_program || h.has_found_program)
+            || prog.is_some_and(|p| p.missing_path.is_some() || p.found_path.is_some());
+        if show {
+            let binary_busy = this
+                .live_settings
+                .agents_extra
+                .controls
+                .binary_busy_for(&agent.harness_id);
+            let binary_err = this
+                .live_settings
+                .agents_extra
+                .controls
+                .agent_binary_error
+                .get(&agent.harness_id)
+                .cloned();
+            let missing_path = prog.and_then(|p| p.missing_path.as_deref());
+            let found_path = prog.and_then(|p| p.found_path.as_deref());
+            let custom_program = prog
+                .map(|p| p.custom_program)
+                .or_else(|| harness_meta.map(|h| h.custom_program))
+                .unwrap_or(false);
+            let can_choose = prog
+                .map(|p| p.can_choose)
+                .or_else(|| harness_meta.map(|h| h.can_choose_program))
+                .unwrap_or(true);
+            let desc = match missing_path {
+                Some(path) => {
+                    if t.zh {
+                        format!("之前选择的程序已不在该位置：{path}")
+                    } else {
+                        format!("The previously chosen program is no longer at {path}.")
+                    }
+                }
+                None => t
+                    .tr(
+                        "The previously chosen program could not be found.",
+                        "之前选择的程序已找不到。",
+                    )
+                    .to_owned(),
+            };
+            let mut box_card = card(t, false)
+                .p(px(14.))
+                .gap(px(8.))
+                .border_1()
+                .border_color(t.c("warning"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("shell-strong"))
+                        .child(t.tr("Selected program not found", "找不到所选程序")),
+                )
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .line_height(px(18.))
+                        .text_color(t.c("shell-muted"))
+                        .child(SharedString::from(desc)),
+                );
+            if let Some(found) = found_path {
+                let found_label = if t.zh {
+                    format!("在 PATH 中找到：{found}")
+                } else {
+                    format!("Found on PATH: {found}")
+                };
+                box_card = box_card.child(
+                    div()
+                        .font_family(this.settings.code_family())
+                        .text_size(px(t.ui - 1.5))
+                        .line_height(px(17.))
+                        .text_color(t.c("shell-ink"))
+                        .child(SharedString::from(found_label)),
+                );
+            }
+            if let Some(err) = binary_err {
+                box_card = box_card.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("danger"))
+                        .child(SharedString::from(err)),
+                );
+            }
+            let mut actions = row().flex_wrap().justify_end().gap(px(8.));
+            if custom_program {
+                let reset_harness = agent.harness_id.clone();
+                actions = actions.child(ghost_btn(
+                    t,
+                    "btn-agent-missing-reset",
+                    t.setting("agents.reset"),
+                    cx,
+                    move |this, _, cx| {
+                        if !binary_busy {
+                            this.reset_live_agent_binary(&reset_harness, cx);
+                        }
+                    },
+                ));
+            }
+            if can_choose {
+                let choose_harness = agent.harness_id.clone();
+                actions = actions.child(secondary_btn(
+                    t,
+                    "btn-agent-missing-choose",
+                    if binary_busy {
+                        t.tr("Choosing…", "处理中…")
+                    } else {
+                        t.setting("agents.chooseBinary")
+                    },
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        if !binary_busy {
+                            this.pick_live_agent_binary(&choose_harness, cx);
+                        }
+                    },
+                ));
+            }
+            if let Some(found) = found_path {
+                let use_harness = agent.harness_id.clone();
+                let found_owned = found.to_owned();
+                actions = actions.child(primary_btn(
+                    t,
+                    "btn-agent-use-found",
+                    t.tr("Use the one on PATH", "改用 PATH 中的"),
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        if !binary_busy {
+                            this.use_found_live_agent_binary(&use_harness, &found_owned, cx);
+                        }
+                    },
+                ));
+            }
+            Some(box_card.child(actions))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     col()
         .child(back_row)
         .child(header)
         .when_some(rename_bar, |el, bar| el.child(bar))
         .when_some(detail_confirm_panel, |el, panel| el.child(panel))
         .when_some(detail_task_notice, |el, notice| el.child(notice))
+        .when_some(detail_missing_program_card, |el, card| el.child(card))
         .child(enable_card)
         .when_some(account_section, |el, sec| el.child(sec))
+        .when_some(native_providers_section, |el, sec| el.child(sec))
         .when_some(provider_section, |el, sec| el.child(sec))
         .when_some(usage_section, |el, sec| el.child(sec))
         .when_some(favorites_section, |el, sec| el.child(sec))
@@ -3203,6 +3768,9 @@ fn render_agent_detail_page(
             None,
         ))
         .child(cfg_card)
+        .when_some(detail_draft_report_panel, |el, panel| el.child(panel))
+        .when_some(sessions_bridge_section, |el, sec| el.child(sec))
+        .when_some(capabilities_section, |el, sec| el.child(sec))
         .child(div().mt(px(20.)).child(danger_card))
 }
 
@@ -4149,21 +4717,43 @@ pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<
                 );
                 panel = panel.child(facts);
 
-                let mut footer = row()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(secondary_btn(
+                let can_choose_elsewhere = this
+                    .live_settings
+                    .agents_overview
+                    .as_ref()
+                    .and_then(|o| o.harnesses.iter().find(|h| h.id == offer.agent_id))
+                    .is_some_and(|h| h.can_choose_program);
+                let binary_busy = this
+                    .live_settings
+                    .agents_extra
+                    .controls
+                    .binary_busy_for(&offer.agent_id);
+                let mut footer = row().flex_wrap().justify_end().gap(px(8.));
+                if can_choose_elsewhere {
+                    let choose_harness = offer.agent_id.clone();
+                    footer = footer.child(ghost_btn(
                         t,
-                        "btn-install-confirm-cancel",
-                        t.tr("Cancel", "取消"),
-                        None,
+                        "btn-install-choose-elsewhere",
+                        t.setting("agents.install.elsewhere"),
                         cx,
-                        |this, _, cx| {
-                            this.live_settings.agents_extra.task_confirm = None;
-                            cx.notify();
+                        move |this, _, cx| {
+                            if !binary_busy {
+                                this.pick_live_agent_binary(&choose_harness, cx);
+                            }
                         },
                     ));
+                }
+                footer = footer.child(secondary_btn(
+                    t,
+                    "btn-install-confirm-cancel",
+                    t.tr("Cancel", "取消"),
+                    None,
+                    cx,
+                    |this, _, cx| {
+                        this.live_settings.agents_extra.task_confirm = None;
+                        cx.notify();
+                    },
+                ));
                 if route.installable && route.available {
                     let confirm_agent = offer.agent_id.clone();
                     let confirm_route = route.id.clone();
@@ -4393,16 +4983,108 @@ pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<
     panel
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FavoriteModelOption {
+    id: String,
+    name: String,
+    sub: Option<String>,
+}
+
+fn collect_favorite_model_options(
+    agent: &AgentViewItem,
+    snapshot: Option<&crate::providers_live::Snapshot>,
+    official_disabled: bool,
+) -> Vec<FavoriteModelOption> {
+    let mut options = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if !official_disabled {
+        for model in &agent.models {
+            if seen.insert(model.id.clone()) {
+                options.push(FavoriteModelOption {
+                    id: model.id.clone(),
+                    name: model.name.clone(),
+                    sub: (model.name != model.id).then(|| model.id.clone()),
+                });
+            }
+        }
+    }
+    if let Some(snapshot) = snapshot
+        && let Some(bound_agent) = snapshot.agents.iter().find(|a| a.agent_id == agent.id)
+    {
+        for binding in &bound_agent.bindings {
+            if matches!(
+                binding.route,
+                crate::providers_live::ProviderRoute::Unavailable { .. }
+            ) {
+                continue;
+            }
+            let Some(provider) = snapshot
+                .providers
+                .iter()
+                .find(|p| p.id == binding.provider_id && !p.disabled)
+            else {
+                continue;
+            };
+            let mut added_for_provider = false;
+            for model in provider
+                .models
+                .iter()
+                .filter(|m| m.enabled && !m.missing_upstream)
+            {
+                let choice_id = format!("kettu-provider:{}/{}", provider.id, model.id);
+                if !seen.insert(choice_id.clone()) {
+                    continue;
+                }
+                let display = model
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&model.id)
+                    .to_owned();
+                let sub = if display != model.id {
+                    format!("{} · {}", provider.name, model.id)
+                } else {
+                    provider.name.clone()
+                };
+                options.push(FavoriteModelOption {
+                    id: choice_id,
+                    name: display,
+                    sub: Some(sub),
+                });
+                added_for_provider = true;
+            }
+            if !added_for_provider
+                && let Some(main_model) = binding
+                    .main_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let choice_id = format!("kettu-provider:{}/{}", provider.id, main_model);
+                if seen.insert(choice_id.clone()) {
+                    options.push(FavoriteModelOption {
+                        id: choice_id,
+                        name: main_model.to_owned(),
+                        sub: Some(provider.name.clone()),
+                    });
+                }
+            }
+        }
+    }
+    options
+}
+
 fn render_favorite_models_section(
     this: &Workbench,
     live: bool,
     agent: &AgentViewItem,
+    options: &[FavoriteModelOption],
     max_pinned: usize,
     busy: bool,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
-    let offered_ids: Vec<&str> = agent.models.iter().map(|m| m.id.as_str()).collect();
+    let offered_ids: Vec<&str> = options.iter().map(|m| m.id.as_str()).collect();
     let active_pins: Vec<String> = agent
         .pinned_models
         .iter()
@@ -4410,12 +5092,11 @@ fn render_favorite_models_section(
         .take(max_pinned)
         .cloned()
         .collect();
-    let pinned_items: Vec<&LiveSettingsChoice> = active_pins
+    let pinned_items: Vec<&FavoriteModelOption> = active_pins
         .iter()
-        .filter_map(|id| agent.models.iter().find(|m| m.id == *id))
+        .filter_map(|id| options.iter().find(|m| m.id == *id))
         .collect();
-    let unpinned_items: Vec<&LiveSettingsChoice> = agent
-        .models
+    let unpinned_items: Vec<&FavoriteModelOption> = options
         .iter()
         .filter(|m| !active_pins.iter().any(|id| id == &m.id))
         .collect();
@@ -4456,29 +5137,45 @@ fn render_favorite_models_section(
         .into_any_element()
     });
 
-    let desc = if t.zh {
-        format!("最多固定 {max_pinned} 个模型，置顶显示在该智能体的模型菜单顶部。")
+    let desc = if options.is_empty() {
+        t.setting("agents.models.customOnlyDescription").to_owned()
+    } else if t.zh {
+        format!(
+            "最多固定 {max_pinned} 个模型，置顶显示在该智能体的模型菜单顶部；也可添加自定义或中转模型 ID。"
+        )
     } else {
-        format!("Pin up to {max_pinned} models to lead this agent’s model menu.")
+        format!(
+            "Pin up to {max_pinned} models to lead this agent’s model menu, or add custom model IDs."
+        )
     };
 
-    let body: AnyElement = if unsupported {
-        card(t, false)
-            .child(
-                div()
-                    .px(px(16.))
-                    .py(px(14.))
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr(
-                        "This host does not support managing pinned models.",
-                        "当前主机不支持管理固定模型。",
-                    )),
-            )
-            .into_any_element()
+    let saved_custom: Vec<String> = this.settings.workflow.models(&agent.id).to_vec();
+    let show_custom_ids = !agent.disabled;
+    let controls = &this.live_settings.agents_extra.controls;
+    let adding_custom = controls.custom_model_adding_for.as_deref() == Some(agent.id.as_str());
+    let custom_input = adding_custom
+        .then(|| controls.custom_model_input.clone())
+        .flatten();
+    let custom_error = adding_custom
+        .then(|| controls.custom_model_error.clone())
+        .flatten();
+
+    let mut c = card(t, false);
+    let mut row_index = 0usize;
+    if unsupported && !options.is_empty() {
+        c = c.child(
+            div()
+                .px(px(16.))
+                .py(px(14.))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(t.tr(
+                    "This host does not support managing pinned models.",
+                    "当前主机不支持管理固定模型。",
+                )),
+        );
+        row_index += 1;
     } else {
-        let mut c = card(t, false);
-        let mut row_index = 0usize;
         for (idx, model) in pinned_items.iter().enumerate() {
             let can_up = idx > 0;
             let can_down = idx + 1 < pinned_items.len();
@@ -4489,7 +5186,7 @@ fn render_favorite_models_section(
             let id_toggle = agent.id.clone();
             let pins_toggle = active_pins.clone();
             let model_toggle = model.id.clone();
-            let sub = (model.name != model.id).then_some(model.id.as_str());
+            let sub = model.sub.as_deref();
 
             let order_controls = row()
                 .flex_shrink_0()
@@ -4519,7 +5216,7 @@ fn render_favorite_models_section(
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(next) = move_pinned_model(&pins_up, idx, -1) {
                                         if live {
-                                            this.set_live_agent_pinned_models(&id_up, next, cx);
+                                            this.reorder_live_agent_pinned_models(&id_up, next, cx);
                                         } else {
                                             this.live_settings
                                                 .agents_extra
@@ -4557,7 +5254,9 @@ fn render_favorite_models_section(
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(next) = move_pinned_model(&pins_down, idx, 1) {
                                         if live {
-                                            this.set_live_agent_pinned_models(&id_down, next, cx);
+                                            this.reorder_live_agent_pinned_models(
+                                                &id_down, next, cx,
+                                            );
                                         } else {
                                             this.live_settings
                                                 .agents_extra
@@ -4577,18 +5276,16 @@ fn render_favorite_models_section(
                     busy,
                     cx,
                     move |this, _, cx| {
-                        if let Ok(next) =
+                        if live {
+                            this.pin_live_agent_model(&id_toggle, &model_toggle, false, cx);
+                        } else if let Ok(next) =
                             toggle_pinned_model(&pins_toggle, &model_toggle, max_pinned)
                         {
-                            if live {
-                                this.set_live_agent_pinned_models(&id_toggle, next, cx);
-                            } else {
-                                this.live_settings
-                                    .agents_extra
-                                    .preview_pinned
-                                    .insert(id_toggle.clone(), next);
-                                cx.notify();
-                            }
+                            this.live_settings
+                                .agents_extra
+                                .preview_pinned
+                                .insert(id_toggle.clone(), next);
+                            cx.notify();
                         }
                     },
                 ));
@@ -4614,7 +5311,7 @@ fn render_favorite_models_section(
             let id_toggle = agent.id.clone();
             let pins_toggle = active_pins.clone();
             let model_toggle = model.id.clone();
-            let sub = (model.name != model.id).then_some(model.id.as_str());
+            let sub = model.sub.as_deref();
             c = c.child(
                 row()
                     .min_h(px(48.))
@@ -4650,18 +5347,21 @@ fn render_favorite_models_section(
                                 busy || full,
                                 cx,
                                 move |this, _, cx| {
-                                    if let Ok(next) =
+                                    if live {
+                                        this.pin_live_agent_model(
+                                            &id_toggle,
+                                            &model_toggle,
+                                            true,
+                                            cx,
+                                        );
+                                    } else if let Ok(next) =
                                         toggle_pinned_model(&pins_toggle, &model_toggle, max_pinned)
                                     {
-                                        if live {
-                                            this.set_live_agent_pinned_models(&id_toggle, next, cx);
-                                        } else {
-                                            this.live_settings
-                                                .agents_extra
-                                                .preview_pinned
-                                                .insert(id_toggle.clone(), next);
-                                            cx.notify();
-                                        }
+                                        this.live_settings
+                                            .agents_extra
+                                            .preview_pinned
+                                            .insert(id_toggle.clone(), next);
+                                        cx.notify();
                                     }
                                 },
                             )),
@@ -4669,13 +5369,232 @@ fn render_favorite_models_section(
             );
             row_index += 1;
         }
-        c.into_any_element()
-    };
+    }
+
+    for (c_idx, model_id) in saved_custom.iter().enumerate() {
+        let cur_tier = this.settings.workflow.tier(&agent.id, model_id);
+        let tier_opts: [(Option<super::workflows::Tier>, &str); 4] = [
+            (None, t.setting("agents.workflow.customModels.tier.unset")),
+            (
+                Some(super::workflows::Tier::Fast),
+                t.setting("agents.workflow.customModels.tier.fast"),
+            ),
+            (
+                Some(super::workflows::Tier::Balanced),
+                t.setting("agents.workflow.customModels.tier.balanced"),
+            ),
+            (
+                Some(super::workflows::Tier::Strong),
+                t.setting("agents.workflow.customModels.tier.strong"),
+            ),
+        ];
+        let mut tier_pills = row().flex_wrap().gap(px(4.));
+        for (t_idx, (tier_val, tier_label)) in tier_opts.into_iter().enumerate() {
+            let active = cur_tier == tier_val;
+            let aid = agent.id.clone();
+            let mid = model_id.clone();
+            tier_pills = tier_pills.child(
+                div()
+                    .id(("agent-custom-model-tier", c_idx * 4 + t_idx))
+                    .role(gpui::Role::Button)
+                    .aria_selected(active)
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if active {
+                        t.c("control-on")
+                    } else {
+                        t.c("border-default")
+                    })
+                    .bg(if active {
+                        t.c("shell-accent-soft")
+                    } else {
+                        t.c("bg-app")
+                    })
+                    .text_size(px(t.ui - 1.5))
+                    .text_color(if active {
+                        t.c("control-on")
+                    } else {
+                        t.c("shell-muted")
+                    })
+                    .when(!active, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(t.c("border-strong")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.workflow.set_model_tier(&aid, &mid, tier_val);
+                                if live {
+                                    this.sync_live_settings(cx);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(SharedString::from(tier_label.to_owned())),
+            );
+        }
+        let del_agent = agent.id.clone();
+        let del_model = model_id.clone();
+        c = c.child(
+            row()
+                .flex_wrap()
+                .min_h(px(48.))
+                .py(px(8.))
+                .pl(px(16.))
+                .pr(px(12.))
+                .gap(px(10.))
+                .justify_between()
+                .when(row_index > 0, |el| {
+                    el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+                })
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(status_pill(t, PillTone::Neutral, "ID"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(this.settings.code_family())
+                                .text_size(px(t.ui - 0.5))
+                                .text_color(t.c("shell-ink"))
+                                .child(SharedString::from(model_id.clone())),
+                        ),
+                )
+                .child(
+                    row()
+                        .flex_shrink_0()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(tier_pills)
+                        .child(
+                            row()
+                                .id(("agent-custom-model-remove", c_idx))
+                                .role(gpui::Role::Button)
+                                .aria_label(t.setting("agents.workflow.customModels.remove"))
+                                .cursor_pointer()
+                                .w(px(26.))
+                                .h(px(26.))
+                                .justify_center()
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(t.c("shell-hover")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.workflow.remove_model(&del_agent, &del_model);
+                                    if live {
+                                        this.sync_live_settings(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon("Delete02Icon", 14., t.c("danger"))),
+                        ),
+                ),
+        );
+        row_index += 1;
+    }
+
+    if show_custom_ids {
+        let open_id = agent.id.clone();
+        let mut custom_foot = col()
+            .gap(px(8.))
+            .py(px(12.))
+            .pl(px(16.))
+            .pr(px(12.))
+            .when(row_index > 0, |el| {
+                el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+            })
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(row_label(
+                        t,
+                        t.setting("agents.models.customIds.name"),
+                        Some(t.setting("agents.models.customIds.description")),
+                    ))
+                    .when(!adding_custom, |el| {
+                        el.child(secondary_btn(
+                            t,
+                            "btn-agent-add-custom-model",
+                            t.setting("agents.models.customIds.addButton"),
+                            Some("Add01Icon"),
+                            cx,
+                            move |this, window, cx| {
+                                this.open_agent_custom_model_form(&open_id, window, cx);
+                            },
+                        ))
+                    }),
+            );
+        if let Some(inp) = custom_input {
+            let can_add = !inp.read(cx).value().trim().is_empty();
+            custom_foot = custom_foot.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .bg(t.c("bg-app"))
+                            .border_1()
+                            .border_color(t.c("border-default"))
+                            .child(
+                                Input::new(&inp)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .px_0()
+                                    .py_0()
+                                    .w_full()
+                                    .text_size(px(t.ui - 0.5)),
+                            ),
+                    )
+                    .child(
+                        primary_btn(
+                            t,
+                            "btn-agent-custom-model-submit",
+                            t.setting("agents.workflow.customModels.add"),
+                            None,
+                            cx,
+                            move |this, _, cx| {
+                                if can_add {
+                                    this.submit_agent_custom_model(cx);
+                                }
+                            },
+                        )
+                        .when(!can_add, |el| el.opacity(0.5).cursor_default()),
+                    )
+                    .child(ghost_btn(
+                        t,
+                        "btn-agent-custom-model-cancel",
+                        t.tr("Cancel", "取消"),
+                        cx,
+                        |this, _, cx| this.close_agent_custom_model_form(cx),
+                    )),
+            );
+        }
+        if let Some(err) = custom_error {
+            custom_foot = custom_foot.child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("danger"))
+                    .child(SharedString::from(err)),
+            );
+        }
+        c = c.child(custom_foot);
+    }
+
+    let body = c.into_any_element();
 
     col()
         .child(group_head(
             t,
-            t.setting("agents.favorites.name"),
+            t.setting("agents.models.group"),
             (!active_pins.is_empty()).then_some(active_pins.len()),
             header_right,
             Some(&desc),
@@ -5280,41 +6199,94 @@ fn render_start_mode_menu(
     list
 }
 
-fn render_config_place_row(t: Theme, place: &LiveAgentConfigPlace) -> Div {
+fn reveal_place_label(t: Theme) -> String {
+    let name = if cfg!(target_os = "macos") {
+        t.tr("Finder", "访达")
+    } else if cfg!(windows) {
+        t.tr("Explorer", "资源管理器")
+    } else {
+        t.tr("Files", "文件管理器")
+    };
+    t.setting("advanced.dataFolder.show")
+        .replace("{{name}}", name)
+}
+
+fn render_config_place_row(
+    this: &Workbench,
+    live: bool,
+    agent_id: &str,
+    place: &LiveAgentConfigPlace,
+    idx: usize,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
     let name = match place.id.as_str() {
         "folder" => t.setting("agents.config.folder"),
         "settings" => t.setting("agents.config.settings"),
         "instructions" => t.setting("agents.config.instructions"),
         other => other,
     };
-    let desc = place.env_var.as_ref().map(|env| {
-        if t.zh {
-            format!("由 {env} 指定")
-        } else {
-            format!("Set by {env}")
-        }
-    });
+    let desc = if !place.exists {
+        Some(t.setting("agents.notCreatedLine").to_owned())
+    } else {
+        place.env_var.as_ref().map(|env| {
+            if t.zh {
+                format!("由 {env} 指定")
+            } else {
+                format!("Set by {env}")
+            }
+        })
+    };
+    let revealing = this
+        .live_settings
+        .agents_extra
+        .controls
+        .reveal_place_token
+        .is_some();
+    let can_reveal = live && place.exists && !this.is_remote_workspace();
+    let aid = agent_id.to_owned();
+    let pid = place.id.clone();
     row()
         .min_h(px(52.))
         .py(px(10.))
         .pl(px(16.))
         .pr(px(14.))
-        .gap(px(16.))
+        .gap(px(12.))
         .justify_between()
         .border_t(px(0.5))
         .border_color(t.c("border-subtle"))
         .child(row_label(t, name, desc.as_deref()))
         .child(
-            div()
-                .max_w(px(280.))
-                .truncate()
-                .text_size(px(t.ui - 1.))
-                .text_color(if place.exists {
-                    t.c("shell-muted")
-                } else {
-                    t.c("shell-faint")
+            row()
+                .flex_shrink_0()
+                .gap(px(8.))
+                .when(place.exists, |el| {
+                    el.child(
+                        div()
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(SharedString::from(place.label.clone())),
+                    )
                 })
-                .child(SharedString::from(place.label.clone())),
+                .when(can_reveal, |el| {
+                    let label = reveal_place_label(t);
+                    el.child(
+                        ghost_btn(
+                            t,
+                            ("btn-agent-reveal-place", idx),
+                            &label,
+                            cx,
+                            move |this, _, cx| {
+                                if !revealing {
+                                    this.reveal_live_agent_place(&aid, &pid, cx);
+                                }
+                            },
+                        )
+                        .when(revealing, |b| b.opacity(0.5)),
+                    )
+                }),
         )
 }
 
@@ -5354,5 +6326,129 @@ mod tests {
             "ChatGPT Pro 100"
         );
         assert_eq!(join_plan_tier("Google AI Ultra", None), "Google AI Ultra");
+    }
+
+    #[test]
+    fn favorite_models_merge_bound_providers_and_respect_official_disabled() {
+        let profile = crate::settings::Settings::default()
+            .preview_agents
+            .into_iter()
+            .find(|a| a.id == "claude-code")
+            .unwrap();
+        let agent = preview_item(&profile, &[]);
+        let snapshot: crate::providers_live::Snapshot = serde_json::from_value(json!({
+            "revision": 1,
+            "providers": [
+                {
+                    "id": "relay-1",
+                    "name": "Relay",
+                    "kind": "custom",
+                    "disabled": false,
+                    "isLocal": false,
+                    "authKind": "bearer",
+                    "keyConfigured": true,
+                    "status": "connected",
+                    "enabledModelCount": 1,
+                    "totalModelCount": 2,
+                    "models": [
+                        { "id": "glm-5", "name": "GLM 5", "enabled": true, "source": "custom" },
+                        { "id": "off-model", "name": "Off", "enabled": false, "source": "custom" }
+                    ]
+                },
+                {
+                    "id": "fallback-only",
+                    "name": "MainOnly",
+                    "kind": "custom",
+                    "disabled": false,
+                    "isLocal": false,
+                    "authKind": "bearer",
+                    "keyConfigured": true,
+                    "status": "connected",
+                    "enabledModelCount": 0,
+                    "totalModelCount": 0,
+                    "models": []
+                }
+            ],
+            "agents": [
+                {
+                    "agentId": "claude-code",
+                    "name": "Claude Code",
+                    "harnessId": "claude-code",
+                    "officialDisabled": false,
+                    "supportedProtocols": ["anthropic"],
+                    "compatibleProviders": [],
+                    "bindings": [
+                        {
+                            "providerId": "relay-1",
+                            "mainModel": null,
+                            "convert": false,
+                            "terminalEnabled": false,
+                            "route": { "kind": "direct", "protocol": "anthropic" }
+                        },
+                        {
+                            "providerId": "fallback-only",
+                            "mainModel": "custom-main",
+                            "convert": true,
+                            "terminalEnabled": false,
+                            "route": {
+                                "kind": "convert",
+                                "agentProtocol": "anthropic",
+                                "upstreamProtocol": "chat"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "discovered": [],
+            "discoveredChecked": true
+        }))
+        .unwrap();
+
+        let with_official = collect_favorite_model_options(&agent, Some(&snapshot), false);
+        assert!(with_official.iter().any(|m| m.id == "claude-sonnet-4-6"));
+        assert!(
+            with_official
+                .iter()
+                .any(|m| m.id == "kettu-provider:relay-1/glm-5" && m.name == "GLM 5")
+        );
+        assert!(
+            !with_official
+                .iter()
+                .any(|m| m.id == "kettu-provider:relay-1/off-model")
+        );
+        assert!(
+            with_official
+                .iter()
+                .any(|m| m.id == "kettu-provider:fallback-only/custom-main")
+        );
+
+        let provider_only = collect_favorite_model_options(&agent, Some(&snapshot), true);
+        assert!(!provider_only.iter().any(|m| m.id == "claude-sonnet-4-6"));
+        assert_eq!(provider_only.len(), 2);
+        assert_eq!(provider_only[0].id, "kettu-provider:relay-1/glm-5");
+        assert_eq!(
+            provider_only[1].id,
+            "kettu-provider:fallback-only/custom-main"
+        );
+    }
+
+    #[test]
+    fn workflow_policy_custom_models_and_tiers_round_trip() {
+        let mut policy = super::super::workflows::Policy::default();
+        policy.add_model("claude-code", "relay/custom-1").unwrap();
+        assert_eq!(policy.models("claude-code"), &["relay/custom-1"]);
+        assert_eq!(policy.tier("claude-code", "relay/custom-1"), None);
+        policy.set_model_tier(
+            "claude-code",
+            "relay/custom-1",
+            Some(super::super::workflows::Tier::Strong),
+        );
+        assert_eq!(
+            policy.tier("claude-code", "relay/custom-1"),
+            Some(super::super::workflows::Tier::Strong)
+        );
+        policy.remove_model("claude-code", "relay/custom-1");
+        assert!(policy.models("claude-code").is_empty());
+        assert_eq!(policy.tier("claude-code", "relay/custom-1"), None);
     }
 }

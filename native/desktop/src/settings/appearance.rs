@@ -13,7 +13,8 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use super::{
-    ColorMode, FontScale, Settings, SettingsLayout,
+    CODE_SIZE_MAX, CODE_SIZE_MIN, ColorMode, DEFAULT_CODE_SIZE, DEFAULT_TEXT_SIZE, DEFAULT_UI_SIZE,
+    Settings, SettingsLayout, TEXT_SIZE_MAX, TEXT_SIZE_MIN, UI_SIZE_MAX, UI_SIZE_MIN,
     controls::{
         card, card_shadows, first_group_head, group_head, page_header, segmented,
         setting_block_row, setting_row, switch_btn,
@@ -49,6 +50,10 @@ impl Settings {
 
     pub(crate) fn reduce_motion(&self) -> bool {
         self.always_reduce_motion || self.appearance.system_motion || self.theme_reduces_motion()
+    }
+
+    pub(crate) fn allows_motion(&self, window_active: bool) -> bool {
+        !self.reduce_motion() && (self.background_motion || window_active)
     }
 }
 
@@ -281,6 +286,7 @@ pub(crate) fn render_appearance_page(
             Some(toolbar_desc),
         ))
         .child(ordering::toolbar(this, cx))
+        .children(this.plugin_slot_preferences("topbar.action", cx))
         .child(group_head(
             t,
             t.setting("appearance.groups.sidebar"),
@@ -289,6 +295,7 @@ pub(crate) fn render_appearance_page(
             None,
         ))
         .child(ordering::sidebar(this, cx))
+        .children(this.plugin_slot_preferences("sidebar.page", cx))
         .child(group_head(
             t,
             t.setting("appearance.groups.motion"),
@@ -296,29 +303,53 @@ pub(crate) fn render_appearance_page(
             None,
             None,
         ))
-        .child(card(t, false).child(setting_row(
-            t,
-            "appearance-reduce-motion",
-            this.settings.row_state(),
-            true,
-            t.setting("appearance.reduceMotion.name"),
-            Some(motion_desc),
-            segmented(
-                t,
-                "seg-reduce-motion",
-                this.settings.always_reduce_motion,
-                &[
-                    (false, t.setting("appearance.reduceMotion.system")),
-                    (true, t.setting("appearance.reduceMotion.always")),
-                ],
-                cx,
-                |this, always, window, cx| {
-                    this.settings.always_reduce_motion = always;
-                    this.theme.reduce_motion = this.settings.reduce_motion();
-                    this.apply_theme(window, cx);
-                },
-            ),
-        )))
+        .child(
+            card(t, false)
+                .child(setting_row(
+                    t,
+                    "appearance-reduce-motion",
+                    this.settings.row_state(),
+                    true,
+                    t.setting("appearance.reduceMotion.name"),
+                    Some(motion_desc),
+                    segmented(
+                        t,
+                        "seg-reduce-motion",
+                        this.settings.always_reduce_motion,
+                        &[
+                            (false, t.setting("appearance.reduceMotion.system")),
+                            (true, t.setting("appearance.reduceMotion.always")),
+                        ],
+                        cx,
+                        |this, always, window, cx| {
+                            this.settings.always_reduce_motion = always;
+                            this.theme.reduce_motion = this.settings.reduce_motion();
+                            this.apply_theme(window, cx);
+                            this.sync_live_settings(cx);
+                        },
+                    ),
+                ))
+                .child(setting_row(
+                    t,
+                    "appearance-background-motion",
+                    this.settings.row_state(),
+                    false,
+                    t.setting("appearance.backgroundMotion.name"),
+                    Some(t.setting("appearance.backgroundMotion.description")),
+                    switch_btn(
+                        t,
+                        "sw-background-motion",
+                        this.settings.background_motion,
+                        this.settings.always_reduce_motion,
+                        cx,
+                        |this, window, cx| {
+                            this.settings.background_motion = !this.settings.background_motion;
+                            this.apply_theme(window, cx);
+                            this.sync_live_settings(cx);
+                        },
+                    ),
+                )),
+        )
 }
 
 fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
@@ -346,7 +377,7 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             .line_height(px(19.5))
             .text_color(t.c("text-secondary"))
             .when(this.settings.theme_failed(), |end| {
-                end.child(themes::protected(|| {
+                end.child(themes::always_protected(|| {
                     icon("Alert02Icon", 14., t.c("warning"))
                 }))
             })
@@ -362,29 +393,53 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     .hover(|s| s.bg(t.c("shell-hover")))
     .focus_visible(|s| s.bg(t.c("control-on-tint")))
     .on_click(cx.listener(|this, _, window, cx| this.show_installed_themes(window, cx)));
-    card(t, false).child(theme).child(setting_row(
-        t,
-        "appearance-color-mode",
-        state,
-        false,
-        t.setting("appearance.colorMode.name"),
-        None,
-        segmented(
+    card(t, false)
+        .child(theme)
+        .child(setting_row(
             t,
-            "seg-color-mode",
-            this.settings.color_mode,
-            &[
-                (ColorMode::System, t.setting("appearance.colorMode.system")),
-                (ColorMode::Light, t.setting("appearance.colorMode.light")),
-                (ColorMode::Dark, t.setting("appearance.colorMode.dark")),
-            ],
-            cx,
-            |this, value, window, cx| {
-                this.settings.color_mode = value;
-                this.apply_color_mode(window, cx);
-            },
-        ),
-    ))
+            "appearance-color-mode",
+            state,
+            false,
+            t.setting("appearance.colorMode.name"),
+            None,
+            segmented(
+                t,
+                "seg-color-mode",
+                this.settings.color_mode,
+                &[
+                    (ColorMode::System, t.setting("appearance.colorMode.system")),
+                    (ColorMode::Light, t.setting("appearance.colorMode.light")),
+                    (ColorMode::Dark, t.setting("appearance.colorMode.dark")),
+                ],
+                cx,
+                |this, value, window, cx| {
+                    this.settings.color_mode = value;
+                    this.apply_color_mode(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-trust-in-kettu-look",
+            state,
+            false,
+            t.setting("appearance.trustInKettuLook.name"),
+            Some(t.setting("appearance.trustInKettuLook.description")),
+            switch_btn(
+                t,
+                "sw-trust-in-kettu-look",
+                this.settings.trust_in_kettu_look,
+                false,
+                cx,
+                |this, window, cx| {
+                    this.settings.trust_in_kettu_look = !this.settings.trust_in_kettu_look;
+                    this.settings.sync_theme_mode(this.theme.dark);
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ))
 }
 
 fn zoom_shortcut(key: &str) -> String {
@@ -404,14 +459,14 @@ fn zoom_controls(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 t.setting("appearance.zoom.zoomIn"),
                 "PlusSignIcon",
                 "=",
-                pct == 150,
+                pct >= 200,
             )
         } else {
             (
                 t.setting("appearance.zoom.zoomOut"),
                 "MinusSignIcon",
                 "-",
-                pct == 80,
+                pct <= 50,
             )
         };
         let tip = format!("{name}  {}", zoom_shortcut(key));
@@ -438,6 +493,7 @@ fn zoom_controls(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                             crate::settings_live::step_zoom(this.settings.zoom_pct, up);
                         this.settings.sync_typography_to_theme(&mut this.theme);
                         this.apply_theme(window, cx);
+                        this.sync_live_settings(cx);
                     }))
             })
             .child(icon(glyph, 14., t.c("shell-ink")))
@@ -474,6 +530,100 @@ fn zoom_controls(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                             this.settings.zoom_pct = 100;
                             this.settings.sync_typography_to_theme(&mut this.theme);
                             this.apply_theme(window, cx);
+                            this.sync_live_settings(cx);
+                        }))
+                })
+                .child(t.setting("appearance.zoom.reset")),
+        )
+}
+
+#[derive(Clone, Copy)]
+struct SizeStepper {
+    id_prefix: &'static str,
+    label: &'static str,
+    value: u8,
+    min: u8,
+    max: u8,
+    default: u8,
+}
+
+fn px_stepper(
+    t: Theme,
+    spec: SizeStepper,
+    cx: &mut Context<Workbench>,
+    on_change: impl Fn(&mut Workbench, u8, &mut Window, &mut Context<Workbench>) + Copy + 'static,
+) -> Div {
+    let value = spec.value.clamp(spec.min, spec.max);
+    let step = |up: bool| {
+        let (glyph, disabled, next) = if up {
+            (
+                "PlusSignIcon",
+                value >= spec.max,
+                value.saturating_add(1).min(spec.max),
+            )
+        } else {
+            (
+                "MinusSignIcon",
+                value <= spec.min,
+                value.saturating_sub(1).max(spec.min),
+            )
+        };
+        let aria = format!("{} {}", spec.label, if up { "+" } else { "-" });
+        row()
+            .id((spec.id_prefix, usize::from(up)))
+            .role(Role::Button)
+            .aria_label(aria)
+            .size(px(30.))
+            .justify_center()
+            .rounded(px(7.))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .when(disabled, |el| el.opacity(0.45))
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .hover(|s| s.bg(t.c("shell-hover")))
+                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_change(this, next, window, cx);
+                    }))
+            })
+            .child(icon(glyph, 14., t.c("shell-ink")))
+    };
+    let at_default = value == spec.default;
+    row()
+        .gap(px(6.))
+        .child(step(false))
+        .child(
+            row()
+                .w(px(44.))
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(t.c("shell-ink"))
+                .child(format!("{value}px")),
+        )
+        .child(step(true))
+        .child(
+            row()
+                .id((spec.id_prefix, 2usize))
+                .role(Role::Button)
+                .aria_label(t.setting("appearance.zoom.reset"))
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .text_size(px(12.5))
+                .text_color(t.c("shell-muted"))
+                .when(at_default, |el| el.opacity(0.45))
+                .when(!at_default, |el| {
+                    el.cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .hover(|s| s.bg(t.c("shell-hover")))
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_change(this, spec.default, window, cx);
                         }))
                 })
                 .child(t.setting("appearance.zoom.reset")),
@@ -483,56 +633,91 @@ fn zoom_controls(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
 fn scale(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let state = this.settings.row_state();
+    let mod_key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    };
     let desc = t
         .setting("appearance.zoom.description")
         .replace("{{zoomIn}}", &zoom_shortcut("="))
-        .replace("{{zoomOut}}", &zoom_shortcut("-"));
-    let mut sheet = card(t, false).child(setting_row(
-        t,
-        "appearance-zoom",
-        state,
-        true,
-        t.setting("appearance.zoom.name"),
-        Some(&desc),
-        zoom_controls(this, cx),
-    ));
+        .replace("{{zoomOut}}", &zoom_shortcut("-"))
+        .replace("{{mod}}", mod_key);
+    let mut sheet = card(t, false)
+        .child(setting_row(
+            t,
+            "appearance-zoom",
+            state,
+            true,
+            t.setting("appearance.zoom.name"),
+            Some(&desc),
+            zoom_controls(this, cx),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-ui-size",
+            state,
+            false,
+            t.setting("appearance.uiSize.name"),
+            Some(t.setting("appearance.uiSize.description")),
+            px_stepper(
+                t,
+                SizeStepper {
+                    id_prefix: "btn-ui-size",
+                    label: t.setting("appearance.uiSize.name"),
+                    value: this.settings.ui_size,
+                    min: UI_SIZE_MIN,
+                    max: UI_SIZE_MAX,
+                    default: DEFAULT_UI_SIZE,
+                },
+                cx,
+                |this, value, window, cx| {
+                    this.settings.ui_size = value;
+                    this.settings.sync_typography_to_theme(&mut this.theme);
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ));
     for code in [false, true] {
-        let (slot, id, key, scale) = if code {
+        let (slot, key, spec) = if code {
             (
                 "appearance-code-size",
-                "seg-code-scale",
                 "appearance.codeSize",
-                this.settings.code_scale,
+                SizeStepper {
+                    id_prefix: "btn-code-size",
+                    label: t.setting("appearance.codeSize.name"),
+                    value: this.settings.code_size,
+                    min: CODE_SIZE_MIN,
+                    max: CODE_SIZE_MAX,
+                    default: DEFAULT_CODE_SIZE,
+                },
             )
         } else {
             (
                 "appearance-text-size",
-                "seg-text-scale",
                 "appearance.textSize",
-                this.settings.text_scale,
+                SizeStepper {
+                    id_prefix: "btn-text-size",
+                    label: t.setting("appearance.textSize.name"),
+                    value: this.settings.text_size,
+                    min: TEXT_SIZE_MIN,
+                    max: TEXT_SIZE_MAX,
+                    default: DEFAULT_TEXT_SIZE,
+                },
             )
         };
         let text = |name: &str| t.setting(&format!("{key}.{name}"));
-        let selector = segmented(
-            t,
-            id,
-            scale,
-            &[
-                (FontScale::Small, text("small")),
-                (FontScale::Default, text("default")),
-                (FontScale::Large, text("large")),
-            ],
-            cx,
-            move |this, value, window, cx| {
-                if code {
-                    this.settings.code_scale = value;
-                } else {
-                    this.settings.text_scale = value;
-                    this.settings.sync_typography_to_theme(&mut this.theme);
-                }
-                this.apply_theme(window, cx);
-            },
-        );
+        let selector = px_stepper(t, spec, cx, move |this, value, window, cx| {
+            if code {
+                this.settings.code_size = value;
+            } else {
+                this.settings.text_size = value;
+            }
+            this.settings.sync_typography_to_theme(&mut this.theme);
+            this.apply_theme(window, cx);
+            this.sync_live_settings(cx);
+        });
         let preview = if code {
             div()
                 .font(this.settings.code_font())
@@ -566,10 +751,33 @@ fn scale(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 ),
         ));
     }
-    sheet
+    sheet.child(setting_row(
+        t,
+        "appearance-code-ligatures",
+        state,
+        false,
+        t.setting("appearance.codeLigatures.name"),
+        Some(t.setting("appearance.codeLigatures.description")),
+        switch_btn(
+            t,
+            "sw-code-ligatures",
+            this.settings.code_ligatures,
+            false,
+            cx,
+            |this, window, cx| {
+                this.settings.code_ligatures = !this.settings.code_ligatures;
+                this.apply_theme(window, cx);
+                this.sync_live_settings(cx);
+            },
+        ),
+    ))
 }
 
-fn prose_sample(settings: &Settings, t: Theme, text: &'static str) -> AnyElement {
+fn prose_sample_runs(
+    settings: &Settings,
+    t: Theme,
+    text: &'static str,
+) -> (String, Vec<gpui::TextRun>) {
     let (before, rest) = text
         .split_once("<code>")
         .expect("text size translation includes inline code");
@@ -586,7 +794,7 @@ fn prose_sample(settings: &Settings, t: Theme, text: &'static str) -> AnyElement
         strikethrough: None,
     };
     let ink = t.c("shell-ink");
-    let preview = gpui::StyledText::new(text).with_runs(vec![
+    let runs = vec![
         run(before.len(), settings.prose_font(), ink, None),
         run(
             code.len(),
@@ -595,7 +803,13 @@ fn prose_sample(settings: &Settings, t: Theme, text: &'static str) -> AnyElement
             Some(t.c("bg-code-inline")),
         ),
         run(after.len(), settings.prose_font(), ink, None),
-    ]);
+    ];
+    (text, runs)
+}
+
+fn prose_sample(settings: &Settings, t: Theme, text: &'static str) -> AnyElement {
+    let (text, runs) = prose_sample_runs(settings, t, text);
+    let preview = gpui::StyledText::new(text).with_runs(runs);
     div()
         .text_size(px(t.prose))
         .line_height(px(t.prose * 1.6))
@@ -620,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn text_size_does_not_resize_the_shell_and_code_has_independent_steps() {
+    fn text_size_does_not_resize_the_shell_and_ui_and_code_scale_independently() {
         let mut settings = Settings::default();
         let mut theme = Theme {
             dark: false,
@@ -630,16 +844,54 @@ mod tests {
             reduce_motion: false,
             reduce_transparency: false,
         };
-        settings.text_scale = FontScale::Large;
+        settings.text_size = 16;
         settings.sync_typography_to_theme(&mut theme);
         assert_eq!((theme.ui, theme.prose, settings.code_px()), (13., 15., 12.));
-        settings.code_scale = FontScale::Large;
-        assert_eq!(settings.code_px(), 13.);
+        settings.ui_size = 15;
+        settings.sync_typography_to_theme(&mut theme);
+        assert_eq!((theme.ui, theme.prose, settings.code_px()), (15., 15., 12.));
+        settings.code_size = 14;
+        assert_eq!(settings.code_px(), 14.);
         settings.zoom_pct = 150;
         settings.sync_typography_to_theme(&mut theme);
         assert_eq!(
             (theme.ui, theme.prose, settings.code_px()),
-            (19.5, 22.5, 19.5)
+            (22.5, 22.5, 21.)
         );
+    }
+
+    #[test]
+    fn background_motion_honors_focus_and_reduce_motion() {
+        let mut settings = Settings::default();
+        settings.set_system_motion(false);
+        assert!(settings.allows_motion(true));
+        assert!(!settings.allows_motion(false));
+        settings.background_motion = true;
+        assert!(settings.allows_motion(false));
+        settings.always_reduce_motion = true;
+        assert!(!settings.allows_motion(true));
+        assert!(!settings.allows_motion(false));
+    }
+
+    #[test]
+    fn prose_preview_inline_code_run_follows_code_ligatures_and_theme_fonts() {
+        let mut settings = Settings::default();
+        let theme = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let (_, runs_off) = prose_sample_runs(&settings, theme, "Hello <code>a => b</code> world");
+        assert_eq!(runs_off.len(), 3);
+        assert_eq!(runs_off[1].font.features.is_calt_enabled(), Some(false));
+        assert!(runs_off[0].font.features.tag_value_list().is_empty());
+
+        settings.code_ligatures = true;
+        let (_, runs_on) = prose_sample_runs(&settings, theme, "Hello <code>a => b</code> world");
+        assert_eq!(runs_on[1].font.features.is_calt_enabled(), Some(true));
+        assert!(runs_on[0].font.features.tag_value_list().is_empty());
     }
 }

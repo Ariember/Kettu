@@ -12,6 +12,7 @@ const preview = fileURLToPath(new URL('.', import.meta.url))
 const output = join(preview, '../../../out/desktop-live')
 const root = join(preview, '../../..')
 const browserHost = join(root, 'native/browser-host')
+const mcpBridge = join(root, 'native/mcp-bridge')
 const kernel = join(root, 'native/host-kernel')
 const cache = join(output, 'dev-bundle')
 
@@ -26,11 +27,13 @@ async function prepareWindowsKernel(bundle) {
 // Development builds bundle the services and lazy workers together. Invalidate
 // the whole set on edits, additions, removals or a dependency reinstall.
 async function fingerprint() {
-  const hash = createHash('sha256').update(process.version).update(root)
+  const hash = createHash('sha256').update(process.version).update(process.execPath).update(root)
   const files = ['package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'node_modules'].map((file) =>
     join(root, file),
   )
-  files.push(...['build.mjs', 'Cargo.toml', 'Cargo.lock'].map((name) => join(browserHost, name)))
+  for (const dir of [browserHost, mcpBridge]) {
+    files.push(...['build.mjs', 'Cargo.toml', 'Cargo.lock'].map((name) => join(dir, name)))
+  }
   files.push(
     ...[
       'build.mjs',
@@ -44,6 +47,7 @@ async function fingerprint() {
   for (const dir of [
     preview,
     join(browserHost, 'src'),
+    join(mcpBridge, 'src'),
     join(kernel, 'src'),
     join(root, 'src'),
     join(root, 'tools/build'),
@@ -126,6 +130,10 @@ export async function buildLiveBundle(check = false) {
       build: { outDir: bundle },
     }),
   ])
+  await promisify(execFile)(process.execPath, [join(mcpBridge, 'build.mjs'), bundle], {
+    windowsHide: true,
+  })
+  await writeFile(join(bundle, 'node.path'), process.execPath)
   if (!check) {
     await promisify(execFile)(process.execPath, [join(browserHost, 'build.mjs'), bundle], {
       windowsHide: true,

@@ -9,6 +9,7 @@ import {
   type SshCredentialMeta,
   type SshCredentialSecret,
   type SshCredentialUpsertInput,
+  type SshDraftLogin,
 } from '@shared/ssh-vault'
 import {
   inspectLocalSshKeyFile,
@@ -105,7 +106,140 @@ export async function inspectSelectedKey(raw: unknown) {
   const check = await inspectLocalSshKeyFile(file)
   if (check.status !== 'valid') throw invalid()
   // Only header metadata is safe to return to GPUI.
-  return { format: check.format, encrypted: check.encrypted === true }
+  return {
+    format: check.format,
+    encrypted: check.encrypted === true,
+    ...(check.algorithm ? { algorithm: check.algorithm } : {}),
+  }
+}
+
+export async function validateDraftLogin(
+  raw: unknown,
+  existingCredIds: ReadonlySet<string>,
+): Promise<SshDraftLogin> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw invalid()
+  const data = raw as Record<string, unknown>
+  if (data.kind === 'saved') {
+    const allowed = new Set(['kind', 'credentialId'])
+    if (Object.keys(data).some((key) => !allowed.has(key))) {
+      throw new PreviewError('unexpected_field')
+    }
+    if (!safe(data.credentialId, 128) || !data.credentialId.trim()) throw invalid()
+    if (!existingCredIds.has(data.credentialId)) throw new PreviewError('not_found')
+    return { kind: 'saved', credentialId: data.credentialId }
+  }
+  if (data.kind !== 'typed') throw invalid()
+  const checkKeys = (...keys: string[]) => {
+    const allowed = new Set(['kind', 'authType', ...keys])
+    if (Object.keys(data).some((key) => !allowed.has(key))) {
+      throw new PreviewError('unexpected_field')
+    }
+  }
+  switch (data.authType) {
+    case 'managed_password': {
+      checkKeys('password')
+      const secret = password(data.password)
+      if (!secret) throw invalid()
+      return { kind: 'typed', authType: 'managed_password', password: secret }
+    }
+    case 'managed_key': {
+      checkKeys('privateKey', 'keyFilePath', 'passphrase')
+      if (data.privateKey !== undefined && data.keyFilePath !== undefined) throw invalid()
+      const passphrase = password(data.passphrase)
+      const key =
+        data.keyFilePath !== undefined ? await importManagedKey(data.keyFilePath) : data.privateKey
+      if (
+        typeof key !== 'string' ||
+        Buffer.byteLength(key) > SSH_KEY_FILE_MAX_BYTES ||
+        key.includes('\0') ||
+        inspectSshKeyHeader(Buffer.from(key).subarray(0, 2048)).status !== 'valid'
+      ) {
+        throw invalid()
+      }
+      const privateKey = key.trim()
+      try {
+        deriveSshKeyFingerprint(privateKey, passphrase)
+      } catch {
+        throw invalid()
+      }
+      return {
+        kind: 'typed',
+        authType: 'managed_key',
+        privateKey,
+        ...(passphrase ? { passphrase } : {}),
+      }
+    }
+    case 'key_file': {
+      checkKeys('keyFilePath', 'passphrase')
+      const keyFilePath = selectedPath(data.keyFilePath)
+      await inspectSelectedKey(keyFilePath)
+      const passphrase = password(data.passphrase)
+      return {
+        kind: 'typed',
+        authType: 'key_file',
+        keyFilePath,
+        ...(passphrase ? { passphrase } : {}),
+      }
+    }
+    case 'ssh_agent': {
+      checkKeys('agentProvider', 'agentSocketPath', 'agentPublicKey')
+      const agentProvider = data.agentProvider === undefined ? 'system' : data.agentProvider
+      if (!isValidSshAgentProvider(agentProvider)) throw invalid()
+      const rawSocket = data.agentSocketPath
+      if (rawSocket !== undefined && !safe(rawSocket, 4096)) throw invalid()
+      const agentSocketPath = normalizeSshAgentSocketPath(rawSocket ?? '')
+      if (
+        (agentProvider === 'system' && agentSocketPath) ||
+        ((agentProvider === 'custom' || agentSocketPath) && !isSshAgentSocketPath(agentSocketPath))
+      ) {
+        throw invalid()
+      }
+      const filter = data.agentPublicKey
+      if (filter !== undefined && !safe(filter, 16384)) throw invalid()
+      let agentPublicKey: string | undefined
+      if (filter?.trim()) {
+        try {
+          agentPublicKey = parseSshPublicKeyFilter(filter).normalized
+        } catch {
+          throw invalid()
+        }
+      }
+      return {
+        kind: 'typed',
+        authType: 'ssh_agent',
+        agentProvider,
+        ...(agentSocketPath ? { agentSocketPath } : {}),
+        ...(agentPublicKey ? { agentPublicKey } : {}),
+      }
+    }
+    default:
+      throw invalid()
+  }
+}
+
+export async function validateInlineLogin(
+  raw: unknown,
+  existing: SshCredentialMeta | undefined,
+  saved: SshCredentialSecret | undefined,
+  encrypted: boolean,
+): Promise<{ mode: 'create' | 'update'; input: SshCredentialUpsertInput }> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw invalid()
+  const data = raw as Record<string, unknown>
+  const mode = data.mode
+  if (mode !== 'create' && mode !== 'update') throw invalid()
+  if (mode === 'update' && (!existing || data.id !== existing.id)) {
+    throw new PreviewError('not_found')
+  }
+  if (mode === 'create' && data.id !== undefined) throw invalid()
+  const { mode: _ignored, ...credFields } = data
+  void _ignored
+  const input = await credentialInput(
+    credFields,
+    mode === 'update' ? existing : undefined,
+    mode === 'update' ? saved : undefined,
+    encrypted,
+  )
+  return { mode, input }
 }
 
 export async function credentialInput(
@@ -141,15 +275,38 @@ export async function credentialInput(
       return { ...base, authType, ...(secret ? { password: secret } : {}) }
     }
     case 'managed_key': {
-      allowed('privateKey', 'keyFilePath', 'passphrase')
+      allowed('privateKey', 'keyFilePath', 'passphrase', 'clearPassphrase')
       if (!encrypted) throw restricted()
       if (data.privateKey !== undefined && data.keyFilePath !== undefined) throw invalid()
+      if (
+        data.clearPassphrase !== undefined &&
+        (data.clearPassphrase !== true || data.passphrase !== undefined)
+      ) {
+        throw invalid()
+      }
       const passphrase = password(data.passphrase)
       if (passphrase === name || saved?.passphrase === name) throw invalid()
       const key =
         data.keyFilePath !== undefined ? await importManagedKey(data.keyFilePath) : data.privateKey
-      if (key === undefined && same && saved?.privateKey && !passphrase)
+      if (key === undefined && same && saved?.privateKey) {
+        if (data.clearPassphrase === true) {
+          try {
+            deriveSshKeyFingerprint(saved.privateKey, undefined)
+          } catch {
+            throw invalid()
+          }
+          return { ...base, authType, privateKey: saved.privateKey }
+        }
+        if (passphrase !== undefined) {
+          try {
+            deriveSshKeyFingerprint(saved.privateKey, passphrase)
+          } catch {
+            throw invalid()
+          }
+          return { ...base, authType, privateKey: saved.privateKey, passphrase }
+        }
         return { ...base, authType }
+      }
       if (
         typeof key !== 'string' ||
         Buffer.byteLength(key) > SSH_KEY_FILE_MAX_BYTES ||
@@ -173,13 +330,20 @@ export async function credentialInput(
       )
         throw invalid()
       const keep = same && data.keyFilePath === undefined
+      const clearPassphrase = data.clearPassphrase === true
       const passphrase =
-        password(data.passphrase) ?? (keep && !data.clearPassphrase ? saved?.passphrase : undefined)
+        password(data.passphrase) ?? (keep && !clearPassphrase ? saved?.passphrase : undefined)
       if (passphrase && !encrypted) throw restricted()
       if (passphrase === name) throw invalid()
       const keyFilePath = selectedPath(keep ? existing?.keyFilePath : data.keyFilePath)
       await inspectSelectedKey(keyFilePath)
-      return { ...base, authType, keyFilePath, ...(passphrase ? { passphrase } : {}) }
+      return {
+        ...base,
+        authType,
+        keyFilePath,
+        ...(passphrase ? { passphrase } : {}),
+        ...(clearPassphrase ? { clearPassphrase: true } : {}),
+      }
     }
     case 'ssh_agent': {
       allowed('agentProvider', 'agentSocketPath', 'agentPublicKey')

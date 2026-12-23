@@ -1,6 +1,10 @@
 //! Local Markdown export follows features/session/conversation-markdown.ts.
 //! Export the loaded snapshot only when it contains the full thread. Omit
 //! tool output, private reasoning, draft text and unsent queue entries.
+mod plugins;
+
+pub(crate) use plugins::{ArtifactSourceFetch, State, plugin_export_icon_glyph};
+
 use crate::{Message, Workbench, ui::Theme};
 use gpui::{Context, Window};
 use std::{
@@ -15,8 +19,8 @@ enum Entry {
     Step(String),
 }
 
-struct Transcript {
-    title: String,
+pub(super) struct Transcript {
+    pub(super) title: String,
     agent: String,
     model: String,
     project: String,
@@ -76,7 +80,7 @@ pub(crate) fn suggested_name_stem(title: &str) -> String {
 }
 
 impl Transcript {
-    fn markdown(&self, t: Theme) -> String {
+    pub(super) fn markdown(&self, t: Theme) -> String {
         let mut text = format!(
             "# {}\n\n- {}{}",
             one_line(&self.title),
@@ -159,12 +163,11 @@ pub(crate) fn save(path: &Path, text: &str) -> io::Result<()> {
 }
 
 impl Workbench {
-    pub(crate) fn export_conversation(
+    pub(super) fn build_conversation_transcript(
         &mut self,
         id: usize,
-        _window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Transcript> {
         let t = self.theme;
         if self.host.as_ref().is_some_and(|h| h.has_more(id)) {
             self.notice(
@@ -174,11 +177,9 @@ impl Workbench {
                 ),
                 cx,
             );
-            return;
+            return None;
         }
-        let Some(session) = self.sessions.get(id) else {
-            return;
-        };
+        let session = self.sessions.get(id)?;
         let (_, agent, model) = self.session_agent_model(id);
         let entries = session
             .messages
@@ -198,14 +199,26 @@ impl Workbench {
                 _ => None,
             })
             .collect();
-        let title = session.title.clone();
-        let data = Transcript {
-            title: title.clone(),
+        Some(Transcript {
+            title: session.title.clone(),
             agent,
             model,
             project: session.project.clone(),
             entries,
+        })
+    }
+
+    pub(crate) fn export_conversation(
+        &mut self,
+        id: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.theme;
+        let Some(data) = self.build_conversation_transcript(id, cx) else {
+            return;
         };
+        let title = data.title.clone();
         let Some(home) = std::env::home_dir() else {
             self.notice(
                 t.tr(

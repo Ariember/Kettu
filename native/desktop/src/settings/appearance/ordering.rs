@@ -399,18 +399,206 @@ pub(super) fn toolbar(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     sheet.child(restore(this, Group::Toolbar, cx))
 }
 
+fn sidebar_style_preview(t: Theme, activity: bool) -> Div {
+    let line = |w: f32, active: bool| {
+        row()
+            .gap(px(4.))
+            .child(
+                div()
+                    .size(px(5.))
+                    .rounded(px(1.5))
+                    .bg(if active {
+                        t.c("control-on")
+                    } else {
+                        t.c("shell-faint")
+                    })
+                    .opacity(if active { 0.9 } else { 0.5 }),
+            )
+            .child(
+                div()
+                    .h(px(3.5))
+                    .w(px(w))
+                    .rounded_full()
+                    .bg(if active {
+                        t.c("shell-ink")
+                    } else {
+                        t.c("shell-muted")
+                    })
+                    .opacity(if active { 0.7 } else { 0.35 }),
+            )
+    };
+    let main = col()
+        .flex_1()
+        .h_full()
+        .p(px(7.))
+        .gap(px(5.))
+        .bg(t.c("bg-app"))
+        .child(
+            div()
+                .h(px(4.5))
+                .w(px(36.))
+                .rounded_full()
+                .bg(t.c("shell-ink"))
+                .opacity(0.45),
+        )
+        .child(
+            div()
+                .h(px(3.5))
+                .w(px(54.))
+                .rounded_full()
+                .bg(t.c("shell-muted"))
+                .opacity(0.25),
+        )
+        .child(
+            div()
+                .h(px(3.5))
+                .w(px(42.))
+                .rounded_full()
+                .bg(t.c("shell-muted"))
+                .opacity(0.25),
+        )
+        .child(
+            div()
+                .mt_auto()
+                .h(px(12.))
+                .w_full()
+                .rounded(px(4.))
+                .bg(t.c("shell-card"))
+                .border(px(0.5))
+                .border_color(t.c("border-subtle")),
+        );
+    let mut frame = row()
+        .w_full()
+        .h(px(72.))
+        .overflow_hidden()
+        .rounded(px(7.))
+        .bg(t.c("bg-sidebar"))
+        .border(px(0.5))
+        .border_color(t.c("border-default"));
+    if activity {
+        frame = frame
+            .child(
+                col()
+                    .w(px(16.))
+                    .h_full()
+                    .py(px(6.))
+                    .items_center()
+                    .gap(px(4.))
+                    .border_r(px(0.5))
+                    .border_color(t.c("border-subtle"))
+                    .children((0..4).map(|i| {
+                        div().size(px(7.)).rounded(px(2.)).bg(if i == 1 {
+                            t.c("control-on")
+                        } else {
+                            t.c("shell-faint")
+                        })
+                    })),
+            )
+            .child(
+                col()
+                    .w(px(46.))
+                    .h_full()
+                    .p(px(5.))
+                    .gap(px(4.))
+                    .border_r(px(0.5))
+                    .border_color(t.c("border-subtle"))
+                    .child(line(24., true))
+                    .child(line(20., false))
+                    .child(div().h(px(0.5)).w_full().bg(t.c("border-subtle")))
+                    .child(line(26., false))
+                    .child(line(18., false)),
+            );
+    } else {
+        frame = frame.child(
+            col()
+                .w(px(56.))
+                .h_full()
+                .p(px(5.))
+                .gap(px(3.5))
+                .border_r(px(0.5))
+                .border_color(t.c("border-subtle"))
+                .child(line(30., false))
+                .child(line(24., false))
+                .child(line(28., false))
+                .child(div().h(px(0.5)).w_full().bg(t.c("border-subtle")))
+                .child(line(26., true))
+                .child(line(22., false)),
+        );
+    }
+    frame.child(main)
+}
+
+fn sidebar_style_picker(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let activity = this.settings.activity_sidebar;
+    let narrow = this.settings.narrow_page;
+    let mut wrap = if narrow { col() } else { row().items_stretch() }.gap(px(10.));
+    for option in [false, true] {
+        let selected = activity == option;
+        let key = if option { "activity" } else { "classic" };
+        let name = t.setting(&format!("appearance.sidebarStyle.{key}.name"));
+        let desc = t.setting(&format!("appearance.sidebarStyle.{key}.description"));
+        wrap = wrap.child(
+            tile(t, ("sidebar-style", usize::from(option)), name, selected)
+                .items_start()
+                .child(sidebar_style_preview(t, option))
+                .child(tile_label(t, name, selected, None))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(15.))
+                        .text_color(t.c("shell-muted"))
+                        .child(desc),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.settings.activity_sidebar != option {
+                        this.settings.activity_sidebar = option;
+                        this.sync_live_settings(cx);
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    wrap
+}
+
 pub(super) fn sidebar(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let s = &this.settings;
     let state = s.row_state();
+    let hover_desc = if s.activity_sidebar {
+        t.setting("appearance.sidebarHover.descriptionActivity")
+    } else {
+        t.setting("appearance.sidebarHover.description")
+    };
+    let pages_heading = if s.activity_sidebar {
+        t.setting("appearance.sidebarPages.headingActivity")
+    } else {
+        t.setting("appearance.sidebarPages.headingClassic")
+    };
+    let pages_desc = if s.activity_sidebar {
+        t.setting("appearance.sidebarPages.descriptionActivity")
+    } else {
+        t.setting("appearance.sidebarPages.descriptionClassic")
+    };
     let mut sheet = card(t, false)
+        .child(setting_block_row(
+            t,
+            ("appearance-sidebar-style", state, true),
+            (
+                t.setting("appearance.sidebarStyle.name"),
+                Some(t.setting("appearance.sidebarStyle.description")),
+            ),
+            None,
+            sidebar_style_picker(this, cx),
+        ))
         .child(setting_row(
             t,
             "appearance-sidebar-hover",
             state,
-            true,
+            false,
             t.setting("appearance.sidebarHover.name"),
-            Some(t.setting("appearance.sidebarHover.description")),
+            Some(hover_desc),
             switch_btn(
                 t,
                 "sw-sidebar-hover",
@@ -446,6 +634,26 @@ pub(super) fn sidebar(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         ))
         .child(setting_row(
             t,
+            "appearance-sidebar-activity-time",
+            state,
+            false,
+            t.setting("appearance.sidebarActivityTime.name"),
+            Some(t.setting("appearance.sidebarActivityTime.description")),
+            switch_btn(
+                t,
+                "sw-sidebar-activity-time",
+                s.sidebar_activity_time,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.sidebar_activity_time = !this.settings.sidebar_activity_time;
+                    this.sync_live_settings(cx);
+                    cx.notify();
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
             "appearance-close-side-panel-with-last-tab",
             state,
             false,
@@ -469,24 +677,50 @@ pub(super) fn sidebar(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             "appearance-sidebar-pins",
             state,
             false,
-            t.setting("appearance.sidebarPins.name"),
-            Some(t.setting("appearance.sidebarPins.description")),
+            t.setting("appearance.sidebarArrangement.name"),
+            Some(t.setting("appearance.sidebarArrangement.description")),
             crate::settings::controls::segmented_small(
                 t,
                 "seg-sidebar-pins",
-                s.sidebar_pins_global,
+                s.flat_sidebar,
                 &[
-                    (false, t.setting("appearance.sidebarPins.byHost")),
-                    (true, t.setting("appearance.sidebarPins.global")),
+                    (
+                        false,
+                        t.setting("appearance.sidebarArrangement.byHost.name"),
+                    ),
+                    (true, t.setting("appearance.sidebarArrangement.flat.name")),
                 ],
                 cx,
                 |this, global, _, cx| {
-                    this.settings.sidebar_pins_global = global;
+                    this.settings.flat_sidebar = global;
                     this.sync_live_settings(cx);
                     cx.notify();
                 },
             ),
-        ));
+        ))
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(12.))
+                .pb(px(6.))
+                .gap(px(2.))
+                .border_t(px(0.5))
+                .border_color(t.c("border-subtle"))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("shell-muted"))
+                        .child(pages_heading),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(t.c("shell-faint"))
+                        .child(pages_desc),
+                ),
+        );
     for (index, page) in s.sidebar_order.into_iter().enumerate() {
         let idx = page.index();
         if !super::super::client_pages::sidebar_page_pill_visible(idx, this.live.is_some()) {

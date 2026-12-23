@@ -18,8 +18,8 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Entity, FontWeight, SharedString, Subscription,
-    Window, div, prelude::*, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Sizable as _, Size,
@@ -208,8 +208,10 @@ pub(super) struct ProjectFilesUi {
     tree_edit: Option<TreeEditKind>,
     local: Option<LocalWorkspaceState>,
     editors: HashMap<String, Entity<EditorState>>,
+    pub(super) editor_focus: Option<FocusHandle>,
     search_input: Option<Entity<InputState>>,
     draft_input: Option<Entity<InputState>>,
+    pub(super) review_input: Option<Entity<InputState>>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -324,8 +326,10 @@ impl FilesPaneState {
             tree_edit: None,
             local,
             editors: HashMap::new(),
+            editor_focus: None,
             search_input: None,
             draft_input: None,
+            review_input: None,
             subscriptions: Vec::new(),
         });
     }
@@ -741,11 +745,15 @@ fn ensure_files_inputs(
                 EditorState::new(window, cx)
                     .language(lang)
                     .soft_wrap(wrap)
+                    .searchable(true)
+                    .replaceable(false)
                     .default_value(initial)
             });
-            this.panes.files.per_project[proj_idx]
-                .editors
-                .insert(path, editor);
+            let ui = &mut this.panes.files.per_project[proj_idx];
+            if ui.editor_focus.is_none() {
+                ui.editor_focus = Some(cx.focus_handle());
+            }
+            ui.editors.insert(path, editor);
         }
     } else if let Some(file) = this.panes.projects[proj_idx]
         .files
@@ -758,8 +766,16 @@ fn ensure_files_inputs(
             EditorState::new(window, cx)
                 .language(lang)
                 .soft_wrap(wrap)
+                .searchable(true)
+                .replaceable(true)
                 .default_value(initial)
         });
+        if this.panes.files.per_project[proj_idx]
+            .editor_focus
+            .is_none()
+        {
+            this.panes.files.per_project[proj_idx].editor_focus = Some(cx.focus_handle());
+        }
         let sub = cx.subscribe(
             &editor,
             move |this: &mut Workbench, state, event: &InputEvent, cx| {
@@ -1041,7 +1057,7 @@ fn rename_open_refs(ui: &mut ProjectFilesUi, old_path: &str, new_path: &str) {
 }
 
 impl Workbench {
-    fn file_project_index(&self) -> Option<usize> {
+    pub(crate) fn file_project_index(&self) -> Option<usize> {
         let session = self.sessions.get(self.active)?;
         let key = if self.live.is_some() {
             session.workspace_folder()?
@@ -1268,14 +1284,75 @@ pub(super) fn render_files_pane(
             })
     };
 
+    let hover_overlay = is_live
+        .then(|| live::hover_preview_overlay(this, proj_idx, width, t, cx))
+        .flatten();
+
     col()
+        .relative()
         .w(px(width))
         .h(px(height))
         .bg(t.c("bg-surface"))
         .overflow_hidden()
         .child(tabbar)
         .child(body)
+        .when_some(hover_overlay, |d, card| d.child(card))
+        .when_some(
+            is_live
+                .then(|| live::context_menu::context_menu_overlay(this, proj_idx, t, cx))
+                .flatten(),
+            |d, menu| d.child(menu),
+        )
         .into_any_element()
+}
+
+struct FileTabDragGhost {
+    theme: Theme,
+    label: SharedString,
+}
+
+impl gpui::Render for FileTabDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+        let t = self.theme;
+        row()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .text_size(px(11.5))
+            .text_color(t.c("text-primary"))
+            .child(self.label.clone())
+    }
+}
+
+fn reorder_file_tab(ui: &mut ProjectFilesUi, from_idx: usize, to_idx: usize) {
+    if from_idx == to_idx || from_idx >= ui.tabs.len() || to_idx >= ui.tabs.len() {
+        return;
+    }
+    let active_path = ui
+        .active_tab
+        .and_then(|i| ui.tabs.get(i))
+        .map(|t| t.path.clone());
+    let tab = ui.tabs.remove(from_idx);
+    ui.tabs.insert(to_idx, tab);
+    if let Some(path) = active_path {
+        ui.active_tab = ui.tabs.iter().position(|t| t.path == path);
+    }
+}
+
+struct FileTabSnapshot {
+    idx: usize,
+    path: String,
+    icon_path: String,
+    name: String,
+    note: String,
+    is_preview: bool,
+    dirty: bool,
+    selected: bool,
+    change_status: Option<crate::files_live::ChangeStatus>,
+    review_count: usize,
 }
 
 fn render_file_tabbar(
@@ -1286,25 +1363,31 @@ fn render_file_tabbar(
 ) -> gpui::Div {
     let ui = &this.panes.files.per_project[proj_idx];
     let project = &this.panes.projects[proj_idx];
+    let project_key = project.key.clone();
     let is_local = ui.is_local();
     let rail_open = ui.rail_open;
     let rail_wide = ui.rail_wide;
     let active_idx = ui.active_tab;
 
-    let mut basename_counts: HashMap<&str, usize> = HashMap::new();
+    let mut basename_counts: HashMap<String, usize> = HashMap::new();
     for tab in &ui.tabs {
-        *basename_counts.entry(file_name(&tab.path)).or_insert(0) += 1;
+        let display = crate::files_live::root_file_display_path(&project_key, &tab.path);
+        *basename_counts
+            .entry(file_name(&display).to_owned())
+            .or_insert(0) += 1;
     }
 
-    let tab_snapshots: Vec<(usize, String, String, String, bool, bool, bool)> = ui
+    let tab_snapshots: Vec<FileTabSnapshot> = ui
         .tabs
         .iter()
         .enumerate()
         .map(|(idx, tab)| {
-            let base = file_name(&tab.path).to_string();
+            let parsed = crate::files_live::parse_root_file_tab_id(&project_key, &tab.path);
+            let display = crate::files_live::root_file_display_path(&project_key, &tab.path);
+            let base = file_name(&display).to_string();
             let dup = basename_counts.get(base.as_str()).copied().unwrap_or(0) > 1;
-            let folder_note = if dup {
-                file_name(parent_folder(&tab.path)).to_string()
+            let folder_note = if parsed.is_external || dup {
+                file_name(parent_folder(&display)).to_string()
             } else {
                 String::new()
             };
@@ -1322,16 +1405,35 @@ fn render_file_tabbar(
                         .find(|f| f.path == tab.path)
                         .is_some_and(SyntheticFile::is_dirty)
             };
+            let change_status = if this.live.is_some() && !parsed.is_external {
+                this.live_files
+                    .projects
+                    .get(&proj_idx)
+                    .and_then(|workspace| workspace.changes.status_of(&tab.path))
+            } else {
+                None
+            };
+            let review_count = if this.live.is_some() {
+                this.live_files
+                    .projects
+                    .get(&proj_idx)
+                    .map_or(0, |workspace| workspace.reviews.count_for_tab(&tab.path))
+            } else {
+                0
+            };
             let selected = active_idx == Some(idx);
-            (
+            FileTabSnapshot {
                 idx,
-                tab.path.clone(),
-                base,
-                folder_note,
-                tab.preview,
+                path: tab.path.clone(),
+                icon_path: parsed.path.to_owned(),
+                name: base,
+                note: folder_note,
+                is_preview: tab.preview,
                 dirty,
                 selected,
-            )
+                change_status,
+                review_count,
+            }
         })
         .collect();
 
@@ -1347,9 +1449,26 @@ fn render_file_tabbar(
         );
     } else {
         let mut scroll_tabs = row().h_full().gap(px(3.)).pr(px(4.));
-        for (idx, path, name, note, is_preview, dirty, selected) in tab_snapshots {
+        let is_live_tab = this.live.is_some();
+        for FileTabSnapshot {
+            idx,
+            path,
+            icon_path,
+            name,
+            note,
+            is_preview,
+            dirty,
+            selected,
+            change_status,
+            review_count,
+        } in tab_snapshots
+        {
             let tab_id: SharedString = format!("ftab-{proj_idx}-{idx}").into();
             let close_id: SharedString = format!("ftab-x-{proj_idx}-{idx}").into();
+            let drag_label: SharedString = name.clone().into();
+            let hover_tab_path = path.clone();
+            let menu_path = path.clone();
+            let hover_project_key = project_key.clone();
             scroll_tabs = scroll_tabs.child(
                 div()
                     .id(tab_id)
@@ -1363,6 +1482,45 @@ fn render_file_tabbar(
                     .max_w(px(196.))
                     .rounded(px(7.))
                     .cursor_pointer()
+                    .when(is_live_tab, |d| {
+                        d.on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                live::context_menu::open_tab_context_menu(
+                                    this,
+                                    proj_idx,
+                                    idx,
+                                    menu_path.clone(),
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        )
+                    })
+                    .when(is_live_tab && !selected, |d| {
+                        d.on_hover(cx.listener(move |this, &over, _, cx| {
+                            if over {
+                                let parsed = crate::files_live::parse_root_file_tab_id(
+                                    &hover_project_key,
+                                    &hover_tab_path,
+                                );
+                                live::schedule_hover_open(
+                                    this,
+                                    proj_idx,
+                                    crate::files_live::HoverTarget {
+                                        root: parsed.is_external.then(|| parsed.root.to_owned()),
+                                        path: parsed.path.to_owned(),
+                                        is_folder: false,
+                                        range: None,
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                live::schedule_hover_close(this, proj_idx, cx);
+                            }
+                        }))
+                    })
                     .when(selected, |d| {
                         d.bg(t.c("bg-surface"))
                             .border_1()
@@ -1373,14 +1531,58 @@ fn render_file_tabbar(
                         d.text_color(t.c("text-tertiary"))
                             .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
                     })
+                    .on_drag(
+                        crate::files_live::TreeMoveDrag {
+                            index: proj_idx,
+                            workspace: project_key.clone(),
+                            paths: vec![path.clone()],
+                            folders: vec![false],
+                            tab_from_idx: Some(idx),
+                        },
+                        move |_, _, _, cx| {
+                            cx.new(|_| FileTabDragGhost {
+                                theme: t,
+                                label: drag_label.clone(),
+                            })
+                        },
+                    )
+                    .drag_over::<crate::files_live::TreeMoveDrag>(move |s, drag, _, _| {
+                        if drag.index == proj_idx
+                            && drag.tab_from_idx.is_some_and(|from| from != idx)
+                        {
+                            s.bg(t.c("control-on-tint"))
+                        } else {
+                            s
+                        }
+                    })
+                    .on_drop(cx.listener(
+                        move |this, drag: &crate::files_live::TreeMoveDrag, _, cx| {
+                            if drag.index == proj_idx
+                                && let Some(from_idx) = drag.tab_from_idx
+                                && from_idx != idx
+                            {
+                                cx.stop_propagation();
+                                reorder_file_tab(
+                                    &mut this.panes.files.per_project[proj_idx],
+                                    from_idx,
+                                    idx,
+                                );
+                                cx.notify();
+                            }
+                        },
+                    ))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         if ev.is_middle_click() {
                             this.close_file_tab(proj_idx, idx, window, cx);
                         } else {
-                            let switched_path = {
+                            let (prev_path, switched_path) = {
                                 let ui = &mut this.panes.files.per_project[proj_idx];
+                                let prev = ui
+                                    .active_tab
+                                    .and_then(|a| ui.tabs.get(a))
+                                    .map(|tab| tab.path.clone());
                                 ui.active_tab = Some(idx);
-                                if let Some(tab) = ui.tabs.get_mut(idx) {
+                                let next = if let Some(tab) = ui.tabs.get_mut(idx) {
                                     ui.selected_path = Some(tab.path.clone());
                                     if is_double_click(ev) {
                                         tab.preview = false;
@@ -1388,15 +1590,21 @@ fn render_file_tabbar(
                                     Some(tab.path.clone())
                                 } else {
                                     None
-                                }
+                                };
+                                (prev, next)
                             };
                             if let Some(ref p) = switched_path {
                                 if this.live.is_some() {
-                                    this.live_files
-                                        .projects
-                                        .entry(proj_idx)
-                                        .or_default()
-                                        .pending_reveal = Some(p.clone());
+                                    if let Some(prev) = prev_path.as_deref()
+                                        && prev != p.as_str()
+                                    {
+                                        live::auto_save_tab(this, proj_idx, prev, cx);
+                                    }
+                                    let ws = this.live_files.projects.entry(proj_idx).or_default();
+                                    ws.pending_reveal = Some(p.clone());
+                                    if ws.wide == Some(false) {
+                                        this.panes.files.per_project[proj_idx].rail_open = false;
+                                    }
                                 } else if this.panes.files.per_project[proj_idx].is_local() {
                                     request_local_file_preview(
                                         &mut this.panes,
@@ -1410,7 +1618,7 @@ fn render_file_tabbar(
                             cx.notify();
                         }
                     }))
-                    .child(file_kind_icon(&path, t))
+                    .child(file_kind_icon(&icon_path, t))
                     .child(
                         div()
                             .min_w(px(0.))
@@ -1432,6 +1640,24 @@ fn render_file_tabbar(
                                 .text_color(t.c("text-tertiary"))
                                 .child(note),
                         )
+                    })
+                    .when(review_count > 0, |d| {
+                        d.child(
+                            row()
+                                .flex_none()
+                                .px(px(4.))
+                                .gap(px(2.))
+                                .rounded(px(999.))
+                                .bg(t.c("control-on").opacity(0.14))
+                                .text_size(px(10.))
+                                .font_family(MONO_FONT)
+                                .text_color(t.c("control-on"))
+                                .child(icon("Comment01Icon", 10., t.c("control-on")))
+                                .child(format!("{review_count}")),
+                        )
+                    })
+                    .when_some(change_status, |d, status| {
+                        d.child(live::live_change_badge(status, t))
                     })
                     .when(dirty, |d| {
                         d.child(
@@ -1996,11 +2222,17 @@ fn render_local_file_stage(
                     ))
                     .with_active_line_number_color(t.c("text-primary"));
 
+                let editor_key = editor.clone();
+                let editor_focus = this.panes.files.per_project[proj_idx].editor_focus.clone();
                 div()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
                     .bg(t.c("bg-code-block"))
+                    .when_some(editor_focus, |d, handle| d.track_focus(&handle))
+                    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                        live::handle_code_editor_search_keydown(&editor_key, event, window, cx);
+                    }))
                     .child(
                         Editor::new(&editor)
                             .readonly(true)
@@ -2629,11 +2861,17 @@ fn render_synthetic_file_stage(
                     ))
                     .with_active_line_number_color(t.c("text-primary"));
 
+                let editor_key = editor.clone();
+                let editor_focus = this.panes.files.per_project[proj_idx].editor_focus.clone();
                 div()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
                     .bg(t.c("bg-code-block"))
+                    .when_some(editor_focus, |d, handle| d.track_focus(&handle))
+                    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                        live::handle_code_editor_search_keydown(&editor_key, event, window, cx);
+                    }))
                     .child(
                         Editor::new(&editor)
                             .gutter_style(gutter)
@@ -4939,5 +5177,29 @@ mod tests {
         assert_eq!(ui.active_tab, None);
         assert_eq!(ui.selected_path, None);
         assert_eq!(ui.request_close(&proj, 0), FileClose::Missing);
+    }
+
+    #[test]
+    fn tab_drag_reorder_preserves_active_tab_identity() {
+        let mut state = FilesPaneState::default();
+        let proj = ProjectData::seed_local("reorder-demo", PathBuf::from("demo"));
+        state.push_project(&proj);
+        let ui = &mut state.per_project[0];
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            ui.tabs.push(OpenTab {
+                path: name.to_string(),
+                preview: false,
+                view_mode: DocViewMode::Code,
+            });
+        }
+        ui.active_tab = Some(0);
+        reorder_file_tab(ui, 0, 2);
+        let names: Vec<&str> = ui.tabs.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(names, vec!["b.rs", "c.rs", "a.rs"]);
+        assert_eq!(ui.active_tab, Some(2));
+        reorder_file_tab(ui, 2, 1);
+        let names: Vec<&str> = ui.tabs.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(names, vec!["b.rs", "a.rs", "c.rs"]);
+        assert_eq!(ui.active_tab, Some(1));
     }
 }

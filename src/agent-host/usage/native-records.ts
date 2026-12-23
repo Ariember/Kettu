@@ -3,19 +3,50 @@
 // directly without a JavaScript fallback.
 
 import type { Platform } from '@shared/platform'
+import type { AgentId } from '@shared/thread'
 import { hostKernel } from '../native-kernel'
-import type { UsageRow } from './model'
+import type { SessionTotals, UsageRow } from './model'
 
-export interface NativeUsageRow extends Omit<UsageRow, 'cacheWrite1h' | 'cost'> {
+export interface NativeUsageRow extends Omit<UsageRow, 'cacheWrite1h' | 'cost' | 'copied'> {
   cacheWriteHour: number
   cost: number | null
+  copied?: boolean | null
+}
+
+export interface NativeModelTotal {
+  model: string
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  cacheWriteHour: number
+}
+
+export interface NativeRunningTotal {
+  seq: number
+  at: number
+  until: number | null
+  start: number | null
+  base: boolean
+  models: NativeModelTotal[]
+}
+
+export interface NativeSessionTotals {
+  sessionId: string
+  agentId: string
+  project: string | null
+  whole: boolean
+  next: number | null
+  totals: NativeRunningTotal[]
 }
 
 export interface NativeClaudeScanRequest {
   path: string
   agentId: string
+  sessionId?: string
   cursorOffset?: number
   cursorTail?: number
+  cursorState?: string
   maxInflated?: number
 }
 
@@ -26,6 +57,8 @@ export interface NativeClaudeScanResult {
   offset: number
   tail: number | null
   resumed: boolean
+  stateJson?: string | null
+  totals?: NativeSessionTotals | null
 }
 
 export interface NativeCodexTokens {
@@ -164,6 +197,7 @@ export interface NativeGrokSessionRequest {
   metaFile?: string
   agentId: string
   fallbackSessionId: string
+  fallbackProject?: string
   fallbackAt: number
   platform: Platform
   maxBytes?: number
@@ -272,6 +306,32 @@ function toUsageRow(row: NativeUsageRow, includeNullCost = false): UsageRow {
     cacheWrite1h: row.cacheWriteHour,
     turn: row.turn,
     ...(row.cost !== null || includeNullCost ? { cost: row.cost } : {}),
+    ...(row.copied === true ? { copied: true } : {}),
+  }
+}
+
+function fromNativeSessionTotals(totals: NativeSessionTotals): SessionTotals {
+  return {
+    sessionId: totals.sessionId,
+    agentId: totals.agentId as AgentId,
+    project: totals.project ?? null,
+    whole: totals.whole,
+    next: totals.next ?? null,
+    totals: totals.totals.map((item) => ({
+      seq: item.seq,
+      at: item.at,
+      until: item.until ?? null,
+      start: item.start ?? null,
+      base: item.base,
+      models: item.models.map((m) => ({
+        model: m.model,
+        input: m.input,
+        output: m.output,
+        cacheRead: m.cacheRead,
+        cacheWrite: m.cacheWrite,
+        cacheWrite1h: m.cacheWriteHour,
+      })),
+    })),
   }
 }
 
@@ -323,6 +383,8 @@ export async function scanClaudeLogNative(
   offset: number
   tail: number | null
   resumed: boolean
+  stateJson: string | null
+  totals: SessionTotals | undefined
 }> {
   const res = await withReader(signal, (reader) => reader.scanClaudeLog(request), kernel)
   return {
@@ -332,6 +394,8 @@ export async function scanClaudeLogNative(
     offset: res.offset,
     tail: res.tail,
     resumed: res.resumed,
+    stateJson: res.stateJson ?? null,
+    totals: res.totals ? fromNativeSessionTotals(res.totals) : undefined,
   }
 }
 

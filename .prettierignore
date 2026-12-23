@@ -7,3 +7,5 @@ native/mcp-bridge/target
 native/desktop/target
 native/host-kernel/target
 native/browser-host/target
+packages/plugin-api/capabilities.json
+docs/theme-components.md

@@ -83,6 +83,25 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
   }
   const VALID_PNG_BUFFER = makePng(16, 12)
+  const HIDDEN_ID = 'art_01H00000000000000000000999'
+  const OFFICE_ID = 'art_01H00000000000000000000101'
+  const watchedSet = new Set()
+  const positionsByArtifact = new Map()
+  const viewedPageByArtifact = new Map()
+  let consentRows = [
+    {
+      artifactId: WEB_ID,
+      title: 'Interactive Prototype',
+      project: '/workspace/kettu',
+      capabilities: ['files'],
+      agent: null,
+    },
+  ]
+  const consentAnswers = []
+  let webHtml = `<!doctype html><html><head><title>Interactive App &amp; Demo</title><script type="application/json" data-kettu-params>{"accent":{"type":"color","label":"Accent","value":"#2563eb"},"density":{"type":"choice","label":"Density","value":"comfortable","options":["compact","comfortable"]}}</script></head><body><h1>Dashboard</h1>${XSS_CANARY}<h2 style="color: #112233; font-size: 18px">Live Metrics</h2></body></html>`
+  let canvasSeq = 4
+  const extraCanvasNotes = []
+  const officeSaveBackConflict = { active: false }
   const docVersions = [
     {
       version: 2,
@@ -318,6 +337,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
       async request(method, params) {
         calls.push([method, params])
         switch (method) {
+          case 'artifacts.hidden':
+            return [HIDDEN_ID]
           case 'artifacts.list':
             if (failList) throw new Error(SECRET)
             if (malformedList) return { broken: true }
@@ -380,7 +401,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
               return {
                 title: item.title,
                 version: ver,
-                html: `<!doctype html><html><head><title>Interactive App &amp; Demo</title></head><body><h1>Dashboard</h1>${XSS_CANARY}<h2>Live Metrics</h2></body></html>`,
+                html: webHtml,
                 type: null,
                 files: [
                   { path: 'index.html', size: 2048, type: 'text/html' },
@@ -487,6 +508,18 @@ export async function verifyLiveArtifacts(ArtifactsService) {
               }
               return { type: 'application/json', bytes: toBuffer(JSON.stringify(book)) }
             }
+            if (params.id === WEB_ID && params.path === 'index.html') {
+              return { type: 'text/html', bytes: toBuffer(webHtml) }
+            }
+            if (params.id === WEB_ID && params.path === 'app.js') {
+              return { type: 'application/javascript', bytes: toBuffer('console.log("ok")\n') }
+            }
+            if (params.id === CANVAS_ID && params.path === 'home.html') {
+              return {
+                type: 'text/html',
+                bytes: toBuffer('<!doctype html><html><body><h2>Home Frame</h2></body></html>'),
+              }
+            }
             if (params.id === CANVAS_ID && params.path === 'canvas.json') {
               if (canvasFileOverride !== undefined) {
                 return { type: 'application/json', bytes: toBuffer(canvasFileOverride) }
@@ -509,6 +542,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                   },
                 ],
                 notes: [
+                  ...extraCanvasNotes,
                   {
                     id: 'n1',
                     canvas: 'c1',
@@ -533,7 +567,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             }
             return {
               version: canvasLiveVersionOverride ?? 2,
-              seq: 4,
+              seq: canvasSeq,
               legacy: false,
               doc: {
                 format: 1,
@@ -566,6 +600,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                   },
                 ],
                 notes: [
+                  ...extraCanvasNotes,
                   {
                     id: 'n1',
                     canvas: 'c1',
@@ -697,7 +732,180 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             if (!item) throw new Error('missing ' + SECRET)
             if (!ignoreStopSyncMutation) {
               item.projectFile = null
+              if (item.officeFile) item.officeFile = { ...item.officeFile, sync: false }
             }
+            return
+          }
+          case 'artifacts.officeSummary': {
+            if (params.path.endsWith('.docx')) {
+              return {
+                format: 'docx',
+                headings: 4,
+                tables: 1,
+                pictures: 2,
+                droppedPictures: 0,
+                headers: true,
+                comments: 1,
+                changes: false,
+              }
+            }
+            return { format: 'csv', rows: 20, columns: 4 }
+          }
+          case 'artifacts.openOfficeFile': {
+            activeItems.set(OFFICE_ID, {
+              id: OFFICE_ID,
+              title: 'Quarterly Report',
+              project: params.projectPath,
+              scratch: false,
+              sessionId: 'sess-1',
+              version: 1,
+              pages: 1,
+              canvas: false,
+              files: 1,
+              size: 1024,
+              createdAt: 1_700_000_900_000,
+              updatedAt: 1_700_000_900_000,
+              deletedAt: null,
+              type: 'document',
+              seen: 1,
+              editing: [],
+              projectFile: null,
+              officeFile: {
+                path: params.path,
+                format: params.path.endsWith('.docx') ? 'docx' : 'csv',
+                sync: params.sync,
+                ask: true,
+              },
+            })
+            return { id: OFFICE_ID }
+          }
+          case 'artifacts.saveBack': {
+            const item = activeItems.get(params.id)
+            if (!item || !item.officeFile) throw new Error('missing ' + SECRET)
+            if (officeSaveBackConflict.active && !params.replace) {
+              const err = new Error('conflict')
+              err.name = 'PortRequestError'
+              err.code = 'conflict'
+              throw err
+            }
+            item.officeFile = {
+              ...item.officeFile,
+              ...(params.sync !== undefined ? { sync: params.sync } : {}),
+              ...(params.ask !== undefined ? { ask: params.ask } : {}),
+            }
+            return { path: item.officeFile.path }
+          }
+          case 'artifacts.watch': {
+            watchedSet.add(params.id)
+            return
+          }
+          case 'artifacts.unwatch': {
+            watchedSet.delete(params.id)
+            return
+          }
+          case 'artifacts.view': {
+            viewedPageByArtifact.set(params.id, params.page)
+            return
+          }
+          case 'artifacts.position':
+            return positionsByArtifact.get(params.id) ?? null
+          case 'artifacts.keepPosition': {
+            positionsByArtifact.set(params.id, params.position)
+            return
+          }
+          case 'artifacts.deleteComment': {
+            const list = threadsByArtifact.get(params.id) ?? []
+            const idx = list.findIndex((t) => t.id === params.threadId)
+            if (idx < 0) throw new Error('missing thread')
+            list.splice(idx, 1)
+            return
+          }
+          case 'artifacts.deleteCommentMessage': {
+            const list = threadsByArtifact.get(params.id) ?? []
+            const idx = list.findIndex((t) => t.id === params.threadId)
+            if (idx < 0) throw new Error('missing thread')
+            const thread = list[idx]
+            thread.comments = thread.comments.filter((c) => c.n !== params.commentN)
+            if (thread.comments.length === 0) {
+              list.splice(idx, 1)
+              return null
+            }
+            return thread
+          }
+          case 'artifacts.repin': {
+            const list = threadsByArtifact.get(params.id) ?? []
+            const thread = list.find((t) => t.id === params.threadId)
+            if (!thread) throw new Error('missing thread')
+            thread.anchor = { ...params.anchor, missing: false }
+            return thread
+          }
+          case 'artifacts.markSent': {
+            const list = threadsByArtifact.get(params.id) ?? []
+            for (const t of list) {
+              if (params.threadIds.includes(t.id)) {
+                t.sentAt = 1_700_000_950_000
+                t.sentTo = params.sessionId
+              }
+            }
+            return
+          }
+          case 'artifacts.setParams': {
+            const item = activeItems.get(params.id)
+            if (!item) throw new Error('missing')
+            item.version += 1
+            if (params.id === WEB_ID && params.values?.accent) {
+              webHtml = webHtml.replace('#2563eb', String(params.values.accent))
+            }
+            return { version: item.version }
+          }
+          case 'artifacts.editElement': {
+            const item = activeItems.get(params.id)
+            if (!item) throw new Error('missing')
+            item.version += 1
+            if (params.id === WEB_ID && typeof params.text === 'string') {
+              webHtml = webHtml.replace('Dashboard', params.text)
+            }
+            return { version: item.version }
+          }
+          case 'artifacts.canvasOps': {
+            canvasSeq += 1
+            for (const op of params.ops) {
+              if (op.op === 'add' && op.object?.type === 'note') {
+                const note = { ...op.object }
+                delete note.type
+                extraCanvasNotes.push(note)
+              } else if (op.op === 'remove') {
+                const idx = extraCanvasNotes.findIndex((n) => n.id === op.id)
+                if (idx >= 0) extraCanvasNotes.splice(idx, 1)
+              }
+            }
+            return { seq: canvasSeq }
+          }
+          case 'artifacts.canvasConvert': {
+            const item = activeItems.get(params.id)
+            if (!item) throw new Error('missing')
+            const from = item.version
+            item.version += 1
+            return { version: item.version, from }
+          }
+          case 'artifacts.runtime': {
+            const msg = params.message
+            if (msg?.cap === 'content' && msg?.op === 'write') {
+              const item = activeItems.get(params.artifactId)
+              if (!item) throw new Error('missing')
+              item.version += 1
+              return { v: 1, id: msg.id, ok: true, value: { version: item.version } }
+            }
+            return { v: 1, id: msg?.id ?? 'x', ok: true, value: { ops: ['get'] } }
+          }
+          case 'artifacts.consent': {
+            consentAnswers.push(params)
+            return
+          }
+          case 'artifacts.consents':
+            return consentRows
+          case 'artifacts.revokeConsent': {
+            consentRows = consentRows.filter((r) => r.artifactId !== params.id)
             return
           }
           case 'artifacts.export': {
@@ -710,6 +918,21 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             const item = activeItems.get(params.id)
             if (!item) throw new Error('missing ' + SECRET)
             const ext = params.format
+            if (ext === 'md' && params.id === DOC_ID && !docOmitImages) {
+              return {
+                title: item.title,
+                files: [
+                  { path: 'index.md', bytes: toBuffer('# Doc With Images\n![a](images/a.png)\n') },
+                  {
+                    path: 'images/a.png',
+                    bytes: globalThis.Buffer.from(
+                      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+                      'base64',
+                    ),
+                  },
+                ],
+              }
+            }
             const payload =
               ext === 'csv'
                 ? `\uFEFFMetric,Value\nDAU,1200\n#sheet=${params.sheet ?? 0}`
@@ -736,11 +959,12 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             return
           }
           case 'artifacts.delete': {
-            assert.equal(
-              params.permanently,
-              undefined,
-              'ArtifactsService must never invoke permanent delete',
-            )
+            if (params.permanently) {
+              const item = deletedItems.get(params.id)
+              if (!item) throw new Error('missing deleted')
+              deletedItems.delete(params.id)
+              return
+            }
             const item = activeItems.get(params.id)
             if (!item) throw new Error('missing')
             activeItems.delete(params.id)
@@ -789,7 +1013,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     [[], 'invalid_request'],
     [{}, 'invalid_request'],
     [Object.create({ action: 'list' }), 'invalid_request'],
-    [{ action: 'erase', id: DOC_ID }, 'unsupported_op'],
+    [{ action: 'erase', id: DOC_ID }, 'invalid_request'],
+    [{ action: 'erase', id: DOC_ID, confirm: false }, 'invalid_request'],
     [{ action: 'file', id: DOC_ID, path: 'index.html' }, 'unsupported_op'],
     [{ action: 'list', extra: true }, 'unexpected_field'],
     [{ action: 'read', id: 'bad-id' }, 'invalid_request'],
@@ -799,7 +1024,6 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     [{ action: 'rename', id: DOC_ID, title: '   ' }, 'invalid_request'],
     [{ action: 'rename', id: DOC_ID, title: 'a'.repeat(121) }, 'invalid_request'],
     [{ action: 'rename', id: DOC_ID, title: 'bad\nline' }, 'invalid_request'],
-    [{ action: 'trash', id: DOC_ID }, 'invalid_request'],
     [{ action: 'trash', id: DOC_ID, confirm: false }, 'invalid_request'],
     [{ action: 'trash', id: DOC_ID, confirm: true, permanently: true }, 'unexpected_field'],
     [{ action: 'reply', id: DOC_ID, threadId: 'bad', body: 'hi' }, 'invalid_request'],
@@ -809,7 +1033,10 @@ export async function verifyLiveArtifacts(ArtifactsService) {
       'invalid_request',
     ],
     [{ action: 'resolve', id: DOC_ID, threadId: THREAD_1, resolved: 'yes' }, 'invalid_request'],
-    [{ action: 'restoreVersion', id: DOC_ID, version: 1, baseVersion: 2 }, 'invalid_request'],
+    [
+      { action: 'restoreVersion', id: DOC_ID, version: 1, baseVersion: 2, confirm: false },
+      'invalid_request',
+    ],
     [
       { action: 'restoreVersion', id: DOC_ID, version: 2, baseVersion: 2, confirm: true },
       'invalid_request',
@@ -825,7 +1052,14 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     [{ action: 'saveToProject', id: DOC_ID, version: 2, path: '.git/spec.md' }, 'invalid_path'],
     [{ action: 'saveToProject', id: DOC_ID, version: 2, path: 'docs/spec.html' }, 'invalid_path'],
     [
-      { action: 'saveToProject', id: DOC_ID, version: 2, path: 'docs/spec.md', replace: true },
+      {
+        action: 'saveToProject',
+        id: DOC_ID,
+        version: 2,
+        path: 'docs/spec.md',
+        replace: true,
+        confirmReplace: false,
+      },
       'invalid_request',
     ],
     [{ action: 'export', id: DOC_ID, version: 2, format: 'pdf' }, 'invalid_request'],
@@ -835,13 +1069,50 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     [{ action: 'export', id: SHEET_ID, version: 1, format: 'csv', sheet: -1 }, 'invalid_request'],
     [{ action: 'export', id: SHEET_ID, version: 1, format: 'csv', extra: 1 }, 'unexpected_field'],
     [
-      { action: 'stopSync', id: DOC_ID, version: 2, projectFile: 'docs/spec.md' },
-      'invalid_request',
-    ],
-    [
       { action: 'stopSync', id: DOC_ID, version: 2, projectFile: 'docs/spec.md', confirm: false },
       'invalid_request',
     ],
+    [
+      { action: 'officeSummary', projectPath: '/workspace/kettu', path: '../bad.docx' },
+      'invalid_path',
+    ],
+    [
+      { action: 'openOfficeFile', projectPath: '/workspace/kettu', path: 'a.txt', sync: true },
+      'invalid_path',
+    ],
+    [{ action: 'view', id: CANVAS_ID, page: 'bad page!' }, 'invalid_request'],
+    [
+      { action: 'keepPosition', id: DOC_ID, position: { place: { kind: 'bad' }, camera: null } },
+      'invalid_request',
+    ],
+    [{ action: 'deleteComment', id: DOC_ID, threadId: 'bad' }, 'invalid_request'],
+    [
+      { action: 'deleteCommentMessage', id: DOC_ID, threadId: THREAD_1, commentN: -1 },
+      'invalid_request',
+    ],
+    [{ action: 'markSent', id: DOC_ID, threadIds: [], sessionId: 'sess-1' }, 'invalid_request'],
+    [
+      { action: 'setParams', id: WEB_ID, baseVersion: 1, path: 'index.html', values: {} },
+      'invalid_request',
+    ],
+    [
+      {
+        action: 'editElement',
+        id: WEB_ID,
+        baseVersion: 1,
+        path: 'index.html',
+        offset: 0,
+        style: null,
+        text: null,
+      },
+      'invalid_request',
+    ],
+    [
+      { action: 'canvasOps', id: CANVAS_ID, ops: [], client: 'c1', clientSeq: 1 },
+      'invalid_request',
+    ],
+    [{ action: 'runtime', artifactId: DOC_ID, message: { bad: true } }, 'invalid_request'],
+    [{ action: 'consent', requestId: '', allow: true }, 'invalid_request'],
     [
       { action: 'stopSync', id: DOC_ID, version: 0, projectFile: 'docs/spec.md', confirm: true },
       'invalid_request',
@@ -905,7 +1176,9 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.equal(slidesSummary.agentId, null, 'fake-agent must not be projected')
   const webSummary = listed.items.find((i) => i.id === WEB_ID)
   assert.equal(webSummary.kind, 'web')
-  assert.equal(webSummary.supported, false)
+  assert.equal(webSummary.supported, true)
+  assert.deepEqual(listed.hiddenIds, [HIDDEN_ID])
+  assert.equal(listed.hiddenCount, 1)
   const canvasSummary = listed.items.find((i) => i.id === CANVAS_ID)
   assert.equal(canvasSummary.kind, 'canvas')
   assert.equal(canvasSummary.supported, true)
@@ -1508,13 +1781,26 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     () => service.handle(0, 191, { action: 'export', id: TRASH_ID, version: 1, format: 'docx' }),
     { name: 'PreviewError', code: 'conflict' },
   )
-  // Document with images returns explicit multi_file status for md (never silently drops images).
+  // Document with images exports a multi-file ready_bundle (never drops images silently).
   const multiMd = assertClean(
     await service.handle(0, 192, { action: 'export', id: DOC_ID, version: 3, format: 'md' }),
   )
   assert.equal(multiMd.action, 'export')
-  assert.equal(multiMd.status, 'multi_file')
-  assert.equal(multiMd.fileCount, 3)
+  assert.equal(multiMd.status, 'ready_bundle')
+  assert.equal(multiMd.suggestedFolder, 'Architecture Spec Final')
+  assert.equal(multiMd.files.length, 2)
+  assert.equal(multiMd.files[0].path, 'index.md')
+  assert.equal(multiMd.files[1].path, 'images/a.png')
+
+  // Web HTML artifact exports as multi-file ready_bundle (index.html + app.js) via format:'html'.
+  const webHtmlExport = assertClean(
+    await service.handle(0, 1920, { action: 'export', id: WEB_ID, version: 1, format: 'html' }),
+  )
+  assert.equal(webHtmlExport.action, 'export')
+  assert.equal(webHtmlExport.status, 'ready_bundle')
+  assert.equal(webHtmlExport.files.length, 2)
+  assert.equal(webHtmlExport.files[0].path, 'index.html')
+  assert.equal(webHtmlExport.files[1].path, 'app.js')
 
   // Clean document without images exports single .md and .docx cleanly.
   docOmitImages = true
@@ -1798,19 +2084,497 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   )
   failList = false
 
-  // 11. Host events emit sanitized payloads and stop after close().
+  // 11. Full upstream artifact capabilities: hidden, office, watch/view/position, comment ops, HTML edit/params, canvas ops/convert, runtime/writeContent, consent, erase.
+  const hiddenRes = assertClean(await service.handle(0, 301, { action: 'hidden' }))
+  assert.deepEqual(hiddenRes.ids, [HIDDEN_ID])
+  assert.equal(hiddenRes.count, 1)
+
+  const officeSum = assertClean(
+    await service.handle(0, 302, {
+      action: 'officeSummary',
+      projectPath: '/workspace/kettu',
+      path: 'reports/q1.docx',
+    }),
+  )
+  assert.equal(officeSum.summary.format, 'docx')
+  assert.equal(officeSum.summary.headings, 4)
+
+  const openedOffice = assertClean(
+    await service.handle(0, 303, {
+      action: 'openOfficeFile',
+      projectPath: '/workspace/kettu',
+      path: 'reports/q1.docx',
+      sync: false,
+    }),
+  )
+  assert.equal(openedOffice.id, OFFICE_ID)
+  assert.equal(
+    openedOffice.items.find((i) => i.id === OFFICE_ID)?.officeFile?.path,
+    'reports/q1.docx',
+  )
+
+  officeSaveBackConflict.active = true
+  await assert.rejects(
+    () =>
+      service.handle(0, 304, {
+        action: 'saveBack',
+        id: OFFICE_ID,
+        version: 1,
+        sync: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const savedBack = assertClean(
+    await service.handle(0, 305, {
+      action: 'saveBack',
+      id: OFFICE_ID,
+      version: 1,
+      sync: true,
+      ask: false,
+      replace: true,
+    }),
+  )
+  assert.equal(savedBack.path, 'reports/q1.docx')
+  assert.equal(savedBack.items.find((i) => i.id === OFFICE_ID)?.officeFile?.sync, true)
+  officeSaveBackConflict.active = false
+
+  // Direct stopSync without extra confirm works for officeFile too.
+  const stoppedOffice = assertClean(
+    await service.handle(0, 306, { action: 'stopSync', id: OFFICE_ID }),
+  )
+  assert.equal(stoppedOffice.stoppedPath, 'reports/q1.docx')
+  assert.equal(stoppedOffice.items.find((i) => i.id === OFFICE_ID)?.officeFile?.sync, false)
+
+  // watch / view / position / keepPosition / unwatch
+  assertClean(await service.handle(0, 307, { action: 'watch', id: CANVAS_ID }))
+  assert.equal(watchedSet.has(CANVAS_ID), true)
+  assertClean(await service.handle(0, 308, { action: 'view', id: CANVAS_ID, page: 'p1' }))
+  assert.equal(viewedPageByArtifact.get(CANVAS_ID), 'p1')
+  assertClean(
+    await service.handle(0, 309, {
+      action: 'keepPosition',
+      id: SLIDES_ID,
+      position: { place: { kind: 'slide', number: 2, slug: null }, camera: null },
+    }),
+  )
+  const posRes = assertClean(await service.handle(0, 310, { action: 'position', id: SLIDES_ID }))
+  assert.deepEqual(posRes.position, {
+    place: { kind: 'slide', number: 2, slug: null },
+    camera: null,
+  })
+  assertClean(await service.handle(0, 311, { action: 'unwatch', id: CANVAS_ID }))
+  assert.equal(watchedSet.has(CANVAS_ID), false)
+
+  // Comment markSent, repin, deleteCommentMessage, deleteComment
+  assertClean(
+    await service.handle(0, 312, {
+      action: 'markSent',
+      id: DOC_ID,
+      threadIds: [THREAD_1],
+      sessionId: 'sess-1',
+      sentComments: [{ threadId: THREAD_1, comments: [{ n: 0, createdAt: 1_700_000_110_000 }] }],
+    }),
+  )
+  const repinned = assertClean(
+    await service.handle(0, 313, {
+      action: 'repin',
+      id: DOC_ID,
+      threadId: THREAD_1,
+      anchor: { offset: 0, tag: 'h1', text: 'Architecture Spec' },
+    }),
+  )
+  assert.equal(repinned.thread.anchorMissing, false)
+  const afterDelMsg = assertClean(
+    await service.handle(0, 314, {
+      action: 'deleteCommentMessage',
+      id: DOC_ID,
+      threadId: THREAD_1,
+      commentN: 0,
+    }),
+  )
+  assert.ok(afterDelMsg.thread !== null)
+  const afterDelThread = assertClean(
+    await service.handle(0, 315, {
+      action: 'deleteComment',
+      id: DOC_ID,
+      threadId: THREAD_1,
+    }),
+  )
+  assert.equal(afterDelThread.threadId, THREAD_1)
+
+  // Web inspection, setParams, editElement, inspectHtml
+  const webInspectRead = assertClean(await service.handle(0, 316, { action: 'read', id: WEB_ID }))
+  assert.equal(webInspectRead.detail.content.kind, 'web')
+  assert.equal(webInspectRead.detail.content.params.length, 2)
+  assert.ok(
+    webInspectRead.detail.content.elements.some((el) => el.tag === 'h1' && el.text === 'Dashboard'),
+  )
+  const h1El = webInspectRead.detail.content.elements.find((el) => el.tag === 'h1')
+  const paramSaved = assertClean(
+    await service.handle(0, 317, {
+      action: 'setParams',
+      id: WEB_ID,
+      baseVersion: webInspectRead.detail.version,
+      path: 'index.html',
+      values: { accent: '#ef4444' },
+    }),
+  )
+  assert.equal(paramSaved.version, webInspectRead.detail.version + 1)
+  const elEdited = assertClean(
+    await service.handle(0, 318, {
+      action: 'editElement',
+      id: WEB_ID,
+      baseVersion: paramSaved.version,
+      path: 'index.html',
+      offset: h1El.offset,
+      style: { color: '#10b981' },
+      text: 'Updated Dashboard',
+    }),
+  )
+  assert.equal(elEdited.version, paramSaved.version + 1)
+  const inspected = assertClean(
+    await service.handle(0, 319, {
+      action: 'inspectHtml',
+      id: CANVAS_ID,
+      version: 1,
+      path: 'home.html',
+    }),
+  )
+  assert.deepEqual(inspected.inspection.headings, ['Home Frame'])
+
+  // Canvas live ops & legacy canvasConvert
+  const opsRes = assertClean(
+    await service.handle(0, 320, {
+      action: 'canvasOps',
+      id: CANVAS_ID,
+      client: 'gpui-test',
+      clientSeq: 1,
+      ops: [
+        {
+          op: 'add',
+          object: {
+            type: 'note',
+            id: 'n_gpui_1',
+            canvas: 'c1',
+            kind: 'sticky',
+            color: 'yellow',
+            locked: false,
+            by: null,
+            x: 120,
+            y: 140,
+            width: 220,
+            text: 'Check spacing',
+            done: false,
+          },
+        },
+      ],
+    }),
+  )
+  assert.ok(opsRes.seq >= 2)
+  assert.ok(opsRes.overview?.notes.some((n) => n.id === 'n_gpui_1'))
+  const converted = assertClean(
+    await service.handle(0, 321, { action: 'canvasConvert', id: CANVAS_ID }),
+  )
+  assert.ok(converted.version >= 2)
+
+  // Runtime + writeContent + consents + consent answer + revokeConsent
+  const rtRes = assertClean(
+    await service.handle(0, 322, {
+      action: 'runtime',
+      artifactId: WEB_ID,
+      message: { v: 1, id: 'm1', kind: 'use', cap: 'db' },
+    }),
+  )
+  assert.equal(rtRes.answer.ok, true)
+  const written = assertClean(
+    await service.handle(0, 323, {
+      action: 'writeContent',
+      id: DOC_ID,
+      baseVersion: activeItems.get(DOC_ID).version,
+      text: '# Edited directly\n\nNew content.',
+    }),
+  )
+  assert.equal(written.action, 'writeContent')
+  const consentsBefore = assertClean(await service.handle(0, 324, { action: 'consents' }))
+  assert.equal(consentsBefore.rows.length, 1)
+  assertClean(await service.handle(0, 325, { action: 'consent', requestId: 'req-1', allow: true }))
+  assert.equal(consentAnswers.length, 1)
+  const consentsAfter = assertClean(
+    await service.handle(0, 326, { action: 'revokeConsent', id: WEB_ID }),
+  )
+  assert.equal(consentsAfter.rows.length, 0)
+
+  // Permanent erase only works on already-deleted artifacts with confirm: true.
+  await assert.rejects(
+    () => service.handle(0, 327, { action: 'erase', id: DOC_ID, confirm: true }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const erased = assertClean(
+    await service.handle(0, 328, { action: 'erase', id: TRASH_ID, confirm: true }),
+  )
+  assert.equal(
+    erased.deleted.some((i) => i.id === TRASH_ID),
+    false,
+  )
+
+  // 12. Host events emit sanitized payloads and stop after close().
   emitted.length = 0
   service.receive({ type: 'artifacts.changed' })
   service.receive({ type: 'artifacts.version', id: DOC_ID, version: 3 })
   service.receive({ type: 'artifacts.seen', id: DOC_ID, version: 3 })
   service.receive({ type: 'artifacts.comments', id: DOC_ID })
+  service.receive({ type: 'artifacts.syncStopped', id: OFFICE_ID, path: 'reports/q1.docx' })
+  service.receive({ type: 'artifacts.writing', id: DOC_ID, writing: null })
+  service.receive({
+    type: 'artifacts.activity',
+    id: CANVAS_ID,
+    viewers: 2,
+    sessions: [],
+    clients: [],
+  })
+  service.receive({
+    type: 'artifacts.consentAsked',
+    ask: {
+      requestId: 'req-2',
+      artifactId: WEB_ID,
+      title: 'Prototype',
+      project: '/workspace/kettu',
+      capability: 'files',
+      agent: null,
+    },
+  })
+  service.receive({
+    type: 'artifacts.consentSettled',
+    requestId: 'req-2',
+    artifactId: WEB_ID,
+    reload: false,
+  })
+  service.receive({ type: 'artifacts.consentsChanged' })
   service.receive({ type: 'artifacts.version', id: 'bad-id', version: 1 })
   assert.deepEqual(
     emitted.map((e) => e.event),
-    ['changed', 'version', 'seen', 'comments'],
+    [
+      'changed',
+      'version',
+      'seen',
+      'comments',
+      'syncStopped',
+      'writing',
+      'activity',
+      'consentAsked',
+      'consentSettled',
+      'consentsChanged',
+    ],
   )
 
+  // Watch before close() verifies close() automatically unwatches.
+  assertClean(await service.handle(0, 329, { action: 'watch', id: DOC_ID }))
+  assert.equal(watchedSet.has(DOC_ID), true)
+
+  // 13. Import (`artifact:import`) & host importer broker validation.
+  const unavailableImport = assertClean(
+    await service.handle(0, 330, {
+      action: 'import',
+      path: '/workspace/kettu/demo.html',
+      project: null,
+    }),
+  )
+  assert.deepEqual(unavailableImport, {
+    action: 'import',
+    status: 'failed',
+    reason: 'unavailable',
+  })
+  await assert.rejects(
+    () =>
+      service.handle(0, 331, {
+        action: 'import',
+        path: 'relative/demo.html',
+        project: null,
+      }),
+    { name: 'PreviewError', code: 'invalid_path' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 332, {
+        action: 'import',
+        path: '/workspace/kettu/../secret.html',
+        project: null,
+      }),
+    { name: 'PreviewError', code: 'invalid_path' },
+  )
+
+  const importedId = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C999'
+  const importService = new ArtifactsService(
+    {
+      port: {
+        request: async () => {
+          throw new Error('no port needed for import')
+        },
+      },
+      emit: () => {},
+      project: (raw) => String(raw),
+    },
+    {
+      importPath: async (filePath, project) => {
+        if (filePath.endsWith('no-index')) return { failed: 'no_index' }
+        if (filePath.endsWith('too-many')) return { failed: 'too_many' }
+        if (filePath.endsWith('bad-name')) return { failed: 'bad_name' }
+        if (filePath.endsWith('bogus')) return { failed: 'not_a_real_code' }
+        assert.equal(filePath, '/workspace/kettu/report.html')
+        assert.equal(project, '/workspace/kettu')
+        return { id: importedId }
+      },
+    },
+  )
+  assert.deepEqual(
+    await importService.handle(0, 1, {
+      action: 'import',
+      path: '/workspace/kettu/report.html',
+      project: '/workspace/kettu',
+    }),
+    { action: 'import', status: 'imported', id: importedId },
+  )
+  assert.deepEqual(
+    await importService.handle(0, 2, {
+      action: 'import',
+      path: '/workspace/kettu/no-index',
+      project: null,
+    }),
+    { action: 'import', status: 'failed', reason: 'no_index' },
+  )
+  assert.deepEqual(
+    await importService.handle(0, 3, {
+      action: 'import',
+      path: '/workspace/kettu/too-many',
+      project: null,
+    }),
+    { action: 'import', status: 'failed', reason: 'too_many' },
+  )
+  assert.deepEqual(
+    await importService.handle(0, 4, {
+      action: 'import',
+      path: '/workspace/kettu/bad-name',
+      project: null,
+    }),
+    { action: 'import', status: 'failed', reason: 'bad_name' },
+  )
+  assert.deepEqual(
+    await importService.handle(0, 5, {
+      action: 'import',
+      path: '/workspace/kettu/bogus',
+      project: null,
+    }),
+    { action: 'import', status: 'failed', reason: 'unavailable' },
+  )
+  await importService.close()
+
+  // Closing ArtifactsService aborts an in-flight import cleanly via AbortSignal.
+  let abortedImport = false
+  const closingImportService = new ArtifactsService(
+    {
+      port: { request: async () => ({}) },
+      emit: () => {},
+      project: (raw) => String(raw),
+    },
+    {
+      importPath: (_filePath, _project, options) =>
+        new Promise((resolve) => {
+          options?.signal?.addEventListener(
+            'abort',
+            () => {
+              abortedImport = true
+              resolve({ failed: 'unavailable' })
+            },
+            { once: true },
+          )
+        }),
+    },
+  )
+  const pendingImportClose = closingImportService.handle(0, 1, {
+    action: 'import',
+    path: '/workspace/kettu/slow.html',
+    project: null,
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  await closingImportService.close()
+  assert.equal(abortedImport, true)
+  assert.deepEqual(await pendingImportClose, {
+    action: 'import',
+    status: 'failed',
+    reason: 'unavailable',
+  })
+
+  // Remote workspace blocks local disk import, while remote read/export/prepareCapture stay available.
+  const remoteImportService = new ArtifactsService(
+    {
+      port: {
+        request: async (method, params) => {
+          if (method === 'artifacts.list') {
+            if (params?.deleted) return []
+            return [
+              {
+                id: WEB_ID,
+                title: 'Remote App',
+                version: 1,
+                type: null,
+                project: '/remote/proj',
+                updatedAt: 1000,
+                createdAt: 1000,
+                deletedAt: null,
+                unseen: false,
+                editing: false,
+                comments: 0,
+                openComments: 0,
+              },
+            ]
+          }
+          if (method === 'artifacts.hidden') return []
+          if (method === 'artifacts.read' && params.id === WEB_ID) {
+            return {
+              id: WEB_ID,
+              title: 'Remote App',
+              version: 1,
+              html: '<!doctype html><html><body><h1>Remote</h1></body></html>',
+              files: [{ path: 'index.html', size: 58, type: 'text/html' }],
+            }
+          }
+          return {}
+        },
+      },
+      emit: () => {},
+      remoteWorkspace: true,
+    },
+    { importPath: async () => ({ id: importedId }) },
+  )
+  await assert.rejects(
+    () =>
+      remoteImportService.handle(0, 1, {
+        action: 'import',
+        path: '/workspace/kettu/report.html',
+        project: null,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  const remoteCapture = await remoteImportService.handle(0, 2, {
+    action: 'prepareCapture',
+    id: WEB_ID,
+    version: 1,
+    theme: 'light',
+    locale: 'en',
+  })
+  assert.equal(remoteCapture.action, 'prepareCapture')
+  assert.ok(remoteCapture.document.includes('Remote'))
+  const remoteExport = await remoteImportService.handle(0, 3, {
+    action: 'export',
+    id: WEB_ID,
+    version: 1,
+    format: 'html',
+  })
+  assert.equal(remoteExport.status, 'ready')
+  await remoteImportService.close()
+
   await service.close()
+  assert.equal(watchedSet.has(DOC_ID), false)
   emitted.length = 0
   service.receive({ type: 'artifacts.changed' })
   assert.equal(emitted.length, 0)
@@ -1827,5 +2591,58 @@ if (import.meta.main) {
     logLevel: 'silent',
   })
   await verifyLiveArtifacts(module.ArtifactsService)
+
+  // Verify createHostArtifactImporter broker handshake, failure mapping, abort, sync throw, and close().
+  const sentImports = []
+  const broker = module.createHostArtifactImporter({
+    artifactImport: async (requestId, file, project) => {
+      sentImports.push({ requestId, file, project })
+      if (file.endsWith('sync-throw.html')) {
+        throw new Error('host disconnected')
+      }
+      if (file.endsWith('no-index')) {
+        queueMicrotask(() => {
+          broker.handleHostMessage({
+            type: 'host:artifact-import',
+            requestId,
+            result: { failed: 'no_index' },
+          })
+        })
+        return
+      }
+      if (file.endsWith('hang.html')) {
+        return
+      }
+      queueMicrotask(() => {
+        broker.handleHostMessage({
+          type: 'host:artifact-import',
+          requestId,
+          result: { id: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C777' },
+        })
+      })
+    },
+  })
+  const brokerRes = await broker.importPath('/workspace/kettu/index.html', null)
+  assert.deepEqual(brokerRes, { id: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C777' })
+  assert.deepEqual(await broker.importPath('/workspace/kettu/no-index', null), {
+    failed: 'no_index',
+  })
+  assert.deepEqual(await broker.importPath('/workspace/kettu/sync-throw.html', null), {
+    failed: 'unavailable',
+  })
+  const abortCtrl = new AbortController()
+  const abortedBrokerCall = broker.importPath('/workspace/kettu/hang.html', null, {
+    signal: abortCtrl.signal,
+  })
+  abortCtrl.abort()
+  assert.deepEqual(await abortedBrokerCall, { failed: 'unavailable' })
+
+  const inflightBeforeClose = broker.importPath('/workspace/kettu/hang.html', null)
+  broker.close()
+  assert.deepEqual(await inflightBeforeClose, { failed: 'unavailable' })
+  assert.deepEqual(await broker.importPath('/workspace/kettu/after-close.html', null), {
+    failed: 'unavailable',
+  })
+  assert.equal(sentImports.length, 5)
   console.log('Live artifacts checks passed.')
 }

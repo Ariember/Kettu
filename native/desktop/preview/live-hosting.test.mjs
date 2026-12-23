@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import console from 'node:console'
+import { createECDH, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -203,6 +204,7 @@ function createCtx(profile, emitted) {
 export async function verifyLiveHosting(deps) {
   const {
     HostingService,
+    LiveSettings,
     HostClient,
     HostStore,
     memoryTransports,
@@ -315,6 +317,63 @@ export async function verifyLiveHosting(deps) {
       const recovered = await status()
       assert.equal(recovered.webError, false)
       assert.equal(recovered.webEnabled, false)
+
+      // Legacy gpui-web.json opt-in migrates into real settings.json (`remote.direct.web`),
+      // offline toggles persist to both files, and a fresh restart recovers from settings.json alone.
+      const legacyProfile = path.join(root, 'web-migrate-profile')
+      await mkdir(path.join(legacyProfile, 'remote'), { recursive: true })
+      const legacyConfig = path.join(legacyProfile, 'remote', 'gpui-web.json')
+      await writeFile(legacyConfig, JSON.stringify({ version: 1, enabled: true }))
+      const migratedSettings = new LiveSettings(legacyProfile, 'en')
+      await migratedSettings.load()
+      await migratedSettings.bind(async () => {})
+      assert.equal(migratedSettings.snapshot().remote.direct.web, false)
+      const migratedService = new HostingService(
+        createCtx(legacyProfile, []),
+        createFakeAgentHost().host,
+        { settings: migratedSettings, cipher: makeTestCipher(), webRoot },
+      )
+      cleanups.push(() => migratedService.close())
+      const migratedStatus = await migratedService.handle(0, ++token, { action: 'status' })
+      assert.equal(migratedStatus.webEnabled, true)
+      assert.equal(migratedSettings.snapshot().remote.direct.web, true)
+      const turnedOff = await migratedService.handle(0, ++token, {
+        action: 'configure',
+        field: 'directWeb',
+        value: false,
+        confirmed: true,
+      })
+      assert.equal(turnedOff.webEnabled, false)
+      assert.equal(migratedSettings.snapshot().remote.direct.web, false)
+      assert.equal(JSON.parse(await readFile(legacyConfig, 'utf8')).enabled, false)
+      await migratedService.close()
+
+      // Restart with settings.json holding `remote.direct.web: false` stays disabled.
+      const reloadedOff = new LiveSettings(legacyProfile, 'en')
+      await reloadedOff.load()
+      await reloadedOff.bind(async () => {})
+      assert.equal(reloadedOff.snapshot().remote.direct.web, false)
+      const reopenedOff = new HostingService(
+        createCtx(legacyProfile, []),
+        createFakeAgentHost().host,
+        { settings: reloadedOff, cipher: makeTestCipher(), webRoot },
+      )
+      cleanups.push(() => reopenedOff.close())
+      assert.equal((await reopenedOff.handle(0, ++token, { action: 'status' })).webEnabled, false)
+
+      // Restart from settings.json with `remote.direct.web: true` and no legacy gpui-web.json recovers enabled.
+      await rm(legacyConfig)
+      await reloadedOff.mutate((cur) => ({
+        ...cur,
+        remote: { ...cur.remote, direct: { ...cur.remote.direct, web: true } },
+      }))
+      const fromSettings = new HostingService(
+        createCtx(legacyProfile, []),
+        createFakeAgentHost().host,
+        { settings: reloadedOff, cipher: makeTestCipher(), webRoot },
+      )
+      cleanups.push(() => fromSettings.close())
+      assert.equal((await fromSettings.handle(0, ++token, { action: 'status' })).webEnabled, true)
     }
 
     // 2. Profile safety (symlink/relative), identity anti-rewrite on decrypt failure, newer devices.json guard.
@@ -693,9 +752,15 @@ export async function verifyLiveHosting(deps) {
       assert.equal(fakeHost.receivedRpcs.length, 1)
       assert.equal(fakeHost.receivedRpcs[0].method, 'projects.list')
 
-      // Verify disabled capabilities: terminal & admin RPC must be refused, never reaching host.connect.
+      // Verify disabled capabilities: unconfigured storage admin returns unavailable (upstream
+      // HostAdmin contract), host-only admin actions return forbidden, terminal RPC is refused,
+      // and none of them ever reach AgentHost.connect.
       await assert.rejects(
         () => clientMainPort.call('storage.scan', {}),
+        (err) => err && err.code === 'unavailable',
+      )
+      await assert.rejects(
+        () => clientMainPort.call('remote.reset', undefined),
         (err) => err && err.code === 'forbidden',
       )
       await assert.rejects(
@@ -1040,6 +1105,8 @@ export async function verifyLiveHosting(deps) {
     }
     await verifyInboundRelay(deps, root, cleanups)
     await verifyLoopbackPairing(deps, root, cleanups)
+    await verifyWebPushAndAdmin(deps, root, cleanups)
+    await verifyPresenceAndOnlyAway(deps, root, cleanups)
   } finally {
     for (const cleanup of cleanups.splice(0).reverse()) {
       await cleanup().catch(() => {})
@@ -1068,12 +1135,15 @@ if (import.meta.main) {
           if (id !== '\0virtual:live-hosting-entry') return null
           return [
             `export { HostingService } from ${toImportPath(path.join(previewDir, 'live-hosting.ts'))}`,
+            `export { HostingNotificationFeed } from ${toImportPath(path.join(previewDir, 'live-hosting-notifications.ts'))}`,
+            `export { LiveServices } from ${toImportPath(path.join(previewDir, 'live-services.ts'))}`,
             `export { AccountService } from ${toImportPath(path.join(previewDir, 'live-account.ts'))}`,
             `export { LiveSettings } from ${toImportPath(path.join(previewDir, 'live-settings.ts'))}`,
             `export { FakeRelays } from '@shared/remote/fake-relay'`,
             `export { RELAY_URL } from '@shared/remote/relay'`,
             `export { checkOwnRelay } from '@shared/remote/own-relay'`,
             `export { sendBytesToInbox } from ${toImportPath(path.join(repoRoot, 'src/remote-host/inbox.ts'))}`,
+            `export { pushFileToHost } from ${toImportPath(path.join(repoRoot, 'src/remote-host/file-transfer.ts'))}`,
             `export { HostClient } from ${toImportPath(path.join(repoRoot, 'src/remote-host/client.ts'))}`,
             `export { DirectListener,connectTransport } from ${toImportPath(path.join(repoRoot, 'src/remote-host/direct.ts'))}`,
             `export { HostStore } from ${toImportPath(path.join(repoRoot, 'src/remote-host/hosts.ts'))}`,
@@ -1189,6 +1259,37 @@ async function verifyInboundRelay(deps, root, cleanups) {
         },
       }),
       createListener: createMockListenerFactory(controller),
+      interfaces: () => ({
+        en0: [
+          {
+            address: '192.168.1.42',
+            netmask: '255.255.255.0',
+            family: 'IPv4',
+            mac: '00:00:00:00:00:00',
+            internal: false,
+            cidr: '192.168.1.42/24',
+          },
+          {
+            address: 'fe80::1',
+            netmask: 'ffff:ffff:ffff:ffff::',
+            family: 'IPv6',
+            mac: '00:00:00:00:00:00',
+            internal: false,
+            cidr: 'fe80::1/64',
+            scopeid: 1,
+          },
+        ],
+        tailscale0: [
+          {
+            address: '100.64.0.9',
+            netmask: '255.192.0.0',
+            family: 'IPv4',
+            mac: '00:00:00:00:00:00',
+            internal: false,
+            cidr: '100.64.0.9/10',
+          },
+        ],
+      }),
       openSocket: network.openSocket,
       fetchInfo: network.fetchInfo,
       loadRegions: async (options) =>
@@ -1270,6 +1371,30 @@ async function verifyInboundRelay(deps, root, cleanups) {
   assert.deepEqual((await configure('removeAddress', 'direct.example.org:5033')).ownAddresses, [
     '[2001:db8::2]:5833',
   ])
+  const choices = await send('listenChoices')
+  assert.deepEqual(choices, {
+    choices: [
+      { name: 'en0', addresses: ['192.168.1.42'] },
+      { name: 'tailscale0', addresses: ['100.64.0.9'] },
+    ],
+  })
+  for (const badListen of [
+    123,
+    [{ address: '0.0.0.0' }],
+    [{ interface: 'bad/name' }],
+    [{ interface: 'en0' }, { interface: 'en0' }],
+  ]) {
+    await assert.rejects(() => configure('listen', badListen), { code: 'invalid_request' })
+  }
+  const pickedListen = await configure('listen', [{ interface: 'en0' }, { address: '100.64.0.9' }])
+  assert.deepEqual(pickedListen.listen, [{ interface: 'en0' }, { address: '100.64.0.9' }])
+  assert.deepEqual(settings.snapshot().remote.direct.listen, [
+    { interface: 'en0' },
+    { address: '100.64.0.9' },
+  ])
+  const allListen = await configure('listen', null)
+  assert.equal(allListen.listen, undefined)
+  assert.equal(settings.snapshot().remote.direct.listen, null)
   await configure('name', 'Studio')
   await configure('port', 52488)
   await configure('direct', false)
@@ -1823,6 +1948,7 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   await assert.rejects(() => web(true, 1), { code: 'conflict' })
   const on = await web(true, (await send('status')).revision)
   assert.equal(on.webEnabled, true)
+  assert.equal(settings.snapshot().remote.direct.web, true)
   const landing = await page('/pair')
   assert.equal(landing.status, 200)
   assert.match(landing.headers.get('content-security-policy'), /frame-ancestors 'none'/)
@@ -1833,8 +1959,10 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   assert.equal(await (await page('/host.cjs')).text(), 'test client')
   assert.equal((await page('/frame/unknown')).status, 404)
   assert.equal((await web(false, (await send('status')).revision)).webEnabled, false)
+  assert.equal(settings.snapshot().remote.direct.web, false)
   await assert.rejects(() => page('/'), { name: 'TypeError' })
   assert.equal((await web(true, (await send('status')).revision)).webEnabled, true)
+  assert.equal(settings.snapshot().remote.direct.web, true)
   const { pairing } = await send('invite')
   await assert.rejects(() => send('shortCode', { codeId: pairing.codeId, confirmed: true }), {
     code: 'operation_restricted',
@@ -1945,9 +2073,14 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   const active = await send('status')
   assert.ok(active.devices[0].online)
   assert.equal(active.devices[0].kind, 'android')
+  assert.equal(active.sessions?.length, 1)
+  assert.equal(active.sessions[0].device, active.devices[0].id)
+  assert.ok(active.sessions[0].via === 'lan-direct' || active.sessions[0].via === 'direct')
+  const measured = await send('measure')
+  assert.equal(measured.sessions?.length, 1)
   const deviceId = active.devices[0].id
   assert.equal(active.devices[0].name, 'Test phone')
-  const nameChange = { deviceId, revision: active.revision, name: 'Renamed phone' }
+  const nameChange = { deviceId, revision: measured.revision, name: 'Renamed phone' }
   for (const name of ['', 'A'.repeat(65), 'broken\rvalue', '-----BEGIN KEY-----']) {
     await assert.rejects(() => send('renameDevice', { ...nameChange, name }), {
       code: 'invalid_request',
@@ -1974,6 +2107,36 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
     eventsView.events.every((event) => !('projectPath' in event) && !('sessionId' in event)),
   )
   await verifyHostedData({ send, profile, root, client, emitted, deps })
+  const beforeDisconnect = await send('status')
+  await assert.rejects(
+    () => send('disconnectDevice', { deviceId, revision: beforeDisconnect.revision }),
+    { code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      send('disconnectDevice', {
+        deviceId,
+        revision: beforeDisconnect.revision - 1,
+        confirmed: true,
+      }),
+    { code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      send('disconnectDevice', {
+        deviceId: UNKNOWN_DEVICE_ID,
+        revision: beforeDisconnect.revision,
+        confirmed: true,
+      }),
+    { code: 'not_found' },
+  )
+  const disconnected = await send('disconnectDevice', {
+    deviceId,
+    revision: beforeDisconnect.revision,
+    confirmed: true,
+  })
+  assert.equal(disconnected.devices[0].online, false)
+  assert.equal(disconnected.sessions, undefined)
   const stopped = await send('stop')
   assert.equal(stopped.data, undefined)
   await assert.rejects(() => send('answerInbox', { requestId: 1, accept: true }), {
@@ -2113,6 +2276,46 @@ async function verifyHostedData({ send, profile, root, client, emitted, deps }) 
   assert.equal(after.data.recent.verified, true)
   assert.equal(after.data.recent.filename, 'received.txt')
   assert.equal(after.data.pending, undefined)
+
+  // Sender cancelling an in-flight inbox offer withdraws the pending confirmation prompt immediately.
+  const cancelController = new AbortController()
+  const cancelledTransfer = assert.rejects(
+    deps.sendBytesToInbox(client.openDataStream.bind(client), client.list()[0].id, bytes, {
+      filename: 'cancelled.txt',
+      signal: cancelController.signal,
+    }),
+  )
+  const cancelledPending = await question('cancelled.txt')
+  assert.equal(cancelledPending.filename, 'cancelled.txt')
+  cancelController.abort()
+  await cancelledTransfer
+  await waitFor(() => emitted.at(-1)?.data?.data?.pending === undefined, {
+    label: 'inbox offer withdrawal after sender cancel',
+  })
+  assert.equal((await send('status')).data.pending, undefined)
+  assert.equal(existsSync(path.join(other, 'cancelled.txt')), false)
+
+  // core:file-transfer push-file into inbox shares the same receive confirmation flow.
+  if (deps.pushFileToHost) {
+    const pushSrc = path.join(root, 'push-source.txt')
+    const pushBytes = Buffer.from('pushed over core:file-transfer')
+    await writeFile(pushSrc, pushBytes)
+    const pushPromise = deps.pushFileToHost(
+      client.openDataStream.bind(client),
+      client.list()[0].id,
+      pushSrc,
+      { filename: 'pushed.txt' },
+    )
+    const pushedPending = await question('pushed.txt')
+    assert.equal(pushedPending.size, pushBytes.byteLength)
+    assert.equal(existsSync(path.join(other, 'pushed.txt')), false)
+    await send('answerInbox', { requestId: pushedPending.id, accept: true })
+    const pushDone = await pushPromise
+    assert.equal(pushDone.bytesWritten, pushBytes.byteLength)
+    assert.deepEqual(await readFile(path.join(other, 'pushed.txt')), pushBytes)
+    assert.equal((await send('status')).data.pending, undefined)
+  }
+
   const reset = await configure('inboxDir', null)
   assert.equal(reset.inboxCustomDir, false)
   assert.notEqual(reset.data.directory, other)
@@ -2161,5 +2364,933 @@ async function verifyShortCodeApi(AccountService, profile, invite) {
     )
   } finally {
     await account.close()
+  }
+}
+
+function makeVapidPair() {
+  const ecdh = createECDH('prime256v1')
+  ecdh.generateKeys()
+  const raw = ecdh.getPrivateKey()
+  const priv = Buffer.alloc(32)
+  raw.copy(priv, 32 - raw.length)
+  return {
+    publicKey: ecdh.getPublicKey().toString('base64url'),
+    privateKey: priv.toString('base64url'),
+  }
+}
+
+function makeWebPushSubscription(endpoint, vapid = makeVapidPair()) {
+  const ecdh = createECDH('prime256v1')
+  ecdh.generateKeys()
+  return {
+    endpoint,
+    p256dh: ecdh.getPublicKey().toString('base64url'),
+    auth: randomBytes(16).toString('base64url'),
+    vapid,
+  }
+}
+
+function createPortBridge() {
+  let listener = null
+  const pending = new Map()
+  const events = []
+  let nextId = 1
+  const port = {
+    send(payload) {
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        (payload.type === 'response' || payload.type === 'error') &&
+        typeof payload.id === 'number'
+      ) {
+        const entry = pending.get(payload.id)
+        if (entry) {
+          pending.delete(payload.id)
+          entry.resolve(payload)
+          return
+        }
+      }
+      events.push(payload)
+    },
+    onMessage(cb) {
+      listener = cb
+    },
+    close() {
+      for (const entry of pending.values()) {
+        entry.reject(new Error('port closed'))
+      }
+      pending.clear()
+    },
+  }
+  return {
+    port,
+    events,
+    sendRaw(message) {
+      assert.ok(listener, 'port must be connected before sending raw message')
+      listener(message)
+    },
+    async call(method, params) {
+      assert.ok(listener, 'port must be connected before calling ' + method)
+      const id = nextId++
+      const reply = new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject })
+      })
+      listener({ type: 'request', id, method, params })
+      return reply
+    },
+  }
+}
+
+async function verifyWebPushAndAdmin(deps, root, cleanups) {
+  const {
+    HostingService,
+    HostingNotificationFeed,
+    LiveSettings,
+    HostClient,
+    HostStore,
+    DirectListener,
+    connectTransport,
+    generateKeyPair,
+    parsePairingLink,
+  } = deps
+  const cipher = makeTestCipher()
+
+  // 1. Disabling direct.web succeeds even when webRoot is absent; enabling it still rejects.
+  {
+    const profile = path.join(root, 'web-absent-host')
+    await mkdir(profile, { recursive: true })
+    const settings = new LiveSettings(profile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    await settings.mutate((current) => ({
+      ...current,
+      remote: {
+        ...current.remote,
+        direct: { ...current.remote.direct, web: true },
+      },
+    }))
+    const emitted = []
+    const host = createFakeAgentHost()
+    const service = new HostingService(createCtx(profile, emitted), host.host, {
+      settings,
+      cipher,
+      createListener: createMockListenerFactory({ applies: [], stops: 0 }),
+    })
+    cleanups.push(() => service.close())
+    let token = 1
+    const send = (action, extra = {}) => service.handle(0, ++token, { action, ...extra })
+    const started = await send('start', { confirmed: true, port: 56110 })
+    assert.equal(started.webAvailable, false)
+    assert.equal(started.webEnabled, false)
+    await assert.rejects(
+      () => send('directWeb', { enabled: true, confirmed: true, revision: started.revision }),
+      { code: 'operation_restricted' },
+    )
+    const disabled = await send('directWeb', {
+      enabled: false,
+      confirmed: true,
+      revision: (await send('status')).revision,
+    })
+    assert.equal(disabled.webEnabled, false)
+    assert.equal(settings.snapshot().remote.direct.web, false)
+    await service.close()
+  }
+
+  // 2. Default GPUI desktop: Web Push end-to-end + desktop HostAdmin lockouts.
+  {
+    const profile = path.join(root, 'web-push-desktop-host')
+    const webClientDir = path.join(root, 'web-push-client')
+    await mkdir(profile, { recursive: true })
+    await mkdir(webClientDir, { recursive: true })
+    const settings = new LiveSettings(profile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    // Even if settings.json sets webRemoteAdmin: true, desktop HostingService never honors it.
+    await settings.mutate((current) => ({
+      ...current,
+      remote: { ...current.remote, webRemoteAdmin: true },
+    }))
+    const emitted = []
+    const host = createFakeAgentHost()
+    const feed = new HostingNotificationFeed()
+    const pushedRequests = []
+    const pushFetch = async (url, init) => {
+      pushedRequests.push({
+        url: String(url),
+        method: init?.method,
+        headers: init?.headers,
+        bodyLen: init?.body ? (init.body.byteLength ?? init.body.length) : 0,
+      })
+      return new Response(null, { status: 201 })
+    }
+    const service = new HostingService(createCtx(profile, emitted), host.host, {
+      settings,
+      cipher,
+      notificationFeed: feed,
+      pushFetch,
+      pushMergeMs: 10,
+      createListener(options) {
+        const listener = new DirectListener({
+          ...options,
+          host: '127.0.0.1',
+          interfaces: () => ({ lan: [{ internal: false, address: '192.168.2.8' }] }),
+        })
+        return {
+          get status() {
+            return listener.status
+          },
+          apply: (direct) => listener.apply({ ...direct, port: 0 }),
+          stop: () => listener.stop(),
+        }
+      },
+    })
+    cleanups.push(() => {
+      feed.close()
+      return service.close()
+    })
+    let token = 1
+    const send = (action, extra = {}) => service.handle(0, ++token, { action, ...extra })
+    const started = await send('start', { confirmed: true })
+    assert.equal(started.state, 'listening')
+    assert.equal(started.webPushReady, true)
+
+    const { pairing } = await send('invite')
+    const link = await send('display', { codeId: pairing.codeId })
+    const payload = parsePairingLink(link.link)
+    const bridge = createPortBridge()
+    let connectedHostId = null
+    const client = new HostClient({
+      key: await generateKeyPair(),
+      hosts: await HostStore.load(webClientDir, () => {}),
+      client: { kind: 'web', version: '1.0.0', platform: 'Web' },
+      name: () => 'Browser Client',
+      networkCheckMs: null,
+      timeoutMs: 5000,
+      changed: () => {},
+      log: () => {},
+      openMainPort: async (hostId) => {
+        connectedHostId = hostId
+        return bridge.port
+      },
+      connect: (_, signal) => connectTransport({ host: '127.0.0.1', port: started.port }, signal),
+      pairing: () => {},
+    })
+    client.start()
+    cleanups.push(() => client.stop())
+    client.pair(1, payload, 'Browser Client')
+    const confirm = await waitFor(
+      () => emitted.find(({ data }) => data.pairing?.state === 'confirm')?.data.pairing,
+      { label: 'web client pairing confirm' },
+    )
+    await send('answer', { codeId: confirm.codeId, requestId: confirm.requestId, accept: true })
+    await waitFor(() => connectedHostId !== null, { label: 'web client main port ready' })
+
+    // Verify HostAdmin default desktop capabilities & lockouts.
+    const info = await bridge.call('host.info')
+    assert.equal(info.type, 'response')
+    assert.equal(info.result.remoteSwitch, true)
+    assert.equal(info.result.remotePair, false)
+    assert.equal(info.result.webRemoteAdmin, false)
+    assert.equal(info.result.ownRelay, true)
+    assert.equal(info.result.multiRelay, true)
+    assert.equal(info.result.storage, false)
+
+    // Without a storage cleanup service bound, storage.scan/clean return unavailable (upstream contract).
+    const noStorageScan = await bridge.call('storage.scan')
+    assert.equal(noStorageScan.type, 'error')
+    assert.equal(noStorageScan.error.code, 'unavailable')
+    const noStorageClean = await bridge.call('storage.clean', { categories: ['caches'] })
+    assert.equal(noStorageClean.type, 'error')
+    assert.equal(noStorageClean.error.code, 'unavailable')
+
+    const gotSettings = await bridge.call('settings.get')
+    assert.equal(gotSettings.type, 'response')
+    assert.equal(gotSettings.result.remote.webRemoteAdmin, false)
+
+    const remoteStatus = await bridge.call('remote.status')
+    assert.equal(remoteStatus.type, 'response')
+    assert.equal(remoteStatus.result.state, 'on')
+    assert.equal(remoteStatus.result.devices.length, 1)
+
+    const renameHost = await bridge.call('settings.update', {
+      patch: { remote: { name: 'Studio Desktop' } },
+    })
+    assert.equal(renameHost.type, 'response')
+    assert.equal(settings.snapshot().remote.name, 'Studio Desktop')
+
+    for (const readOnlyPatch of [
+      { remote: { direct: { web: true } } },
+      { remote: { webRemoteAdmin: true } },
+      { remote: { discoverable: false } },
+    ]) {
+      const denied = await bridge.call('settings.update', { patch: readOnlyPatch })
+      assert.equal(denied.type, 'error')
+      assert.equal(denied.error.code, 'invalid_params')
+    }
+    for (const [method, params] of [
+      ['remote.pair', undefined],
+      ['remote.addOwnRelay', { url: 'https://relay.example.test', key: 'k'.repeat(32), pin: null }],
+      ['remote.reorderRelays', { order: ['community', 'official'] }],
+      ['remote.setRelayMode', { mode: 'auto' }],
+      ['remote.reset', undefined],
+      ['remote.removeDevice', { id: UNKNOWN_DEVICE_ID }],
+    ]) {
+      const denied = await bridge.call(method, params)
+      assert.equal(denied.type, 'error', `${method} must be forbidden on default desktop`)
+      assert.equal(denied.error.code, 'forbidden')
+    }
+
+    // Verify Web Push registration, invalid VAPID rejection, push delivery, and withdrawal.
+    const beforePush = await bridge.call('notifications.get')
+    assert.equal(beforePush.type, 'response')
+    assert.equal(beforePush.result.web, null)
+
+    const badVapid = makeVapidPair()
+    const otherVapid = makeVapidPair()
+    const badSub = makeWebPushSubscription('https://fcm.googleapis.com/fcm/send/sub-bad', {
+      publicKey: badVapid.publicKey,
+      privateKey: otherVapid.privateKey,
+    })
+    const rejectedSub = await bridge.call('notifications.set', { web: badSub })
+    assert.equal(rejectedSub.type, 'error')
+    assert.equal(rejectedSub.error.code, 'invalid_params')
+
+    const validSub = makeWebPushSubscription('https://fcm.googleapis.com/fcm/send/sub-1')
+    const savedSub = await bridge.call('notifications.set', {
+      web: validSub,
+      choices: { device: true, turnEnded: true, details: true, onlyAway: false },
+    })
+    assert.equal(savedSub.type, 'response')
+    assert.equal(savedSub.result.web?.endpoint, 'https://fcm.googleapis.com/fcm/send/sub-1')
+
+    // Put the browser tab into background pace so Web Push delivers while the channel stays open.
+    bridge.sendRaw({ type: 'pace', ms: 60_000 })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    feed.handle({
+      type: 'host:attention',
+      sessionId: 'sess-web-push-1',
+      kind: 'turn-ended',
+      title: 'Build finished',
+      body: 'All checks passed',
+    })
+    await waitFor(() => pushedRequests.length >= 1, { label: 'encrypted web push POST' })
+    assert.equal(pushedRequests[0].url, 'https://fcm.googleapis.com/fcm/send/sub-1')
+    assert.equal(pushedRequests[0].method, 'POST')
+    assert.ok(pushedRequests[0].bodyLen > 0)
+
+    feed.handle({
+      type: 'host:seen',
+      sessionId: 'sess-web-push-1',
+    })
+    await waitFor(
+      () =>
+        bridge.events.some(
+          (ev) =>
+            ev?.type === 'notifications.withdrawn' && Array.isArray(ev.tags) && ev.tags.length > 0,
+        ),
+      { label: 'web push withdrawn event' },
+    )
+
+    await client.stop()
+    await service.close()
+  }
+
+  // 3. Delegated webRemoteAdmin & ownRelay lifecycle + non-web isolation + live revocation.
+  {
+    const profile = path.join(root, 'web-admin-delegated-host')
+    const webDir = path.join(root, 'web-admin-browser')
+    const iosDir = path.join(root, 'web-admin-ios')
+    await Promise.all([
+      mkdir(profile, { recursive: true }),
+      mkdir(webDir, { recursive: true }),
+      mkdir(iosDir, { recursive: true }),
+    ])
+    const settings = new LiveSettings(profile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    const emitted = []
+    const host = createFakeAgentHost()
+    const probedFeatures = []
+    let ownRelaysChangedCount = 0
+    const fakeScan = {
+      scannedAt: 1_700_000_000_000,
+      totalBytes: 2048,
+      cleanableBytes: 1024,
+      protectedBytes: 1024,
+      categories: [
+        { id: 'caches', bytes: 1024, fileCount: 2, protected: false, cleanable: true },
+        { id: 'threads', bytes: 1024, fileCount: 1, protected: true, cleanable: false },
+      ],
+    }
+    const cleanedCalls = []
+    const service = new HostingService(createCtx(profile, emitted), host.host, {
+      settings,
+      cipher,
+      allowWebRemoteAdmin: true,
+      remotePair: true,
+      storage: {
+        scan: async () => fakeScan,
+        clean: async (categories) => {
+          cleanedCalls.push([...categories])
+          return {
+            cleanedAt: 1_700_000_001_000,
+            freedBytes: 1024,
+            removedFiles: 2,
+            items: [
+              {
+                id: 'caches',
+                beforeBytes: 1024,
+                afterBytes: 0,
+                freedBytes: 1024,
+                removedFiles: 2,
+                ok: true,
+              },
+            ],
+            scan: { ...fakeScan, totalBytes: 1024, cleanableBytes: 0 },
+          }
+        },
+      },
+      checkOwnRelay: async ({ url, pin }) => ({
+        ok: true,
+        url,
+        pin,
+        version: '0.2.0',
+        features: ['access-key', 'web', 'webhooks'],
+      }),
+      onOwnRelayFeatures: (url, pin, features) => probedFeatures.push({ url, pin, features }),
+      onOwnRelaysChanged: () => {
+        ownRelaysChangedCount++
+      },
+      createListener(options) {
+        const listener = new DirectListener({
+          ...options,
+          host: '127.0.0.1',
+          interfaces: () => ({ lan: [{ internal: false, address: '192.168.2.9' }] }),
+        })
+        return {
+          get status() {
+            return listener.status
+          },
+          apply: (direct) => listener.apply({ ...direct, port: 0 }),
+          stop: () => listener.stop(),
+        }
+      },
+    })
+    cleanups.push(() => service.close())
+    let token = 1
+    const send = (action, extra = {}) => service.handle(0, ++token, { action, ...extra })
+    const started = await send('start', { confirmed: true })
+    assert.equal(started.state, 'listening')
+
+    const pairClient = async (dir, kind, label) => {
+      const { pairing } = await send('invite')
+      const link = await send('display', { codeId: pairing.codeId })
+      const payload = parsePairingLink(link.link)
+      const bridge = createPortBridge()
+      let ready = false
+      const client = new HostClient({
+        key: await generateKeyPair(),
+        hosts: await HostStore.load(dir, () => {}),
+        client: { kind, version: '1.0.0', platform: kind === 'web' ? 'Web' : 'iOS' },
+        name: () => label,
+        networkCheckMs: null,
+        timeoutMs: 5000,
+        changed: () => {},
+        log: () => {},
+        openMainPort: async () => {
+          ready = true
+          return bridge.port
+        },
+        connect: (_, signal) => connectTransport({ host: '127.0.0.1', port: started.port }, signal),
+        pairing: () => {},
+      })
+      client.start()
+      cleanups.push(() => client.stop())
+      client.pair(1, payload, label)
+      const confirm = await waitFor(
+        () =>
+          emitted.find(
+            ({ data }) =>
+              data.pairing?.state === 'confirm' && data.pairing.codeId === pairing.codeId,
+          )?.data.pairing,
+        { label: `confirm ${label}` },
+      )
+      await send('answer', { codeId: confirm.codeId, requestId: confirm.requestId, accept: true })
+      await waitFor(() => ready, { label: `port ready ${label}` })
+      return { client, bridge }
+    }
+
+    const webClient = await pairClient(webDir, 'web', 'Admin Web')
+    const iosClient = await pairClient(iosDir, 'ios', 'Phone iOS')
+
+    // With storage cleanup bound, storage.scan/clean route through HostAdmin and reject protected categories.
+    const adminInfo = await webClient.bridge.call('host.info')
+    assert.equal(adminInfo.type, 'response')
+    assert.equal(adminInfo.result.storage, true)
+    const scanned = await webClient.bridge.call('storage.scan')
+    assert.equal(scanned.type, 'response')
+    assert.deepEqual(scanned.result, fakeScan)
+    const cleaned = await webClient.bridge.call('storage.clean', {
+      categories: ['caches', 'caches'],
+    })
+    assert.equal(cleaned.type, 'response')
+    assert.deepEqual(cleanedCalls, [['caches']])
+    for (const badClean of [
+      {},
+      { categories: [] },
+      { categories: ['threads'] },
+      { categories: ['caches', 'threads'] },
+    ]) {
+      const rejectedClean = await webClient.bridge.call('storage.clean', badClean)
+      assert.equal(rejectedClean.type, 'error')
+      assert.equal(rejectedClean.error.code, 'invalid_params')
+    }
+    assert.equal(cleanedCalls.length, 1)
+
+    // Locked while settings.remote.webRemoteAdmin is false.
+    const lockedAdd = await webClient.bridge.call('remote.addOwnRelay', {
+      url: 'https://own-a.example.test',
+      key: 'a'.repeat(32),
+      pin: null,
+      name: 'Relay A',
+    })
+    assert.equal(lockedAdd.type, 'error')
+    assert.equal(lockedAdd.error.code, 'forbidden')
+
+    // Authorize webRemoteAdmin on the host.
+    await settings.mutate((current) => ({
+      ...current,
+      remote: { ...current.remote, webRemoteAdmin: true },
+    }))
+    // Trigger settings broadcast via a harmless host setting write.
+    const toggledDiscoverable = await webClient.bridge.call('settings.update', {
+      patch: { remote: { discoverable: false } },
+    })
+    assert.equal(toggledDiscoverable.type, 'response')
+    assert.equal(settings.snapshot().remote.discoverable, false)
+
+    // Non-web client stays forbidden from webRemoteAdmin actions.
+    const iosDenied = await iosClient.bridge.call('remote.addOwnRelay', {
+      url: 'https://own-ios.example.test',
+      key: 'b'.repeat(32),
+      pin: null,
+    })
+    assert.equal(iosDenied.type, 'error')
+    assert.equal(iosDenied.error.code, 'forbidden')
+
+    // Authorized web client manages own relays end-to-end.
+    const added = await webClient.bridge.call('remote.addOwnRelay', {
+      url: 'https://own-a.example.test',
+      key: 'a'.repeat(32),
+      pin: null,
+      name: 'Relay A',
+    })
+    assert.equal(added.type, 'response')
+    assert.equal(added.result.ok, true)
+    const relayId = added.result.id
+    assert.ok(relayId)
+    assert.equal(settings.snapshot().remote.ownRelays.length, 1)
+    assert.equal(settings.snapshot().remote.ownRelays[0].id, relayId)
+    assert.equal(probedFeatures.length, 1)
+    assert.ok(ownRelaysChangedCount >= 1)
+
+    const updated = await webClient.bridge.call('remote.updateOwnRelay', {
+      id: relayId,
+      name: 'Relay A Renamed',
+    })
+    assert.equal(updated.type, 'response')
+    assert.equal(updated.result.ok, true)
+    assert.equal(settings.snapshot().remote.ownRelays[0].name, 'Relay A Renamed')
+
+    const reordered = await webClient.bridge.call('remote.reorderRelays', {
+      order: ['own:' + relayId, 'community', 'official'],
+    })
+    assert.equal(reordered.type, 'response')
+    assert.equal(settings.snapshot().remote.relayOrder[0], 'own:' + relayId)
+
+    const modeChanged = await webClient.bridge.call('remote.setRelayMode', { mode: 'auto' })
+    assert.equal(modeChanged.type, 'response')
+    assert.equal(settings.snapshot().remote.relayMode, 'auto')
+
+    // Local hosting configure supports webhookRelayId selection, reset to Auto, and invalidation.
+    const countBeforeWebhook = ownRelaysChangedCount
+    const setWebhook = await send('configure', {
+      field: 'webhookRelayId',
+      value: relayId,
+      confirmed: true,
+    })
+    assert.equal(setWebhook.relay.webhookRelayId, relayId)
+    assert.equal(settings.snapshot().remote.webhookRelayId, relayId)
+    assert.ok(ownRelaysChangedCount > countBeforeWebhook)
+
+    const resetWebhook = await send('configure', {
+      field: 'webhookRelayId',
+      value: null,
+      confirmed: true,
+    })
+    assert.equal(resetWebhook.relay.webhookRelayId, null)
+    assert.equal(settings.snapshot().remote.webhookRelayId, null)
+
+    await assert.rejects(
+      () => send('configure', { field: 'webhookRelayId', value: 'bad/id', confirmed: true }),
+      { code: 'invalid_request' },
+    )
+
+    // direct.web and webRemoteAdmin itself stay locked even when webRemoteAdmin is enabled.
+    const directWebDenied = await webClient.bridge.call('settings.update', {
+      patch: { remote: { direct: { web: true } } },
+    })
+    assert.equal(directWebDenied.type, 'error')
+    assert.equal(directWebDenied.error.code, 'invalid_params')
+    const selfToggleDenied = await webClient.bridge.call('settings.update', {
+      patch: { remote: { webRemoteAdmin: false } },
+    })
+    assert.equal(selfToggleDenied.type, 'error')
+    assert.equal(selfToggleDenied.error.code, 'invalid_params')
+
+    // Authorized web client can open a remote pairing code, and revoking webRemoteAdmin closes it.
+    const openedPair = await webClient.bridge.call('remote.pair')
+    assert.equal(openedPair.type, 'response')
+    assert.equal(typeof openedPair.result, 'number')
+    await waitFor(
+      () =>
+        webClient.bridge.events.some(
+          (ev) =>
+            ev?.type === 'event' &&
+            ev.event?.type === 'remote.pairing' &&
+            ev.event.event?.codeId === openedPair.result &&
+            ev.event.event?.pairing?.state === 'waiting',
+        ),
+      { label: 'remote.pairing waiting event for web admin' },
+    )
+
+    // Remove the added own relay before revoking.
+    const removed = await webClient.bridge.call('remote.removeOwnRelay', { id: relayId })
+    assert.equal(removed.type, 'response')
+    assert.equal(settings.snapshot().remote.ownRelays.length, 0)
+
+    // Revoking webRemoteAdmin closes the open pairing code and denies subsequent ownRelay writes.
+    await settings.mutate((current) => ({
+      ...current,
+      remote: { ...current.remote, webRemoteAdmin: false },
+    }))
+    // Trigger settings refresh via benign rename.
+    await webClient.bridge.call('settings.update', { patch: { remote: { name: 'After Revoke' } } })
+    const afterRevoke = await webClient.bridge.call('remote.setRelayMode', { mode: 'priority' })
+    assert.equal(afterRevoke.type, 'error')
+    assert.equal(afterRevoke.error.code, 'forbidden')
+
+    await Promise.all([webClient.client.stop(), iosClient.client.stop()])
+    await service.close()
+  }
+
+  // Paired devices whose stored account differs from the host's current account report
+  // `otherAccount: true` without ever exposing raw account IDs on the wire.
+  {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-hosting-other-account-'))
+    let hostAccountId = 'acct-owner-a'
+    try {
+      await mkdir(path.join(dir, 'remote'), { recursive: true })
+      const devOther = '0123456789abcdef0123456789abcdef'
+      const devSame = 'fedcba9876543210fedcba9876543210'
+      await writeFile(
+        path.join(dir, 'remote', 'devices.json'),
+        JSON.stringify({
+          version: 1,
+          devices: [
+            {
+              id: devOther,
+              publicKey: 'AAAA',
+              name: 'Other Phone',
+              kind: 'ios',
+              platform: 'iOS 18',
+              model: 'iPhone',
+              addedAt: 1_700_000_000_000,
+              lastConnectedAt: 1_700_000_100_000,
+              account: 'acct-other-b',
+            },
+            {
+              id: devSame,
+              publicKey: 'BBBB',
+              name: 'Same Phone',
+              kind: 'android',
+              platform: 'Android 15',
+              model: 'Pixel',
+              addedAt: 1_700_000_000_000,
+              lastConnectedAt: 1_700_000_200_000,
+              account: 'acct-owner-a',
+            },
+          ],
+        }),
+      )
+      const service = new HostingService(
+        {
+          ...createCtx(dir, []),
+          cloud: () => true,
+        },
+        createFakeAgentHost().host,
+        {
+          account: () => ({
+            relayAccountId: () => hostAccountId,
+            onRelayAccountChange: () => () => {},
+            relayGrant: async () => null,
+          }),
+          cipher: makeTestCipher(),
+        },
+      )
+      const first = await service.handle(0, 1, { action: 'status' })
+      const byId = new Map(first.devices.map((d) => [d.id, d]))
+      assert.equal(byId.get(devOther)?.otherAccount, true)
+      assert.equal(byId.get(devSame)?.otherAccount, undefined)
+      assert.equal(JSON.stringify(first).includes('acct-other-b'), false)
+      assert.equal(JSON.stringify(first).includes('acct-owner-a'), false)
+
+      hostAccountId = 'acct-other-b'
+      const switched = await service.handle(0, 2, { action: 'status' })
+      const byIdSwitched = new Map(switched.devices.map((d) => [d.id, d]))
+      assert.equal(byIdSwitched.get(devOther)?.otherAccount, undefined)
+      assert.equal(byIdSwitched.get(devSame)?.otherAccount, true)
+      await service.close()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+}
+
+async function verifyPresenceAndOnlyAway(deps, root, cleanups) {
+  const {
+    HostingService,
+    HostingNotificationFeed,
+    LiveServices,
+    LiveSettings,
+    HostClient,
+    HostStore,
+    DirectListener,
+    connectTransport,
+    generateKeyPair,
+    parsePairingLink,
+  } = deps
+  const cipher = makeTestCipher()
+
+  // 1. LiveServices routes hosting:presence without instantiating HostingService,
+  //    rejects remote workspaces & malformed payloads, and resets to away on close().
+  if (LiveServices) {
+    const profile = path.join(root, 'presence-services')
+    await mkdir(profile, { recursive: true })
+    const settings = new LiveSettings(profile, 'en')
+    await settings.load()
+    const feed = new HostingNotificationFeed()
+    const replies = []
+    const bindings = {
+      port: { request: async () => [] },
+      sessionDirectory: { beginCreation: () => () => {} },
+      projectForPin: async () => null,
+      restoredProject: async () => undefined,
+      listed: () => false,
+      activeOptions: () => undefined,
+    }
+    const localServices = new LiveServices(bindings, (frame) => replies.push(frame), {
+      profile,
+      settings,
+      hostingNotifications: feed,
+    })
+    cleanups.push(() => {
+      feed.close()
+      return localServices.close()
+    })
+
+    localServices.process({
+      id: 0,
+      token: 1,
+      service: 'hosting',
+      data: { action: 'presence', present: true },
+    })
+    await localServices.drain()
+    assert.deepEqual(replies.at(-1)?.data, { ok: true, present: true })
+    assert.equal(feed.currentPresent, true)
+
+    localServices.process({
+      id: 0,
+      token: 2,
+      service: 'hosting',
+      data: { action: 'presence', present: 'bad' },
+    })
+    localServices.process({
+      id: 0,
+      token: 3,
+      service: 'hosting',
+      data: { action: 'presence', present: true, extra: 1 },
+    })
+    localServices.process({
+      id: 1,
+      token: 4,
+      service: 'hosting',
+      data: { action: 'presence', present: false },
+    })
+    await localServices.drain()
+    assert.equal(replies.find((f) => f.token === 2)?.error, 'invalid_request')
+    assert.equal(replies.find((f) => f.token === 3)?.error, 'unexpected_field')
+    assert.equal(replies.find((f) => f.token === 4)?.error, 'invalid_session_id')
+    assert.equal(feed.currentPresent, true)
+
+    // Remote workspace LiveServices must never update local desktop presence.
+    const remoteReplies = []
+    const remoteServices = new LiveServices(
+      bindings,
+      (frame) => remoteReplies.push(frame),
+      { profile, settings, hostingNotifications: feed },
+      true,
+    )
+    remoteServices.process({
+      id: 0,
+      token: 5,
+      service: 'hosting',
+      data: { action: 'presence', present: false },
+    })
+    await remoteServices.drain()
+    assert.equal(remoteReplies.find((f) => f.token === 5)?.error, 'operation_restricted')
+    assert.equal(feed.currentPresent, true)
+    await remoteServices.close()
+
+    // Closing local LiveServices marks the desktop away immediately.
+    await localServices.close()
+    assert.equal(feed.currentPresent, false)
+  }
+
+  // 2. End-to-end onlyAway Web Push: pre-start present=true replays on attach(),
+  //    holds back notifications while active, and delivers catchup once present=false.
+  {
+    const profile = path.join(root, 'presence-only-away-host')
+    const clientDir = path.join(root, 'presence-only-away-web')
+    await Promise.all([mkdir(profile, { recursive: true }), mkdir(clientDir, { recursive: true })])
+    const settings = new LiveSettings(profile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    const emitted = []
+    const host = createFakeAgentHost()
+    const feed = new HostingNotificationFeed()
+    // Report present=true BEFORE HostingService starts to verify attach() replay.
+    feed.setPresent(true)
+    const pushedRequests = []
+    const pushFetch = async (url, init) => {
+      pushedRequests.push({
+        url: String(url),
+        method: init?.method,
+        bodyLen: init?.body ? (init.body.byteLength ?? init.body.length) : 0,
+      })
+      return new Response(null, { status: 201 })
+    }
+    const service = new HostingService(createCtx(profile, emitted), host.host, {
+      settings,
+      cipher,
+      notificationFeed: feed,
+      pushFetch,
+      pushMergeMs: 10,
+      createListener(options) {
+        const listener = new DirectListener({
+          ...options,
+          host: '127.0.0.1',
+          interfaces: () => ({ lan: [{ internal: false, address: '192.168.2.10' }] }),
+        })
+        return {
+          get status() {
+            return listener.status
+          },
+          apply: (direct) => listener.apply({ ...direct, port: 0 }),
+          stop: () => listener.stop(),
+        }
+      },
+    })
+    cleanups.push(() => {
+      feed.close()
+      return service.close()
+    })
+    let token = 1
+    const send = (action, extra = {}) => service.handle(0, ++token, { action, ...extra })
+
+    // Direct HostingService validation for presence action.
+    await assert.rejects(() => send('presence', { present: 'nope' }), { code: 'invalid_request' })
+    await assert.rejects(() => send('presence', { present: true, extra: 1 }), {
+      code: 'unexpected_field',
+    })
+    await assert.rejects(() => service.handle(1, ++token, { action: 'presence', present: true }), {
+      code: 'invalid_session_id',
+    })
+
+    const started = await send('start', { confirmed: true })
+    assert.equal(started.webPushReady, true)
+    const { pairing } = await send('invite')
+    const link = await send('display', { codeId: pairing.codeId })
+    const payload = parsePairingLink(link.link)
+    const bridge = createPortBridge()
+    let ready = false
+    const client = new HostClient({
+      key: await generateKeyPair(),
+      hosts: await HostStore.load(clientDir, () => {}),
+      client: { kind: 'web', version: '1.0.0', platform: 'Web' },
+      name: () => 'Away Browser',
+      networkCheckMs: null,
+      timeoutMs: 5000,
+      changed: () => {},
+      log: () => {},
+      openMainPort: async () => {
+        ready = true
+        return bridge.port
+      },
+      connect: (_, signal) => connectTransport({ host: '127.0.0.1', port: started.port }, signal),
+      pairing: () => {},
+    })
+    client.start()
+    cleanups.push(() => client.stop())
+    client.pair(1, payload, 'Away Browser')
+    const confirm = await waitFor(
+      () => emitted.find(({ data }) => data.pairing?.state === 'confirm')?.data.pairing,
+      { label: 'onlyAway browser confirm' },
+    )
+    await send('answer', { codeId: confirm.codeId, requestId: confirm.requestId, accept: true })
+    await waitFor(() => ready, { label: 'onlyAway browser port ready' })
+
+    const sub = makeWebPushSubscription('https://fcm.googleapis.com/fcm/send/sub-only-away')
+    const saved = await bridge.call('notifications.set', {
+      web: sub,
+      choices: { device: true, turnEnded: true, details: true, onlyAway: true },
+    })
+    assert.equal(saved.type, 'response')
+    bridge.sendRaw({ type: 'pace', ms: 60_000 })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    // Desktop is present=true (replayed from pre-start feed), so onlyAway holds the push back.
+    feed.handle({
+      type: 'host:attention',
+      sessionId: 'sess-only-away-1',
+      kind: 'turn-ended',
+      title: 'Tests done',
+      body: 'All suites passed',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(pushedRequests.length, 0, 'onlyAway must hold push while desktop is present')
+
+    // User leaves / hides desktop (present=false): catchup push delivers immediately.
+    const awayReply = await send('presence', { present: false })
+    assert.deepEqual(awayReply, { ok: true, present: false })
+    assert.equal(feed.currentPresent, false)
+    await waitFor(() => pushedRequests.length === 1, { label: 'onlyAway catchup push on away' })
+    assert.equal(pushedRequests[0].url, 'https://fcm.googleapis.com/fcm/send/sub-only-away')
+
+    // User returns (present=true): new attention is again held back.
+    assert.deepEqual(await send('presence', { present: true }), { ok: true, present: true })
+    feed.handle({
+      type: 'host:attention',
+      sessionId: 'sess-only-away-2',
+      kind: 'turn-ended',
+      title: 'Second run',
+      body: 'Done',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(pushedRequests.length, 1, 'onlyAway must hold push again once desktop returns')
+
+    await client.stop()
+    await service.close()
   }
 }

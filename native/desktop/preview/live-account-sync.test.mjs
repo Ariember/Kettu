@@ -12,7 +12,9 @@ export async function verifyLiveAccountSync(mod) {
     OFFICIAL_SYNC_ORIGIN,
     copyRecoveryCodeToClipboard,
     createOfficialSyncBackend,
+    parseTakeoverBotRequest,
     projectWireSyncSnapshot,
+    projectWireTakeoverBotResult,
     resolveClipboardCandidates,
     validateOfficialSyncUrl,
     validateSyncWireRequest,
@@ -79,6 +81,20 @@ export async function verifyLiveAccountSync(mod) {
     resetReview: true,
   }
   assert.deepEqual(projectWireSyncSnapshot(reset), reset)
+  const pausedReset = {
+    ...reset,
+    preferences: { ...preferences, enabled: false },
+  }
+  assert.deepEqual(projectWireSyncSnapshot(pausedReset), pausedReset)
+  const genHandoff = {
+    action: 'sync',
+    state: 'error',
+    revision: 11,
+    hasKey: true,
+    problem: 'generation',
+    handoffPeers: ['Workstation'],
+  }
+  assert.deepEqual(projectWireSyncSnapshot(genHandoff), genHandoff)
   const stats = { objects: 6, domains: 2 }
   assert.deepEqual(
     projectWireSyncSnapshot({ ...reset, statistics: { ...stats, secretAccountId } }).statistics,
@@ -107,6 +123,119 @@ export async function verifyLiveAccountSync(mod) {
   assert.deepEqual(projectWireSyncSnapshot(completed), completed)
   for (const extra of [{ problem: 'reset-local' }, { hasKey: true }, { resetCompleted: 'true' }])
     assert.throws(() => projectWireSyncSnapshot({ ...completed, ...extra }), reqFailed)
+
+  // 1b. takeoverBot wire validation and output projection
+  assert.equal(parseTakeoverBotRequest(null), null)
+  assert.equal(parseTakeoverBotRequest({ action: 'syncStatus' }), null)
+  assert.deepEqual(parseTakeoverBotRequest({ action: 'takeoverBot', botId: 'bot-abc12345' }), {
+    action: 'takeoverBot',
+    botId: 'bot-abc12345',
+  })
+  assert.deepEqual(
+    parseTakeoverBotRequest({ action: 'takeoverBot', botId: 'bot-abc12345', fallback: null }),
+    {
+      action: 'takeoverBot',
+      botId: 'bot-abc12345',
+    },
+  )
+  const parsedFallback = parseTakeoverBotRequest({
+    action: 'takeoverBot',
+    botId: 'bot-abc12345',
+    fallback: {
+      name: 'Ops Coordinator',
+      handle: 'ops',
+      description: 'Watches nightly builds',
+      avatar: { kind: 'image', file: 'avatar.png' },
+      agentId: 'codex',
+      model: 'gpt-5',
+      effort: 'high',
+      roleMarkdown: '# Ops\nWatch logs.',
+      limits: {
+        maxConcurrent: 2,
+        maxDaily: 50,
+        timeLimitMinutes: 30,
+        maxUnattendedRounds: 10,
+        inactivityLimitMinutes: null,
+      },
+    },
+  })
+  assert.equal(parsedFallback.action, 'takeoverBot')
+  assert.equal(parsedFallback.botId, 'bot-abc12345')
+  assert.deepEqual(parsedFallback.fallback.avatar, {
+    kind: 'preset',
+    preset: 'fox',
+    palette: 'fox',
+  })
+  assert.equal(parsedFallback.fallback.agentId, 'codex')
+  assert.equal(parsedFallback.fallback.limits.maxDaily, 50)
+  for (const badTakeover of [
+    { action: 'takeoverBot' },
+    { action: 'takeoverBot', botId: '../bad-id' },
+    { action: 'takeoverBot', botId: 'host-1::bot-abc12345' },
+    { action: 'takeoverBot', botId: 'bot_abc123' },
+    { action: 'takeoverBot', botId: 'bot-abc12345', hostId: 'spoofed' },
+    { action: 'takeoverBot', botId: 'bot-abc12345', confirmed: true },
+    { action: 'takeoverBot', botId: 'bot-abc12345', fallback: 'not-an-object' },
+    { action: 'takeoverBot', botId: 'bot-abc12345', fallback: [] },
+    {
+      action: 'takeoverBot',
+      botId: 'bot-abc12345',
+      fallback: { name: 'Ops', handle: 'ops', agentId: 'unknown-harness' },
+    },
+    {
+      action: 'takeoverBot',
+      botId: 'bot-abc12345',
+      fallback: { name: '', handle: 'ops', agentId: 'codex' },
+    },
+  ]) {
+    assert.throws(() => parseTakeoverBotRequest(badTakeover), invalidReq)
+  }
+
+  assert.deepEqual(
+    projectWireTakeoverBotResult({
+      action: 'takeoverBot',
+      botId: 'bot-abc12345',
+      source: 'backup',
+      synced: true,
+      recoveryCode: secretCode,
+      accountId: secretAccountId,
+      sync: {
+        action: 'sync',
+        revision: 4,
+        state: 'ready',
+        hasKey: true,
+        secretAccountId,
+      },
+    }),
+    {
+      action: 'takeoverBot',
+      botId: 'bot-abc12345',
+      source: 'backup',
+      synced: true,
+      sync: {
+        action: 'sync',
+        revision: 4,
+        state: 'ready',
+        hasKey: true,
+      },
+    },
+  )
+  for (const badResult of [
+    null,
+    { action: 'sync', botId: 'bot-abc12345', source: 'backup', synced: true },
+    { action: 'takeoverBot', botId: 'bad', source: 'backup', synced: true },
+    { action: 'takeoverBot', botId: 'bot-abc12345', source: 'other', synced: true },
+    { action: 'takeoverBot', botId: 'bot-abc12345', source: 'fallback', synced: 'yes' },
+    {
+      action: 'takeoverBot',
+      botId: 'bot-abc12345',
+      source: 'backup',
+      synced: true,
+      sync: { action: 'sync', revision: -1, state: 'ready', hasKey: true },
+    },
+  ]) {
+    assert.throws(() => projectWireTakeoverBotResult(badResult), reqFailed)
+  }
 
   // 1. Wire request validation
   assert.equal(validateSyncWireRequest(null), null)

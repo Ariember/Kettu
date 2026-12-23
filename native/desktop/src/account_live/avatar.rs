@@ -81,7 +81,9 @@ impl Workbench {
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| match &snapshot.account {
-                    Account::SignedIn(profile) if snapshot.cloud => profile.avatar.as_deref(),
+                    Account::SignedIn(profile) if snapshot.cloud && !snapshot.hide_account => {
+                        profile.avatar.as_deref()
+                    }
                     _ => None,
                 });
         let Some(source) = self.live_account.avatar.begin(raw) else {

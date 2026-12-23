@@ -105,7 +105,7 @@ describe('mirrorFolder', () => {
     await mirrorFolder(user, target, { overlay: {}, keepOut: ['auth.json'] })
 
     expect(await exists(path.join(target, 'auth.json'))).toBe(false)
-    expect(await exists(path.join(target, 'settings.json'))).toBe(posix)
+    expect(await exists(path.join(target, 'settings.json'))).toBe(true)
     expect(await readFile(path.join(user, 'auth.json'), 'utf8')).toBe('{"token":"secret"}')
   })
 

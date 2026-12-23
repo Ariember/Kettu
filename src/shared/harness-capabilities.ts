@@ -333,6 +333,7 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
     usageHistory: SUPPORTED,
     sideChat: SUPPORTED,
   }),
+  plugin: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   'fake-agent': acpProfile(SUPPORTED, {
     fork: SUPPORTED,
     contextBreakdown: SUPPORTED,
@@ -383,6 +384,7 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
   autohand: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   bob: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   'corust-agent': acpProfile(LIMITS_NOT_YET_SUPPORTED),
+  deveco: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   dimcode: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   glm: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   hermes: acpProfile(LIMITS_NOT_YET_SUPPORTED),

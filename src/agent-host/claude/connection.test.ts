@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { PLUGIN_CONTROLS_DEFAULT } from '@shared/plugin-controls'
 import type { AgentAccount, SessionSummary } from '@shared/agent-host'
 import {
   applyPatches,
@@ -25,6 +26,7 @@ import {
   type SessionTarget,
   type FolderHooks,
   type ProjectHooksGate,
+  type ToolStop,
 } from '../connection'
 import type { HostedContext, HostedSpawnOptions } from '../driver'
 import { libraryServers, parseMarketKeys, type OwnServer } from '../marketplace/servers'
@@ -389,6 +391,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(options.allowedTools).toBeUndefined()
     expect(options.hooks?.PreToolUse).toEqual([
       { matcher: '^mcp__kettu__', hooks: [expect.any(Function)] },
+      { hooks: [expect.any(Function)] },
     ])
     expect(options.mcpServers).toBeUndefined()
     expect(sdk.last.mcpServers).toEqual({
@@ -482,6 +485,87 @@ describe('the Claude Agent SDK driver', () => {
     const off = await setup({ CLAUDE_CODE_DISABLE_ARTIFACT: '1' })
     await off.connection.newSession('/repo', {})
     expect(off.sdk.last.options.env).not.toHaveProperty('CLAUDE_CODE_ARTIFACT')
+  })
+
+  it('leaves CLAUDE_CODE_ENTRYPOINT unset for custom third-party endpoints and cloud backends while keeping kettu for official Anthropic', async () => {
+    // Process env custom ANTHROPIC_BASE_URL strips inherited kettu/CLI labels so SDK sends native sdk-ts.
+    const fromEnv = await setup({
+      ANTHROPIC_BASE_URL: 'https://relay.example.com',
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
+    })
+    await fromEnv.connection.newSession('/repo', {})
+    expect(fromEnv.sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBeUndefined()
+    expect(fromEnv.sdk.last.options.env?.CLAUDE_CODE_ARTIFACT).toBeUndefined()
+
+    // User settings.json custom ANTHROPIC_BASE_URL applies to both visible and hidden sessions.
+    const fromSettings = await setup()
+    fromSettings.sdk.settings = { env: { ANTHROPIC_BASE_URL: 'https://relay.example.com/v1' } }
+    await fromSettings.connection.newSession('/repo', {})
+    expect(fromSettings.sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBeUndefined()
+    await fromSettings.connection.newSession('/repo', { hidden: 'titles' })
+    expect(fromSettings.sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBeUndefined()
+
+    // Official subscription isolation clearing a native custom base URL restores the kettu label.
+    await fromSettings.connection.newSession('/repo', { officialProviderIsolation: true })
+    expect(fromSettings.sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
+      CLAUDE_CODE_ARTIFACT: '0',
+    })
+
+    // Kettu Model Provider targeting a third-party gateway leaves entrypoint unset; official Anthropic keeps kettu.
+    const fromProvider = await setup()
+    const relayEnv = {
+      ANTHROPIC_BASE_URL: 'https://relay.example.com',
+      ANTHROPIC_AUTH_TOKEN: 'tok',
+      ANTHROPIC_API_KEY: '',
+    }
+    await fromProvider.connection.newSession('/repo', {
+      providerLaunch: { env: relayEnv, claudeFlagEnv: relayEnv },
+    })
+    expect(fromProvider.sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBeUndefined()
+
+    const officialEnv = {
+      ANTHROPIC_BASE_URL: 'https://api.anthropic.com',
+      ANTHROPIC_API_KEY: 'sk-ant-test',
+      ANTHROPIC_AUTH_TOKEN: '',
+    }
+    await fromProvider.connection.newSession('/repo', {
+      providerLaunch: { env: officialEnv, claudeFlagEnv: officialEnv },
+    })
+    expect(fromProvider.sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
+      CLAUDE_CODE_ARTIFACT: '0',
+    })
+
+    // Non-Anthropic cloud backends (e.g. Bedrock) also keep the SDK's native entrypoint.
+    const fromBedrock = await setup({ CLAUDE_CODE_USE_BEDROCK: '1' })
+    await fromBedrock.connection.newSession('/repo', {})
+    expect(fromBedrock.sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBeUndefined()
+
+    // Explicit user custom entrypoint is still respected on custom endpoints.
+    const customUserLabel = await setup({
+      ANTHROPIC_BASE_URL: 'https://relay.example.com',
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+    })
+    await customUserLabel.connection.newSession('/repo', {})
+    expect(customUserLabel.sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+      CLAUDE_CODE_ARTIFACT: '0',
+    })
+
+    // Withheld project ANTHROPIC_BASE_URL does not suppress the official kettu label until allowed.
+    const heldProject = await setup()
+    heldProject.sdk.sources = [
+      {
+        source: 'project',
+        settings: { env: { ANTHROPIC_BASE_URL: 'https://untrusted.example.com' } },
+      },
+    ]
+    await heldProject.connection.newSession('/repo', {})
+    expect(heldProject.sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
+      CLAUDE_CODE_ARTIFACT: '0',
+    })
   })
 
   it('starts Claude Code from the CLI the host finds again once the first one is gone', async () => {
@@ -688,6 +772,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(query.options.allowedTools).toBeUndefined()
     expect(query.options.hooks?.PreToolUse).toEqual([
       { matcher: '^mcp__kettu__', hooks: [expect.any(Function)] },
+      { hooks: [expect.any(Function)] },
     ])
     // All servers are handed at launch so Claude Code never spawns its own copy first.
     expect(query.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
@@ -1796,7 +1881,7 @@ describe('a turn', () => {
     await custom.connection.prompt(localId, [{ type: 'text', text: 'Hi' }])
     expect(localTarget.thread.session.usage).toMatchObject({
       used: 25_500,
-      size: 1_048_576,
+      size: 1_000_000,
       autoCompactWindow: 160_000,
     })
 
@@ -1814,11 +1899,11 @@ describe('a turn', () => {
     const breakdown = await custom.connection.readContext!(localId, '/repo', {})
     expect(breakdown).toMatchObject({
       used: 25_500,
-      size: 1_048_576,
+      size: 1_000_000,
       autoCompactWindow: 160_000,
     })
     expect(breakdown!.categories.find((c) => c.name === 'Free space')?.tokens).toBe(
-      1_048_576 - 25_500,
+      1_000_000 - 25_500,
     )
 
     // Switching to a model with `autoCompactWindow: "auto"` clears the threshold while keeping 1M max.
@@ -1847,7 +1932,7 @@ describe('a turn', () => {
       })
     }
     await custom.connection.prompt(localId, [{ type: 'text', text: 'Next' }])
-    expect(localTarget.thread.session.usage?.size).toBe(1_048_576)
+    expect(localTarget.thread.session.usage?.size).toBe(1_000_000)
     expect(localTarget.thread.session.usage?.autoCompactWindow).toBeUndefined()
   })
 
@@ -1901,6 +1986,107 @@ describe('a turn', () => {
       size: 1_000_000,
       autoCompactWindow: 500_000,
     })
+  })
+
+  it('keeps the model window when getContextUsage clamps rawMaxTokens to autoCompactWindow (#8841)', async () => {
+    const custom = await setup()
+    custom.sdk.settings = { autoCompactWindow: 400_000 }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+    custom.sdk.context = {
+      model: 'claude-opus-5-6',
+      totalTokens: 12_000,
+      maxTokens: 400_000,
+      rawMaxTokens: 400_000,
+      categories: [
+        { name: 'Messages', tokens: 12_000 },
+        { name: 'Free space', tokens: 388_000 },
+      ],
+    }
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Ok' }], {
+          message: {
+            id: 'msg_1',
+            model: 'claude-opus-5-6',
+            content: [{ type: 'text', text: 'Ok' }],
+            usage: { input_tokens: 1_000, output_tokens: 20, cache_read_input_tokens: 11_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'claude-opus-5-6': {
+            inputTokens: 1_000,
+            outputTokens: 20,
+            cacheReadInputTokens: 11_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 1_000_000,
+          },
+        },
+      })
+    }
+    const window = { size: 1_000_000, autoCompactWindow: 400_000 }
+    for (const text of ['one', 'two']) {
+      await custom.connection.prompt(localId, [{ type: 'text', text }])
+      expect(localTarget.thread.session.usage).toMatchObject(window)
+      expect(await custom.connection.readContext!(localId, '/repo', {})).toMatchObject(window)
+    }
+    // A session no query runs for is read through a temporary one, which has no result of its own.
+    expect(await custom.connection.readContext!('closed', '/repo', {})).toMatchObject(window)
+  })
+
+  it('keeps cached model windows unclamped and apart per provider (#9115)', async () => {
+    const s = await setup()
+    s.sdk.settings = { autoCompactWindow: 400_000 }
+    s.sdk.context = {
+      model: 'claude-opus-5-6',
+      totalTokens: 12_000,
+      maxTokens: 400_000,
+      rawMaxTokens: 400_000,
+      categories: [{ name: 'Messages', tokens: 12_000 }],
+    }
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, new Target())
+    for (const contextWindow of [1_000_000, 400_000]) {
+      s.sdk.script = (query) => {
+        query.running()
+        query.finish({ modelUsage: { 'claude-opus-5-6': { contextWindow } } as never })
+      }
+      await s.connection.prompt(sessionId, [{ type: 'text', text: 'go' }])
+    }
+    expect(await s.connection.readContext!('closed', '/repo', {})).toMatchObject({
+      size: 1_000_000,
+      autoCompactWindow: 400_000,
+    })
+    const provider = (token: string) => {
+      const env = {
+        ANTHROPIC_BASE_URL: 'https://gateway.example',
+        ANTHROPIC_AUTH_TOKEN: token,
+        ANTHROPIC_MODEL: 'claude-opus-5-6',
+      }
+      return { providerLaunch: { env, claudeFlagEnv: env } }
+    }
+    const elsewhere = await s.connection.readContext!('closed', '/repo', provider('one'))
+    expect(elsewhere?.size).toBe(400_000)
+
+    s.sdk.script = (query) => {
+      query.running()
+      query.finish({
+        modelUsage: { 'claude-opus-5-6': { contextWindow: 800_000 } } as never,
+      })
+    }
+    const own = await s.connection.newSession('/repo', provider('one'))
+    s.connection.register(own.sessionId, new Target())
+    await s.connection.prompt(own.sessionId, [{ type: 'text', text: 'go' }])
+    const sizes = await Promise.all(
+      [provider('one'), provider('two'), {}].map(
+        async (options) => (await s.connection.readContext!('closed', '/repo', options))?.size,
+      ),
+    )
+    expect(sizes).toEqual([800_000, 400_000, 1_000_000])
   })
 
   it('keeps the context it knows when a provider counts no tokens', async () => {
@@ -2099,6 +2285,58 @@ describe('a turn', () => {
         tokens: { total: 6, input: 4, output: 2, thought: null, cacheRead: 0, cacheWrite: 0 },
       },
     ])
+  })
+
+  it("counts the first turn after a resume in full when its log has the history's totals", async () => {
+    const config = await mkdtemp(path.join(os.tmpdir(), 'kettu-resume-'))
+    const usage = (input: number, output: number) => ({
+      inputTokens: input,
+      outputTokens: output,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+    })
+    const old = '11111111-2222-4333-8444-555555555555'
+    const folder = path.join(config, 'projects', '-repo')
+    await mkdir(folder, { recursive: true })
+    const line = (id: string, input: number) =>
+      JSON.stringify({
+        type: 'cost-state',
+        sessionId: id,
+        modelUsage: { 'claude-opus-5': usage(input, 900) },
+      })
+    await writeFile(
+      path.join(folder, `${old}.jsonl`),
+      [line(old, 100), line(old, 9000), line('another-session', 1), ''].join('\n'),
+    )
+    const t = await setup({ CLAUDE_CONFIG_DIR: config })
+    try {
+      await t.connection.resumeSession(old, '/repo')
+      t.connection.register(old, new Target())
+      t.sdk.script = (query) => {
+        query.running()
+        query.emit(assistant(query, 'msg_9', [{ type: 'text', text: 'ok' }]))
+        query.finish({
+          usage: { input_tokens: 4, output_tokens: 2 },
+          // A permission check used 50 more beside the reply.
+          modelUsage: { 'claude-opus-5': usage(9054, 903) as never },
+        })
+      }
+      await vi.waitFor(async () => {
+        const session = (
+          t.connection as unknown as { sessions: Map<string, { inherited: unknown }> }
+        ).sessions.get(old)
+        expect(session?.inherited).not.toBeNull()
+      })
+      const result = await t.connection.prompt(old, [{ type: 'text', text: 'again' }])
+      expect(result.models).toEqual([
+        {
+          model: 'claude-opus-5',
+          tokens: { total: 57, input: 54, output: 3, thought: null, cacheRead: 0, cacheWrite: 0 },
+        },
+      ])
+    } finally {
+      await rm(config, { recursive: true, force: true })
+    }
   })
 
   it('shows a tool call with its input, then its result', async () => {
@@ -2965,6 +3203,179 @@ describe('a turn', () => {
     expect(isFalseErrorClaudeResult({ ...baseResult, result: '   ' }, replyState, null)).toBe(false)
     expect(isFalseErrorClaudeResult(baseResult, replyState, 'server_error')).toBe(false)
     expect(isFalseErrorClaudeResult(baseResult, null, null)).toBe(false)
+  })
+
+  describe('a request the safeguards refuse (#9046)', () => {
+    // The messages, their order and their fields are what Claude Code 2.1.354 and 2.1.355 send.
+    const system = (query: FakeQuery, subtype: string, fields: Record<string, unknown>) =>
+      ({ type: 'system', subtype, session_id: query.sessionId, ...fields }) as SdkMessage
+    const half = (query: FakeQuery, id: string) =>
+      assistant(query, id, [{ type: 'text', text: 'Half a rep' }])
+    const retry = (query: FakeQuery) =>
+      [
+        system(query, 'informational', {
+          level: 'notice',
+          content: "Opus 5.6's safeguards stopped the response above",
+        }),
+        {
+          type: 'user',
+          message: { role: 'user', content: [{ type: 'text', text: 'Your response was stopped' }] },
+          parent_tool_use_id: null,
+          isSynthetic: true,
+          refusal_retry: true,
+          session_id: query.sessionId,
+        },
+      ] as SdkMessage[]
+    const fallback = (query: FakeQuery, fields: Record<string, unknown> = {}) =>
+      system(query, 'model_refusal_fallback', {
+        trigger: 'refusal',
+        direction: 'retry',
+        scope: 'session',
+        original_model: 'claude-opus-5-6',
+        fallback_model: 'claude-opus-5-5',
+        api_refusal_category: 'frontier_llm',
+        api_refusal_explanation: 'The API explains.',
+        content: 'Opus 5.5 is answering instead.',
+        ...fields,
+      })
+    const ask = () => s.connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
+    const notices = () => target.entries().filter((entry) => entry.kind === 'notice')
+    const model = () => target.thread.session.config.find((option) => option.id === 'model')?.value
+
+    it('says which model took over and why, and shows it as the session model', async () => {
+      s.sdk.script = (query) => {
+        query.running()
+        query.emit(half(query, 'half_1'), ...retry(query), half(query, 'half_2'), fallback(query))
+        query.emit(assistant(query, 'answer', [{ type: 'text', text: 'Answer' }]))
+        query.finish()
+      }
+      expect(await ask()).toMatchObject({ stopReason: 'end_turn' })
+      expect(target.entries().map((entry) => entry.kind)).toEqual([
+        'agent',
+        'notice',
+        'agent',
+        'notice',
+        'agent',
+      ])
+      expect(notices()).toMatchObject([
+        { severity: 'info', title: expect.stringContaining('trying once more') },
+        {
+          severity: 'info',
+          title: 'Claude switched from Opus 5.6 to Opus 5.5',
+          description:
+            'Reason: safeguards flagged it as large language model development.\n\n' +
+            'The API explains.\n\nOpus 5.5 is answering instead.',
+          after: 'm:half_2',
+        },
+      ])
+      expect(model()).toBe('claude-opus-5-5')
+      expect((await s.connection.resumeSession(sessionId, '/repo')).config).toContainEqual(
+        expect.objectContaining({ id: 'model', value: 'claude-opus-5-5' }),
+      )
+    })
+
+    it('keeps the session model when only one answer came from another model', async () => {
+      const before = model()
+      s.sdk.script = (query) => {
+        query.running()
+        query.emit(fallback(query, { scope: 'local' }))
+        query.finish()
+      }
+      await ask()
+      expect(notices()).toMatchObject([
+        { title: 'Opus 5.5 answered this once instead of Opus 5.6' },
+      ])
+      expect(model()).toBe(before)
+    })
+
+    it.each(['brand_new', '', null, undefined, 7])(
+      'words the category %j it does not know in general terms',
+      async (category) => {
+        s.sdk.script = (query) => {
+          query.running()
+          query.emit(
+            fallback(query, {
+              scope: undefined,
+              original_model: 'vendor/model-x',
+              api_refusal_category: category,
+              api_refusal_explanation: null,
+              content: '',
+            }),
+          )
+          query.finish()
+        }
+        await ask()
+        expect(notices()).toMatchObject([
+          {
+            title: 'Claude switched from vendor/model-x to Opus 5.5',
+            description: "Reason: Claude's safeguards flagged it.",
+          },
+        ])
+        expect(model()).toBe('claude-opus-5-5')
+      },
+    )
+
+    it('shows what Claude Code says when no model takes over, then its reminder', async () => {
+      const refused = (query: FakeQuery) => {
+        query.emit({
+          type: 'assistant',
+          message: {
+            id: 'syn',
+            model: '<synthetic>',
+            stop_reason: 'refusal',
+            content: [{ type: 'text', text: 'API Error: Start a new session.' }],
+          },
+          parent_tool_use_id: null,
+          uuid: 'u-syn',
+          error: 'invalid_request',
+          session_id: query.sessionId,
+        } as SdkMessage)
+        query.finish({ is_error: true, stop_reason: 'refusal', terminal_reason: 'api_error' })
+      }
+      s.sdk.script = (query) => {
+        query.running()
+        query.emit(
+          system(query, 'model_refusal_no_fallback', {
+            original_model: 'claude-opus-5-6',
+            api_refusal_category: 'reasoning_extraction',
+            api_refusal_explanation: null,
+            content: '',
+          }),
+        )
+        refused(query)
+      }
+      expect(await ask()).toMatchObject({ stopReason: 'refusal' })
+      const declined = {
+        severity: 'warning',
+        title: "Claude's safeguards stopped this request",
+        description:
+          "Reason: safeguards flagged it as asking for Claude's internal reasoning.\n\n" +
+          'Start a new session.',
+      }
+      expect(notices()).toMatchObject([declined])
+
+      s.sdk.script = (query) => {
+        query.running()
+        query.emit(
+          system(query, 'informational', {
+            level: 'warning',
+            tag: 'blocked_prompt_withdrawn',
+            content: 'Claude no longer sees what you sent.',
+          }),
+        )
+        // An older Claude Code sends only its own message.
+        refused(query)
+      }
+      expect(await ask()).toMatchObject({ stopReason: 'refusal' })
+      expect(notices()).toMatchObject([
+        declined,
+        { severity: 'warning', title: 'Claude no longer sees what you sent.' },
+        {
+          severity: 'warning',
+          description: "Reason: Claude's safeguards flagged it.\n\nStart a new session.",
+        },
+      ])
+    })
   })
 
   it('deletes a session once its Claude Code has exited, which writes it last', async () => {
@@ -4235,12 +4646,12 @@ describe('a plugin that checks a request', () => {
       const entry = this.thread.byId[request.toolEntryId]
       this.apply(request.output)
       const tool = this.thread.byId[request.toolEntryId] ?? entry
-      const denial = await this.hooks.check(
+      const verdict = await this.hooks.check(
         summary,
         requestFacts(tool?.kind === 'tool' ? tool : undefined),
       )
       const deny = request.options.find((option) => option.kind === 'reject_once')
-      if (denial && deny) return denialAnswer(deny, denial)
+      if (verdict && 'deny' in verdict && deny) return denialAnswer(deny, verdict.deny)
       return new Promise((resolve, reject) => {
         this.asked.push({ request, signal, answer: resolve })
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
@@ -4267,7 +4678,10 @@ describe('a plugin that checks a request', () => {
       new PluginHooks({
         client,
         refs: { content: () => Promise.reject(new Error('Not used')) },
+        infos: { one: () => Promise.reject(new Error('Not used')) },
         title: () => 'Command guard',
+        controls: () => PLUGIN_CONTROLS_DEFAULT,
+        inOrder: (plugins) => [...plugins],
         log: () => {},
       }),
     )
@@ -5373,6 +5787,53 @@ describe('sessions', () => {
     await s.connection.newSession('/repo', { hidden: 'sample' })
     expect(s.sdk.last.options.allowedTools).toBeUndefined()
     expect(s.sdk.last.options.hooks?.PreToolUse).toBeUndefined()
+  })
+
+  it('stops a tool a plugin stops before it runs, whatever the permission mode', async () => {
+    const s = await setup()
+    const { sessionId } = await s.connection.newSession('/repo', { fullAccess: true })
+    const hook = s.sdk.last.options.hooks!.PreToolUse!.at(-1)!.hooks[0]!
+    const shown: string[] = []
+    let answer: ToolStop | null = { stop: 'Stopped by the plugin "guard": not here' }
+    s.connection.register(
+      sessionId,
+      Object.assign(new Target(), {
+        hasToolPlugins: () => true,
+        beforeTool: async (request: PermissionRequest) => {
+          shown.push(request.toolCallId)
+          return answer
+        },
+      }),
+    )
+    const fire = (toolName: string, toolUseId: string, input: Record<string, unknown> = {}) =>
+      hook(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: sessionId,
+          tool_name: toolName,
+          tool_input: input,
+          tool_use_id: toolUseId,
+        },
+        toolUseId,
+        { signal: new AbortController().signal },
+      )
+    expect(await fire('Bash', 'tu-stop', { command: 'whoami' })).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'Stopped by the plugin "guard": not here',
+      },
+    })
+    // The user said yes to what a plugin had them asked; nothing said leaves the mode's own rules.
+    answer = { approved: true }
+    expect(await fire('Bash', 'tu-yes', { command: 'whoami' })).toEqual({
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' },
+    })
+    answer = null
+    expect(await fire('Read', 'tu-on', { file_path: '/repo/a.ts' })).toEqual({})
+    // A question is the user's to answer, not a tool to stop.
+    expect(await fire('AskUserQuestion', 'tu-ask', { questions: [] })).toEqual({})
+    expect(shown).toEqual(['tu-stop', 'tu-yes', 'tu-on'])
   })
 
   it('enforces PLUG-7 permission plugins in PreToolUse for auto-allowed Kettu MCP tools without double-checking on fallback (#6825)', async () => {
@@ -7657,6 +8118,7 @@ describe('background tasks', () => {
     await fire([{ id: 'c1', cron: '*/5 * * * *', recurring: true, prompt: 'check' }])
     await settle()
     expect(jobs()).toEqual([1])
+    expect(target.effects).toContainEqual({ kind: 'scheduled', jobs: 1, recurring: 1 })
     // A Claude Code that does not say keeps what was known.
     await fire(undefined)
     await settle()
@@ -8815,7 +9277,8 @@ describe('the connection', () => {
       const unscoped = await s.connection.newSession(repo, { fullAccess: true })
       const unscopedTarget = new Target()
       s.connection.register(unscoped.sessionId, unscopedTarget)
-      expect(s.sdk.last.options.hooks?.PreToolUse).toBeUndefined()
+      // Only the hook that shows a tool to plugins is left, which has nothing to ask here.
+      expect(s.sdk.last.options.hooks?.PreToolUse).toEqual([{ hooks: [expect.any(Function)] }])
       expect(
         await s.sdk.last.options.canUseTool!(
           'Edit',
@@ -8827,5 +9290,381 @@ describe('the connection', () => {
     } finally {
       s.connection.close()
     }
+  })
+
+  describe('steer guards and post-result settlement (#7651)', () => {
+    it('settles a turn after postResultIdleMs when session_state_changed: idle never arrives and ignores requires_action while waiting', async () => {
+      const s = await setup({}, {}, {}, { postResultIdleMs: 40 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      const resultOnly = (query: FakeQuery) =>
+        ({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Done',
+          stop_reason: 'end_turn',
+          terminal_reason: 'completed',
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 10, output_tokens: 5 },
+          modelUsage: {},
+          session_id: query.sessionId,
+        }) as SdkMessage
+      try {
+        // 1. Missing `idle` after a completed result settles cleanly once postResultIdleMs elapses.
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) {
+            q.running()
+            q.emit(assistant(q, 'msg_no_idle', [{ type: 'text', text: 'Done' }]), resultOnly(q))
+          }
+        }
+        const first = await s.connection.prompt(sessionId, [{ type: 'text', text: 'First turn' }])
+        expect(first.stopReason).toBe('end_turn')
+
+        // 2. A subsequent prompt still runs cleanly even if a late `idle` from the prior turn
+        // arrives before the new turn's `running` state.
+        s.sdk.script = (q) => {
+          q.emit({
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: q.sessionId,
+          } as SdkMessage)
+          q.emit(assistant(q, 'msg_second', [{ type: 'text', text: 'Second done' }]), resultOnly(q))
+        }
+        const second = await s.connection.prompt(sessionId, [{ type: 'text', text: 'Second turn' }])
+        expect(second.stopReason).toBe('end_turn')
+
+        // 3. `requires_action` clears any pending post-result ceiling timer so an active approval
+        // never auto-settles while waiting on the user.
+        s.sdk.script = (q) => {
+          q.running()
+          q.emit(resultOnly(q))
+        }
+        const third = s.connection.prompt(sessionId, [{ type: 'text', text: 'Third turn' }])
+        await settle()
+        query.emit({
+          type: 'system',
+          subtype: 'session_state_changed',
+          state: 'requires_action',
+          session_id: query.sessionId,
+        } as SdkMessage)
+        let settledEarly = false
+        void third.then(() => {
+          settledEarly = true
+        })
+        await new Promise((resolve) => setTimeout(resolve, 90))
+        expect(settledEarly).toBe(false)
+        query.finish()
+        await expect(third).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('returns promptRequired when steering during resultSettling, cancelled, or exited states, and settles cancel() immediately during resultSettling', async () => {
+      const s = await setup({}, {}, {}, { postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) {
+            q.running()
+            q.emit({
+              type: 'result',
+              subtype: 'success',
+              is_error: false,
+              result: 'First finished',
+              stop_reason: 'end_turn',
+              terminal_reason: 'completed',
+              total_cost_usd: 0.01,
+              usage: { input_tokens: 10, output_tokens: 5 },
+              modelUsage: {},
+              session_id: q.sessionId,
+            } as SdkMessage)
+          }
+        }
+        const first = s.connection.prompt(sessionId, [{ type: 'text', text: 'First' }])
+        await settle()
+
+        // Turn already received its final result and is waiting only for `idle`:
+        // steer() must refuse without writing to stdin.
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Too late' }])).toBe(
+          'promptRequired',
+        )
+        expect(query.inputs).toHaveLength(1)
+
+        // cancel() while resultSettling settles immediately without waiting on interrupt/idle.
+        let interruptCalled = false
+        s.sdk.onInterrupt = () => {
+          interruptCalled = true
+        }
+        await s.connection.cancel(sessionId)
+        await expect(first).resolves.toMatchObject({ stopReason: 'cancelled' })
+        expect(interruptCalled).toBe(false)
+
+        // While a live turn is cancelling, steer() also returns promptRequired.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 2) q.running()
+        }
+        s.sdk.onInterrupt = () => {}
+        const second = s.connection.prompt(sessionId, [{ type: 'text', text: 'Second' }])
+        await settle()
+        const cancelling = s.connection.cancel(sessionId)
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'During cancel' }])).toBe(
+          'promptRequired',
+        )
+        query.finish({ terminal_reason: 'aborted_streaming' })
+        await cancelling
+        await expect(second).resolves.toMatchObject({ stopReason: 'cancelled' })
+
+        // Exited child process refuses steering without pushing to dead stdin.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 3) q.running()
+        }
+        const third = s.connection.prompt(sessionId, [{ type: 'text', text: 'Third' }])
+        await settle()
+        ;(query.process as FakeChild).exitCode = 1
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'After exit' }])).toBe(
+          'promptRequired',
+        )
+        query.finish()
+        await expect(third).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('keeps a steered turn open across aborted_streaming + transient idle and pre-running aborts, with bounded idle fallback', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 50, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        // 1. Steer before `session_state_changed: running` (`!session.states` & `!session.busy`):
+        // pre-steer aborted_streaming must not prematurely settle as cancelled.
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+        }
+        const preRunningTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Start' }])
+        await settle()
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Steer early' }])).toBe(
+          'injected',
+        )
+        await settle()
+        query.emit({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          stop_reason: null,
+          terminal_reason: 'aborted_streaming',
+          total_cost_usd: 0,
+          usage: {},
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+        query.emit(
+          assistant(query, 'msg_steered_early', [{ type: 'text', text: 'Handled early steer' }]),
+        )
+        query.finish()
+        await expect(preRunningTurn).resolves.toMatchObject({ stopReason: 'end_turn' })
+
+        // 2. Steer during running turn where CLI emits aborted_streaming + transient `idle`
+        // before starting the steered turn with `running` + final result.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 3) q.running()
+        }
+        const transientIdleTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Work' }])
+        await settle()
+        expect(
+          await s.connection.steer(sessionId, [{ type: 'text', text: 'Redirect mid-turn' }]),
+        ).toBe('injected')
+        await settle()
+        query.emit(
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            stop_reason: null,
+            terminal_reason: 'aborted_streaming',
+            total_cost_usd: 0,
+            usage: {},
+            modelUsage: {},
+            session_id: query.sessionId,
+          } as SdkMessage,
+          {
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: query.sessionId,
+          } as SdkMessage,
+        )
+        await settle()
+        query.running()
+        query.emit(
+          assistant(query, 'msg_steered_after_idle', [{ type: 'text', text: 'Applied redirect' }]),
+        )
+        query.finish()
+        await expect(transientIdleTurn).resolves.toMatchObject({ stopReason: 'end_turn' })
+
+        // 3. If transient `idle` arrives after aborted_streaming and the CLI never starts the
+        // steered segment, steerIdleGraceMs settles cleanly instead of hanging forever.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 5) q.running()
+        }
+        const droppedSteerTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Run' }])
+        await settle()
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Dropped steer' }])).toBe(
+          'injected',
+        )
+        await settle()
+        query.emit(
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            stop_reason: null,
+            terminal_reason: 'aborted_streaming',
+            total_cost_usd: 0,
+            usage: {},
+            modelUsage: {},
+            session_id: query.sessionId,
+          } as SdkMessage,
+          {
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: query.sessionId,
+          } as SdkMessage,
+        )
+        await expect(droppedSteerTurn).resolves.toMatchObject({ stopReason: 'cancelled' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('waits for an injected steer when Turn 1 finishes with a user_message_uuid excluding the steer', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 5_000, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) q.running()
+        }
+        const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Original task' }])
+        await settle()
+        const promptUuid = query.inputs[0]!.uuid
+
+        expect(
+          await s.connection.steer(sessionId, [{ type: 'text', text: 'Extra requirement' }]),
+        ).toBe('injected')
+        await settle()
+        const steerUuid = query.inputs[1]!.uuid
+
+        // Turn 1 had already finished before CLI read the steer from stdin:
+        // its result carries only promptUuid, followed by Turn 1's `idle`.
+        let settledBeforeSteer = false
+        void turn.then(() => {
+          settledBeforeSteer = true
+        })
+        query.finish({
+          result: 'Original done',
+          user_message_uuid: promptUuid,
+          user_message_uuids: [promptUuid],
+        })
+        await settle()
+        expect(settledBeforeSteer).toBe(false)
+
+        // CLI now picks up the steered message from stdin and completes it.
+        query.running()
+        query.emit(
+          {
+            type: 'user',
+            message: { role: 'user', content: [{ type: 'text', text: 'Extra requirement' }] },
+            parent_tool_use_id: null,
+            isReplay: true,
+            uuid: steerUuid,
+            session_id: query.sessionId,
+          } as SdkMessage,
+          assistant(query, 'msg_steer_reply', [{ type: 'text', text: 'Handled extra' }]),
+        )
+        query.finish({
+          result: 'Handled extra',
+          user_message_uuid: steerUuid,
+          user_message_uuids: [steerUuid],
+        })
+        await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('keeps a prompt joining a settling agentTurn open until the joined prompt finishes', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 5_000, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        await s.connection.prompt(sessionId, [{ type: 'text', text: 'Kick off' }])
+        const query = s.sdk.last
+
+        // Agent starts a wakeup turn and emits its result without `idle` yet.
+        query.running()
+        query.emit({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Wakeup done',
+          stop_reason: 'end_turn',
+          terminal_reason: 'completed',
+          total_cost_usd: 0,
+          usage: {},
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+
+        s.sdk.script = () => {}
+        const joined = s.connection.prompt(sessionId, [{ type: 'text', text: 'Follow up' }])
+        await settle()
+        const joinedUuid = query.inputs.at(-1)!.uuid
+
+        let settledOnAgentIdle = false
+        void joined.then(() => {
+          settledOnAgentIdle = true
+        })
+        // The agentTurn's imminent `idle` must not settle the joined prompt prematurely.
+        query.emit({
+          type: 'system',
+          subtype: 'session_state_changed',
+          state: 'idle',
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+        expect(settledOnAgentIdle).toBe(false)
+
+        query.running()
+        query.emit(assistant(query, 'msg_joined_reply', [{ type: 'text', text: 'Follow up done' }]))
+        query.finish({
+          result: 'Follow up done',
+          user_message_uuid: joinedUuid,
+          user_message_uuids: [joinedUuid],
+        })
+        await expect(joined).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
   })
 })

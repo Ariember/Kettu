@@ -1,26 +1,30 @@
-// `kettu pair`: unified pairing command in the terminal. Shows a QR code, an 8-character short
-// code, and a copyable link, while also listening for live
+// `kettu pair`: unified pairing command in the terminal. Shows a QR code and a copyable link (with
+// browser links when available), and an 8-character code when asked to, while also listening for live
 // same-account discovery requests so a phone tapping Connect under the account can be approved in
 // the same terminal.
 
+import type { DirectStatus } from '@shared/host-control'
 import { platformName } from '@shared/platform'
 import { normalizeDeviceName } from '@shared/remote/device'
 import type { DiscoveryEnd, DiscoveryRequestEvent } from '@shared/remote/discovery'
 import {
+  browserPairingLink,
+  hostedPairingLink,
+  ownRelayPairingLink,
   parsePairingLink,
   type PairingDevice,
   type PairingEnd,
+  type PairingPayload,
   type PairingState,
 } from '@shared/remote/pairing'
 import type { ControlClient } from './control'
 import { terminalQr } from './qr'
+import { canConfirm, type ConfirmTerminal } from './questions'
 
 export { terminalQr }
 
-export interface PairTerminal {
+export interface PairTerminal extends ConfirmTerminal {
   write(text: string): void
-  /** Output is a terminal, where the time left counts down in place. */
-  live: boolean
   /** Asks a question with `initial` already typed, for the owner to edit; null once input ends. */
   ask(question: string, initial?: string): Promise<string | null>
 }
@@ -42,8 +46,23 @@ const DISCOVERY_ENDS: Record<Exclude<DiscoveryEnd, 'added'>, string> = {
   stopped: 'remote access stopped',
 }
 
+/** Where a browser on the owner's own computer reaches this one through an SSH forward. */
+export interface SshForward {
+  /** The direct port, forwarded to the same port on the owner's computer. */
+  port: number
+  /** Where this computer reaches its own port: `localhost`, or an address it listens on. */
+  host: string
+  /** What the owner types after `ssh`, such as lin@192.168.1.8. */
+  target: string
+}
+
 export interface PairOptions {
   now?: () => number
+  ssh?: SshForward | null
+  /** The owner's own relay when it serves the web client, which a browser pairs on. */
+  ownRelayWeb?: string | null
+  /** Whether the cleartext LAN HTTP web client is enabled on the direct port. */
+  directWeb?: boolean
   /** Omit the terminal QR code (`kettu pair --link` or `--no-qr`). */
   noQr?: boolean
   /** 仅对本次一次性配对生效：跳过终端交互确认与命名询问，使用设备默认名称自动添加（`kettu pair -y` / `--yes`）。 */
@@ -54,7 +73,12 @@ export interface PairOptions {
   watchDiscovery?: boolean
   /** Whether this computer is currently reachable through the Kettu account discovery list. */
   discoverable?: boolean
-  /** Best-effort helper to mint an 8-character short code for the pairing link. */
+  /** Say that `--code` makes an 8-character code, when this run was not asked for one. */
+  shortCodeOffered?: boolean
+  /**
+   * Mints an 8-character short code, which hands the pairing link to the account service; given
+   * only when the owner asked for one.
+   */
   createShortCode?: (link: string, expiresAt: number) => Promise<string | null>
   /** Best-effort helper to revoke the minted 8-character short code when pairing ends. */
   revokeShortCode?: (code: string) => Promise<void>
@@ -74,6 +98,81 @@ const REVOKE_WAIT_MS = 1_500
 function timeLeft(ms: number): string {
   const seconds = Math.max(0, Math.ceil(ms / 1000))
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+/**
+ * Where on this computer an SSH forward finds the direct port: `localhost` while it is open on
+ * every address, else one it is open on, as `ssh -L` takes it.
+ */
+export function forwardHost({ on }: Extract<DirectStatus, { state: 'listening' }>): string {
+  if (!on) return 'localhost'
+  const host =
+    on.find((address) => address.startsWith('127.') || address === '::1') ??
+    on.find((address) => !address.includes(':')) ??
+    on[0]
+  if (host === undefined) return 'localhost'
+  return host.includes(':') ? `[${host}]` : host
+}
+
+/**
+ * How the owner reaches this computer over SSH: the address their session came in on when the
+ * command runs in one, else this computer's name.
+ */
+export function sshTarget(
+  env: Record<string, string | undefined>,
+  user: string,
+  name: string,
+): string {
+  // SSH_CONNECTION is "client-ip client-port server-ip server-port".
+  const server = env.SSH_CONNECTION?.trim().split(/\s+/)[2]
+  return `${user}@${server || name}`
+}
+
+/**
+ * The browser links: the hosted HTTPS web client when an official relay is active, the owner's own
+ * relay when it serves the web client, then cleartext LAN HTTP links and the SSH forward only when
+ * `directWeb` is explicitly enabled.
+ */
+export function browserText(
+  payload: PairingPayload,
+  ssh: SshForward | null,
+  ownRelayWeb: string | null = null,
+  directWeb = false,
+): string {
+  const hasOfficial = payload.relay?.urls.some((url) => url !== ownRelayWeb) ?? false
+  const hostedLink = hasOfficial ? hostedPairingLink(payload) : null
+  const relayLink = ownRelayWeb && payload.relay ? ownRelayPairingLink(payload, ownRelayWeb) : null
+  let text = ''
+  if (hostedLink) {
+    text +=
+      'Or open this link in a browser on any network (HTTPS, signed in to your Kettu account):\n\n' +
+      `  ${hostedLink}\n\n`
+  }
+  if (relayLink) {
+    text +=
+      'Or open this link in a browser on any network; your relay serves the web client:\n\n' +
+      `  ${relayLink}\n\n`
+  }
+  if (directWeb) {
+    const links = payload.addresses.flatMap((address) => browserPairingLink(address, payload) ?? [])
+    if (links.length > 0) {
+      text +=
+        'Or open one of these links in a browser on a device on the same network or VPN:\n\n' +
+        links.map((link) => `  ${link}\n`).join('') +
+        '\n'
+    }
+    if (ssh) {
+      const local = browserPairingLink({ host: 'localhost', port: ssh.port }, payload)
+      text +=
+        'Over SSH, run this on your own computer, then open the link below in its browser:\n\n' +
+        `  ssh -L ${ssh.port}:${ssh.host}:${ssh.port} ${ssh.target}\n  ${local}\n\n`
+    }
+  } else if (!hostedLink && !relayLink) {
+    text +=
+      'Browser pairing over cleartext LAN HTTP is off by default. Enable a relay for HTTPS\n' +
+      'browser access, or run `kettu direct web on` on a trusted private network or VPN.\n\n'
+  }
+  return text
 }
 
 export function deviceLine(device: PairingDevice): string {
@@ -106,7 +205,8 @@ function revokeWithCap(
 
 /**
  * Opens a code on `client` and talks the owner through it. Resolves with the exit code: 0 once a
- * device is added, 1 when the code ends without one, 130 when `signal` aborts.
+ * device is added, 1 when the code ends without one or no person is there to confirm it, 130 when
+ * `signal` aborts.
  */
 export function pairDevice(
   client: ControlClient,
@@ -114,21 +214,35 @@ export function pairDevice(
   signal: AbortSignal,
   {
     now = Date.now,
+    ssh = null,
+    ownRelayWeb = null,
+    directWeb = false,
     noQr = false,
     yes = false,
     relayWarning = null,
     watchDiscovery = false,
     discoverable = false,
+    shortCodeOffered = false,
     createShortCode,
     revokeShortCode,
   }: PairOptions = {},
 ): Promise<number> {
+  // Checked before the code opens, so no pairing is left waiting for an answer.
+  if (!yes && !canConfirm(terminal)) {
+    client.close()
+    terminal.error(
+      'Adding a device needs a person to confirm it. Run `kettu pair` yourself in a terminal on this computer, ' +
+        'or add the device from the Kettu app in Settings > Remote control > Add device.',
+    )
+    return Promise.resolve(1)
+  }
   return new Promise((resolve, reject) => {
     let codeId: number | null = null
     let ticker: ReturnType<typeof setInterval> | null = null
     let counting = false
     let settled = false
     let shortCode: string | null = null
+    let shortCodeAsked = false
     let waitingExpiresAt: number | null = null
     let waitingGeneration = 0
     let activePrompt: 'none' | 'link' | 'discovery' = 'none'
@@ -148,7 +262,8 @@ export function pairDevice(
       stopCounting()
       const line = (): string =>
         `Waiting for a device… the code expires in ${timeLeft(expiresAt - now())}.`
-      if (!terminal.live) {
+      // Only a terminal counts the time left down in place.
+      if (!terminal.stdoutIsTTY) {
         terminal.write(`${line()}\n`)
         return
       }
@@ -200,6 +315,16 @@ export function pairDevice(
               `above, or paste this pairing link:\n\n  ${pairing.link}\n\n`
             : 'Scan it with Kettu on iPhone, iPad, Android, or HarmonyOS. Or paste this link in the app\n' +
               `or another computer's Settings › Remote control › Add computer…:\n\n  ${pairing.link}\n\n`)
+      const linkBlock =
+        'What follows # in a link is only read on the phone, never sent to the website.\n' +
+        (mintedShortCode
+          ? 'For the short code, the Kettu account service keeps the link for a while.\n\n'
+          : shortCodeAsked
+            ? 'No 8-character code could be made; use the link instead.\n\n'
+            : shortCodeOffered
+              ? 'For an 8-character code to type instead, run kettu pair --code, which hands the link to\n' +
+                'the Kettu account service for a while.\n\n'
+              : '\n')
       const discoveryBlock =
         watchDiscovery && discoverable
           ? yes
@@ -216,6 +341,8 @@ export function pairDevice(
         (relayWarning ? `${relayWarning.trimEnd()}\n\n` : '') +
           (noQr ? shortCodeBlock : '') +
           appBlock +
+          linkBlock +
+          (payload ? browserText(payload, ssh, ownRelayWeb, directWeb) : '') +
           (payload?.relay
             ? 'It adds one device, which reaches this computer through the relay, or directly on the\n' +
               'same network, the same VPN or at an address of your own.\n\n'
@@ -230,10 +357,11 @@ export function pairDevice(
 
     const waiting = (pairing: Extract<PairingState, { state: 'waiting' }>): void => {
       const generation = ++waitingGeneration
-      if (!createShortCode) {
+      if (!createShortCode || shortCodeAsked) {
         renderWaiting(pairing, null)
         return
       }
+      shortCodeAsked = true
       void createShortCode(pairing.link, pairing.expiresAt)
         .catch(() => null)
         .then((minted) => {
@@ -278,10 +406,7 @@ export function pairDevice(
       const add = await terminal.ask('Add this device? [y/N] ')
       if (settled) return
       if (add === null) {
-        return finish(
-          1,
-          '\nNo answer; the code is void. Run kettu pair --yes when there is no interactive terminal.',
-        )
+        return finish(1, '\nNo answer; the code is void.')
       }
       if (!/^y(es)?$/i.test(add.trim())) {
         await client.call('pair.answer', { codeId: codeId!, add: false, name: '' })
@@ -290,10 +415,7 @@ export function pairDevice(
       const typed = await terminal.ask('Name: ', device.name)
       if (settled) return
       if (typed === null) {
-        return finish(
-          1,
-          '\nNo answer; the code is void. Run kettu pair --yes when there is no interactive terminal.',
-        )
+        return finish(1, '\nNo answer; the code is void.')
       }
       const name = normalizeDeviceName(typed) ?? device.name
       await client.call('pair.answer', { codeId: codeId!, add: true, name })
@@ -333,10 +455,7 @@ export function pairDevice(
           const add = await terminal.ask('Add this device? [y/N] ')
           if (settled) return
           if (add === null) {
-            return finish(
-              1,
-              '\nNo answer; stopped. Run kettu pair --yes when there is no interactive terminal.',
-            )
+            return finish(1, '\nNo answer; stopped.')
           }
           if (closedDiscovery.has(requestId)) {
             terminal.write('That request ended before it was answered.\n')
@@ -358,10 +477,7 @@ export function pairDevice(
           const typed = await terminal.ask('Name: ', device.name)
           if (settled) return
           if (typed === null) {
-            return finish(
-              1,
-              '\nNo answer; stopped. Run kettu pair --yes when there is no interactive terminal.',
-            )
+            return finish(1, '\nNo answer; stopped.')
           }
           if (closedDiscovery.has(requestId)) {
             terminal.write('That request ended before it was answered.\n')

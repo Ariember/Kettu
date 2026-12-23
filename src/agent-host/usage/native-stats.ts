@@ -17,9 +17,21 @@ import type {
   UsageTotal,
 } from '@shared/usage'
 import { hostKernel } from '../native-kernel'
-import type { DbSummary, DbSummaryFilter, SourceMap, SourceStats, UsageDbStatus } from './db'
-import type { FileCursor, ModelPrice, UsageRow } from './model'
-import type { NativeAntigravityTranscriptStep, NativeUsageRow } from './native-records'
+import type {
+  BucketPage,
+  BucketQuery,
+  DbSummary,
+  DbSummaryFilter,
+  SourceMap,
+  SourceStats,
+  UsageDbStatus,
+} from './db'
+import type { FileCursor, ModelPrice, SessionTotals, UsageRow } from './model'
+import type {
+  NativeAntigravityTranscriptStep,
+  NativeSessionTotals,
+  NativeUsageRow,
+} from './native-records'
 import type { RecordedTurn } from './record'
 
 export interface NativeModelPrice {
@@ -102,6 +114,7 @@ export interface NativeDedupeResult {
 export interface NativeSourceStatsInput {
   agentId: string
   source: string
+  rows?: number
 }
 
 export interface NativeLogStateEntry {
@@ -142,6 +155,7 @@ export interface NativeProjectUsage {
   agentId: string
   project: string | null
   scratch: boolean
+  plugin: string | null
   input: number
   output: number
   reasoning: number
@@ -209,9 +223,12 @@ export interface NativeCodexDiscoveryResult {
 }
 
 export interface NativeGrokDiscoveredSession {
+  kind: string
   usageFile: string
   metaFile: string
+  updatesFile: string | null
   sessionDirName: string
+  project: string | null
   size: number
   mtimeNs: string
   metaMtimeNs: string
@@ -304,6 +321,7 @@ export interface NativeOpenCodeSessionInfo {
   id: string
   directory: string | null
   updated: number
+  created: number | null
 }
 
 export interface NativeOpenCodeSessionsResult {
@@ -317,6 +335,8 @@ export interface NativeOpenCodeScanRequest {
   agentId: string
   layout: number
   sessions: NativeOpenCodeSessionInfo[]
+  keyPrefix?: string
+  skipCopied?: boolean
 }
 
 export interface NativeOpenCodeScanResult {
@@ -399,6 +419,7 @@ export interface NativeUsageRowInput {
   cacheWriteHour: number
   turn: number
   cost: number | null
+  copied: boolean | null
 }
 
 export interface NativeFileCursorInput {
@@ -459,6 +480,48 @@ export interface NativeUsagePragmas {
   freelistCount: number
 }
 
+export interface NativeBucketQuery {
+  from: number
+  to: number
+  agentId: string | null
+  source: string | null
+  projects: string[] | null
+  limit: number
+  nowMs: number
+}
+
+export interface NativeBucketRow {
+  quarter: number
+  source: string
+  agentId: string
+  model: string
+  project: string
+  requests: number
+  turns: number
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  cacheWriteHour: number
+  cost: number | null
+}
+
+export interface NativeBucketPage {
+  rows: NativeBucketRow[]
+  next: number | null
+}
+
+export interface NativeSettleResult {
+  changed: number
+  more: boolean
+}
+
+export interface NativeHarnessCursor {
+  id: string
+  agentId: string
+}
+
 export interface NativeUsageDbHandle {
   readonly open: boolean
   readonly status: string
@@ -466,10 +529,12 @@ export interface NativeUsageDbHandle {
   write(
     rows: NativeUsageRowInput[],
     cursor: NativeFileCursorInput | null | undefined,
+    totals: NativeSessionTotals | null | undefined,
     nowMs: number,
   ): number
   cursor(id: string, nowMs: number): NativeFileCursor | null
   projects(nowMs: number): string[]
+  buckets(query: NativeBucketQuery): NativeBucketPage
   summary(request: NativeSummaryRequest): NativeDbSummary
   totals(
     from: number,
@@ -484,10 +549,21 @@ export interface NativeUsageDbHandle {
     nowMs: number,
   ): Record<string, NativeTurnUsage>
   subagentTurnUsage(agentId: string, acpSessionId: string, nowMs: number): NativeTurnUsage | null
+  settle(limit: number, nowMs: number): NativeSettleResult
+  settleHidden(agentId: string, nowMs: number): number
+  cursorsOf(harness: string, nowMs: number): NativeHarnessCursor[]
+  releaseLogs(
+    agentId: string,
+    files: string[],
+    keys: string[],
+    unread: string[],
+    nowMs: number,
+  ): number
   removeLogs(agentId: string, includeAdded: boolean | null | undefined, nowMs: number): void
   clearRecord(nowMs: number): void
   reclaim(pages: number | null | undefined, nowMs: number): NativeUsageReclaimResult
   checkpointPassive(nowMs: number): void
+  foldWal(minBytes: number | null | undefined, nowMs: number): boolean
   pragmas(nowMs: number): NativeUsagePragmas
   close(checkpoint?: boolean | null): void
 }
@@ -514,6 +590,7 @@ export interface NativeUsageStatsKernel {
       ))
     | null
   >
+  usageCanonicalModel(model: string): string
   usageNormalizeModel(name?: string | null): string
   usagePriceFor(model: string): NativeModelPrice | null
   usageEstimateRowCost(row: NativeRowCostInput): NativeRowCostEstimate
@@ -624,6 +701,7 @@ export function fromNativeUsageRow(row: NativeUsageRow, includeNullCost = false)
     cacheWrite1h: row.cacheWriteHour,
     turn: row.turn,
     ...(row.cost !== null || includeNullCost ? { cost: row.cost } : {}),
+    ...(row.copied === true ? { copied: true } : {}),
   }
 }
 
@@ -644,6 +722,66 @@ export function toNativeUsageRowInput(row: UsageRow): NativeUsageRowInput {
     cacheWriteHour: row.cacheWrite1h,
     turn: row.turn,
     cost: row.cost ?? null,
+    copied: row.copied === true ? true : null,
+  }
+}
+
+export function toNativeSessionTotals(totals: SessionTotals): NativeSessionTotals {
+  return {
+    sessionId: totals.sessionId,
+    agentId: totals.agentId,
+    project: totals.project ?? null,
+    whole: totals.whole,
+    next: totals.next ?? null,
+    totals: totals.totals.map((item) => ({
+      seq: item.seq,
+      at: item.at,
+      until: item.until ?? null,
+      start: item.start ?? null,
+      base: item.base,
+      models: item.models.map((m) => ({
+        model: m.model,
+        input: m.input,
+        output: m.output,
+        cacheRead: m.cacheRead,
+        cacheWrite: m.cacheWrite,
+        cacheWriteHour: m.cacheWrite1h,
+      })),
+    })),
+  }
+}
+
+export function toNativeBucketQuery(query: BucketQuery, nowMs: number): NativeBucketQuery {
+  return {
+    from: query.from,
+    to: query.to,
+    agentId: query.agentId ?? null,
+    source: query.source ?? null,
+    projects: query.projects ? [...query.projects] : null,
+    limit: query.limit,
+    nowMs,
+  }
+}
+
+export function fromNativeBucketPage(page: NativeBucketPage): BucketPage {
+  return {
+    rows: page.rows.map((row) => ({
+      quarter: row.quarter,
+      source: row.source === 'log' ? 'log' : 'kettu',
+      agentId: row.agentId as AgentId,
+      model: row.model,
+      project: row.project,
+      requests: row.requests,
+      turns: row.turns,
+      input: row.input,
+      output: row.output,
+      reasoning: row.reasoning,
+      cacheRead: row.cacheRead,
+      cacheWrite: row.cacheWrite,
+      cacheWrite1h: row.cacheWriteHour,
+      cost: row.cost ?? null,
+    })),
+    next: page.next ?? null,
   }
 }
 
@@ -732,6 +870,10 @@ function toNativeTokenTotals(tokens: TokenTotals): NativeTokenTotalsInput {
     cacheRead: tokens.cacheRead ?? null,
     cacheWrite: tokens.cacheWrite ?? null,
   }
+}
+
+export function canonicalModelNative(model: string, kernel?: NativeUsageStatsKernel): string {
+  return resolveStatsKernel(kernel).usageCanonicalModel(model)
 }
 
 export function normalizeModelNative(
@@ -924,7 +1066,7 @@ export function resolveSourcesNative(
     disabledLogAgents: [...input.disabledLogAgents],
     sharedWith,
     logs,
-    stats: input.stats.map((s) => ({ agentId: s.agentId, source: s.source })),
+    stats: input.stats.map((s) => ({ agentId: s.agentId, source: s.source, rows: s.rows })),
     baseReaders: [...input.baseReaders],
     dynamicBaseReaders: [...input.dynamicBaseReaders],
   })
@@ -953,7 +1095,7 @@ export function computeDedupeDiffNative(
     nextSharedWith: toRecord(input.nextSharedWith),
     prevCanonicalKeys: toRecord(input.prevCanonicalKeys),
     nextCanonicalKeys: toRecord(input.nextCanonicalKeys),
-    stats: input.stats.map((s) => ({ agentId: s.agentId, source: s.source })),
+    stats: input.stats.map((s) => ({ agentId: s.agentId, source: s.source, rows: s.rows })),
   })
 }
 
@@ -966,6 +1108,7 @@ export function mergeProjectsNative(
       agentId: row.agentId,
       project: row.project,
       scratch: row.scratch,
+      plugin: row.plugin ?? null,
       input: row.input,
       output: row.output,
       reasoning: row.reasoning,
@@ -982,6 +1125,7 @@ export function mergeProjectsNative(
     agentId: row.agentId as AgentId,
     project: row.project ?? null,
     scratch: row.scratch,
+    ...(row.plugin ? { plugin: row.plugin } : {}),
     input: row.input,
     output: row.output,
     reasoning: row.reasoning,

@@ -140,6 +140,22 @@ export async function verifyLiveBindings({
   assert.equal(liveSideNoAgent.op, 'sideask')
   assert.equal('agent' in liveSideNoAgent, false)
 
+  const side = {
+    v: 1,
+    op: 'sideask',
+    id: 0,
+    token: 7,
+    question: 'Explain the failure',
+    model: 'model-a',
+    effort: 'high',
+    fast: false,
+    mode: 'steer',
+  }
+  assert.deepEqual(parseLiveRequest(JSON.stringify(side)), side)
+  for (const patch of [{ model: ' ' }, { effort: 'x'.repeat(65) }, { fast: 1 }, { mode: 'send' }]) {
+    assert.throws(() => parseLiveRequest(JSON.stringify({ ...side, ...patch })), /invalid_request/)
+  }
+
   const liveSideWithAgent = parseLiveRequest(
     JSON.stringify({
       v: 1,
@@ -890,6 +906,8 @@ export async function verifyLiveBindings({
   const b7Service = (token) => b7Frames.find((f) => f.op === 'service' && f.token === token)
   assert.equal(b7Service(30)?.data?.kind, 'preview')
   assert.equal(b7Service(30)?.data?.canApply, true)
+  assert.ok(b7Service(30)?.data?.files?.[0]?.preview?.includes('- after'))
+  assert.ok(b7Service(30)?.data?.files?.[0]?.preview?.includes('+ before'))
   assert.ok(
     b7Calls.some(
       ([m, p]) =>
@@ -1050,7 +1068,7 @@ export async function verifyLiveBindings({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const opts = {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',

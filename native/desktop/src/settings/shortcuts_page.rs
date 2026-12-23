@@ -10,7 +10,7 @@ use crate::{
 
 use super::controls::{
     PillTone, card, first_group_head, ghost_btn_small, group_head, kbd_combo, page_header,
-    setting_row, status_pill,
+    setting_row, status_pill, switch_btn,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -50,7 +50,7 @@ pub(crate) struct ShortcutDef {
     pub default_combo: &'static str,
 }
 
-pub(crate) const SHORTCUT_COUNT: usize = 15;
+pub(crate) const SHORTCUT_COUNT: usize = 16;
 
 pub(crate) const SHORTCUT_DEFS: [ShortcutDef; SHORTCUT_COUNT] =
     include!(concat!(env!("OUT_DIR"), "/shortcuts.rs"));
@@ -58,6 +58,7 @@ pub(crate) const SHORTCUT_DEFS: [ShortcutDef; SHORTCUT_COUNT] =
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RecordingTarget {
     GlobalToggle,
+    CaptureArea,
     Item(usize),
 }
 
@@ -69,6 +70,7 @@ enum Conflict {
     Custom(usize),
     Builtin(&'static str),
     Global,
+    CaptureArea,
     Stop,
 }
 
@@ -82,6 +84,8 @@ enum ShortcutError {
 
 pub(crate) struct ShortcutsState {
     global_toggle: Option<String>,
+    capture_area: Option<String>,
+    capture_area_global: bool,
     stop: Option<global_hotkey::hotkey::HotKey>,
     pub(crate) bindings: [String; SHORTCUT_COUNT],
     pub(crate) recording: Option<RecordingTarget>,
@@ -93,6 +97,8 @@ impl Default for ShortcutsState {
     fn default() -> Self {
         Self {
             global_toggle: None,
+            capture_area: None,
+            capture_area_global: false,
             stop: None,
             bindings: SHORTCUT_DEFS.map(|def| def.default_combo.to_owned()),
             recording: None,
@@ -109,6 +115,22 @@ impl ShortcutsState {
 
     pub(crate) fn set_global_toggle(&mut self, value: &str) {
         self.global_toggle = (!value.is_empty()).then(|| value.to_owned());
+    }
+
+    pub(crate) fn capture_area(&self) -> Option<&str> {
+        self.capture_area.as_deref()
+    }
+
+    pub(crate) fn set_capture_area(&mut self, value: &str) {
+        self.capture_area = (!value.is_empty()).then(|| value.to_owned());
+    }
+
+    pub(crate) fn capture_area_global(&self) -> bool {
+        self.capture_area_global
+    }
+
+    pub(crate) fn set_capture_area_global(&mut self, enabled: bool) {
+        self.capture_area_global = enabled;
     }
 
     pub(crate) fn binding(&self, id: &str) -> &str {
@@ -181,7 +203,8 @@ impl ShortcutsState {
     fn reset_one(&mut self, target: RecordingTarget) {
         self.cancel_recording();
         match target {
-            RecordingTarget::GlobalToggle => self.global_toggle = None,
+            RecordingTarget::GlobalToggle => self.set_global_toggle(""),
+            RecordingTarget::CaptureArea => self.set_capture_area(""),
             RecordingTarget::Item(index) => {
                 self.bindings[index] = SHORTCUT_DEFS[index].default_combo.to_owned()
             }
@@ -189,6 +212,15 @@ impl ShortcutsState {
     }
 
     fn find_conflict(&self, target: RecordingTarget, candidate: &str) -> Option<Conflict> {
+        self.find_conflict_on(target, candidate, cfg!(target_os = "macos"))
+    }
+
+    fn find_conflict_on(
+        &self,
+        target: RecordingTarget,
+        candidate: &str,
+        include_capture_area: bool,
+    ) -> Option<Conflict> {
         if let Some((index, _)) = self.bindings.iter().enumerate().find(|(i, existing)| {
             target != RecordingTarget::Item(*i) && combos_equivalent(existing, candidate)
         }) {
@@ -214,6 +246,15 @@ impl ShortcutsState {
         {
             return Some(Conflict::Global);
         }
+        if include_capture_area
+            && target != RecordingTarget::CaptureArea
+            && self
+                .capture_area
+                .as_deref()
+                .is_some_and(|capture| combos_equivalent(capture, candidate))
+        {
+            return Some(Conflict::CaptureArea);
+        }
         None
     }
 
@@ -236,7 +277,8 @@ impl ShortcutsState {
             return;
         }
         match target {
-            RecordingTarget::GlobalToggle => self.global_toggle = Some(combo),
+            RecordingTarget::GlobalToggle => self.set_global_toggle(&combo),
+            RecordingTarget::CaptureArea => self.set_capture_area(&combo),
             RecordingTarget::Item(index) => {
                 let default = SHORTCUT_DEFS[index].default_combo;
                 self.bindings[index] = if combos_equivalent(&combo, default) {
@@ -366,7 +408,11 @@ fn recorded_combo(
     if !mods.platform
         && !mods.control
         && !mods.alt
-        && (!is_function || target == RecordingTarget::GlobalToggle)
+        && (!is_function
+            || matches!(
+                target,
+                RecordingTarget::GlobalToggle | RecordingTarget::CaptureArea
+            ))
     {
         return Err(ShortcutError::MissingModifier);
     }
@@ -461,7 +507,7 @@ pub(crate) fn render_shortcuts_page(
     this.settings.shortcuts.stop = hotkeys::key(this.configured_stop_shortcut());
     let state = &this.settings.shortcuts;
     let handles = window.use_state(cx, |_, cx| {
-        std::array::from_fn::<_, { SHORTCUT_COUNT + 1 }, _>(|_| cx.focus_handle().tab_stop(true))
+        std::array::from_fn::<_, { SHORTCUT_COUNT + 2 }, _>(|_| cx.focus_handle().tab_stop(true))
     });
     let handles = handles.read(cx).clone();
     let mut flashed = this.settings.row_state();
@@ -472,6 +518,8 @@ pub(crate) fn render_shortcuts_page(
             .map(|index| {
                 if index == SHORTCUT_COUNT {
                     "shortcut-global-toggle"
+                } else if index == SHORTCUT_COUNT + 1 {
+                    "shortcut-captureArea"
                 } else {
                     SHORTCUT_DEFS[index].row_id
                 }
@@ -548,6 +596,59 @@ pub(crate) fn render_shortcuts_page(
                     .child(t.setting("shortcuts.global.waylandHint")),
             )
         });
+    if cfg!(target_os = "macos") {
+        let (capture_control, capture_warning) = recorder(
+            t,
+            state,
+            RecordingTarget::CaptureArea,
+            &handles[SHORTCUT_COUNT + 1],
+            this.live_settings.hotkeys.capture_area_status(),
+            cx,
+        );
+        let bg_switch = switch_btn(
+            t,
+            "shortcut-captureAreaGlobal-switch",
+            state.capture_area_global(),
+            state.capture_area().is_none(),
+            cx,
+            |this, _, cx| {
+                let next = !this.settings.shortcuts.capture_area_global();
+                this.settings.shortcuts.set_capture_area_global(next);
+                this.sync_live_settings(cx);
+                cx.notify();
+            },
+        );
+        root = root
+            .child(group_head(
+                t,
+                t.setting("shortcuts.groups.captureArea"),
+                None,
+                None,
+                None,
+            ))
+            .child(
+                card(t, false)
+                    .child(setting_row(
+                        t,
+                        "shortcut-captureArea",
+                        flashed,
+                        true,
+                        capture_area_title(t),
+                        Some(t.setting("shortcuts.items.captureArea.description")),
+                        capture_control,
+                    ))
+                    .children(capture_warning)
+                    .child(setting_row(
+                        t,
+                        "shortcut-captureAreaGlobal",
+                        flashed,
+                        false,
+                        t.setting("shortcuts.items.captureAreaGlobal.name"),
+                        Some(t.setting("shortcuts.items.captureAreaGlobal.description")),
+                        bg_switch,
+                    )),
+            );
+    }
     // The section action aligns to the bottom of the guide and stacks below it
     // when the main settings container is at most 600px wide.
     let header = if flashed.narrow {
@@ -606,6 +707,10 @@ fn global_title(t: Theme) -> &'static str {
     t.setting("shortcuts.items.toggleWindow.name")
 }
 
+fn capture_area_title(t: Theme) -> &'static str {
+    t.setting("shortcuts.items.captureArea.name")
+}
+
 fn recorder(
     t: Theme,
     state: &ShortcutsState,
@@ -622,6 +727,15 @@ fn recorder(
             state.global_toggle.as_deref(),
             state
                 .global_toggle
+                .as_ref()
+                .map(|_| t.setting("shortcuts.global.clear")),
+        ),
+        RecordingTarget::CaptureArea => (
+            "rec-capture-area",
+            capture_area_title(t),
+            state.capture_area.as_deref(),
+            state
+                .capture_area
                 .as_ref()
                 .map(|_| t.setting("shortcuts.global.clear")),
         ),
@@ -718,10 +832,15 @@ fn recorder(
                     s.child(status_pill(t, PillTone::Warning, badge))
                         .child(ghost_btn_small(
                             t,
-                            "shortcut-retry",
+                            (id, 4usize),
                             t.setting("shortcuts.global.retry"),
                             cx,
-                            |this, _, cx| this.retry_window_shortcut(cx),
+                            move |this, _, cx| match target {
+                                RecordingTarget::CaptureArea => {
+                                    this.retry_capture_area_shortcut(cx);
+                                }
+                                _ => this.retry_window_shortcut(cx),
+                            },
                         ))
                 } else if hotkeys::wayland() {
                     s.child(status_pill(
@@ -739,6 +858,9 @@ fn recorder(
             let hint = match target {
                 RecordingTarget::GlobalToggle => {
                     t.setting("shortcuts.global.clearTitle").to_owned()
+                }
+                RecordingTarget::CaptureArea => {
+                    t.setting("shortcuts.captureArea.clearTitle").to_owned()
                 }
                 RecordingTarget::Item(index) => t.setting("shortcuts.resetOneTitle").replace(
                     "{{shortcut}}",
@@ -823,6 +945,9 @@ impl ShortcutError {
                     .replace("{{name}}", builtin_title(t, action));
             }
             Self::Conflict(Conflict::Global) => t.setting("shortcuts.errors.conflictToggleWindow"),
+            Self::Conflict(Conflict::CaptureArea) => {
+                t.setting("shortcuts.errors.conflictCaptureArea")
+            }
             Self::Conflict(Conflict::Stop) => t.setting("shortcuts.errors.conflictStopShortcut"),
             Self::ReservedSystem => t.setting("shortcuts.errors.reservedSystem"),
             Self::Unsupported if cfg!(target_os = "macos") => {
@@ -830,10 +955,10 @@ impl ShortcutError {
             }
             Self::Unsupported => t.setting("shortcuts.errors.unsupported"),
             Self::MissingModifier => match (target, cfg!(target_os = "macos")) {
-                (RecordingTarget::GlobalToggle, true) => {
+                (RecordingTarget::GlobalToggle | RecordingTarget::CaptureArea, true) => {
                     t.setting("shortcuts.errors.globalMissingModifierMac")
                 }
-                (RecordingTarget::GlobalToggle, false) => {
+                (RecordingTarget::GlobalToggle | RecordingTarget::CaptureArea, false) => {
                     t.setting("shortcuts.errors.globalMissingModifier")
                 }
                 (_, true) => t.setting("shortcuts.errors.missingModifierMac"),
@@ -854,6 +979,8 @@ impl Workbench {
         let state = &self.settings.shortcuts;
         let conflict = if state.global_toggle().is_some_and(same) {
             Conflict::Global
+        } else if cfg!(target_os = "macos") && state.capture_area().is_some_and(same) {
+            Conflict::CaptureArea
         } else if let Some(i) = state.bindings.iter().position(|s| same(s)) {
             Conflict::Custom(i)
         } else if let Some((action, _)) = RESERVED_SHORTCUTS.iter().find(|(_, combo)| same(combo)) {
@@ -1125,5 +1252,58 @@ mod tests {
             state.find_conflict(RecordingTarget::GlobalToggle, alias),
             (!cfg!(target_os = "macos")).then(|| Conflict::Custom(item("toggleTerminal")))
         );
+    }
+
+    #[test]
+    fn capture_area_requires_modifier_tracks_conflicts_and_survives_reset_all() {
+        let mut state = ShortcutsState::default();
+        assert_eq!(state.capture_area(), None);
+        assert!(!state.capture_area_global());
+
+        state.recording = Some(RecordingTarget::CaptureArea);
+        // Bare function keys are rejected just like globalToggle (validateGlobalShortcut).
+        state.record(&Keystroke::parse("f8").unwrap());
+        assert_eq!(state.error, Some(ShortcutError::MissingModifier));
+        assert_eq!(state.capture_area(), None);
+
+        // Recording a valid modified combo succeeds.
+        state.record(&Keystroke {
+            key: "4".into(),
+            modifiers: gpui::Modifiers {
+                platform: cfg!(target_os = "macos"),
+                control: !cfg!(target_os = "macos"),
+                alt: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(state.capture_area(), Some("Mod+Alt+4"));
+        assert_eq!(state.recording, None);
+        assert_eq!(state.error, None);
+
+        // Bidirectional conflict detection when macOS captureArea is active.
+        assert_eq!(
+            state.find_conflict_on(RecordingTarget::GlobalToggle, "Mod+Alt+4", true),
+            Some(Conflict::CaptureArea)
+        );
+        assert_eq!(
+            state.find_conflict_on(RecordingTarget::Item(item("newSession")), "Mod+Alt+4", true),
+            Some(Conflict::CaptureArea)
+        );
+        // On non-macOS, a synced captureArea setting does not block other shortcuts.
+        assert_eq!(
+            state.find_conflict_on(RecordingTarget::GlobalToggle, "Mod+Alt+4", false),
+            None
+        );
+
+        // reset_all leaves capture_area and capture_area_global intact.
+        state.set_capture_area_global(true);
+        state.reset_all(false);
+        assert_eq!(state.capture_area(), Some("Mod+Alt+4"));
+        assert!(state.capture_area_global());
+
+        // reset_one clears capture_area cleanly.
+        state.reset_one(RecordingTarget::CaptureArea);
+        assert_eq!(state.capture_area(), None);
     }
 }

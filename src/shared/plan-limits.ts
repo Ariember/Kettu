@@ -1,6 +1,6 @@
 // Which of an agent's plan-limit windows hold back one of its models, and how full one is.
 
-import type { PlanLimit } from './agent-host'
+import type { AgentAccount, PlanLimit } from './agent-host'
 import type { ConfigOption } from './thread'
 
 type ModelFamily = 'gemini' | 'claude' | 'gpt'
@@ -285,7 +285,7 @@ const QUOTA_EXHAUSTED_CODE_RE =
   /^(?:.*_quota_(?:exceeded|exhausted|reached)|quota_(?:exceeded|exhausted|reached)|insufficient_quota|.*_usage_limit_(?:reached|exceeded)|usage_limit_(?:reached|exceeded)|usageLimitExceeded|plan_limit_(?:reached|exceeded)|sessionBudgetExceeded|projectSpendLimitExceeded|organizationSpendLimitExceeded)$/i
 
 const EXPLICIT_QUOTA_EXHAUSTED_RE =
-  /\b(?:individual|third[- ]party|model|plan|weekly|daily|monthly|5[- ]?hour|usage|api\s*key)?\s*quota\s+(?:reached|exhausted|exceeded|depleted|limit\s+(?:reached|exceeded))\b|\b(?:you(?:'ve| have)\s+)?(?:hit|reached|exceeded)\s+(?:your\s+)?(?:(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage|current)\s+)?(?:usage\s+)?(?:limit|quota)\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型|周期|今日|本周|本月|5\s*小时|五小时)?(?:额度|配额|用量限额|套餐限额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|超限|用尽)|已达(?:到)?(?:套餐|使用|用量|周期|5\s*小时|每周)?限额/i
+  /\b(?:individual|third[- ]party|model|plan|weekly|daily|monthly|5[- ]?hour|usage|api\s*key)?\s*quota\s+(?:reached|exhausted|exceeded|depleted|limit\s+(?:reached|exceeded))\b|\b(?:you(?:'ve| have)\s+)?(?:hit|reached|exceeded)\s+(?:your\s+)?(?:(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage|current)\s+)?(?:usage\s+)?(?:limit|quota)\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:(?:has\s+been|is|was)\s+)?(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型|周期|今日|本周|本月|5\s*小时|五小时)?(?:额度|配额|用量限额|套餐限额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|超限|用尽)|已达(?:到)?(?:套餐|使用|用量|周期|5\s*小时|每周)?限额/i
 
 const ACCOUNT_DISABLED_CODE_RE =
   /^(?:account_disabled|account_suspended|account_deactivated|account_banned|account_terminated|account_closed|user_disabled|organization_disabled|api_key_disabled)$/i
@@ -305,7 +305,7 @@ const AGY_OUT_OF_CREDIT_RE =
   /ai\s+credits?\s+balance\s+is\s+too\s+low|credit\s+balance\s+is\s+too\s+low|insufficient\s+balance/i
 
 const AGY_QUOTA_REACHED_RE =
-  /\b(?:individual|third[- ]party|model|plan|weekly|daily|5[- ]?hour|usage)?\s*quota\s+(?:reached|exhausted|exceeded|limit\s+(?:reached|exceeded))\b|(?:API\s*key|账号|套餐|模型)?(?:额度|配额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|用尽)/i
+  /\b(?:individual|third[- ]party|model|plan|weekly|daily|5[- ]?hour|usage)?\s*quota\s+(?:reached|exhausted|exceeded|limit\s+(?:reached|exceeded))\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:(?:has\s+been|is|was)\s+)?(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型)?(?:额度|配额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|用尽)/i
 
 const AGY_RESOURCE_EXHAUSTED_RE = /\b(?:RESOURCE_EXHAUSTED|ResourceExhausted)\b/i
 const AGY_HTTP_429_RE = /\b429\b/
@@ -1652,4 +1652,20 @@ export function groupPlanCardModelPools<T extends { model: string | null; window
 
   if (!hasScopedFiveHour || groups.length < 2) return null
   return groups
+}
+
+/**
+ * Whether composer quota surfaces (tray pill and context popover) should render plan limits for
+ * `account`: native subscription accounts always opt in, external quota accounts opt in when they
+ * carry limits (excluding cloud proxies with no limits such as AWS Bedrock or Azure AI Foundry),
+ * API keys / gateways / unauthenticated accounts stay hidden, and unknown accounts show whatever
+ * limits the agent reports.
+ */
+export function showsPlanLimitsForAccount(
+  account: Pick<AgentAccount, 'kind'> | null,
+  limits: readonly PlanLimit[],
+): boolean {
+  if (!account) return limits.length > 0
+  if (account.kind === 'account') return true
+  return account.kind === 'external' && limits.length > 0
 }

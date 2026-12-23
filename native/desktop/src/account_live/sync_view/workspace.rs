@@ -32,19 +32,6 @@ pub(super) fn label(t: Theme, choice: Decision) -> &'static str {
     }
 }
 
-pub(super) fn confirm_text(t: Theme, choice: Decision) -> &'static str {
-    match choice {
-   Decision::Approve=>t.tr("This configuration can run code on this computer. Approve only if you recognize the source and trust its content.","此配置可在本机运行代码。请仅在确认来源并信任其内容后批准。"),
-   Decision::Reject=>t.tr("Discard this pending configuration without activating it on this computer.","丢弃待审批的配置，不在本机启用。"),
-   Decision::Local=>t.tr("Keep your current local version. Its upload will be reviewed at the next sync.","保留当前本机版本，下次同步时再确认上传。"),
-   Decision::Both=>t.tr("Keep the original local file and save the remote version as a new conflict copy. Review both before your next sync.","保留原始本机文件，将远端版本另存为新的冲突副本。请在下次同步前核对两份内容。"),
-   Decision::Takeover=>t.tr("Restore this Bot here, then review the ownership change before publishing it. The previous copy pauses when the other computer syncs.","将备份中的 Bot 恢复至本机，复核后再发布接管变更。原电脑同步后将暂停原副本。"),
-   Decision::Remote=>t.tr("Apply the cloud copy. Local snapshots exclude credentials. Check executable changes before continuing.","采用云端版本。请核实其中可能运行的代码。凭据不会加入本机快照。"),
-   Decision::Apply=>t.tr("Apply the reviewed changes. New or edited items will require a fresh review.","只应用已复核的变更，新增或修改的项目需要重新确认。"),
-   Decision::Cancel=>t.tr("Leave local and cloud copies unchanged.","保持本机和云端内容不变。"),
- }
-}
-
 pub(super) fn buttons<const N: usize>(
     t: Theme,
     revision: u64,
@@ -74,11 +61,7 @@ pub(super) fn buttons<const N: usize>(
                 {
                     return;
                 }
-                let change = SyncConfirm::Review(choice, index);
-                this.stage_live_sync_confirm(change, window, cx);
-                if matches!(choice, Decision::Cancel | Decision::Apply) {
-                    this.confirm_live_sync_action(change, window, cx);
-                }
+                this.dispatch_sync_direct(SyncAction::Review(choice, index), window, cx);
             };
         actions = actions.child(match choice {
             Decision::Both => crate::settings::controls::primary_btn_small(
@@ -409,8 +392,8 @@ impl Workbench {
                                             .snapshot()
                                             .is_some_and(|s| s.revision == revision)
                                         {
-                                            this.stage_live_sync_confirm(
-                                                SyncConfirm::Review(Decision::Takeover, index),
+                                            this.dispatch_sync_direct(
+                                                SyncAction::Review(Decision::Takeover, index),
                                                 window,
                                                 cx,
                                             );

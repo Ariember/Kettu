@@ -20,9 +20,12 @@ use super::{
 };
 
 mod edit;
+pub(crate) mod hook_failure;
 mod permissions;
+pub(crate) mod plugin_slot;
 use crate::host::review::{Outcome, Risk};
 pub(super) use edit::UserEdits;
+pub(super) use plugin_slot::ToolCardSlots;
 
 const TOOL_PREVIEW_LINES: usize = 28;
 const THOUGHT_PREVIEW_LINES: usize = 12;
@@ -330,6 +333,7 @@ pub(super) fn render_user_message(
     edits: &UserEdits,
     edit_mode: UserEditMode,
     rewind_panel: Option<Div>,
+    plugin_actions: Vec<AnyElement>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     if let Some(editor) = edits.render(card, cx) {
@@ -609,7 +613,8 @@ pub(super) fn render_user_message(
                             },
                         ))
                         .when(msg_copied, |d| d.child(copy_label)),
-                ),
+                )
+                .children(plugin_actions),
         )
         .children(rewind_panel)
 }
@@ -621,6 +626,8 @@ pub(super) fn render_assistant_footer(
     archived: bool,
     fork_anchor: Option<String>,
     card: CardContext<'_>,
+    plugin_actions: Vec<AnyElement>,
+    turn_meta_tail: Option<(bool, AnyElement)>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let CardContext {
@@ -632,6 +639,11 @@ pub(super) fn render_assistant_footer(
         ..
     } = card;
     let is_copied = copied == Some(CopiedTarget::Message(session_ix, msg_ix));
+    let (turn_usage_open, tail_el) = match turn_meta_tail {
+        Some((open, el)) => (open, Some(el)),
+        None => (false, None),
+    };
+    let shown = is_copied || turn_usage_open;
     let copy_str = reply_markdown.clone();
     let quote_str = reply_markdown;
     let copy_label = if is_copied {
@@ -645,6 +657,7 @@ pub(super) fn render_assistant_footer(
 
     row()
         .w_full()
+        .min_w_0()
         .h(px(28.0))
         .gap(px(4.0))
         .child(
@@ -652,7 +665,7 @@ pub(super) fn render_assistant_footer(
                 .id(("ast-copy", key))
                 .role(gpui::Role::Button)
                 .aria_label(copy_label)
-                .opacity(if is_copied { 1.0 } else { 0.0 })
+                .opacity(if shown { 1.0 } else { 0.0 })
                 .group_hover("assistant-row", |s| s.opacity(1.0))
                 .when(focused, |d| {
                     d.focusable()
@@ -704,7 +717,7 @@ pub(super) fn render_assistant_footer(
                     .id(("ast-quote", key))
                     .role(gpui::Role::Button)
                     .aria_label(quote_label)
-                    .opacity(if is_copied { 1.0 } else { 0.0 })
+                    .opacity(if shown { 1.0 } else { 0.0 })
                     .group_hover("assistant-row", |s| s.opacity(1.0))
                     .when(focused, |b| {
                         b.focusable()
@@ -726,7 +739,9 @@ pub(super) fn render_assistant_footer(
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.quote_into_composer(session_ix, &quote_str, window, cx);
+                        this.quote_message_into_composer(
+                            session_ix, msg_ix, &quote_str, window, cx,
+                        );
                     }))
                     .child(icon("QuoteDownIcon", 13.0, t.c("thread-muted"))),
             )
@@ -737,7 +752,7 @@ pub(super) fn render_assistant_footer(
                     .id(("ast-fork", key))
                     .role(gpui::Role::Button)
                     .aria_label(fork_label)
-                    .opacity(if is_copied { 1.0 } else { 0.0 })
+                    .opacity(if shown { 1.0 } else { 0.0 })
                     .group_hover("assistant-row", |s| s.opacity(1.0))
                     .when(focused, |b| {
                         b.focusable()
@@ -766,6 +781,8 @@ pub(super) fn render_assistant_footer(
                     .child(icon("GitForkIcon", 13.0, t.c("thread-muted"))),
             )
         })
+        .children(plugin_actions)
+        .children(tail_el)
 }
 
 // ---------- Tool Call Card ----------
@@ -790,6 +807,7 @@ pub(super) struct ToolMeta {
     pub kind: ToolKind,
     pub status: ToolStatus,
     pub has_real_body: bool,
+    pub is_hook_failure: bool,
     pub glyph: &'static str,
     pub verb: SharedString,
     pub target: Option<SharedString>,
@@ -829,6 +847,144 @@ pub(super) fn tool_has_real_body(body: &str) -> bool {
         )
 }
 
+pub(super) fn tool_has_expandable_body(
+    title: &str,
+    body: &str,
+    info: Option<&crate::session::ToolInfo>,
+    is_running_step: bool,
+) -> bool {
+    if is_thought_title(title) {
+        return tool_has_real_body(body);
+    }
+    tool_has_real_body(body)
+        || hook_failure::has_expandable_failure_detail(
+            title,
+            body,
+            tool_is_failed(title, body, info, is_running_step),
+        )
+}
+
+struct FailureSection {
+    id_slot: usize,
+    label: &'static str,
+    raw_text: String,
+    lang: &'static str,
+    cappable: bool,
+}
+
+fn build_failure_sections(
+    title: &str,
+    body: &str,
+    is_failed: bool,
+    hook: Option<&hook_failure::ParsedHookFailure>,
+    t: Theme,
+) -> Vec<FailureSection> {
+    let details = hook_failure::failed_tool_fallback_details(title, body, is_failed, hook);
+    let mut sections = Vec::new();
+    if let Some(cmd) = details.command {
+        sections.push(FailureSection {
+            id_slot: 0,
+            label: t.tr("Command", "命令"),
+            raw_text: cmd,
+            lang: "",
+            cappable: false,
+        });
+    }
+    if let Some(td) = details.title_detail {
+        sections.push(FailureSection {
+            id_slot: 1,
+            label: t.tr("Details", "详情"),
+            raw_text: td,
+            lang: "",
+            cappable: false,
+        });
+    }
+    if let Some(raw) = details.raw_input_detail {
+        let (formatted, lang) = format_tool_body(&raw);
+        let lang = if lang == "rust" { "" } else { lang };
+        sections.push(FailureSection {
+            id_slot: 2,
+            label: t.tr("Details", "详情"),
+            raw_text: formatted,
+            lang,
+            cappable: true,
+        });
+    }
+    if let Some(raw_body) = details.body_detail {
+        let (formatted, lang) = format_tool_body(&raw_body);
+        let lang = if hook.is_some() && lang == "rust" {
+            ""
+        } else {
+            lang
+        };
+        sections.push(FailureSection {
+            id_slot: 3,
+            label: t.tr("Result", "结果"),
+            raw_text: formatted,
+            lang,
+            cappable: true,
+        });
+    }
+    sections
+}
+
+pub(super) fn tool_selectable_texts(
+    title: &str,
+    body: &str,
+    info: Option<&crate::session::ToolInfo>,
+    is_running_step: bool,
+) -> Vec<SharedString> {
+    if is_thought_title(title) {
+        let trimmed = body.trim();
+        return if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_owned().into()]
+        };
+    }
+    let failed = tool_is_failed(title, body, info, is_running_step);
+    let hook = hook_failure::parse_hook_failure_message(title, body);
+    let use_structured = hook.is_some()
+        || (failed && !tool_has_real_body(body) && hook_failure::is_long_failed_title(title));
+    if use_structured {
+        let details =
+            hook_failure::failed_tool_fallback_details(title, body, failed, hook.as_ref());
+        let mut out = Vec::new();
+        if let Some(cmd) = details.command
+            && !cmd.is_empty()
+        {
+            out.push(cmd.into());
+        }
+        if let Some(td) = details.title_detail
+            && !td.is_empty()
+        {
+            out.push(td.into());
+        }
+        if let Some(raw) = details.raw_input_detail {
+            let (formatted, _) = format_tool_body(&raw);
+            if !formatted.is_empty() {
+                out.push(formatted.into());
+            }
+        }
+        if let Some(raw_body) = details.body_detail {
+            let (formatted, _) = format_tool_body(&raw_body);
+            if !formatted.is_empty() {
+                out.push(formatted.into());
+            }
+        }
+        return out;
+    }
+    if !tool_has_real_body(body) {
+        return Vec::new();
+    }
+    let (formatted, _) = format_tool_body(body);
+    if formatted.is_empty() {
+        Vec::new()
+    } else {
+        vec![formatted.into()]
+    }
+}
+
 pub(super) fn inspect_tool(title: &str, body: &str, is_running_step: bool, t: Theme) -> ToolMeta {
     let trimmed = title.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -842,25 +998,48 @@ pub(super) fn inspect_tool(title: &str, body: &str, is_running_step: bool, t: Th
         ToolKind::Regular
     };
 
-    let has_real_body = tool_has_real_body(trimmed_body);
+    let hook = (kind == ToolKind::Regular)
+        .then(|| hook_failure::parse_hook_failure_message(trimmed, body))
+        .flatten();
+
+    let base_real_body = tool_has_real_body(trimmed_body);
     let status = if (is_running_step
         && (trimmed_body.is_empty() || matches!(trimmed_body, "Running..." | "Running…")))
         || lower.contains("(in_progress)")
     {
         ToolStatus::Running
+    } else if matches!(trimmed_body, "Cancelled" | "Canceled") || lower.contains("(cancelled)") {
+        ToolStatus::Cancelled
     } else if trimmed_body == "Failed"
         || lower.contains("(failed)")
         || trimmed_body.starts_with("Error:")
         || trimmed_body.starts_with("error:")
+        || hook.is_some()
     {
         ToolStatus::Failed
-    } else if matches!(trimmed_body, "Cancelled" | "Canceled") || lower.contains("(cancelled)") {
-        ToolStatus::Cancelled
-    } else if !has_real_body {
+    } else if !base_real_body {
         ToolStatus::Empty
     } else {
         ToolStatus::Completed
     };
+
+    if let Some(hook) = hook {
+        return ToolMeta {
+            kind: ToolKind::Regular,
+            status,
+            has_real_body: base_real_body || hook.has_expandable_detail,
+            is_hook_failure: true,
+            glyph: "Wrench01Icon",
+            verb: hook_failure::hook_failed_label(t).into(),
+            target: hook_failure::hook_failure_summary(&hook, t).map(Into::into),
+            diff_counts: None,
+        };
+    }
+
+    let has_real_body = base_real_body
+        || (kind == ToolKind::Regular
+            && status == ToolStatus::Failed
+            && hook_failure::is_long_failed_title(trimmed));
 
     let glyph = match kind {
         ToolKind::Thought => "AiBrain01Icon",
@@ -964,6 +1143,7 @@ pub(super) fn inspect_tool(title: &str, body: &str, is_running_step: bool, t: Th
         kind,
         status,
         has_real_body,
+        is_hook_failure: false,
         glyph,
         verb,
         target,
@@ -1109,11 +1289,15 @@ pub(super) fn tool_is_failed(
     let running = (is_running_step
         && (trimmed_body.is_empty() || matches!(trimmed_body, "Running..." | "Running…")))
         || lower.contains("(in_progress)");
+    let cancelled =
+        matches!(trimmed_body, "Cancelled" | "Canceled") || lower.contains("(cancelled)");
     !running
+        && !cancelled
         && (trimmed_body == "Failed"
             || lower.contains("(failed)")
             || trimmed_body.starts_with("Error:")
-            || trimmed_body.starts_with("error:"))
+            || trimmed_body.starts_with("error:")
+            || hook_failure::parse_hook_failure_title(trimmed).is_some())
 }
 
 struct ToolPartCount {
@@ -1694,8 +1878,26 @@ fn tool_group_header(
     )
 }
 
-fn described_tool(title: &str, body: &str, info: &crate::session::ToolInfo, t: Theme) -> ToolMeta {
+pub(super) fn described_tool(
+    title: &str,
+    body: &str,
+    info: &crate::session::ToolInfo,
+    t: Theme,
+) -> ToolMeta {
     let status = tool_status(&info.status);
+    let base_real_body = tool_has_real_body(body);
+    if let Some(hook) = hook_failure::parse_hook_failure_message(title, body) {
+        return ToolMeta {
+            kind: ToolKind::Regular,
+            status,
+            has_real_body: base_real_body || hook.has_expandable_detail,
+            is_hook_failure: true,
+            glyph: tool_glyph(&info.kind),
+            verb: hook_failure::hook_failed_label(t).into(),
+            target: hook_failure::hook_failure_summary(&hook, t).map(Into::into),
+            diff_counts: None,
+        };
+    }
     let done = status == ToolStatus::Completed;
     let part = ToolPart::of(&info.kind);
     let target = match part {
@@ -1726,7 +1928,9 @@ fn described_tool(title: &str, body: &str, info: &crate::session::ToolInfo, t: T
     ToolMeta {
         kind: ToolKind::Regular,
         status,
-        has_real_body: tool_has_real_body(body),
+        has_real_body: base_real_body
+            || (status == ToolStatus::Failed && hook_failure::is_long_failed_title(title)),
+        is_hook_failure: false,
         glyph: tool_glyph(&info.kind),
         verb: verb.to_owned().into(),
         target: target.map(|target| {
@@ -1749,6 +1953,7 @@ pub(super) fn render_tool_message(
     body: &str,
     opts: ToolViewOpts<'_>,
     card: CardContext<'_>,
+    tool_slots: Option<&ToolCardSlots>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let CardContext {
@@ -1764,6 +1969,9 @@ pub(super) fn render_tool_message(
         Some(info) => described_tool(title, body, info, t),
         None => inspect_tool(title, body, opts.is_running_step, t),
     };
+    let tool_kind = opts.info.map(|info| info.kind.as_str());
+    let matched_slot = tool_slots.and_then(|slots| slots.match_tool(title, body, tool_kind));
+    let slot_show_raw = tool_slots.is_some_and(|slots| slots.is_raw_mode((session_ix, msg_ix)));
     let active_running = meta.status == ToolStatus::Running;
     let diff_badge = meta
         .diff_counts
@@ -1813,8 +2021,8 @@ pub(super) fn render_tool_message(
             .child(el)
     };
 
-    if !opts.expanded || !meta.has_real_body {
-        let can_open = meta.has_real_body;
+    if !opts.expanded || (!meta.has_real_body && matched_slot.is_none()) {
+        let can_open = meta.has_real_body || matched_slot.is_some();
         let compact = div().w_full().min_w_0().child(
             row()
                 .id(("tool-row", msg_ix as u64))
@@ -1867,7 +2075,7 @@ pub(super) fn render_tool_message(
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .when(opts.info.is_some(), |d| {
+                                    .when(opts.info.is_some() && !meta.is_hook_failure, |d| {
                                         d.font(settings.code_font()).text_size(px(t.ui - 1.))
                                     })
                                     .text_color(if active_running {
@@ -1880,6 +2088,26 @@ pub(super) fn render_tool_message(
                         }),
                 )
                 .when_some(diff_badge, |d, badge| d.child(badge))
+                .when_some(matched_slot.as_ref(), |d, matched| {
+                    d.child(
+                        row()
+                            .flex_none()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(t.c("bg-subtle"))
+                            .child(icon("PuzzleIcon", 11., t.c("control-on")))
+                            .child(
+                                div()
+                                    .max_w(px(100.))
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(matched.entry.plugin_name.clone()),
+                            ),
+                    )
+                })
                 .when(opts.on_rail, |d| d.child(div().flex_1()))
                 .when_some(status_badge, |d, badge| d.child(badge))
                 .when(active_running && !opts.on_rail, |d| {
@@ -2069,8 +2297,41 @@ pub(super) fn render_tool_message(
         return wrap_rail(thought_view);
     }
 
-    let (formatted, lang) = format_tool_body(body);
-    let (slice, total_lines, over_limit) = cap_lines_prefix(&formatted, TOOL_PREVIEW_LINES);
+    let parsed_hook = meta
+        .is_hook_failure
+        .then(|| hook_failure::parse_hook_failure_message(title, body))
+        .flatten();
+    let use_structured_failure = parsed_hook.is_some()
+        || (meta.status == ToolStatus::Failed
+            && !tool_has_real_body(body)
+            && hook_failure::is_long_failed_title(title));
+    let failure_sections = if use_structured_failure {
+        build_failure_sections(
+            title,
+            body,
+            meta.status == ToolStatus::Failed,
+            parsed_hook.as_ref(),
+            t,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let (formatted, lang) = if use_structured_failure {
+        let joined = failure_sections
+            .iter()
+            .map(|s| s.raw_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (joined, "")
+    } else {
+        format_tool_body(body)
+    };
+    let (slice, total_lines, over_limit) = if use_structured_failure {
+        ("", 0, false)
+    } else {
+        cap_lines_prefix(&formatted, TOOL_PREVIEW_LINES)
+    };
     let is_capped = over_limit && !opts.show_all;
     let display_body = if is_capped {
         slice.to_string()
@@ -2078,27 +2339,47 @@ pub(super) fn render_tool_message(
         formatted.clone()
     };
 
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = if meta.kind == ToolKind::Plan {
-        Vec::new()
-    } else {
-        highlight_code_tokens(lang, &display_body)
-            .into_iter()
-            .map(|(r, k)| (r, k.style(t)))
-            .collect()
-    };
+    let highlights: Vec<(Range<usize>, HighlightStyle)> =
+        if meta.kind == ToolKind::Plan || use_structured_failure || lang.is_empty() {
+            Vec::new()
+        } else {
+            highlight_code_tokens(lang, &display_body)
+                .into_iter()
+                .map(|(r, k)| (r, k.style(t)))
+                .collect()
+        };
 
     let copy_val: SharedString = formatted.into();
     let is_copied = copied == Some(CopiedTarget::ToolBody(session_ix, msg_ix));
 
-    let selectable = SelectableText::new(
-        ("tool-body", msg_ix as u64),
-        SelectableId { msg_ix, seg_ix: 0 },
-        display_body.into(),
-        highlights,
-        Vec::new(),
-        t.c("selection"),
-        selection.clone(),
-    );
+    let selectable = (!use_structured_failure).then(|| {
+        SelectableText::new(
+            ("tool-body", msg_ix as u64),
+            SelectableId { msg_ix, seg_ix: 0 },
+            display_body.into(),
+            highlights,
+            Vec::new(),
+            t.c("selection"),
+            selection.clone(),
+        )
+    });
+
+    let slot_render = matched_slot
+        .as_ref()
+        .map(|matched| plugin_slot::ToolCardRender {
+            session_ix,
+            msg_ix,
+            entry: matched.entry,
+            tool_name: &matched.tool,
+            status: meta.status,
+            session_id: tool_slots.and_then(|s| s.session_id.as_deref()),
+            call_id: tool_slots.and_then(|s| s.call_id.as_deref()),
+            has_raw_body: meta.has_real_body,
+            show_raw: slot_show_raw,
+        });
+    let show_plugin_card = slot_render
+        .as_ref()
+        .is_some_and(|sr| !(sr.show_raw && sr.has_raw_body));
 
     let card = col()
         .w_full()
@@ -2180,61 +2461,268 @@ pub(super) fn render_tool_message(
                             d.child(icon("ArrowUp01Icon", 12., t.c("thread-faint")))
                         }),
                 )
-                .child(
-                    row()
-                        .id(("tool-copy", msg_ix as u64))
-                        .flex_none()
-                        .gap(px(4.0))
-                        .h(px(24.0))
-                        .px(px(7.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .text_color(if is_copied {
-                            t.c("success")
-                        } else {
-                            t.c("text-secondary")
-                        })
-                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_val.to_string()));
-                            this.thread
-                                .mark_copied(CopiedTarget::ToolBody(session_ix, msg_ix), cx);
-                        }))
-                        .child(icon(
-                            if is_copied {
-                                "Tick02Icon"
-                            } else {
-                                "Copy01Icon"
-                            },
-                            13.0,
-                            if is_copied {
+                .when(meta.has_real_body, |d| {
+                    d.child(
+                        row()
+                            .id(("tool-copy", msg_ix as u64))
+                            .flex_none()
+                            .gap(px(4.0))
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(if is_copied {
                                 t.c("success")
                             } else {
                                 t.c("text-secondary")
-                            },
-                        ))
-                        .when(is_copied, |d| d.child(t.tr("Copied", "已复制"))),
-                ),
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_val.to_string(),
+                                ));
+                                this.thread
+                                    .mark_copied(CopiedTarget::ToolBody(session_ix, msg_ix), cx);
+                            }))
+                            .child(icon(
+                                if is_copied {
+                                    "Tick02Icon"
+                                } else {
+                                    "Copy01Icon"
+                                },
+                                13.0,
+                                if is_copied {
+                                    t.c("success")
+                                } else {
+                                    t.c("text-secondary")
+                                },
+                            ))
+                            .when(is_copied, |d| d.child(t.tr("Copied", "已复制"))),
+                    )
+                }),
         )
-        .child(
-            div()
-                .id(("tool-scroll", msg_ix as u64))
-                .w_full()
-                .min_w_0()
-                .px(px(12.0))
-                .py(px(10.0))
-                .bg(t.c("bg-code-block"))
-                .overflow_x_scroll()
-                .font(settings.code_font())
-                .text_size(px(settings.code_px()))
-                .line_height(px(19.5))
-                .text_color(t.c("text-primary"))
-                .child(selectable),
-        )
-        .when(over_limit, |d| {
+        .map(|d| {
+            if show_plugin_card && let Some(ref sr) = slot_render {
+                d.child(plugin_slot::render_tool_card_body(sr, t, cx))
+            } else if use_structured_failure {
+                let mut container = col().w_full().min_w_0();
+                if parsed_hook.is_some() {
+                    container = container.child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .gap(px(6.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .bg(t.c("bg-subtle"))
+                            .border_t_1()
+                            .border_color(t.c("border-subtle"))
+                            .child(div().flex_none().pt(px(2.0)).child(icon(
+                                "InformationCircleIcon",
+                                12.5,
+                                t.c("text-tertiary"),
+                            )))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .whitespace_normal()
+                                    .child(hook_failure::hook_origin_notice(t)),
+                            ),
+                    );
+                }
+                for (seg_ix, sec) in failure_sections.into_iter().enumerate() {
+                    let (sec_slice, sec_total, sec_over) = if sec.cappable {
+                        cap_lines_prefix(&sec.raw_text, TOOL_PREVIEW_LINES)
+                    } else {
+                        ("", 0, false)
+                    };
+                    let sec_capped = sec_over && !opts.show_all;
+                    let shown_text = if sec_capped {
+                        sec_slice.to_owned()
+                    } else {
+                        sec.raw_text.clone()
+                    };
+                    let sec_highlights: Vec<(Range<usize>, HighlightStyle)> = if sec.lang.is_empty()
+                    {
+                        Vec::new()
+                    } else {
+                        highlight_code_tokens(sec.lang, &shown_text)
+                            .into_iter()
+                            .map(|(r, k)| (r, k.style(t)))
+                            .collect()
+                    };
+                    let sec_selectable = SelectableText::new(
+                        ("tool-sec-body", ((msg_ix as u64) << 8) | (seg_ix as u64)),
+                        SelectableId { msg_ix, seg_ix },
+                        shown_text.into(),
+                        sec_highlights,
+                        Vec::new(),
+                        t.c("selection"),
+                        selection.clone(),
+                    );
+                    let sec_copy_val: SharedString = sec.raw_text.into();
+                    let sec_copied =
+                        copied == Some(CopiedTarget::ToolSection(session_ix, msg_ix, sec.id_slot));
+                    let sec_slot = sec.id_slot;
+                    let sec_uid = ((msg_ix as u64) << 8) | (sec_slot as u64);
+
+                    let mut section_box = col()
+                        .w_full()
+                        .min_w_0()
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .justify_between()
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .bg(t.c("shell-card"))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(sec.label),
+                                )
+                                .child(
+                                    row()
+                                        .id(("tool-sec-copy", sec_uid))
+                                        .flex_none()
+                                        .gap(px(4.0))
+                                        .h(px(20.0))
+                                        .px(px(6.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(if sec_copied {
+                                            t.c("success")
+                                        } else {
+                                            t.c("text-tertiary")
+                                        })
+                                        .hover(|s| {
+                                            s.bg(t.c("bg-hover")).text_color(t.c("text-primary"))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                sec_copy_val.to_string(),
+                                            ));
+                                            this.thread.mark_copied(
+                                                CopiedTarget::ToolSection(
+                                                    session_ix, msg_ix, sec_slot,
+                                                ),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon(
+                                            if sec_copied {
+                                                "Tick02Icon"
+                                            } else {
+                                                "Copy01Icon"
+                                            },
+                                            11.5,
+                                            if sec_copied {
+                                                t.c("success")
+                                            } else {
+                                                t.c("text-tertiary")
+                                            },
+                                        ))
+                                        .when(sec_copied, |d| d.child(t.tr("Copied", "已复制"))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("tool-sec-scroll", sec_uid))
+                                .w_full()
+                                .min_w_0()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .bg(t.c("bg-code-block"))
+                                .overflow_x_scroll()
+                                .font(settings.code_font())
+                                .text_size(px(settings.code_px()))
+                                .line_height(px(19.5))
+                                .text_color(t.c("text-primary"))
+                                .child(sec_selectable),
+                        );
+
+                    if sec_over {
+                        let rem = sec_total - TOOL_PREVIEW_LINES;
+                        let toggle_text = if sec_capped {
+                            if t.zh {
+                                format!("展开全部（共 {sec_total} 行，隐藏 {rem} 行）")
+                            } else {
+                                format!("Show all {sec_total} lines ({rem} more)")
+                            }
+                        } else {
+                            t.tr("Show fewer lines", "收起至预览行数").to_string()
+                        };
+                        section_box = section_box.child(
+                            row()
+                                .id(("tool-sec-cap", sec_uid))
+                                .w_full()
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .gap(px(6.0))
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(t.c("bg-code-block"))
+                                .border_t_1()
+                                .border_color(t.c("border-subtle"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-secondary"))
+                                .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_tool_show_all(session_ix, msg_ix, cx);
+                                }))
+                                .child(crate::ui::chevron_down_up(
+                                    ("tool-sec-cap-chev", sec_uid),
+                                    !sec_capped,
+                                    13.0,
+                                    t.c("text-secondary"),
+                                    t,
+                                ))
+                                .child(toggle_text),
+                        );
+                    }
+                    container = container.child(section_box);
+                }
+                d.child(container)
+            } else {
+                d.child(
+                    div()
+                        .id(("tool-scroll", msg_ix as u64))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .bg(t.c("bg-code-block"))
+                        .overflow_x_scroll()
+                        .font(settings.code_font())
+                        .text_size(px(settings.code_px()))
+                        .line_height(px(19.5))
+                        .text_color(t.c("text-primary"))
+                        .children(selectable),
+                )
+            }
+        })
+        .when(!show_plugin_card && over_limit, |d| {
             let rem = total_lines - TOOL_PREVIEW_LINES;
             let toggle_text = if is_capped {
                 if t.zh {
@@ -2275,6 +2763,9 @@ pub(super) fn render_tool_message(
                     ))
                     .child(toggle_text),
             )
+        })
+        .when_some(slot_render.as_ref(), |d, sr| {
+            d.child(plugin_slot::render_tool_card_footer(sr, t, cx))
         });
 
     wrap_rail(card.mb(px(6.)))
@@ -3635,6 +4126,7 @@ pub(super) fn render_selection_toolbar(
     max_width: gpui::Pixels,
     t: Theme,
     copied: bool,
+    plugin_pills: Vec<AnyElement>,
     cx: &mut Context<Workbench>,
 ) -> gpui::Stateful<Div> {
     let quote_tip = t.tr("Quote in composer", "引用到输入框");
@@ -3723,7 +4215,8 @@ pub(super) fn render_selection_toolbar(
                         },
                     ))
                     .child(copy_label),
-            ),
+            )
+            .children(plugin_pills),
         float_shadows(t),
     )
 }

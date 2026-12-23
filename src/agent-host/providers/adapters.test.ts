@@ -21,6 +21,7 @@ import {
   inspectClaudeNativeEndpoint,
   mergeOpenCodeConfigContent,
   PI_PROVIDERS_ENV,
+  readPiUserCompat,
   scanDiscoveredProvidersWithSecrets,
   terminalConfigPath,
   writeTerminalProviderConfig,
@@ -347,7 +348,7 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
       agentId: 'opencode',
       harnessId: 'opencode',
       env: { XDG_CONFIG_HOME: path.join(root, '.config') },
-      platform: 'darwin',
+      platform: process.platform,
       home: root,
       provider,
       binding,
@@ -530,7 +531,7 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
       agentId: 'claude-code',
       harnessId: 'claude-code',
       env: {},
-      platform: 'darwin',
+      platform: process.platform,
       home: root,
       presets: [],
       existingProviders: [],
@@ -549,6 +550,73 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
     expect(await readFile(settingsPath, 'utf8')).toBe(original)
   })
 
+  it('matches a configuration to the provider with its key when several share the address (#8988)', async () => {
+    const root = await makeTempDir()
+    const claudeDir = path.join(root, '.claude')
+    await mkdir(claudeDir, { recursive: true })
+    const endpoints = { anthropic: 'http://127.0.0.1:3425' }
+    const keys: Record<string, string> = {
+      magpie: 'key-of-the-first',
+      'magpie-2': 'key-of-the-second',
+    }
+    const matched = async (env: Record<string, string>, boundProviderIds: string[] = []) => {
+      await writeFile(
+        path.join(claudeDir, 'settings.json'),
+        JSON.stringify({ env: { ANTHROPIC_BASE_URL: endpoints.anthropic, ...env } }),
+      )
+      const found = await scanDiscoveredProvidersWithSecrets({
+        agentId: 'claude-code',
+        harnessId: 'claude-code',
+        env: {},
+        platform: process.platform,
+        home: root,
+        presets: [],
+        existingProviders: [
+          makeProvider({ id: 'magpie', name: 'Magpie', endpoints }),
+          makeProvider({ id: 'magpie-2', name: 'Magpie 2', endpoints }),
+        ],
+        readProviderKey: async (id) => keys[id] ?? null,
+        boundProviderIds,
+      })
+      return found[0].discovered.matchedProviderId
+    }
+    expect(await matched({ ANTHROPIC_AUTH_TOKEN: 'key-of-the-second' })).toBe('magpie-2')
+    expect(await matched({ ANTHROPIC_AUTH_TOKEN: 'key-of-the-first' }, ['magpie-2'])).toBe('magpie')
+    expect(await matched({ ANTHROPIC_AUTH_TOKEN: 'key-of-neither' })).toBeUndefined()
+    expect(await matched({}, ['magpie-2'])).toBe('magpie-2')
+  })
+
+  it('still matches a key written as a reference by address alone (#9139)', async () => {
+    const root = await makeTempDir()
+    const file = path.join(root, '.config', 'opencode', 'opencode.json')
+    await mkdir(path.dirname(file), { recursive: true })
+    const matched = async (apiKey: string) => {
+      await writeFile(
+        file,
+        JSON.stringify({
+          provider: { relay: { options: { baseURL: 'https://relay.example.com/v1', apiKey } } },
+        }),
+      )
+      const found = await scanDiscoveredProvidersWithSecrets({
+        agentId: 'opencode',
+        harnessId: 'opencode',
+        env: {},
+        platform: process.platform,
+        home: root,
+        presets: [],
+        existingProviders: [
+          makeProvider({ id: 'relay', endpoints: { chat: 'https://relay.example.com/v1' } }),
+        ],
+        readProviderKey: async () => 'fake-key-a',
+      })
+      expect(found).toHaveLength(1)
+      return found[0].discovered.matchedProviderId
+    }
+    expect(await matched('fake-key-a')).toBe('relay')
+    expect(await matched('fake-key-b')).toBeUndefined()
+    expect(await matched('{env:RELAY_API_KEY}')).toBe('relay')
+  })
+
   it('终端直写按 authKind 写入、自动加密备份并可干净清理且保留用户其它设置', async () => {
     const root = await makeTempDir()
     const claudeDir = path.join(root, '.claude')
@@ -561,7 +629,7 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
       agentId: 'claude-code',
       harnessId: 'claude-code',
       env: {},
-      platform: 'darwin',
+      platform: process.platform,
       home: root,
       provider: makeProvider({
         id: 'magpie',
@@ -594,7 +662,7 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
       agentId: 'claude-code',
       harnessId: 'claude-code',
       env: {},
-      platform: 'darwin',
+      platform: process.platform,
       home: root,
       providerId: 'magpie',
       backups,
@@ -672,7 +740,7 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
         agentId: 'claude-code',
         harnessId: 'claude-code',
         env: {},
-        platform: 'darwin',
+        platform: process.platform,
         home: root,
       }),
     ).toEqual({ customBaseUrl: true, hasApiKeyHelper: true })
@@ -691,7 +759,7 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
         agentId: 'claude-code',
         harnessId: 'claude-code',
         env: {},
-        platform: 'darwin',
+        platform: process.platform,
         home: root,
       }),
     ).toEqual({ customBaseUrl: false, hasApiKeyHelper: true })
@@ -2019,5 +2087,360 @@ describe('buildSessionProviderLaunch on OMP', () => {
     const { payload } = omp('gemini', provider)
     expect(payload.api).toBe('google-generative-ai')
     expect(payload.baseUrl).toBe('https://generativelanguage.example.com/v1beta')
+  })
+})
+
+describe('buildSessionProviderLaunch on Hermes (#8383)', () => {
+  it('writes discover_models: false and per-model reasoning_efforts from Kettu model metadata', () => {
+    const provider = makeProvider({
+      id: 'gemini',
+      name: 'Google Gemini',
+      endpoints: { chat: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+      models: [
+        {
+          id: 'gemini-4-hydrogen',
+          name: 'Gemini 4 Hydrogen',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          price: null,
+          enabled: true,
+          source: 'preset',
+        },
+        {
+          id: 'gemini-helium',
+          name: 'Gemini Helium',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'high', 'max'],
+          price: null,
+          enabled: true,
+          source: 'preset',
+        },
+        {
+          id: 'plain-chat',
+          name: 'Plain Chat',
+          contextWindow: 128_000,
+          reasoning: false,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'disabled-model',
+          name: 'Disabled',
+          contextWindow: 128_000,
+          reasoning: true,
+          price: null,
+          enabled: false,
+          source: 'custom',
+        },
+      ],
+    })
+    const spec = buildSessionProviderLaunch({
+      harnessId: 'hermes',
+      provider,
+      binding: { providerId: 'gemini' },
+      protocol: 'chat',
+      model: 'gemini-4-hydrogen',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      apiKey: 'sk-gemini-secret',
+      user: { home: '/home/user', env: {}, platform: 'linux', configDir: null },
+    })
+    expect(spec.effortLevels).toEqual(['low', 'medium', 'high'])
+    const overlay = spec.mirrors![0]!.overlay['config.yaml'] as (current: string | null) => string
+    const yaml = overlay(null)
+    expect(yaml).toContain('discover_models: false')
+    expect(yaml).toContain('gemini-4-hydrogen:')
+    expect(yaml).toContain('gemini-helium:')
+    expect(yaml).toContain('plain-chat:')
+    expect(yaml).not.toContain('disabled-model')
+    expect(yaml).toMatch(
+      /gemini-4-hydrogen:\s*\n\s*reasoning_efforts:\s*\n\s*- low\s*\n\s*- medium\s*\n\s*- high/,
+    )
+    expect(yaml).toMatch(
+      /gemini-helium:\s*\n\s*reasoning_efforts:\s*\n\s*- low\s*\n\s*- high\s*\n\s*- max/,
+    )
+    expect(yaml).toMatch(/plain-chat:\s*\n\s*reasoning_efforts:\s*\n\s*- none/)
+  })
+})
+
+describe('buildSessionProviderLaunch on Antigravity (#8546)', () => {
+  it('expands catalog thinking variants per model metadata while keeping disabled and non-catalog models bare', () => {
+    const provider = makeProvider({
+      id: 'relay',
+      name: 'Custom Relay',
+      endpoints: { gemini: 'https://relay.example.com/v1beta' },
+      models: [
+        {
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gemini-4-carbon',
+          name: 'Gemini 4 Carbon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gemini-4-hydrogen',
+          name: 'Gemini 4 Hydrogen',
+          contextWindow: 1_000_000,
+          reasoning: false,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gpt-5.2',
+          name: 'GPT-5.2',
+          contextWindow: 400_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high'],
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gemini-4-argon',
+          name: 'Disabled Argon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          price: null,
+          enabled: false,
+          source: 'custom',
+        },
+      ],
+    })
+    const spec = buildSessionProviderLaunch({
+      harnessId: 'antigravity',
+      provider,
+      binding: { providerId: 'relay' },
+      protocol: 'gemini',
+      model: 'gemini-4-neon',
+      baseUrl: 'https://relay.example.com/v1beta',
+      apiKey: 'sk-relay-secret',
+      user: { home: '/Users/me', env: {}, platform: 'darwin', configDir: null },
+    })
+    expect(spec.effortLevels).toEqual(['low', 'medium', 'high', 'xhigh'])
+    expect(spec.acpModel).toBe('gemini-4-neon')
+    expect(spec.env.AGY_LLM_GATEWAY_MODELS).toBe(
+      [
+        'gemini-4-neon-medium',
+        'gemini-4-neon-low',
+        'gemini-4-neon-high',
+        'gemini-4-neon-xhigh',
+        'gemini-4-carbon-medium',
+        'gemini-4-carbon-low',
+        'gemini-4-carbon-high',
+        'gemini-4-hydrogen',
+        'gpt-5.2',
+      ].join(','),
+    )
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_PRO).toBe('gemini-4-neon-medium')
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_FLASH).toBe('gemini-4-neon-medium')
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe('gemini-4-neon-medium')
+  })
+
+  it("expands an ad-hoc binding mainModel when it matches agy's catalog even if absent from provider.models", () => {
+    const provider = makeProvider({
+      id: 'relay',
+      name: 'Custom Relay',
+      endpoints: { gemini: 'https://relay.example.com/v1beta' },
+      models: [],
+    })
+    const spec = buildSessionProviderLaunch({
+      harnessId: 'antigravity',
+      provider,
+      binding: { providerId: 'relay', mainModel: 'gemini-4-neon' },
+      protocol: 'gemini',
+      model: 'gemini-4-neon',
+      baseUrl: 'https://relay.example.com/v1beta',
+      apiKey: 'sk-relay-secret',
+      user: { home: '/Users/me', env: {}, platform: 'darwin', configDir: null },
+    })
+    expect(spec.effortLevels).toEqual(['low', 'medium', 'high', 'xhigh'])
+    expect(spec.env.AGY_LLM_GATEWAY_MODELS).toBe(
+      'gemini-4-neon-medium,gemini-4-neon-low,gemini-4-neon-high,gemini-4-neon-xhigh',
+    )
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_PRO).toBe('gemini-4-neon-medium')
+    expect(spec.acpModel).toBe('gemini-4-neon')
+  })
+})
+
+describe('Claude models on the Anthropic protocol of Pi', () => {
+  const claudeProvider = (ids: readonly string[]) =>
+    makeProvider({
+      id: 'relay',
+      name: 'Relay',
+      endpoints: { anthropic: 'https://relay.example.com' },
+      models: ids.map((id) => ({
+        id,
+        contextWindow: 200_000,
+        price: null,
+        enabled: true,
+        source: 'custom' as const,
+      })),
+    })
+  const launch = (
+    harnessId: HarnessId,
+    ids: readonly string[],
+    protocol: 'anthropic' | 'chat' = 'anthropic',
+    extra: Partial<Parameters<typeof buildSessionProviderLaunch>[0]> = {},
+  ) =>
+    buildSessionProviderLaunch({
+      harnessId,
+      provider: claudeProvider(ids),
+      binding: { providerId: 'relay' },
+      protocol,
+      model: ids[0]!,
+      baseUrl: 'https://relay.example.com',
+      apiKey: 'sk-relay',
+      ...extra,
+    })
+  const fieldsOf = (id: string) => {
+    const entry = launch('pi', [id]).piProvider!.models[0]!
+    return { compat: entry.compat, map: entry.thinkingLevelMap }
+  }
+
+  const adaptive = { forceAdaptiveThinking: true }
+  const noTemperature = { ...adaptive, supportsTemperature: false }
+
+  it.each([
+    ['claude-opus-4-6', adaptive, { max: 'max' }],
+    ['anthropic/claude-sonnet-4.6', adaptive, { max: 'max' }],
+    ['us.anthropic.claude-opus-4-6-v1', adaptive, { max: 'max' }],
+    ['claude-4.6-opus', adaptive, { max: 'max' }],
+    ['claude-opus-4-7', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-opus-4-8-20260401', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-opus-5', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-sonnet-5-20260601', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-haiku-5-5', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-opus-5-6', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['aws-claude-sonnet-5-5[1m]', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['Anthropic/Claude-Fable-5.2-fast', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['~anthropic/claude-opus-latest', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['claude-sonnet-6', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['claude-newfamily-7-1', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+  ])('marks %s as an adaptive thinking model', (id, compat, map) => {
+    expect(fieldsOf(id)).toEqual({ compat, map })
+  })
+
+  it.each([
+    'claude-haiku-4-5-20251001',
+    'claude-opus-4-5',
+    'claude-opus-4-1-20250805',
+    'claude-sonnet-4-20250514',
+    'anthropic.claude-opus-4-20250514-v1:0',
+    'claude-3-7-sonnet-20250219',
+    'anthropic/claude-3.5-sonnet',
+    'claude-3-opus-latest',
+    'claude-2.1',
+    'claude-instant-1.2',
+    'deepseek-v4.1',
+    'gpt-6',
+    'qwen3.5-27b-claude-4.6-opus',
+    'gemma-claude-opus-4.6-distilled',
+    'notclaude-opus-5',
+  ])('adds nothing to %s', (id) => {
+    expect(fieldsOf(id)).toEqual({ compat: undefined, map: undefined })
+  })
+
+  it('offers the levels of the entry, and keeps those the user listed', () => {
+    expect(launch('pi', ['claude-opus-5-6']).effortLevels).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+    const provider = claudeProvider(['claude-opus-5-6'])
+    provider.models[0]!.reasoningLevels = ['low', 'high']
+    const listed = launch('pi', ['claude-opus-5-6'], 'anthropic', { provider })
+    expect(listed.effortLevels).toEqual(['low', 'high'])
+    expect(listed.piProvider?.models[0]).toMatchObject({
+      compat: noTemperature,
+      thinkingLevelMap: { off: null, minimal: null, medium: null },
+    })
+  })
+
+  it('adds nothing on another protocol, and the same fields to the provider extension', () => {
+    expect(launch('pi', ['claude-opus-5-6'], 'chat').piProvider?.models[0]).not.toHaveProperty(
+      'compat',
+    )
+    const [extension] = JSON.parse(
+      launch('omp', ['claude-opus-5-6']).env.KETTU_MODEL_PROVIDERS!,
+    ) as { models: unknown[] }[]
+    expect(extension!.models).toEqual(launch('pi', ['claude-opus-5-6']).piProvider!.models)
+  })
+
+  it("keeps the user's own compat field by field in models.json and in sessions", async () => {
+    const root = await makeTempDir()
+    const ids = ['claude-opus-5-6', 'claude-sonnet-5-6', 'house-model']
+    const ctx = { agentId: 'pi', harnessId: 'pi', env: {}, platform: 'linux', home: root } as const
+    const file = terminalConfigPath(ctx)!
+    const write = (protocol: 'anthropic' | 'chat' = 'anthropic') =>
+      writeTerminalProviderConfig({
+        ...ctx,
+        provider: claudeProvider(ids),
+        binding: { providerId: 'relay', mainModel: ids[0]! },
+        protocol,
+        baseUrl: 'https://relay.example.com',
+        token: 'sk-relay',
+        backups: makeBackups(root),
+      })
+    const read = async () =>
+      JSON.parse(await readFile(file, 'utf8')).providers.kettu_relay as {
+        compat?: unknown
+        modelOverrides?: unknown
+        models: { id: string; compat?: Record<string, unknown> }[]
+      }
+
+    await write()
+    const first = await read()
+    expect(first.models.map((m) => m.compat)).toEqual([noTemperature, noTemperature, undefined])
+
+    first.compat = { supportsTemperature: true }
+    first.modelOverrides = { 'house-model': { compat: { allowEmptySignature: true } } }
+    first.models[0]!.compat = { ...noTemperature, forceAdaptiveThinking: false }
+    first.models[2]!.compat = { forceAdaptiveThinking: true }
+    await writeFile(file, JSON.stringify({ providers: { kettu_relay: first } }))
+
+    await write()
+    const second = await read()
+    expect(second.compat).toEqual({ supportsTemperature: true })
+    expect(second.modelOverrides).toEqual(first.modelOverrides)
+    expect(second.models.map((m) => m.compat)).toEqual([
+      { forceAdaptiveThinking: false },
+      { forceAdaptiveThinking: true },
+      { forceAdaptiveThinking: true },
+    ])
+
+    const piUserCompat = await readPiUserCompat(ctx, 'relay')
+    const session = launch('pi', ids, 'anthropic', { piUserCompat })
+    expect(session.piProvider?.models.map((m) => m.compat)).toEqual([
+      { forceAdaptiveThinking: false, supportsTemperature: true },
+      { forceAdaptiveThinking: true, supportsTemperature: true },
+      { forceAdaptiveThinking: true, supportsTemperature: true },
+    ])
+
+    // Kettu's own fields leave with the protocol that needed them; the user's stay.
+    await write('chat')
+    expect((await read()).models.map((m) => m.compat)).toEqual([
+      { forceAdaptiveThinking: false },
+      undefined,
+      { forceAdaptiveThinking: true },
+    ])
+    await writeFile(file, '{ broken')
+    expect(await readPiUserCompat(ctx, 'relay')).toBeUndefined()
   })
 })

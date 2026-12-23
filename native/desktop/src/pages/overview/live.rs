@@ -1,4 +1,6 @@
+mod bot_routine_views;
 mod context;
+mod facts;
 
 use std::collections::HashSet;
 
@@ -12,9 +14,15 @@ use gpui_component::{
 };
 
 use self::context::step_state_visual;
+use self::facts::{
+    OverviewBotAttention, OverviewBotAttentionKind, OverviewRoutineAttention, OverviewRowSource,
+    bot_name_by_id, collect_bot_attention_items, collect_panorama_live_jobs,
+    collect_routine_attention_items, format_overview_source_label, resolve_session_source,
+    should_hide_session_in_overview,
+};
 use super::{LiveReviewItem, OverviewTab, PulseSpec, ReviewKey, fact_chip, pulse_card};
 use crate::{
-    Page, Workbench,
+    Page, Pane, Workbench,
     host::live::mark,
     inbox_live::{
         InboxAnswer, InboxAnswerAction, InboxItem, InboxKind, InboxPreviewKind, MessageViewMode,
@@ -61,12 +69,16 @@ pub(super) enum LiveFilter {
 pub(super) enum LiveQueueKey {
     Permission(ReviewKey),
     Task(String),
+    Bot(String),
+    Routine(String),
     Inbox(String),
 }
 
 enum LiveQueueEntry<'a> {
     Permission(LiveReviewItem),
     Task(&'a OverviewTaskCard),
+    Bot(&'a OverviewBotAttention),
+    Routine(&'a OverviewRoutineAttention),
     Inbox(&'a InboxItem),
 }
 
@@ -75,6 +87,8 @@ impl LiveQueueEntry<'_> {
         match self {
             Self::Permission(item) => LiveQueueKey::Permission(item.key.clone()),
             Self::Task(task) => LiveQueueKey::Task(task.id.clone()),
+            Self::Bot(att) => LiveQueueKey::Bot(att.key.clone()),
+            Self::Routine(rt) => LiveQueueKey::Routine(rt.key.clone()),
             Self::Inbox(item) => LiveQueueKey::Inbox(item.id.clone()),
         }
     }
@@ -86,6 +100,8 @@ impl LiveQueueEntry<'_> {
         match self {
             Self::Permission(_) => filter == LiveFilter::Approval,
             Self::Task(task) => task_filter_bucket(task) == filter,
+            Self::Bot(att) => att.filter_bucket() == filter,
+            Self::Routine(_) => filter == LiveFilter::Approval,
             Self::Inbox(item) => item_filter_bucket(item) == filter,
         }
     }
@@ -228,6 +244,7 @@ pub(super) struct LiveOverviewUi {
     visible: Vec<LiveQueueKey>,
     scroll: gpui::ScrollHandle,
     reply_inputs: Vec<(String, Entity<InputState>)>,
+    panorama_show_all_recent: bool,
 }
 
 impl LiveOverviewUi {
@@ -327,6 +344,16 @@ impl Workbench {
         let mut items = Vec::new();
         for (s_idx, s) in self.sessions.iter().enumerate() {
             if !is_live_session(s) || !s.waiting || !s.live.current() {
+                continue;
+            }
+            if s.live.session_key().is_some_and(|sid| {
+                should_hide_session_in_overview(
+                    sid,
+                    true,
+                    &self.live_bots.bots,
+                    &self.live_bots.requests,
+                )
+            }) {
                 continue;
             }
             let project = if s.project.trim().is_empty() {
@@ -503,6 +530,8 @@ impl Workbench {
         self.refresh_live_inbox(cx);
         if self.services_ready() {
             self.refresh_live_tasks(cx);
+            self.refresh_live_bots(cx);
+            self.request_live_routines_list(cx);
         }
     }
 
@@ -510,11 +539,20 @@ impl Workbench {
         let retry_inbox = self.live_inbox.error().is_some() || !self.live_inbox.loaded();
         let retry_tasks =
             self.live_tasks.list_error_code().is_some() || !self.live_tasks.is_loaded();
+        let retry_bots =
+            self.live_bots.error.is_some() || !self.live_bots.is_loaded_for(self.active);
+        let retry_routines = self.live_routines.load_error.is_some() || !self.live_routines.loaded;
         if retry_inbox {
             self.refresh_live_inbox(cx);
         }
         if retry_tasks && self.services_ready() {
             self.refresh_live_tasks(cx);
+        }
+        if retry_bots && self.services_ready() {
+            self.refresh_live_bots(cx);
+        }
+        if retry_routines && self.services_ready() {
+            self.request_live_routines_list(cx);
         }
     }
 
@@ -527,6 +565,8 @@ impl Workbench {
     ) -> AnyElement {
         self.ensure_live_inbox_loaded(cx);
         self.ensure_live_tasks_loaded(cx);
+        self.ensure_live_bots_list(cx);
+        self.ensure_live_routines_loaded(cx);
 
         if !self.live_inbox.cleared_draft_ids.is_empty() {
             let cleared = std::mem::take(&mut self.live_inbox.cleared_draft_ids);
@@ -559,7 +599,29 @@ impl Workbench {
         let running_tasks = self.collect_live_running_tasks();
         let attention_tasks = dedup_attention_tasks(&running_tasks, &open_inbox);
 
-        let pending_count = permissions.len() + attention_tasks.len() + open_inbox.len();
+        let covered_sessions: HashSet<&str> = permissions
+            .iter()
+            .filter_map(|p| self.sessions.get(p.session_idx)?.live.session_key())
+            .chain(open_inbox.iter().map(|i| i.session_id.as_str()))
+            .collect();
+        let bot_attention = collect_bot_attention_items(
+            &self.live_bots.bots,
+            &self.live_bots.requests,
+            &covered_sessions,
+            t,
+        );
+        let routine_attention = collect_routine_attention_items(
+            &self.live_routines.routines,
+            &self.live_bots.bots,
+            &covered_sessions,
+            t,
+        );
+
+        let pending_count = permissions.len()
+            + attention_tasks.len()
+            + bot_attention.len()
+            + routine_attention.len()
+            + open_inbox.len();
         let resolved_count = done_inbox.len() + resolved_perms.len();
         let loading_initial = (!self.live_inbox.loaded() && self.live_inbox.loading())
             || (!self.live_tasks.is_loaded() && self.live_tasks.is_list_loading());
@@ -575,6 +637,8 @@ impl Workbench {
             .cloned()
             .map(LiveQueueEntry::Permission)
             .chain(attention_tasks.iter().map(LiveQueueEntry::Task))
+            .chain(bot_attention.iter().map(LiveQueueEntry::Bot))
+            .chain(routine_attention.iter().map(LiveQueueEntry::Routine))
             .chain(open_inbox.iter().map(LiveQueueEntry::Inbox))
             .collect();
 
@@ -593,7 +657,10 @@ impl Workbench {
             .iter()
             .filter_map(|k| match k {
                 LiveQueueKey::Permission(rk) => Some(rk.clone()),
-                LiveQueueKey::Task(_) | LiveQueueKey::Inbox(_) => None,
+                LiveQueueKey::Task(_)
+                | LiveQueueKey::Bot(_)
+                | LiveQueueKey::Routine(_)
+                | LiveQueueKey::Inbox(_) => None,
             })
             .collect();
 
@@ -655,10 +722,16 @@ impl Workbench {
             show_queue_bulk: !topbar_layout.bulk_in_topbar,
         };
 
+        if active_tab == OverviewTab::Panorama {
+            self.sync_overview_plugin_cards(cx);
+        }
+
         let body = match active_tab {
             OverviewTab::Review => self.render_live_review_desk(
                 &permissions,
                 &attention_tasks,
+                &bot_attention,
+                &routine_attention,
                 &open_inbox,
                 now_ms,
                 viewport,
@@ -667,6 +740,7 @@ impl Workbench {
             OverviewTab::Panorama => self.render_live_panorama(
                 pending_count,
                 &running_tasks,
+                &routine_attention,
                 &open_inbox,
                 &done_inbox,
                 width,
@@ -810,7 +884,10 @@ impl Workbench {
             }
         }
 
-        let refreshing = self.live_inbox.loading() || self.live_tasks.is_list_loading();
+        let refreshing = self.live_inbox.loading()
+            || self.live_tasks.is_list_loading()
+            || self.live_bots.is_loading()
+            || self.live_routines.is_list_loading();
         right = right.child(
             row()
                 .id("ov-refresh-btn")
@@ -1007,10 +1084,13 @@ impl Workbench {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_live_review_desk(
         &self,
         permissions: &[LiveReviewItem],
         attention_tasks: &[OverviewTaskCard],
+        bot_attention: &[OverviewBotAttention],
+        routine_attention: &[OverviewRoutineAttention],
         open_inbox: &[InboxItem],
         now_ms: i64,
         viewport: DeskViewport,
@@ -1018,7 +1098,11 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let banner = self.render_live_status_banner(cx);
-        let total = permissions.len() + attention_tasks.len() + open_inbox.len();
+        let total = permissions.len()
+            + attention_tasks.len()
+            + bot_attention.len()
+            + routine_attention.len()
+            + open_inbox.len();
         let loading_initial = (!self.live_inbox.loaded() && self.live_inbox.loading())
             || (!self.live_tasks.is_loaded() && self.live_tasks.is_list_loading());
         let inbox_init_err = (!self.live_inbox.loaded())
@@ -1168,6 +1252,8 @@ impl Workbench {
             .cloned()
             .map(LiveQueueEntry::Permission)
             .chain(attention_tasks.iter().map(LiveQueueEntry::Task))
+            .chain(bot_attention.iter().map(LiveQueueEntry::Bot))
+            .chain(routine_attention.iter().map(LiveQueueEntry::Routine))
             .chain(open_inbox.iter().map(LiveQueueEntry::Inbox))
             .collect();
 
@@ -1195,6 +1281,10 @@ impl Workbench {
                 }
                 LiveQueueEntry::Task(task) => {
                     self.render_live_task_stage(task, drawer_open, inline_drawer, compact, cx)
+                }
+                LiveQueueEntry::Bot(att) => self.render_live_bot_attention_stage(att, compact, cx),
+                LiveQueueEntry::Routine(rt) => {
+                    self.render_live_routine_attention_stage(rt, compact, cx)
                 }
                 LiveQueueEntry::Inbox(item) => self.render_live_inbox_stage(
                     item,
@@ -1251,7 +1341,7 @@ impl Workbench {
                     Some(LiveQueueEntry::Inbox(item)) => {
                         desk = desk.child(self.render_live_inbox_context_drawer(item, false, cx));
                     }
-                    None => {}
+                    Some(LiveQueueEntry::Bot(_) | LiveQueueEntry::Routine(_)) | None => {}
                 }
             }
             desk.into_any_element()
@@ -1351,6 +1441,21 @@ impl Workbench {
                     let select_key = LiveQueueKey::Permission(key.clone());
                     let batchable = key.batch_eligible(true);
                     let checked = self.pages.overview.batch_selected.contains(&key);
+                    let perm_meta = self
+                        .sessions
+                        .get(item.session_idx)
+                        .and_then(|s| s.live.session_key())
+                        .and_then(|sid| {
+                            resolve_session_source(
+                                sid,
+                                &self.live_bots.bots,
+                                &self.live_bots.requests,
+                                &self.live_routines.routines,
+                            )
+                        })
+                        .map(|src| format_overview_source_label(&src, &item.session_title, t))
+                        .map(|src_lbl| format!("{src_lbl} · {}", item.project))
+                        .unwrap_or_else(|| item.project.clone());
                     list = list.child(
                         col()
                             .id(("ov-live-q-item", i))
@@ -1425,7 +1530,7 @@ impl Workbench {
                                                     .truncate()
                                                     .text_size(px(11.5))
                                                     .text_color(t.c("text-tertiary"))
-                                                    .child(item.project.clone()),
+                                                    .child(perm_meta),
                                             ),
                                     )
                                     .child(pill_badge(
@@ -1555,12 +1660,203 @@ impl Workbench {
                             ),
                     );
                 }
+                LiveQueueEntry::Bot(att) => {
+                    let bot_key = att.key.clone();
+                    let agent_ic = mark(&att.agent_id);
+                    let (badge_lbl, badge_bg, badge_fg, sub) = match &att.kind {
+                        OverviewBotAttentionKind::WorkApproval {
+                            status,
+                            project_name,
+                            workspace,
+                            ..
+                        } => {
+                            let is_timeout = status == "approval_timeout";
+                            let place = if *workspace {
+                                t.tr("Bot workspace", "Bot 工作区").to_owned()
+                            } else if !project_name.trim().is_empty() {
+                                project_name.clone()
+                            } else {
+                                t.tr("No project", "无项目").to_owned()
+                            };
+                            if is_timeout {
+                                (
+                                    t.tr("Timed out", "超时"),
+                                    t.c("danger-tint"),
+                                    t.c("danger"),
+                                    place,
+                                )
+                            } else {
+                                (
+                                    t.tr("Approval", "审批"),
+                                    t.c("warning-tint"),
+                                    t.c("warning"),
+                                    place,
+                                )
+                            }
+                        }
+                        OverviewBotAttentionKind::AuthReview { first_label, .. } => (
+                            t.tr("Auth", "授权"),
+                            t.c("warning-tint"),
+                            t.c("warning"),
+                            first_label.clone(),
+                        ),
+                    };
+                    list = list.child(
+                        col()
+                            .id(("ov-live-q-item", i))
+                            .flex_shrink_0()
+                            .p(px(11.0))
+                            .gap(px(6.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if selected {
+                                t.c("border-strong")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if selected {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pages.overview.batch_selected.clear();
+                                this.pages.overview.live.selected =
+                                    Some(LiveQueueKey::Bot(bot_key.clone()));
+                                cx.notify();
+                            }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(6.0))
+                                            .child(icon(
+                                                agent_ic,
+                                                14.0,
+                                                agent_mark_color(agent_ic, t),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .child(format!("Bot · {}", att.bot_name)),
+                                            ),
+                                    )
+                                    .child(pill_badge(badge_lbl, badge_bg, badge_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(att.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .truncate()
+                                    .child(sub),
+                            ),
+                    );
+                }
+                LiveQueueEntry::Routine(rt) => {
+                    let rt_key = rt.key.clone();
+                    let src_lbl = format_overview_source_label(
+                        &OverviewRowSource::Routine {
+                            routine_id: rt.routine_id.clone(),
+                            routine_name: rt.routine_name.clone(),
+                            bot_id: rt.bot_id.clone(),
+                            bot_name: rt.bot_name.clone(),
+                        },
+                        &rt.routine_name,
+                        t,
+                    );
+                    list = list.child(
+                        col()
+                            .id(("ov-live-q-item", i))
+                            .flex_shrink_0()
+                            .p(px(11.0))
+                            .gap(px(6.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if selected {
+                                t.c("border-strong")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if selected {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pages.overview.batch_selected.clear();
+                                this.pages.overview.live.selected =
+                                    Some(LiveQueueKey::Routine(rt_key.clone()));
+                                cx.notify();
+                            }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(6.0))
+                                            .child(icon("Clock01Icon", 14.0, t.c("warning")))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .child(src_lbl),
+                                            ),
+                                    )
+                                    .child(pill_badge(
+                                        t.tr("Waiting", "待审批"),
+                                        t.c("warning-tint"),
+                                        t.c("warning"),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(rt.routine_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .truncate()
+                                    .child(rt.project_name.clone()),
+                            ),
+                    );
+                }
                 LiveQueueEntry::Inbox(item) => {
                     let item_id = item.id.clone();
                     let unread = item.unread;
                     let deferred = item.is_deferred(now_ms);
                     let agent_ic = inbox_agent_mark(item);
                     let project = self.inbox_project_label(item);
+                    let project_or_bot = item
+                        .bot_id
+                        .as_deref()
+                        .and_then(|bid| bot_name_by_id(&self.live_bots.bots, bid))
+                        .map(|name| format!("Bot · {name} · {project}"))
+                        .unwrap_or(project);
                     let (badge_lbl, badge_bg, badge_fg) = inbox_kind_badge(item.kind, t);
                     let subtitle = if item.task_title.trim().is_empty() {
                         format_inbox_timestamp(item.created_at, t.zh)
@@ -1618,7 +1914,7 @@ impl Workbench {
                                                     .truncate()
                                                     .text_size(px(11.5))
                                                     .text_color(t.c("text-tertiary"))
-                                                    .child(project),
+                                                    .child(project_or_bot),
                                             ),
                                     )
                                     .child(
@@ -1946,7 +2242,7 @@ impl Workbench {
         let steps = self.live_tasks.task_steps_summary(&task.id);
         if !steps.is_empty() {
             let mut steps_card = surface_card(t).p(px(12.0)).gap(px(6.0));
-            for (name, state, rounds) in steps.into_iter().take(6) {
+            for (name, state, rounds) in steps {
                 let (lbl, bg, fg) = step_state_visual(state, t);
                 steps_card = steps_card.child(
                     row()
@@ -2064,7 +2360,17 @@ impl Workbench {
 
         let read_id = item.id.clone();
         let next_unread = !item.unread;
-        let sess_id_open = item.session_id.clone();
+        let item_open_top = item.clone();
+        let item_bot_badge = item.bot_id.as_deref().map(|bid| {
+            bot_name_by_id(&self.live_bots.bots, bid)
+                .map(|name| format!("Bot · {name}"))
+                .unwrap_or_else(|| t.tr("Bot", "机器人").to_owned())
+        });
+        let linked_split_idx = self
+            .sessions
+            .iter()
+            .position(|s| !s.archived && s.live.session_key() == Some(item.session_id.as_str()))
+            .filter(|&idx| idx != self.active && !self.split.contains(idx));
 
         let mut header_actions = row().flex_wrap().gap(px(8.0));
         if let Some(task_id) = item.task_id.clone() {
@@ -2118,17 +2424,36 @@ impl Workbench {
                     }
                 })),
             )
+            .when_some(linked_split_idx, |r, s_idx| {
+                r.child(
+                    action_btn(
+                        "ov-inbox-open-split",
+                        Some("Layout2ColumnIcon"),
+                        t.tr("Split", "分屏"),
+                        false,
+                        t,
+                    )
+                    .flex_none()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_session_in_split(s_idx, false, window, cx);
+                    })),
+                )
+            })
             .child(
                 action_btn(
                     "ov-inbox-open-session",
                     Some("ArrowUpRight01Icon"),
-                    t.tr("Open session", "打开会话"),
+                    if item.bot_id.is_some() {
+                        t.tr("Open Bot", "打开 Bot")
+                    } else {
+                        t.tr("Open session", "打开会话")
+                    },
                     false,
                     t,
                 )
                 .flex_none()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_inbox_session(&sess_id_open, window, cx);
+                    this.open_overview_inbox_item(&item_open_top, window, cx);
                 })),
             );
 
@@ -2158,12 +2483,8 @@ impl Workbench {
             .flex_wrap()
             .gap(px(8.0))
             .child(pill_badge(badge_lbl, badge_bg, badge_fg))
-            .when(item.bot_id.is_some(), |el| {
-                el.child(pill_badge(
-                    t.tr("Bot", "机器人"),
-                    t.c("bg-subtle"),
-                    t.c("text-secondary"),
-                ))
+            .when_some(item_bot_badge, |el, bot_lbl| {
+                el.child(pill_badge(bot_lbl, t.c("bg-subtle"), t.c("text-secondary")))
             })
             .when(item.is_deferred(now_ms), |el| {
                 el.child(pill_badge(
@@ -2396,12 +2717,43 @@ impl Workbench {
                 }
 
                 if let Some(preview_kind) = opt.preview_kind {
+                    let preview_item = item.clone();
+                    let preview_sess = item.session_id.clone();
+                    let matched_art_id = (preview_kind == InboxPreviewKind::Artifact)
+                        .then(|| {
+                            item.artifacts
+                                .get(idx)
+                                .or_else(|| item.artifacts.first())
+                                .map(|a| a.id.clone())
+                        })
+                        .flatten();
                     opt_card = opt_card.child(
-                        div()
-                            .pl(px(28.0))
+                        row().pl(px(28.0)).child(
+                            action_btn(
+                                ("ov-inbox-opt-preview", idx),
+                                Some("ArrowUpRight01Icon"),
+                                preview_kind_hint(preview_kind, t),
+                                false,
+                                t,
+                            )
+                            .h(px(24.0))
                             .text_size(px(11.0))
-                            .text_color(t.c("text-tertiary"))
-                            .child(preview_kind_hint(preview_kind, t)),
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(art_id) = matched_art_id.clone() {
+                                        this.open_overview_live_artifact(
+                                            art_id,
+                                            preview_sess.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.open_overview_inbox_item(&preview_item, window, cx);
+                                    }
+                                },
+                            )),
+                        ),
                     );
                 }
 
@@ -2472,7 +2824,7 @@ impl Workbench {
 
         if mode == MessageViewMode::Question && !item.suggestions.is_empty() {
             let mut sugg_row = row().flex_wrap().gap(px(6.0));
-            for (idx, suggestion) in item.suggestions.iter().take(6).enumerate() {
+            for (idx, suggestion) in item.suggestions.iter().enumerate() {
                 let text = suggestion.clone();
                 let target_id = item.id.clone();
                 let active = reply_text.trim() == suggestion;
@@ -2640,10 +2992,12 @@ impl Workbench {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_live_panorama(
         &self,
         pending_count: usize,
         running_tasks: &[OverviewTaskCard],
+        routine_attention: &[OverviewRoutineAttention],
         open_inbox: &[InboxItem],
         done_inbox: &[InboxItem],
         width: f32,
@@ -2653,12 +3007,60 @@ impl Workbench {
         let narrow = width < 720.0;
         let banner = self.render_live_status_banner(cx);
         let live_indices = self.live_session_indices();
+        let waiting_sessions: HashSet<&str> = live_indices
+            .iter()
+            .copied()
+            .filter(|&i| self.sessions[i].waiting)
+            .filter_map(|i| self.sessions[i].live.session_key())
+            .chain(
+                routine_attention
+                    .iter()
+                    .filter_map(|r| r.session_id.as_deref()),
+            )
+            .collect();
+        let (running_bot_jobs, running_routines, claimed_sessions) = collect_panorama_live_jobs(
+            &self.live_bots.bots,
+            &self.live_bots.requests,
+            &self.live_routines.routines,
+            &waiting_sessions,
+            t,
+        );
         let running_indices: Vec<usize> = live_indices
             .iter()
             .copied()
-            .filter(|&i| self.sessions[i].running)
+            .filter(|&i| {
+                if !self.sessions[i].running {
+                    return false;
+                }
+                if let Some(sid) = self.sessions[i].live.session_key()
+                    && (claimed_sessions.contains(sid)
+                        || should_hide_session_in_overview(
+                            sid,
+                            false,
+                            &self.live_bots.bots,
+                            &self.live_bots.requests,
+                        ))
+                {
+                    return false;
+                }
+                true
+            })
             .collect();
-        let running_total = running_indices.len() + running_tasks.len();
+        let active_swarms: Vec<usize> = live_indices
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.sessions[i]
+                    .host_info
+                    .swarm
+                    .as_ref()
+                    .is_some_and(|sw| sw.is_active())
+            })
+            .collect();
+        let running_total = running_tasks.len()
+            + running_bot_jobs.len()
+            + running_routines.len()
+            + running_indices.len();
         let unread_count = self.live_inbox.unread_open_count();
         let tasks_loading_init = !self.live_tasks.is_loaded() && self.live_tasks.is_list_loading();
         let tasks_init_err = (!self.live_tasks.is_loaded())
@@ -2793,7 +3195,16 @@ impl Workbench {
                             "任务加载失败 · 请在上方重试",
                         )
                     } else if running_total == 0 {
-                        t.tr("All agents and tasks are idle", "智能体与任务当前均空闲")
+                        t.tr(
+                            "All agents, Bots, and tasks are idle",
+                            "智能体、Bot 与任务当前均空闲",
+                        )
+                    } else if !running_bot_jobs.is_empty() && !running_routines.is_empty() {
+                        t.tr("Bots and routines running", "Bot 与定时任务正在并行")
+                    } else if !running_bot_jobs.is_empty() {
+                        t.tr("Bot work jobs in progress", "Bot 工作任务正在执行")
+                    } else if !running_routines.is_empty() {
+                        t.tr("Scheduled routines in progress", "定时任务正在运行")
                     } else if !running_tasks.is_empty() && !running_indices.is_empty() {
                         t.tr(
                             "Sessions and workflow tasks active",
@@ -3035,14 +3446,253 @@ impl Workbench {
                 );
                 row_pos += 1;
             }
+            for (idx, job) in running_bot_jobs.iter().enumerate() {
+                let target = job.open_target();
+                let agent_ic = mark(&job.agent_id);
+                let (badge_lbl, badge_bg, badge_fg) = match job.status.as_str() {
+                    "queued" | "received" => (
+                        t.tr("Queued", "排队中"),
+                        t.c("bg-subtle"),
+                        t.c("text-secondary"),
+                    ),
+                    "waiting_host" => (
+                        t.tr("Waiting for computer", "等待电脑上线"),
+                        t.c("warning-tint"),
+                        t.c("warning"),
+                    ),
+                    _ => (t.tr("Running", "运行中"), t.c("info-tint"), t.c("info")),
+                };
+                let sub = format!("Bot · {} · {}", job.bot_name, job.project_name);
+                list_card = list_card.child(
+                    row()
+                        .id(("ov-pano-bot-job", idx))
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(11.0))
+                        .gap(px(12.0))
+                        .cursor_pointer()
+                        .when(row_pos > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .hover(|st| st.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_overview_target(target.clone(), window, cx);
+                        }))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .child(icon(agent_ic, 16.0, agent_mark_color(agent_ic, t)))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(job.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(sub),
+                                        ),
+                                ),
+                        )
+                        .child(pill_badge(badge_lbl, badge_bg, badge_fg)),
+                );
+                row_pos += 1;
+            }
+            for (idx, rt) in running_routines.iter().enumerate() {
+                let target = rt.open_target();
+                let src_lbl = format_overview_source_label(
+                    &OverviewRowSource::Routine {
+                        routine_id: rt.routine_id.clone(),
+                        routine_name: rt.routine_name.clone(),
+                        bot_id: rt.bot_id.clone(),
+                        bot_name: rt.bot_name.clone(),
+                    },
+                    &rt.routine_name,
+                    t,
+                );
+                let agent_lbl = agent_display_name(mark(&rt.agent_id));
+                let sub = format!("{src_lbl} · {} · {agent_lbl}", rt.project_name);
+                let badge_lbl = if rt.status == "starting" {
+                    t.tr("Starting", "启动中")
+                } else {
+                    t.tr("Running", "运行中")
+                };
+                list_card = list_card.child(
+                    row()
+                        .id(("ov-pano-routine", idx))
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(11.0))
+                        .gap(px(12.0))
+                        .cursor_pointer()
+                        .when(row_pos > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .hover(|st| st.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_overview_target(target.clone(), window, cx);
+                        }))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .child(icon("Clock01Icon", 16.0, t.c("info")))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(rt.routine_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(sub),
+                                        ),
+                                ),
+                        )
+                        .child(pill_badge(badge_lbl, t.c("info-tint"), t.c("info"))),
+                );
+                row_pos += 1;
+            }
             for &s_idx in &running_indices {
                 let s = &self.sessions[s_idx];
                 list_card =
-                    list_card.child(self.render_pano_session_row(s_idx, s, row_pos > 0, cx));
+                    list_card.child(self.render_live_pano_session_row(s_idx, s, row_pos > 0, cx));
                 row_pos += 1;
             }
             running_section = running_section.child(list_card);
         }
+
+        let swarm_section = (!active_swarms.is_empty()).then(|| {
+            let mut swarm_card = col()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-surface"))
+                .overflow_hidden();
+            for (pos, &s_idx) in active_swarms.iter().enumerate() {
+                let s = &self.sessions[s_idx];
+                let Some(sw) = s.host_info.swarm.as_ref() else {
+                    continue;
+                };
+                let sw_title = if sw.title.trim().is_empty() {
+                    s.title.clone()
+                } else {
+                    sw.title.clone()
+                };
+                let live_members = sw.live_member_count().max(sw.total_members);
+                let working = sw.active_count();
+                let proj = if s.project.trim().is_empty() {
+                    t.tr("No project", "无项目").to_owned()
+                } else if let Some(live) = &self.live {
+                    live.project_name(&s.project).to_owned()
+                } else {
+                    s.project.clone()
+                };
+                let sub = if t.zh {
+                    format!("{proj} · {live_members} 名成员 · {} 条动态", sw.total_posts)
+                } else {
+                    format!("{proj} · {live_members} members · {} posts", sw.total_posts)
+                };
+                let badge_lbl = if working > 0 {
+                    if t.zh {
+                        format!("{working} 运行中")
+                    } else {
+                        format!("{working} running")
+                    }
+                } else {
+                    t.tr("Active", "活跃").to_owned()
+                };
+                swarm_card = swarm_card.child(
+                    row()
+                        .id(("ov-pano-swarm", pos))
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(11.0))
+                        .gap(px(12.0))
+                        .cursor_pointer()
+                        .when(pos > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .hover(|st| st.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_session(s_idx, window, cx);
+                            this.show_pane(Some(Pane::Swarm), cx);
+                        }))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .child(icon("UserMultiple02Icon", 16.0, t.c("success")))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(sw_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(sub),
+                                        ),
+                                ),
+                        )
+                        .child(pill_badge(badge_lbl, t.c("success-tint"), t.c("success"))),
+                );
+            }
+            col()
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .items_baseline()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("fill-ink"))
+                                .child(t.tr("Active swarms", "协作群")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(t.c("text-tertiary"))
+                                .child(active_swarms.len().to_string()),
+                        ),
+                )
+                .child(swarm_card)
+        });
 
         let mut recent_inbox: Vec<&InboxItem> =
             open_inbox.iter().chain(done_inbox.iter()).collect();
@@ -3051,38 +3701,93 @@ impl Workbench {
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        recent_inbox.truncate(6);
 
         let idle_sessions: Vec<usize> = live_indices
             .iter()
             .copied()
-            .filter(|&i| !self.sessions[i].running && !self.sessions[i].waiting)
-            .take(8)
+            .filter(|&i| {
+                if self.sessions[i].running || self.sessions[i].waiting {
+                    return false;
+                }
+                if let Some(sid) = self.sessions[i].live.session_key()
+                    && should_hide_session_in_overview(
+                        sid,
+                        false,
+                        &self.live_bots.bots,
+                        &self.live_bots.requests,
+                    )
+                {
+                    return false;
+                }
+                true
+            })
             .collect();
+
+        let show_all_recent = self.pages.overview.live.panorama_show_all_recent;
+        let total_recent = recent_inbox.len() + idle_sessions.len();
+        const INITIAL_RECENT_VISIBLE: usize = 12;
+        let visible_inbox_len = if show_all_recent {
+            recent_inbox.len()
+        } else {
+            recent_inbox.len().min(INITIAL_RECENT_VISIBLE)
+        };
+        let remaining_slots = if show_all_recent {
+            idle_sessions.len()
+        } else {
+            INITIAL_RECENT_VISIBLE.saturating_sub(visible_inbox_len)
+        };
+        let visible_idle_len = idle_sessions.len().min(remaining_slots);
+        let hidden_recent = total_recent.saturating_sub(visible_inbox_len + visible_idle_len);
 
         let mut recent_section = col().gap(px(10.0)).child(
             row()
                 .flex_wrap()
+                .justify_between()
                 .items_baseline()
                 .gap(px(8.0))
                 .child(
-                    div()
-                        .text_size(px(13.5))
-                        .line_height(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("fill-ink"))
-                        .child(t.tr("Recent inbox & sessions", "近期收件与会话")),
+                    row()
+                        .flex_wrap()
+                        .items_baseline()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("fill-ink"))
+                                .child(t.tr("Recent inbox & sessions", "近期收件与会话")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(t.c("text-tertiary"))
+                                .child(t.tr(
+                                    "Live host updates from active sessions",
+                                    "来自本机活跃会话的真实动态",
+                                )),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr(
-                            "Live host updates from active sessions",
-                            "来自本机活跃会话的真实动态",
-                        )),
-                ),
+                .when(total_recent > INITIAL_RECENT_VISIBLE, |r| {
+                    let toggle_lbl = if show_all_recent {
+                        t.tr("Show fewer", "收起部分").to_owned()
+                    } else if t.zh {
+                        format!("展开全部 ({total_recent})")
+                    } else {
+                        format!("Show all ({total_recent})")
+                    };
+                    r.child(
+                        action_btn("ov-pano-toggle-recent", None, toggle_lbl, false, t)
+                            .h(px(24.0))
+                            .text_size(px(11.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pages.overview.live.panorama_show_all_recent =
+                                    !this.pages.overview.live.panorama_show_all_recent;
+                                cx.notify();
+                            })),
+                    )
+                }),
         );
 
         if recent_inbox.is_empty() && idle_sessions.is_empty() {
@@ -3111,14 +3816,22 @@ impl Workbench {
                 .bg(t.c("bg-surface"))
                 .overflow_hidden();
             let mut row_count = 0usize;
-            for (idx, item) in recent_inbox.iter().enumerate() {
+            for (idx, item) in recent_inbox.iter().take(visible_inbox_len).enumerate() {
                 let agent_ic = inbox_agent_mark(item);
                 let project = self.inbox_project_label(item);
                 let time_lbl = format_inbox_timestamp(item.updated_at, t.zh);
+                let sub = match item
+                    .bot_id
+                    .as_deref()
+                    .and_then(|bid| bot_name_by_id(&self.live_bots.bots, bid))
+                {
+                    Some(bname) => format!("Bot · {bname} · {project} · {time_lbl}"),
+                    None => format!("{project} · {time_lbl}"),
+                };
                 let (lbl, bg, fg) = inbox_kind_badge(item.kind, t);
                 let is_open = item.status == crate::inbox_live::InboxStatus::Open;
                 let item_id = item.id.clone();
-                let sess_id = item.session_id.clone();
+                let item_open = (*item).clone();
 
                 list_card = list_card.child(
                     row()
@@ -3140,7 +3853,7 @@ impl Workbench {
                                     Some(LiveQueueKey::Inbox(item_id.clone()));
                                 cx.notify();
                             } else {
-                                this.open_inbox_session(&sess_id, window, cx);
+                                this.open_overview_inbox_item(&item_open, window, cx);
                             }
                         }))
                         .child(
@@ -3164,7 +3877,7 @@ impl Workbench {
                                                 .truncate()
                                                 .text_size(px(11.5))
                                                 .text_color(t.c("text-tertiary"))
-                                                .child(format!("{project} · {time_lbl}")),
+                                                .child(sub),
                                         ),
                                 ),
                         )
@@ -3172,14 +3885,47 @@ impl Workbench {
                 );
                 row_count += 1;
             }
-            for s_idx in idle_sessions {
+            for &s_idx in idle_sessions.iter().take(visible_idle_len) {
                 let s = &self.sessions[s_idx];
                 list_card =
-                    list_card.child(self.render_pano_session_row(s_idx, s, row_count > 0, cx));
+                    list_card.child(self.render_live_pano_session_row(s_idx, s, row_count > 0, cx));
                 row_count += 1;
+            }
+            if hidden_recent > 0 {
+                let more_lbl = if t.zh {
+                    format!("展开其余 {hidden_recent} 条记录")
+                } else {
+                    format!("Show {hidden_recent} more")
+                };
+                list_card = list_card.child(
+                    row()
+                        .id("ov-pano-show-more-recent")
+                        .justify_center()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(t.c("bg-hover")))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-secondary"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pages.overview.live.panorama_show_all_recent = true;
+                            cx.notify();
+                        }))
+                        .child(more_lbl),
+                );
             }
             recent_section = recent_section.child(list_card);
         }
+
+        let bots_section = self.render_panorama_bots_section(cx);
+        let plugin_cards = self.render_plugin_card_slot(
+            super::plugin_cards::CardSlotKind::Overview,
+            (width - if narrow { 32.0 } else { 64.0 }).min(1040.0),
+            cx,
+        );
 
         col()
             .flex_1()
@@ -3204,7 +3950,10 @@ impl Workbench {
                             .gap(px(24.0))
                             .child(pulse_row)
                             .child(running_section)
-                            .child(recent_section),
+                            .when_some(bots_section, |el, sec| el.child(sec))
+                            .when_some(swarm_section, |el, sec| el.child(sec))
+                            .child(recent_section)
+                            .when_some(plugin_cards, |el, cards| el.child(cards)),
                     ),
             )
             .into_any_element()
@@ -3285,7 +4034,7 @@ impl Workbench {
                 let done_arts = item.done.as_ref().map_or(0, |d| d.artifacts.len());
 
                 let reopen_id = item.id.clone();
-                let sess_id = item.session_id.clone();
+                let item_open = item.clone();
                 let item_busy = self.live_inbox.busy_item(&item.id);
 
                 card = card.child(
@@ -3362,14 +4111,18 @@ impl Workbench {
                                     action_btn(
                                         ("ov-res-inbox-open", i),
                                         None,
-                                        t.tr("View session", "查看会话"),
+                                        if item.bot_id.is_some() {
+                                            t.tr("Open Bot", "打开 Bot")
+                                        } else {
+                                            t.tr("View session", "查看会话")
+                                        },
                                         false,
                                         t,
                                     )
                                     .flex_none()
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
-                                            this.open_inbox_session(&sess_id, window, cx);
+                                            this.open_overview_inbox_item(&item_open, window, cx);
                                         },
                                     )),
                                 ),
@@ -3537,8 +4290,13 @@ impl Workbench {
                         ..
                     } = key
                 {
-                    self.open_session(session_idx, window, cx);
-                    self.sessions[session_idx].reveal(msg_idx);
+                    self.open_overview_session_row(session_idx, window, cx);
+                    if self.page == Page::Chat
+                        && self.active == session_idx
+                        && let Some(session) = self.sessions.get_mut(session_idx)
+                    {
+                        session.reveal(msg_idx);
+                    }
                 } else if matches("I") && !batch {
                     if !event.is_held {
                         self.pages.overview.drawer_open = !self.pages.overview.drawer_open;
@@ -3573,6 +4331,78 @@ impl Workbench {
                 } else if matches("I") {
                     if !event.is_held {
                         self.pages.overview.drawer_open = !self.pages.overview.drawer_open;
+                    }
+                } else if matches("J") || matches("Down") {
+                    self.move_live_overview_selection(1);
+                } else if matches("K") || matches("Up") {
+                    self.move_live_overview_selection(-1);
+                } else {
+                    return false;
+                }
+                cx.notify();
+                true
+            }
+            LiveQueueKey::Bot(bot_key) => {
+                if !self.focus.is_focused(window) {
+                    return false;
+                }
+                let submit = matches("Mod+Enter") || matches("Enter");
+                let cancel = matches("Esc");
+                if (submit || cancel) && event.is_held {
+                    return true;
+                }
+                if cancel {
+                    if self.pages.overview.drawer_open {
+                        self.pages.overview.drawer_open = false;
+                    } else {
+                        return false;
+                    }
+                } else if submit || matches("E") {
+                    let covered = HashSet::new();
+                    let items = collect_bot_attention_items(
+                        &self.live_bots.bots,
+                        &self.live_bots.requests,
+                        &covered,
+                        self.theme,
+                    );
+                    if let Some(att) = items.into_iter().find(|i| i.key == bot_key) {
+                        self.open_overview_target(att.open_target(), window, cx);
+                    }
+                } else if matches("J") || matches("Down") {
+                    self.move_live_overview_selection(1);
+                } else if matches("K") || matches("Up") {
+                    self.move_live_overview_selection(-1);
+                } else {
+                    return false;
+                }
+                cx.notify();
+                true
+            }
+            LiveQueueKey::Routine(rt_key) => {
+                if !self.focus.is_focused(window) {
+                    return false;
+                }
+                let submit = matches("Mod+Enter") || matches("Enter");
+                let cancel = matches("Esc");
+                if (submit || cancel) && event.is_held {
+                    return true;
+                }
+                if cancel {
+                    if self.pages.overview.drawer_open {
+                        self.pages.overview.drawer_open = false;
+                    } else {
+                        return false;
+                    }
+                } else if submit || matches("E") {
+                    let covered = HashSet::new();
+                    let items = collect_routine_attention_items(
+                        &self.live_routines.routines,
+                        &self.live_bots.bots,
+                        &covered,
+                        self.theme,
+                    );
+                    if let Some(rt) = items.into_iter().find(|i| i.key == rt_key) {
+                        self.open_overview_target(rt.open_target(), window, cx);
                     }
                 } else if matches("J") || matches("Down") {
                     self.move_live_overview_selection(1);
@@ -3627,10 +4457,9 @@ impl Workbench {
                 } else if matches("L") {
                     self.later_live_inbox(item_id, cx);
                 } else if matches("E")
-                    && let Some(sess_id) =
-                        self.live_inbox.item(&item_id).map(|i| i.session_id.clone())
+                    && let Some(item) = self.live_inbox.item(&item_id).cloned()
                 {
-                    self.open_inbox_session(&sess_id, window, cx);
+                    self.open_overview_inbox_item(&item, window, cx);
                 } else if (matches("R") || matches("/"))
                     && let Some(inp) = input
                 {

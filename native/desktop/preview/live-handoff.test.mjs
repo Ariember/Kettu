@@ -804,6 +804,510 @@ export async function verifyLiveHandoff(HandoffService, PortRequestError, Previe
     name: 'PreviewError',
     code: 'request_failed',
   })
+
+  // 11. Lightweight `branches` action supports direct switching and read-only blocked states.
+  const branchOnlyCalls = []
+  let archivedBranchesList = [
+    makeSummary('sess-pi', { agentId: 'pi', status: 'ready' }),
+    makeSummary('sess-codex', { agentId: 'codex', status: 'ready' }),
+    makeSummary('sess-archived', {
+      agentId: 'pi',
+      status: 'closed',
+      archivedAt: 1_700_000_020_000,
+    }),
+  ]
+  const branchCtx = {
+    ...ctx,
+    port: {
+      async request(method, params) {
+        branchOnlyCalls.push([method, params])
+        switch (method) {
+          case 'sessions.list':
+            return archivedBranchesList
+          case 'agents.list':
+            return hostAgents
+          case 'sessions.branches':
+            return await branchesHandler(params)
+          case 'sessions.switchBranch':
+            return await switchBranchHandler(params)
+          default:
+            throw new Error(`unexpected host RPC in branch-only test: ${method}`)
+        }
+      },
+    },
+  }
+  const branchSvc = new HandoffService(branchCtx)
+  // Lightweight fetch does NOT call sessions.delegateAgents or sessions.runningWork.
+  const lightBranches = await branchSvc.handle(0, 40, { action: 'branches' })
+  assert.equal(lightBranches.action, 'branches')
+  assert.equal(lightBranches.branches.supported, true)
+  assert.equal(lightBranches.branches.branchCount, 2)
+  assert.equal(lightBranches.branches.reason, null)
+  assert.ok(
+    !branchOnlyCalls.some(
+      ([method]) => method === 'sessions.delegateAgents' || method === 'sessions.runningWork',
+    ),
+  )
+  // Direct switchBranch works immediately from the lightweight snapshot without prior inspect.
+  const directSwitched = await branchSvc.handle(0, 41, {
+    action: 'switchBranch',
+    version: lightBranches.version,
+    branchId: 'leaf-2',
+    confirmed: true,
+  })
+  assert.equal(directSwitched.action, 'switchBranch')
+  assert.equal(directSwitched.branchId, 'leaf-2')
+  // Archived session still surfaces branch tree read-only with reason 'archived' and blocks switching.
+  const archivedBranches = await branchSvc.handle(2, 42, { action: 'branches' })
+  assert.equal(archivedBranches.branches.supported, true)
+  assert.equal(archivedBranches.branches.reason, 'archived')
+  assert.equal(archivedBranches.branches.branchCount, 2)
+  await assert.rejects(
+    () =>
+      branchSvc.handle(2, 43, {
+        action: 'switchBranch',
+        version: archivedBranches.version,
+        branchId: 'leaf-2',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'session_closed' },
+  )
+  // Non-Pi session reports unsupported without calling sessions.branches.
+  const beforeCodexBranch = branchOnlyCalls.length
+  const codexBranch = await branchSvc.handle(1, 44, { action: 'branches' })
+  assert.equal(codexBranch.branches.supported, false)
+  assert.equal(codexBranch.branches.reason, 'unsupported')
+  assert.ok(!branchOnlyCalls.slice(beforeCodexBranch).some(([m]) => m === 'sessions.branches'))
+  await branchSvc.close()
+
+  // 12. Cross-host delegation: paired host filtering, remote target loading, opt-in context,
+  //     explicit permission/worktree params, sessions.dispatchRemote execution, and replay guard.
+  const remoteListeners = new Set()
+  const remotePortCalls = []
+  const dispatchCalls = []
+  const crossEmitted = []
+  let remoteHosts = [
+    {
+      id: 'host-mac',
+      name: 'Mac Studio',
+      platform: 'macOS 15.3',
+      version: '0.2.0',
+      account: 'acct-1',
+      connection: { state: 'online', address: { host: '10.0.0.2', port: 4444 } },
+    },
+    {
+      id: 'host-linux-offline',
+      name: 'Build Box',
+      platform: 'linux',
+      version: '0.2.0',
+      account: 'acct-1',
+      connection: { state: 'offline' },
+    },
+    {
+      id: 'host-other-account',
+      name: 'Foreign Host',
+      platform: 'win32',
+      version: '0.2.0',
+      account: 'acct-other',
+      connection: { state: 'online', address: { host: '10.0.0.9', port: 4444 } },
+    },
+    {
+      id: 'host-removed',
+      name: 'Old Mac',
+      platform: 'darwin',
+      version: '0.2.0',
+      account: 'acct-1',
+      removed: true,
+      connection: { state: 'stopped', reason: 'removed' },
+    },
+  ]
+  const fakeRemoteHub = {
+    knownHosts: () => remoteHosts,
+    port(hostId) {
+      return {
+        async request(method, params) {
+          remotePortCalls.push([hostId, method, params])
+          if (hostId !== 'host-mac') throw new PreviewError('agent_unavailable')
+          if (method === 'projects.list') {
+            return [
+              { path: '/Users/dev/kettu', name: 'kettu', missing: false, archivedAt: null },
+              { path: '/Users/dev/gone', name: 'gone', missing: true, archivedAt: null },
+              {
+                path: '/Users/dev/old',
+                name: 'old',
+                missing: false,
+                archivedAt: 1_700_000_000_000,
+              },
+            ]
+          }
+          if (method === 'agents.list') {
+            return [
+              makeAgent('pi', { name: 'Pi Remote', harnessName: 'Pi', state: 'ready' }),
+              makeAgent('codex', {
+                name: 'Codex Remote',
+                harnessName: 'Codex',
+                state: 'available',
+                signIn: 'required',
+              }),
+              makeAgent('opencode', {
+                name: 'OpenCode',
+                harnessName: 'OpenCode',
+                state: 'installing',
+              }),
+              makeAgent('fake-agent', { name: 'Fake', harnessName: 'Fake' }),
+            ]
+          }
+          throw new Error(`unexpected remote RPC ${method}`)
+        },
+      }
+    },
+    on(listener) {
+      remoteListeners.add(listener)
+      return () => remoteListeners.delete(listener)
+    },
+  }
+  const crossCtx = {
+    ...ctx,
+    emit(id, data) {
+      crossEmitted.push([id, data])
+    },
+    port: {
+      async request(method, params) {
+        switch (method) {
+          case 'sessions.list':
+            return [makeSummary('sess-pi', { agentId: 'pi', title: 'Origin Auth Task' })]
+          case 'agents.list':
+            return hostAgents
+          case 'sessions.runningWork':
+            return { sessions: [] }
+          case 'sessions.delegateAgents':
+            return await delegateAgentsHandler(params)
+          case 'sessions.branches':
+            return await branchesHandler(params)
+          case 'sessions.snapshot':
+            return {
+              session: makeSummary('sess-pi', { agentId: 'pi', title: 'Origin Auth Task' }),
+              entries: [
+                {
+                  kind: 'user',
+                  id: 'u1',
+                  content: [{ type: 'text', text: 'Investigate OAuth token refresh race' }],
+                },
+                {
+                  kind: 'agent',
+                  id: 'a1',
+                  markdown: 'Found race condition in refresh lock.',
+                },
+              ],
+            }
+          case 'sessions.dispatchRemote':
+            dispatchCalls.push(params)
+            return {
+              delegationId: 'rdel-test-1',
+              summary: makeSummary('sess-remote-1', {
+                agentId: params.targetAgentId,
+                projectPath: params.targetProjectPath ?? '/tmp/scratch',
+                title: 'Remote Mac fix',
+              }),
+            }
+          default:
+            throw new Error(`unexpected cross-host RPC ${method}`)
+        }
+      },
+    },
+  }
+  const crossSvc = new HandoffService(crossCtx, {
+    remoteHub: fakeRemoteHub,
+    accountId: () => 'acct-1',
+    selfName: () => 'My Windows PC',
+  })
+
+  const crossSnap = await crossSvc.handle(0, 50, { action: 'inspect' })
+  assert.equal(crossSnap.crossHost.canDelegate, true)
+  assert.equal(crossSnap.crossHost.reason, null)
+  // Excludes foreign-account & removed hosts; online sorts before offline.
+  assert.deepEqual(
+    crossSnap.crossHost.hosts.map((h) => [h.hostId, h.availability, h.selectable]),
+    [
+      ['host-mac', 'online', true],
+      ['host-linux-offline', 'offline', false],
+    ],
+  )
+  assert.ok(crossSnap.crossHost.contextPreview.includes('Origin Auth Task'))
+  assert.ok(crossSnap.crossHost.contextPreview.includes('Investigate OAuth token refresh race'))
+  assert.ok(!JSON.stringify(crossSnap).includes(SECRET))
+
+  // Load remote target projects & agents.
+  const targetData = await crossSvc.handle(0, 51, {
+    action: 'crossHostTarget',
+    hostId: 'host-mac',
+  })
+  assert.equal(targetData.action, 'crossHostTarget')
+  assert.equal(targetData.hostId, 'host-mac')
+  assert.equal(targetData.defaultAgentId, 'pi')
+  assert.deepEqual(
+    targetData.projects.map((p) => [p.path, p.missing]),
+    [
+      ['/Users/dev/kettu', false],
+      ['/Users/dev/gone', true],
+    ],
+  )
+  assert.deepEqual(
+    targetData.agents.map((a) => [a.id, a.state, a.selectable]),
+    [
+      ['pi', 'ready', true],
+      ['codex', 'needs_sign_in', true],
+      ['opencode', 'installing', false],
+    ],
+  )
+  assert.ok(!JSON.stringify(targetData).includes(SECRET))
+
+  // Reject offline/unknown host targets, missing project, non-selectable agent, unconfirmed dispatch.
+  await assert.rejects(
+    () => crossSvc.handle(0, 52, { action: 'crossHostTarget', hostId: 'host-linux-offline' }),
+    { name: 'PreviewError', code: 'agent_unavailable' },
+  )
+  await assert.rejects(
+    () => crossSvc.handle(0, 53, { action: 'crossHostTarget', hostId: 'host-other-account' }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  await assert.rejects(
+    () =>
+      crossSvc.handle(0, 54, {
+        action: 'crossHostDelegate',
+        version: crossSnap.version,
+        targetHostId: 'host-mac',
+        targetProjectPath: '/Users/dev/gone',
+        targetAgentId: 'pi',
+        taskText: 'Run tests',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      crossSvc.handle(0, 55, {
+        action: 'crossHostDelegate',
+        version: crossSnap.version,
+        targetHostId: 'host-mac',
+        targetProjectPath: '/Users/dev/kettu',
+        targetAgentId: 'opencode',
+        taskText: 'Run tests',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      crossSvc.handle(0, 56, {
+        action: 'crossHostDelegate',
+        version: crossSnap.version,
+        targetHostId: 'host-mac',
+        targetProjectPath: '/Users/dev/kettu',
+        targetAgentId: 'pi',
+        taskText: 'Run tests',
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Confirmed crossHostDelegate without context sends raw task and omits mode when default.
+  const dispatched1 = await crossSvc.handle(0, 57, {
+    action: 'crossHostDelegate',
+    version: crossSnap.version,
+    targetHostId: 'host-mac',
+    targetProjectPath: '/Users/dev/kettu',
+    targetAgentId: 'pi',
+    taskText: 'Run macOS build',
+    includeContext: false,
+    contextText: 'SHOULD NOT BE SENT',
+    mode: 'default',
+    worktree: true,
+    confirmed: true,
+  })
+  assert.equal(dispatched1.action, 'crossHostDelegate')
+  assert.equal(dispatched1.delegationId, 'rdel-test-1')
+  assert.equal(dispatched1.targetHostId, 'host-mac')
+  assert.equal(dispatched1.targetSessionId, 'sess-remote-1')
+  assert.equal(dispatched1.targetTitle, 'Remote Mac fix')
+  assert.deepEqual(dispatchCalls.at(-1), {
+    originSessionId: 'sess-pi',
+    targetHostId: 'host-mac',
+    targetHostName: 'Mac Studio',
+    targetHostPlatform: 'darwin',
+    targetProjectPath: '/Users/dev/kettu',
+    targetProjectName: 'kettu',
+    targetAgentId: 'pi',
+    targetAgentName: 'Pi Remote',
+    taskText: 'Run macOS build',
+    promptText: 'Run macOS build',
+    worktree: true,
+    language: 'zh-CN',
+  })
+
+  // Replay with stale version fails with conflict.
+  await assert.rejects(
+    () =>
+      crossSvc.handle(0, 58, {
+        action: 'crossHostDelegate',
+        version: crossSnap.version,
+        targetHostId: 'host-mac',
+        targetProjectPath: null,
+        targetAgentId: 'pi',
+        taskText: 'Duplicate replay',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Re-inspect, then dispatch with includeContext: true + full-access + no project (worktree ignored).
+  const crossSnap2 = await crossSvc.handle(0, 59, { action: 'inspect' })
+  await crossSvc.handle(0, 60, { action: 'crossHostTarget', hostId: 'host-mac' })
+  await crossSvc.handle(0, 61, {
+    action: 'crossHostDelegate',
+    version: crossSnap2.version,
+    targetHostId: 'host-mac',
+    targetProjectPath: null,
+    targetAgentId: 'codex',
+    taskText: 'Audit lockfile',
+    includeContext: true,
+    contextText: 'Edited summary from user',
+    mode: 'full-access',
+    worktree: true,
+    confirmed: true,
+  })
+  const secondDispatch = dispatchCalls.at(-1)
+  assert.equal(secondDispatch.targetProjectPath, null)
+  assert.equal(secondDispatch.mode, 'full-access')
+  assert.equal('worktree' in secondDispatch, false)
+  assert.ok(secondDispatch.promptText.includes('Audit lockfile'))
+  assert.ok(
+    secondDispatch.promptText.includes('Shared context from My Windows PC (Origin Auth Task):'),
+  )
+  assert.ok(secondDispatch.promptText.includes('Edited summary from user'))
+
+  // RemoteHub changed event invalidates cached snapshot and emits { event: 'changed' }.
+  const crossSnap3 = await crossSvc.handle(0, 62, { action: 'inspect' })
+  for (const listener of remoteListeners) listener({ type: 'changed' })
+  assert.deepEqual(crossEmitted.at(-1), [0, { event: 'changed' }])
+  await assert.rejects(
+    () =>
+      crossSvc.handle(0, 63, {
+        action: 'crossHostDelegate',
+        version: crossSnap3.version,
+        targetHostId: 'host-mac',
+        targetProjectPath: null,
+        targetAgentId: 'pi',
+        taskText: 'After host change',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await crossSvc.close()
+
+  // Signed-out account and hosts without verified same-account ownership are excluded.
+  const signedOutSvc = new HandoffService(crossCtx, {
+    remoteHub: {
+      knownHosts: () => [
+        ...remoteHosts,
+        {
+          id: 'host-unpaired-no-account',
+          name: 'Unpaired Box',
+          platform: 'linux',
+          version: '0.2.0',
+          connection: { state: 'online', address: { host: '10.0.0.10', port: 4444 } },
+        },
+      ],
+      port: fakeRemoteHub.port,
+    },
+    accountId: () => null,
+  })
+  const signedOutSnap = await signedOutSvc.handle(0, 64, { action: 'inspect' })
+  assert.equal(signedOutSnap.crossHost.canDelegate, false)
+  assert.equal(signedOutSnap.crossHost.reason, 'no_hosts')
+  assert.deepEqual(signedOutSnap.crossHost.hosts, [])
+  await signedOutSvc.close()
+
+  const sameAccountOnlySvc = new HandoffService(crossCtx, {
+    remoteHub: {
+      knownHosts: () => [
+        {
+          id: 'host-no-account',
+          name: 'Unowned Box',
+          platform: 'linux',
+          version: '0.2.0',
+          connection: { state: 'online', address: { host: '10.0.0.11', port: 4444 } },
+        },
+      ],
+      port: fakeRemoteHub.port,
+    },
+    accountId: () => 'acct-1',
+  })
+  const unownedSnap = await sameAccountOnlySvc.handle(0, 65, { action: 'inspect' })
+  assert.equal(unownedSnap.crossHost.canDelegate, false)
+  assert.equal(unownedSnap.crossHost.reason, 'no_hosts')
+  assert.deepEqual(unownedSnap.crossHost.hosts, [])
+  await sameAccountOnlySvc.close()
+
+  // Cross-host delegation works while the origin session is actively running, and
+  // switchBranch is allowed when running in waitingBackground state (upstream parity).
+  const runningSummary = makeSummary('sess-pi', {
+    agentId: 'pi',
+    title: 'Active Background Task',
+    status: 'running',
+    phase: 'waiting_background',
+  })
+  const runningCtx = {
+    ...crossCtx,
+    recoverySession: (id) =>
+      id === 0
+        ? {
+            id: 'sess-pi',
+            status: 'running',
+            waitingBackground: true,
+            queue: [],
+            rewound: null,
+          }
+        : undefined,
+    port: {
+      async request(method, params) {
+        if (method === 'sessions.list') return [runningSummary]
+        if (method === 'sessions.switchBranch') return await switchBranchHandler(params)
+        return await crossCtx.port.request(method, params)
+      },
+    },
+  }
+  const runningSvc = new HandoffService(runningCtx, {
+    remoteHub: fakeRemoteHub,
+    accountId: () => 'acct-1',
+    selfName: () => 'My Windows PC',
+  })
+  const runningSnap = await runningSvc.handle(0, 66, { action: 'inspect' })
+  assert.equal(runningSnap.session.idle, false)
+  assert.equal(runningSnap.switchAgent.canSwitch, false)
+  assert.equal(runningSnap.delegate.canDelegate, false)
+  assert.equal(runningSnap.crossHost.canDelegate, true)
+  assert.equal(runningSnap.branches.reason, null)
+  const switchedWhileWaitingBg = await runningSvc.handle(0, 67, {
+    action: 'switchBranch',
+    version: runningSnap.version,
+    branchId: 'leaf-2',
+    confirmed: true,
+  })
+  assert.equal(switchedWhileWaitingBg.action, 'switchBranch')
+  assert.equal(switchedWhileWaitingBg.branchId, 'leaf-2')
+  await runningSvc.handle(0, 68, { action: 'crossHostTarget', hostId: 'host-mac' })
+  const dispatchedWhileRunning = await runningSvc.handle(0, 69, {
+    action: 'crossHostDelegate',
+    version: switchedWhileWaitingBg.version,
+    targetHostId: 'host-mac',
+    targetProjectPath: '/Users/dev/kettu',
+    targetAgentId: 'pi',
+    taskText: 'Parallel remote check',
+    confirmed: true,
+  })
+  assert.equal(dispatchedWhileRunning.action, 'crossHostDelegate')
+  assert.equal(dispatchedWhileRunning.targetHostId, 'host-mac')
+  await runningSvc.close()
 }
 
 if (import.meta.main) {

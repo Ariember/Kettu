@@ -62,8 +62,8 @@ impl Choice {
             Self::Settings => t.setting("sync.core.settings.name"),
             Self::Client => t.setting("sync.core.clientPrefs.name"),
             Self::Layout => t.tr(
-                "App icon, sidebar pins and page order",
-                "应用图标、侧边栏置顶位置与页面顺序",
+                "App icon, sidebar layout and page order",
+                "应用图标、侧边栏布局与页面顺序",
             ),
             Self::Usage => t.tr("Usage display", "用量显示"),
             Self::Terminal => t.tr("Terminal font size", "终端字号"),
@@ -137,28 +137,6 @@ pub(super) fn starter_choices(
     )))
 }
 
-pub(super) fn description(t: Theme, p: SyncPreferences) -> Div {
-    let labels = [
-        Choice::Settings,
-        Choice::Client,
-        Choice::Layout,
-        Choice::Usage,
-        Choice::Terminal,
-        Choice::Relay,
-        Choice::AutoTrust,
-        Choice::ExecutableGate,
-    ]
-    .into_iter()
-    .chain(Collection::ALL.into_iter().map(Choice::Collection))
-    .filter(|domain| domain.value(&p))
-    .map(|domain| domain.label(t))
-    .collect::<Vec<_>>();
-    div()
-        .text_size(px(t.ui - 1.))
-        .text_color(t.c("shell-strong"))
-        .child(labels.join(if t.zh { "、" } else { ", " }))
-}
-
 impl Workbench {
     pub(super) fn preference_control(
         &self,
@@ -205,20 +183,7 @@ impl Workbench {
                 {
                     return;
                 }
-                let change = SyncConfirm::Configure(next);
-                this.stage_live_sync_confirm(change, window, cx);
-                // Disabling approval or backup-only mode can activate executable content.
-                if (on
-                    && !matches!(
-                        choice,
-                        Choice::ExecutableGate
-                            | Choice::Collection(Collection::BotPersonasBackupOnly)
-                    ))
-                    || choice == Choice::ExecutableGate && !on
-                    || !next.enabled
-                {
-                    this.confirm_live_sync_action(change, window, cx);
-                }
+                this.dispatch_sync_direct(SyncAction::Configure(next), window, cx);
             },
         )
         .aria_label(choice.label(t))

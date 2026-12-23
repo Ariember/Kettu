@@ -1,4 +1,7 @@
 //! File and tunnel controls for the local hosting service.
+#[path = "data_tunnels.rs"]
+pub(crate) mod client_tunnels;
+
 use super::{PendingKind, Snapshot};
 use crate::{
     Workbench,
@@ -40,7 +43,19 @@ struct Tunnel {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 struct LocalPort {
     port: u16,
+    #[serde(default)]
+    host: Option<String>,
     process: Option<String>,
+}
+
+impl LocalPort {
+    fn display_port(&self) -> String {
+        if self.host.as_deref() == Some("::1") {
+            format!("[::1]:{}", self.port)
+        } else {
+            format!(":{}", self.port)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -360,7 +375,7 @@ impl Workbench {
                                 .child(
                                     div()
                                         .font_family("JetBrains Mono")
-                                        .child(format!(":{}", entry.port)),
+                                        .child(entry.display_port()),
                                 )
                                 .when_some(entry.process.as_ref(), |el, name| {
                                     el.child(

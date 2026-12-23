@@ -1,9 +1,11 @@
-// Read-only `kettu://` navigation deep links (`kettu://session/<id>` and `kettu://project?...`).
+// Read-only `kettu://` navigation deep links (`kettu://session/<id>`, `kettu://session/<host>/<id>`
+// and `kettu://project?...`).
 // Shared across main, preload, and renderer without Node.js or DOM globals.
 // Security invariant: navigation deep links ONLY focus existing sessions or already-registered
 // projects; they NEVER execute prompts, register new projects, or mutate application state.
 
 import type { Project, SessionSummary } from './agent-host'
+import { sessionBelongsToProject } from './project-ownership'
 import { isKettuDeepLink } from './provider-links'
 
 /** Hard cap on navigation deep-link length to reject oversized payloads safely. */
@@ -143,7 +145,18 @@ export function parseNavigationDeepLink(raw: string): NavigationDeepLinkParseRes
     const hostResult = parseOptionalHost(parsed.searchParams)
     if (!hostResult.ok) return { ok: false, reason: 'invalid_params' }
 
-    const segment = decodeSingleSegment(parsed.pathname)
+    // The computer may come before the id, as a reply's own links name it, or as `host`, never both.
+    const inPath = /^\/+([^/]+)\/([^/]+)\/*$/.exec(parsed.pathname)
+    const pathHost = inPath ? decodeSingleSegment(inPath[1]!) : undefined
+    if (pathHost !== undefined) {
+      if (pathHost === null || !isValidIdentifier(pathHost, MAX_HOST_ID_CHARS)) {
+        return { ok: false, reason: 'invalid_target' }
+      }
+      if (hostResult.hostId) return { ok: false, reason: 'invalid_params' }
+    }
+    const hostId = pathHost ?? hostResult.hostId
+
+    const segment = decodeSingleSegment(inPath ? inPath[2]! : parsed.pathname)
     if (segment === '') return { ok: false, reason: 'missing_target' }
     if (segment === null || !isValidIdentifier(segment, MAX_SESSION_ID_CHARS)) {
       return { ok: false, reason: 'invalid_target' }
@@ -153,7 +166,7 @@ export function parseNavigationDeepLink(raw: string): NavigationDeepLinkParseRes
       target: {
         kind: 'session',
         sessionId: segment,
-        ...(hostResult.hostId ? { hostId: hostResult.hostId } : {}),
+        ...(hostId ? { hostId } : {}),
       },
     }
   }
@@ -296,13 +309,16 @@ export function resolveRegisteredProjectTarget<
 
   if (isValidProjectPath(rawId)) {
     const needle = normalizeNavigationProjectPath(rawId)
-    const match = inScope.find(
-      (project) =>
-        normalizeNavigationProjectPath(helpers.rawPath(project.path)) === needle ||
+    let match = inScope.find(
+      (project) => normalizeNavigationProjectPath(helpers.rawPath(project.path)) === needle,
+    )
+    if (!match) {
+      match = inScope.find((project) =>
         (project.folders ?? []).some(
           (folder) => normalizeNavigationProjectPath(helpers.rawPath(folder)) === needle,
         ),
-    )
+      )
+    }
     if (match) {
       return match.archivedAt != null
         ? { ok: false, reason: 'archived' }
@@ -357,19 +373,17 @@ export function pickProjectNavigationSession<
     SessionSummary,
     'id' | 'projectPath' | 'projectOwner' | 'archivedAt' | 'origin' | 'updatedAt' | 'scratch'
   >,
->(sessions: readonly S[], project: Pick<Project, 'path' | 'folders'>): S | null {
-  const ownedPaths = new Set<string>([project.path, ...(project.folders ?? [])])
+>(
+  sessions: readonly S[],
+  project: Pick<Project, 'path' | 'folders'>,
+  allProjects?: readonly Pick<Project, 'path' | 'folders'>[],
+): S | null {
   let best: S | null = null
   for (const session of sessions) {
     if (session.archivedAt !== null) continue
     if (session.scratch) continue
     if (session.origin === 'subagent' || session.origin === 'bot_main') continue
-    if (
-      !ownedPaths.has(session.projectPath) &&
-      (!session.projectOwner || !ownedPaths.has(session.projectOwner))
-    ) {
-      continue
-    }
+    if (!sessionBelongsToProject(session, project, allProjects)) continue
     if (!best || session.updatedAt > best.updatedAt) {
       best = session
     }

@@ -7,11 +7,13 @@ import {
   PROVIDER_MAX_MODELS,
   PROVIDER_MAX_NAME_CHARS,
   PROVIDER_MAX_URL_CHARS,
+  PROVIDER_NEW_MODELS,
   PROVIDER_PROTOCOLS,
   isProviderAuthKind,
   isProviderProtocol,
   type ProviderAuthKind,
   type ProviderEndpoints,
+  type ProviderNewModels,
   type ProviderProtocol,
 } from '@shared/providers'
 import { PreviewError } from './protocol'
@@ -137,6 +139,31 @@ export function parseEndpointKeyPolicyParam(value: unknown): EndpointKeyPolicy {
   return value
 }
 
+export function parseNewModelsPolicyParam(value: unknown): ProviderNewModels {
+  if (typeof value !== 'string' || !PROVIDER_NEW_MODELS.includes(value as ProviderNewModels)) {
+    throw new PreviewError('invalid_request')
+  }
+  return value as ProviderNewModels
+}
+
+export function parseOptionalBindingModelParam(value: unknown): string | null {
+  if (value === null || value === '') return null
+  return parseModelIdParam(value)
+}
+
+export function parseOptionalContextWindowParam(value: unknown): number | null {
+  if (value === null) return null
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value <= 0 ||
+    value > 100_000_000
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
 export function parseModelIdParam(value: unknown): string {
   if (typeof value !== 'string') throw new PreviewError('invalid_request')
   const trimmed = value.trim()
@@ -254,6 +281,51 @@ export function parseInitialModelsParam(
 
 export function isValidProviderId(value: unknown): value is string {
   return typeof value === 'string' && PROVIDER_ID_RE.test(value)
+}
+
+export function parseProviderIdsParam(value: unknown, maxCount: number): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > maxCount) {
+    throw new PreviewError('invalid_request')
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (!isValidProviderId(item) || seen.has(item)) {
+      throw new PreviewError('invalid_request')
+    }
+    seen.add(item)
+    out.push(item)
+  }
+  return out
+}
+
+export function parseExpectedHostsParam(value: unknown): Partial<Record<ProviderProtocol, string>> {
+  if (!isRecord(value)) throw new PreviewError('invalid_request')
+  checkAllowedKeys(value, ENDPOINT_PROTOCOL_KEYS)
+  const out: Partial<Record<ProviderProtocol, string>> = {}
+  let count = 0
+  for (const proto of PROVIDER_PROTOCOLS) {
+    if (!Object.hasOwn(value, proto)) continue
+    const raw = value[proto]
+    if (raw === undefined || raw === null) continue
+    if (typeof raw !== 'string') throw new PreviewError('invalid_request')
+    const trimmed = raw.trim().toLowerCase()
+    if (
+      !trimmed ||
+      trimmed.length > PROVIDER_MAX_URL_CHARS ||
+      hasControlOrSurrogate(trimmed) ||
+      trimmed.includes('://') ||
+      trimmed.includes('/') ||
+      trimmed.includes('@') ||
+      /\s/.test(trimmed)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    out[proto] = trimmed
+    count++
+  }
+  if (count === 0) throw new PreviewError('invalid_request')
+  return out
 }
 
 function normalizeEndpointUrl(raw: unknown): string | null {

@@ -141,8 +141,7 @@ fn channel(this: &Workbench, cx: &mut Context<Workbench>) -> gpui::Stateful<Div>
         |this, selected, _, cx| {
             this.settings.release.channel = selected;
             this.sync_live_settings(cx);
-            this.live_settings.system.desktop_update.invalidate();
-            this.ensure_desktop_update(cx);
+            this.sync_desktop_update_preferences(cx);
             cx.notify();
         },
     );
@@ -182,20 +181,37 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
         (Source::Github, t.setting("about.source.github"), None),
     ];
     let live = this.live.is_some();
-    let source = if live {
-        Source::Github
-    } else if cloud {
+    let has_mirrors = this
+        .live_settings
+        .system
+        .desktop_update
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| s.has_mirrors);
+    let source = if cloud {
         release.source
     } else {
         Source::Github
     };
-    let detail = if live {
-        t.tr(
-            "Updates are fetched directly from Ariember/Kettu on GitHub Releases and verified with sha256sums.txt.",
-            "更新直接来自 GitHub 仓库 Ariember/Kettu 的 Releases，并通过 sha256sums.txt 进行校验。",
-        )
-    } else if !cloud {
+    let detail = if !cloud {
         t.setting("about.source.local")
+    } else if live {
+        if source == Source::Github {
+            t.tr(
+                "Download native Ariember/Kettu releases directly from GitHub Releases and verify with sha256sums.txt.",
+                "直接从 GitHub Releases 下载 Ariember/Kettu 原生发行版，并通过 sha256sums.txt 校验。",
+            )
+        } else if has_mirrors {
+            t.tr(
+                "Prefer configured Ariember/Kettu native mirrors and fall back to GitHub Releases automatically. Every installer is verified with sha256sums.txt.",
+                "优先使用已配置的 Ariember/Kettu 原生镜像源，失败时自动回退到 GitHub Releases；所有安装包均做 sha256sums.txt 校验。",
+            )
+        } else {
+            t.tr(
+                "Automatically select Ariember/Kettu native release sources (currently GitHub Releases with sha256sums.txt verification; never installs upstream Electron builds).",
+                "自动选择 Ariember/Kettu 原生更新源（当前使用 GitHub Releases 并做 sha256sums.txt 校验，不会安装上游 Electron 版本）。",
+            )
+        }
     } else if source == Source::Github {
         t.setting("about.source.githubDetail")
     } else {
@@ -204,7 +220,7 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
     let menu = this.settings.open_menu;
     let auto_id = "updates-automatic-select";
     let source_id = "updates-source-select";
-    let button = if !live && cloud {
+    let button = if cloud {
         select_trigger(t, source_id, menu, None, options[source as usize].1, cx)
             .w(px(240.))
             .into_any_element()
@@ -248,6 +264,7 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
                 |this, choice, _, cx| {
                     this.settings.release.automatic = choice;
                     this.sync_live_settings(cx);
+                    this.sync_desktop_update_preferences(cx);
                     cx.notify();
                 },
             ))
@@ -261,7 +278,7 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
             Some(detail),
             button,
         ))
-        .when(!live && cloud && menu == Some(source_id), |el| {
+        .when(cloud && menu == Some(source_id), |el| {
             el.child(inline_select_menu(
                 t,
                 source_id,
@@ -271,6 +288,7 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
                 |this, choice, _, cx| {
                     this.settings.release.source = choice;
                     this.sync_live_settings(cx);
+                    this.sync_desktop_update_preferences(cx);
                     cx.notify();
                 },
             ))

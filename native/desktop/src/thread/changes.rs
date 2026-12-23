@@ -577,8 +577,8 @@ fn actions(
             ),
             (
                 "changes-git",
-                t.tr("Open Git", "打开 Git"),
-                "GitBranchIcon",
+                t.tr("Commit", "去提交"),
+                "GitCommitIcon",
                 true,
                 None,
             ),
@@ -631,7 +631,10 @@ fn actions(
         } else if live && id == "changes-review" {
             SharedString::from(t.tr("Review this turn's snapshot", "查看本轮改动快照"))
         } else if live && id == "changes-git" {
-            SharedString::from(t.tr("Open workspace Git changes", "打开工作区 Git 改动"))
+            SharedString::from(t.tr(
+                "Select these files and commit in Git",
+                "在 Git 中选中这些文件并提交",
+            ))
         } else {
             SharedString::from(label)
         };
@@ -659,11 +662,7 @@ fn actions(
                     turn.focus_if_eligible(this, window, cx);
                     turn.open_review(this, cx);
                 } else if live && id == "changes-git" {
-                    turn.focus_if_eligible(this, window, cx);
-                    if turn.files(this).is_some() {
-                        this.close_turn_review(cx);
-                        this.show_pane(Some(crate::Pane::Git), cx);
-                    }
+                    turn.open_live_git_commit(this, window, cx);
                 } else {
                     turn.open_working(this, window, cx);
                 }

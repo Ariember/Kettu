@@ -82,8 +82,17 @@ fn tile_axis(area: f32, nominal: u32, block: i32, position: f32) -> (f32, usize)
     (offset, ((area - offset) / span).ceil() as usize)
 }
 
+fn should_animate_layer(
+    frames: usize,
+    reduce_motion: bool,
+    background_motion: bool,
+    window_active: bool,
+) -> bool {
+    frames > 1 && !reduce_motion && (background_motion || window_active)
+}
+
 impl Layer {
-    fn paint(self, t: Theme, radius: f32) -> Div {
+    fn paint(self, t: Theme, radius: f32, background_motion: bool) -> Div {
         let image = if t.reduce_transparency {
             self.image
         } else {
@@ -102,7 +111,12 @@ impl Layer {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        let frame = if image.frame_count() > 1 && !t.reduce_motion {
+                        let frame = if should_animate_layer(
+                            image.frame_count(),
+                            t.reduce_motion,
+                            background_motion,
+                            window.is_window_active(),
+                        ) {
                             window.request_animation_frame();
                             animated_frame(&image, self.start.elapsed())
                         } else {
@@ -167,23 +181,41 @@ impl Layer {
 }
 
 impl Package {
-    pub(super) fn background(&self, region: &str, t: Theme, radius: f32) -> Option<Div> {
+    pub(super) fn background(
+        &self,
+        region: &str,
+        t: Theme,
+        radius: f32,
+        background_motion: bool,
+    ) -> Option<Div> {
         self.art.layers[usize::from(t.dark)]
             .get(region)
             .cloned()
-            .map(|layer| layer.paint(t, radius))
+            .map(|layer| layer.paint(t, radius, background_motion))
     }
 }
 
 impl Settings {
     pub(crate) fn theme_background(&self, region: &str, t: Theme, radius: f32) -> Option<Div> {
-        self.appearance.themes.active.background(region, t, radius)
+        self.appearance
+            .themes
+            .active
+            .background(region, t, radius, self.background_motion)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_motion_pauses_unfocused_layer_animations_unless_opted_in() {
+        assert!(!should_animate_layer(1, false, true, true));
+        assert!(should_animate_layer(4, false, false, true));
+        assert!(!should_animate_layer(4, false, false, false));
+        assert!(should_animate_layer(4, false, true, false));
+        assert!(!should_animate_layer(4, true, true, true));
+    }
+
     #[test]
     fn fit_preserves_corner_anchor_and_percentages() {
         let area = Bounds::new(point(px(10.), px(40.)), size(px(100.), px(100.)));

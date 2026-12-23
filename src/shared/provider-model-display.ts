@@ -1,18 +1,7 @@
 // Pure formatting and row-action helpers for Model Provider model lists.
 // Shared across desktop UI and tests without DOM or Node dependencies.
 
-import type { ModelPrice, ProviderModel } from './providers'
-
-export interface ModelRowAction {
-  /** Whether the model row exposes an edit trigger opening the metadata/pricing dialog. */
-  readonly showEditAction: boolean
-  /** Guides users to fill unknown context length, or offers a general edit entry otherwise. */
-  readonly editKind: 'fill-context' | 'edit'
-  /** Compact context window badge (e.g. `256K`, `1M`), or null when unknown. */
-  readonly contextLabel: string | null
-  /** Compact inline input/output price label (e.g. `$2.5 / $10`, `¥1 / ¥4`), or null when unpriced. */
-  readonly priceLabel: string | null
-}
+import type { ModelPrice } from './providers'
 
 /** Returns a compact currency symbol for common codes, or the uppercase ISO code otherwise. */
 export function currencySymbolPrefix(currency: string | null | undefined): string {
@@ -74,23 +63,88 @@ export function formatContextWindowCompact(tokens: number | null | undefined): s
   return String(Math.round(tokens))
 }
 
+export interface FloatingTooltipRect {
+  readonly top: number
+  readonly bottom: number
+  readonly left: number
+  readonly right: number
+}
+
+export interface FloatingTooltipSize {
+  readonly width: number
+  readonly height: number
+}
+
+export interface FloatingTooltipViewport {
+  readonly width: number
+  readonly height: number
+  /** Top inset reserving window chrome (such as custom title bars). Defaults to `edgePadding`. */
+  readonly topPadding?: number
+  /** Minimum margin kept from the left, right, and bottom viewport edges. Defaults to 8. */
+  readonly edgePadding?: number
+  /** Gap between the anchor chip and the floating tooltip. Defaults to 6. */
+  readonly offset?: number
+}
+
+export interface FloatingTooltipPosition {
+  readonly top: number
+  readonly left: number
+  readonly placement: 'bottom' | 'top'
+}
+
 /**
- * Resolves the display badges and edit action for any provider model row.
- * Every model exposes an edit action when `editable` is true, regardless of whether its
- * context length is already known, so pricing and metadata can always be configured.
+ * Computes viewport-fixed coordinates for a portaled model-chip tooltip so it never renders inside
+ * the picker's scroll container (which would expand `scrollHeight`, trigger scroll-clamp jumps,
+ * and oscillate hover state when unchecking models near the bottom of a dialog).
  */
-export function resolveModelRowAction(
-  model: Pick<ProviderModel, 'contextWindow' | 'price'>,
-  editable: boolean,
-): ModelRowAction {
-  const contextLabel = formatContextWindowCompact(model.contextWindow)
-  const priceLabel = formatInlineModelPrice(model.price)
-  return {
-    showEditAction: editable,
-    editKind: contextLabel === null ? 'fill-context' : 'edit',
-    contextLabel,
-    priceLabel,
-  }
+export function resolveFloatingTooltipPosition(
+  anchor: FloatingTooltipRect,
+  tooltip: FloatingTooltipSize,
+  viewport: FloatingTooltipViewport,
+): FloatingTooltipPosition {
+  const edge =
+    Number.isFinite(viewport.edgePadding) && (viewport.edgePadding ?? 8) >= 0
+      ? (viewport.edgePadding ?? 8)
+      : 8
+  const topPad = Math.max(
+    edge,
+    Number.isFinite(viewport.topPadding) && (viewport.topPadding ?? edge) >= 0
+      ? (viewport.topPadding ?? edge)
+      : edge,
+  )
+  const offset =
+    Number.isFinite(viewport.offset) && (viewport.offset ?? 6) >= 0 ? (viewport.offset ?? 6) : 6
+  const vw = Number.isFinite(viewport.width) && viewport.width > 0 ? viewport.width : 0
+  const vh = Number.isFinite(viewport.height) && viewport.height > 0 ? viewport.height : 0
+  const tipW = Number.isFinite(tooltip.width) && tooltip.width > 0 ? tooltip.width : 0
+  const tipH = Number.isFinite(tooltip.height) && tooltip.height > 0 ? tooltip.height : 0
+
+  const maxLeft = Math.max(edge, vw - edge - tipW)
+  const rawLeft = Number.isFinite(anchor.left) ? anchor.left : edge
+  const left = Math.min(Math.max(edge, rawLeft), maxLeft)
+
+  const anchorTop = Number.isFinite(anchor.top) ? anchor.top : topPad
+  const anchorBottom = Number.isFinite(anchor.bottom) ? anchor.bottom : anchorTop
+  const belowTop = anchorBottom + offset
+  const aboveTop = anchorTop - offset - tipH
+  const fitsBelow = belowTop + tipH <= vh - edge
+  const fitsAbove = aboveTop >= topPad
+  const spaceBelow = Math.max(0, vh - edge - belowTop)
+  const spaceAbove = Math.max(0, anchorTop - offset - topPad)
+
+  const placement: 'bottom' | 'top' = fitsBelow
+    ? 'bottom'
+    : fitsAbove
+      ? 'top'
+      : spaceAbove > spaceBelow
+        ? 'top'
+        : 'bottom'
+
+  const maxTop = Math.max(topPad, vh - edge - tipH)
+  const rawTop = placement === 'bottom' ? belowTop : aboveTop
+  const top = Math.min(Math.max(topPad, rawTop), maxTop)
+
+  return { top, left, placement }
 }
 
 export interface ModelDisambiguationItem {

@@ -19,6 +19,70 @@ export const MAX_ACTIVITY_VIEW_HEIGHT = 2000
 export type ActivityViewCollapsedMap = Partial<Record<ActivityViewId, boolean>>
 export type ActivityViewHeightsMap = Partial<Record<ActivityViewId, number>>
 
+export interface ActivityViewEntry {
+  id: ActivityViewId
+  open: boolean
+}
+
+/**
+ * Flex sizing mode for a single explorer view section in the Activity bar panel:
+ * - `'collapsed'`: folded header only (`flex: 0 0 auto`).
+ * - `'fixed'`: open intermediate view with an explicit user-dragged pixel height.
+ * - `'fit'`: open non-last view sized to its content up to a 44% cap so open views below keep space.
+ * - `'natural'`: last open view followed by collapsed views; sizes naturally to its content without
+ *   the 44% cap, shrinks and scrolls when taller than remaining space, and never absorbs empty space
+ *   that would push trailing folded headers to the bottom.
+ * - `'grow'`: last open view with no collapsed views after it; fills all remaining panel height.
+ */
+export type ActivityViewSizingMode = 'collapsed' | 'fixed' | 'fit' | 'natural' | 'grow'
+
+export interface ActivityViewLayout {
+  id: ActivityViewId
+  open: boolean
+  mode: ActivityViewSizingMode
+  /** Explicit pixel height when `mode === 'fixed'`; `undefined` otherwise. */
+  height: number | undefined
+}
+
+/**
+ * Resolves the flex sizing mode and optional fixed pixel height for every visible explorer view in
+ * display order. Only a last open view at the end of the list grows to absorb remaining space; when
+ * collapsed views follow the last open view, it sizes naturally to its content instead so folded
+ * headers sit directly below it.
+ */
+export function resolveActivityViewLayouts(
+  views: readonly ActivityViewEntry[],
+  customHeights: ActivityViewHeightsMap = {},
+): ActivityViewLayout[] {
+  const lastOpenIdx = views.findLastIndex((v) => v.open)
+  const hasCollapsedAfterLastOpen = lastOpenIdx >= 0 && lastOpenIdx < views.length - 1
+
+  return views.map((view, index) => {
+    if (!view.open) {
+      return { id: view.id, open: false, mode: 'collapsed', height: undefined }
+    }
+    if (index === lastOpenIdx) {
+      return {
+        id: view.id,
+        open: true,
+        mode: hasCollapsedAfterLastOpen ? 'natural' : 'grow',
+        height: undefined,
+      }
+    }
+    const rawHeight = customHeights[view.id]
+    const height =
+      typeof rawHeight === 'number' &&
+      Number.isFinite(rawHeight) &&
+      rawHeight >= MIN_ACTIVITY_VIEW_HEIGHT
+        ? Math.round(rawHeight)
+        : undefined
+    if (height !== undefined) {
+      return { id: view.id, open: true, mode: 'fixed', height }
+    }
+    return { id: view.id, open: true, mode: 'fit', height: undefined }
+  })
+}
+
 export function isActivityViewId(value: unknown): value is ActivityViewId {
   return (ACTIVITY_VIEW_IDS as readonly unknown[]).includes(value)
 }
@@ -87,7 +151,7 @@ export function clampActivityViewHeight(input: ClampActivityViewHeightInput): nu
 
 export interface ActivitySashDragInput {
   /** Ordered visible views currently rendered in the panel. */
-  views: readonly { id: ActivityViewId; open: boolean }[]
+  views: readonly ActivityViewEntry[]
   /** Index of the lower view whose top border is being dragged (1..views.length - 1). */
   sashIndex: number
   /** Measured heights (px) of each open view when the drag started. */
@@ -98,6 +162,8 @@ export interface ActivitySashDragInput {
   deltaY: number
   /** Existing custom heights before this drag. */
   currentCustomHeights: ActivityViewHeightsMap
+  /** Height of a view's header (px), which grows with the interface text size. */
+  headerHeight?: number
 }
 
 export interface ActivitySashDragResult {
@@ -115,6 +181,8 @@ export interface ActivitySashDragResult {
  */
 export function computeActivitySashDrag(input: ActivitySashDragInput): ActivitySashDragResult {
   const { views, sashIndex, startHeights, containerHeight, deltaY, currentCustomHeights } = input
+  const headerHeight = input.headerHeight ?? ACTIVITY_VIEW_HEADER_HEIGHT
+  const minHeight = headerHeight + MIN_ACTIVITY_VIEW_BODY_HEIGHT
   let upperIdx = -1
   for (let i = sashIndex - 1; i >= 0; i--) {
     if (views[i]?.open) {
@@ -136,8 +204,8 @@ export function computeActivitySashDrag(input: ActivitySashDragInput): ActivityS
   const upperId = views[upperIdx]!.id
   const lowerId = views[lowerIdx]!.id
   const lastOpenIdx = views.findLastIndex((v) => v.open)
-  const startUpper = startHeights[upperId] ?? MIN_ACTIVITY_VIEW_HEIGHT
-  const startLower = startHeights[lowerId] ?? MIN_ACTIVITY_VIEW_HEIGHT
+  const startUpper = startHeights[upperId] ?? minHeight
+  const startLower = startHeights[lowerId] ?? minHeight
   const combined = startUpper + startLower
 
   // Sum space occupied by views outside the active pair so the pair stays within the container.
@@ -145,23 +213,19 @@ export function computeActivitySashDrag(input: ActivitySashDragInput): ActivityS
   for (let i = 0; i < views.length; i++) {
     if (i === upperIdx || i === lowerIdx) continue
     const v = views[i]!
-    outsideHeight += v.open
-      ? (startHeights[v.id] ?? MIN_ACTIVITY_VIEW_HEIGHT)
-      : ACTIVITY_VIEW_HEADER_HEIGHT
+    outsideHeight += v.open ? (startHeights[v.id] ?? minHeight) : headerHeight
   }
+  const availableForPair = Math.floor(containerHeight - outsideHeight)
   const pairMax = Math.max(
-    MIN_ACTIVITY_VIEW_HEIGHT * 2,
-    Math.min(combined, Math.floor(containerHeight - outsideHeight)),
+    minHeight * 2,
+    lowerIdx === lastOpenIdx ? availableForPair : Math.min(combined, availableForPair),
   )
-  const maxUpper = Math.max(MIN_ACTIVITY_VIEW_HEIGHT, pairMax - MIN_ACTIVITY_VIEW_HEIGHT)
-  const nextUpper = Math.max(
-    MIN_ACTIVITY_VIEW_HEIGHT,
-    Math.min(maxUpper, Math.round(startUpper + deltaY)),
-  )
-  const nextLower = Math.max(MIN_ACTIVITY_VIEW_HEIGHT, Math.round(pairMax - nextUpper))
+  const maxUpper = Math.max(minHeight, pairMax - minHeight)
+  const nextUpper = Math.max(minHeight, Math.min(maxUpper, Math.round(startUpper + deltaY)))
+  const nextLower = Math.max(minHeight, Math.round(pairMax - nextUpper))
 
   const nextHeights: ActivityViewHeightsMap = { ...currentCustomHeights, [upperId]: nextUpper }
-  // The last open view always flex-grows to fill remaining height; only fix intermediate views.
+  // The last open view stays flexible (grow when last visible, natural when collapsed views follow).
   if (lowerIdx === lastOpenIdx) {
     delete nextHeights[lowerId]
   } else {

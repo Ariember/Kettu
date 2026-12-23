@@ -27,9 +27,7 @@
       "stashDrop": "正在删除 Stash"
     },
     "chipHint": "分支、同步与拉取请求 · {{alt}} 点按切换分支",
-    "ahead_one": "{{count}} 个提交待推送",
     "ahead_other": "{{count}} 个提交待推送",
-    "behind_one": "{{count}} 个提交待拉取",
     "behind_other": "{{count}} 个提交待拉取"
   },
   "pr": {
@@ -96,9 +94,7 @@
       "open": "打开",
       "closed": "已关闭"
     },
-    "stackPrCount_one": "{{count}} 个 PR",
     "stackPrCount_other": "{{count}} 个 PR",
-    "stackSummary_one": "{{count}} 个 PR → {{base}}",
     "stackSummary_other": "{{count}} 个 PR → {{base}}",
     "stackEmpty": "该栈中暂无 PR。",
     "stackUnavailable": "当前无法读取该栈链详情，可在 GitHub 上打开查看。",
@@ -106,9 +102,7 @@
     "stackInstallGh": "安装 <cli>GitHub CLI</cli> 后即可查看此栈链中的 PR。",
     "stackSignInGh": "登录 GitHub CLI 后即可查看此栈链中的 PR：",
     "closedBy": "关闭它的是",
-    "files_one": "{{count}} 个文件",
     "files_other": "{{count}} 个文件",
-    "comments_one": "{{count}} 条评论",
     "comments_other": "{{count}} 条评论",
     "installGh": "安装 <cli>GitHub CLI</cli> 后即可查看它的状态和作者。",
     "signInGh": "登录 GitHub CLI 后即可查看它的状态和作者：",
@@ -161,9 +155,7 @@
     "sync": {
       "notPublished": "这个分支还不在 {{remote}} 上。",
       "diverged": "已分叉：{{ahead}} 个待推送，{{behind}} 个待拉取",
-      "toPush_one": "{{count}} 个提交待推送到 {{upstream}}",
       "toPush_other": "{{count}} 个提交待推送到 {{upstream}}",
-      "toPull_one": "{{count}} 个提交待从 {{upstream}} 拉取",
       "toPull_other": "{{count}} 个提交待从 {{upstream}} 拉取",
       "inSync": "与 {{upstream}} 同步 · {{fetched}}"
     },
@@ -236,7 +228,8 @@
       "emptyText": "这个分支上的提交会出现在这里。",
       "toPull": "待拉取",
       "notPushed": "未推送",
-      "pushed": "已推送"
+      "pushed": "已推送",
+      "recentLimit": "仅显示最近 {{count}} 条"
     },
     "pr": {
       "notGitHub": "这个仓库的远程不在受支持的 GitHub 或 GitLab 主机上，没有 PR 或 MR 页面。",
@@ -277,6 +270,7 @@
   "prPart": {
     "installGh": "安装 <cli>GitHub CLI</cli> 后即可查看和创建 PR。",
     "signInGh": "登录 GitHub CLI 后即可查看 PR：",
+    "invalidToken": "GitHub CLI 里有可用的账号，但它优先使用了环境变量 {{variable}} 里已失效的令牌。请从系统环境变量或 Shell 启动文件中移除 {{variable}}，再到「设置 › Harness」点「重新加载环境」。",
     "copyCommand": "复制命令",
     "create": "创建 PR…",
     "blocked": {
@@ -403,6 +397,13 @@
       "draft": "作为草稿创建",
       "action": "创建拉取请求",
       "notOnGitHub": "此分支还不在 GitHub 上。",
+      "failure": {
+        "unknown": "未能创建拉取请求。",
+        "openPr": "打开拉取请求 #{{number}}",
+        "openLink": "打开 {{host}}",
+        "showOutput": "显示完整输出",
+        "hideOutput": "收起完整输出"
+      },
       "pushesFirst": "会先推送",
       "sameBranchNotice": "源分支与目标分支相同（{{branch}}），无法创建拉取请求。请切换目标分支，或先新建特性分支后再提交。",
       "sameBranchTitlePlaceholder": "源分支与目标分支相同",
@@ -445,9 +446,7 @@
     },
     "discard": {
       "titleOne": "丢弃「{{name}}」的更改？",
-      "title_one": "丢弃 {{count}} 个文件的更改？",
       "title_other": "丢弃 {{count}} 个文件的更改？",
-      "description_one": "文件会回到上次提交时的样子，新文件会被删掉，找不回来。",
       "description_other": "文件会回到上次提交时的样子，新文件会被删掉，找不回来。",
       "action": "丢弃"
     },
@@ -477,7 +476,6 @@
       "placeholderForRepo": "为 {{name}} 写提交信息",
       "write": "用 AI 写提交信息",
       "writing": "正在写提交信息…",
-      "filesChosen_one": "已选 {{chosen}} / {{count}} 个文件",
       "filesChosen_other": "已选 {{chosen}} / {{count}} 个文件",
       "commit": "提交",
       "commitAndPush": "提交并推送"
@@ -503,20 +501,20 @@
     "thisSession": "此会话",
     "recent": "最近",
     "default": "默认",
-    "inWorktree": "在工作树中",
+    "inWorktree": "工作树中",
+    "back": "返回",
+    "openWorktreeSession": "打开它的会话",
+    "newSessionInWorktree": "在那里新建会话",
     "newBranch": "从此处新建分支…",
     "create": "从此处新建 {{name}}",
     "checkedOutIn": "{{branch}} 已在 {{folder}} 中检出"
   },
   "result": {
     "fetched": "已获取 {{remote}}",
-    "fetchedNew_one": "已获取 · {{branch}} 上有 {{count}} 个新提交",
     "fetchedNew_other": "已获取 · {{branch}} 上有 {{count}} 个新提交",
     "fetchedNothing": "已获取 · {{branch}} 上没有新内容",
-    "pulled_one": "已拉取 {{count}} 个提交",
     "pulled_other": "已拉取 {{count}} 个提交",
     "pulledNothing": "已拉取 · {{branch}} 上没有新内容",
-    "pushed_one": "已推送 {{count}} 个提交到 {{remote}}",
     "pushed_other": "已推送 {{count}} 个提交到 {{remote}}",
     "pushedBranch": "已推送 {{branch}} 到 {{remote}}",
     "pushedWithTags_other": "已推送 {{branch}} 和 {{count}} 个标签到 {{remote}}",
@@ -525,12 +523,9 @@
     "publishedRepo": "已将 {{name}} 发布到 GitHub",
     "created": "已新建 {{branch}}",
     "switched": "已切换到 {{branch}}",
-    "committed_one": "已向 {{branch}} 提交 {{count}} 个文件",
     "committed_other": "已向 {{branch}} 提交 {{count}} 个文件",
-    "committedDetached_one": "已提交 {{count}} 个文件",
     "committedDetached_other": "已提交 {{count}} 个文件",
     "discardedOne": "已丢弃 {{name}} 的更改",
-    "discarded_one": "已丢弃 {{count}} 个文件的更改",
     "discarded_other": "已丢弃 {{count}} 个文件的更改",
     "stashed": "已将更改暂存到 Stash",
     "stashApplied": "已应用 {{ref}}",
@@ -541,6 +536,7 @@
     "stashedAndPulled": "已暂存更改并完成拉取",
     "pushRejected": "推送被拒绝 · {{remote}} 上有新提交",
     "prCreated": "已创建拉取请求 #{{number}}",
+    "prExists": "此分支已有拉取请求 #{{number}}",
     "createPr": "创建 PR",
     "openPr": "打开",
     "pullAndRetry": "拉取后重试",
@@ -577,6 +573,8 @@
       "closed": "已关闭",
       "open": "已打开",
       "ready": "可以合并",
+      "queue": "走队列",
+      "queued": "排队中",
       "ago": "{{when}}"
     }
   },
@@ -642,7 +640,7 @@
       }
     },
     "fixChecks": {
-      "title_one": "{{name}} 检查失败了",
+      "titleSingle": "{{name}} 检查失败了",
       "title_other": "{{count}} 项检查失败了",
       "note": "PR #{{number}} 要等它们通过才能合并。",
       "noteMr": "MR !{{number}} 要等它们通过才能合并。"
@@ -659,6 +657,10 @@
       "conflicts": {
         "title": "和 {{base}} 有冲突",
         "note": "解决后才能合并。"
+      },
+      "failing": {
+        "title": "检查没有通过",
+        "note": "检查通过后就能合并。"
       },
       "checks": {
         "title": "等待检查",
@@ -713,16 +715,57 @@
       "pullCount": "拉取 {{count}}",
       "push_other": "推送 {{count}} 个提交",
       "publishBranch": "发布分支",
-      "mergeOnGitHub": "在 GitHub 上合并",
-      "mergeOnGitLab": "在 GitLab 上打开",
-      "openPr": "打开 PR",
-      "openMr": "打开 MR",
       "viewPr": "查看 PR",
       "viewMr": "查看 MR",
       "switchTo": "切换到 {{base}}"
     },
     "reason": {
       "pushFirst": "要先推送这个分支"
+    }
+  },
+  "merge": {
+    "action": "合并",
+    "way": "合并方式：{{method}}",
+    "choose": "合并方式",
+    "method": {
+      "squash": "压缩合并",
+      "merge": "创建合并提交",
+      "rebase": "变基合并",
+      "fastForward": "快进合并"
+    },
+    "methodNote": {
+      "squash": "所有提交合成一个",
+      "merge": "保留每个提交",
+      "rebase": "逐个接到目标分支后面",
+      "fastForward": "直接把目标分支移过来"
+    },
+    "confirm": {
+      "title": "把 {{number}} 合并到 {{base}}？",
+      "description": "方式：{{method}}，包含到提交 {{oid}} 为止的更改。"
+    },
+    "done": "已把 {{number}} 合并到 {{base}}",
+    "failed": "没能合并 {{number}}：{{reason}}",
+    "queueTitle": {
+      "queue": "通过合并队列合并",
+      "queued": "正在排队合并"
+    },
+    "blocker": {
+      "notOpen": "它已经不是打开状态。",
+      "draft": "它还是草稿。",
+      "conflicts": "有冲突，要先解决。",
+      "checksFailed": "有检查没有通过。",
+      "checksPending": "检查还在进行。",
+      "checksUnknown": "读不到检查的状态。",
+      "changesRequested": "审查者要求修改。",
+      "reviewRequired": "还缺少批准。",
+      "discussions": "还有讨论没有解决。",
+      "behind": "分支落后于目标分支，需要先更新。",
+      "permission": "你的账号没有这个仓库的合并权限。",
+      "queued": "它已经在合并队列里。",
+      "queue": "这个仓库通过合并队列合并，请在网页上加入队列。",
+      "methods": "按仓库的规则，这里没有可用的合并方式。",
+      "blocked": "仓库的保护规则还没有满足。",
+      "unknown": "平台还在确认能不能合并。"
     }
   },
   "tree": {
@@ -762,7 +805,6 @@
     "listLabel": "提交历史分支图",
     "refresh": "刷新分支图",
     "readOnly": "只读",
-    "loadedCount_one": "{{count}} 个提交",
     "loadedCount_other": "{{count}} 个提交",
     "loadedMoreCount": "{{count}}+ 个提交",
     "loadMore": "加载更多提交",
@@ -791,7 +833,6 @@
     "sessionTag": "当前会话",
     "missingTag": "缺失",
     "otherChanges": "其他仓库有未提交的更改",
-    "changesCount_one": "{{count}} 处更改",
     "changesCount_other": "{{count}} 处更改",
     "noMatch": "没有匹配的仓库",
     "noMatchHint": "默认仅自动扫描前 2 层目录。",
@@ -802,13 +843,10 @@
     "chooseFolder": "选择目录…",
     "cancelSearch": "取消",
     "deepSearching": "正在扫描 {{scanned}} / {{max}} 个目录…",
-    "deepSearchingFound_one": "正在扫描 {{scanned}} / {{max}} 个目录 · 已发现 {{found}} 个",
     "deepSearchingFound_other": "正在扫描 {{scanned}} / {{max}} 个目录 · 已发现 {{found}} 个",
-    "deepSearchAdded_one": "已发现 {{count}} 个深层仓库",
     "deepSearchAdded_other": "已发现 {{count}} 个深层仓库",
     "deepSearchNone": "在 {{depth}} 层目录内未发现更多仓库",
     "deepSearchTruncatedNone": "已达 {{maxDirs}} 个目录上限，未发现新仓库",
-    "deepSearchTruncatedAdded_one": "已发现 {{count}} 个深层仓库（已达 {{maxDirs}} 个目录上限）",
     "deepSearchTruncatedAdded_other": "已发现 {{count}} 个深层仓库（已达 {{maxDirs}} 个目录上限）",
     "deepSearchCancelled": "已取消深度搜索",
     "folderAdded": "已添加仓库 {{name}}",

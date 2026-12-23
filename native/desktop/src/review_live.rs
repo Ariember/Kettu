@@ -14,11 +14,12 @@ mod genui_chart;
 mod genui_table;
 mod html;
 mod html_window;
+mod media;
 mod view;
 pub(crate) use genui::GenUiCard;
 use genui::{
-    GenUiDraft, GenUiValue, collect_answer_summary, collect_preview_state_map, collect_state_map,
-    is_scope_active, is_submit_action_disabled,
+    GenUiDraft, GenUiValue, collect_preview_state_map, collect_state_map, is_scope_active,
+    is_submit_action_disabled,
 };
 pub(crate) use view::{RenderOpts, render_card};
 
@@ -57,7 +58,10 @@ pub(crate) enum ReviewKind {
     Takeover,
     TaskDelivery,
     BotHandoff,
+    BotHandoffResult,
     BotDispatch,
+    BotReceipt,
+    BotNotice,
     BotEvent,
     RemoteDelegation,
     PluginDenial,
@@ -162,8 +166,6 @@ pub(crate) enum ReviewUnsupported {
 pub(crate) struct ReviewAction {
     pub id: ReviewDecision,
     pub style: ReviewActionStyle,
-    #[serde(default)]
-    pub confirm: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -193,9 +195,312 @@ pub(crate) struct ReviewOption {
     pub current: bool,
     #[serde(default)]
     pub preview_note: String,
+    #[serde(default)]
+    pub preview_kind: Option<String>,
+    #[serde(default)]
+    pub preview_dims: Option<String>,
+    #[serde(default)]
+    pub can_open_artifact: bool,
+    #[serde(default)]
+    pub can_load_media: bool,
+    #[serde(default)]
+    pub can_open_html: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DecisionVersion {
+    pub version: u32,
+    pub title: String,
+    pub status: ReviewStatus,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub options: Vec<ReviewOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshAccessConfig {
+    pub requested_level: String,
+    pub default_duration: u16,
+    #[serde(default)]
+    pub allow_read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshExecConfig {
+    pub phase: String,
+    #[serde(default)]
+    pub can_canary: bool,
+    #[serde(default)]
+    pub default_canary: bool,
+    #[serde(default)]
+    pub canary_alias: String,
+    #[serde(default)]
+    pub target_aliases: Vec<String>,
+    #[serde(default)]
+    pub canary_failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotTargetProject {
+    pub index: usize,
+    pub name: String,
+    #[serde(default)]
+    pub existing: bool,
+    #[serde(default)]
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotTargetConfig {
+    #[serde(default)]
+    pub handoff: bool,
+    #[serde(default)]
+    pub register_only: bool,
+    #[serde(default)]
+    pub unregister_only: bool,
+    #[serde(default)]
+    pub requested_level: String,
+    #[serde(default)]
+    pub can_lower_to_read: bool,
+    #[serde(default)]
+    pub can_all_projects: bool,
+    #[serde(default)]
+    pub has_requested_project: bool,
+    #[serde(default)]
+    pub can_promote_project: bool,
+    #[serde(default)]
+    pub is_folder_migration: bool,
+    #[serde(default)]
+    pub migration_raises_level: bool,
+    #[serde(default)]
+    pub migration_target_level: Option<String>,
+    #[serde(default)]
+    pub existing_folder_level: Option<String>,
+    #[serde(default)]
+    pub projects: Vec<BotTargetProject>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotDeliveryCheck {
+    pub name: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub count: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotDeliveryStep {
+    pub kind: String,
+    pub state: String,
+    #[serde(default)]
+    pub pr: Option<u64>,
+    #[serde(default)]
+    pub passed: Option<u64>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub into: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotDeliveryConfig {
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub waits: bool,
+    #[serde(default)]
+    pub can_hold: bool,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub diff_summary: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<BotDeliveryCheck>,
+    #[serde(default)]
+    pub checks_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Vec<BotDeliveryStep>,
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub no_rule: bool,
+    #[serde(default)]
+    pub stuck_step: Option<String>,
+    #[serde(default)]
+    pub stuck_failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotHandoffResultFile {
+    pub index: usize,
+    pub name: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub is_image: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotHandoffResultConfig {
+    pub bot_name: String,
+    pub title: String,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub result_truncated: bool,
+    #[serde(default)]
+    pub took_ms: u64,
+    #[serde(default)]
+    pub files: Vec<BotHandoffResultFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotLink {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub meta: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub clickable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotChannelReplyConfig {
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub initial_text: String,
+    #[serde(default)]
+    pub max_chars: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkOption {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub preferred: bool,
+    #[serde(default)]
+    pub note: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkQuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkQuestion {
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub options: Vec<WorkQuestionOption>,
+    #[serde(default)]
+    pub allows_text: bool,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkFormChoice {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkFormField {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    pub field_type: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<WorkFormChoice>,
+    #[serde(default)]
+    pub default_text: Option<String>,
+    #[serde(default)]
+    pub default_bool: Option<bool>,
+    #[serde(default)]
+    pub default_choices: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkElicitation {
+    pub kind: String,
+    pub server: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub fields: Vec<WorkFormField>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub can_open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileAccessConfig {
+    #[serde(default)]
+    pub can_open_settings: bool,
+    #[serde(default)]
+    pub can_reopen: bool,
+    #[serde(default)]
+    pub is_mac_os: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MarketPublishConfig {
+    pub action: String,
+    #[serde(default)]
+    pub can_choose_visibility: bool,
+    pub default_visibility: String,
+    #[serde(default)]
+    pub initial_notes: Option<String>,
+    #[serde(default)]
+    pub suggested_handle: Option<String>,
+    #[serde(default)]
+    pub max_notes_chars: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Review {
     pub kind: ReviewKind,
     pub status: ReviewStatus,
@@ -213,6 +518,8 @@ pub(crate) struct Review {
     #[serde(default)]
     pub options: Vec<ReviewOption>,
     #[serde(default)]
+    pub decision_versions: Vec<DecisionVersion>,
+    #[serde(default)]
     pub preview: Option<String>,
     #[serde(default)]
     pub warning: Option<String>,
@@ -222,6 +529,30 @@ pub(crate) struct Review {
     pub unsupported: Option<ReviewUnsupported>,
     #[serde(default)]
     pub genui: Option<GenUiCard>,
+    #[serde(default)]
+    pub ssh_access: Option<SshAccessConfig>,
+    #[serde(default)]
+    pub ssh_exec: Option<SshExecConfig>,
+    #[serde(default)]
+    pub bot_target: Option<BotTargetConfig>,
+    #[serde(default)]
+    pub bot_channel_reply: Option<BotChannelReplyConfig>,
+    #[serde(default)]
+    pub bot_delivery: Option<BotDeliveryConfig>,
+    #[serde(default)]
+    pub bot_handoff_result: Option<BotHandoffResultConfig>,
+    #[serde(default)]
+    pub bot_links: Vec<BotLink>,
+    #[serde(default)]
+    pub work_options: Vec<WorkOption>,
+    #[serde(default)]
+    pub work_questions: Vec<WorkQuestion>,
+    #[serde(default)]
+    pub work_elicitation: Option<WorkElicitation>,
+    #[serde(default)]
+    pub file_access: Option<FileAccessConfig>,
+    #[serde(default)]
+    pub market_publish: Option<MarketPublishConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,14 +568,6 @@ pub(super) struct CardError {
     pub digest: String,
     pub code: String,
     pub decision: ReviewDecision,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ArmedConfirm {
-    pub digest: String,
-    pub decision: ReviewDecision,
-    pub option_id: Option<String>,
-    pub genui_answers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,7 +602,6 @@ pub(crate) struct ReviewDecisionRequest {
     pub anchor: String,
     pub digest: String,
     pub decision: ReviewDecision,
-    pub confirmed: bool,
     pub option_id: Option<String>,
     pub note: Option<String>,
     pub action_id: Option<String>,
@@ -292,6 +614,34 @@ pub(crate) struct GenUiTextEdit {
     pub digest: String,
     pub key: String,
     pub initial: String,
+    pub placeholder: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CardTarget {
+    pub session_ix: usize,
+    pub anchor: String,
+    pub digest: String,
+}
+
+impl CardTarget {
+    fn is_valid(&self, active: usize) -> bool {
+        self.session_ix == active && is_valid_hex64(&self.anchor) && is_valid_hex64(&self.digest)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkFormChoiceEdit {
+    pub key: String,
+    pub value: String,
+    pub multi: bool,
+    pub defaults: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkFormTextEdit {
+    pub key: String,
+    pub initial: Option<String>,
     pub placeholder: String,
 }
 
@@ -326,16 +676,279 @@ pub(super) struct GenUiTableUiState {
 }
 
 #[derive(Default)]
+pub(super) struct WorkQuestionDraft {
+    pub choices: Vec<usize>,
+    pub text: Option<Entity<InputState>>,
+}
+
+#[derive(Default)]
+pub(super) struct CardControls {
+    pub digest: String,
+    pub ssh_duration: Option<u16>,
+    pub ssh_canary: Option<bool>,
+    pub ssh_canary_alias: Option<String>,
+    pub bot_level: Option<String>,
+    pub bot_all_projects: Option<bool>,
+    pub bot_project_indices: Option<Vec<usize>>,
+    pub market_visibility: Option<String>,
+    pub decision_view_version: Option<u32>,
+    pub channel_text: Option<Entity<InputState>>,
+    pub market_notes: Option<Entity<InputState>>,
+    pub market_handle: Option<Entity<InputState>>,
+    pub work_note_option_id: Option<String>,
+    pub work_answers: HashMap<usize, WorkQuestionDraft>,
+    pub work_form_text: HashMap<String, Entity<InputState>>,
+    pub work_form_bool: HashMap<String, bool>,
+    pub work_form_choices: HashMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MediaKey {
+    row_id: usize,
+    anchor: String,
+    digest: String,
+    option_id: String,
+    version: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct DecisionHtmlInFlight {
+    row_id: usize,
+    anchor: String,
+    digest: String,
+}
+
+#[derive(Clone, Debug)]
+struct FileAccessOpInFlight {
+    row_id: usize,
+    anchor: String,
+    digest: String,
+    op: &'static str,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewBotCreatePrefillAvatar {
+    kind: String,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    palette: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewBotCreatePrefillGrant {
+    kind: String,
+    #[serde(default)]
+    host_id: Option<String>,
+    #[serde(default)]
+    host_name: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewBotCreatePrefill {
+    session_id: String,
+    entry_id: String,
+    name: String,
+    handle: String,
+    #[serde(default)]
+    description: String,
+    avatar: ReviewBotCreatePrefillAvatar,
+    #[serde(default)]
+    agent_id: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    role_markdown: String,
+    #[serde(default)]
+    grants: Vec<ReviewBotCreatePrefillGrant>,
+    #[serde(default)]
+    limits: crate::bots_live::LiveBotLimits,
+    #[serde(default)]
+    show_work_in_projects: bool,
+    #[serde(default)]
+    created_by: Option<crate::bots_live::LiveBotCreatedBy>,
+}
+
+impl ReviewBotCreatePrefill {
+    fn into_bots_prefill(self) -> crate::bots_live::BotCreatePrefill {
+        use crate::bots_live::{BotCreatePrefill, BotCreateProposal, BotLevel, LiveBotAvatar};
+
+        let mut computer_grant_level = None;
+        let mut project_grants = Vec::new();
+        let mut folder_grants = Vec::new();
+        let mut remote_computer_grants = Vec::new();
+        let mut remote_project_grants = Vec::new();
+        let mut remote_folder_grants = Vec::new();
+        let mut ssh_grants = Vec::new();
+        let mut mcp_tool_grants = Vec::new();
+
+        for grant in self.grants {
+            let level = grant
+                .level
+                .as_deref()
+                .and_then(BotLevel::try_from_wire)
+                .unwrap_or(BotLevel::Read);
+            match grant.kind.as_str() {
+                "computer" => {
+                    if let Some(host_id) = grant.host_id.filter(|s| !s.is_empty()) {
+                        let host_name = grant.host_name.unwrap_or_else(|| host_id.clone());
+                        remote_computer_grants.push((host_id, host_name, level));
+                    } else {
+                        computer_grant_level = Some(level);
+                    }
+                }
+                "project" => {
+                    if let Some(path) = grant.path.filter(|s| !s.is_empty()) {
+                        if let Some(host_id) = grant.host_id.filter(|s| !s.is_empty()) {
+                            let host_name = grant.host_name.unwrap_or_else(|| host_id.clone());
+                            let name = grant.name.unwrap_or_else(|| path.clone());
+                            remote_project_grants.push((host_id, host_name, path, name, level));
+                        } else {
+                            project_grants.push((path, level));
+                        }
+                    }
+                }
+                "folder" => {
+                    if let Some(path) = grant.path.filter(|s| !s.is_empty()) {
+                        let name = grant.name.unwrap_or_else(|| path.clone());
+                        if let Some(host_id) = grant.host_id.filter(|s| !s.is_empty()) {
+                            let host_name = grant.host_name.unwrap_or_else(|| host_id.clone());
+                            remote_folder_grants.push((host_id, host_name, path, name, level));
+                        } else {
+                            folder_grants.push((path, name, level));
+                        }
+                    }
+                }
+                "ssh" => {
+                    if let Some(server_id) = grant.server_id.filter(|s| !s.is_empty()) {
+                        let name = grant.name.unwrap_or_else(|| server_id.clone());
+                        ssh_grants.push((server_id, name));
+                    }
+                }
+                "mcp_tool" => {
+                    if let (Some(server), Some(tool)) = (
+                        grant.server.filter(|s| !s.is_empty()),
+                        grant.tool.filter(|s| !s.is_empty()),
+                    ) {
+                        mcp_tool_grants.push((server, tool));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let avatar = Some(LiveBotAvatar {
+            kind: self.avatar.kind,
+            preset: self.avatar.preset,
+            palette: self.avatar.palette.unwrap_or_else(|| "fox".into()),
+            text: self.avatar.text,
+            ..LiveBotAvatar::default()
+        });
+        let agent_id = (!self.agent_id.trim().is_empty()).then_some(self.agent_id);
+
+        BotCreatePrefill {
+            name: self.name,
+            handle: self.handle,
+            description: self.description,
+            avatar,
+            agent_id,
+            model: self.model,
+            effort: self.effort,
+            chat_level: None,
+            computer_grant_level,
+            project_grants,
+            folder_grants,
+            remote_computer_grants,
+            remote_project_grants,
+            remote_folder_grants,
+            ssh_grants,
+            mcp_tool_grants,
+            limits: Some(self.limits),
+            role_markdown: self.role_markdown,
+            show_work_in_projects: Some(self.show_work_in_projects),
+            sync_mode: None,
+            created_by: self.created_by,
+            proposal: Some(BotCreateProposal {
+                session_id: self.session_id,
+                entry_id: self.entry_id,
+                host_id: None,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BotLinkInFlight {
+    row_id: usize,
+    anchor: String,
+    digest: String,
+}
+
+#[derive(Clone, Debug)]
+struct ReportSaveInFlight {
+    row_id: usize,
+    anchor: String,
+    digest: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PendingReportSave {
+    row_id: usize,
+    anchor: String,
+    digest: String,
+    save_token: String,
+    zip_base64: String,
+    fallback_reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApplyOutcome {
+    None,
+    OpenArtifact(String),
+    ReportSent(Option<String>),
+    ReportSaveRequired(Box<PendingReportSave>),
+}
+
+#[derive(Default)]
 pub(crate) struct State {
     remote_workspace: bool,
+    cloud_report_ready: Option<bool>,
     in_flight: HashMap<u32, InFlight>,
     preview_in_flight: HashMap<u32, PreviewInFlight>,
     latest_preview_token: HashMap<(usize, String), u32>,
-    armed: HashMap<(usize, String), ArmedConfirm>,
+    media_in_flight: HashMap<u32, MediaKey>,
+    decision_media: HashMap<MediaKey, media::MediaEntry>,
+    decision_html_in_flight: HashMap<u32, DecisionHtmlInFlight>,
+    decision_html_guard: Option<(usize, html_window::WindowGuard)>,
+    file_access_in_flight: HashMap<u32, FileAccessOpInFlight>,
+    bot_link_in_flight: HashMap<u32, BotLinkInFlight>,
+    report_save_in_flight: HashMap<u32, ReportSaveInFlight>,
+    report_cancel_tokens: HashSet<u32>,
+    report_dialog_open: HashSet<(usize, String)>,
     errors: HashMap<(usize, String), CardError>,
     awaiting_sync: HashMap<(usize, String), AwaitingSync>,
     selected_options: HashMap<(usize, String), SelectedOption>,
     note_inputs: HashMap<(usize, String), NoteDraft>,
+    card_controls: HashMap<(usize, String), CardControls>,
     genui_drafts: HashMap<(usize, String), GenUiDraft>,
     genui_previews: HashMap<(usize, String), GenUiPreviewOverlay>,
     active_tabs: HashMap<(usize, String, String), String>,
@@ -355,6 +968,16 @@ struct ReviewResponse {
     digest: String,
     #[serde(default)]
     open_artifact_id: Option<String>,
+    #[serde(default)]
+    report_outcome: Option<String>,
+    #[serde(default)]
+    report_id: Option<String>,
+    #[serde(default)]
+    save_token: Option<String>,
+    #[serde(default)]
+    zip_base64: Option<String>,
+    #[serde(default)]
+    fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -378,8 +1001,14 @@ fn is_valid_hex64(value: &str) -> bool {
 impl State {
     pub(crate) fn set_remote_workspace(&mut self, remote: bool) {
         self.remote_workspace = remote;
+        self.cloud_report_ready = if remote { Some(false) } else { None };
         if remote {
             self.html.clear_all();
+            self.decision_html_in_flight.clear();
+            self.decision_html_guard = None;
+            self.report_save_in_flight.clear();
+            self.report_cancel_tokens.clear();
+            self.report_dialog_open.clear();
         }
     }
 
@@ -387,12 +1016,28 @@ impl State {
         self.remote_workspace
     }
 
+    pub(super) fn cloud_report_ready(&self) -> Option<bool> {
+        if self.remote_workspace {
+            return Some(false);
+        }
+        self.cloud_report_ready
+    }
+
+    pub(super) fn needs_cloud_report_sync(&self) -> bool {
+        !self.remote_workspace && self.cloud_report_ready.is_none()
+    }
+
+    pub(super) fn is_report_dialog_open(&self, row_id: usize, anchor: &str) -> bool {
+        self.report_dialog_open
+            .contains(&(row_id, anchor.to_owned()))
+    }
+
     fn html_view_for(
         &self,
         row_id: usize,
         anchor: &str,
         digest: &str,
-    ) -> Option<html::HtmlCardView<'_>> {
+    ) -> Option<html::HtmlCardView> {
         self.html.view_for(row_id, anchor, digest)
     }
 
@@ -471,17 +1116,10 @@ impl State {
         self.in_flight
             .values()
             .any(|item| item.row_id == row_id && item.anchor == anchor && item.digest == digest)
-    }
-
-    pub(super) fn armed_for(
-        &self,
-        row_id: usize,
-        anchor: &str,
-        digest: &str,
-    ) -> Option<&ArmedConfirm> {
-        self.armed
-            .get(&(row_id, anchor.to_owned()))
-            .filter(|item| item.digest == digest)
+            || self
+                .report_save_in_flight
+                .values()
+                .any(|item| item.row_id == row_id && item.anchor == anchor && item.digest == digest)
     }
 
     pub(super) fn error_for(
@@ -519,10 +1157,71 @@ impl State {
             .map(|item| item.option_id.as_str())
     }
 
+    /// Resolves the effective selected decision option, matching upstream
+    /// `resolveDecisionSelectedId`: explicit selection for this digest, else
+    /// the recommended option, else the first option.
+    pub(super) fn effective_selected_option<'a>(
+        &'a self,
+        row_id: usize,
+        anchor: Option<&str>,
+        review: &'a Review,
+    ) -> Option<&'a str> {
+        if let Some(id) = anchor.and_then(|a| self.selected_option_for(row_id, a, &review.digest))
+            && review.options.iter().any(|opt| opt.id == id)
+        {
+            return Some(id);
+        }
+        review
+            .options
+            .iter()
+            .find(|opt| opt.recommended)
+            .or_else(|| review.options.first())
+            .map(|opt| opt.id.as_str())
+    }
+
     pub(super) fn note_for(&self, row_id: usize, anchor: &str, digest: &str) -> Option<&NoteDraft> {
         self.note_inputs
             .get(&(row_id, anchor.to_owned()))
             .filter(|item| item.digest == digest)
+    }
+
+    fn decision_media_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        digest: &str,
+        option_id: &str,
+        version: Option<u32>,
+    ) -> Option<&media::MediaEntry> {
+        self.decision_media.get(&MediaKey {
+            row_id,
+            anchor: anchor.to_owned(),
+            digest: digest.to_owned(),
+            option_id: option_id.to_owned(),
+            version,
+        })
+    }
+
+    pub(super) fn controls_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        digest: &str,
+    ) -> Option<&CardControls> {
+        self.card_controls
+            .get(&(row_id, anchor.to_owned()))
+            .filter(|item| item.digest == digest)
+    }
+
+    fn controls_mut(&mut self, row_id: usize, anchor: String, digest: String) -> &mut CardControls {
+        let entry = self.card_controls.entry((row_id, anchor)).or_default();
+        if entry.digest != digest {
+            *entry = CardControls {
+                digest,
+                ..Default::default()
+            };
+        }
+        entry
     }
 
     pub(super) fn genui_draft_for(
@@ -615,7 +1314,6 @@ impl State {
                     "conflict" | "operation_restricted" | "not_found"
                 ) {
                     self.genui_previews.remove(&key);
-                    self.armed.remove(&key);
                     self.errors.insert(
                         key,
                         CardError {
@@ -669,16 +1367,17 @@ impl State {
         id: usize,
         token: u32,
         result: Result<Value, String>,
-    ) -> Option<String> {
+    ) -> ApplyOutcome {
         if token == 0 {
-            return None;
+            return ApplyOutcome::None;
         }
-        let pending = self.in_flight.remove(&token)?;
+        let Some(pending) = self.in_flight.remove(&token) else {
+            return ApplyOutcome::None;
+        };
         if pending.row_id != id {
-            return None;
+            return ApplyOutcome::None;
         }
         let key = (id, pending.anchor.clone());
-        self.armed.remove(&key);
 
         match result {
             Ok(value) => {
@@ -691,7 +1390,7 @@ impl State {
                             decision: pending.decision,
                         },
                     );
-                    return None;
+                    return ApplyOutcome::None;
                 };
                 if !resp.ok
                     || resp.anchor != pending.anchor
@@ -706,16 +1405,53 @@ impl State {
                             decision: pending.decision,
                         },
                     );
-                    return None;
+                    return ApplyOutcome::None;
+                }
+                if resp.report_outcome.as_deref() == Some("save_required") {
+                    let Some(save_token) = resp.save_token.filter(|s| is_valid_hex64(s)) else {
+                        self.errors.insert(
+                            key,
+                            CardError {
+                                digest: pending.digest,
+                                code: "request_failed".into(),
+                                decision: pending.decision,
+                            },
+                        );
+                        return ApplyOutcome::None;
+                    };
+                    let Some(zip_base64) = resp.zip_base64.filter(|s| !s.is_empty()) else {
+                        self.errors.insert(
+                            key,
+                            CardError {
+                                digest: pending.digest,
+                                code: "request_failed".into(),
+                                decision: pending.decision,
+                            },
+                        );
+                        return ApplyOutcome::None;
+                    };
+                    self.errors.remove(&key);
+                    return ApplyOutcome::ReportSaveRequired(Box::new(PendingReportSave {
+                        row_id: id,
+                        anchor: pending.anchor,
+                        digest: pending.digest,
+                        save_token,
+                        zip_base64,
+                        fallback_reason: resp.fallback_reason,
+                    }));
                 }
                 self.errors.remove(&key);
                 self.selected_options.remove(&key);
                 self.note_inputs.remove(&key);
+                self.card_controls.remove(&key);
                 self.genui_drafts.remove(&key);
                 self.genui_previews.remove(&key);
                 self.latest_preview_token.remove(&key);
                 if resp.decision == ReviewDecision::Open {
-                    return resp.open_artifact_id.filter(|s| !s.trim().is_empty());
+                    return resp
+                        .open_artifact_id
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or(ApplyOutcome::None, ApplyOutcome::OpenArtifact);
                 }
                 self.awaiting_sync.insert(
                     key,
@@ -724,7 +1460,13 @@ impl State {
                         decision: pending.decision,
                     },
                 );
-                None
+                if resp.report_outcome.as_deref() == Some("sent") {
+                    let valid_id = resp
+                        .report_id
+                        .filter(|s| crate::settings_live::system::diagnostics::valid_report_id(s));
+                    return ApplyOutcome::ReportSent(valid_id);
+                }
+                ApplyOutcome::None
             }
             Err(code) => {
                 self.awaiting_sync.remove(&key);
@@ -736,13 +1478,570 @@ impl State {
                         decision: pending.decision,
                     },
                 );
-                None
+                ApplyOutcome::None
             }
         }
     }
 }
 
 impl Workbench {
+    pub(crate) fn set_review_ssh_duration(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        minutes: u16,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(minutes, 15 | 30 | 0)
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+        {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor, digest)
+            .ssh_duration = Some(minutes);
+        cx.notify();
+    }
+
+    pub(crate) fn set_review_ssh_canary(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor, digest)
+            .ssh_canary = Some(enabled);
+        cx.notify();
+    }
+
+    pub(crate) fn set_review_ssh_canary_alias(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        alias: String,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || alias.trim().is_empty()
+        {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor, digest)
+            .ssh_canary_alias = Some(alias);
+        cx.notify();
+    }
+
+    pub(crate) fn set_review_bot_level(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        level: String,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor, digest)
+            .bot_level = Some(level);
+        cx.notify();
+    }
+
+    pub(crate) fn set_review_bot_all_projects(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor, digest)
+            .bot_all_projects = Some(all);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_review_bot_project(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        index: usize,
+        default_indices: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        let controls = self.live_review.controls_mut(session_ix, anchor, digest);
+        controls.bot_all_projects = Some(false);
+        let list = controls.bot_project_indices.get_or_insert(default_indices);
+        if let Some(pos) = list.iter().position(|&v| v == index) {
+            list.remove(pos);
+        } else {
+            list.push(index);
+            list.sort_unstable();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_review_market_visibility(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        visibility: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(visibility.as_str(), "public" | "link" | "private")
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+        {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor, digest)
+            .market_visibility = Some(visibility);
+        cx.notify();
+    }
+
+    pub(crate) fn set_review_decision_version(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        version: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor, digest)
+            .decision_view_version = version;
+        cx.notify();
+    }
+
+    pub(crate) fn open_review_channel_editor(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        let placeholder = self
+            .theme
+            .tr("Edit reply text…", "编辑发送给渠道的回复内容…");
+        let controls = self.live_review.controls_mut(session_ix, anchor, digest);
+        let input = controls
+            .channel_text
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(initial)
+                })
+            })
+            .clone();
+        input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn open_review_market_editor(
+        &mut self,
+        target: CardTarget,
+        initial_notes: Option<String>,
+        suggested_handle: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !target.is_valid(self.active) {
+            return;
+        }
+        let notes_ph = self
+            .theme
+            .tr("Version notes (optional)…", "版本说明（可选）…");
+        let handle_ph = self.theme.tr(
+            "Publisher handle (lowercase, a-z, 0-9, -)",
+            "发布者标识（小写字母/数字/-）",
+        );
+        let controls =
+            self.live_review
+                .controls_mut(target.session_ix, target.anchor, target.digest);
+        let notes_input = controls
+            .market_notes
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut st = InputState::new(window, cx).placeholder(notes_ph);
+                    if let Some(val) = initial_notes {
+                        st = st.default_value(val);
+                    }
+                    st
+                })
+            })
+            .clone();
+        if let Some(handle) = suggested_handle {
+            controls.market_handle.get_or_insert_with(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(handle_ph)
+                        .default_value(handle)
+                })
+            });
+        }
+        notes_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn open_review_work_note(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        option_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        self.live_review
+            .controls_mut(session_ix, anchor.clone(), digest.clone())
+            .work_note_option_id = Some(option_id);
+        self.open_review_note(session_ix, anchor, digest, NoteMode::Optional, window, cx);
+    }
+
+    pub(crate) fn toggle_work_question_choice(
+        &mut self,
+        target: CardTarget,
+        q_idx: usize,
+        choice_idx: usize,
+        multi: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !target.is_valid(self.active) {
+            return;
+        }
+        let controls =
+            self.live_review
+                .controls_mut(target.session_ix, target.anchor, target.digest);
+        let draft = controls.work_answers.entry(q_idx).or_default();
+        if let Some(pos) = draft.choices.iter().position(|&c| c == choice_idx) {
+            draft.choices.remove(pos);
+        } else if multi {
+            draft.choices.push(choice_idx);
+            draft.choices.sort_unstable();
+        } else {
+            draft.choices = vec![choice_idx];
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_work_question_text(
+        &mut self,
+        target: CardTarget,
+        q_idx: usize,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !target.is_valid(self.active) {
+            return;
+        }
+        let ph = self.theme.tr("Type your answer…", "输入自定义回答…");
+        let controls =
+            self.live_review
+                .controls_mut(target.session_ix, target.anchor, target.digest);
+        let draft = controls.work_answers.entry(q_idx).or_default();
+        let input = draft
+            .text
+            .get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).masked(secret).placeholder(ph))
+            })
+            .clone();
+        input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_work_form_bool(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        key: String,
+        default_val: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || !is_valid_hex64(&anchor) || !is_valid_hex64(&digest) {
+            return;
+        }
+        let controls = self.live_review.controls_mut(session_ix, anchor, digest);
+        let cur = controls
+            .work_form_bool
+            .get(&key)
+            .copied()
+            .unwrap_or(default_val);
+        controls.work_form_bool.insert(key, !cur);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_work_form_choice(
+        &mut self,
+        target: CardTarget,
+        edit: WorkFormChoiceEdit,
+        cx: &mut Context<Self>,
+    ) {
+        if !target.is_valid(self.active) {
+            return;
+        }
+        let controls =
+            self.live_review
+                .controls_mut(target.session_ix, target.anchor, target.digest);
+        let list = controls
+            .work_form_choices
+            .entry(edit.key)
+            .or_insert(edit.defaults);
+        if let Some(pos) = list.iter().position(|v| v == &edit.value) {
+            list.remove(pos);
+        } else if edit.multi {
+            list.push(edit.value);
+        } else {
+            *list = vec![edit.value];
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_work_form_text(
+        &mut self,
+        target: CardTarget,
+        edit: WorkFormTextEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !target.is_valid(self.active) {
+            return;
+        }
+        let controls =
+            self.live_review
+                .controls_mut(target.session_ix, target.anchor, target.digest);
+        let input = controls
+            .work_form_text
+            .entry(edit.key)
+            .or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut st = InputState::new(window, cx).placeholder(edit.placeholder);
+                    if let Some(val) = edit.initial {
+                        st = st.default_value(val);
+                    }
+                    st
+                })
+            })
+            .clone();
+        input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn load_decision_media(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        option_id: String,
+        version: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || option_id.trim().is_empty()
+        {
+            return;
+        }
+        let key = MediaKey {
+            row_id: session_ix,
+            anchor: anchor.clone(),
+            digest: digest.clone(),
+            option_id: option_id.clone(),
+            version,
+        };
+        if matches!(
+            self.live_review.decision_media.get(&key),
+            Some(media::MediaEntry::Loading | media::MediaEntry::Loaded(_))
+        ) {
+            return;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("loadDecisionMedia"));
+        payload.insert("anchor".into(), json!(anchor));
+        payload.insert("digest".into(), json!(digest));
+        payload.insert("optionId".into(), json!(option_id));
+        if let Some(ver) = version {
+            payload.insert("version".into(), json!(ver));
+        }
+        if let Some(token) = self.send_service("review", session_ix, Value::Object(payload), cx) {
+            self.live_review
+                .decision_media
+                .insert(key.clone(), media::MediaEntry::Loading);
+            self.live_review.media_in_flight.insert(token, key);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_decision_html_preview(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        option_id: String,
+        version: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if !html::supports_html_window_platform() || self.is_remote_workspace() {
+            self.notice(
+                self.theme.tr(
+                    "This workspace cannot open an HTML preview window.",
+                    "此工作区无法打开 HTML 预览窗口。",
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+        {
+            return;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("openDecisionHtml"));
+        payload.insert("anchor".into(), json!(anchor));
+        payload.insert("digest".into(), json!(digest));
+        payload.insert("optionId".into(), json!(option_id));
+        if let Some(ver) = version {
+            payload.insert("version".into(), json!(ver));
+        }
+        payload.insert(
+            "theme".into(),
+            json!(if self.theme.dark { "dark" } else { "light" }),
+        );
+        payload.insert(
+            "locale".into(),
+            json!(if self.theme.zh { "zh" } else { "en" }),
+        );
+        if let Some(token) = self.send_service("review", session_ix, Value::Object(payload), cx) {
+            self.live_review.decision_html_in_flight.insert(
+                token,
+                DecisionHtmlInFlight {
+                    row_id: session_ix,
+                    anchor,
+                    digest,
+                },
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn run_file_access_op(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        op: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+        {
+            return;
+        }
+        let payload = json!({
+            "action": "fileAccessOp",
+            "anchor": anchor,
+            "digest": digest,
+            "op": op,
+        });
+        if let Some(token) = self.send_service("review", session_ix, payload, cx) {
+            self.live_review
+                .errors
+                .remove(&(session_ix, anchor.clone()));
+            self.live_review.file_access_in_flight.insert(
+                token,
+                FileAccessOpInFlight {
+                    row_id: session_ix,
+                    anchor,
+                    digest,
+                    op,
+                },
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_review_bot_link(
+        &mut self,
+        target: CardTarget,
+        link_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || !target.is_valid(self.active)
+            || link_key.trim().is_empty()
+        {
+            return;
+        }
+        let payload = json!({
+            "action": "botLink",
+            "anchor": target.anchor,
+            "digest": target.digest,
+            "target": link_key,
+        });
+        if let Some(token) = self.send_service("review", target.session_ix, payload, cx) {
+            self.live_review
+                .errors
+                .remove(&(target.session_ix, target.anchor.clone()));
+            self.live_review.bot_link_in_flight.insert(
+                token,
+                BotLinkInFlight {
+                    row_id: target.session_ix,
+                    anchor: target.anchor,
+                    digest: target.digest,
+                },
+            );
+            cx.notify();
+        }
+    }
+
     pub(crate) fn select_review_option(
         &mut self,
         session_ix: usize,
@@ -764,7 +2063,6 @@ impl Workbench {
             return;
         }
         let key = (session_ix, anchor);
-        self.live_review.armed.remove(&key);
         self.live_review.errors.remove(&key);
         self.live_review
             .selected_options
@@ -793,7 +2091,6 @@ impl Workbench {
             return;
         }
         let key = (session_ix, anchor);
-        self.live_review.armed.remove(&key);
         self.live_review.errors.remove(&key);
         let placeholder = match mode {
             NoteMode::Revise => self
@@ -833,14 +2130,71 @@ impl Workbench {
         anchor: &str,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .live_review
-            .note_inputs
-            .remove(&(session_ix, anchor.to_owned()))
-            .is_some()
-        {
+        let key = (session_ix, anchor.to_owned());
+        let removed = self.live_review.note_inputs.remove(&key).is_some();
+        if let Some(controls) = self.live_review.card_controls.get_mut(&key) {
+            controls.work_note_option_id = None;
+        }
+        if removed {
             cx.notify();
         }
+    }
+
+    pub(crate) fn handle_review_revise_click(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        anchor: String,
+        digest: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.live_review.note_for(session_ix, &anchor, &digest) {
+            let input = draft.input.clone();
+            let (composing, raw_note) = {
+                let state = input.read(cx);
+                (state.is_composing(), state.value().to_string())
+            };
+            if composing {
+                self.notice(
+                    self.theme
+                        .tr("Finish composing first.", "请先完成输入法组字。"),
+                    cx,
+                );
+                return;
+            }
+            let trimmed = raw_note.trim().to_owned();
+            if !trimmed.is_empty() {
+                self.send_review_decision(
+                    ReviewDecisionRequest {
+                        session_ix,
+                        msg_ix,
+                        anchor,
+                        digest,
+                        decision: ReviewDecision::Revise,
+                        option_id: None,
+                        note: Some(trimmed),
+                        action_id: None,
+                        state: None,
+                    },
+                    cx,
+                );
+                return;
+            }
+            if let Some(d) = self
+                .live_review
+                .note_inputs
+                .get_mut(&(session_ix, anchor.clone()))
+                .filter(|d| d.digest == digest)
+            {
+                d.mode = NoteMode::Revise;
+                d.missing_note = true;
+            }
+            input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        self.open_review_note(session_ix, anchor, digest, NoteMode::Revise, window, cx);
     }
 
     pub(crate) fn submit_review_revise(
@@ -890,7 +2244,6 @@ impl Workbench {
                 anchor,
                 digest,
                 decision: ReviewDecision::Revise,
-                confirmed: false,
                 option_id: None,
                 note: Some(trimmed),
                 action_id: None,
@@ -922,7 +2275,6 @@ impl Workbench {
             return;
         }
         let map_key = (session_ix, anchor.clone());
-        self.live_review.armed.remove(&map_key);
         self.live_review.errors.remove(&map_key);
         let entry = self
             .live_review
@@ -972,7 +2324,6 @@ impl Workbench {
         let anchor_owned = edit.anchor;
         let digest_owned = edit.digest;
         let map_key = (session_ix, anchor_owned.clone());
-        self.live_review.armed.remove(&map_key);
         self.live_review.errors.remove(&map_key);
         let existing_input = self
             .live_review
@@ -998,9 +2349,6 @@ impl Workbench {
                 window,
                 move |this, state, ev: &InputEvent, _, cx| {
                     if matches!(ev, InputEvent::Change) && !state.read(cx).is_composing() {
-                        this.live_review
-                            .armed
-                            .remove(&(session_ix, sub_anchor.clone()));
                         this.request_genui_preview(
                             session_ix,
                             sub_anchor.clone(),
@@ -1040,7 +2388,6 @@ impl Workbench {
         &mut self,
         session_ix: usize,
         view_anchor: String,
-        anchor_live: Option<String>,
         group_id: String,
         tab_id: String,
         cx: &mut Context<Self>,
@@ -1051,9 +2398,6 @@ impl Workbench {
         self.live_review
             .active_tabs
             .insert((session_ix, view_anchor, group_id), tab_id);
-        if let Some(a) = anchor_live {
-            self.live_review.armed.remove(&(session_ix, a));
-        }
         cx.notify();
     }
 
@@ -1353,7 +2697,6 @@ impl Workbench {
                 anchor,
                 digest,
                 decision: ReviewDecision::Save,
-                confirmed: false,
                 option_id: None,
                 note: None,
                 action_id: None,
@@ -1363,96 +2706,23 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn arm_genui_submit(
+    pub(crate) fn reset_genui_draft(
         &mut self,
         session_ix: usize,
-        msg_ix: usize,
-        anchor: String,
-        digest: String,
-        action_id: String,
+        anchor: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none()
-            || !self.services_ready()
-            || session_ix != self.active
-            || !is_valid_hex64(&anchor)
-            || !is_valid_hex64(&digest)
-            || action_id.trim().is_empty()
-            || self.live_review.is_in_flight(session_ix, &anchor, &digest)
-        {
-            return;
-        }
-        let current_anchor = self
-            .host
-            .as_ref()
-            .and_then(|host| host.message_anchor(session_ix, msg_ix));
-        if current_anchor != Some(anchor.as_str()) {
-            return;
-        }
-        let answers_res = {
-            let Some(base_genui) = self
-                .sessions
-                .get(session_ix)
-                .and_then(|s| s.messages.get(msg_ix))
-                .and_then(|msg| match msg {
-                    crate::Message::Tool {
-                        info: Some(info), ..
-                    } => info
-                        .review
-                        .as_ref()
-                        .filter(|r| r.digest == digest)
-                        .and_then(|r| r.genui.as_ref()),
-                    _ => None,
-                })
-            else {
-                return;
-            };
-            let genui = self
-                .live_review
-                .genui_preview_for(session_ix, &anchor, &digest)
-                .unwrap_or(base_genui);
-            let draft = self
-                .live_review
-                .genui_draft_for(session_ix, &anchor, &digest);
-            if !genui.blocked_reasons.is_empty()
-                || !genui.submit_actions.iter().any(|a| {
-                    a.action_id == action_id
-                        && is_scope_active(
-                            genui,
-                            &a.tab_scope,
-                            &self.live_review,
-                            session_ix,
-                            &anchor,
-                        )
-                        && !is_submit_action_disabled(a, genui, draft, cx)
-                })
-            {
-                return;
-            }
-            collect_answer_summary(genui, draft, self.theme.zh, cx)
-        };
-        let answers = match answers_res {
-            Ok(list) => list,
-            Err(code) => {
-                self.report_genui_input_error(code, cx);
-                return;
-            }
-        };
-        let key = (session_ix, anchor);
+        let key = (session_ix, anchor.to_owned());
+        let had_draft = self.live_review.genui_drafts.remove(&key).is_some();
+        let had_preview = self.live_review.genui_previews.remove(&key).is_some();
+        self.live_review.latest_preview_token.remove(&key);
         self.live_review.errors.remove(&key);
-        self.live_review.armed.insert(
-            key,
-            ArmedConfirm {
-                digest,
-                decision: ReviewDecision::Submit,
-                option_id: Some(action_id),
-                genui_answers: answers,
-            },
-        );
-        cx.notify();
+        if had_draft || had_preview {
+            cx.notify();
+        }
     }
 
-    pub(crate) fn confirm_genui_submit(
+    pub(crate) fn submit_genui(
         &mut self,
         session_ix: usize,
         msg_ix: usize,
@@ -1527,7 +2797,6 @@ impl Workbench {
                 anchor,
                 digest,
                 decision: ReviewDecision::Submit,
-                confirmed: true,
                 option_id: None,
                 note: None,
                 action_id: Some(action_id),
@@ -1537,13 +2806,12 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn arm_review_confirm(
+    pub(crate) fn promote_genui_artifact(
         &mut self,
         session_ix: usize,
+        msg_ix: usize,
         anchor: String,
         digest: String,
-        decision: ReviewDecision,
-        option_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none()
@@ -1551,37 +2819,52 @@ impl Workbench {
             || session_ix != self.active
             || !is_valid_hex64(&anchor)
             || !is_valid_hex64(&digest)
+            || self.live_review.is_in_flight(session_ix, &anchor, &digest)
         {
             return;
         }
-        if decision == ReviewDecision::Pick && option_id.as_deref().is_none_or(str::is_empty) {
+        let current_anchor = self
+            .host
+            .as_ref()
+            .and_then(|host| host.message_anchor(session_ix, msg_ix));
+        if current_anchor != Some(anchor.as_str()) {
             return;
         }
-        if self.live_review.is_in_flight(session_ix, &anchor, &digest) {
+        let can_promote = self
+            .sessions
+            .get(session_ix)
+            .and_then(|s| s.messages.get(msg_ix))
+            .is_some_and(|msg| match msg {
+                crate::Message::Tool {
+                    info: Some(info), ..
+                } => info.review.as_ref().is_some_and(|review| {
+                    review.kind == ReviewKind::Genui
+                        && review.digest == digest
+                        && review.genui.as_ref().is_some_and(|g| g.can_promote)
+                }),
+                _ => false,
+            });
+        if !can_promote {
             return;
         }
-        let key = (session_ix, anchor);
-        self.live_review.errors.remove(&key);
-        self.live_review.armed.insert(
-            key,
-            ArmedConfirm {
-                digest,
-                decision,
-                option_id,
-                genui_answers: Vec::new(),
-            },
-        );
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_review_confirm(
-        &mut self,
-        session_ix: usize,
-        anchor: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let key = (session_ix, anchor.to_owned());
-        if self.live_review.armed.remove(&key).is_some() {
+        let payload = json!({
+            "action": "promoteGenUi",
+            "anchor": anchor,
+            "digest": digest,
+        });
+        if let Some(token) = self.send_service("review", session_ix, payload, cx) {
+            self.live_review
+                .errors
+                .remove(&(session_ix, anchor.clone()));
+            self.live_review.in_flight.insert(
+                token,
+                InFlight {
+                    row_id: session_ix,
+                    anchor,
+                    digest,
+                    decision: ReviewDecision::Open,
+                },
+            );
             cx.notify();
         }
     }
@@ -1646,7 +2929,6 @@ impl Workbench {
             anchor,
             digest,
             decision,
-            confirmed,
             option_id,
             note,
             action_id,
@@ -1669,73 +2951,89 @@ impl Workbench {
         if current_anchor != Some(anchor.as_str()) {
             return;
         }
-        let matches_action = self
+        let review_snapshot = self
             .sessions
             .get(session_ix)
             .and_then(|s| s.messages.get(msg_ix))
-            .is_some_and(|msg| match msg {
+            .and_then(|msg| match msg {
                 crate::Message::Tool {
                     info: Some(info), ..
-                } => info.review.as_ref().is_some_and(|review| {
-                    let option_ok = decision != ReviewDecision::Pick
-                        || option_id
-                            .as_deref()
-                            .is_some_and(|id| review.options.iter().any(|o| o.id == id));
-                    let note_ok = decision != ReviewDecision::Revise
-                        || note.as_deref().is_some_and(|n| !n.trim().is_empty());
-                    let genui_ok = match decision {
-                        ReviewDecision::Save => {
-                            let active_genui = self
-                                .live_review
-                                .genui_preview_for(session_ix, &anchor, &digest)
-                                .or(review.genui.as_ref());
-                            active_genui.is_some_and(|g| g.can_save && g.blocked_reasons.is_empty())
-                                && state.is_some()
-                        }
-                        ReviewDecision::Submit => {
-                            let draft = self
-                                .live_review
-                                .genui_draft_for(session_ix, &anchor, &digest);
-                            let active_genui = self
-                                .live_review
-                                .genui_preview_for(session_ix, &anchor, &digest)
-                                .or(review.genui.as_ref());
-                            confirmed
-                                && state.is_some()
-                                && active_genui.is_some_and(|g| {
-                                    g.blocked_reasons.is_empty()
-                                        && action_id.as_deref().is_some_and(|id| {
-                                            g.submit_actions.iter().any(|a| {
-                                                a.action_id == id
-                                                    && is_scope_active(
-                                                        g,
-                                                        &a.tab_scope,
-                                                        &self.live_review,
-                                                        session_ix,
-                                                        &anchor,
-                                                    )
-                                                    && !is_submit_action_disabled(a, g, draft, cx)
-                                            })
-                                        })
-                                })
-                        }
-                        _ => true,
-                    };
-                    review.digest == digest
-                        && option_ok
-                        && note_ok
-                        && genui_ok
-                        && review
-                            .actions
-                            .iter()
-                            .any(|a| a.id == decision && (!a.confirm || confirmed))
-                }),
-                _ => false,
+                } => info.review.clone(),
+                _ => None,
             });
+        let Some(review) = review_snapshot else {
+            return;
+        };
+        let decision_option_open = review.kind == ReviewKind::Decision
+            && decision == ReviewDecision::Open
+            && option_id.as_deref().is_some_and(|id| {
+                review
+                    .options
+                    .iter()
+                    .any(|o| o.id == id && o.can_open_artifact)
+            });
+        let option_ok = decision != ReviewDecision::Pick
+            || option_id.as_deref().is_some_and(|id| {
+                review.options.iter().any(|o| o.id == id)
+                    || review.work_options.iter().any(|o| o.id == id)
+            });
+        let note_ok = decision != ReviewDecision::Revise
+            || note.as_deref().is_some_and(|n| !n.trim().is_empty());
+        let genui_ok = match decision {
+            ReviewDecision::Save => {
+                let active_genui = self
+                    .live_review
+                    .genui_preview_for(session_ix, &anchor, &digest)
+                    .or(review.genui.as_ref());
+                active_genui.is_some_and(|g| g.can_save && g.blocked_reasons.is_empty())
+                    && state.is_some()
+            }
+            ReviewDecision::Submit if review.kind == ReviewKind::BotWorkRequest => {
+                !review.work_questions.is_empty()
+                    || review
+                        .work_elicitation
+                        .as_ref()
+                        .is_some_and(|e| e.kind == "form")
+            }
+            ReviewDecision::Submit => {
+                let draft = self
+                    .live_review
+                    .genui_draft_for(session_ix, &anchor, &digest);
+                let active_genui = self
+                    .live_review
+                    .genui_preview_for(session_ix, &anchor, &digest)
+                    .or(review.genui.as_ref());
+                state.is_some()
+                    && active_genui.is_some_and(|g| {
+                        g.blocked_reasons.is_empty()
+                            && action_id.as_deref().is_some_and(|id| {
+                                g.submit_actions.iter().any(|a| {
+                                    a.action_id == id
+                                        && is_scope_active(
+                                            g,
+                                            &a.tab_scope,
+                                            &self.live_review,
+                                            session_ix,
+                                            &anchor,
+                                        )
+                                        && !is_submit_action_disabled(a, g, draft, cx)
+                                })
+                            })
+                    })
+            }
+            _ => true,
+        };
+        let matches_action = review.digest == digest
+            && option_ok
+            && note_ok
+            && genui_ok
+            && (decision_option_open || review.actions.iter().any(|a| a.id == decision));
         if !matches_action {
             return;
         }
-        if self.live_review.is_in_flight(session_ix, &anchor, &digest) {
+        if self.live_review.is_in_flight(session_ix, &anchor, &digest)
+            || self.live_review.is_report_dialog_open(session_ix, &anchor)
+        {
             return;
         }
 
@@ -1744,8 +3042,7 @@ impl Workbench {
         payload.insert("anchor".into(), json!(anchor));
         payload.insert("decision".into(), json!(decision.as_str()));
         payload.insert("digest".into(), json!(digest));
-        payload.insert("confirmed".into(), json!(confirmed));
-        if decision == ReviewDecision::Pick
+        if (decision == ReviewDecision::Pick || decision_option_open)
             && let Some(id) = option_id
         {
             payload.insert("optionId".into(), json!(id));
@@ -1768,6 +3065,279 @@ impl Workbench {
             payload.insert("state".into(), Value::Object(map));
         }
 
+        // Attach per-card structured control selections (SSH, Bot target, Channel reply, Marketplace).
+        let controls = self.live_review.controls_for(session_ix, &anchor, &digest);
+        match review.kind {
+            ReviewKind::SshAccess
+                if matches!(decision, ReviewDecision::Confirm | ReviewDecision::Use) =>
+            {
+                let duration = controls
+                    .and_then(|c| c.ssh_duration)
+                    .or_else(|| review.ssh_access.as_ref().map(|cfg| cfg.default_duration));
+                if let Some(d) = duration {
+                    payload.insert("durationMinutes".into(), json!(d));
+                }
+            }
+            ReviewKind::SshExec
+                if decision == ReviewDecision::Confirm
+                    && review
+                        .ssh_exec
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.phase == "pending_exec" && cfg.can_canary) =>
+            {
+                let cfg = review.ssh_exec.as_ref().unwrap();
+                let canary = controls
+                    .and_then(|c| c.ssh_canary)
+                    .unwrap_or(cfg.default_canary);
+                payload.insert("canary".into(), json!(canary));
+                if canary {
+                    let alias = controls
+                        .and_then(|c| c.ssh_canary_alias.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&cfg.canary_alias);
+                    if !alias.is_empty() {
+                        payload.insert("canaryAlias".into(), json!(alias));
+                    }
+                }
+            }
+            ReviewKind::BotTargetAccess
+                if matches!(
+                    decision,
+                    ReviewDecision::Use | ReviewDecision::All | ReviewDecision::Confirm
+                ) && review.bot_target.as_ref().is_some_and(|cfg| !cfg.handoff) =>
+            {
+                let cfg = review.bot_target.as_ref().unwrap();
+                if cfg.can_lower_to_read
+                    && let Some(level) = controls.and_then(|c| c.bot_level.as_deref())
+                {
+                    payload.insert("level".into(), json!(level));
+                }
+                if !cfg.has_requested_project {
+                    let all_projects = cfg.can_all_projects
+                        && controls.and_then(|c| c.bot_all_projects).unwrap_or(false);
+                    if all_projects {
+                        payload.insert("projectMode".into(), json!("all_projects"));
+                    } else {
+                        let indices: Vec<usize> = controls
+                            .and_then(|c| c.bot_project_indices.clone())
+                            .unwrap_or_else(|| {
+                                cfg.projects
+                                    .iter()
+                                    .filter(|p| p.selected)
+                                    .map(|p| p.index)
+                                    .collect()
+                            });
+                        payload.insert("projectMode".into(), json!("selected_projects"));
+                        payload.insert("projectIndices".into(), json!(indices));
+                    }
+                }
+            }
+            ReviewKind::BotChannelReply if decision == ReviewDecision::Confirm => {
+                if let Some(input) = controls.and_then(|c| c.channel_text.as_ref()) {
+                    let st = input.read(cx);
+                    if st.is_composing() {
+                        self.notice(
+                            self.theme
+                                .tr("Finish composing first.", "请先完成输入法组字。"),
+                            cx,
+                        );
+                        return;
+                    }
+                    payload.insert("text".into(), json!(st.value().to_string()));
+                }
+            }
+            ReviewKind::MarketPublish if decision == ReviewDecision::Confirm => {
+                if let Some(cfg) = review.market_publish.as_ref() {
+                    if cfg.can_choose_visibility {
+                        let vis = controls
+                            .and_then(|c| c.market_visibility.as_deref())
+                            .unwrap_or(&cfg.default_visibility);
+                        payload.insert("visibility".into(), json!(vis));
+                    }
+                    if let Some(input) = controls.and_then(|c| c.market_notes.as_ref()) {
+                        let st = input.read(cx);
+                        if st.is_composing() {
+                            self.notice(
+                                self.theme
+                                    .tr("Finish composing first.", "请先完成输入法组字。"),
+                                cx,
+                            );
+                            return;
+                        }
+                        payload.insert("notes".into(), json!(st.value().to_string()));
+                    }
+                    if let Some(input) = controls.and_then(|c| c.market_handle.as_ref()) {
+                        let st = input.read(cx);
+                        if st.is_composing() {
+                            self.notice(
+                                self.theme
+                                    .tr("Finish composing first.", "请先完成输入法组字。"),
+                                cx,
+                            );
+                            return;
+                        }
+                        let trimmed = st.value().trim().to_owned();
+                        if !trimmed.is_empty() {
+                            payload.insert("handle".into(), json!(trimmed));
+                        }
+                    }
+                }
+            }
+            ReviewKind::BotWorkRequest if decision == ReviewDecision::Submit => {
+                if !review.work_questions.is_empty() {
+                    let mut answers = Vec::new();
+                    for (q_idx, q) in review.work_questions.iter().enumerate() {
+                        let draft = controls.and_then(|c| c.work_answers.get(&q_idx));
+                        let choices = draft.map(|d| d.choices.clone()).unwrap_or_default();
+                        let text = if let Some(input) = draft.and_then(|d| d.text.as_ref()) {
+                            let st = input.read(cx);
+                            if st.is_composing() {
+                                self.notice(
+                                    self.theme
+                                        .tr("Finish composing first.", "请先完成输入法组字。"),
+                                    cx,
+                                );
+                                return;
+                            }
+                            let trimmed = st.value().trim().to_owned();
+                            (!trimmed.is_empty()).then_some(trimmed)
+                        } else {
+                            None
+                        };
+                        if !choices.is_empty() || (q.allows_text && text.is_some()) {
+                            let mut item = serde_json::Map::new();
+                            item.insert("question".into(), json!(q_idx));
+                            item.insert("choices".into(), json!(choices));
+                            if let Some(t) = text {
+                                item.insert("text".into(), json!(t));
+                            }
+                            answers.push(Value::Object(item));
+                        }
+                    }
+                    payload.insert("answers".into(), Value::Array(answers));
+                } else if let Some(elic) = review
+                    .work_elicitation
+                    .as_ref()
+                    .filter(|e| e.kind == "form")
+                {
+                    let mut values = serde_json::Map::new();
+                    for field in &elic.fields {
+                        match field.field_type.as_str() {
+                            "boolean" => {
+                                let v = controls
+                                    .and_then(|c| c.work_form_bool.get(&field.key).copied())
+                                    .or(field.default_bool);
+                                if let Some(b) = v {
+                                    values.insert(field.key.clone(), json!(b));
+                                } else if field.required {
+                                    values.insert(field.key.clone(), json!(false));
+                                }
+                            }
+                            "choice" => {
+                                let picked = controls
+                                    .and_then(|c| c.work_form_choices.get(&field.key))
+                                    .and_then(|v| v.first().cloned())
+                                    .or_else(|| field.default_text.clone());
+                                if let Some(val) = picked {
+                                    values.insert(field.key.clone(), json!(val));
+                                }
+                            }
+                            "choices" => {
+                                let picked = controls
+                                    .and_then(|c| c.work_form_choices.get(&field.key).cloned())
+                                    .unwrap_or_else(|| field.default_choices.clone());
+                                if !picked.is_empty() || field.required {
+                                    values.insert(field.key.clone(), json!(picked));
+                                }
+                            }
+                            "number" | "integer" => {
+                                let raw = if let Some(input) =
+                                    controls.and_then(|c| c.work_form_text.get(&field.key))
+                                {
+                                    let st = input.read(cx);
+                                    if st.is_composing() {
+                                        self.notice(
+                                            self.theme.tr(
+                                                "Finish composing first.",
+                                                "请先完成输入法组字。",
+                                            ),
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    st.value().trim().to_owned()
+                                } else {
+                                    field.default_text.clone().unwrap_or_default()
+                                };
+                                if !raw.is_empty() {
+                                    if field.field_type == "integer" {
+                                        let Ok(n) = raw.parse::<i64>() else {
+                                            self.notice(
+                                                self.theme.tr(
+                                                    "Enter a valid integer.",
+                                                    "请输入有效整数。",
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        };
+                                        values.insert(field.key.clone(), json!(n));
+                                    } else {
+                                        let Ok(n) = raw.parse::<f64>() else {
+                                            self.notice(
+                                                self.theme.tr(
+                                                    "Enter a valid number.",
+                                                    "请输入有效数字。",
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        };
+                                        if !n.is_finite() {
+                                            self.notice(
+                                                self.theme.tr(
+                                                    "Enter a finite number.",
+                                                    "请输入有效数字。",
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        values.insert(field.key.clone(), json!(n));
+                                    }
+                                }
+                            }
+                            _ => {
+                                let raw = if let Some(input) =
+                                    controls.and_then(|c| c.work_form_text.get(&field.key))
+                                {
+                                    let st = input.read(cx);
+                                    if st.is_composing() {
+                                        self.notice(
+                                            self.theme.tr(
+                                                "Finish composing first.",
+                                                "请先完成输入法组字。",
+                                            ),
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    st.value().to_string()
+                                } else {
+                                    field.default_text.clone().unwrap_or_default()
+                                };
+                                if !raw.is_empty() || field.required {
+                                    values.insert(field.key.clone(), json!(raw));
+                                }
+                            }
+                        }
+                    }
+                    payload.insert("values".into(), Value::Object(values));
+                }
+            }
+            _ => {}
+        }
+
         if let Some(cancel) = self
             .live_review
             .html
@@ -1778,7 +3348,6 @@ impl Workbench {
 
         if let Some(token) = self.send_service("review", session_ix, Value::Object(payload), cx) {
             let key = (session_ix, anchor.clone());
-            self.live_review.armed.remove(&key);
             self.live_review.errors.remove(&key);
             self.live_review.in_flight.insert(
                 token,
@@ -1855,10 +3424,14 @@ impl Workbench {
     }
 
     pub(crate) fn cancel_live_review_html(&mut self, cx: &mut Context<Self>) {
-        let had_active = self.live_review.html.active_cancellable_target().is_some();
+        let had_active = self.live_review.html.active_cancellable_target().is_some()
+            || self.live_review.decision_html_guard.is_some()
+            || !self.live_review.decision_html_in_flight.is_empty();
         if let Some(target) = self.live_review.html.cancel_active() {
             self.send_cancel_html(target, cx);
         }
+        self.live_review.decision_html_in_flight.clear();
+        self.live_review.decision_html_guard = None;
         if had_active {
             cx.notify();
         }
@@ -1873,9 +3446,25 @@ impl Workbench {
             .live_review
             .html
             .active_cancellable_target()
-            .is_some_and(|t| t.row_id == row_id);
+            .is_some_and(|t| t.row_id == row_id)
+            || self
+                .live_review
+                .decision_html_guard
+                .as_ref()
+                .is_some_and(|(r, _)| *r == row_id);
         if let Some(target) = self.live_review.html.cancel_active_for_row(row_id) {
             self.send_cancel_html(target, cx);
+        }
+        self.live_review
+            .decision_html_in_flight
+            .retain(|_, v| v.row_id != row_id);
+        if self
+            .live_review
+            .decision_html_guard
+            .as_ref()
+            .is_some_and(|(r, _)| *r == row_id)
+        {
+            self.live_review.decision_html_guard = None;
         }
         if had_active {
             cx.notify();
@@ -1951,7 +3540,6 @@ impl Workbench {
         }
 
         let key = (session_ix, anchor.clone());
-        self.live_review.armed.remove(&key);
         self.live_review.errors.remove(&key);
 
         let payload = json!({
@@ -2077,6 +3665,7 @@ impl Workbench {
                             handle,
                             document,
                             bridge_token,
+                            read_only,
                             ..
                         } = resp;
                         match html_window::open(document, bridge_token, self.theme.zh) {
@@ -2084,7 +3673,7 @@ impl Workbench {
                                 let generation = self
                                     .live_review
                                     .html
-                                    .enter_window_open(target, handle, guard, None);
+                                    .enter_window_open(target, handle, read_only, guard, None);
                                 let task = cx.spawn(async move |this, cx| {
                                     let outcome = rx.recv().await;
                                     let _ = this.update(cx, |app, cx| {
@@ -2125,7 +3714,8 @@ impl Workbench {
         outcome: Result<Result<String, &'static str>, async_channel::RecvError>,
         cx: &mut Context<Self>,
     ) {
-        let Some((target, handle)) = self.live_review.html.take_window_open(generation) else {
+        let Some((target, handle, read_only)) = self.live_review.html.take_window_open(generation)
+        else {
             return;
         };
         let cancel = html::HtmlCancelTarget {
@@ -2134,6 +3724,11 @@ impl Workbench {
             digest: target.digest.clone(),
             handle: handle.clone(),
         };
+        if read_only {
+            self.send_cancel_html(cancel, cx);
+            cx.notify();
+            return;
+        }
         match outcome {
             Err(_) => {
                 self.send_cancel_html(cancel, cx);
@@ -2180,6 +3775,7 @@ impl Workbench {
                     }
                 }
                 Ok(html::ParsedWindowResult::Action(action)) => {
+                    let decision = action.decision();
                     if !self.find_openable_html_review(
                         target.row_id,
                         &target.anchor,
@@ -2187,12 +3783,32 @@ impl Workbench {
                     ) {
                         self.send_cancel_html(cancel, cx);
                     } else {
-                        self.live_review
-                            .errors
-                            .remove(&(target.row_id, target.anchor.clone()));
-                        self.live_review
-                            .html
-                            .enter_confirming(target, handle, action);
+                        let payload = json!({
+                            "action": "answerHtml",
+                            "anchor": target.anchor,
+                            "digest": target.digest,
+                            "handle": handle,
+                            "result": action.to_result_json(),
+                        });
+                        if let Some(token) = self.send_service("review", target.row_id, payload, cx)
+                        {
+                            self.live_review
+                                .errors
+                                .remove(&(target.row_id, target.anchor.clone()));
+                            self.live_review
+                                .html
+                                .begin_answering(token, target, decision);
+                        } else {
+                            self.send_cancel_html(cancel, cx);
+                            self.live_review.errors.insert(
+                                (target.row_id, target.anchor),
+                                CardError {
+                                    digest: target.digest,
+                                    code: "request_failed".into(),
+                                    decision,
+                                },
+                            );
+                        }
                     }
                 }
             },
@@ -2200,69 +3816,210 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn confirm_html_genui(
+    pub(super) fn sync_problem_report_cloud_status(&mut self, cx: &mut Context<Self>) {
+        let next = if !self.settings.use_kettu_cloud || self.is_remote_workspace() {
+            Some(false)
+        } else if self.live_account_loaded() {
+            Some(self.live_account_signed_in())
+        } else {
+            self.load_live_account(cx);
+            None
+        };
+        if self.live_review.cloud_report_ready != next {
+            self.live_review.cloud_report_ready = next;
+            cx.notify();
+        }
+    }
+
+    fn send_cancel_problem_report_save(
         &mut self,
-        session_ix: usize,
+        row_id: usize,
         anchor: String,
         digest: String,
+        save_token: String,
         cx: &mut Context<Self>,
     ) {
-        let Some((target, handle, action)) = self
-            .live_review
-            .html
-            .take_confirming_matching(session_ix, &anchor, &digest)
-        else {
-            return;
-        };
-        let decision = action.decision();
-        if !self.find_openable_html_review(target.row_id, &target.anchor, &target.digest) {
-            self.send_cancel_html(
-                html::HtmlCancelTarget {
-                    row_id: target.row_id,
-                    anchor: target.anchor.clone(),
-                    digest: target.digest.clone(),
-                    handle,
-                },
+        if self.live.is_some()
+            && self.services_ready()
+            && let Some(tok) = self.send_service(
+                "review",
+                row_id,
+                json!({
+                    "action": "cancelProblemReportSave",
+                    "anchor": anchor,
+                    "digest": digest,
+                    "saveToken": save_token,
+                }),
+                cx,
+            )
+        {
+            self.live_review.report_cancel_tokens.insert(tok);
+        }
+    }
+
+    fn save_problem_report_locally(&mut self, save: PendingReportSave, cx: &mut Context<Self>) {
+        let PendingReportSave {
+            row_id,
+            anchor,
+            digest,
+            save_token,
+            zip_base64,
+            fallback_reason,
+        } = save;
+        if matches!(
+            fallback_reason.as_deref(),
+            Some("signed_out" | "unauthorized")
+        ) {
+            self.live_review.cloud_report_ready = Some(false);
+        }
+        let t = self.theme;
+        let Some(home) = std::env::home_dir() else {
+            self.send_cancel_problem_report_save(
+                row_id,
+                anchor.clone(),
+                digest.clone(),
+                save_token,
                 cx,
             );
             self.live_review.errors.insert(
-                (target.row_id, target.anchor),
+                (row_id, anchor),
                 CardError {
-                    digest: target.digest,
-                    code: "conflict".into(),
-                    decision,
+                    digest,
+                    code: "report_save_failed".into(),
+                    decision: ReviewDecision::Confirm,
                 },
             );
             cx.notify();
             return;
+        };
+        if let Some(reason) = fallback_reason.as_deref() {
+            let hint = match reason {
+                "network" => t.tr(
+                    "Could not reach Kettu. Choose where to save the report locally.",
+                    "无法连接 Kettu，请选择本地路径保存报告。",
+                ),
+                _ => t.tr(
+                    "Not signed in to Kettu cloud. Choose where to save the report locally.",
+                    "当前未登录 Kettu 云端，请选择本地路径保存报告。",
+                ),
+            };
+            self.notice(hint, cx);
         }
+        let dialog_key = (row_id, anchor.clone());
+        self.live_review
+            .report_dialog_open
+            .insert(dialog_key.clone());
+        let dialog = cx.prompt_for_new_path(&home, Some("kettu-report.zip"));
+        cx.spawn(async move |this, cx| {
+            enum SaveOutcome {
+                Cancelled,
+                Saved,
+                Failed,
+            }
+            let outcome = match dialog.await {
+                Ok(Ok(None)) => SaveOutcome::Cancelled,
+                Ok(Ok(Some(mut path))) => {
+                    if path.extension().is_none() {
+                        path.set_extension("zip");
+                    }
+                    let ok = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::settings_live::system::diagnostics::save_report_zip(
+                                &path,
+                                &zip_base64,
+                            )
+                            .is_ok()
+                        })
+                        .await;
+                    if ok {
+                        SaveOutcome::Saved
+                    } else {
+                        SaveOutcome::Failed
+                    }
+                }
+                _ => SaveOutcome::Failed,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.live_review.report_dialog_open.remove(&dialog_key);
+                match outcome {
+                    SaveOutcome::Cancelled => {
+                        this.send_cancel_problem_report_save(
+                            row_id, anchor, digest, save_token, cx,
+                        );
+                        cx.notify();
+                    }
+                    SaveOutcome::Failed => {
+                        this.send_cancel_problem_report_save(
+                            row_id,
+                            anchor.clone(),
+                            digest.clone(),
+                            save_token,
+                            cx,
+                        );
+                        this.live_review.errors.insert(
+                            (row_id, anchor),
+                            CardError {
+                                digest,
+                                code: "report_save_failed".into(),
+                                decision: ReviewDecision::Confirm,
+                            },
+                        );
+                        this.notice(
+                            t.tr(
+                                "Could not save the report. Choose a new .zip file.",
+                                "无法保存报告，请选择一个新的 .zip 文件。",
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    SaveOutcome::Saved => {
+                        let payload = json!({
+                            "action": "completeProblemReportSave",
+                            "anchor": anchor,
+                            "digest": digest,
+                            "saveToken": save_token,
+                        });
+                        if let Some(tok) = this.send_service("review", row_id, payload, cx) {
+                            this.live_review.errors.remove(&(row_id, anchor.clone()));
+                            this.live_review.report_save_in_flight.insert(
+                                tok,
+                                ReportSaveInFlight {
+                                    row_id,
+                                    anchor,
+                                    digest,
+                                },
+                            );
+                        } else {
+                            this.live_review.errors.insert(
+                                (row_id, anchor),
+                                CardError {
+                                    digest,
+                                    code: "request_failed".into(),
+                                    decision: ReviewDecision::Confirm,
+                                },
+                            );
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
 
-        let payload = json!({
-            "action": "answerHtml",
-            "anchor": target.anchor,
-            "digest": target.digest,
-            "handle": handle,
-            "confirmed": true,
-            "result": action.to_result_json(),
-        });
-        if let Some(token) = self.send_service("review", target.row_id, payload, cx) {
-            self.live_review
-                .errors
-                .remove(&(target.row_id, target.anchor.clone()));
-            self.live_review
-                .html
-                .begin_answering(token, target, decision);
-        } else {
-            self.live_review.errors.insert(
-                (target.row_id, target.anchor),
-                CardError {
-                    digest: target.digest,
-                    code: "request_failed".into(),
-                    decision,
-                },
-            );
+    fn open_bot_create_from_review(
+        &mut self,
+        prefill: ReviewBotCreatePrefill,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if prefill.session_id.trim().is_empty() || prefill.entry_id.trim().is_empty() {
+            return;
         }
-        cx.notify();
+        self.cancel_live_review_html(cx);
+        self.open_live_bot_create_prefilled(prefill.into_bots_prefill(), window, cx);
     }
 
     pub(crate) fn receive_review(
@@ -2270,10 +4027,228 @@ impl Workbench {
         id: usize,
         token: u32,
         result: Result<Value, String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if token == 0
+            && let Ok(ref value) = result
+            && value["event"].as_str() == Some("decisionRenderRequest")
+        {
+            self.handle_live_decision_render_push(value, cx);
+            return;
+        }
         if id >= self.sessions.len() {
+            return;
+        }
+        if let Some(link_req) = self.live_review.bot_link_in_flight.remove(&token) {
+            if link_req.row_id == id {
+                match result {
+                    Ok(value) if value["ok"] == true && value["botLink"] == true => {
+                        if let Some(open_mem) = value.get("openMemory").filter(|v| v.is_object()) {
+                            if self.active == id {
+                                let layer = open_mem["layer"].as_str().unwrap_or("");
+                                let entry_id = open_mem["entryId"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(str::to_owned);
+                                match layer {
+                                    "global" => {
+                                        if let Some(eid) = entry_id {
+                                            self.cancel_live_review_html(cx);
+                                            self.open_live_memory_entry_by_id(
+                                                crate::memory_live::MemoryScope::Global,
+                                                eid,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    "project" => {
+                                        if let (Some(project), Some(eid)) = (
+                                            open_mem["project"]
+                                                .as_str()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .map(str::to_owned),
+                                            entry_id,
+                                        ) {
+                                            self.cancel_live_review_html(cx);
+                                            self.open_live_memory_entry_by_id(
+                                                crate::memory_live::MemoryScope::Project {
+                                                    project,
+                                                },
+                                                eid,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    "bot" => {
+                                        if let Some(bot_id) = open_mem["botId"]
+                                            .as_str()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .map(str::to_owned)
+                                        {
+                                            self.cancel_live_review_html(cx);
+                                            self.open_bot_memory_section(&bot_id, window, cx);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(raw_prefill) =
+                            value.get("editBotCreate").filter(|v| !v.is_null())
+                        {
+                            if let Ok(prefill) = serde_json::from_value::<ReviewBotCreatePrefill>(
+                                raw_prefill.clone(),
+                            ) && self.active == id
+                            {
+                                self.open_bot_create_from_review(prefill, window, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(revealed) = value["revealedFile"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let msg = if self.theme.zh {
+                                format!("已在文件管理器中定位 {revealed}。")
+                            } else {
+                                format!("Revealed {revealed} in file manager.")
+                            };
+                            self.notice(msg, cx);
+                            cx.notify();
+                            return;
+                        }
+                        let open_space_path = value["openBotSpacePath"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned);
+                        let open_session_id = value["openSessionId"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned);
+                        let open_bot_id = value["openBotId"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned);
+                        let copied = value["copied"] == true;
+                        if copied {
+                            self.notice(
+                                self.theme
+                                    .tr("Copied as your own session.", "已复制为你的普通会话。"),
+                                cx,
+                            );
+                        }
+                        if self.active == id {
+                            if let Some(sid) = open_session_id {
+                                self.cancel_live_review_html(cx);
+                                if !self.open_live_bot_session_in_thread(&sid, window, cx) {
+                                    if let Some(bot_id) = open_bot_id {
+                                        self.navigate(crate::Page::Bots, window, cx);
+                                        self.select_live_bot(bot_id, window, cx);
+                                        self.notice(
+                                            self.theme.tr(
+                                                "Opened the Bot page; this work session is not in the sidebar yet.",
+                                                "已跳转到 Bot 页面；该工作会话尚未加载到侧栏列表。",
+                                            ),
+                                            cx,
+                                        );
+                                    } else if !copied {
+                                        self.notice(
+                                            self.theme.tr(
+                                                "This work session is not loaded in the sidebar yet.",
+                                                "该工作会话尚未加载到侧栏列表中。",
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            } else if let Some(bot_id) = open_bot_id {
+                                self.cancel_live_review_html(cx);
+                                if let Some(space_path) = open_space_path {
+                                    self.open_live_bot_space_file(bot_id, space_path, window, cx);
+                                } else {
+                                    self.navigate(crate::Page::Bots, window, cx);
+                                    self.select_live_bot(bot_id, window, cx);
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        self.live_review.errors.insert(
+                            (id, link_req.anchor),
+                            CardError {
+                                digest: link_req.digest,
+                                code: "request_failed".into(),
+                                decision: ReviewDecision::Open,
+                            },
+                        );
+                    }
+                    Err(code) => {
+                        self.live_review.errors.insert(
+                            (id, link_req.anchor),
+                            CardError {
+                                digest: link_req.digest,
+                                code,
+                                decision: ReviewDecision::Open,
+                            },
+                        );
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.live_review.report_cancel_tokens.remove(&token) {
+            return;
+        }
+        if let Some(save_req) = self.live_review.report_save_in_flight.remove(&token) {
+            if save_req.row_id == id {
+                let key = (id, save_req.anchor.clone());
+                match result {
+                    Ok(value)
+                        if value["ok"] == true
+                            && value["anchor"].as_str() == Some(save_req.anchor.as_str())
+                            && value["digest"].as_str() == Some(save_req.digest.as_str()) =>
+                    {
+                        self.live_review.errors.remove(&key);
+                        self.live_review.awaiting_sync.insert(
+                            key,
+                            AwaitingSync {
+                                digest: save_req.digest,
+                                decision: ReviewDecision::Confirm,
+                            },
+                        );
+                        self.notice(
+                            self.theme.tr("Report saved locally.", "报告已保存到本地。"),
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        self.live_review.errors.insert(
+                            key,
+                            CardError {
+                                digest: save_req.digest,
+                                code: "conflict".into(),
+                                decision: ReviewDecision::Confirm,
+                            },
+                        );
+                    }
+                    Err(code) => {
+                        self.live_review.errors.insert(
+                            key,
+                            CardError {
+                                digest: save_req.digest,
+                                code,
+                                decision: ReviewDecision::Confirm,
+                            },
+                        );
+                    }
+                }
+            }
+            cx.notify();
             return;
         }
         if self.live_review.html.take_cancel_token(token) {
@@ -2298,6 +4273,144 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if let Some(media_key) = self.live_review.media_in_flight.remove(&token) {
+            if media_key.row_id == id {
+                match result {
+                    Ok(value)
+                        if value["ok"] == true
+                            && value["media"] == true
+                            && value["mimeType"].is_string()
+                            && value["dataBase64"].is_string() =>
+                    {
+                        let mime = value["mimeType"].as_str().unwrap_or_default().to_owned();
+                        let b64 = value["dataBase64"].as_str().unwrap_or_default().to_owned();
+                        let bg_key = media_key.clone();
+                        cx.spawn(async move |this, cx| {
+                            let decoded = cx
+                                .background_executor()
+                                .spawn(async move { media::decode_decision_image(&mime, &b64) })
+                                .await;
+                            let _ = this.update(cx, |app, cx| {
+                                let entry = match decoded {
+                                    Some(image) => media::MediaEntry::Loaded(image),
+                                    None => media::MediaEntry::Failed("decode_failed".into()),
+                                };
+                                app.live_review.decision_media.insert(bg_key, entry);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Ok(_) => {
+                        self.live_review.decision_media.insert(
+                            media_key,
+                            media::MediaEntry::Failed("request_failed".into()),
+                        );
+                    }
+                    Err(code) => {
+                        self.live_review
+                            .decision_media
+                            .insert(media_key, media::MediaEntry::Failed(code));
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(dec_html) = self.live_review.decision_html_in_flight.remove(&token) {
+            if dec_html.row_id == id {
+                match result {
+                    Ok(value)
+                        if value["ok"] == true
+                            && value["decisionHtml"] == true
+                            && value["document"].is_string()
+                            && value["bridgeToken"].is_string() =>
+                    {
+                        let doc = value["document"].as_str().unwrap_or_default().to_owned();
+                        let bridge = value["bridgeToken"].as_str().unwrap_or_default().to_owned();
+                        match html_window::open(doc, bridge, self.theme.zh) {
+                            Ok((guard, _rx)) => {
+                                self.live_review.decision_html_guard = Some((id, guard));
+                            }
+                            Err(code) => {
+                                self.live_review.errors.insert(
+                                    (id, dec_html.anchor),
+                                    CardError {
+                                        digest: dec_html.digest,
+                                        code: code.to_owned(),
+                                        decision: ReviewDecision::Open,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        self.live_review.errors.insert(
+                            (id, dec_html.anchor),
+                            CardError {
+                                digest: dec_html.digest,
+                                code: "request_failed".into(),
+                                decision: ReviewDecision::Open,
+                            },
+                        );
+                    }
+                    Err(code) => {
+                        self.live_review.errors.insert(
+                            (id, dec_html.anchor),
+                            CardError {
+                                digest: dec_html.digest,
+                                code,
+                                decision: ReviewDecision::Open,
+                            },
+                        );
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(fa_op) = self.live_review.file_access_in_flight.remove(&token) {
+            if fa_op.row_id == id {
+                match result {
+                    Ok(value) if value["ok"] == true => {
+                        let msg = if fa_op.op == "openSettings" {
+                            self.theme.tr(
+                                "Opened macOS Privacy & Security settings. Return and click Check access after enabling.",
+                                "已打开 macOS 隐私与安全性设置。开启后返回点击“检查权限”。",
+                            )
+                        } else {
+                            self.theme.tr(
+                                "Requested Kettu reopen to apply Full Disk Access.",
+                                "已请求重新打开 Kettu 使完全磁盘访问权限生效。",
+                            )
+                        };
+                        self.notice(msg, cx);
+                    }
+                    Ok(_) => {
+                        self.live_review.errors.insert(
+                            (id, fa_op.anchor),
+                            CardError {
+                                digest: fa_op.digest,
+                                code: "request_failed".into(),
+                                decision: ReviewDecision::Confirm,
+                            },
+                        );
+                    }
+                    Err(code) => {
+                        self.live_review.errors.insert(
+                            (id, fa_op.anchor),
+                            CardError {
+                                digest: fa_op.digest,
+                                code,
+                                decision: ReviewDecision::Confirm,
+                            },
+                        );
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         if self.live_review.is_preview_token(token) {
             if let PreviewOutcome::RetryBase { anchor, digest } =
                 self.live_review.apply_preview_response(id, token, result)
@@ -2307,13 +4420,32 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let open_artifact_id = self.live_review.apply_response(id, token, result);
-        if let Some(artifact_id) = open_artifact_id
-            && self.active == id
-        {
-            self.cancel_live_review_html(cx);
-            self.page = crate::Page::Artifacts;
-            self.open_live_artifact(artifact_id, cx);
+        match self.live_review.apply_response(id, token, result) {
+            ApplyOutcome::OpenArtifact(artifact_id) if self.active == id => {
+                self.cancel_live_review_html(cx);
+                self.page = crate::Page::Artifacts;
+                self.open_live_artifact(artifact_id, cx);
+            }
+            ApplyOutcome::ReportSent(report_id) => {
+                let msg = match report_id {
+                    Some(code) => {
+                        if self.theme.zh {
+                            format!("问题报告已发送 ({code})。")
+                        } else {
+                            format!("Problem report sent ({code}).")
+                        }
+                    }
+                    None => self
+                        .theme
+                        .tr("Problem report sent.", "问题报告已发送。")
+                        .to_owned(),
+                };
+                self.notice(msg, cx);
+            }
+            ApplyOutcome::ReportSaveRequired(save) => {
+                self.save_problem_report_locally(*save, cx);
+            }
+            ApplyOutcome::OpenArtifact(_) | ApplyOutcome::None => {}
         }
         cx.notify();
     }
@@ -2361,9 +4493,9 @@ mod tests {
             ],
             "warning": "Visual media not rendered inline",
             "actions": [
-                { "id": "pick", "style": "primary", "confirm": true },
+                { "id": "pick", "style": "primary" },
                 { "id": "revise", "style": "secondary" },
-                { "id": "none", "style": "secondary", "confirm": true }
+                { "id": "none", "style": "secondary" }
             ]
         });
         let parsed: Review = serde_json::from_value(raw).expect("valid decision review");
@@ -2374,7 +4506,7 @@ mod tests {
         assert!(parsed.options[0].recommended);
         assert!(parsed.options[1].current);
         assert_eq!(parsed.actions.len(), 3);
-        assert!(parsed.actions[0].confirm);
+        assert_eq!(parsed.actions[0].id, ReviewDecision::Pick);
 
         let blocking = json!({
             "kind": "ssh_exec",
@@ -2398,6 +4530,155 @@ mod tests {
         assert_eq!(parsed_future.kind, ReviewKind::Unknown);
         assert_eq!(parsed_future.status, ReviewStatus::Unknown);
         assert_eq!(parsed_future.unsupported, Some(ReviewUnsupported::Unknown));
+
+        let bot_delivery: Review = serde_json::from_value(json!({
+            "kind": "bot_delivery",
+            "status": "pending",
+            "digest": hex('d'),
+            "risk": "caution",
+            "op": "choose",
+            "summary": "Fixed flaky test",
+            "botDelivery": {
+                "base": "main",
+                "waits": true,
+                "diffSummary": "+12 -3 · 2 files",
+                "checks": [{ "name": "vitest", "ok": true, "count": 42 }],
+                "checksMs": 3200,
+                "steps": [{ "kind": "push", "state": "done" }, { "kind": "pr", "state": "failed", "pr": 88 }],
+                "noRule": true,
+                "stuckStep": "pr",
+                "stuckFailed": true
+            },
+            "botLinks": [
+                { "key": "open_session", "label": "Fix test", "meta": "Kettu", "kind": "session", "clickable": true }
+            ],
+            "actions": [
+                { "id": "confirm", "style": "primary" },
+                { "id": "use", "style": "secondary" },
+                { "id": "decline", "style": "danger" }
+            ]
+        }))
+        .expect("bot_delivery review");
+        assert_eq!(bot_delivery.kind, ReviewKind::BotDelivery);
+        assert_eq!(
+            bot_delivery
+                .bot_delivery
+                .as_ref()
+                .and_then(|d| d.base.as_deref()),
+            Some("main")
+        );
+        assert_eq!(bot_delivery.bot_links.len(), 1);
+        assert!(bot_delivery.bot_links[0].clickable);
+
+        let bot_receipt: Review = serde_json::from_value(json!({
+            "kind": "bot_receipt",
+            "status": "info",
+            "digest": hex('e'),
+            "botLinks": [
+                { "key": "job:0", "label": "Run audit", "meta": "Kettu · Mac", "status": "running", "kind": "session", "clickable": true }
+            ]
+        }))
+        .expect("bot_receipt review");
+        assert_eq!(bot_receipt.kind, ReviewKind::BotReceipt);
+        assert_eq!(bot_receipt.bot_links[0].key, "job:0");
+
+        let bot_notice: Review = serde_json::from_value(json!({
+            "kind": "bot_notice",
+            "status": "info",
+            "digest": hex('f'),
+            "op": "webhook"
+        }))
+        .expect("bot_notice review");
+        assert_eq!(bot_notice.kind, ReviewKind::BotNotice);
+
+        let handoff_result: Review = serde_json::from_value(json!({
+            "kind": "bot_handoff_result",
+            "status": "applied",
+            "digest": hex('9'),
+            "op": "completed",
+            "botHandoffResult": {
+                "botName": "Ops Bot",
+                "title": "Check staging",
+                "failed": false,
+                "result": "All checks passed.",
+                "tookMs": 12_400,
+                "files": [
+                    { "index": 0, "name": "report.md", "bytes": 2048, "isImage": false },
+                    { "index": 1, "name": "chart.png", "bytes": 4096, "isImage": true }
+                ]
+            },
+            "botLinks": [
+                { "key": "open_bot", "label": "Ops Bot", "kind": "bot", "clickable": true }
+            ]
+        }))
+        .expect("bot_handoff_result review");
+        assert_eq!(handoff_result.kind, ReviewKind::BotHandoffResult);
+        let hr = handoff_result
+            .bot_handoff_result
+            .as_ref()
+            .expect("handoff result payload");
+        assert_eq!(hr.bot_name, "Ops Bot");
+        assert_eq!(hr.files.len(), 2);
+        assert!(hr.files[1].is_image);
+
+        let prefill: ReviewBotCreatePrefill = serde_json::from_value(json!({
+            "sessionId": "sess-1",
+            "entryId": "entry-1",
+            "name": "Audit Bot",
+            "handle": "audit",
+            "description": "Audits PRs",
+            "avatar": { "kind": "preset", "preset": "owl", "palette": "indigo" },
+            "agentId": "codex",
+            "model": "gpt-5",
+            "effort": "high",
+            "roleMarkdown": "# Audit\nCheck diffs",
+            "grants": [
+                { "kind": "project", "path": "/repo", "name": "Repo", "level": "read" },
+                { "kind": "computer", "level": "commands" },
+                { "kind": "folder", "hostId": "host_r", "hostName": "Mac", "path": "/tmp/logs", "name": "logs", "level": "write" },
+                { "kind": "ssh", "serverId": "srv-1", "name": "Prod" },
+                { "kind": "mcp_tool", "server": "linear", "tool": "list_issues" }
+            ],
+            "limits": { "maxConcurrent": 1, "maxDaily": 10 },
+            "showWorkInProjects": true,
+            "createdBy": {
+                "kind": "bot",
+                "at": 1700000000000u64,
+                "botId": "bot-lead",
+                "botName": "Lead Bot",
+                "sessionId": "sess-1",
+                "request": "Add an audit bot"
+            }
+        }))
+        .expect("valid bot create prefill");
+        let shared = prefill.into_bots_prefill();
+        assert_eq!(shared.name, "Audit Bot");
+        assert_eq!(shared.project_grants.len(), 1);
+        assert_eq!(
+            shared.computer_grant_level,
+            Some(crate::bots_live::BotLevel::Commands)
+        );
+        assert_eq!(shared.remote_folder_grants.len(), 1);
+        assert_eq!(shared.ssh_grants.len(), 1);
+        assert_eq!(shared.mcp_tool_grants.len(), 1);
+        assert_eq!(shared.show_work_in_projects, Some(true));
+        let prop = shared.proposal.as_ref().expect("proposal attached");
+        assert_eq!(prop.session_id, "sess-1");
+        assert_eq!(prop.entry_id, "entry-1");
+        assert_eq!(prop.host_id, None);
+        let cb = shared.created_by.as_ref().expect("createdBy attached");
+        assert_eq!(cb.kind, "bot");
+        assert_eq!(cb.bot_id.as_deref(), Some("bot-lead"));
+
+        let (draft, name, handle, desc, _mono, role) =
+            crate::bots_live::form_draft_from_prefill(&shared, "claude".into());
+        assert_eq!(name, "Audit Bot");
+        assert_eq!(handle, "audit");
+        assert_eq!(desc, "Audits PRs");
+        assert_eq!(role, "# Audit\nCheck diffs");
+        assert_eq!(draft.agent_id, "codex");
+        assert!(draft.proposal.is_some());
+        assert!(draft.created_by.is_some());
     }
 
     #[test]
@@ -2441,7 +4722,7 @@ mod tests {
                     "digest": digest,
                 }))
             ),
-            None
+            ApplyOutcome::None
         );
         assert!(state.awaiting_for(0, &anchor, &digest).is_none());
         assert_eq!(
@@ -2470,7 +4751,7 @@ mod tests {
                     "digest": digest,
                 }))
             ),
-            None
+            ApplyOutcome::None
         );
         assert_eq!(
             state.awaiting_for(0, &anchor, &digest),
@@ -2488,7 +4769,10 @@ mod tests {
                 decision: ReviewDecision::Undo,
             },
         );
-        assert_eq!(state.apply_response(0, 9, Err("conflict".into())), None);
+        assert_eq!(
+            state.apply_response(0, 9, Err("conflict".into())),
+            ApplyOutcome::None
+        );
         assert_eq!(state.awaiting_for(0, &anchor, &digest), None);
         let err = state
             .error_for(0, &anchor, &digest)
@@ -2518,7 +4802,93 @@ mod tests {
                 "openArtifactId": "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3",
             })),
         );
-        assert_eq!(opened.as_deref(), Some("art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3"));
+        assert_eq!(
+            opened,
+            ApplyOutcome::OpenArtifact("art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3".into())
+        );
+
+        // Problem report save_required must NOT enter awaiting_sync until saved locally.
+        let save_token = hex('5');
+        state.in_flight.insert(
+            13,
+            InFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                decision: ReviewDecision::Confirm,
+            },
+        );
+        assert_eq!(
+            state.apply_response(
+                0,
+                13,
+                Ok(json!({
+                    "ok": true,
+                    "anchor": anchor,
+                    "decision": "confirm",
+                    "digest": digest,
+                    "reportOutcome": "save_required",
+                    "saveToken": save_token,
+                    "zipBase64": "UEsDBA==",
+                    "fallbackReason": "signed_out",
+                }))
+            ),
+            ApplyOutcome::ReportSaveRequired(Box::new(PendingReportSave {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                save_token,
+                zip_base64: "UEsDBA==".into(),
+                fallback_reason: Some("signed_out".into()),
+            }))
+        );
+        assert_eq!(state.awaiting_for(0, &anchor, &digest), None);
+
+        let valid_target = CardTarget {
+            session_ix: 0,
+            anchor: anchor.clone(),
+            digest: digest.clone(),
+        };
+        assert!(valid_target.is_valid(0));
+        assert!(!valid_target.is_valid(1));
+        assert!(
+            !CardTarget {
+                session_ix: 0,
+                anchor: "short".into(),
+                digest: digest.clone(),
+            }
+            .is_valid(0)
+        );
+
+        // Problem report sent marks awaiting_sync and validates report ID format.
+        state.in_flight.insert(
+            14,
+            InFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                decision: ReviewDecision::Confirm,
+            },
+        );
+        assert_eq!(
+            state.apply_response(
+                0,
+                14,
+                Ok(json!({
+                    "ok": true,
+                    "anchor": anchor,
+                    "decision": "confirm",
+                    "digest": digest,
+                    "reportOutcome": "sent",
+                    "reportId": "KR-7F3K2Q",
+                }))
+            ),
+            ApplyOutcome::ReportSent(Some("KR-7F3K2Q".into()))
+        );
+        assert_eq!(
+            state.awaiting_for(0, &anchor, &digest),
+            Some(ReviewDecision::Confirm)
+        );
     }
 
     #[test]
@@ -2533,7 +4903,7 @@ mod tests {
             "rows": [{ "label": "Budget", "value": "$120" }],
             "actions": [
                 { "id": "save", "style": "secondary" },
-                { "id": "submit", "style": "primary", "confirm": true },
+                { "id": "submit", "style": "primary" },
                 { "id": "dismiss", "style": "secondary" }
             ],
             "genui": {
@@ -2635,7 +5005,7 @@ mod tests {
         );
         assert_eq!(
             state.apply_response(0, 11, Err("session_busy".into())),
-            None
+            ApplyOutcome::None
         );
         assert!(state.genui_draft_for(0, &anchor, &digest).is_some());
 
@@ -2660,7 +5030,7 @@ mod tests {
                     "digest": digest,
                 }))
             ),
-            None
+            ApplyOutcome::None
         );
         assert!(state.genui_draft_for(0, &anchor, &digest).is_none());
         assert_eq!(
@@ -2679,7 +5049,7 @@ mod tests {
             "op": "spec",
             "actions": [
                 { "id": "save", "style": "secondary" },
-                { "id": "submit", "style": "primary", "confirm": true },
+                { "id": "submit", "style": "primary" },
                 { "id": "dismiss", "style": "secondary" }
             ],
             "genui": {
@@ -2835,7 +5205,7 @@ mod tests {
             "op": "spec",
             "actions": [
                 { "id": "save", "style": "secondary" },
-                { "id": "submit", "style": "primary", "confirm": true },
+                { "id": "submit", "style": "primary" },
                 { "id": "dismiss", "style": "secondary" }
             ],
             "genui": {
@@ -3116,10 +5486,76 @@ mod tests {
         // Switching to remote workspace clears any active HTML state immediately.
         state
             .html
-            .enter_confirming(target, hex('6'), html::HtmlPendingAction::Dismiss);
-        assert!(state.html_view_for(0, &anchor, &digest).is_some());
+            .begin_answering(33, target, ReviewDecision::Dismiss);
+        assert_eq!(
+            state.html_view_for(0, &anchor, &digest),
+            Some(html::HtmlCardView::Answering(ReviewDecision::Dismiss))
+        );
         state.set_remote_workspace(true);
         assert!(state.is_remote_workspace());
         assert!(state.html_view_for(0, &anchor, &digest).is_none());
+    }
+
+    #[test]
+    fn decision_default_selection_prefers_user_then_recommended_then_first() {
+        let anchor = hex('7');
+        let digest = hex('8');
+        let review: Review = serde_json::from_value(json!({
+            "kind": "decision",
+            "status": "pending",
+            "digest": digest,
+            "options": [
+                { "id": "opt-a", "letter": "A", "label": "Alpha", "summary": "First" },
+                { "id": "opt-b", "letter": "B", "label": "Beta", "summary": "Second", "recommended": true }
+            ]
+        }))
+        .expect("decision review");
+
+        let mut state = State::default();
+        assert_eq!(
+            state.effective_selected_option(0, Some(&anchor), &review),
+            Some("opt-b")
+        );
+
+        state.selected_options.insert(
+            (0, anchor.clone()),
+            SelectedOption {
+                digest: digest.clone(),
+                option_id: "opt-a".into(),
+            },
+        );
+        assert_eq!(
+            state.effective_selected_option(0, Some(&anchor), &review),
+            Some("opt-a")
+        );
+
+        // Stale selection for a different digest falls back to recommended option.
+        state.selected_options.insert(
+            (0, anchor.clone()),
+            SelectedOption {
+                digest: hex('9'),
+                option_id: "opt-a".into(),
+            },
+        );
+        assert_eq!(
+            state.effective_selected_option(0, Some(&anchor), &review),
+            Some("opt-b")
+        );
+
+        // Without any recommended flag, falls back to first option.
+        let no_rec: Review = serde_json::from_value(json!({
+            "kind": "decision",
+            "status": "pending",
+            "digest": digest,
+            "options": [
+                { "id": "opt-a", "letter": "A", "label": "Alpha", "summary": "First" },
+                { "id": "opt-b", "letter": "B", "label": "Beta", "summary": "Second" }
+            ]
+        }))
+        .expect("decision review without recommended");
+        assert_eq!(
+            state.effective_selected_option(0, Some(&anchor), &no_rec),
+            Some("opt-a")
+        );
     }
 }

@@ -60,6 +60,7 @@ async function setup(
     helloTimeoutMs?: number
     resumeMs?: number
     backgroundResumeMs?: number
+    disconnectHoldMs?: number
     ttlMs?: number
     now?: () => number
     admin?: RemoteServerOptions['admin']
@@ -139,6 +140,8 @@ async function setup(
         token: () => null,
         showing: () => false,
         foreground: () => false,
+        tell: () => {},
+        storeKey: new Uint8Array(32),
         log,
       })
     : null
@@ -246,6 +249,9 @@ async function setup(
     ...(options.helloTimeoutMs ? { helloTimeoutMs: options.helloTimeoutMs } : {}),
     ...(options.resumeMs ? { resumeMs: options.resumeMs } : {}),
     ...(options.backgroundResumeMs ? { backgroundResumeMs: options.backgroundResumeMs } : {}),
+    ...(options.disconnectHoldMs !== undefined
+      ? { disconnectHoldMs: options.disconnectHoldMs }
+      : {}),
     ...(options.now ? { now: options.now } : {}),
   })
   const connect = (
@@ -346,6 +352,8 @@ describe('a paired device', () => {
         'device-list-watch',
         'session-scope',
         'session-authorized-root',
+        'session-existing-worktree',
+        'manual-unread',
         'response-stream',
         'data-lane',
         'file-transfer',
@@ -467,7 +475,7 @@ describe('a paired device', () => {
     )
   })
 
-  it('lists artifacts without exposing their files or runtime directly', async () => {
+  it("opens an artifact's frame, whose token alone names its files to the direct port", async () => {
     const t = await setup({ withAgent: true })
     const device = await t.connect()
     await device.first
@@ -487,12 +495,48 @@ describe('a paired device', () => {
     await expect(call(device)('artifacts.content', { id: artifact!.id })).rejects.toMatchObject({
       code: 'forbidden',
     })
+    const { path: folder } = (await call(device)('artifacts.openFrame', { id: artifact!.id })) as {
+      path: string
+    }
+    const token = /^\/frame\/([A-Za-z0-9_-]{43})\/$/.exec(folder)![1]!
+    const runtime = (message: unknown, at = folder) =>
+      call(device)('artifacts.frameRuntime', { path: at, message })
+    const readOne = { v: 1, id: 'c1', kind: 'call', cap: 'files', op: 'read', args: {} }
+    // The artifact declares nothing, so the agent host offers it nothing.
+    expect(await runtime({ v: 1, id: 'u1', kind: 'use', cap: 'db' })).toEqual({
+      v: 1,
+      id: 'u1',
+      ok: true,
+      value: null,
+    })
+    expect(await runtime(readOne)).toMatchObject({ ok: false, error: { code: 'not_declared' } })
+    await expect(
+      runtime({ v: 1, id: 'u1', kind: 'use', cap: 'db' }, `/frame/${'A'.repeat(43)}/`),
+    ).rejects.toMatchObject({ code: 'not_found' })
     await expect(
       call(device)('artifacts.runtime', {
         artifactId: artifact!.id,
         message: { v: 1, id: 'u1', kind: 'use', cap: 'db' },
       }),
     ).rejects.toMatchObject({ code: 'forbidden' })
+    const image = await t.server.frameFile(token, 1, 'assets/logo.png')
+    expect(await readFile(image!.file)).toEqual(Buffer.from([0x89, 0x50]))
+    expect(await t.server.frameFile(token, null, 'index.html')).toMatchObject({ strict: false })
+    // A page served with the CDNs in its policy could send out what it reads.
+    expect(await runtime(readOne)).toMatchObject({ ok: false, error: { code: 'not_allowed' } })
+    expect(await runtime({ v: 1, id: 'u2', kind: 'use', cap: 'sample' })).toEqual({
+      v: 1,
+      id: 'u2',
+      ok: true,
+      value: null,
+    })
+    expect(await t.server.frameFile(token, 1, 'missing.css')).toBeNull()
+    expect(await t.server.frameFile('A'.repeat(43), 1, 'index.html')).toBeNull()
+    await call(device)('artifacts.closeFrame', { path: folder })
+    expect(await t.server.frameFile(token, 1, 'index.html')).toBeNull()
+    await expect(
+      call(device)('artifacts.openFrame', { id: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3' }),
+    ).rejects.toMatchObject({ code: 'not_found' })
   })
 
   it('adds a project by the folder it names', async () => {
@@ -527,6 +571,57 @@ describe('a paired device', () => {
     expect(await again.closing).toEqual({ type: 'closing', reason: 'removed' })
     expect(t.server.refused).toBe(0)
     expect(t.agentPorts).toHaveLength(1)
+  })
+
+  it('is disconnected by the owner, turned away for a moment, and stays paired', async () => {
+    let now = Date.now()
+    const t = await setup({ now: () => now, disconnectHoldMs: 30_000 })
+    const device = await t.connect()
+    await device.first
+    const tabletKey = await generateKeyPair()
+    await t.devices.add({
+      publicKey: base64(tabletKey.publicKey),
+      name: 'Tablet',
+      kind: 'ios',
+      platform: 'ios',
+      model: 'iPad Air',
+    })
+    const tablet = await t.connect(tabletKey)
+    await tablet.first
+    const lane = await t.connect(t.phoneKey, { role: 'data' })
+    expect(await lane.first).toMatchObject({ type: 'welcome' })
+    expect(t.server.dataLaneCount(t.phone.id)).toBe(1)
+
+    const changes = t.changes()
+    const disconnecting = t.server.disconnectDevice(t.phone.id)
+    // Gone from the owner's view at once.
+    expect(t.server.online()).not.toContain(t.phone.id)
+    expect(t.server.sessionReports().map((report) => report.device)).not.toContain(t.phone.id)
+    expect(t.changes()).toBeGreaterThan(changes)
+    expect(await disconnecting).toBe(true)
+    expect(await device.closing).toEqual({ type: 'closing', reason: 'unavailable' })
+    expect(t.server.dataLaneCount(t.phone.id)).toBe(0)
+    await expect.poll(() => t.agentPorts[0]!.closed).toBe(true)
+    // The other device goes on, and the record stays.
+    expect(t.server.online()).toHaveLength(1)
+    expect(t.devices.get(t.phone.id)).not.toBeNull()
+
+    // An app that tries again at once opens neither a session nor a data lane.
+    const early = await t.connect()
+    expect(await early.first).toEqual({ type: 'closing', reason: 'unavailable' })
+    const earlyLane = await t.connect(t.phoneKey, { role: 'data' })
+    expect(await earlyLane.first).toEqual({ type: 'closing', reason: 'unavailable' })
+    expect(t.server.refused).toBe(0)
+
+    now += 30_000
+    const back = await t.connect()
+    expect(await back.first).toMatchObject({ type: 'welcome', device: { id: t.phone.id } })
+    expect(t.server.online()).toContain(t.phone.id)
+  })
+
+  it('disconnects no device that is not paired', async () => {
+    const t = await setup()
+    expect(await t.server.disconnectDevice('0123456789abcdef0123456789abcdef')).toBe(false)
   })
 
   it('hears why when the host stops', async () => {
@@ -567,11 +662,14 @@ describe("a device's notifications", () => {
         'device-list-watch',
         'session-scope',
         'session-authorized-root',
+        'session-existing-worktree',
+        'manual-unread',
         'response-stream',
         'data-lane',
         'file-transfer',
         'host-fs',
         'push',
+        'web-push',
         'standby',
       ],
     })
@@ -612,6 +710,8 @@ describe("a device's notifications", () => {
         'device-list-watch',
         'session-scope',
         'session-authorized-root',
+        'session-existing-worktree',
+        'manual-unread',
         'response-stream',
         'data-lane',
         'file-transfer',
@@ -635,6 +735,8 @@ describe("a device's notifications", () => {
         'device-list-watch',
         'session-scope',
         'session-authorized-root',
+        'session-existing-worktree',
+        'manual-unread',
         'response-stream',
         'data-lane',
         'file-transfer',
@@ -868,6 +970,27 @@ describe('a device session moving to another path', () => {
     )
     expect(renames(relay.messages.slice(standingBy))).toEqual([])
     expect(t.server.online()).toEqual([t.phone.id])
+  })
+
+  it('loses the standby too when the owner disconnects the device', async () => {
+    const t = await setup()
+    const relay = await t.connect(undefined, { protocol })
+    const welcome = (await relay.first) as { resume: string }
+    const received = relay.received()
+    const direct = await open(
+      t,
+      { resume: { token: welcome.resume, received }, standby: 'keep' },
+      received,
+    )
+    const moved = (await direct.first) as { resume: string }
+    await expect.poll(() => relay.messages.map(typeOf)).toContain('standby')
+    expect(await t.server.disconnectDevice(t.phone.id)).toBe(true)
+    expect(await direct.closing).toEqual({ type: 'closing', reason: 'unavailable' })
+    expect(await relay.closing).toEqual({ type: 'closing', reason: 'unavailable' })
+    // Nor does the token of the session that ended bring it back.
+    const resumed = await open(t, { resume: { token: moved.resume, received: 0 } })
+    expect(await resumed.first).toEqual({ type: 'closing', reason: 'unavailable' })
+    expect(t.server.online()).toEqual([])
   })
 
   it('promotes the standby when the path it moved to fails, going on from what came', async () => {
@@ -1879,6 +2002,43 @@ describe("an owner's calls beyond its sessions", () => {
     const device = await t.connect()
     await device.first
     await expect(call(device)('host.info')).rejects.toMatchObject({ code: 'internal' })
+    expect(t.logs).toContain(`warn: Device ${t.phone.id}'s host.info failed before answering: gone`)
+  })
+
+  it('logs classified admin error details and strips internal log lines on the wire (#8348)', async () => {
+    const t = await setup({
+      admin: async (_deviceId, method) => {
+        if (method === 'artifacts.printPdf') {
+          return {
+            error: {
+              code: 'unsupported',
+              message: 'This artifact cannot be exported as PDF',
+              log: 'Canvas artifacts do not support PDF export',
+            },
+          }
+        }
+        return { result: null }
+      },
+    })
+    const device = await t.connect()
+    await device.first
+    let caught: unknown
+    try {
+      await call(device)('artifacts.printPdf', {
+        id: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3',
+        version: 1,
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({
+      code: 'unsupported',
+      message: 'This artifact cannot be exported as PDF',
+    })
+    expect((caught as { log?: unknown }).log).toBeUndefined()
+    expect(t.logs).toContain(
+      `warn: Device ${t.phone.id}'s artifacts.printPdf failed (unsupported): Canvas artifacts do not support PDF export`,
+    )
   })
 })
 
@@ -2384,6 +2544,8 @@ describe('control lane file.read and file.archive', () => {
         'device-list-watch',
         'session-scope',
         'session-authorized-root',
+        'session-existing-worktree',
+        'manual-unread',
       ]),
     )
 
@@ -2645,6 +2807,69 @@ describe('control lane file.read and file.archive', () => {
     expect(afterRes.entryCount).toBe(1)
     await device.download(afterRes.bytes.$stream)
   })
+
+  it('preserves leading spaces in project-relative file.read and file.archive paths (#7228)', async () => {
+    const t = await setup()
+    const device = await t.connect()
+    await device.first
+
+    const req = device.port.request.bind(device.port) as (m: string, p: unknown) => Promise<unknown>
+    const projectDir = await tempFolder('kettu-file-read-leading-space-')
+    const outsideDir = await tempFolder('kettu-file-read-space-outside-')
+    await writeFile(path.join(projectDir, ' note.txt'), 'selected', 'utf8')
+    await writeFile(path.join(projectDir, 'note.txt'), 'other', 'utf8')
+    await writeFile(path.join(projectDir, 'only-trimmed.txt'), 'trimmed', 'utf8')
+    await writeFile(path.join(outsideDir, 'secret.txt'), 'do-not-leak', 'utf8')
+    await symlink(outsideDir, path.join(projectDir, ' '))
+
+    // file.read reads " note.txt" verbatim rather than trimming to "note.txt".
+    const readSpaced = (await req('file.read', {
+      projectPath: projectDir,
+      path: ' note.txt',
+    })) as {
+      kind: 'granted'
+      name: string
+      bytes: { $stream: number }
+    }
+    expect(readSpaced.kind).toBe('granted')
+    expect(readSpaced.name).toBe(' note.txt')
+    expect(Buffer.from(await device.download(readSpaced.bytes.$stream)).toString('utf8')).toBe(
+      'selected',
+    )
+
+    // Missing leading-space file returns not_found instead of falling back to the trimmed name.
+    expect(
+      await req('file.read', {
+        projectPath: projectDir,
+        path: ' only-trimmed.txt',
+      }),
+    ).toEqual({ kind: 'not_found' })
+
+    // file.archive also archives " note.txt" verbatim.
+    const archiveSpaced = (await req('file.archive', {
+      projectPath: projectDir,
+      paths: [' note.txt'],
+    })) as {
+      kind: 'granted'
+      entryCount: number
+      bytes: { $stream: number }
+    }
+    expect(archiveSpaced.kind).toBe('granted')
+    expect(archiveSpaced.entryCount).toBe(1)
+    const zip = await JSZip.loadAsync(
+      Buffer.from(await device.download(archiveSpaced.bytes.$stream)),
+    )
+    expect(Object.keys(zip.files)).toEqual([' note.txt'])
+    expect(await zip.file(' note.txt')?.async('string')).toBe('selected')
+
+    // Leading-space path starting with " /" is still project-scoped and rejects symlink escapes.
+    await expect(
+      req('file.read', {
+        projectPath: projectDir,
+        path: ' /secret.txt',
+      }),
+    ).rejects.toThrow(/escapes/i)
+  })
 })
 
 describe('structured-diff hello negotiation', () => {
@@ -2659,6 +2884,21 @@ describe('structured-diff hello negotiation', () => {
     await modern.first
     expect(t.agentPorts[1]!.device.structuredDiff).toBe(true)
     await modern.close()
+  })
+})
+
+describe('plugin-agents hello negotiation', () => {
+  it('forwards pluginAgents to openAgentPort only when hello advertises plugin-agents', async () => {
+    const t = await setup()
+    const older = await t.connect(undefined, { features: ['image-refs', 'plugin-pages'] })
+    await older.first
+    expect(t.agentPorts[0]!.device.pluginAgents).toBeUndefined()
+    await older.close()
+
+    const current = await t.connect(undefined, { features: ['plugin-agents'] })
+    await current.first
+    expect(t.agentPorts[1]!.device.pluginAgents).toBe(true)
+    await current.close()
   })
 })
 

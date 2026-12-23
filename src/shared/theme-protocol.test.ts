@@ -3,6 +3,7 @@ import {
   isThemeAnimatedImageAsset,
   isThemeAudioAsset,
   isThemeFontAsset,
+  isThemePreviewAsset,
   isThemeVideoAsset,
   parseThemeAssetUrl,
   THEME_SCHEME,
@@ -83,5 +84,25 @@ describe('theme-protocol', () => {
     expect(isThemeAnimatedImageAsset('assets/still.png')).toBe(false)
     expect(isThemeFontAsset('assets/mono.woff2')).toBe(true)
     expect(isThemeAudioAsset('assets/ping.wav')).toBe(true)
+  })
+
+  it('identifies declared manifest preview assets and excludes tweak assets', () => {
+    const theme = {
+      format: 2 as const,
+      name: 'Atelier',
+      preview: 'assets/preview.png',
+      previews: { light: 'assets/light.png', dark: 'assets/dark.png' },
+    }
+    expect(isThemePreviewAsset(theme, 'assets/preview.png')).toBe(true)
+    expect(isThemePreviewAsset(theme, 'assets/light.png')).toBe(true)
+    expect(isThemePreviewAsset(theme, 'assets/dark.png')).toBe(true)
+    expect(isThemePreviewAsset(theme, 'assets/other.png')).toBe(false)
+    expect(isThemePreviewAsset(null, 'assets/preview.png')).toBe(false)
+    expect(
+      isThemePreviewAsset(
+        { ...theme, preview: 'assets/tweaks/cover.png' },
+        'assets/tweaks/cover.png',
+      ),
+    ).toBe(false)
   })
 })

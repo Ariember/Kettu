@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ const BODY_LIMIT: usize = 4 * 1024;
 
 const USAGE: &str =
     "Usage: kettu-mcp-bridge mcp connect <server> [--agent <agent>] [--data <folder>]
+       kettu-mcp-bridge agents <subcommand> [options]
 
 Connects an MCP client that speaks stdio to a server Kettu runs. Kettu writes this command into
 the client's configuration. Its own sessions start it with KETTU_MCP_URL and KETTU_MCP_TOKEN; a
@@ -320,7 +321,50 @@ fn pump(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     }
 }
 
+// The standalone app carries its own Node runtime. Development bundles pin the
+// absolute path of the Node executable which built the workers.
+fn agents_cli(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let script = folder.join("agents-cli.cjs");
+    let packaged = folder.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let node = if packaged.is_file() {
+        packaged
+    } else {
+        PathBuf::from(fs::read_to_string(folder.join("node.path")).ok()?)
+    };
+    (node.is_absolute() && node.is_file() && script.is_file()).then_some((node, script))
+}
+
+fn agents() -> ExitCode {
+    let Some((node, script)) = env::current_exe()
+        .ok()
+        .and_then(|file| agents_cli(file.parent()?))
+    else {
+        eprintln!("kettu agents: cannot locate the Kettu runtime and command line client");
+        return ExitCode::FAILURE;
+    };
+    let mut command = Command::new(node);
+    command
+        .arg(script)
+        .args(env::args_os().skip(1))
+        .env_remove("NODE_OPTIONS");
+    #[cfg(unix)]
+    let error = {
+        use std::os::unix::process::CommandExt;
+        command.exec()
+    };
+    #[cfg(not(unix))]
+    let error = match command.status() {
+        Ok(status) => return ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
+        Err(err) => err,
+    };
+    eprintln!("kettu agents: cannot start the command line client: {error}");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
+    if env::args_os().nth(1).is_some_and(|arg| arg == "agents") {
+        return agents();
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let args = match parse(&args) {
         Ok(Some(args)) => args,
@@ -366,6 +410,26 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_uses_the_bundled_runtime_or_the_builders_exact_node() {
+        let dir = env::temp_dir().join(format!("kettu cli runtime {}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let script = dir.join("agents-cli.cjs");
+        let packaged = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+        fs::write(&script, b"").unwrap();
+        let marker = dir.join("node.path");
+        fs::write(&marker, b"node").unwrap();
+        assert!(agents_cli(&dir).is_none());
+        let development = env::current_exe().unwrap();
+        fs::write(&marker, development.to_str().unwrap()).unwrap();
+        assert_eq!(agents_cli(&dir), Some((development, script.clone())));
+        fs::write(&packaged, b"").unwrap();
+        assert_eq!(agents_cli(&dir), Some((packaged, script.clone())));
+        fs::remove_file(script).unwrap();
+        assert!(agents_cli(&dir).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()

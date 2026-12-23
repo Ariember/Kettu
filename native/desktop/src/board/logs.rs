@@ -1,14 +1,14 @@
 use super::{
     model::{
         AnsiTone, CommandRunKind, Entry, LogLineLevel, RunState, ansi_runs, classify_log_line,
-        format_byte_size, title_for_command,
+        format_byte_size, format_task_metric, now_unix_ms, title_for_command,
     },
     state::{bg_command_kind, bg_run_state},
     widgets::*,
 };
 use crate::{
     Workbench,
-    board_live::{StopCapability, TaskStatus},
+    board_live::{ScheduleMode, StopCapability, TaskStatus},
     ui::{Theme, col, icon, row},
 };
 use gpui::{
@@ -50,6 +50,8 @@ struct LogLine {
 #[derive(Default)]
 struct Output {
     plain: String,
+    total_lines: usize,
+    issue_count: usize,
     lines: Vec<LogLine>,
     hits: Vec<(usize, usize)>,
 }
@@ -59,6 +61,7 @@ impl Output {
         let mut out = Self::default();
         let needle = query.trim().to_ascii_lowercase();
         for (number, raw) in text.lines().enumerate() {
+            out.total_lines += 1;
             let mut line = String::new();
             let mut ansi = Vec::new();
             for run in ansi_runs(raw) {
@@ -71,6 +74,9 @@ impl Output {
             out.plain.push_str(&line);
             out.plain.push('\n');
             let level = classify_log_line(&line);
+            if level != LogLineLevel::Normal {
+                out.issue_count += 1;
+            }
             if issues && level == LogLineLevel::Normal {
                 continue;
             }
@@ -109,6 +115,11 @@ struct LogRun {
     output: Arc<str>,
     state: RunState,
     kind: CommandRunKind,
+    started_at: u64,
+    ended_at: Option<u64>,
+    fire_at: Option<u64>,
+    is_schedule: bool,
+    is_background: bool,
     msg_ix: Option<usize>,
     task_id: Option<String>,
 }
@@ -131,6 +142,10 @@ pub(super) struct LogView {
 }
 
 impl LogView {
+    pub(super) fn is_watching_bg(&self, task_id: &str) -> bool {
+        matches!(&self.selected, LogTarget::Background(id) if id == task_id)
+    }
+
     pub(super) fn invalidate_runs(&mut self) {
         self.runs = None;
     }
@@ -301,16 +316,21 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let active = self.active;
-        let readable = self
+        let (readable, live) = self
             .board
             .bg_tasks
             .iter()
             .find(|t| t.task.id == task_id)
-            .is_some_and(|t| t.task.output_readable);
+            .map_or((false, false), |t| {
+                (t.task.output_readable, t.task.status == TaskStatus::Running)
+            });
         if readable {
             self.request_board_task_output(active, task_id.clone(), None, false, cx);
         }
-        self.open_board_log_target(LogTarget::Background(task_id), window, cx);
+        self.open_board_log_target(LogTarget::Background(task_id.clone()), window, cx);
+        if readable && live {
+            self.ensure_board_task_poll(active, task_id, cx);
+        }
     }
 
     fn open_board_log_target(
@@ -360,6 +380,9 @@ impl Workbench {
 
     fn close_board_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.board.logs = None;
+        if self.board.expanded_bg.is_none() {
+            self.stop_board_task_poll();
+        }
         self.composer.focus(window, cx);
         cx.notify();
     }
@@ -396,6 +419,36 @@ impl Workbench {
         let filter = log.filter;
         // The input, focus and hover state can change without modifying a single run.
         // Keep the run list shared with GPUI's virtual rows until the model or filter changes.
+        let (all_count, live_count, failed_count) = {
+            let mut all = 0usize;
+            let mut live = 0usize;
+            let mut failed = 0usize;
+            for item in &self.board.bg_tasks {
+                let state = bg_run_state(&item.task);
+                all += 1;
+                if state.live() {
+                    live += 1;
+                }
+                if state.failed() {
+                    failed += 1;
+                }
+            }
+            for entry in &self.board.items {
+                if self.board.claimed_msg_ix.contains(&entry.msg_ix) {
+                    continue;
+                }
+                if let Entry::Command(cmd) = &entry.item {
+                    all += 1;
+                    if cmd.state.live() {
+                        live += 1;
+                    }
+                    if cmd.state.failed() {
+                        failed += 1;
+                    }
+                }
+            }
+            (all, live, failed)
+        };
         let runs = log
             .runs
             .get_or_insert_with(|| {
@@ -405,6 +458,12 @@ impl Workbench {
                     if !filter.includes(state) {
                         continue;
                     }
+                    let fire_at = item
+                        .task
+                        .schedule
+                        .as_ref()
+                        .filter(|s| s.mode == ScheduleMode::Timer)
+                        .and_then(|s| s.fire_at);
                     runs.push(LogRun {
                         target: LogTarget::Background(item.task.id.clone()),
                         command: item
@@ -415,6 +474,11 @@ impl Workbench {
                         output: item.fallback_output.clone(),
                         state,
                         kind: bg_command_kind(item.task.kind),
+                        started_at: item.task.started_at,
+                        ended_at: item.task.ended_at,
+                        fire_at,
+                        is_schedule: item.task.schedule.is_some(),
+                        is_background: true,
                         msg_ix: item.msg_ix,
                         task_id: Some(item.task.id.clone()),
                     });
@@ -432,6 +496,11 @@ impl Workbench {
                             output: cmd.output.clone(),
                             state: cmd.state,
                             kind: cmd.kind,
+                            started_at: 0,
+                            ended_at: None,
+                            fire_at: None,
+                            is_schedule: false,
+                            is_background: false,
                             msg_ix: Some(entry.msg_ix),
                             task_id: None,
                         });
@@ -523,16 +592,17 @@ impl Workbench {
                     .px(px(10.))
                     .pb(px(5.))
                     .gap(px(4.));
-                for (i, (choice, label)) in [
-                    (Filter::All, t.tr("All", "全部")),
-                    (Filter::Live, t.tr("Live", "运行中")),
-                    (Filter::Failed, t.tr("Failed", "失败")),
+                for (i, (choice, base_label, count)) in [
+                    (Filter::All, t.tr("All", "全部"), all_count),
+                    (Filter::Live, t.tr("Live", "运行中"), live_count),
+                    (Filter::Failed, t.tr("Failed", "失败"), failed_count),
                 ]
                 .into_iter()
                 .enumerate()
                 {
+                    let label = format!("{base_label} ({count})");
                     filters = filters.child(
-                        trigger(("log-filter", i), label, t)
+                        trigger(("log-filter", i), label.clone(), t)
                             .px(px(9.))
                             .py(px(4.))
                             .when(filter == choice, |d| d.bg(t.c("bg-selected")))
@@ -590,6 +660,13 @@ impl Workbench {
                                                         false,
                                                         cx,
                                                     );
+                                                    this.ensure_board_task_poll(
+                                                        active,
+                                                        task_id.clone(),
+                                                        cx,
+                                                    );
+                                                } else if this.board.expanded_bg.is_none() {
+                                                    this.stop_board_task_poll();
                                                 }
                                                 cx.notify();
                                             });
@@ -775,44 +852,17 @@ impl Workbench {
                 );
             }
             if live && task.stop_capability != StopCapability::None {
-                let confirming =
-                    row_state.and_then(|r| r.confirm_stop.as_deref()) == Some(task.id.as_str());
                 let stopping = row_state.is_some_and(|r| r.stopping.contains(&task.id));
+                let stop_requested = row_state.is_some_and(|r| r.stop_requested.contains(&task.id));
                 let is_ask = task.stop_capability == StopCapability::AskAgent;
                 let stop_id = task.id.clone();
-                if confirming {
-                    let confirm_id = stop_id.clone();
-                    tools = tools
-                        .child(
-                            action(
-                                "log-bg-stop-confirm",
-                                Some("StopCircleIcon"),
-                                if is_ask {
-                                    t.tr("Confirm cancel", "确认请求取消")
-                                } else {
-                                    t.tr("Confirm stop", "确认停止")
-                                },
-                                t,
-                            )
-                            .bg(t.c("danger-tint"))
-                            .border_color(t.c("danger-border"))
-                            .text_color(t.c("danger"))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.confirm_stop_board_task(active, confirm_id.clone(), cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            action("log-bg-stop-cancel", None, t.tr("Cancel", "取消"), t).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.cancel_stop_board_task(active, cx);
-                                }),
-                            ),
-                        );
-                } else if stopping {
+                if stopping {
                     tools = tools.child(pill(
-                        t.tr("Stopping…", "正在停止…"),
+                        if is_ask {
+                            t.tr("Requesting…", "正在请求取消…")
+                        } else {
+                            t.tr("Stopping…", "正在停止…")
+                        },
                         t.c("danger-tint"),
                         t.c("danger"),
                         t,
@@ -827,7 +877,11 @@ impl Workbench {
                                 "StopCircleIcon"
                             }),
                             if is_ask {
-                                t.tr("Request cancel", "请求取消")
+                                if stop_requested {
+                                    t.tr("Cancel requested", "已请求取消")
+                                } else {
+                                    t.tr("Request cancel", "请求取消")
+                                }
                             } else {
                                 t.tr("Stop", "停止")
                             },
@@ -839,13 +893,54 @@ impl Workbench {
                                 .text_color(t.c("danger"))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.arm_stop_board_task(active, stop_id.clone(), cx);
+                            this.stop_board_task(active, stop_id.clone(), cx);
                         })),
                     );
                 }
             }
         }
-        heading = heading.child(tools);
+        let source_label = if run.is_schedule {
+            t.tr("Schedule", "定时调度")
+        } else if run.is_background {
+            t.tr("Background", "后台任务")
+        } else {
+            t.tr("Command", "对话命令")
+        };
+        let duration_text = format_task_metric(
+            run.started_at,
+            run.ended_at,
+            run.fire_at,
+            run.state.live(),
+            now_unix_ms(),
+        );
+        let total_bytes = live_out
+            .map(|o| (o.total_bytes as usize).max(run.output.len()))
+            .unwrap_or(run.output.len());
+        let size_text = if t.zh {
+            format!(
+                "{} 行 · {}",
+                log.output.total_lines,
+                format_byte_size(total_bytes)
+            )
+        } else {
+            format!(
+                "{} lines · {}",
+                log.output.total_lines,
+                format_byte_size(total_bytes)
+            )
+        };
+        let mut meta_strip = row().w_full().flex_wrap().gap(px(10.)).child(hint(
+            format!("{} {}", t.tr("Source:", "来源："), source_label),
+            t,
+        ));
+        if let Some(dur) = duration_text {
+            meta_strip =
+                meta_strip.child(hint(format!("{} {dur}", t.tr("Duration:", "时长：")), t));
+        }
+        if !run.is_schedule {
+            meta_strip = meta_strip.child(hint(size_text, t));
+        }
+        heading = heading.child(meta_strip).child(tools);
         if let Some(err) = live_out
             .and_then(|o| o.error.as_deref())
             .map(|code| crate::host::live::label(code, t))
@@ -930,19 +1025,25 @@ impl Workbench {
                 })),
             );
         }
+        let issue_label = if log.output.issue_count > 0 {
+            format!(
+                "{} ({})",
+                t.tr("Warnings & Errors", "警告与错误"),
+                log.output.issue_count
+            )
+        } else {
+            t.tr("Warnings & Errors", "警告与错误").to_owned()
+        };
         let mut tools = detail_actions()
             .flex_none()
             .px(px(10.))
             .py(px(6.))
             .child(
-                trigger("log-issues", t.tr("Warnings & Errors", "警告与错误"), t)
+                trigger("log-issues", issue_label.clone(), t)
                     .py(px(4.))
                     .px(px(6.))
                     .when(log.issues, |d| d.bg(t.c("warning-tint")))
-                    .child(
-                        hint(t.tr("Warnings & Errors", "警告与错误"), t)
-                            .when(log.issues, |d| d.text_color(t.c("warning"))),
-                    )
+                    .child(hint(issue_label, t).when(log.issues, |d| d.text_color(t.c("warning"))))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(log) = &mut this.board.logs {
                             log.issues = !log.issues;
@@ -993,6 +1094,79 @@ impl Workbench {
             );
         }
         body = body.child(search).child(tools);
+        if let (Some(task), Some(out)) = (bg_task, live_out)
+            && ((out.has_earlier && out.start_offset > 0) || out.earlier_error.is_some())
+        {
+            let task_id = task.id.clone();
+            let offset = out.start_offset;
+            let loading_earlier = out.loading_earlier;
+            let earlier_err = out
+                .earlier_error
+                .as_deref()
+                .map(|code| crate::host::live::label(code, t));
+            let shown_bytes = out
+                .total_bytes
+                .saturating_sub(out.start_offset)
+                .min(out.total_bytes) as usize;
+            let summary_text = if let Some(err) = earlier_err {
+                err.to_owned()
+            } else if t.zh {
+                format!(
+                    "已显示最近 {} / 共 {}",
+                    format_byte_size(shown_bytes),
+                    format_byte_size(out.total_bytes as usize)
+                )
+            } else {
+                format!(
+                    "Showing latest {} of {}",
+                    format_byte_size(shown_bytes),
+                    format_byte_size(out.total_bytes as usize)
+                )
+            };
+            body = body.child(
+                row()
+                    .w_full()
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .gap(px(8.))
+                    .bg(t.c("bg-subtle"))
+                    .border_y_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        hint(summary_text, t)
+                            .flex_1()
+                            .when(out.earlier_error.is_some(), |h| h.text_color(t.c("danger"))),
+                    )
+                    .when(out.has_earlier && offset > 0, |r| {
+                        r.child(
+                            action(
+                                "log-earlier-banner-btn",
+                                Some("ArrowUp01Icon"),
+                                if loading_earlier {
+                                    t.tr("Loading…", "加载中…")
+                                } else if out.earlier_error.is_some() {
+                                    t.tr("Retry", "重试")
+                                } else {
+                                    t.tr("Load earlier lines", "加载更早日志")
+                                },
+                                t,
+                            )
+                            .when(!loading_earlier, |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_board_task_output(
+                                        active,
+                                        task_id.clone(),
+                                        Some(offset),
+                                        true,
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        )
+                    }),
+            );
+        }
         if log.pending.is_some() {
             return body.child(hint(t.tr("Loading log…", "正在加载日志…"), t).p(px(14.)));
         }

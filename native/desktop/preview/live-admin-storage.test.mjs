@@ -58,6 +58,15 @@ function makeCtx(profile) {
 }
 
 export async function verifyLiveAdminStorage(AdminService) {
+  const { runnerImport } = await import('./host-import.mjs')
+  const {
+    module: { INDEX_FILE },
+  } = await runnerImport(
+    path.resolve(import.meta.dirname, '../../../src/agent-host/search/index.ts'),
+    {
+      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    },
+  )
   const rawRoot = await mkdtemp(path.join(tmpdir(), 'kettu-live-admin-storage-'))
   const root = await realpath(rawRoot)
 
@@ -105,7 +114,7 @@ export async function verifyLiveAdminStorage(AdminService) {
     const settingsFile = path.join(profile, 'settings.json')
     const threadsFile = path.join(profile, 'state', 'threads.db')
     const threadsWal = path.join(profile, 'state', 'threads.db-wal')
-    const searchActive = path.join(profile, 'state', 'search-4.db')
+    const searchActive = path.join(profile, 'state', INDEX_FILE)
     const searchLegacy = path.join(profile, 'state', 'search-2.db')
     await writeSized(cookiesFile, 'keep-cookies-state')
     await writeSized(settingsFile, '{"version":1}')

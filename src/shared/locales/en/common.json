@@ -1,5 +1,6 @@
 {
   "actions": {
+    "back": "Back",
     "cancel": "Cancel",
     "clear": "Clear",
     "close": "Close",
@@ -13,6 +14,8 @@
     "showPassword": "Show password",
     "undo": "Undo"
   },
+  "removedPlugin": "A removed plugin",
+  "somePlugin": "A plugin",
   "untitledSession": "Untitled session",
   "loading": "Loading",
   "time": {

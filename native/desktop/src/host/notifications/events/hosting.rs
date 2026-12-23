@@ -54,7 +54,7 @@ impl Targets {
 
 // A peer controls its display name. Keep identifiers, links and challenge-like
 // codes out of the operating system's notification history.
-fn display_label<'a>(name: &'a str, private_id: &str, fallback: &'a str) -> &'a str {
+pub(super) fn display_label<'a>(name: &'a str, private_id: &str, fallback: &'a str) -> &'a str {
     let name = name.trim();
     if name.is_empty()
         || name == private_id
@@ -75,6 +75,7 @@ fn display_label<'a>(name: &'a str, private_id: &str, fallback: &'a str) -> &'a 
 
 impl Workbench {
     pub(crate) fn notify_hosting_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_hosting_presence_if_needed(window, cx);
         if !self.system_notifications_available() || self.is_remote_workspace() {
             return;
         }

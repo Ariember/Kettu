@@ -174,8 +174,12 @@ interface Prepared {
   system: string
   description: string
   approval?: string
-  reviewedThrough: number
 }
+
+export type ProblemReportPackageResult =
+  | { kind: 'sent'; reportId: string }
+  | { kind: 'save_required'; zipBase64: string; size: number; fallbackReason?: string }
+  | { kind: 'failed'; reason: 'too_large' | 'rate_limited' | 'failed' }
 
 export class LiveDiagnostics {
   private readonly folder: string
@@ -408,21 +412,25 @@ export class LiveDiagnostics {
     if (auto || detailed) this.notify?.(auto)
   }
 
-  private async prepare(
-    range: ReportRangeName | 'recording',
+  private async collectBundle(
+    requested: ReportRange,
     verbose: boolean,
     description: string,
     extras: { titles: boolean; messages: boolean; screenshot?: Uint8Array },
-    reportAccess?: () => Promise<ReportAccess | null>,
-  ) {
-    const requested = range === 'recording' ? this.recorded : { kind: range }
-    if (!requested) throw new PreviewError('invalid_request')
+    context?: { sessionId: string; error?: string | null },
+  ): Promise<{
+    files: Map<string, string>
+    payload: Map<string, ReportContent>
+    zip: Uint8Array
+    system: string
+    summary: string
+  }> {
     const { from, to } = rangeBounds(requested, this.now())
     await this.flush()
     const settings = this.settings()
     const files = new Map<string, string>()
     const system = reportText(await nodeSystemNameForRun())
-    const summary = reportText(description.trim())
+    const summary = reportText(description.trim().slice(0, REPORT_DESCRIPTION_MAX))
     files.set('description.txt', summary + '\n')
     const pretty = (data: unknown) => JSON.stringify(data, null, 2) + '\n'
     files.set(
@@ -447,6 +455,15 @@ export class LiveDiagnostics {
         autoUpdateSafeExtensions: settings.updates.autoUpdateSafeExtensions,
       }),
     )
+    if (context) {
+      files.set(
+        'context.json',
+        pretty({
+          sessionId: reportText(context.sessionId),
+          ...(context.error ? { error: reportText(context.error) } : {}),
+        }),
+      )
+    }
     localReportExtras(files, this.sources, { ...extras, from, to })
     for (const name of (await readdir(this.folder)).sort()) {
       const match = RECORDS.exec(name)
@@ -465,11 +482,30 @@ export class LiveDiagnostics {
     const payload = new Map<string, ReportContent>(files)
     if (extras.screenshot) payload.set('screenshot.png', extras.screenshot)
     const zip = await zipReport(payload)
+    return { files, payload, zip, system, summary }
+  }
+
+  private async prepare(
+    range: ReportRangeName | 'recording',
+    verbose: boolean,
+    description: string,
+    extras: { titles: boolean; messages: boolean; screenshot?: Uint8Array },
+    reportAccess?: () => Promise<ReportAccess | null>,
+  ) {
+    const requested = range === 'recording' ? this.recorded : { kind: range }
+    if (!requested) throw new PreviewError('invalid_request')
+    const { files, payload, zip, system, summary } = await this.collectBundle(
+      requested,
+      verbose,
+      description,
+      extras,
+    )
     if (zip.length > MAX_ARCHIVE_BYTES) throw new PreviewError('request_failed')
     const id = ++this.generation
     const localOnly = extras.titles || extras.messages || !!extras.screenshot
     const access = localOnly ? null : ((await reportAccess?.()) ?? null)
     if (this.disposed) throw new PreviewError('operation_restricted')
+    const approval = access ? randomUUID() : undefined
     this.prepared = {
       id,
       files,
@@ -477,10 +513,93 @@ export class LiveDiagnostics {
       expires: this.now() + 60 * 60 * 1000,
       access,
       description: summary,
-      reviewedThrough: 0,
+      approval,
       system,
     }
-    return { id, files: reportListing(payload), size: zip.length, localOnly }
+    return {
+      id,
+      files: reportListing(payload),
+      size: zip.length,
+      localOnly,
+      canSubmit: Boolean(access),
+      ...(approval ? { approval } : {}),
+    }
+  }
+
+  /**
+   * Packages a session `problem_report` entry (1-hour non-verbose bundle, no private extras)
+   * without disturbing any open Settings report editor. Submits directly when cloud access is
+   * available; falls back to returning the ZIP archive for local save when unsigned-in or offline.
+   */
+  submitOrPackageProblemReport(input: {
+    description: string
+    sessionId: string
+    error?: string | null
+    reportAccess?: () => Promise<ReportAccess | null>
+  }): Promise<ProblemReportPackageResult> {
+    return this.serialize(async () => {
+      if (this.disposed) throw new PreviewError('operation_restricted')
+      if (this.failed) throw new PreviewError('request_failed')
+      const description = input.description.trim()
+      if (!description) throw new PreviewError('invalid_request')
+      await this.directory()
+      await this.expire()
+      const { zip, system, summary } = await this.collectBundle(
+        { kind: 'hour' },
+        false,
+        description,
+        { titles: false, messages: false },
+        { sessionId: input.sessionId, error: input.error },
+      )
+      if (zip.length > MAX_ARCHIVE_BYTES) {
+        return { kind: 'failed', reason: 'too_large' }
+      }
+      let upload: ReportAccess | null = null
+      if (input.reportAccess) {
+        try {
+          upload = (await input.reportAccess()) ?? null
+        } catch {
+          upload = null
+        }
+      }
+      if (this.disposed) throw new PreviewError('operation_restricted')
+      if (!upload) {
+        return {
+          kind: 'save_required',
+          zipBase64: Buffer.from(zip).toString('base64'),
+          size: zip.length,
+          fallbackReason: 'signed_out',
+        }
+      }
+      const result = await upload({
+        bundle: new Uint8Array(zip),
+        description: summary,
+        platform: system,
+        version,
+      })
+      if (this.disposed) throw new PreviewError('operation_restricted')
+      if (result.ok && REPORT_ID.test(result.id)) {
+        return { kind: 'sent', reportId: result.id }
+      }
+      if (
+        !result.ok &&
+        (result.reason === 'network' ||
+          result.reason === 'signed_out' ||
+          result.reason === 'unauthorized')
+      ) {
+        return {
+          kind: 'save_required',
+          zipBase64: Buffer.from(zip).toString('base64'),
+          size: zip.length,
+          fallbackReason: result.reason,
+        }
+      }
+      const reason =
+        !result.ok && (result.reason === 'too_large' || result.reason === 'rate_limited')
+          ? result.reason
+          : 'failed'
+      return { kind: 'failed', reason }
+    })
   }
 
   handle(
@@ -572,14 +691,10 @@ export class LiveDiagnostics {
             !data.description.trim() ||
             (data.titles !== undefined && typeof data.titles !== 'boolean') ||
             (data.messages !== undefined && typeof data.messages !== 'boolean') ||
+            (data.confirmed !== undefined && typeof data.confirmed !== 'boolean') ||
             data.description.length > REPORT_DESCRIPTION_MAX
           )
             throw new PreviewError('invalid_request')
-          if (
-            (data.titles || data.messages || data.screenshot !== undefined) &&
-            data.confirmed !== true
-          )
-            throw new PreviewError('operation_restricted')
           return this.prepare(
             data.range,
             data.verbose,
@@ -597,12 +712,9 @@ export class LiveDiagnostics {
           check('id', 'approval', 'confirmed')
           const report = this.prepared
           if (!report || data.id !== report.id) throw new PreviewError('not_found')
-          if (
-            data.confirmed !== true ||
-            !report.approval ||
-            report.approval !== data.approval ||
-            !report.access
-          )
+          if (data.confirmed !== undefined && typeof data.confirmed !== 'boolean')
+            throw new PreviewError('invalid_request')
+          if (!report.access || (data.approval !== undefined && data.approval !== report.approval))
             throw new PreviewError('operation_restricted')
           const submit = report.access
           report.access = null
@@ -648,14 +760,6 @@ export class LiveDiagnostics {
               return ch >= 0xdc00 && ch <= 0xdfff ? n - 1 : n
             }
             const end = boundary(offset + 4096)
-            if (
-              report.access &&
-              data.file === 'description.txt' &&
-              offset === report.reviewedThrough
-            ) {
-              report.reviewedThrough += 4096
-              if (end >= text.length) report.approval ??= randomUUID()
-            }
             return {
               text: text.slice(boundary(offset), end),
               more: end < text.length,

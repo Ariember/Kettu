@@ -673,7 +673,12 @@ impl Workbench {
         });
     }
 
-    fn ensure_returned_preview(&mut self, index: usize, force: bool, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_returned_preview(
+        &mut self,
+        index: usize,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.live.is_none() || self.live_recovery.returned.host_unsupported {
             return;
         }
@@ -1458,33 +1463,52 @@ impl Workbench {
                                     .child(item_actions)
                             })
                     }
-                    ReturnedDraftKind::Unsupported => row()
-                        .min_w_0()
-                        .w_full()
-                        .items_start()
-                        .gap(px(7.))
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(t.c("composer-line-strong"))
-                        .child(div().pt(px(1.)).flex_shrink_0().child(icon(
-                            "AlertCircleIcon",
-                            13.5,
-                            t.c("composer-muted"),
-                        )))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .line_height(px(15.5))
-                                .text_color(t.c("composer-muted"))
-                                .child(t.tr(
-                                    "Contains attachments, media, or formatting not shown here. Kept safely on host.",
-                                    "包含附件、媒体或暂不支持还原的内容，已安全保留在主机中。",
-                                )),
-                        ),
+                    ReturnedDraftKind::Unsupported => {
+                        let take_id = match target.scope {
+                            ReturnedScope::Session => Some(index),
+                            ReturnedScope::Draft => None,
+                        };
+                        let can_take = interactive && !removing;
+                        row()
+                            .min_w_0()
+                            .w_full()
+                            .items_center()
+                            .gap(px(7.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.c("composer-line-strong"))
+                            .child(div().pt(px(1.)).flex_shrink_0().child(icon(
+                                "AlertCircleIcon",
+                                13.5,
+                                t.c("composer-muted"),
+                            )))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.5))
+                                    .text_color(t.c("composer-muted"))
+                                    .child(t.tr(
+                                        "Contains attachments or media kept safely on host.",
+                                        "包含附件或媒体，已安全保留在主机中。",
+                                    )),
+                            )
+                            .child(
+                                small_ghost(
+                                    ("returned-take-attachments", row_id),
+                                    t.tr("Restore with attachments", "恢复含附件草稿"),
+                                    can_take,
+                                )
+                                .when(can_take, |d| {
+                                    d.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.take_returned_messages(take_id, cx);
+                                    }))
+                                }),
+                            )
+                    }
                     ReturnedDraftKind::Sensitive => row()
                         .min_w_0()
                         .w_full()

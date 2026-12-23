@@ -15,11 +15,14 @@ import {
   type HostSyncApplyRequest,
   type HostSyncApplyResult,
   type HostSyncMemoryEntry,
+  type HostSyncDeletedMemory,
   type HostSyncProjectMetaItem,
   type HostSyncSnapshot,
   type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
-import type { MemoryLayer } from '@shared/memory'
+import type { MemoryLayer, MemoryScope } from '@shared/memory'
+import { pluginProvider } from '@shared/plugin-additions'
+import type { DeletedEntry } from './memory/builtin-driver'
 import type { ProjectIcon } from '@shared/project-icon'
 import type { ProjectScript } from '@shared/project-scripts'
 import type { BotManager } from './bots/manager'
@@ -49,7 +52,9 @@ export interface AgentHostSyncBridgeDeps {
   workflows?: Pick<WorkflowLibrary, 'pluginWorkflowIds' | 'syncRefresh'>
   /** Optional memory service: builtin layers sync under `memory`; routing config syncs under `settings`. */
   memory?: Pick<MemoryService, 'list' | 'syncUpsert' | 'syncDelete'> &
-    Partial<Pick<MemoryService, 'isBuiltinLayer' | 'providersConfig' | 'syncApplyProviders'>>
+    Partial<
+      Pick<MemoryService, 'isBuiltinLayer' | 'providersConfig' | 'syncApplyProviders' | 'deletions'>
+    >
   /** 返回当前本机已打开/登记的项目列表，用于 Routine、Memory 与项目元数据按项目名自动关联。 */
   listProjects: () => readonly Pick<
     Project,
@@ -70,6 +75,8 @@ export interface AgentHostSyncBridgeDeps {
   ) => Promise<void> | void
   /** Optional resolver returning a project's portable Git remote identity (defaults to reading `.git/config`). */
   resolveProjectRepoId?: (projectPath: string) => Promise<string | null> | string | null
+  /** Gives a provider another id, with its key and what refers to it; rejects if it stays put. */
+  moveProvider?: (fromId: string, toId: string) => Promise<void>
   /** Cleans up agent bindings, default selection, and managed terminal configs after a synced provider removal. */
   onProviderRemoved?: (providerId: string) => Promise<void> | void
   /** 自建 Skill 变更后触发终端软链同步、事件广播与会话技能库刷新。 */
@@ -161,7 +168,8 @@ export class AgentHostSyncBridge {
       !enabled('optional.modelProviders')
         ? []
         : Promise.resolve()
-            .then(() => this.deps.providers.list())
+            // What a plugin added comes and goes with it, on the computer it is installed on.
+            .then(() => this.deps.providers.list().filter(({ id }) => pluginProvider(id) === null))
             .catch((error: unknown) => {
               unavailableScopes.push('optional.modelProviders')
               const msg = `Failed to read model providers for sync: ${errorMessage(error)}`
@@ -182,6 +190,9 @@ export class AgentHostSyncBridge {
     // 6. Export builtin-routed memory layers only (Global / Project / Bot); mark externally routed layers
     // unavailable so switching backends never tombstones synced builtin memories on other devices.
     const memories: HostSyncMemoryEntry[] = []
+    const deletedMemories: HostSyncDeletedMemory[] = []
+    const deletedIn = async (scope: MemoryScope): Promise<DeletedEntry[]> =>
+      (await this.deps.memory?.deletions?.(scope)) ?? []
     const isBuiltinMemoryLayer = (layer: MemoryLayer): boolean =>
       this.deps.memory?.isBuiltinLayer ? this.deps.memory.isBuiltinLayer(layer) : true
     const memoryProviders = scopes ? undefined : this.deps.memory?.providersConfig?.()
@@ -202,6 +213,9 @@ export class AgentHostSyncBridge {
               updatedAt: entry.updatedAt,
             })
           }
+          for (const entry of await deletedIn({ layer: 'global' })) {
+            deletedMemories.push({ layer: 'global', ...entry })
+          }
         } else {
           unavailableScopes.push('memory.global')
         }
@@ -210,10 +224,16 @@ export class AgentHostSyncBridge {
           for (const identity of identities) {
             const projectKey = identity.activeKey
             if (!projectKey) continue
-            const projEntries = await this.deps.memory.list({
-              layer: 'project',
-              project: identity.project.path,
-            })
+            const scope: MemoryScope = { layer: 'project', project: identity.project.path }
+            const projEntries = await this.deps.memory.list(scope)
+            for (const entry of await deletedIn(scope)) {
+              deletedMemories.push({
+                layer: 'project',
+                ...entry,
+                projectKey,
+                ...(identity.repoId ? { repoId: identity.repoId } : {}),
+              })
+            }
             for (const entry of projEntries) {
               memories.push({
                 kind: 'memory',
@@ -238,10 +258,11 @@ export class AgentHostSyncBridge {
           unavailableScopes.push('memory.bot')
         } else {
           for (const persona of botPersonas) {
-            const botEntries = await this.deps.memory.list({
-              layer: 'bot',
-              botId: persona.bot.id,
-            })
+            const scope: MemoryScope = { layer: 'bot', botId: persona.bot.id }
+            const botEntries = await this.deps.memory.list(scope)
+            for (const entry of await deletedIn(scope)) {
+              deletedMemories.push({ layer: 'bot', ...entry, botId: persona.bot.id })
+            }
             for (const entry of botEntries) {
               memories.push({
                 kind: 'memory',
@@ -280,8 +301,13 @@ export class AgentHostSyncBridge {
           const key = identity.activeKey
           if (!key || seenKeys.has(key)) continue
           seenKeys.add(key)
-          const syncIcon =
-            project.icon?.kind === 'image' && !project.icon.dataUrl ? undefined : project.icon
+          // Emit explicit `null` when no custom icon is set so removals propagate;
+          // omit only when an image icon temporarily lacks hydrated image data.
+          const syncIcon: ProjectIcon | null | undefined = project.icon
+            ? project.icon.kind === 'image' && !project.icon.dataUrl
+              ? undefined
+              : { ...project.icon }
+            : null
           // Emit explicit `null` when ungrouped so removals propagate; omit only when groupId cannot be resolved.
           const resolvedGroupName = project.groupId
             ? this.deps.listProjectGroups
@@ -320,6 +346,7 @@ export class AgentHostSyncBridge {
       routines,
       modelProviders,
       memories,
+      deletedMemories,
       ...(memoryProviders ? { memoryProviders } : {}),
       projectMetas,
       ...(pluginWorkflowIds && pluginWorkflowIds.length > 0 ? { pluginWorkflowIds } : {}),
@@ -335,6 +362,22 @@ export class AgentHostSyncBridge {
     const outcomes: HostSyncApplyOutcomes = {}
     let customSkillsTouched = false
     let pluginsTouched = false
+
+    if (request.providerMoves && request.providerMoves.length > 0) {
+      const moveOutcomes: HostSyncApplyItemOutcome[] = []
+      for (const { fromId, toId } of request.providerMoves) {
+        try {
+          if (!this.deps.moveProvider) throw new Error('unsupported')
+          await this.deps.moveProvider(fromId, toId)
+          moveOutcomes.push({ status: 'applied' })
+        } catch (error) {
+          const reason = errorMessage(error)
+          warnings.push(`Failed to move model provider "${fromId}": ${reason}`)
+          moveOutcomes.push({ status: 'failed', reason })
+        }
+      }
+      outcomes.providerMoves = moveOutcomes
+    }
 
     // 1. 自建纯文本 Skill 落盘与清理
     if (request.customSkillUpserts && request.customSkillUpserts.length > 0) {
@@ -533,6 +576,7 @@ export class AgentHostSyncBridge {
       const providerOutcomes: HostSyncApplyItemOutcome[] = []
       for (const provider of request.providerUpserts) {
         try {
+          if (pluginProvider(provider.id)) throw new Error('It belongs to a plugin')
           const res = await this.deps.providers.syncUpsertStructure(provider)
           if (res.warning) warnings.push(res.warning)
           if (res.status === 'skipped') {
@@ -554,6 +598,7 @@ export class AgentHostSyncBridge {
       const providerDeleteOutcomes: HostSyncApplyItemOutcome[] = []
       for (const providerId of request.providerDeletes) {
         try {
+          if (pluginProvider(providerId)) throw new Error('It belongs to a plugin')
           await this.deps.providers.syncRemoveStructure(providerId)
         } catch (error) {
           const reason = errorMessage(error)
@@ -719,9 +764,11 @@ export class AgentHostSyncBridge {
             continue
           }
           try {
+            const incomingIcon =
+              meta.icon?.kind === 'image' && !meta.icon.dataUrl ? undefined : meta.icon
             await this.deps.applyProjectMeta(matchedPath, {
               name: meta.name,
-              ...(meta.icon !== undefined ? { icon: meta.icon } : {}),
+              ...(incomingIcon !== undefined ? { icon: incomingIcon } : {}),
               ...(meta.scripts !== undefined ? { scripts: meta.scripts } : {}),
               ...(meta.pinnedAt !== undefined ? { pinnedAt: meta.pinnedAt } : {}),
               ...(meta.groupName !== undefined ? { groupName: meta.groupName } : {}),

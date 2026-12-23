@@ -47,6 +47,10 @@ pub(crate) struct Report {
     pub(crate) files: Vec<ReportFile>,
     #[serde(default, rename = "localOnly")]
     pub(crate) local_only: bool,
+    #[serde(default, rename = "canSubmit")]
+    pub(crate) can_submit: bool,
+    #[serde(default)]
+    pub(crate) approval: Option<String>,
     pub(crate) size: usize,
 }
 
@@ -80,6 +84,7 @@ pub(crate) struct Editor {
     pub(crate) screenshot: screenshot::Choice,
     pub(crate) submitted: Option<String>,
     save_when_ready: bool,
+    submit_when_ready: bool,
     _observe: Subscription,
     pub(crate) report: Option<Report>,
     pub(crate) selected: usize,
@@ -101,7 +106,7 @@ pub(crate) struct State {
     clock: Option<gpui::Task<()>>,
 }
 
-fn save_report(path: &Path, data: &str) -> io::Result<()> {
+pub(crate) fn save_report_zip(path: &Path, data: &str) -> io::Result<()> {
     if path
         .extension()
         .is_none_or(|extension| !extension.eq_ignore_ascii_case("zip"))
@@ -208,6 +213,7 @@ impl Workbench {
             description,
             _observe: observe,
             save_when_ready: false,
+            submit_when_ready: false,
             #[cfg(windows)]
             screenshot: screenshot::Choice::Off,
             submitted: None,
@@ -293,22 +299,15 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn prepare_report(
-        &mut self,
-        save: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(editor) = &self.live_settings.system.diagnostics.editor else {
-            return;
-        };
+    fn build_prepare_payload(&mut self, cx: &mut Context<Self>) -> Option<Value> {
+        let editor = self.live_settings.system.diagnostics.editor.as_ref()?;
         if editor.description.read(cx).is_composing() {
-            return;
+            return None;
         }
         let description = editor.description.read(cx).value();
         if description.trim().is_empty() || self.live_settings.system.diagnostics.pending.is_some()
         {
-            return;
+            return None;
         }
         if description.encode_utf16().count() > 10_000 {
             self.notice(
@@ -318,86 +317,60 @@ impl Workbench {
                 ),
                 cx,
             );
-            return;
+            return None;
         }
         let extras = editor.extras;
-        let private = extras.private();
         #[cfg(windows)]
         if !editor.screenshot.ready_to_prepare() {
-            return;
+            return None;
         }
+        let mut payload = json!({
+            "description": description.as_ref(),
+            "range": editor.range,
+            "verbose": extras.verbose,
+            "titles": extras.titles,
+            "messages": extras.messages,
+        });
         #[cfg(windows)]
-        let screenshot = editor.screenshot.confirmed().cloned();
-        #[cfg(windows)]
-        let private = private || screenshot.is_some();
-        let range = editor.range;
-        let mut payload = json!({"description":description.as_ref(),
-            "range":editor.range,"verbose":extras.verbose,"titles":extras.titles,"messages":extras.messages});
-        let editor_id = editor.description.entity_id();
-        if !private {
-            if let Some(editor) = &mut self.live_settings.system.diagnostics.editor {
-                editor.save_when_ready = save;
-            }
-            self.request_diagnostics("prepare", payload, cx);
-            return;
+        if let Some(seen) = editor.screenshot.confirmed() {
+            payload["screenshot"] = json!(seen.as_ref());
         }
-        let t = self.theme;
-        let prompt = window.prompt(
-            PromptLevel::Warning,
-            t.tr("Include the selected personal data?", "加入选中的个人信息？"),
-            Some(t.tr(
-                "Selected attachments may contain personal information. Review the local archive before sharing it.",
-                "选中的附件可能包含个人信息。分享前请检查本地压缩包中的内容。",
-            )),
-            &[PromptButton::cancel(t.tr("Cancel","取消")),PromptButton::new(t.tr("Include","加入"))],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if !matches!(prompt.await, Ok(1)) {
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                let state = &mut this.live_settings.system.diagnostics;
-                let Some(editor) = &mut state.editor else {
-                    return;
-                };
-                if state.pending.is_none()
-                    && editor.description.entity_id() == editor_id
-                    && editor.extras == extras
-                    && !editor.description.read(cx).is_composing()
-                    && editor.description.read(cx).value() == description
-                    && editor.range == range
-                    && editor.report.is_none()
-                    && this.overlay == Some(Overlay::Settings)
-                    && this.settings.section == SectionId::Advanced
-                    && this.settings.subpage == Some(SubPage::ProblemReport)
-                    && this.settings.host_scope.is_none()
-                {
-                    #[cfg(windows)]
-                    match (screenshot, editor.screenshot.confirmed()) {
-                        (Some(seen), Some(current)) if std::sync::Arc::ptr_eq(&seen, current) => {
-                            payload["screenshot"] = json!(seen.as_ref());
-                        }
-                        (None, None) if !editor.screenshot.checked() => {}
-                        _ => return,
-                    }
-                    editor.save_when_ready = save;
-                    payload["confirmed"] = json!(true);
-                    this.request_diagnostics("prepare", payload, cx);
-                }
-            });
-        })
-        .detach();
+        Some(payload)
     }
 
-    pub(crate) fn submit_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn prepare_report(
+        &mut self,
+        save: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(payload) = self.build_prepare_payload(cx) else {
+            return;
+        };
+        if let Some(editor) = &mut self.live_settings.system.diagnostics.editor {
+            editor.save_when_ready = save;
+            editor.submit_when_ready = false;
+        }
+        self.request_diagnostics("prepare", payload, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn submit_draft_report(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(payload) = self.build_prepare_payload(cx) else {
+            return;
+        };
+        if let Some(editor) = &mut self.live_settings.system.diagnostics.editor {
+            editor.save_when_ready = false;
+            editor.submit_when_ready = true;
+        }
+        self.request_diagnostics("prepare", payload, cx);
+    }
+
+    pub(crate) fn submit_report(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &self.live_settings.system.diagnostics.editor else {
             return;
         };
         let Some(report) = editor.report.as_ref().filter(|r| !r.local_only) else {
-            return;
-        };
-        let Some(approval) = editor.preview.as_ref().and_then(|p| p.approval.clone()) else {
             return;
         };
         if editor.submitted.is_some()
@@ -408,52 +381,15 @@ impl Workbench {
         {
             return;
         }
-        let t = self.theme;
-        let id = report.id;
-        let prompt = window.prompt(
-            PromptLevel::Warning,
-            t.tr(
-                "Submit the reviewed report to Kettu?",
-                "向 Kettu 提交已检查的报告？",
-            ),
-            Some(t.tr(
-                "This sends the description and the ZIP shown here using your signed-in account.",
-                "将使用你当前登录的账号发送此处的描述和 ZIP 压缩包。",
-            )),
-            &[
-                PromptButton::cancel(t.tr("Cancel", "取消")),
-                PromptButton::new(t.tr("Submit to Kettu", "提交给 Kettu")),
-            ],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if !matches!(prompt.await, Ok(1)) {
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                let Some(editor) = &this.live_settings.system.diagnostics.editor else {
-                    return;
-                };
-                if this.overlay == Some(Overlay::Settings)
-                    && this.settings.subpage == Some(SubPage::ProblemReport)
-                    && this.settings.use_kettu_cloud
-                    && this.live_account_signed_in()
-                    && editor
-                        .report
-                        .as_ref()
-                        .is_some_and(|r| r.id == id && !r.local_only)
-                    && editor.preview.as_ref().and_then(|p| p.approval.as_deref())
-                        == Some(approval.as_str())
-                {
-                    this.request_diagnostics(
-                        "submit",
-                        json!({"id":id,"approval":approval,"confirmed":true}),
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
+        let mut payload = json!({ "id": report.id });
+        if let Some(approval) = report
+            .approval
+            .as_deref()
+            .or_else(|| editor.preview.as_ref().and_then(|p| p.approval.as_deref()))
+        {
+            payload["approval"] = json!(approval);
+        }
+        self.request_diagnostics("submit", payload, cx);
     }
 
     pub(crate) fn watch_recording_clock(&mut self, cx: &mut Context<Self>) {
@@ -537,7 +473,7 @@ impl Workbench {
                         path.set_extension("zip");
                     }
                     cx.background_executor()
-                        .spawn(async move { save_report(&path, &zip).is_ok() })
+                        .spawn(async move { save_report_zip(&path, &zip).is_ok() })
                         .await
                 }
                 _ => false,
@@ -646,6 +582,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let cloud_signed_in = self.settings.use_kettu_cloud
+            && self.live_account_signed_in()
+            && !self.is_remote_workspace();
         let state = &mut self.live_settings.system.diagnostics;
         let Some((_, command)) = state.pending.take_if(|(id, _)| *id == token) else {
             return false;
@@ -664,6 +603,7 @@ impl Workbench {
         }
         let mut preview = false;
         let mut save_id = None;
+        let mut submit_payload: Option<Value> = None;
         let mut failure = None;
         let mut archive = None;
         state.failed = match command {
@@ -682,8 +622,20 @@ impl Workbench {
                         // Keep keyboard events in the still-mounted dialog.
                         editor.focus.focus(window, cx);
                     }
-                    if std::mem::take(&mut editor.save_when_ready) {
+                    let save_now = std::mem::take(&mut editor.save_when_ready);
+                    let submit_now = std::mem::take(&mut editor.submit_when_ready);
+                    if save_now {
                         save_id = editor.report.as_ref().map(|r| r.id);
+                    } else if submit_now && let Some(report) = editor.report.as_ref() {
+                        if !report.local_only && report.can_submit && cloud_signed_in {
+                            let mut payload = json!({ "id": report.id });
+                            if let Some(approval) = report.approval.as_deref() {
+                                payload["approval"] = json!(approval);
+                            }
+                            submit_payload = Some(payload);
+                        } else {
+                            save_id = Some(report.id);
+                        }
                     }
                     !preview
                 } else {
@@ -701,6 +653,9 @@ impl Workbench {
             }
             "submit" => {
                 if let Some(editor) = &mut state.editor {
+                    if let Some(report) = &mut editor.report {
+                        report.approval = None;
+                    }
                     if let Some(view) = &mut editor.preview {
                         view.approval = None;
                     }
@@ -781,6 +736,8 @@ impl Workbench {
             self.show_problem_report(true, window, cx);
         } else if command == "delete" {
             self.notice(self.theme.setting("advanced.detailedRecords.deleted"), cx);
+        } else if let Some(payload) = submit_payload {
+            self.request_diagnostics("submit", payload, cx);
         } else if let Some(id) = save_id {
             self.request_diagnostics("archive", json!({"id":id}), cx);
         } else if preview {
@@ -861,11 +818,11 @@ mod tests {
     fn save_checks_extension_signature_and_does_not_overwrite() {
         let path =
             std::env::temp_dir().join(format!("kettu-report-test-{}.zip", std::process::id()));
-        assert!(save_report(&path.with_extension("exe"), "UEsDBA==").is_err());
-        assert!(save_report(&path, "bm90YXppcA==").is_err());
-        save_report(&path, "UEsDBA==").unwrap();
+        assert!(save_report_zip(&path.with_extension("exe"), "UEsDBA==").is_err());
+        assert!(save_report_zip(&path, "bm90YXppcA==").is_err());
+        save_report_zip(&path, "UEsDBA==").unwrap();
         assert_eq!(
-            save_report(&path, "UEsDBA==").unwrap_err().kind(),
+            save_report_zip(&path, "UEsDBA==").unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"PK\x03\x04");

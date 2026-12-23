@@ -40,6 +40,7 @@ export async function verifyVaultReset({ root, fakeSettings, cipher, keyFileName
 
   for (const scenario of [
     'success',
+    'paused',
     'stale-before-send',
     'unauthorized',
     'offline',
@@ -148,7 +149,6 @@ export async function verifyVaultReset({ root, fakeSettings, cipher, keyFileName
       await assert.rejects(() => review(absent), { code: 'operation_restricted' })
       const created = await action('syncCreate', absent)
       assert.equal(created.hasKey, true)
-      await assert.rejects(() => review(created), { code: 'operation_restricted' })
       const preferences = {
         ...created.preferences,
         enabled: true,
@@ -161,7 +161,15 @@ export async function verifyVaultReset({ root, fakeSettings, cipher, keyFileName
       }
       const active = await action('syncConfigure', created, { preferences })
       assert.equal(active.preferences.enabled, true)
-      await assert.rejects(() => confirm(active), conflict)
+      if (scenario === 'paused') {
+        const pausedSnap = await action('syncConfigure', active, {
+          preferences: { ...preferences, enabled: false },
+        })
+        assert.equal(pausedSnap.preferences.enabled, false)
+        await assert.rejects(() => confirm(pausedSnap), conflict)
+      } else {
+        await assert.rejects(() => confirm(active), conflict)
+      }
       await writeFile(otherKeyPath, 'other-account-synthetic')
       const originalKey = await readFile(keyPath)
       Object.assign(remote, { usedBytes: 59, cursor: 3, itemCount: 2 })
@@ -217,7 +225,7 @@ export async function verifyVaultReset({ root, fakeSettings, cipher, keyFileName
       assert.ok(!JSON.stringify(answer).includes('sensitive'))
       await assert.rejects(() => confirm(reviewed), conflict)
       assert.equal(posts, scenario === 'stale-before-send' ? 0 : 1)
-      if (scenario === 'success') {
+      if (scenario === 'success' || scenario === 'paused') {
         assert.equal(answer.state, 'no-key')
         assert.equal(answer.hasKey, false)
         assert.equal(answer.resetCompleted, true)
@@ -250,7 +258,7 @@ export async function verifyVaultReset({ root, fakeSettings, cipher, keyFileName
     const restarted = new LiveConfigSync(options)
     try {
       const snapshot = await restarted.handle({ action: 'syncStatus' })
-      if (scenario === 'success') assert.equal(snapshot.state, 'no-key')
+      if (scenario === 'success' || scenario === 'paused') assert.equal(snapshot.state, 'no-key')
       else if (scenario === 'new-key') assert.equal(snapshot.state, 'error')
       else assert.equal(snapshot.preferences.enabled, false)
       assert.equal(snapshot.resetReview, undefined)

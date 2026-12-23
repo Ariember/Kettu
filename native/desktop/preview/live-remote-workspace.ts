@@ -1,20 +1,79 @@
 // Isolated remote host workspace multiplexer over the main GPUI private pipe.
 // Each open remote window gets its own LiveClient bound exclusively to hub.port(hostId)
-// with a trusted hostPlatform derived from RemoteHub metadata, strict operation/service/RPC
-// whitelists, generation fencing, and zero fallback to local host state or local disk.
+// with a trusted hostPlatform derived from RemoteHub metadata, authorization aligned to
+// src/remote-host/server.ts (forbiddenToDevices + REMOTE_HOST_ONLY_METHODS), generation
+// fencing, and zero fallback to local host state or local disk.
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { stderr } from 'node:process'
 import type { HostMethod, HostParams, HostResult } from '@shared/agent-host'
 import { createRedactor } from '@shared/log/redact'
+import type { MarketKeysPatch, MarketKeyState } from '@shared/marketplace'
 import { platformFamily, type Platform } from '@shared/platform'
+import type { HostSettingsPart } from '@shared/remote/host-admin'
+import type { SettingsPatch } from '@shared/settings'
 import type { TerminalMethod, TerminalParams, TerminalResult } from '@shared/terminal-host'
-import { LiveClient } from './live-client'
+import {
+  ALLOWED_REMOTE_SERVICES,
+  DESKTOP_LOCAL_SERVICES,
+  isRemoteHostMethodAllowed,
+  LiveClient,
+  REMOTE_HOST_ONLY_METHODS,
+  type RemoteMarketAdminAdapter,
+} from './live-client'
 import type { LiveResponse, ServiceName } from './live-protocol'
 import type { RemoteEvent, RemoteHostRow, RemoteHub, RemoteTerminalPort } from './live-remote-hub'
+import { LiveRemoteTunnelsService, type LiveRemoteTunnelsOptions } from './live-remote-tunnels'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
+
+export {
+  ALLOWED_REMOTE_SERVICES,
+  DESKTOP_LOCAL_SERVICES,
+  isRemoteHostMethodAllowed,
+  REMOTE_HOST_ONLY_METHODS,
+  type RemoteMarketAdminAdapter,
+}
+
+export interface RemoteMarketAdminHub {
+  marketAdminPort?(hostId: string): RemoteMarketAdminAdapter
+  settingsPort?(hostId: string): {
+    generation: number
+    get(): Promise<HostSettingsPart>
+    update(patch: SettingsPatch): Promise<HostSettingsPart>
+  }
+}
+
+export function createRemoteMarketAdmin(
+  hub: RemoteMarketAdminHub,
+  hostId: string,
+  isSlotOpen: () => boolean,
+): RemoteMarketAdminAdapter | undefined {
+  const direct = typeof hub.marketAdminPort === 'function' ? hub.marketAdminPort(hostId) : undefined
+  if (direct) {
+    return {
+      getSettings: () =>
+        isSlotOpen() ? direct.getSettings() : Promise.reject(new PreviewError('session_closed')),
+      updateSettings: (patch: SettingsPatch) =>
+        isSlotOpen()
+          ? direct.updateSettings(patch)
+          : Promise.reject(new PreviewError('session_closed')),
+      setKeys: (patch: MarketKeysPatch) =>
+        isSlotOpen() ? direct.setKeys(patch) : Promise.reject(new PreviewError('session_closed')),
+    }
+  }
+  const settings = typeof hub.settingsPort === 'function' ? hub.settingsPort(hostId) : undefined
+  if (!settings) return undefined
+  return {
+    getSettings: () =>
+      isSlotOpen() ? settings.get() : Promise.reject(new PreviewError('session_closed')),
+    updateSettings: (patch: SettingsPatch) =>
+      isSlotOpen() ? settings.update(patch) : Promise.reject(new PreviewError('session_closed')),
+    setKeys: (): Promise<MarketKeyState> =>
+      Promise.reject(new PreviewError(isSlotOpen() ? 'operation_restricted' : 'session_closed')),
+  }
+}
 
 const MAX_REQUEST_BYTES = 7 * 1024 * 1024
 const MAX_ID_CHARS = 128
@@ -25,27 +84,19 @@ const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000
 const OPEN_KEYS: ReadonlySet<string> = new Set(['action', 'hostId', 'generation'])
 const SEND_KEYS: ReadonlySet<string> = new Set(['action', 'workspaceId', 'generation', 'request'])
 const CLOSE_KEYS: ReadonlySet<string> = new Set(['action', 'workspaceId', 'generation'])
+const LOAD_KEYS: ReadonlySet<string> = new Set(['action', 'workspaceId', 'generation'])
 const CLEANUP_UNWATCH_METHODS: ReadonlySet<HostMethod> = new Set<HostMethod>([
   'sessions.unwatch',
   'files.unwatch',
   'git.unwatch',
+  'host.load.unwatch',
 ])
 const TERMINAL_CLEANUP_METHODS: ReadonlySet<TerminalMethod> = new Set<TerminalMethod>([
   'terminals.detach',
 ])
 
-const ALLOWED_REMOTE_SERVICES: ReadonlySet<ServiceName> = new Set([
-  'options',
-  'sessions',
-  'projects',
-  'files',
-  'git',
-  'review',
-  'search',
-  'terminal',
-])
-
 const ALLOWED_REMOTE_OPS: ReadonlySet<string> = new Set([
+  'addproject',
   'checkagent',
   'open',
   'detach',
@@ -66,111 +117,6 @@ const ALLOWED_REMOTE_OPS: ReadonlySet<string> = new Set([
   'sideunqueue',
   'sideclear',
   'service',
-])
-
-// Second-layer RPC fence on hub.port(hostId): exact fixed HostMethod names only (no
-// prefixes or wildcards). Even if a bug bypassed command filtering, a remote workspace can
-// never invoke local/privileged methods (attachments, terminal, settings, account, devices,
-// ssh, admin, artifacts, raw fs read/write, cross-device review approvals, etc.).
-const ALLOWED_REMOTE_HOST_METHODS: ReadonlySet<HostMethod> = new Set<HostMethod>([
-  'projects.list',
-  'projects.add',
-  'projects.groups',
-  'projects.noProject',
-  'projects.pin',
-  'projects.createGroup',
-  'projects.renameGroup',
-  'projects.deleteGroup',
-  'projects.reorderGroups',
-  'projects.move',
-  'projects.update',
-  'projects.setSessionSort',
-  'projects.setPinnedOrder',
-  'projects.rescan',
-  'projects.archive',
-  'projects.unarchive',
-  'projects.worktreeSettings',
-  'projects.setWorktreeSettings',
-  'fs.roots',
-  'fs.listDir',
-  'agents.list',
-  'agents.check',
-  'agents.readFirstOptions',
-  'agents.readOptions',
-  'agents.options',
-  'sessions.list',
-  'sessions.listArchived',
-  'sessions.summary',
-  'sessions.snapshot',
-  'sessions.runningWork',
-  'sessions.create',
-  'sessions.open',
-  'sessions.watch',
-  'sessions.unwatch',
-  'sessions.show',
-  'sessions.prompt',
-  'sessions.cancel',
-  'sessions.retry',
-  'sessions.page',
-  'sessions.queue',
-  'sessions.unqueue',
-  'sessions.sendNow',
-  'sessions.resumeQueue',
-  'sessions.context',
-  'sessions.modelRequests',
-  'sessions.setConfigOption',
-  'sessions.rename',
-  'sessions.pin',
-  'sessions.markUnread',
-  'sessions.regenerateTitle',
-  'sessions.fork',
-  'sessions.archive',
-  'sessions.unarchive',
-  'sessions.sideAgents',
-  'sessions.sideAsk',
-  'sessions.sideStop',
-  'sessions.sideUnqueue',
-  'sessions.sideClear',
-  'sessions.search',
-  'sessions.find',
-  'sessions.outline',
-  'permissions.respond',
-  'files.watch',
-  'files.unwatch',
-  'files.list',
-  'files.listFolder',
-  'files.search',
-  'files.read',
-  'files.write',
-  'files.create',
-  'files.rename',
-  'files.copy',
-  'files.delete',
-  'git.status',
-  'git.changes',
-  'git.repositories',
-  'git.branches',
-  'git.commit',
-  'git.graph',
-  'git.stashes',
-  'git.tools',
-  'git.currentPullRequest',
-  'git.fileDiff',
-  'git.commitChanges',
-  'git.switchBranch',
-  'git.stashPush',
-  'git.stashApply',
-  'git.fetch',
-  'git.pull',
-  'git.push',
-  'git.createPullRequest',
-  'git.unwatch',
-  'genui.dismiss',
-  'genui.saveState',
-  'genui.submit',
-  'decisions.answer',
-  'decisions.undo',
-  'control.answerAsk',
 ])
 
 const RAW_PLATFORMS: ReadonlySet<Platform> = new Set<Platform>([
@@ -198,8 +144,13 @@ export interface SafeRemoteHostMeta {
 }
 
 export interface RemoteWorkspaceOptions {
+  slotAppearance?: import('./live-market-slots').SlotAppearanceStore
   cleanupTimeoutMs?: number
   onCleanupError?: (code: SafeErrorCode) => void
+  /** Optional shared cross-host client tunnels manager; created lazily when omitted. */
+  tunnels?: LiveRemoteTunnelsService
+  /** Optional overrides when lazily constructing an owned LiveRemoteTunnelsService. */
+  tunnelsOptions?: LiveRemoteTunnelsOptions
 }
 
 function defaultReportCleanupError(code: SafeErrorCode): void {
@@ -220,6 +171,7 @@ interface WorkspaceSlot {
   state: SlotState
   allowCleanupRpc: boolean
   shownSessions: boolean
+  watchingLoad: boolean
   bootstrap?: Promise<void>
   cleanupTask?: Promise<SafeErrorCode | null>
 }
@@ -324,9 +276,6 @@ function validateRemoteCommand(raw: unknown): string {
   const op = raw.op
   if (typeof op !== 'string') throw new PreviewError('invalid_request')
 
-  if (op === 'addproject') {
-    throw new PreviewError('operation_restricted')
-  }
   if (!ALLOWED_REMOTE_OPS.has(op)) {
     throw new PreviewError('unsupported_op')
   }
@@ -337,16 +286,6 @@ function validateRemoteCommand(raw: unknown): string {
     ) {
       throw new PreviewError('operation_restricted')
     }
-    if (raw.service === 'search' && isRecord(raw.data) && raw.data.action === 'resources') {
-      throw new PreviewError('operation_restricted')
-    }
-  }
-  if (
-    (op === 'create' || op === 'prompt' || op === 'queue') &&
-    Object.hasOwn(raw, 'attachments') &&
-    raw.attachments !== undefined
-  ) {
-    throw new PreviewError('operation_restricted')
   }
 
   let serialized: string
@@ -370,13 +309,14 @@ export class RemoteWorkspaceService {
   private readonly closingTasks = new Set<Promise<void>>()
   private readonly cleanupTimeoutMs: number
   private readonly reportCleanupError: (code: SafeErrorCode) => void
+  private ownedTunnels?: LiveRemoteTunnelsService
   private hubUnsub?: () => void
   private closed = false
 
   constructor(
     private readonly ctx: ServiceContext,
     private readonly hub: RemoteHub,
-    options: RemoteWorkspaceOptions = {},
+    private readonly options: RemoteWorkspaceOptions = {},
   ) {
     this.cleanupTimeoutMs =
       typeof options.cleanupTimeoutMs === 'number' &&
@@ -399,6 +339,12 @@ export class RemoteWorkspaceService {
         return this.handleSend(data)
       case 'close':
         return this.handleClose(data)
+      case 'loadWatch':
+        return this.handleLoadWatch(data)
+      case 'loadUnwatch':
+        return this.handleLoadUnwatch(data)
+      case 'tunnels':
+        return this.handleTunnels(data)
       default:
         throw new PreviewError('unsupported_op')
     }
@@ -489,7 +435,7 @@ export class RemoteWorkspaceService {
 
     const fencedPort: HostRequester = {
       request: <M extends HostMethod>(method: M, params: HostParams<M>): Promise<HostResult<M>> => {
-        if (!ALLOWED_REMOTE_HOST_METHODS.has(method)) {
+        if (!isRemoteHostMethodAllowed(method, params)) {
           return Promise.reject(new PreviewError('operation_restricted'))
         }
         if (slot.state === 'open') {
@@ -498,6 +444,10 @@ export class RemoteWorkspaceService {
           }
           if (method === 'sessions.show') {
             slot.shownSessions = isNonEmptyShowParams(params)
+          } else if (method === 'host.load.watch') {
+            slot.watchingLoad = true
+          } else if (method === 'host.load.unwatch') {
+            slot.watchingLoad = false
           }
           return rawPort.request(method, params)
         }
@@ -507,6 +457,7 @@ export class RemoteWorkspaceService {
           (CLEANUP_UNWATCH_METHODS.has(method) ||
             (method === 'sessions.show' && isClearShowParams(params)))
         ) {
+          if (method === 'host.load.unwatch') slot.watchingLoad = false
           return rawPort.request(method, params)
         }
         return Promise.reject(new PreviewError('session_closed'))
@@ -586,6 +537,17 @@ export class RemoteWorkspaceService {
       })
     }
 
+    let fencedRemoteAdmin: RemoteMarketAdminAdapter | undefined
+    try {
+      fencedRemoteAdmin = createRemoteMarketAdmin(
+        this.hub as RemoteHub & RemoteMarketAdminHub,
+        hostId,
+        isSlotOpen,
+      )
+    } catch {
+      fencedRemoteAdmin = undefined
+    }
+
     const client = new LiveClient(
       fencedPort,
       emitFrame,
@@ -593,6 +555,17 @@ export class RemoteWorkspaceService {
       hostPlatform,
       true,
       fencedTerminalPort,
+      fencedRemoteAdmin,
+      this.options.slotAppearance,
+      {
+        targetHostId: hostId,
+        localPort: {
+          request: (method, params) =>
+            isSlotOpen()
+              ? this.ctx.port.request(method, params)
+              : Promise.reject(new PreviewError('session_closed')),
+        },
+      },
     )
     const slot: WorkspaceSlot = {
       workspaceId,
@@ -606,6 +579,7 @@ export class RemoteWorkspaceService {
       state: 'open',
       allowCleanupRpc: false,
       shownSessions: false,
+      watchingLoad: false,
     }
 
     this.workspaces.set(workspaceId, slot)
@@ -666,6 +640,76 @@ export class RemoteWorkspaceService {
     return { action: 'close', closed: true }
   }
 
+  private async handleLoadWatch(data: Record<string, unknown>): Promise<unknown> {
+    checkAllowedKeys(data, LOAD_KEYS)
+    const workspaceId = parseIdentifier(data.workspaceId)
+    const generation = parseGeneration(data.generation)
+
+    const slot = this.workspaces.get(workspaceId)
+    if (!slot || slot.state !== 'open' || slot.generation !== generation) {
+      throw new PreviewError('session_closed')
+    }
+    try {
+      const answer = await slot.fencedPort.request('host.load.watch', undefined)
+      return { action: 'loadWatch', load: answer.load }
+    } catch (error) {
+      slot.watchingLoad = false
+      throw error
+    }
+  }
+
+  private async handleLoadUnwatch(data: Record<string, unknown>): Promise<unknown> {
+    checkAllowedKeys(data, LOAD_KEYS)
+    const workspaceId = parseIdentifier(data.workspaceId)
+    const generation = parseGeneration(data.generation)
+
+    const slot = this.workspaces.get(workspaceId)
+    if (!slot || slot.state !== 'open' || slot.generation !== generation) {
+      return { action: 'loadUnwatch', ok: false }
+    }
+    await slot.fencedPort.request('host.load.unwatch', undefined)
+    return { action: 'loadUnwatch', ok: true }
+  }
+
+  private tunnelsService(): LiveRemoteTunnelsService {
+    if (this.options.tunnels) return this.options.tunnels
+    if (!this.ownedTunnels) {
+      this.ownedTunnels = new LiveRemoteTunnelsService(this.hub, this.options.tunnelsOptions)
+    }
+    return this.ownedTunnels
+  }
+
+  private async handleTunnels(data: Record<string, unknown>): Promise<unknown> {
+    if (Object.hasOwn(data, 'hostId')) {
+      throw new PreviewError('unexpected_field')
+    }
+    const workspaceId = parseIdentifier(data.workspaceId)
+    const generation = parseGeneration(data.generation)
+    const slot = this.workspaces.get(workspaceId)
+    if (!slot || slot.state !== 'open' || slot.generation !== generation) {
+      throw new PreviewError('session_closed')
+    }
+    const hubGeneration =
+      typeof this.hub.settingsGeneration === 'function'
+        ? this.hub.settingsGeneration(slot.hostId)
+        : generation
+    if (hubGeneration === null) {
+      throw new PreviewError('agent_unavailable')
+    }
+    const forwarded: Record<string, unknown> = {
+      ...data,
+      action: 'hostTunnels',
+      hostId: slot.hostId,
+      generation: hubGeneration,
+    }
+    delete forwarded.workspaceId
+    const result = await this.tunnelsService().handle(forwarded)
+    if (this.closed || slot.state !== 'open' || slot.generation !== generation) {
+      throw new PreviewError('session_closed')
+    }
+    return result
+  }
+
   private ensureSubscribed(): void {
     if (this.hubUnsub || this.closed) return
     this.hubUnsub = this.hub.subscribe((event) => this.onHubEvent(event))
@@ -677,6 +721,14 @@ export class RemoteWorkspaceService {
       case 'event': {
         const slot = this.byHost.get(event.hostId)
         if (!slot || slot.state !== 'open' || this.workspaces.get(slot.workspaceId) !== slot) return
+        if (event.event.type === 'host.load') {
+          this.ctx.emit(0, {
+            event: 'hostLoad',
+            workspaceId: slot.workspaceId,
+            generation: slot.generation,
+            load: event.event.load,
+          })
+        }
         slot.client.receive(event.event)
         return
       }
@@ -786,6 +838,13 @@ export class RemoteWorkspaceService {
           }),
         )
       }
+      if (slot.watchingLoad && slot.allowCleanupRpc) {
+        tasks.push(
+          slot.fencedPort.request('host.load.unwatch', undefined).then(() => {
+            slot.watchingLoad = false
+          }),
+        )
+      }
       const results = await Promise.allSettled(tasks)
       if (!slot.allowCleanupRpc) return null
       const rejected = results.find(
@@ -848,6 +907,8 @@ export class RemoteWorkspaceService {
     this.closed = true
     this.hubUnsub?.()
     this.hubUnsub = undefined
+    this.ownedTunnels?.close()
+    this.ownedTunnels = undefined
     const active = [...this.workspaces.values()]
     const results = await Promise.all(active.map((slot) => this.teardownSlot(slot, null, false)))
     await Promise.allSettled([...this.closingTasks])

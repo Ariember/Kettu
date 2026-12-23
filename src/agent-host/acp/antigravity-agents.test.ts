@@ -124,7 +124,7 @@ async function manager(
 describe('an added Google Antigravity agent', () => {
   it('runs agy with its own folder and file token, the default agent with neither', async () => {
     const dir = await tempFolder('kettu-agy-program-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -146,7 +146,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('passes --session-arg=--app-data-dir to the session router alongside --gemini-dir for added accounts', async () => {
     const dir = await tempFolder('kettu-agy-routed-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -181,7 +181,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('blocks isolated launch on agy older than 1.5.16 and exposes unsupported isolation status', async () => {
     const dir = await tempFolder('kettu-agy-old-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -198,7 +198,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('sanitizes conflicting ambient env vars for isolated accounts and strips FILE_TOKEN on default', async () => {
     const dir = await tempFolder('kettu-agy-env-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -222,7 +222,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('reads isolated token email, reports file isolation status, and signs out by removing local files', async () => {
     const dir = await tempFolder('kettu-agy-signout-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -271,7 +271,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('recognizes isolated ownHome signed in with antigravity-oauth-token-unified only, reads Enterprise usage via probe home, and cleans up on logout (#6795)', async () => {
     const dir = await tempFolder('kettu-agy-unified-enterprise-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -400,7 +400,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('未初始化前按已探测 agy CLI 版本预置 forkSession 与历史消息点降级标记，旧版本自动降级关闭', async () => {
     const dir = await tempFolder('kettu-agy-fork-cap-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -440,7 +440,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('surfaces limitsErrorAction when Google account verification is required and clears it on success', async () => {
     const dir = await tempFolder('kettu-agy-verify-status-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -565,7 +565,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('does not defer isolated antigravity~* limit reads even when busySessions >= 3 (#6277)', async () => {
     const dir = await tempFolder('kettu-agy-isolated-busy-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -644,7 +644,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('runs file-backed default antigravity account in isolated probe home while busy and falls back safely if token disappears (#6277)', async () => {
     const dir = await tempFolder('kettu-agy-default-file-probe-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const defaultHome = path.join(dir, 'default-home')
@@ -769,7 +769,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('keeps file-backed default account on shared-home deferral on agy < 1.5.16 without throwing agyIsolationTooOld (#6277)', async () => {
     const dir = await tempFolder('kettu-agy-default-old-file-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const defaultHome = path.join(dir, 'default-home')
@@ -835,7 +835,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('stops an idle isolated Antigravity runtime before removing local token files (#7319)', async () => {
     const dir = await tempFolder('kettu-agy-logout-order-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -998,7 +998,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('surfaces local token deletion errors without marking isolated Antigravity signed out, and succeeds on retry (#7319)', async () => {
     const dir = await tempFolder('kettu-agy-logout-fail-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -1101,7 +1101,7 @@ describe('an added Google Antigravity agent', () => {
       remoteLogout: (hooks: { authState?: (state: 'unauthenticated') => void }) => Promise<void>
     }) => {
       const dir = await tempFolder('kettu-agy-logout-partial-')
-      const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+      const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
       await writeFile(program, '')
       await chmod(program, 0o755)
       const folder = path.join(dir, 'agents', 'antigravity~work')
@@ -1338,7 +1338,7 @@ describe('an added Google Antigravity agent', () => {
 
   it('drops limits and marks administrator-managed when Workspace Team usage returns empty buckets', async () => {
     const dir = await tempFolder('kettu-agy-team-admin-quota-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
 
@@ -1386,16 +1386,17 @@ describe('an added Google Antigravity agent', () => {
         },
       },
     })
+    let reply = { stdout: teamUsageJson, stderr: '' }
     const runProgram = vi.fn(async (): Promise<ProgramRun> => {
       const output = new TextRing(4096)
-      output.push(teamUsageJson)
+      output.push(reply.stdout + reply.stderr)
       return {
-        code: 0,
+        code: reply.stderr ? 1 : 0,
         signal: null,
         timedOut: false,
         aborted: false,
         output,
-        stdout: teamUsageJson,
+        stdout: reply.stdout,
       }
     })
 
@@ -1423,12 +1424,54 @@ describe('an added Google Antigravity agent', () => {
     await agents.refreshLimits('antigravity~work')
     expect(runProgram).toHaveBeenCalledTimes(1)
 
+    // A region refusal names its reason, keeps the sign-in and is not read again unasked (#8021).
+    reply = {
+      stdout: '',
+      stderr:
+        'Account ineligible: Your current account is not eligible for Antigravity, because it is not currently available in your location.\n',
+    }
+    await agents.refreshLimits('antigravity~work', { force: true, probePlan: false })
+    expect(runProgram).toHaveBeenCalledTimes(2)
+    const refused = agents.status('antigravity~work')
+    expect(refused.limitsReason).toBe('region-unavailable')
+    expect(refused.limitsError).toContain('not available in your region')
+    expect(refused.capabilities.reports).toBe(true)
+    expect(refused.signIn).not.toBe('required')
+    await agents.refreshLimits('antigravity~work')
+    expect(runProgram).toHaveBeenCalledTimes(2)
+
+    // A forced read that finds numbers shows them and lets background reads resume (#8829).
+    reply = {
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.85 }],
+              },
+            ],
+          },
+        },
+      }),
+      stderr: '',
+    }
+    await agents.refreshLimits('antigravity~work', { force: true, probePlan: false })
+    const restored = agents.status('antigravity~work')
+    expect(restored.limits.map((limit) => limit.usedPercent)).toEqual([15])
+    expect(restored.limitsReason).toBeUndefined()
+    expect(restored.limitsError).toBeUndefined()
+    expect(restored.capabilities.reports).toBe(true)
+    expect(agents.cachedUsageLimits('antigravity~work')[0]?.limitsUnsupported).toBe(false)
+
     await agents.stopAll()
   })
 
   it('prunes legacy persisted fabricated 0% Workspace Team limits during restore so startup clears them immediately (#7411)', async () => {
     const dir = await tempFolder('kettu-agy-team-restore-')
-    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     await writeFile(program, '')
     await chmod(program, 0o755)
     const folder = await tempFolder('kettu-agy-team-restore-home-')

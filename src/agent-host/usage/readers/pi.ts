@@ -3,6 +3,7 @@
 // PI_CODING_AGENT_SESSION_DIR and settings.json sessionDir.
 
 import { existsSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
@@ -11,6 +12,7 @@ import { unchanged } from '../lines'
 import type { FileCursor, LogReader, UsageRow } from '../model'
 import { scanPiLogNative } from '../native-records'
 import { discoverPiLogsNative } from '../native-stats'
+import { logPathKey, ompSessionsFolder, opensWithOmpTitleSlot, peerListing } from './omp'
 
 const AGENT_ID = 'pi'
 
@@ -75,6 +77,10 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
 
     forAgent: (id) => createPiReader(id),
 
+    async rowKeys(file, signal) {
+      return (await readLog(file, null, signal, agentId)).rows.map((row) => row.key)
+    },
+
     async scan(context) {
       const primary = await piSessionsDir(context.env, context.home, context.platform)
       const roots = [primary]
@@ -82,20 +88,39 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
         const resolved = resolveExtraPiRoot(extra, context.home, context.platform)
         if (resolved && !roots.includes(resolved)) roots.push(resolved)
       }
-      const discovered = await discoverPiLogsNative(roots, context.platform)
-      for (const warning of discovered.warnings) context.log('warn', warning)
-      if (!discovered.foundAny) return false
+      const ompPrimary = ompSessionsFolder(context.env, context.home, context.platform)
+      const listedByOmp = await peerListing(context, ompPrimary)
 
+      let foundAny = false
+      const seenFiles = new Set<string>()
       const pending: Pending[] = []
-      for (const entry of discovered.files) {
-        const mtimeNs = BigInt(entry.mtimeNs)
-        const rawCursor = context.cursor(entry.path)
-        const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
-        if (unchanged(cursor, entry.size, mtimeNs)) continue
-        const bytes =
-          cursor && cursor.offset <= entry.size ? entry.size - cursor.offset : entry.size
-        pending.push({ file: entry.path, cursor, bytes })
+      const keyOf = (file: string): string => logPathKey(file, context.platform)
+      for (const root of roots) {
+        const discovered = await discoverPiLogsNative([root], context.platform)
+        for (const warning of discovered.warnings) context.log('warn', warning)
+        if (!discovered.foundAny) continue
+        foundAny = true
+        const rootReal = await realpath(root).catch(() => path.resolve(root))
+        for (const entry of discovered.files) {
+          const real = await realpath(entry.path).catch(() => path.resolve(entry.path))
+          const key = keyOf(real)
+          const listedKey = keyOf(path.join(rootReal, path.relative(root, entry.path)))
+          // Where a folder is shared with Oh My Pi, title-slot files are left to it.
+          if ((listedByOmp(key) || listedByOmp(listedKey)) && opensWithOmpTitleSlot(entry.path)) {
+            continue
+          }
+          if (seenFiles.has(key)) continue
+          seenFiles.add(key)
+          const mtimeNs = BigInt(entry.mtimeNs)
+          const rawCursor = context.cursor(entry.path)
+          const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
+          if (unchanged(cursor, entry.size, mtimeNs)) continue
+          const bytes =
+            cursor && cursor.offset <= entry.size ? entry.size - cursor.offset : entry.size
+          pending.push({ file: entry.path, cursor, bytes })
+        }
       }
+      if (!foundAny) return false
 
       context.plan(
         pending.length,

@@ -121,6 +121,11 @@ impl Workbench {
             .child(
                 row()
                     .id("rd-viewer-back")
+                    .role(gpui::Role::Button)
+                    .aria_label(t.tr(
+                        "Return to Remote Desktop hub (keeps connection paused for 5 min)",
+                        "返回远程桌面管理页（后台挂起保活 5 分钟，不断开）",
+                    ))
                     .flex_none()
                     .h(px(28.0))
                     .pl(px(5.0))
@@ -133,7 +138,7 @@ impl Workbench {
                     .text_color(t.c("text-secondary"))
                     .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.rd_close_viewer(true, cx);
+                        this.rd_detach_viewer(cx);
                     }))
                     .child(icon("ArrowLeft01Icon", 14.0, t.c("text-secondary")))
                     .child(t.tr("Remote Desktop", "远程桌面")),

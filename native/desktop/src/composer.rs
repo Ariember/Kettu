@@ -1,16 +1,22 @@
 mod artifact_picker;
-mod attachments;
+pub(crate) mod attachments;
 pub(crate) use attachments::{ImagePreview, Submission};
+mod bot_mentions;
+mod branch;
 mod builtin_commands;
 mod cache_notice;
 mod completions;
 mod custom_models;
+pub(crate) mod draft_quotes;
+mod github_refs;
 mod input_history;
+pub(crate) mod inter_session_queue;
 mod lightbox;
 mod live;
 pub(crate) mod mentions;
 mod models;
 mod panes;
+pub(crate) mod plugin_actions;
 pub(crate) mod stash;
 pub(crate) mod usage;
 pub(crate) use usage::token_count as format_live_tokens;
@@ -28,8 +34,8 @@ use gpui::{
 use gpui_component::{
     Sizable as _,
     input::{
-        Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
-        MoveUp, OutdentInline, Rope, Textarea, TextareaState,
+        Copy, Cut, Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft,
+        MoveRight, MoveUp, OutdentInline, Rope, Textarea, TextareaState,
     },
     tooltip::Tooltip,
 };
@@ -39,9 +45,20 @@ use crate::{
     ui::{Theme, col, icon, row, test_target},
 };
 
-const ATTACHMENT_LIMIT: usize = 20;
-const LARGE_PASTE_LINES: usize = 12;
-const LARGE_PASTE_CHARS: usize = 1200;
+pub(crate) const ATTACHMENT_LIMIT: usize = 20;
+/// Upstream `PASTED_TEXT_CHARS` (`src/shared/attachments.ts`): pastes strictly longer than
+/// 10,000 UTF-16 code units become a `"Pasted text N"` attachment; shorter pastes stay inline.
+const PASTED_TEXT_CHARS: usize = 10_000;
+
+pub(super) fn should_attach_pasted_text(text: &str) -> bool {
+    text.encode_utf16().count() > PASTED_TEXT_CHARS
+}
+
+/// Upstream `pastedImages` rule: spreadsheet copies include both cells as text (`\t`/`\n`)
+/// and a bitmap preview; prefer the text instead of attaching a picture.
+pub(super) fn should_ignore_clipboard_images_for_text(text: Option<&str>) -> bool {
+    text.is_some_and(|t| t.contains('\t') || t.contains('\n'))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PermissionMode {
@@ -288,6 +305,7 @@ enum AttachmentKind {
     Folder,
     Image,
     Selected(attachments::Selection),
+    HostHeld(attachments::HostAttachment),
     Text { content: String },
     Artifact,
     LiveArtifact(artifact_picker::ArtifactRef),
@@ -309,6 +327,7 @@ struct SessionComposerState {
     launch_mode: LaunchMode,
     model_override: Option<usize>,
     attachments: Vec<Attachment>,
+    quotes: draft_quotes::SessionQuotes,
     selecting: Option<u64>,
     returned: std::collections::VecDeque<attachments::ReturnedDraft>,
     dismissed_suggestion: Option<String>,
@@ -326,6 +345,7 @@ impl SessionComposerState {
         if !enabled
             || !input_empty
             || !self.attachments.is_empty()
+            || !self.quotes.is_empty()
             || self.selecting.is_some()
             || !self.returned.is_empty()
             || session.messages.is_empty()
@@ -421,6 +441,10 @@ pub(crate) enum ComposerMenu {
     Workflow,
     Slash,
     Mention,
+    GithubRef,
+    PluginActions,
+    PluginStatus,
+    Branch,
 }
 
 struct SlashSpec {
@@ -518,7 +542,7 @@ fn middle_truncate(text: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     if bytes < 1024 {
@@ -851,6 +875,7 @@ pub(crate) struct Composer {
     last_project: Option<String>,
     model_picker: models::Picker,
     drafts: panes::Drafts,
+    quote_clipboard: draft_quotes::QuoteClipboard,
     local_projects: Vec<OpenedLocalProject>,
     wf_selections: Vec<(String, Option<workflow::WorkflowSelection>)>,
     wf_recent_ids: Vec<String>,
@@ -858,8 +883,10 @@ pub(crate) struct Composer {
     wf_pref_parallel: bool,
     next_attachment_id: u64,
     attachment_copies: Vec<std::sync::Weak<[u8]>>,
+    pub(crate) attachment_sync: attachments::host_sync::AttachmentSyncState,
     pub(crate) lightbox: Option<lightbox::ImageLightbox>,
     pub(crate) open_menu: Option<ComposerMenu>,
+    branch_position: Point<Pixels>,
     permission_highlight: Option<usize>,
     pub(crate) worktree: worktree::State,
     cache_notice: cache_notice::State,
@@ -870,6 +897,8 @@ pub(crate) struct Composer {
     mention_browse: Option<completions::MentionBrowse>,
     mention_restore: Option<String>,
     mention_applying: Option<String>,
+    hash_picker: github_refs::HashPickerState,
+    bot_handoff: bot_mentions::State,
     dismissed_at: Option<(ComposerMenu, Point<Pixels>)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -899,10 +928,11 @@ impl Composer {
                         if !this.composer.input_history.consume_apply(&text) {
                             this.composer.input_history.clear();
                             if !this.composer.consume_mention_apply(&text) {
-                                this.sync_inline_trigger_menu(&text, window, cx);
+                                this.sync_composer_inline_menus(&text, window, cx);
                             }
                         }
                         this.note_live_draft_edited(this.active, cx);
+                        this.on_composer_draft_changed(this.active, &text, cx);
                     }
                     cx.notify();
                 }
@@ -917,6 +947,7 @@ impl Composer {
                 }
                 InputEvent::Blur => {
                     this.dismiss_inline_menu();
+                    this.close_hash_ref_menu_quiet();
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -973,6 +1004,7 @@ impl Composer {
             last_project: None,
             model_picker,
             drafts: panes::Drafts::default(),
+            quote_clipboard: draft_quotes::QuoteClipboard::default(),
             local_projects: Vec::new(),
             wf_selections: Vec::new(),
             wf_recent_ids: Vec::new(),
@@ -980,8 +1012,10 @@ impl Composer {
             wf_pref_parallel: true,
             next_attachment_id: 1,
             attachment_copies: Vec::new(),
+            attachment_sync: attachments::host_sync::AttachmentSyncState::default(),
             lightbox: None,
             open_menu: None,
+            branch_position: Point::default(),
             permission_highlight: None,
             worktree,
             cache_notice: cache_notice::State::default(),
@@ -992,6 +1026,8 @@ impl Composer {
             mention_browse: None,
             mention_restore: None,
             mention_applying: None,
+            hash_picker: github_refs::HashPickerState::default(),
+            bot_handoff: bot_mentions::State::default(),
             dismissed_at: None,
             _subscriptions: vec![
                 input_sub,
@@ -1009,6 +1045,13 @@ impl Composer {
         } else {
             input.text().to_string()
         }
+    }
+
+    /// Returns the current UTF-8 byte selection range clamped to valid char boundaries.
+    pub(crate) fn selected_range(&self, cx: &App) -> std::ops::Range<usize> {
+        let text = self.value(cx);
+        let raw = self.input.read(cx).selected_range();
+        mentions::clamp_selection(&text, raw)
     }
 
     pub(crate) fn set_submit_on_enter(&self, send: bool, cx: &mut Context<Workbench>) {
@@ -1041,8 +1084,49 @@ impl Composer {
         self.is_composing(cx)
             || self.input.read(cx).text().len() > 0
             || !self.drafts.current.attachments.is_empty()
+            || !self.drafts.current.quotes.is_empty()
             || self.drafts.current.selecting.is_some()
             || self.open_menu.is_some()
+    }
+
+    pub(crate) fn collapse_quote_preview(&mut self) -> bool {
+        self.drafts.current.quotes.collapse_preview()
+    }
+
+    pub(crate) fn has_quote_preview_open(&self) -> bool {
+        self.drafts.current.quotes.is_preview_open()
+    }
+
+    pub(crate) fn clear_session_quotes(&mut self, active: usize, index: usize) {
+        self.drafts.get_mut(active, index).quotes.clear();
+    }
+
+    pub(crate) fn persisted_draft_quotes(
+        &self,
+        active: usize,
+        id: usize,
+    ) -> Vec<draft_quotes::DraftQuote> {
+        self.drafts
+            .get(active, id)
+            .map(|state| state.quotes.items().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn restore_persisted_draft_quotes(
+        &mut self,
+        active: usize,
+        id: usize,
+        quotes: Vec<draft_quotes::DraftQuote>,
+    ) -> bool {
+        if quotes.is_empty() {
+            return false;
+        }
+        let state = self.drafts.get_mut(active, id);
+        if !state.quotes.is_empty() {
+            return false;
+        }
+        state.quotes.restore(quotes);
+        true
     }
 
     pub(crate) fn is_composing(&self, cx: &App) -> bool {
@@ -1062,6 +1146,7 @@ impl Composer {
 
     pub(crate) fn reset_inline_highlight(&mut self) {
         self.highlight.reset();
+        self.hash_picker.reset_highlight();
     }
 
     pub(crate) fn remembered_project(&self) -> Option<String> {
@@ -1114,7 +1199,7 @@ impl Composer {
         });
     }
 
-    pub(super) fn set_value_with_selection(
+    pub(crate) fn set_value_with_selection(
         &mut self,
         text: String,
         selection: std::ops::Range<usize>,
@@ -1123,6 +1208,8 @@ impl Composer {
     ) {
         self.open_menu = None;
         self.clear_mention_browse();
+        self.hash_picker.clear_dismissed();
+        self.hash_picker.reset_highlight();
         self.input_history.clear();
         self.committed = self.input.update(cx, |state, cx| {
             state.set_value(text, window, cx);
@@ -1146,7 +1233,9 @@ impl Composer {
         self.input_history.clear();
         self.mention_target = None;
         self.clear_mention_browse();
+        self.hash_picker.reset();
         self.dismissed_at = None;
+        self.drafts.current.quotes.collapse_preview();
         self.drafts.switch(from, to);
     }
 
@@ -1474,6 +1563,7 @@ impl Workbench {
             "/clear" => {
                 self.composer.drafts.current.selecting = None;
                 self.composer.drafts.current.attachments.clear();
+                self.composer.drafts.current.quotes.clear();
                 self.composer.set_value(String::new(), window, cx);
                 self.notice(t.tr("Draft cleared", "已清空当前草稿"), cx);
             }
@@ -1525,8 +1615,33 @@ impl Workbench {
             state.text().clone()
         });
         let updated = self.composer.value(cx);
-        self.sync_inline_trigger_menu(&updated, window, cx);
+        self.sync_composer_inline_menus(&updated, window, cx);
         cx.notify();
+    }
+
+    fn composer_inline_open(&self, cx: &App) -> bool {
+        self.inline_open(cx) || self.hash_ref_inline_open(cx)
+    }
+
+    fn sync_composer_inline_menus(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_inline_trigger_menu(text, window, cx);
+        if matches!(
+            self.composer.open_menu,
+            Some(ComposerMenu::Slash | ComposerMenu::Mention)
+        ) {
+            return;
+        }
+        if self.sync_hash_ref_menu(text, window, cx) {
+            self.composer.open_menu = Some(ComposerMenu::GithubRef);
+        } else if self.composer.open_menu == Some(ComposerMenu::GithubRef) {
+            self.composer.open_menu = None;
+            self.composer.hash_picker.reset_highlight();
+        }
     }
 
     pub(crate) fn insert_live_file_mention(
@@ -1562,6 +1677,41 @@ impl Workbench {
         let Some(token) =
             mentions::format_mention_token(request.path, request.folder, request.lines)
         else {
+            return false;
+        };
+        let current = self.composer.value(cx);
+        let selection = self.composer.input.read(cx).selected_range();
+        let (updated, caret) = mentions::insert_reference_at(&current, selection, &token);
+        self.composer
+            .set_value_with_selection(updated, caret..caret, window, cx);
+        self.composer.focus(window, cx);
+        if self.panel_covers_chat(window) {
+            self.notice(self.theme.tr("Referenced in chat", "已引用到聊天"), cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn insert_live_terminal_mention(
+        &mut self,
+        terminal_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page != Page::Chat
+            || self.onboarding.is_some()
+            || self.overlay.is_some()
+            || self.composer.is_composing(cx)
+        {
+            return false;
+        }
+        let Some(session) = self.sessions.get(self.active) else {
+            return false;
+        };
+        if session.archived || session.live.source.origin.as_deref() == Some("bot_work") {
+            return false;
+        }
+        let Some(token) = mentions::format_terminal_mention_token(terminal_id) else {
             return false;
         };
         let current = self.composer.value(cx);
@@ -1890,7 +2040,7 @@ impl Workbench {
                 bytes,
             ))],
         };
-        self.handle_clipboard_paste(&item, cx);
+        self.handle_clipboard_paste(&item, None, cx);
     }
 
     #[cfg(feature = "visual-tests")]
@@ -1915,8 +2065,29 @@ impl Workbench {
         cx.notify();
     }
 
-    fn handle_clipboard_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+    fn is_workflow_text_only(&self, index: usize) -> bool {
+        let Some(session) = self.sessions.get(index) else {
+            return false;
+        };
+        self.live.is_none()
+            && session.is_draft()
+            && !session.project.is_empty()
+            && self
+                .composer
+                .drafts
+                .get(self.active, index)
+                .is_some_and(|state| state.launch_mode == LaunchMode::Workflow)
+    }
+
+    fn handle_clipboard_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let t = self.theme;
+        let text_only = self.is_workflow_text_only(self.active);
+        let clipboard_text = item.text();
         let mut external_paths = Vec::new();
         let mut images = Vec::new();
 
@@ -1930,6 +2101,21 @@ impl Workbench {
                 }
                 ClipboardEntry::String(_) => {}
             }
+        }
+
+        if should_ignore_clipboard_images_for_text(clipboard_text.as_deref()) {
+            images.clear();
+        }
+
+        if text_only && (!external_paths.is_empty() || !images.is_empty()) {
+            self.notice(
+                t.tr(
+                    "A task takes text only: remove the attachments to send it.",
+                    "需求只能是文字：工作流模式下不支持添加附件。",
+                ),
+                cx,
+            );
+            return true;
         }
 
         if !external_paths.is_empty() {
@@ -2017,11 +2203,57 @@ impl Workbench {
             return true;
         }
 
-        if let Some(text) = item.text() {
-            let lines = text.lines().count();
-            if (lines >= LARGE_PASTE_LINES || text.chars().count() >= LARGE_PASTE_CHARS)
-                && self.composer.drafts.current.attachments.len() < ATTACHMENT_LIMIT
-            {
+        if let Some(text) = clipboard_text {
+            if !self.composer.is_composing(cx) {
+                let current_text = self.composer.value(cx);
+                let max_units = self.host.is_some().then_some(crate::host::MAX_PROMPT_UNITS);
+                match self.composer.quote_clipboard.paste_into(
+                    &mut self.composer.drafts.current.quotes,
+                    &current_text,
+                    &text,
+                    max_units,
+                ) {
+                    draft_quotes::PasteQuotesResult::NotQuote => {}
+                    draft_quotes::PasteQuotesResult::TooLong => {
+                        self.notice(crate::host::draft_limit_notice(t), cx);
+                        return true;
+                    }
+                    draft_quotes::PasteQuotesResult::Inserted { remaining_text, .. } => {
+                        if !remaining_text.is_empty()
+                            && let Some(window) = window
+                        {
+                            let sel = self.composer.selected_range(cx);
+                            let (updated, caret) = draft_quotes::insert_text_at_selection(
+                                &current_text,
+                                sel,
+                                &remaining_text,
+                            );
+                            self.sessions[self.active].draft = updated.clone();
+                            self.composer.set_value_with_selection(
+                                updated,
+                                caret..caret,
+                                window,
+                                cx,
+                            );
+                        }
+                        self.note_live_draft_edited(self.active, cx);
+                        cx.notify();
+                        return true;
+                    }
+                }
+            }
+            if !text_only && should_attach_pasted_text(&text) {
+                if self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT {
+                    self.notice(
+                        t.tr(
+                            "Only 20 attachments fit in one message",
+                            "一条消息最多带 20 个附件",
+                        ),
+                        cx,
+                    );
+                    return true;
+                }
+                let lines = text.lines().count();
                 let id = self.composer.alloc_attachment_id();
                 let count = self
                     .composer
@@ -2054,6 +2286,268 @@ impl Workbench {
             }
         }
 
+        false
+    }
+
+    pub(crate) fn add_draft_quote(
+        &mut self,
+        session_ix: usize,
+        input: draft_quotes::DraftQuoteInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page != crate::Page::Chat
+            || self.overlay.is_some()
+            || (session_ix != self.active && !self.split.contains(session_ix))
+        {
+            return false;
+        }
+        let t = self.theme;
+        if !self
+            .sessions
+            .get(session_ix)
+            .is_some_and(|session| !session.archived)
+        {
+            return false;
+        }
+        if self.composer.is_composing(cx) {
+            self.notice(t.tr("Finish composing first.", "请先完成输入法组字。"), cx);
+            return false;
+        }
+        if draft_quotes::format_quote_block(&input.text).is_none() {
+            return false;
+        }
+        self.focus_split(session_ix, window, cx);
+        if self.active != session_ix {
+            return false;
+        }
+        let existing = self.composer.value(cx);
+        let max_units = self.host.is_some().then_some(crate::host::MAX_PROMPT_UNITS);
+        match self
+            .composer
+            .drafts
+            .current
+            .quotes
+            .add(&existing, input, max_units)
+        {
+            draft_quotes::AddQuoteOutcome::Added(_) => {
+                self.note_live_draft_edited(session_ix, cx);
+                self.reveal_composer(window, cx);
+                cx.notify();
+                true
+            }
+            draft_quotes::AddQuoteOutcome::TooLong => {
+                self.notice(crate::host::draft_limit_notice(t), cx);
+                false
+            }
+            draft_quotes::AddQuoteOutcome::Empty => false,
+        }
+    }
+
+    fn toggle_quote_preview(
+        &mut self,
+        session_ix: usize,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active != session_ix {
+            self.focus_split(session_ix, window, cx);
+            if self.active != session_ix {
+                return;
+            }
+        }
+        self.composer.drafts.current.quotes.toggle_preview(&id);
+        cx.notify();
+    }
+
+    fn remove_quote_chip(
+        &mut self,
+        session_ix: usize,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active != session_ix {
+            return;
+        }
+        let current = self.composer.value(cx);
+        let Some((_, cleaned)) = self.composer.drafts.current.quotes.remove(&id, &current) else {
+            return;
+        };
+        if let Some(updated) = cleaned
+            && !self.composer.is_composing(cx)
+        {
+            self.sessions[session_ix].draft = updated.clone();
+            self.composer.set_value(updated, window, cx);
+        }
+        self.note_live_draft_edited(session_ix, cx);
+        cx.notify();
+    }
+
+    fn copy_quote_chip(
+        &mut self,
+        session_ix: usize,
+        id: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active != session_ix {
+            return;
+        }
+        let Some(quote) = self.composer.drafts.current.quotes.get(&id).cloned() else {
+            return;
+        };
+        if let Some(plain) = self.composer.quote_clipboard.copy_quote(&quote) {
+            cx.write_to_clipboard(ClipboardItem::new_string(plain));
+            self.notice(self.theme.tr("Copied", "已复制"), cx);
+        }
+    }
+
+    fn expand_quote_chip_inline(
+        &mut self,
+        session_ix: usize,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active != session_ix {
+            return;
+        }
+        let t = self.theme;
+        if self.composer.is_composing(cx) {
+            self.notice(t.tr("Finish composing first.", "请先完成输入法组字。"), cx);
+            return;
+        }
+        let Some(quote) = self.composer.drafts.current.quotes.get(&id).cloned() else {
+            return;
+        };
+        let remaining: Vec<draft_quotes::DraftQuote> = self
+            .composer
+            .drafts
+            .current
+            .quotes
+            .items()
+            .iter()
+            .filter(|q| q.id != id)
+            .cloned()
+            .collect();
+        let existing = self.composer.value(cx);
+        let max_units = self.host.is_some().then_some(crate::host::MAX_PROMPT_UNITS);
+        match draft_quotes::expand_quote_into_text(&existing, &quote, &remaining, max_units) {
+            draft_quotes::ExpandQuoteResult::Expanded(merged) => {
+                let _ = self.composer.drafts.current.quotes.remove(&id, &existing);
+                self.sessions[session_ix].draft = merged.clone();
+                self.composer.set_value(merged, window, cx);
+                self.note_live_draft_edited(session_ix, cx);
+                self.composer.focus(window, cx);
+                cx.notify();
+            }
+            draft_quotes::ExpandQuoteResult::TooLong => {
+                self.notice(crate::host::draft_limit_notice(t), cx);
+            }
+            draft_quotes::ExpandQuoteResult::Empty => {
+                let _ = self.composer.drafts.current.quotes.remove(&id, &existing);
+                cx.notify();
+            }
+        }
+    }
+
+    fn clear_all_quote_chips(
+        &mut self,
+        session_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active != session_ix {
+            return;
+        }
+        let current = self.composer.value(cx);
+        let cleaned = self
+            .composer
+            .drafts
+            .current
+            .quotes
+            .clear_cleaning_text(&current);
+        if let Some(updated) = cleaned
+            && !self.composer.is_composing(cx)
+        {
+            self.sessions[session_ix].draft = updated.clone();
+            self.composer.set_value(updated, window, cx);
+        }
+        self.note_live_draft_edited(session_ix, cx);
+        cx.notify();
+    }
+
+    fn handle_composer_copy(
+        &mut self,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.composer.editor_focused(window, cx)
+            || self.composer.is_composing(cx)
+            || self.composer.drafts.current.quotes.is_empty()
+        {
+            return false;
+        }
+        let text = self.composer.value(cx);
+        let sel = self.composer.selected_range(cx);
+        let quotes = self.composer.drafts.current.quotes.items().to_vec();
+        if sel.start < sel.end {
+            let selected = &text[sel.start..sel.end];
+            if let Some(plain) = self
+                .composer
+                .quote_clipboard
+                .copy_selection(&quotes, selected)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(plain));
+                if cut {
+                    let (updated, caret) = draft_quotes::remove_range_and_prune_quotes(
+                        &text,
+                        sel,
+                        &mut self.composer.drafts.current.quotes,
+                    );
+                    self.sessions[self.active].draft = updated.clone();
+                    self.composer
+                        .set_value_with_selection(updated, caret..caret, window, cx);
+                    self.note_live_draft_edited(self.active, cx);
+                    cx.notify();
+                }
+                return true;
+            }
+            if sel.start == 0
+                && sel.end == text.len()
+                && let Some(plain) = self
+                    .composer
+                    .quote_clipboard
+                    .copy_all_quotes(&quotes, &text)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(plain));
+                if cut {
+                    self.composer.drafts.current.quotes.clear();
+                    self.sessions[self.active].draft.clear();
+                    self.composer.set_value(String::new(), window, cx);
+                    self.note_live_draft_edited(self.active, cx);
+                    cx.notify();
+                }
+                return true;
+            }
+            return false;
+        }
+        if text.is_empty()
+            && let Some(plain) = self.composer.quote_clipboard.copy_all_quotes(&quotes, "")
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(plain));
+            if cut {
+                self.composer.drafts.current.quotes.clear();
+                self.note_live_draft_edited(self.active, cx);
+            } else {
+                self.notice(self.theme.tr("Copied", "已复制"), cx);
+            }
+            cx.notify();
+            return true;
+        }
         false
     }
 
@@ -2115,7 +2609,7 @@ impl Workbench {
             || !self.composer.editor_focused(window, cx)
             || self.composer.is_composing(cx)
             || self.composer.open_menu.is_some()
-            || self.inline_open(cx)
+            || self.composer_inline_open(cx)
             || self.composer.lightbox.is_some()
             || self.overlay.is_some()
             || self.layout.drawer
@@ -2189,7 +2683,7 @@ impl Workbench {
             || self.composer.drafts.current.launch_mode != LaunchMode::Chat
             || self.composer.mention_target.is_some()
             || self.composer.lightbox.is_some()
-            || self.inline_open(cx)
+            || self.composer_inline_open(cx)
             || self.overlay.is_some()
             || self.layout.drawer
             || self.layout.tabs_menu
@@ -2221,7 +2715,10 @@ impl Workbench {
         let raw = self.composer.value(cx);
         let trimmed = raw.trim();
 
-        if trimmed.is_empty() && self.composer.drafts.current.attachments.is_empty() {
+        if trimmed.is_empty()
+            && self.composer.drafts.current.attachments.is_empty()
+            && self.composer.drafts.current.quotes.is_empty()
+        {
             return;
         }
         if self.try_intercept_builtin_command(&raw, window, cx) {
@@ -2235,14 +2732,41 @@ impl Workbench {
             self.notice(reason, cx);
             return;
         }
+        if self.try_submit_bot_handoff(&raw, window, cx) {
+            return;
+        }
 
+        let draft_key = self.active_contributions_draft_key();
+        let plugin_mentions = if self.live.is_some() {
+            self.peek_market_contributions_draft_mentions(&draft_key, &raw)
+        } else {
+            Vec::new()
+        };
+        let terminal_refs = if self.live.is_some() {
+            self.live_terminal
+                .panels
+                .get(&self.active)
+                .map_or_else(Vec::new, |panel| {
+                    let tabs = panel
+                        .tabs
+                        .iter()
+                        .map(|tab| (tab.info.terminal.clone(), tab.info.name.clone()))
+                        .collect::<Vec<_>>();
+                    mentions::extract_terminal_refs(&raw, &tabs)
+                })
+        } else {
+            Vec::new()
+        };
         let message = match Submission::compose(
             &raw,
             &self.composer.drafts.current.attachments,
+            self.composer.drafts.current.quotes.items(),
             self.live.is_some(),
             t,
         ) {
-            Ok(message) => message,
+            Ok(message) => message
+                .with_plugin_mentions(&raw, self.live.is_some(), plugin_mentions)
+                .with_terminal_refs(terminal_refs),
             Err(reason) => {
                 self.notice(reason, cx);
                 return;
@@ -2268,14 +2792,61 @@ impl Workbench {
             if was_new && self.live.is_none() {
                 self.composer.worktree.clear_after_create(&active_project);
             }
-            self.track_composed_text(displayed, raw);
+            let sent_quotes = self.composer.drafts.current.quotes.take_all();
+            self.track_composed_text_with_quotes(displayed, raw, sent_quotes);
             self.composer.input_history.clear();
             self.composer.drafts.current.dismissed_suggestion = None;
             self.composer.drafts.current.attachments.clear();
+            self.clear_market_contributions_draft_mentions(&draft_key);
             self.composer.open_menu = None;
             self.composer.drafts.current.launch_mode = LaunchMode::Chat;
             cx.notify();
         }
+    }
+
+    /// Submits a structured prompt directly to the active session without clobbering any
+    /// unrelated text currently typed in the composer draft.
+    pub(crate) fn submit_prompt_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(session) = self.sessions.get(self.active) else {
+            return false;
+        };
+        if session.archived {
+            return false;
+        }
+        let waiting = session.waiting;
+        let prev_draft = self.composer.value(cx);
+        let prev_sel = self.composer.selected_range(cx);
+        let payload = trimmed.to_owned();
+        let message = Submission::plain(payload.clone());
+        let displayed = message.displayed();
+        let sent = self.submit(
+            message,
+            send_immediately(waiting, self.settings.queue_while_running, false),
+            window,
+            cx,
+        );
+        if sent {
+            self.track_composed_text(displayed, payload);
+            if !prev_draft.is_empty() {
+                self.sessions[self.active].draft = prev_draft.clone();
+                self.with_suppressed_draft_change(|this| {
+                    this.composer
+                        .set_value_with_selection(prev_draft, prev_sel, window, cx);
+                });
+            }
+            self.composer.open_menu = None;
+            cx.notify();
+        }
+        sent
     }
 
     fn render_popup_surface(
@@ -2319,6 +2890,9 @@ impl Workbench {
                 if this.composer.open_menu == Some(kind) {
                     if kind == ComposerMenu::Worktree {
                         this.commit_worktree_prefix(cx);
+                    }
+                    if kind == ComposerMenu::GithubRef {
+                        this.dismiss_hash_ref_menu(cx);
                     }
                     this.composer.dismissed_at = Some((kind, ev.position));
                     this.composer.open_menu = None;
@@ -2480,7 +3054,70 @@ impl Workbench {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.insert_trigger_sign('/', window, cx);
                 })),
-            );
+            )
+            .when(self.has_github_ref_targets(), |menu| {
+                menu.child(
+                    menu_item(
+                        "composer-add-github-ref",
+                        "GitPullRequestIcon",
+                        t.tr("Reference issue or PR", "引用 Issue 或 PR"),
+                        Some("#"),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_trigger_sign('#', window, cx);
+                    })),
+                )
+            })
+            .map(|menu| {
+                let local_delegate = self.can_open_local_delegation(self.active);
+                let state = self.cross_host_delegation_menu_state(self.active);
+                menu.when(local_delegate || state.visible, |menu| {
+                    menu.child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
+                        .when(local_delegate, |menu| {
+                            menu.child(
+                                menu_item(
+                                    "composer-add-delegate-local",
+                                    "Share08Icon",
+                                    t.tr("Delegate to agent…", "委派给智能体…"),
+                                    None,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.composer.open_menu = None;
+                                        this.open_local_delegation(this.active, window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(state.visible, |menu| {
+                            menu.child(
+                                menu_item(
+                                    "composer-add-delegate-host",
+                                    "ComputerIcon",
+                                    if state.all_offline {
+                                        t.tr("No paired computers online", "暂无在线的已配对电脑")
+                                    } else {
+                                        t.tr("Delegate to another computer…", "委派到其他电脑…")
+                                    },
+                                    None,
+                                    !state.disabled,
+                                    t,
+                                )
+                                .when(!state.disabled, |item| {
+                                    item.on_click(cx.listener(|this, _, window, cx| {
+                                        this.composer.open_menu = None;
+                                        this.open_cross_host_delegation(this.active, window, cx);
+                                    }))
+                                }),
+                            )
+                        })
+                })
+            })
+            .children(self.render_composer_add_plugin_section(self.active, cx));
 
         self.render_popup_surface(
             ComposerMenu::Add,
@@ -3264,14 +3901,24 @@ impl Workbench {
                 .flex_wrap()
                 .children(items.iter().map(|att| {
                     let id = att.id;
+                    let host_gone =
+                        matches!(&att.kind, AttachmentKind::HostHeld(host) if host.gone);
                     if let Some(preview) = att.preview.as_ref() {
                         let preview_open = preview.clone();
                         let name_open = att.name.clone();
-                        let tip = format!(
-                            "{} · {}",
-                            attachments::display_image_title(&att.name),
-                            preview.meta_label()
-                        );
+                        let tip = if host_gone {
+                            format!(
+                                "{} · {}",
+                                attachments::display_image_title(&att.name),
+                                t.tr("No longer available", "已不可用")
+                            )
+                        } else {
+                            format!(
+                                "{} · {}",
+                                attachments::display_image_title(&att.name),
+                                preview.meta_label()
+                            )
+                        };
                         let aria = if t.zh {
                             format!("预览图片 {}", att.name)
                         } else {
@@ -3294,12 +3941,16 @@ impl Workbench {
                                     .hover(|s| s.opacity(0.92))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.open_image_lightbox(
-                                            name_open.clone(),
-                                            preview_open.clone(),
-                                            window,
-                                            cx,
-                                        );
+                                        if host_gone {
+                                            this.inspect_composer_attachment(id, window, cx);
+                                        } else {
+                                            this.open_image_lightbox(
+                                                name_open.clone(),
+                                                preview_open.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     }))
                             })
                             .child(
@@ -3314,7 +3965,11 @@ impl Workbench {
                                     .inset_0()
                                     .rounded(px(10.))
                                     .border_1()
-                                    .border_color(t.c("border-default")),
+                                    .border_color(if host_gone {
+                                        t.c("danger")
+                                    } else {
+                                        t.c("border-default")
+                                    }),
                             )
                             .child(
                                 row()
@@ -3339,12 +3994,7 @@ impl Workbench {
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.composer
-                                                    .drafts
-                                                    .current
-                                                    .attachments
-                                                    .retain(|a| a.id != id);
-                                                cx.notify();
+                                                this.remove_composer_attachment(id, cx);
                                             }),
                                         )
                                     })
@@ -3359,6 +4009,22 @@ impl Workbench {
                         }
                         AttachmentKind::Selected(item) if item.image() => {
                             icon("Image01Icon", 15., t.c("text-secondary"))
+                        }
+                        AttachmentKind::HostHeld(host) if host.gone => {
+                            icon("Alert02Icon", 15., t.c("danger"))
+                        }
+                        AttachmentKind::HostHeld(host)
+                            if host.kind == attachments::HostAttachmentType::Folder =>
+                        {
+                            icon("FolderMark", 16., t.c("project-folder-body"))
+                        }
+                        AttachmentKind::HostHeld(host)
+                            if host.kind == attachments::HostAttachmentType::Image =>
+                        {
+                            icon("Image01Icon", 15., t.c("text-secondary"))
+                        }
+                        AttachmentKind::HostHeld(_) => {
+                            icon("File02Icon", 15., t.c("text-secondary"))
                         }
                         AttachmentKind::Folder => {
                             icon("FolderMark", 16., t.c("project-folder-body"))
@@ -3376,6 +4042,7 @@ impl Workbench {
                     };
                     let is_text = matches!(att.kind, AttachmentKind::Text { .. });
                     let is_artifact = matches!(att.kind, AttachmentKind::Artifact);
+                    let is_host_held = matches!(att.kind, AttachmentKind::HostHeld(_));
                     let live_artifact_id = match &att.kind {
                         AttachmentKind::LiveArtifact(art) => Some(art.id.clone()),
                         _ => None,
@@ -3394,28 +4061,69 @@ impl Workbench {
                         .gap(px(8.))
                         .rounded(px(12.))
                         .bg(t.c("bg-subtle"))
-                        .shadow(inset_ring(t.c("border-subtle")))
+                        .shadow(inset_ring(if host_gone {
+                            t.c("danger-border")
+                        } else {
+                            t.c("border-subtle")
+                        }))
                         .hover(|s| s.bg(t.c("bg-hover")))
-                        .when(focused && location.is_none(), |d| {
+                        .when(focused && (location.is_none() || is_host_held), |d| {
                             d.cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if is_text {
-                                        let attachments =
-                                            &mut this.composer.drafts.current.attachments;
-                                        let Some(i) = attachments.iter().position(|a| a.id == id)
+                                        if this.composer.is_composing(cx) {
+                                            this.notice(
+                                                t.tr(
+                                                    "Finish composing first.",
+                                                    "请先完成输入法组字。",
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        let Some(i) = this
+                                            .composer
+                                            .drafts
+                                            .current
+                                            .attachments
+                                            .iter()
+                                            .position(|a| a.id == id)
                                         else {
                                             return;
                                         };
                                         let AttachmentKind::Text { content } =
-                                            attachments.remove(i).kind
+                                            &this.composer.drafts.current.attachments[i].kind
                                         else {
                                             return;
                                         };
-                                        this.composer.input.update(cx, |state, cx| {
-                                            state.insert(content, window, cx);
-                                            state.focus(window, cx);
-                                        });
+                                        let existing = this.composer.value(cx);
+                                        let sel = this.composer.selected_range(cx);
+                                        let (updated, caret) =
+                                            draft_quotes::insert_text_at_selection(
+                                                &existing, sel, content,
+                                            );
+                                        if this.host.is_some()
+                                            && draft_quotes::serialized_utf16_units(
+                                                &updated,
+                                                this.composer.drafts.current.quotes.items(),
+                                            ) > crate::host::MAX_PROMPT_UNITS
+                                        {
+                                            this.notice(crate::host::draft_limit_notice(t), cx);
+                                            return;
+                                        }
+                                        this.composer.drafts.current.attachments.remove(i);
+                                        this.sessions[this.active].draft = updated.clone();
+                                        this.composer.set_value_with_selection(
+                                            updated,
+                                            caret..caret,
+                                            window,
+                                            cx,
+                                        );
+                                        this.note_live_draft_edited(this.active, cx);
+                                        this.composer.focus(window, cx);
                                         cx.notify();
+                                    } else if is_host_held {
+                                        this.inspect_composer_attachment(id, window, cx);
                                     } else if let Some(ref artifact_id) = live_artifact_id {
                                         this.open_attached_live_artifact(artifact_id.clone(), cx);
                                     } else if is_artifact {
@@ -3448,7 +4156,11 @@ impl Workbench {
                                     div()
                                         .text_size(px(11.))
                                         .line_height(px(14.))
-                                        .text_color(t.c("text-tertiary"))
+                                        .text_color(if host_gone {
+                                            t.c("danger")
+                                        } else {
+                                            t.c("text-tertiary")
+                                        })
                                         .truncate()
                                         .child(att.detail.clone()),
                                 ),
@@ -3467,12 +4179,7 @@ impl Workbench {
                                     })
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.composer
-                                                .drafts
-                                                .current
-                                                .attachments
-                                                .retain(|a| a.id != id);
-                                            cx.notify();
+                                            this.remove_composer_attachment(id, cx);
                                         },
                                     ))
                                 })
@@ -3728,9 +4435,48 @@ impl Workbench {
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Mention)
         {
             self.prepare_live_mentions(window, cx);
+            let query = if self.active_mention_browse_folder(cx).is_none() {
+                self.ensure_live_bots_for_mentions(cx);
+                self.active_mention_query_at_caret(cx)
+            } else {
+                None
+            };
+            self.sync_market_contributions_mention_query(query.as_deref(), cx);
+        }
+        if focused
+            && !self.composer.is_composing(cx)
+            && !self.composer.bot_handoff.is_pending_for(index)
+            && let Some((row, handle, _)) = &self.composer.bot_handoff.preferred
+            && *row == index
+            && !bot_mentions::parse_leading_bot_mention(&self.composer.value(cx))
+                .is_some_and(|target| target.handle.eq_ignore_ascii_case(handle))
+        {
+            self.composer.bot_handoff.preferred = None;
+        }
+        if focused
+            && self.supports_bot_direct_handoff(index)
+            && self.composer.value(cx).starts_with(['@', '\u{FF20}'])
+        {
+            self.ensure_live_bots_for_mentions(cx);
         }
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Slash) {
             self.prepare_live_commands(false, window, cx);
+        }
+        if focused
+            && self.live.is_some()
+            && matches!(
+                self.composer.open_menu,
+                None | Some(ComposerMenu::GithubRef)
+            )
+            && !self.composer.is_composing(cx)
+        {
+            let text = self.composer.value(cx);
+            if self.sync_hash_ref_menu(&text, window, cx) {
+                self.composer.open_menu = Some(ComposerMenu::GithubRef);
+            } else if self.composer.open_menu == Some(ComposerMenu::GithubRef) {
+                self.composer.open_menu = None;
+                self.composer.hash_picker.reset_highlight();
+            }
         }
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Model) {
             self.prepare_model_picker(window, cx);
@@ -3746,11 +4492,44 @@ impl Workbench {
         }
         if focused {
             self.ensure_composer_workspace(cx);
+            self.sync_live_attachments(index, cx);
         }
         if focused && self.composer.open_menu == Some(ComposerMenu::Worktree) {
             self.prepare_worktree_menu(window, cx);
         }
         let rewind_tray = self.rewind_tray(index, width, cx);
+        let plugin_mention_chips = if focused && self.live.is_some() {
+            let draft_key = self.draft_key_for_session_row(index);
+            self.render_market_contributions_draft_chips(&draft_key, window, cx)
+        } else {
+            None
+        };
+        let draft_text_for_bot = if focused {
+            self.composer.value(cx)
+        } else {
+            self.sessions[index].draft.clone()
+        };
+        let bot_handoff_banner =
+            self.render_bot_handoff_banner(index, focused, &draft_text_for_bot, cx);
+        let bot_handoff_sent_banner = self.render_bot_handoff_sent_banner(index, focused, cx);
+        let bot_handoff_label = self
+            .leading_mentioned_bot(index, &draft_text_for_bot)
+            .filter(|(_, parsed)| {
+                !parsed.body.is_empty()
+                    || self
+                        .composer
+                        .drafts
+                        .get(self.active, index)
+                        .is_some_and(|st| !st.attachments.is_empty() || !st.quotes.is_empty())
+            })
+            .map(|(bot, _)| {
+                if t.zh {
+                    SharedString::from(format!("转交给 {}", bot.name))
+                } else {
+                    SharedString::from(format!("Hand off to {}", bot.name))
+                }
+            });
+        let bot_handoff_pending = self.composer.bot_handoff.is_pending_for(index);
         let session = &self.sessions[index];
         let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
@@ -3778,7 +4557,7 @@ impl Workbench {
         } else {
             (session.draft.is_empty(), !session.draft.trim().is_empty())
         };
-        let has_content = has_text || !state.attachments.is_empty();
+        let has_content = has_text || !state.attachments.is_empty() || !state.quotes.is_empty();
         if self.settings.prompt_cache_notices
             && has_content
             && !running
@@ -3860,6 +4639,8 @@ impl Workbench {
                 .flatten(),
             self.attachment_status(index, state, cx),
             self.stash_tray(index, !has_content, cx),
+            self.inter_session_queue_tray(index, width, cx)
+                .map(|tray| div().w_full().child(tray)),
             self.queue_tray(index, width, cx),
         ];
         let has_top = trays.iter().any(Option::is_some);
@@ -3869,11 +4650,12 @@ impl Workbench {
             line_h,
             is_new,
             if has_top {
-                session.queue.collapsed_height().max(40.)
+                (session.queue.collapsed_height() + session.inter_session_queue.collapsed_height())
+                    .max(40.)
             } else {
                 0.
             },
-            !state.attachments.is_empty(),
+            !state.attachments.is_empty() || !state.quotes.is_empty(),
         );
         let compact = sizing.compact;
         let lines = sizing.rows;
@@ -3910,9 +4692,11 @@ impl Workbench {
                 .when(input_empty && !composing && suggestion.is_none(), |field| {
                     field.opacity(HINT_OPACITY)
                 })
-                .on_paste(move |item, _, cx| {
+                .on_paste(move |item, window, cx| {
                     weak_for_paste
-                        .update(cx, |this, cx| this.handle_clipboard_paste(item, cx))
+                        .update(cx, |this, cx| {
+                            this.handle_clipboard_paste(item, Some(window), cx)
+                        })
                         .unwrap_or(false)
                 })
                 .into_any_element()
@@ -3990,7 +4774,10 @@ impl Workbench {
             self.render_workflow_send_slot(
                 width,
                 index,
-                has_text && state.attachments.is_empty() && !waiting && !composing,
+                (has_text || !state.quotes.is_empty())
+                    && state.attachments.is_empty()
+                    && !waiting
+                    && !composing,
                 cx,
             )
         } else if running && !has_content {
@@ -4026,13 +4813,19 @@ impl Workbench {
                 .live_reason(index)
                 .map(|reason| crate::host::live::label(reason, t))
                 .or_else(|| self.attachment_notice(state, index));
-            let can_send = has_content && (!waiting || running) && !composing && blocked.is_none();
-            let send_label = if running
+            let can_send = has_content
+                && (!waiting || running || bot_handoff_label.is_some())
+                && !composing
+                && !bot_handoff_pending
+                && blocked.is_none();
+            let send_label: SharedString = if let Some(label) = bot_handoff_label.clone() {
+                label
+            } else if running
                 && !send_immediately(waiting, self.settings.queue_while_running, false)
             {
-                t.tr("Queue a message", "排队一条消息")
+                t.tr("Queue a message", "排队一条消息").into()
             } else {
-                t.tr("Send", "发送")
+                t.tr("Send", "发送").into()
             };
             row()
                 .id("composer-send-btn")
@@ -4042,6 +4835,7 @@ impl Workbench {
                 .justify_center()
                 .flex_shrink_0()
                 .when(can_send, |d| {
+                    let tip = send_label.clone();
                     d.bg(t.c("primary-from"))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.c("primary-hover-from")))
@@ -4052,7 +4846,7 @@ impl Workbench {
                                 .tab_stop(true)
                                 .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(send_label).build(window, cx)
+                                    Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.active == index {
@@ -4302,9 +5096,11 @@ impl Workbench {
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(wash))
                                         .when(focused, |d| {
-                                            d.on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_pane(Some(Pane::Git), cx);
-                                            }))
+                                            d.tab_stop(true).on_click(cx.listener(
+                                                |this, event, window, cx| {
+                                                    this.open_branch_tray(event, window, cx);
+                                                },
+                                            ))
                                         })
                                         .child(icon("GitBranchIcon", 13.5, t.c("composer-muted")))
                                         .when_some(live_branch, |b, branch_name| {
@@ -4319,18 +5115,18 @@ impl Workbench {
                                                     .child(branch_name),
                                             )
                                         })
-                                        .when(
-                                            self.live.is_none()
-                                                && fold.show_branch_counts
-                                                && session.branch,
-                                            |b| {
+                                        .when_some(
+                                            fold.show_branch_counts
+                                                .then(|| self.branch_counts(index))
+                                                .flatten(),
+                                            |b, counts| {
                                                 b.child(
                                                     div()
                                                         .flex_shrink_0()
                                                         .text_size(px(12.))
                                                         .line_height(px(16.))
                                                         .text_color(t.c("composer-muted"))
-                                                        .child("↑1"),
+                                                        .child(counts),
                                                 )
                                             },
                                         ),
@@ -4338,6 +5134,7 @@ impl Workbench {
                             }
                         }),
                 )
+                .children(self.render_statusbar_plugin_items(focused, width, cx))
                 .when_some(context, |bar, meter| {
                     bar.child(self.render_context_meter(
                         meter,
@@ -4355,6 +5152,10 @@ impl Workbench {
         let perm_open = open_menu == Some(ComposerMenu::Permission);
         let model_open = open_menu == Some(ComposerMenu::Model);
 
+        let drop_workspace = (self.live.is_some() && !session.archived)
+            .then(|| session.workspace_folder().map(str::to_owned))
+            .flatten();
+
         let composer_card = col()
             .id("composer-root")
             .w_full()
@@ -4364,8 +5165,63 @@ impl Workbench {
             .bg(t.c("composer-tray-bg"))
             .shadow(outer_composer_shadow(t))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                if this.is_workflow_text_only(index) {
+                    this.notice(
+                        t.tr(
+                            "A task takes text only: remove the attachments to send it.",
+                            "需求只能是文字：工作流模式下不支持添加附件。",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
                 this.attach_paths(index, paths.paths().to_vec(), cx);
             }))
+            .drag_over::<crate::files_live::TreeMoveDrag>(move |s, drag, _, _| {
+                if drop_workspace.as_deref() == Some(drag.workspace.as_str()) {
+                    s.shadow(inset_ring(t.c("focus-ring-color")))
+                } else {
+                    s
+                }
+            })
+            .on_drop(cx.listener(
+                move |this, drag: &crate::files_live::TreeMoveDrag, window, cx| {
+                    if this.live.is_none() || drag.paths.is_empty() {
+                        return;
+                    }
+                    if this.active != index {
+                        this.focus_split(index, window, cx);
+                    }
+                    if this.active != index {
+                        return;
+                    }
+                    let mut inserted = false;
+                    for (i, raw_path) in drag.paths.iter().enumerate() {
+                        let parsed =
+                            crate::files_live::parse_root_file_tab_id(&drag.workspace, raw_path);
+                        if parsed.is_external {
+                            continue;
+                        }
+                        let is_folder = drag.folders.get(i).copied().unwrap_or(false);
+                        if this.insert_live_file_mention(
+                            mentions::FileMentionRequest {
+                                session: index,
+                                workspace: &drag.workspace,
+                                path: parsed.path,
+                                folder: is_folder,
+                                lines: None,
+                            },
+                            window,
+                            cx,
+                        ) {
+                            inserted = true;
+                        }
+                    }
+                    if inserted {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
             .when(!focused, |d| {
                 let mut description = vec![permission_name, model_name.as_str()];
                 if let Some(level) = effort_name {
@@ -4382,6 +5238,9 @@ impl Workbench {
                 }
                 if in_workflow {
                     description.push(t.tr("Workflow", "工作流"));
+                }
+                if !state.quotes.is_empty() {
+                    description.push(t.tr("Quoted", "含引用"));
                 }
                 description.extend(state.attachments.iter().map(|a| a.name.as_str()));
                 d.role(gpui::Role::Button)
@@ -4461,7 +5320,7 @@ impl Workbench {
                             && this.composer.editor_focused(window, cx)
                             && !this.composer.is_composing(cx)
                             && this.composer.open_menu.is_none()
-                            && !this.inline_open(cx)
+                            && !this.composer_inline_open(cx)
                             && this.composer.lightbox.is_none()
                             && this.overlay.is_none()
                             && !this.layout.drawer
@@ -4506,7 +5365,9 @@ impl Workbench {
                     if this.step_permission(true, cx) || this.step_model(true, cx) {
                         return;
                     }
-                    if this.inline_open(cx) {
+                    if this.hash_ref_inline_open(cx) {
+                        this.step_hash_ref_inline(true, window, cx);
+                    } else if this.inline_open(cx) {
                         this.step_inline(true, window, cx);
                     } else if this.step_input_history(index, true, window, cx) {
                         cx.stop_propagation();
@@ -4516,7 +5377,9 @@ impl Workbench {
                     if this.step_permission(false, cx) || this.step_model(false, cx) {
                         return;
                     }
-                    if this.inline_open(cx) {
+                    if this.hash_ref_inline_open(cx) {
+                        this.step_hash_ref_inline(false, window, cx);
+                    } else if this.inline_open(cx) {
                         this.step_inline(false, window, cx);
                     } else if this.step_input_history(index, false, window, cx) {
                         cx.stop_propagation();
@@ -4544,7 +5407,8 @@ impl Workbench {
                     } else if !action.secondary
                         && !action.shift
                         && this.composer.editor_focused(window, cx)
-                        && this.accept_inline(completions::Accept::Enter, window, cx)
+                        && (this.accept_hash_ref_inline(window, cx)
+                            || this.accept_inline(completions::Accept::Enter, window, cx))
                     {
                         cx.stop_propagation();
                     }
@@ -4564,7 +5428,8 @@ impl Workbench {
                 .capture_action(cx.listener(move |this, _: &IndentInline, window, cx| {
                     if this.composer.editor_focused(window, cx)
                         && !this.composer.is_composing(cx)
-                        && (this.accept_inline(completions::Accept::Tab, window, cx)
+                        && (this.accept_hash_ref_inline(window, cx)
+                            || this.accept_inline(completions::Accept::Tab, window, cx)
                             || this.take_suggestion(index, None, window, cx))
                     {
                         cx.stop_propagation();
@@ -4579,7 +5444,7 @@ impl Workbench {
                         || (!perm_menu && !this.composer.editor_focused(window, cx))
                         || this.composer.is_composing(cx)
                         || (this.composer.open_menu.is_some() && !perm_menu)
-                        || this.inline_open(cx)
+                        || this.composer_inline_open(cx)
                         || this.composer.lightbox.is_some()
                         || this.overlay.is_some()
                         || this.layout.drawer
@@ -4603,6 +5468,16 @@ impl Workbench {
                         cx.notify();
                     }
                 }))
+                .capture_action(cx.listener(|this, _: &Copy, window, cx| {
+                    if this.handle_composer_copy(false, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &Cut, window, cx| {
+                    if this.handle_composer_copy(true, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
                 .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                     if this.composer.is_composing(cx)
                         || this.model_composing(cx)
@@ -4613,9 +5488,17 @@ impl Workbench {
                     }
                     if this.close_more_models(window, cx) {
                         cx.stop_propagation();
-                    } else if this.composer.open_menu.take().is_some() {
+                    } else if let Some(closed) = this.composer.open_menu.take() {
+                        if closed == ComposerMenu::GithubRef {
+                            this.dismiss_hash_ref_menu(cx);
+                        }
                         this.composer.permission_highlight = None;
                         this.composer.clear_mention_browse();
+                        this.live_market.contributions.clear_mention_search_quiet();
+                        this.composer.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.composer.collapse_quote_preview() {
                         this.composer.focus(window, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -4672,6 +5555,28 @@ impl Workbench {
                             }),
                         )
                     })
+                    .when_some(bot_handoff_sent_banner, |d, banner| d.child(banner))
+                    .when_some(bot_handoff_banner, |d, banner| d.child(banner))
+                    .when_some(plugin_mention_chips, |d, chips| {
+                        d.child(div().w_full().pb(px(6.)).child(chips))
+                    })
+                    .when_some(
+                        draft_quotes::render_quote_chips(
+                            index,
+                            &state.quotes,
+                            focused,
+                            t,
+                            draft_quotes::QuoteChipActions {
+                                on_toggle_preview: Workbench::toggle_quote_preview,
+                                on_remove: Workbench::remove_quote_chip,
+                                on_copy: Workbench::copy_quote_chip,
+                                on_expand_inline: Workbench::expand_quote_chip_inline,
+                                on_clear_all: Workbench::clear_all_quote_chips,
+                            },
+                            cx,
+                        ),
+                        |d, chips| d.child(chips),
+                    )
                     .when_some(
                         self.render_attachment_tray(&state.attachments, focused, cx),
                         |d, tray| {
@@ -4691,18 +5596,23 @@ impl Workbench {
                             .w_full()
                             .min_w_0()
                             .when_some(
-                                open_menu.filter(|kind| {
-                                    matches!(kind, ComposerMenu::Slash | ComposerMenu::Mention)
-                                        && (composing || self.inline_open(cx))
+                                open_menu.filter(|kind| match kind {
+                                    ComposerMenu::Slash | ComposerMenu::Mention => {
+                                        composing || self.inline_open(cx)
+                                    }
+                                    ComposerMenu::GithubRef => self.hash_ref_inline_open(cx),
+                                    _ => false,
                                 }),
                                 |d, kind| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .left(px(4.))
-                                            .child(self.render_inline_popover(kind, width, cx)),
-                                    )
+                                    d.child(div().absolute().top_0().left(px(4.)).child(
+                                        if kind == ComposerMenu::GithubRef {
+                                            self.render_hash_ref_popover(width, cx)
+                                                .into_any_element()
+                                        } else {
+                                            self.render_inline_popover(kind, width, cx)
+                                                .into_any_element()
+                                        },
+                                    ))
                                 },
                             )
                             .map(|field| {
@@ -4849,6 +5759,11 @@ impl Workbench {
                                     .min_w_0()
                                     .flex_1()
                                     .justify_end()
+                                    .children(
+                                        self.render_composer_plugin_actions(
+                                            index, focused, width, cx,
+                                        ),
+                                    )
                                     .when(has_content && !composing, |el| {
                                         if focused {
                                             el.child(self.stash_trigger(cx))
@@ -5088,6 +6003,13 @@ mod tests {
         });
         assert!(!visible(&session, &state));
         state.attachments.clear();
+        let _ = state.quotes.add(
+            "",
+            draft_quotes::DraftQuoteInput::from_text("quoted passage"),
+            None,
+        );
+        assert!(!visible(&session, &state));
+        state.quotes.clear();
         session.running = true;
         assert!(!visible(&session, &state));
         session.running = false;
@@ -5349,5 +6271,48 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].label, "random_signal");
         assert!(!filtered[0].git);
+    }
+
+    #[test]
+    fn github_ref_menu_trigger_inserts_hash_and_replaces_selected_reference() {
+        let (inserted, caret) = mentions::insert_sign_at("check", 5..5, '#');
+        assert_eq!(inserted, "check #");
+        let span = github_refs::active_hash_ref_in_selection(&inserted, caret..caret);
+        assert!(github_refs::hash_picker_shown(span, None, false));
+        assert_eq!(span.unwrap().query, "");
+
+        let (replaced, next_caret) =
+            github_refs::replace_hash_ref_at("check #42", 9..9, "octo/kettu#42").unwrap();
+        assert_eq!(replaced, "check octo/kettu#42 ");
+        assert_eq!(next_caret, replaced.len());
+        assert!(
+            github_refs::active_hash_ref_in_selection(&replaced, next_caret..next_caret).is_none()
+        );
+    }
+
+    #[test]
+    fn pasted_text_threshold_matches_upstream_and_ignores_spreadsheet_images() {
+        let multi_line = (0..25)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!should_attach_pasted_text(&multi_line));
+        assert!(!should_attach_pasted_text(&"a".repeat(PASTED_TEXT_CHARS)));
+        assert!(should_attach_pasted_text(
+            &"a".repeat(PASTED_TEXT_CHARS + 1)
+        ));
+        assert!(!should_attach_pasted_text(
+            &"🦊".repeat(PASTED_TEXT_CHARS / 2)
+        ));
+        assert!(should_attach_pasted_text(
+            &"🦊".repeat(PASTED_TEXT_CHARS / 2 + 1)
+        ));
+
+        assert!(!should_ignore_clipboard_images_for_text(None));
+        assert!(!should_ignore_clipboard_images_for_text(Some(
+            "single word"
+        )));
+        assert!(should_ignore_clipboard_images_for_text(Some("col1\tcol2")));
+        assert!(should_ignore_clipboard_images_for_text(Some("row1\nrow2")));
     }
 }

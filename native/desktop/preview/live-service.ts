@@ -1,12 +1,19 @@
+import { createHash, randomUUID } from 'node:crypto'
 import { access, lstat, mkdir, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { HostEvent } from '@shared/agent-host'
+import { attentionSoundScenario } from '@shared/attention'
 import { browserHostFile } from '@shared/browser-host'
-import type { HostToMain } from '@shared/host-control'
+import { mcpBridgeFile } from '@shared/mcp-bridge'
+import type { BusySession, HostToMain } from '@shared/host-control'
+import type { UpdateResumeSession } from '@shared/update-resume'
 import { matchLocale, type Locale } from '@shared/locale'
 import { captureConsole, openProcessLogFromEnv, writeLog } from '@shared/log/process-log'
+import type { AgentToPluginHost } from '@shared/plugin-host'
+import { importKeyPair } from '@shared/remote/noise'
+import { connectPort } from '@shared/socket-port'
 import { version } from '../../../package.json'
 import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-client'
 import { createGitService } from '../../../src/agent-host/git'
@@ -16,6 +23,11 @@ import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/path
 import { settingsTargets } from '../../../src/agent-host/prepared'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
 import { nodeUsageWorker } from '../../../src/agent-host/usage/store'
+import { PluginHost } from '../../../src/daemon/plugin-host'
+import { DesktopPower } from './live-power'
+import { watchClockJump, type ClockJumpWatcher } from '../../../src/host-services/clock-jump'
+import { readJsonFile } from '../../../src/host-services/json-file'
+import { liveIdentityCipher } from './live-identity-cipher'
 import {
   answerUnboundCredentialCall,
   LiveCredentials,
@@ -26,13 +38,26 @@ import {
   LiveDesktopCalls,
   type DesktopCallHost,
 } from './live-desktop-calls'
+import { ExternalBrowserHost, registerExternalBrowserHost } from './live-browser-external'
+import { LiveEditors } from './live-editors'
+import { LiveFileAccess } from './live-file-access'
 import { LiveDeviceHost } from './live-device-host'
 import { LiveDiagnostics } from './live-diagnostics'
 import { LocalComputer } from './live-desktop-preferences'
+import { LiveArtifactRuntime } from './live-artifact-runtime'
+import { createHostArtifactImporter } from './live-artifacts'
+import { LiveDecisionRenderBridge } from './live-genui-render'
 import { ArtifactError } from '../../../src/agent-host/artifacts/store'
 import { answerUnboundMarketCall, LiveMarketCalls, type MarketCallHost } from './live-market-calls'
 import { LiveMcpInstall } from './live-mcp-install'
+import {
+  answerUnboundPluginSystemCall,
+  LivePluginSystem,
+  type PluginSystemCallHost,
+} from './live-plugin-system'
+import { LivePluginRemote } from './live-plugin-remote'
 import { LiveNative } from './live-native'
+import { HostingNotificationFeed } from './live-hosting-notifications'
 import { answerUnboundRemoteCall, LiveRemoteCalls, type RemoteCallHost } from './live-remote-calls'
 import { RemoteHub } from './live-remote-hub'
 import { LiveSettings } from './live-settings'
@@ -111,6 +136,7 @@ export function answerDesktopCall(
     Partial<CredentialCallHost> &
     Partial<RemoteCallHost> &
     Partial<MarketCallHost> &
+    Partial<PluginSystemCallHost> &
     Partial<TerminalCallHost>,
   message: HostToMain,
 ): void {
@@ -118,7 +144,45 @@ export function answerDesktopCall(
   if (answerUnboundRemoteCall(host, message)) return
   if (answerUnboundMarketCall(host, message)) return
   if (answerUnboundTerminalCall(host, message)) return
+  if (answerUnboundPluginSystemCall(host, message)) return
   answerUnboundDesktopCall(host, message)
+}
+
+/**
+ * Reads the persisted remote-host identity in read-only mode to derive the 32-hex
+ * paired hostId without ever creating, migrating, or quarantining identity files.
+ */
+async function readExistingHostId(profileDir: string): Promise<string | null> {
+  const file = join(profileDir, 'remote', 'identity.json')
+  const stat = await lstat(file).catch(() => null)
+  if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null
+  const read = await readJsonFile(file)
+  if (read.kind !== 'ok' || !read.value || typeof read.value !== 'object') return null
+  const rec = read.value as Record<string, unknown>
+  if (
+    rec.version !== 1 ||
+    typeof rec.privateKey !== 'string' ||
+    typeof rec.encrypted !== 'boolean'
+  ) {
+    return null
+  }
+  let rawKey = rec.privateKey
+  if (rec.encrypted) {
+    if (!(await liveIdentityCipher.available())) return null
+    try {
+      rawKey = (await liveIdentityCipher.decrypt(Buffer.from(rec.privateKey, 'base64'))).result
+    } catch {
+      return null
+    }
+  }
+  const bytes = Buffer.from(rawKey, 'base64')
+  if (bytes.length !== 32) return null
+  try {
+    const pair = await importKeyPair(bytes)
+    return createHash('sha256').update(pair.publicKey).digest('hex').slice(0, 32)
+  } catch {
+    return null
+  }
 }
 
 export async function startLiveService(
@@ -133,8 +197,19 @@ export async function startLiveService(
   // Fail a damaged installation before opening the user's profile or workers.
   hostKernel()
   const port = new AdapterPort(onEvent)
+  const artifactRuntime = new LiveArtifactRuntime()
+  const decisionRenderer = new LiveDecisionRenderBridge({ port })
   let lock: ProfileLock | undefined
   let host: AgentHost | undefined
+  const artifactImporter = createHostArtifactImporter({
+    artifactImport: (requestId, file, project) =>
+      host
+        ? host.artifactImport(requestId, file, project)
+        : Promise.reject(new Error('host_not_ready')),
+  })
+  let pluginHost: PluginHost | undefined
+  let pluginSystem: LivePluginSystem | undefined
+  let externalBrowser: ExternalBrowserHost | undefined
   let desktopCalls: LiveDesktopCalls | undefined
   let credentials: LiveCredentials | undefined
   let remoteHub: RemoteHub | undefined
@@ -146,9 +221,39 @@ export async function startLiveService(
   let diagnostics: LiveDiagnostics | undefined
   let computer: LocalComputer | undefined
   let native: LiveNative | undefined
+  let unbindIslandHost: (() => void) | undefined
+  let hostingNotifications: HostingNotificationFeed | undefined
   let ssh: LiveSsh | undefined
+  let boundSettings: LiveSettings | undefined
+  const power = new DesktopPower()
+  let unsubscribePower: (() => void) | undefined
+  let clockJump: ClockJumpWatcher | undefined
+  let hostAlive = false
+  let cachedHostId: { stamp: string; id: string } | null = null
+  const resumeListeners = new Set<() => void>()
+  const syncedDataListeners = new Set<() => void>()
+  const emitSyncedDataChanged = (): void => {
+    if (closing || !hostAlive) return
+    for (const listener of [...syncedDataListeners]) {
+      try {
+        listener()
+      } catch {
+        writeLog('warn', 'live-service', 'synced_data_listener_failed')
+      }
+    }
+  }
   let closing: Promise<void> | undefined
   let binding: Promise<void> | undefined
+  let nextBusyId = 1
+  let nextUpdateResumeId = 1
+  const busyRequests = new Map<number, (result: { ok: boolean; items: BusySession[] }) => void>()
+  const updateResumeRequests = new Map<number, (sessions: UpdateResumeSession[]) => void>()
+  const settlePendingUpdateQueries = (): void => {
+    for (const resolve of busyRequests.values()) resolve({ ok: false, items: [] })
+    busyRequests.clear()
+    for (const resolve of updateResumeRequests.values()) resolve([])
+    updateResumeRequests.clear()
+  }
   async function shutdown(): Promise<void> {
     let failed = false
     const run = async (step?: () => Promise<void>): Promise<void> => {
@@ -160,16 +265,34 @@ export async function startLiveService(
       }
     }
     try {
+      hostAlive = false
+      unsubscribePower?.()
+      power.close()
+      clockJump?.stop()
+      clockJump = undefined
+      resumeListeners.clear()
+      syncedDataListeners.clear()
+      cachedHostId = null
+      boundSettings?.bindDesktopUpdatesRuntime(null)
+      settlePendingUpdateQueries()
+      artifactRuntime.close()
+      artifactImporter.close()
+      decisionRenderer.close()
+      hostingNotifications?.setPresent(false)
+      hostingNotifications?.close()
       port.disconnect()
       // A settings update already handed to the host must finish before the profile unlocks.
       if (binding) await Promise.allSettled([binding])
       await run(() => computer?.close() ?? Promise.resolve())
-      // Stop desktop sharing first so any active viewer/controller disconnects immediately.
+      // Stop desktop sharing and macOS Dynamic Island before tearing down the host.
+      unbindIslandHost?.()
+      unbindIslandHost = undefined
       await run(() => native?.close() ?? Promise.resolve())
       // Wait for in-flight local MCP install callbacks before closing credentials and host.
       await run(() => mcpInstaller?.close() ?? Promise.resolve())
       // Settle all host callbacks and unbind before closing the shared remote hub or host.
       await Promise.all([
+        run(() => pluginSystem?.close() ?? Promise.resolve()),
         run(() => desktopCalls?.close() ?? Promise.resolve()),
         run(() => credentials?.close() ?? Promise.resolve()),
         run(() => marketCalls?.close() ?? Promise.resolve()),
@@ -177,8 +300,10 @@ export async function startLiveService(
         run(() => terminalBinding?.close() ?? Promise.resolve()),
         run(() => deviceHost?.close() ?? Promise.resolve()),
       ])
+      await run(() => externalBrowser?.close() ?? Promise.resolve())
       await run(() => remoteHub?.close() ?? Promise.resolve())
       await run(() => host?.shutdown() ?? Promise.resolve())
+      await run(() => pluginHost?.stop() ?? Promise.resolve())
       await run(() => credentials?.flush() ?? Promise.resolve())
       await run(() => ssh?.close() ?? Promise.resolve())
       await run(() => diagnostics?.close() ?? Promise.resolve())
@@ -200,19 +325,73 @@ export async function startLiveService(
     const profile = await lockProfile()
     lock = profile.lock
     const bundle = (name: string): string => join(__dirname, name + '.cjs')
-    await Promise.all(
-      ['thread-worker', 'usage-worker', 'agy-worker', 'session-router', 'cline-host'].map((name) =>
-        access(bundle(name)),
-      ),
-    )
+    const wasmPath = join(__dirname, 'quickjs.wasm')
+    const mcpBridgePath = join(__dirname, mcpBridgeFile(process.platform))
+    await Promise.all([
+      access(wasmPath),
+      access(mcpBridgePath),
+      access(bundle('agents-cli')),
+      ...[
+        'thread-worker',
+        'usage-worker',
+        'agy-worker',
+        'session-router',
+        'cline-host',
+        'plugin-host',
+      ].map((name) => access(bundle(name))),
+    ])
+    // A plugin can wake while AgentHost.start is still restoring its channels.
+    pluginHost = new PluginHost({
+      modulePath: bundle('plugin-host'),
+      wasmPath,
+      env: process.env,
+      ready(socketPath) {
+        if (closing) return
+        void connectPort<AgentToPluginHost>(socketPath).then(
+          (channel) => {
+            if (!host || closing) channel.close()
+            else host.connectPluginHost(channel)
+          },
+          () => writeLog('warn', 'live-service', 'plugin_host_connection_failed'),
+        )
+      },
+    })
     configureAgyWorker(bundle('agy-worker'))
     const settings = new LiveSettings(profile.dir, locale, launchLocale)
+    boundSettings = settings
     await settings.load()
+    const syncPower = () => power.setRemote(settings.snapshot().remote)
+    syncPower()
+    unsubscribePower = settings.onRemotePowerChange(syncPower)
     diagnostics = new LiveDiagnostics(profile.dir, () => settings.snapshot())
     await diagnostics.start(debugRun)
     computer = new LocalComputer(settings)
     const hasComputerDriver = await computer.prepare()
-    desktopCalls = new LiveDesktopCalls(settings)
+    const showListeners = new Set<() => void>()
+    const showKettu = () => {
+      if (!closing) for (const listener of showListeners) listener()
+    }
+    pluginSystem = new LivePluginSystem(settings, { showKettu })
+    const browserHostPath =
+      typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
+        ? undefined
+        : join(__dirname, browserHostFile(process.platform))
+    externalBrowser = await ExternalBrowserHost.create({
+      profile: profile.dir,
+      settings: () => settings.snapshot(),
+      helperBinaryPath: browserHostPath,
+    })
+    registerExternalBrowserHost(profile.dir, externalBrowser)
+    await externalBrowser.resume()
+    const fileAccess = new LiveFileAccess({ userDataPath: profile.dir })
+    desktopCalls = new LiveDesktopCalls(settings, {
+      renderDecision: (callId, target) => decisionRenderer.renderTarget(callId, target),
+      browser: externalBrowser,
+      fileAccess: fileAccess.asDesktopHandlers(),
+    })
+    if (process.platform === 'darwin') {
+      void fileAccess.probeFullDiskAccess().catch(() => 'unknown')
+    }
     credentials = await LiveCredentials.load({
       profile: profile.dir,
       servers: () => settings.snapshot().marketplace.mcp,
@@ -230,12 +409,14 @@ export async function startLiveService(
     remoteHub = new RemoteHub(profile.dir, {
       relayPreference: () => settings.snapshot().remote.relayPreference,
     })
-    remoteCalls = new LiveRemoteCalls(remoteHub)
+    const pluginRemote = new LivePluginRemote(remoteHub, { settings })
+    remoteCalls = new LiveRemoteCalls(remoteHub, { pluginRemote, settings })
     marketCalls = new LiveMarketCalls()
     settings.themes.bindMarket(marketCalls.themeClient())
     terminalBinding = new LiveTerminalBinding()
     deviceHost = new LiveDeviceHost(profile.dir, () => settings.locale())
     native = new LiveNative(profile.dir, settings)
+    hostingNotifications = new HostingNotificationFeed()
     const worker = (name: string, workerData: unknown): Worker => {
       const thread = new Worker(bundle(name), { workerData, stdout: true, stderr: true })
       thread.stdout.resume()
@@ -246,6 +427,10 @@ export async function startLiveService(
       userDataPath: profile.dir,
       harnessesDir: join(profile.dir, 'harnesses'),
       appVersion: version,
+      isDesktopApp: true,
+      hasMainBrowser: true,
+      canResolveSystemProxy: true,
+      mcpBridgePath,
       ...(hasComputerDriver ? { computer: computer.options } : {}),
       platform: process.platform,
       nodeRuntime: { command: process.execPath, env: {} },
@@ -257,7 +442,7 @@ export async function startLiveService(
       git: (deps) => createGitService(deps),
       settings: settings.host(),
       baseEnv: process.env,
-      liveActivityEnabled: false,
+      liveActivityEnabled: native.shouldEnableLiveActivity(),
       openBrowser: (url) =>
         closing || !marketCalls ? Promise.resolve(false) : marketCalls.openBrowser(url),
       onCreated: (created) => {
@@ -265,20 +450,139 @@ export async function startLiveService(
       },
       send(message) {
         if (!host) return
+        if (message.type === 'host:bot-work-working') {
+          power.blocker.setBotWorkWorking(message.working)
+          return
+        }
+        if (message.type === 'host:routines-working') {
+          power.blocker.setRoutinesWorking(message.working)
+          return
+        }
+        if (message.type === 'host:busy') {
+          const resolve = busyRequests.get(message.requestId)
+          if (resolve) {
+            busyRequests.delete(message.requestId)
+            resolve({ ok: true, items: message.sessions })
+          }
+          return
+        }
+        if (message.type === 'host:update-resume') {
+          const resolve = updateResumeRequests.get(message.requestId)
+          if (resolve) {
+            updateResumeRequests.delete(message.requestId)
+            resolve(message.sessions)
+          }
+          return
+        }
+        if (message.type === 'host:agent-used') {
+          if (!closing)
+            void settings
+              .rememberAgent(message.agentId)
+              .catch(() => writeLog('warn', 'live-service', 'remember_agent_failed'))
+          return
+        }
+        if (message.type === 'host:focus-window') {
+          showKettu()
+          return
+        }
+        if (message.type === 'host:plugin-recalls') {
+          if (!closing)
+            void native
+              ?.applyNativePluginRecalls(message.list)
+              .catch(() => writeLog('warn', 'live-service', 'apply_plugin_recalls_failed'))
+          return
+        }
+        if (message.type === 'host:plugin-themes') {
+          if (!closing) settings.pluginThemesChanged()
+          return
+        }
+        if (message.type === 'host:plugin-host') {
+          if (!closing) pluginHost?.setWanted(message.run)
+          return
+        }
+        if (artifactRuntime.handle(message)) return
+        if (artifactImporter.handleHostMessage(message)) return
+        hostingNotifications?.handle(message)
+        if (message.type === 'host:attention' && native?.handleIslandAttention(message)) {
+          settings.notifications.handle({
+            type: 'host:sound',
+            scenario: attentionSoundScenario(message),
+          })
+          return
+        }
         if (settings.notifications.handle(message)) return
         if (computer?.handle(message)) return
-        if (credentials?.handle(host, message)) return
-        if (mcpInstaller?.handle(host, message)) return
-        if (ssh?.handleEvent(message)) return
+        if (credentials?.handle(host, message)) {
+          emitSyncedDataChanged()
+          return
+        }
+        if (mcpInstaller?.handle(host, message)) {
+          emitSyncedDataChanged()
+          return
+        }
+        if (ssh?.handleEvent(message)) {
+          emitSyncedDataChanged()
+          return
+        }
         if (native?.handleEvent(host, message)) return
         if (remoteCalls?.handle(host, message)) return
         if (marketCalls?.handle(host, message)) return
         if (terminalBinding?.handle(host, message)) return
         if (deviceHost?.handle(host, message)) return
+        if (pluginSystem?.handle(host, message)) {
+          emitSyncedDataChanged()
+          return
+        }
         desktopCalls?.handle(host, message)
       },
     })
     const threadStore = local.threads
+    settings.bindDesktopUpdatesRuntime({
+      queryBusySessions(timeoutMs = 2000) {
+        if (closing || !host) return Promise.resolve({ ok: false, items: [] })
+        const requestId = nextBusyId++
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            busyRequests.delete(requestId)
+            resolve({ ok: false, items: [] })
+          }, timeoutMs)
+          timer.unref?.()
+          busyRequests.set(requestId, (result) => {
+            clearTimeout(timer)
+            resolve(result)
+          })
+          try {
+            local.busy(requestId)
+          } catch {
+            busyRequests.delete(requestId)
+            clearTimeout(timer)
+            resolve({ ok: false, items: [] })
+          }
+        })
+      },
+      queryUpdateResumeSessions(timeoutMs = 5000) {
+        if (closing || !host) return Promise.resolve([])
+        const requestId = nextUpdateResumeId++
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            updateResumeRequests.delete(requestId)
+            resolve([])
+          }, timeoutMs)
+          timer.unref?.()
+          updateResumeRequests.set(requestId, (sessions) => {
+            clearTimeout(timer)
+            resolve(sessions)
+          })
+          try {
+            local.updateResumeSnapshot(requestId)
+          } catch {
+            updateResumeRequests.delete(requestId)
+            clearTimeout(timer)
+            resolve([])
+          }
+        })
+      },
+    })
     diagnostics.bindReportSources({
       sessions: () => local.sessions.list(),
       messages: () =>
@@ -286,9 +590,18 @@ export async function startLiveService(
     })
     credentials.bind(local)
     computer.bind(local)
+    externalBrowser.bind(local)
     ssh?.bind(local)
     remoteCalls.bind(local)
+    // Plugin inspection and installation read the profile before CLI detection finishes.
+    const applySettings = async (next: ReturnType<LiveSettings['host']>) => {
+      await local.updateSettings(next)
+      externalBrowser?.settingsChanged()
+      native?.notifyIslandSettingsChanged()
+    }
+    await settings.bind(applySettings)
     local.connect(port, null)
+    unbindIslandHost = native.bindHost(local)
     // The host already started PATH and registry detection. Projects, saved sessions and
     // read-only preferences do not depend on the installed command line programs.
     let registration: Promise<void> | undefined
@@ -296,7 +609,7 @@ export async function startLiveService(
       await local.agents.detectAll()
       if (closing) throw new ServiceError('host_start_failed')
       binding = settings.bind(
-        (next) => local.updateSettings(next),
+        applySettings,
         local.env.info().source === 'fallback' ? undefined : local.agents.userPrograms(),
       )
       await binding
@@ -304,6 +617,151 @@ export async function startLiveService(
     const agentsReady = () => (registration ??= registerAgents())
     const hostingHost: Pick<AgentHost, 'connect'> = {
       connect: local.connect.bind(local),
+    }
+    hostAlive = true
+    const systemPower = (state: 'suspend' | 'resume') => {
+      if (closing || !hostAlive) return
+      local.power(state)
+      if (state === 'suspend') return
+      clockJump?.reset()
+      for (const listener of [...resumeListeners]) {
+        try {
+          listener()
+        } catch {
+          writeLog('warn', 'live-service', 'system_resume_listener_failed')
+        }
+      }
+    }
+    power.listen(systemPower)
+    clockJump = watchClockJump(() => systemPower('resume'))
+    const resolveLocalHostId = async (): Promise<string | null> => {
+      if (closing) return null
+      const file = join(profile.dir, 'remote', 'identity.json')
+      const stat = await lstat(file).catch(() => null)
+      if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+        cachedHostId = null
+        return null
+      }
+      const stamp = `${stat.mtimeMs}:${stat.size}`
+      if (cachedHostId?.stamp === stamp) return cachedHostId.id
+      const id = await readExistingHostId(profile.dir)
+      if (id) cachedHostId = { stamp, id }
+      return id
+    }
+    const editors = new LiveEditors({ file: join(profile.dir, 'editors.json') })
+    const grantUploadPath = async (localPath: string) => {
+      if (closing || !hostAlive) throw new ServiceError('host_start_failed')
+      const info = await lstat(localPath)
+      if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
+        throw new Error('operation_restricted')
+      }
+      const isDirectory = info.isDirectory()
+      const grantId = randomUUID()
+      local.grant(0, [{ grantId, path: localPath, kind: isDirectory ? 'folder' : 'file' }])
+      return { grantId, size: isDirectory ? 0 : info.size, isDirectory }
+    }
+    let activeAccount: string | null = null
+    const refreshWebhook = () => {
+      if (closing) return
+      void remoteCalls
+        ?.refreshWebhookRoute(activeAccount !== null, (info) => {
+          if (!closing) local.setWebhookRoute(info)
+        })
+        .catch(() => writeLog('warn', 'live-service', 'webhook_refresh_failed'))
+    }
+    const pushAppearance = () =>
+      local.setColorMode(settings.snapshot().appearance.theme === 'dark' ? 'dark' : 'light')
+    pushAppearance()
+    settings.onAppearanceChange(pushAppearance)
+    const runtime: DesktopRuntime = {
+      onHostAccount(id, market) {
+        if (closing) return
+        activeAccount = id
+        local.setAccount(id)
+        local.setMarketAccount(market)
+        refreshWebhook()
+      },
+      onWebhookChange: refreshWebhook,
+      profile: profile.dir,
+      settings,
+      diagnostics,
+      grantUploadPath,
+      editors,
+      hostId: resolveLocalHostId,
+      hostReady: () => hostAlive && !closing,
+      bringToFront: showKettu,
+      onShowWindow(listener) {
+        showListeners.add(listener)
+        return () => {
+          showListeners.delete(listener)
+        }
+      },
+      onSystemResume: (listener) => {
+        if (closing) return () => {}
+        resumeListeners.add(listener)
+        return () => {
+          resumeListeners.delete(listener)
+        }
+      },
+      onSyncedDataChanged: (listener) => {
+        if (closing) return () => {}
+        syncedDataListeners.add(listener)
+        return () => {
+          syncedDataListeners.delete(listener)
+        }
+      },
+      ...(threadStore ? { rebuildSearchIndex: () => threadStore.rebuildSearchIndex() } : {}),
+      artifactRuntime: (id, message, emit, options) =>
+        artifactRuntime.request(local, id, message, emit, options),
+      artifactImporter: artifactImporter.importPath,
+      decisionRenderer,
+      configSync: local.localConfigSync(),
+      syncPlugins: local.localSyncPlugins(),
+      syncMarketSecrets: credentials.syncSecrets.bind(credentials),
+      setAgentEnv: credentials.setAgentEnv.bind(credentials),
+      computer,
+      publishingHost: {
+        artifacts: () => local.artifacts.briefs(),
+        content: async (id, version) => {
+          try {
+            return { kind: 'found', ...(await local.artifacts.content(id, version ?? undefined)) }
+          } catch (error) {
+            return error instanceof ArtifactError ? { kind: 'not_found' } : { kind: 'failed' }
+          }
+        },
+        claimOwner: (id, accountId) => local.claimArtifactOwner(id, accountId),
+      },
+      agentsReady,
+      watchAgentOptions(agent, project, changed) {
+        const targets = settingsTargets(
+          agent,
+          project ?? '',
+          (name) => local.env.get(name, agent),
+          homedir(),
+          process.platform,
+          local.agents.runningConfig(agent)?.chosen ?? null,
+        )
+        return watchAgentSettings(targets, changed)
+      },
+      remoteHub,
+      pluginRemote,
+      remoteCalls,
+      marketCalls,
+      mcpInstaller,
+      terminalBinding,
+      deviceHost,
+      hostingHost,
+      hostingNotifications,
+      ...(typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
+        ? {}
+        : {
+            browserHost: join(__dirname, browserHostFile(process.platform)),
+          }),
+      ...(typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
+        ? {}
+        : { webRoot: __KETTU_GPUI_WEB_DEV_ROOT__ ?? join(__dirname, 'web') }),
+      native,
+      ...(ssh ? { ssh } : {}),
     }
     return {
       port: {
@@ -320,55 +778,7 @@ export async function startLiveService(
           return port.request(method, params)
         },
       },
-      runtime: {
-        profile: profile.dir,
-        settings,
-        diagnostics,
-        ...(threadStore ? { rebuildSearchIndex: () => threadStore.rebuildSearchIndex() } : {}),
-        configSync: local.localConfigSync(),
-        syncPlugins: local.localSyncPlugins(),
-        syncMarketSecrets: credentials.syncSecrets.bind(credentials),
-        computer,
-        publishingHost: {
-          artifacts: () => local.artifacts.briefs(),
-          content: async (id, version) => {
-            try {
-              return { kind: 'found', ...(await local.artifacts.content(id, version ?? undefined)) }
-            } catch (error) {
-              return error instanceof ArtifactError ? { kind: 'not_found' } : { kind: 'failed' }
-            }
-          },
-          claimOwner: (id, accountId) => local.claimArtifactOwner(id, accountId),
-        },
-        agentsReady,
-        watchAgentOptions(agent, project, changed) {
-          const targets = settingsTargets(
-            agent,
-            project ?? '',
-            (name) => local.env.get(name, agent),
-            homedir(),
-            process.platform,
-            local.agents.runningConfig(agent)?.chosen ?? null,
-          )
-          return watchAgentSettings(targets, changed)
-        },
-        remoteHub,
-        marketCalls,
-        mcpInstaller,
-        terminalBinding,
-        deviceHost,
-        hostingHost,
-        ...(typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
-          ? {}
-          : {
-              browserHost: join(__dirname, browserHostFile(process.platform)),
-            }),
-        ...(typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
-          ? {}
-          : { webRoot: __KETTU_GPUI_WEB_DEV_ROOT__ ?? join(__dirname, 'web') }),
-        native,
-        ...(ssh ? { ssh } : {}),
-      },
+      runtime,
       close: () => (closing ??= shutdown()),
     }
   } catch (error) {

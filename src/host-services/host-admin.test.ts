@@ -1,11 +1,22 @@
 // Consolidated HostAdmin exposure and remote trust boundary tests.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HOST_METHODS } from '@shared/agent-host'
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { HostAdminEvent, HostSettingsPart } from '@shared/remote/host-admin'
-import { HostAdmin, type AdminRemote, type AdminStorage, type AdminUpdates } from './host-admin'
+import { PortRequestError } from '@shared/port-rpc'
+import { MAX_MESSAGE } from '@shared/remote/channel'
+import {
+  HostAdmin,
+  PRINT_PDF_MAX_BYTES,
+  foundProgram,
+  runnableProgram,
+  type AdminRemote,
+  type AdminStorage,
+  type AdminUpdates,
+} from './host-admin'
 import { SettingsStore } from './settings'
 import type { ComputerUseStatus } from '@shared/computer-use'
 import enMain from '@shared/locales/en/main.json'
@@ -502,7 +513,9 @@ describe('host-admin-remote', () => {
     settings: SettingsStore,
     remoteOverrides: Partial<AdminRemote> = {},
     options: {
+      platform?: import('@shared/platform').Platform
       remotePair?: boolean
+      allowWebRemoteAdmin?: boolean
       updates?: AdminUpdates | null
       avatars?: { load: (url: string) => Promise<string | null> } | null
       storage?: AdminStorage | null
@@ -512,10 +525,12 @@ describe('host-admin-remote', () => {
         setAgentEnv: (agentId: string, variable: string, value: string | null) => Promise<void>
       }
       themes?: {
-        refresh: (options?: { force?: boolean; rescan?: boolean }) => Promise<unknown>
-        hostThemes: () => unknown
+        refresh?: (options?: { force?: boolean; rescan?: boolean }) => Promise<unknown>
+        hostThemes?: () => unknown
+        readComponents?: (id: string) => Promise<unknown[]>
       }
       sharing?: Partial<import('./host-admin').AdminSharing> | null
+      printPdf?: ((id: unknown, version: unknown) => Promise<Buffer>) | null
     } = {},
   ) {
     const events: { event: HostAdminEvent; deviceId: string | null }[] = []
@@ -533,6 +548,12 @@ describe('host-admin-remote', () => {
       retryDirect: vi.fn(),
       retryRelay: vi.fn(),
       measureRelays: vi.fn(async () => {}),
+      useOwnRelay: vi.fn(async () => ({
+        ok: true as const,
+        url: 'https://relay.example.com',
+        pin: null,
+        version: '0.1.0',
+      })),
       ...remoteOverrides,
     }
     const status: RemoteStatus = {
@@ -626,7 +647,7 @@ describe('host-admin-remote', () => {
     const admin = new HostAdmin({
       settings,
       agentFolders: {} as never,
-      platform: 'darwin',
+      platform: options.platform ?? 'darwin',
       remote,
       remoteStatus: () => status,
       info: async () => ({}) as never,
@@ -640,7 +661,9 @@ describe('host-admin-remote', () => {
       sshVault: options.sshVault ?? null,
       thumbnail: null,
       png: null,
+      printPdf: options.printPdf ?? null,
       remotePair: options.remotePair,
+      allowWebRemoteAdmin: options.allowWebRemoteAdmin,
       remoteDesktopSupported: options.remoteDesktopSupported,
       send: (event, deviceId) => {
         events.push({ event, deviceId })
@@ -650,6 +673,26 @@ describe('host-admin-remote', () => {
   }
 
   describe('HostAdmin remote trust boundary', () => {
+    it("answers the device sessions to the host's own devices alone", async () => {
+      const settings = await SettingsStore.load(dir)
+      const { admin, status } = createAdmin(settings)
+      status.sessions = [
+        {
+          device: OTHER_ID,
+          via: 'lan-direct',
+          address: '192.168.1.9',
+          rtt: 3,
+          since: 1,
+          bytesIn: 0,
+          bytesOut: 0,
+        },
+      ]
+      const owner = await admin.answer(CALLER_ID, 'remote.status', undefined)
+      expect('result' in owner && (owner.result as RemoteStatus).sessions).toEqual(status.sessions)
+      const stranger = await admin.answer('f'.repeat(32), 'remote.status', undefined)
+      expect('result' in stranger && 'sessions' in (stranger.result as RemoteStatus)).toBe(false)
+    })
+
     it('forbids paired devices from invoking host-only device-lifecycle and relay RPCs', async () => {
       const settings = await SettingsStore.load(dir)
       const { admin, remote } = createAdmin(settings)
@@ -739,6 +782,32 @@ describe('host-admin-remote', () => {
       expect(await admin.answer(CALLER_ID, 'remote.removeDevice', { id: CALLER_ID })).toEqual({
         result: 'not_removed',
       })
+    })
+
+    it('refuses every caller but the host itself to disconnect a device', async () => {
+      const settings = await SettingsStore.load(dir)
+      const refused = {
+        error: { code: 'forbidden', message: enMain.hostAdmin.disconnectHostOnly },
+      }
+      const guest = '00000000000000000000000000000000'
+      // A Bot or an agent of another computer calls as that computer's paired app or daemon does.
+      const callers = [CALLER_ID, OTHER_ID, ANDROID_ID, HARMONY_ID, DESKTOP_ID, DAEMON_ID, guest]
+      for (const options of [{}, { remotePair: true }]) {
+        const { admin } = createAdmin(settings, {}, options)
+        for (const caller of callers) {
+          for (const id of [caller, caller === OTHER_ID ? CALLER_ID : OTHER_ID]) {
+            expect(
+              await admin.answer(caller, 'remote.disconnectDevice', { id }),
+              `${caller} asks for ${id}`,
+            ).toEqual(refused)
+          }
+        }
+        expect(await admin.answer(null, 'remote.disconnectDevice', { id: OTHER_ID })).toMatchObject(
+          { error: { code: 'invalid_params' } },
+        )
+      }
+      // The agent host, which this computer's agents, Bots and plugins call, knows no such method.
+      expect(HOST_METHODS.filter((method) => /disconnectDevice/i.test(method))).toEqual([])
     })
 
     it('delivers discovery requests to online native mobile and desktop clients while excluding web and daemon clients', async () => {
@@ -965,7 +1034,13 @@ describe('host-admin-remote', () => {
           enabled: true,
           name: 'Studio Mac',
           terminal: true,
-          direct: { enabled: true, port: 42345, addresses: [{ host: '10.0.0.5', port: 42345 }] },
+          direct: {
+            enabled: true,
+            web: true,
+            port: 42345,
+            addresses: [{ host: '10.0.0.5', port: 42345 }],
+            listen: [{ interface: 'en0' }, { address: '10.0.0.5' }],
+          },
           relay: true,
           relayRegions: ['gz-1'],
           discoverable: false,
@@ -982,7 +1057,13 @@ describe('host-admin-remote', () => {
         enabled: true,
         name: 'Studio Mac',
         terminal: true,
-        direct: { enabled: true, port: 42345, addresses: [{ host: '10.0.0.5', port: 42345 }] },
+        direct: {
+          enabled: true,
+          web: true,
+          port: 42345,
+          addresses: [{ host: '10.0.0.5', port: 42345 }],
+          listen: [{ interface: 'en0' }, { address: '10.0.0.5' }],
+        },
         relay: true,
         relayRegions: ['gz-1'],
         ownRelayEnabled: false,
@@ -1028,7 +1109,7 @@ describe('host-admin-remote', () => {
           enabled: true,
           name: 'Original Host',
           terminal: false,
-          direct: { enabled: true, port: 41000, addresses: [] },
+          direct: { enabled: true, web: false, port: 41000, addresses: [] },
           relay: true,
           discoverable: true,
         },
@@ -1043,6 +1124,8 @@ describe('host-admin-remote', () => {
         { remote: { direct: { web: true } } },
         { remote: { direct: { port: 42000 } } },
         { remote: { direct: { addresses: [{ host: '203.0.113.7', port: 42000 }] } } },
+        { remote: { direct: { listen: [{ interface: 'en0' }] } } },
+        { remote: { direct: { listen: null } } },
         { remote: { relay: false } },
         { remote: { relay: 'off' } },
         { remote: { ownRelayEnabled: true } },
@@ -1092,6 +1175,45 @@ describe('host-admin-remote', () => {
 
     it('keeps en and zh-CN main.json hostAdmin keys synchronized', () => {
       expect(Object.keys(zhMain.hostAdmin).sort()).toEqual(Object.keys(enMain.hostAdmin).sort())
+    })
+
+    it('skips only a later release, or none, and only where the host can', async () => {
+      const settings = await SettingsStore.load(dir)
+      const status = { current: '0.1.65', skipped: null, state: { kind: 'idle', checkedAt: null } }
+      const skip = vi.fn(() => status as never)
+      const updates = {
+        getStatus: () => status as never,
+        check: async () => status as never,
+        download: async () => {},
+        cancel: () => {},
+        restart: () => {},
+        dismiss: () => {},
+      }
+      const { admin } = createAdmin(settings, {}, { updates: { ...updates, skip } })
+      expect(
+        'result' in (await admin.answer(CALLER_ID, 'updates.skip', { version: 'v0.1.67' })),
+      ).toBe(true)
+      expect('result' in (await admin.answer(CALLER_ID, 'updates.skip', { version: null }))).toBe(
+        true,
+      )
+      expect(skip.mock.calls).toEqual([['0.1.67'], [null]])
+      for (const params of [
+        undefined,
+        {},
+        { version: 7 },
+        { version: '../x' },
+        { version: '0.1.65' },
+      ]) {
+        expect(await admin.answer(CALLER_ID, 'updates.skip', params)).toMatchObject({
+          error: { code: 'invalid_params' },
+        })
+      }
+      expect(skip).toHaveBeenCalledTimes(2)
+
+      const old = createAdmin(settings, {}, { updates })
+      expect(
+        'error' in (await old.admin.answer(CALLER_ID, 'updates.skip', { version: '0.1.67' })),
+      ).toBe(true)
     })
 
     it('routes updates.releaseNotesRange, validates params, and falls back to single-version notes', async () => {
@@ -1218,6 +1340,57 @@ describe('host-admin-remote', () => {
       expect((reset as { result: HostSettingsPart }).result.general.scratchRoot).toBeNull()
     })
 
+    it('validates direct scratchSessionSubdirs against registered projects via remote settings.update (#6564)', async () => {
+      const workRoot = join(dir, 'work')
+      const projectDir = join(workRoot, 'registered-app')
+      const dedicatedDir = join(dir, 'ai-work')
+      await mkdir(projectDir, { recursive: true })
+      await mkdir(dedicatedDir, { recursive: true })
+      await mkdir(join(dir, 'state'), { recursive: true })
+      await writeFile(
+        join(dir, 'state', 'projects.json'),
+        JSON.stringify({
+          version: 1,
+          projects: [{ path: projectDir, name: 'registered-app', addedAt: 1, lastOpenedAt: 1 }],
+        }),
+        'utf8',
+      )
+
+      const settings = await SettingsStore.load(dir)
+      const { admin } = createAdmin(settings, {})
+
+      // Ancestor directory is accepted while per-session scratch-* subfolders stay enabled.
+      const setAncestor = await admin.answer(CALLER_ID, 'settings.update', {
+        patch: { general: { scratchRoot: workRoot } },
+      })
+      expect('result' in setAncestor).toBe(true)
+      expect(settings.get().general.scratchSessionSubdirs).toBe(true)
+
+      // Turning off scratchSessionSubdirs on an ancestor of a registered project is rejected.
+      const badDirect = await admin.answer(CALLER_ID, 'settings.update', {
+        patch: { general: { scratchSessionSubdirs: false } },
+      })
+      expect(badDirect).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(settings.get().general.scratchSessionSubdirs).toBe(true)
+
+      // Switching to a disjoint folder and disabling scratchSessionSubdirs succeeds.
+      const okDirect = await admin.answer(CALLER_ID, 'settings.update', {
+        patch: { general: { scratchRoot: dedicatedDir, scratchSessionSubdirs: false } },
+      })
+      expect('result' in okDirect).toBe(true)
+      expect((okDirect as { result: HostSettingsPart }).result.general).toMatchObject({
+        scratchRoot: dedicatedDir,
+        scratchSessionSubdirs: false,
+      })
+
+      // While direct mode is active, changing scratchRoot to a registered project is rejected.
+      const badRootChange = await admin.answer(CALLER_ID, 'settings.update', {
+        patch: { general: { scratchRoot: projectDir } },
+      })
+      expect(badRootChange).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(settings.get().general.scratchRoot).toBe(dedicatedDir)
+    })
+
     it('forbids remote devices from enabling remoteDesktop while allowing quality updates and disabling', async () => {
       const settings = await SettingsStore.load(dir)
       const { admin } = createAdmin(settings, {})
@@ -1317,23 +1490,7 @@ describe('host-admin-remote', () => {
       }
       const scan = vi.fn(async () => scanResult)
       const clean = vi.fn(async () => cleanResult)
-      const pruneResult = {
-        prunedAt: 1_700_000_002_000,
-        retentionDays: 14,
-        prunedSessionIds: ['bw-old'],
-        prunedThreadCount: 2,
-        reclaimedPages: 4,
-        beforeThreadsBytes: 1024,
-        afterThreadsBytes: 512,
-        freedBytes: 512,
-        scan: { ...scanResult, protectedBytes: 512, totalBytes: 1536 },
-      }
-      const pruneArchivedBotWork = vi.fn(async () => pruneResult)
-      const { admin } = createAdmin(
-        settings,
-        {},
-        { storage: { scan, clean, pruneArchivedBotWork } },
-      )
+      const { admin } = createAdmin(settings, {}, { storage: { scan, clean } })
 
       const scanned = await admin.answer(CALLER_ID, 'storage.scan', undefined)
       expect(scanned).toEqual({ result: scanResult })
@@ -1357,27 +1514,12 @@ describe('host-admin-remote', () => {
       }
       expect(clean).toHaveBeenCalledTimes(1)
 
-      expect(await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', undefined)).toEqual({
-        result: pruneResult,
-      })
-      expect(pruneArchivedBotWork).toHaveBeenLastCalledWith(undefined)
-      expect(
-        await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', { retentionDays: 30 }),
-      ).toEqual({ result: pruneResult })
-      expect(pruneArchivedBotWork).toHaveBeenLastCalledWith({ retentionDays: 30 })
-      for (const bad of [
-        { retentionDays: 0 },
-        { retentionDays: -1 },
-        { retentionDays: 366 },
-        { retentionDays: 14.5 },
-        { retentionDays: '14' },
-        'bad',
-      ]) {
-        expect(await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', bad)).toMatchObject({
-          error: { code: 'invalid_params' },
-        })
+      // An older paired computer or client may still ask for what 0.1.96 and earlier offered.
+      for (const params of [undefined, { retentionDays: 1 }]) {
+        expect(
+          await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork' as never, params),
+        ).toMatchObject({ error: { code: 'unknown_method' } })
       }
-      expect(pruneArchivedBotWork).toHaveBeenCalledTimes(2)
 
       const withoutStorage = createAdmin(settings, {}, { storage: null })
       expect(await withoutStorage.admin.answer(CALLER_ID, 'storage.scan', undefined)).toMatchObject(
@@ -1389,9 +1531,6 @@ describe('host-admin-remote', () => {
         await withoutStorage.admin.answer(CALLER_ID, 'storage.clean', {
           categories: ['rotatedLogs'],
         }),
-      ).toMatchObject({ error: { code: 'unavailable' } })
-      expect(
-        await withoutStorage.admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', undefined),
       ).toMatchObject({ error: { code: 'unavailable' } })
     })
 
@@ -1478,6 +1617,303 @@ describe('host-admin-remote', () => {
         await daemon.admin.answer(CALLER_ID, 'remote.closePairing', { codeId: 101 }),
       ).toMatchObject({ error: { code: 'forbidden' } })
       expect(daemon.remote.closePairing).not.toHaveBeenCalled()
+    })
+
+    it('enforces headless webRemoteAdmin trust boundaries across desktop, locked daemon, authorized web, non-web clients, multi-ownRelay, and live revocation (#4426)', async () => {
+      const settings = await SettingsStore.load(dir)
+
+      // 1. Desktop host never honors settings.remote.webRemoteAdmin even if set in settings.json.
+      settings.update({ remote: { webRemoteAdmin: true } })
+      const desktopHost = createAdmin(settings, {}, { remotePair: false })
+      const desktopSettings = await desktopHost.admin.answer(CALLER_ID, 'settings.get', undefined)
+      expect(
+        'result' in desktopSettings &&
+          (desktopSettings.result as HostSettingsPart).remote.webRemoteAdmin,
+      ).toBe(false)
+      expect(
+        await desktopHost.admin.answer(CALLER_ID, 'settings.update', {
+          patch: { remote: { relay: false } },
+        }),
+      ).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(
+        await desktopHost.admin.answer(CALLER_ID, 'remote.useOwnRelay', {
+          url: 'https://relay.example.com',
+          key: 'krk_0123456789abcdef',
+          pin: null,
+        }),
+      ).toEqual({ error: { code: 'forbidden', message: enMain.hostAdmin.ownRelayHostOnly } })
+      expect(await desktopHost.admin.answer(CALLER_ID, 'remote.pair', undefined)).toEqual({
+        error: { code: 'forbidden', message: enMain.hostAdmin.pairHostOnly },
+      })
+
+      // 2. Headless daemon with webRemoteAdmin off keeps web clients strictly read-only.
+      settings.update({ remote: { webRemoteAdmin: false } })
+      let nextCodeId = 100
+      const addOwnRelay = vi.fn(async () => ({
+        ok: true as const,
+        url: 'https://relay-2.example.com',
+        pin: null,
+        version: '0.1.0',
+      }))
+      const updateOwnRelay = vi.fn(async () => ({
+        ok: true as const,
+        url: 'https://relay-2.example.com',
+        pin: null,
+        version: '0.1.0',
+      }))
+      const removeOwnRelay = vi.fn(async () => {})
+      const reorderRelays = vi.fn(async () => {})
+      const setRelayMode = vi.fn(async () => {})
+      const daemon = createAdmin(
+        settings,
+        {
+          pair: vi.fn((listener) => {
+            const id = ++nextCodeId
+            listener({ state: 'waiting', link: `https://kettu.sh/pair#${id}`, expiresAt: 10_000 })
+            return id
+          }),
+          addOwnRelay,
+          updateOwnRelay,
+          removeOwnRelay,
+          reorderRelays,
+          setRelayMode,
+        },
+        { remotePair: true, allowWebRemoteAdmin: true },
+      )
+      settings.onChange((next) => daemon.admin.settingsChanged(next))
+
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'settings.update', {
+          patch: { remote: { relay: false } },
+        }),
+      ).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'settings.update', {
+          patch: { remote: { discoverable: false } },
+        }),
+      ).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.useOwnRelay', {
+          url: 'https://relay.example.com',
+          key: 'krk_0123456789abcdef',
+          pin: null,
+        }),
+      ).toEqual({ error: { code: 'forbidden', message: enMain.hostAdmin.ownRelayHostOnly } })
+      expect(await daemon.admin.answer(CALLER_ID, 'remote.pair', undefined)).toEqual({
+        error: { code: 'forbidden', message: enMain.hostAdmin.pairHostOnly },
+      })
+
+      // 3. Authorizing webRemoteAdmin on the daemon broadcasts live settings.changed and unlocks
+      //    relays, discoverability, multi-ownRelay, and pairing for authenticated web clients only.
+      daemon.events.length = 0
+      settings.update({ remote: { webRemoteAdmin: true } })
+      expect(daemon.events).toContainEqual({
+        event: {
+          type: 'settings.changed',
+          settings: expect.objectContaining({
+            remote: expect.objectContaining({ webRemoteAdmin: true }),
+          }),
+        },
+        deviceId: null,
+      })
+
+      const relayOff = await daemon.admin.answer(CALLER_ID, 'settings.update', {
+        patch: { remote: { relay: false, discoverable: false } },
+      })
+      expect('result' in relayOff).toBe(true)
+      expect(settings.get().remote.relay).toBe(false)
+      expect(settings.get().remote.discoverable).toBe(false)
+
+      // Enabling ownRelayEnabled before an own relay is configured still fails cleanly.
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'settings.update', {
+          patch: { remote: { ownRelayEnabled: true } },
+        }),
+      ).toMatchObject({ error: { code: 'invalid_params' } })
+
+      // Valid own-relay input succeeds and delegates to remote.useOwnRelay; malformed input fails.
+      const ownResult = await daemon.admin.answer(CALLER_ID, 'remote.useOwnRelay', {
+        url: 'https://relay.example.com',
+        key: 'krk_0123456789abcdef',
+        pin: null,
+      })
+      expect(ownResult).toEqual({
+        result: {
+          ok: true,
+          url: 'https://relay.example.com',
+          pin: null,
+          version: '0.1.0',
+        },
+      })
+      expect(daemon.remote.useOwnRelay).toHaveBeenCalledWith({
+        url: 'https://relay.example.com',
+        key: 'krk_0123456789abcdef',
+        pin: null,
+      })
+      for (const bad of [
+        null,
+        [],
+        { url: 123, key: null, pin: null },
+        { url: 'https://relay.example.com', key: 'x'.repeat(513), pin: null },
+        { url: 'https://relay.example.com', key: null, pin: 'p'.repeat(257) },
+      ]) {
+        expect(await daemon.admin.answer(CALLER_ID, 'remote.useOwnRelay', bad)).toMatchObject({
+          error: { code: 'invalid_params' },
+        })
+      }
+
+      // Multi-ownRelay admin RPCs delegate when authorized and reject malformed inputs.
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.addOwnRelay', {
+          name: 'Office',
+          url: 'https://relay-2.example.com',
+          key: 'krk_0123456789abcdef',
+          pin: null,
+        }),
+      ).toMatchObject({ result: { ok: true } })
+      expect(addOwnRelay).toHaveBeenCalledTimes(1)
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.updateOwnRelay', {
+          id: 'default',
+          name: 'Office 2',
+          enabled: true,
+        }),
+      ).toMatchObject({ result: { ok: true } })
+      expect(updateOwnRelay).toHaveBeenCalledTimes(1)
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.removeOwnRelay', { id: 'default' }),
+      ).toEqual({ result: null })
+      expect(removeOwnRelay).toHaveBeenCalledWith('default')
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.reorderRelays', {
+          order: ['own:default', 'official', 'community'],
+        }),
+      ).toEqual({ result: null })
+      expect(reorderRelays).toHaveBeenCalledWith(['own:default', 'official', 'community'])
+      expect(await daemon.admin.answer(CALLER_ID, 'remote.setRelayMode', { mode: 'auto' })).toEqual(
+        { result: null },
+      )
+      expect(setRelayMode).toHaveBeenCalledWith('auto')
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.setRelayMode', { mode: 'invalid' }),
+      ).toMatchObject({ error: { code: 'invalid_params' } })
+
+      // After an own relay is saved on the host, the web client can toggle ownRelayEnabled.
+      settings.useOwnRelay({ url: 'https://relay.example.com', pin: null })
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'settings.update', {
+          patch: { remote: { ownRelayEnabled: false } },
+        }),
+      ).toMatchObject({ result: { remote: { ownRelayEnabled: false } } })
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'settings.update', {
+          patch: { remote: { ownRelayEnabled: true } },
+        }),
+      ).toMatchObject({ result: { remote: { ownRelayEnabled: true } } })
+
+      // Authorized web client still cannot mutate host-security keys, remove others, reset, or approve discovery.
+      for (const patch of [
+        { remote: { webRemoteAdmin: false } },
+        { remote: { relay: true, webRemoteAdmin: false } },
+        { remote: { enabled: false } },
+        { remote: { terminal: false } },
+        { remote: { direct: { web: true } } },
+        { remote: { direct: { port: 42000 } } },
+        { remote: { ownRelay: { url: 'https://evil.example.com', pin: null } } },
+        { remote: { preventSleep: 'always' } },
+        { cloud: { enabled: false } },
+      ]) {
+        expect(
+          await daemon.admin.answer(CALLER_ID, 'settings.update', { patch }),
+          JSON.stringify(patch),
+        ).toMatchObject({ error: { code: 'invalid_params' } })
+      }
+      expect(settings.get().remote.webRemoteAdmin).toBe(true)
+      expect(await daemon.admin.answer(CALLER_ID, 'remote.removeDevice', { id: OTHER_ID })).toEqual(
+        { error: { code: 'forbidden', message: enMain.hostAdmin.removeOtherDeviceHostOnly } },
+      )
+      expect(await daemon.admin.answer(CALLER_ID, 'remote.reset', undefined)).toEqual({
+        error: { code: 'forbidden', message: enMain.hostAdmin.resetHostOnly },
+      })
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.answerDiscovery', {
+          requestId: 9,
+          add: true,
+          name: 'Rogue',
+        }),
+      ).toEqual({ error: { code: 'forbidden', message: enMain.hostAdmin.discoveryHostOnly } })
+
+      // 4. Non-web clients (mobile, desktop, daemon) remain forbidden from webRemoteAdmin privileges.
+      for (const nonWeb of [OTHER_ID, ANDROID_ID, HARMONY_ID, DESKTOP_ID, DAEMON_ID]) {
+        expect(
+          await daemon.admin.answer(nonWeb, 'settings.update', {
+            patch: { remote: { relay: true } },
+          }),
+          nonWeb,
+        ).toMatchObject({ error: { code: 'invalid_params' } })
+        expect(
+          await daemon.admin.answer(nonWeb, 'remote.useOwnRelay', {
+            url: 'https://relay.example.com',
+            key: 'krk_0123456789abcdef',
+            pin: null,
+          }),
+          nonWeb,
+        ).toEqual({ error: { code: 'forbidden', message: enMain.hostAdmin.ownRelayHostOnly } })
+      }
+      for (const nonPairer of [OTHER_ID, ANDROID_ID, HARMONY_ID, DAEMON_ID]) {
+        expect(await daemon.admin.answer(nonPairer, 'remote.pair', undefined)).toEqual({
+          error: { code: 'forbidden', message: enMain.hostAdmin.pairHostOnly },
+        })
+      }
+
+      // 5. Authorized web client can open, answer, and close its own pairing codes, and live
+      //    revocation closes open web pairing codes without disturbing desktop pairing codes.
+      daemon.events.length = 0
+      const webCode = await daemon.admin.answer(CALLER_ID, 'remote.pair', undefined)
+      expect(webCode).toEqual({ result: 101 })
+      expect(daemon.events).toContainEqual({
+        event: {
+          type: 'remote.pairing',
+          event: {
+            codeId: 101,
+            pairing: { state: 'waiting', link: 'https://kettu.sh/pair#101', expiresAt: 10_000 },
+          },
+        },
+        deviceId: CALLER_ID,
+      })
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.answerPairing', {
+          codeId: 101,
+          add: true,
+          name: 'Phone',
+        }),
+      ).toEqual({ result: null })
+      expect(daemon.remote.answerPairing).toHaveBeenCalledWith(101, true, 'Phone')
+
+      const desktopCode = await daemon.admin.answer(DESKTOP_ID, 'remote.pair', undefined)
+      expect(desktopCode).toEqual({ result: 102 })
+
+      // Web client cannot close or answer the desktop client's pairing code.
+      expect(await daemon.admin.answer(CALLER_ID, 'remote.closePairing', { codeId: 102 })).toEqual({
+        result: null,
+      })
+      expect(daemon.remote.closePairing).not.toHaveBeenCalledWith(102)
+
+      // Turning webRemoteAdmin off immediately closes the web client's open pairing code (101)
+      // while leaving the desktop client's pairing code (102) open.
+      settings.update({ remote: { webRemoteAdmin: false } })
+      expect(daemon.remote.closePairing).toHaveBeenCalledWith(101)
+      expect(daemon.remote.closePairing).not.toHaveBeenCalledWith(102)
+      expect(await daemon.admin.answer(CALLER_ID, 'remote.pair', undefined)).toEqual({
+        error: { code: 'forbidden', message: enMain.hostAdmin.pairHostOnly },
+      })
+      expect(
+        await daemon.admin.answer(CALLER_ID, 'remote.useOwnRelay', {
+          url: 'https://relay.example.com',
+          key: 'krk_0123456789abcdef',
+          pin: null,
+        }),
+      ).toEqual({ error: { code: 'forbidden', message: enMain.hostAdmin.ownRelayHostOnly } })
     })
 
     it('strips untrusted configFile paths in remote sshVault.upsertServer and sshVault.importServers while preserving verified host configFile', async () => {
@@ -1774,6 +2210,77 @@ describe('host-admin-remote', () => {
       expect(settings.get().agents.harn).toBeUndefined()
     })
 
+    it('names only the program the agent host found for a picked one that is gone (#9421)', () => {
+      const path = '/opt/old/codex'
+      const gone = (found: string | null) => [
+        {
+          harnessId: 'codex' as const,
+          reason: { kind: 'cannot-run' as const, why: '', missing: { path, found } },
+        },
+      ]
+      expect(foundProgram(gone('/usr/local/bin/codex'), 'codex')).toBe('/usr/local/bin/codex')
+      expect(foundProgram(gone('/usr/local/bin/codex'), 'pi')).toBeNull()
+      expect(foundProgram(gone(null), 'codex')).toBeNull()
+      expect(foundProgram([{ harnessId: 'codex', reason: null }], 'codex')).toBeNull()
+    })
+
+    it('accepts .cjs/.js/.mjs agent scripts (including 0644 on POSIX and win32) while keeping shell selection strict (#7495)', async () => {
+      const settings = await SettingsStore.load(dir)
+      const { admin } = createAdmin(settings, {}, { platform: process.platform })
+
+      const cjs = join(dir, 'zcode.cjs')
+      const mjs = join(dir, 'zcode.mjs')
+      const js = join(dir, 'cli.js')
+      const txt = join(dir, 'notes.txt')
+      for (const file of [cjs, mjs, js, txt]) {
+        await writeFile(file, 'console.log("ok")\n', { mode: 0o644 })
+        if (process.platform !== 'win32') await chmod(file, 0o644)
+      }
+
+      // Direct runnableProgram helper validates both Windows and POSIX rules.
+      for (const script of [cjs, mjs, js]) {
+        expect(await runnableProgram(script, 'win32', { allowNodeScripts: true })).toBe(script)
+        expect(await runnableProgram(script, 'darwin', { allowNodeScripts: true })).toBe(script)
+        expect(await runnableProgram(script, 'linux', { allowNodeScripts: true })).toBe(script)
+        await expect(runnableProgram(script, 'win32')).rejects.toThrow()
+        if (process.platform !== 'win32') {
+          await expect(runnableProgram(script, process.platform)).rejects.toThrow()
+        }
+      }
+      await expect(runnableProgram(txt, 'win32', { allowNodeScripts: true })).rejects.toThrow()
+      if (process.platform !== 'win32') {
+        await expect(
+          runnableProgram(txt, process.platform, { allowNodeScripts: true }),
+        ).rejects.toThrow()
+      }
+
+      // settings.setAgentBinary accepts .cjs, whereas settings.setShellPath rejects it.
+      const accepted = await admin.answer(CALLER_ID, 'settings.setAgentBinary', {
+        harnessId: 'zcode',
+        path: cjs,
+      })
+      expect('result' in accepted).toBe(true)
+      expect(settings.get().agents.zcode?.binaryPath).toBe(cjs)
+
+      // settings.update clears binaryPath back to default while rejecting arbitrary paths.
+      const rejectedPatch = await admin.answer(CALLER_ID, 'settings.update', {
+        patch: { agents: { zcode: { binaryPath: mjs } } },
+      })
+      expect(rejectedPatch).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(settings.get().agents.zcode?.binaryPath).toBe(cjs)
+
+      const cleared = await admin.answer(CALLER_ID, 'settings.update', {
+        patch: { agents: { zcode: { binaryPath: null } } },
+      })
+      expect('result' in cleared).toBe(true)
+      expect(settings.get().agents.zcode?.binaryPath).toBeUndefined()
+
+      const rejectedShell = await admin.answer(CALLER_ID, 'settings.setShellPath', {
+        path: cjs,
+      })
+      expect(rejectedShell).toMatchObject({ error: { code: 'invalid_params' } })
+    })
+
     it('forwards themes.get passive vs force refresh and rescan on refreshThemes (#7278)', async () => {
       const settings = await SettingsStore.load(dir)
       const refresh = vi.fn(async () => ({ installed: [], chosen: 'kettu', failed: null }))
@@ -1790,6 +2297,34 @@ describe('host-admin-remote', () => {
 
       admin.refreshThemes()
       expect(refresh).toHaveBeenNthCalledWith(3, { rescan: true })
+    })
+
+    it('forwards themes.components, validates theme id, and falls back to an empty list', async () => {
+      const settings = await SettingsStore.load(dir)
+      const component = {
+        slot: 'window.toast',
+        html: '<div />',
+        css: '',
+        js: '',
+      }
+      const readComponents = vi.fn(async () => [component])
+      const { admin } = createAdmin(settings, {}, { themes: { readComponents } })
+
+      expect(await admin.answer(CALLER_ID, 'themes.components', { id: 'custom-theme' })).toEqual({
+        result: [component],
+      })
+      expect(readComponents).toHaveBeenCalledWith('custom-theme')
+
+      for (const bad of [{}, { id: 123 }, { id: '../escape' }, { id: '' }]) {
+        expect(await admin.answer(CALLER_ID, 'themes.components', bad)).toMatchObject({
+          error: { code: 'invalid_params' },
+        })
+      }
+
+      const fallback = createAdmin(settings, {}, { themes: {} })
+      expect(
+        await fallback.admin.answer(CALLER_ID, 'themes.components', { id: 'custom-theme' }),
+      ).toEqual({ result: [] })
     })
 
     it('forwards custom access codes through sharing.publish, sharing.setAccess, and sharing.setCode', async () => {
@@ -1820,6 +2355,100 @@ describe('host-admin-remote', () => {
         code: 'projectalpha2026',
       })
       expect(setCode).toHaveBeenCalledWith('art_1', 'projectalpha2026')
+    })
+
+    it('returns base64 PDF and preserves classified PortRequestError codes and log details for artifacts.printPdf (#8348)', async () => {
+      const settings = await SettingsStore.load(dir)
+
+      const noPrint = createAdmin(settings, {}, { printPdf: null })
+      await expect(
+        noPrint.admin.answer(OTHER_ID, 'artifacts.printPdf', {
+          id: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3',
+          version: 1,
+        }),
+      ).resolves.toEqual({
+        error: { code: 'unavailable', message: enMain.hostAdmin.noPrint },
+      })
+
+      const pdf = Buffer.from('%PDF-1.4\nhello\n', 'utf8')
+      const printPdf = vi.fn(async (id: unknown) => {
+        if (id === 'art_html') return pdf
+        if (id === 'art_canvas') {
+          throw new PortRequestError({
+            code: 'unsupported',
+            message: enMain.artifacts.pdfUnsupported,
+            log: 'Canvas artifacts do not support PDF export',
+          })
+        }
+        if (id === 'art_failed') {
+          throw new PortRequestError({
+            code: 'unavailable',
+            message: enMain.artifacts.hostSilent,
+            log: 'Agent host did not answer artifact content request',
+          })
+        }
+        throw new PortRequestError({
+          code: 'not_found',
+          message: enMain.artifacts.notFound,
+          log: 'Artifact version not found',
+        })
+      })
+      const { admin } = createAdmin(settings, {}, { printPdf })
+
+      await expect(
+        admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_html', version: 1 }),
+      ).resolves.toEqual({ result: pdf.toString('base64') })
+
+      const largest = Buffer.alloc(PRINT_PDF_MAX_BYTES)
+      const tooLarge = Buffer.alloc(PRINT_PDF_MAX_BYTES + 1)
+      const encode = vi.spyOn(tooLarge, 'toString')
+      const sized = createAdmin(
+        settings,
+        {},
+        { printPdf: async (id) => (id === 'art_largest' ? largest : tooLarge) },
+      )
+      const fits = await sized.admin.answer(OTHER_ID, 'artifacts.printPdf', {
+        id: 'art_largest',
+        version: 1,
+      })
+      expect(JSON.stringify(fits).length).toBeLessThan(MAX_MESSAGE)
+      expect(fits).toHaveProperty('result')
+      await expect(
+        sized.admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_huge', version: 1 }),
+      ).resolves.toMatchObject({
+        error: { code: 'unsupported', message: enMain.hostAdmin.pdfTooLarge },
+      })
+      expect(encode).not.toHaveBeenCalled()
+
+      await expect(
+        admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_canvas', version: 1 }),
+      ).resolves.toEqual({
+        error: {
+          code: 'unsupported',
+          message: enMain.artifacts.pdfUnsupported,
+          log: 'Canvas artifacts do not support PDF export',
+        },
+      })
+
+      await expect(
+        admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_failed', version: 1 }),
+      ).resolves.toEqual({
+        error: {
+          code: 'unavailable',
+          message: enMain.artifacts.hostSilent,
+          log: 'Agent host did not answer artifact content request',
+        },
+      })
+
+      await expect(
+        admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_missing', version: 1 }),
+      ).resolves.toEqual({
+        error: {
+          code: 'not_found',
+          message: enMain.artifacts.notFound,
+          log: 'Artifact version not found',
+        },
+      })
     })
   })
 })

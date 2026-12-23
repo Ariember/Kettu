@@ -150,6 +150,7 @@ function createMockHost() {
         botChannelSecrets,
         providerKeys,
         providerKeysPlainText,
+        providerKeyAddresses,
       ) {
         const snapshot = {
           values,
@@ -161,6 +162,7 @@ function createMockHost() {
           botChannelSecrets,
           providerKeys,
           providerKeysPlainText,
+          providerKeyAddresses,
         }
         pushes.push(snapshot)
         events.push({ type: 'push', snapshot })
@@ -1043,16 +1045,96 @@ export async function verifyLiveCredentials({
       )
       assert.equal(nonWinKeyless, true)
 
-      // Existing non-MCP credential action preserves plainTextAllowed: true compatibility.
+      // Existing non-MCP credential action preserves plainTextAllowed: true compatibility,
+      // and forwards provider key addresses when supplied (#9003).
       nonWinCreds.handle(nonWinMock.host, {
         type: 'host:provider-key',
         callId: 601,
         providerId: 'openai',
         value: 'sk-plain-compat-test',
+        addresses: ['https://api.example.com', 'https://alt.example.com'],
       })
       assert.equal((await nonWinMock.waitCall(601)).error, null)
       assert.equal(JSON.parse(await readFile(nonWinKeysFile, 'utf8')).encrypted, false)
+      assert.deepEqual(nonWinMock.pushes.at(-1)?.providerKeyAddresses, {
+        openai: ['https://alt.example.com', 'https://api.example.com'],
+      })
       await nonWinCreds.close()
+    }
+
+    // 10c. setMarketKeys & setAgentEnv support single-key set/clear and safe metadata inspection.
+    {
+      const keyProfile = path.join(root, 'market-key-ops')
+      await mkdir(keyProfile, { recursive: true })
+      const keyCipher = createDummyCipher({ available: true })
+      const keyMock = createMockHost()
+      const mcpWithTwoKeys = {
+        id: 'io.github.example/two-keys',
+        name: 'two-keys',
+        title: 'Two Keys',
+        source: 'registry',
+        version: '1.0.0',
+        spec: {
+          type: 'stdio',
+          command: 'node',
+          args: ['server.js'],
+          env: [
+            { name: 'API_KEY', input: true, secret: true, required: true },
+            { name: 'SECONDARY_TOKEN', input: true, secret: true, required: false },
+          ],
+        },
+        agents: 'all',
+        on: true,
+      }
+      const keyCreds = await LiveCredentials.load({
+        profile: keyProfile,
+        servers: () => [mcpWithTwoKeys],
+        cipher: keyCipher.cipher,
+        plainTextAllowed: false,
+      })
+      keyCreds.bind(keyMock.host)
+
+      const s1 = await keyCreds.setMarketKeys({
+        serverId: mcpWithTwoKeys.id,
+        values: { API_KEY: 'first-secret-value', SECONDARY_TOKEN: 'second-secret-value' },
+      })
+      assert.deepEqual(s1[mcpWithTwoKeys.id], ['API_KEY', 'SECONDARY_TOKEN'])
+      assert.equal(keyMock.pushes.at(-1)?.values[mcpWithTwoKeys.id]?.API_KEY, 'first-secret-value')
+
+      // Clearing a single key keeps the other intact (unblocks live-mcp-install partial clear).
+      const s2 = await keyCreds.setMarketKeys({
+        serverId: mcpWithTwoKeys.id,
+        values: { API_KEY: null },
+      })
+      assert.deepEqual(s2[mcpWithTwoKeys.id], ['SECONDARY_TOKEN'])
+      assert.deepEqual(keyCreds.marketKeyState()[mcpWithTwoKeys.id], ['SECONDARY_TOKEN'])
+
+      // Undeclared key is rejected as invalid_request.
+      await assert.rejects(
+        () =>
+          keyCreds.setMarketKeys({
+            serverId: mcpWithTwoKeys.id,
+            values: { UNDECLARED: 'nope' },
+          }),
+        { name: 'PreviewError', code: 'invalid_request' },
+      )
+
+      // Agent env set/inspect/clear round-trips cleanly.
+      await keyCreds.setAgentEnv('glm', 'ZHIPU_API_KEY', 'agent-env-secret')
+      assert.deepEqual(keyCreds.agentEnvState(), { glm: ['ZHIPU_API_KEY'] })
+      assert.equal(keyMock.pushes.at(-1)?.agentEnv?.glm?.ZHIPU_API_KEY, 'agent-env-secret')
+      await keyCreds.setAgentEnv('glm', 'ZHIPU_API_KEY', null)
+      assert.deepEqual(keyCreds.agentEnvState(), {})
+
+      await keyCreds.close()
+      await assert.rejects(
+        () => keyCreds.setMarketKeys({ serverId: mcpWithTwoKeys.id, values: { API_KEY: 'x' } }),
+        { name: 'PreviewError', code: 'operation_restricted' },
+      )
+      await assert.rejects(() => keyCreds.setAgentEnv('glm', 'ZHIPU_API_KEY', 'x'), {
+        name: 'PreviewError',
+        code: 'operation_restricted',
+      })
     }
 
     // 11. Process log receives fixed safe codes for store/write/OAuth warnings and never leaks secrets,

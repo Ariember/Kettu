@@ -1,10 +1,15 @@
 // Only the live desktop owns a PTY. Rust parses the stream locally, so neither
 // VT control sequences nor a growing scrollback cross the UI pipe.
+import { readdir } from 'node:fs/promises'
 import process from 'node:process'
 import type { Terminal } from './live-terminal-screen'
-import type { HostEvent } from '@shared/agent-host'
+import type { HostEvent, Project } from '@shared/agent-host'
+import type { BusyTerminal } from '@shared/host-control'
+import { isAgentId, type AgentId } from '@shared/agents'
 import { writeLog } from '@shared/log/process-log'
 import type { Platform } from '@shared/platform'
+import { portErrorCode } from '@shared/port-rpc'
+import { isProjectScriptIcon, type ProjectScriptIcon } from '@shared/project-scripts'
 import {
   MAX_SESSION_AGENT_TERMINALS,
   MAX_TOTAL_AGENT_TERMINALS,
@@ -27,6 +32,9 @@ import {
   isCommandLanguage,
   isTranscriptLanguage,
   normalizeReplyCommand,
+  parseCreateFolder,
+  parsePutCommand,
+  parseRunProjectScriptRequest,
   parseRunReplyRequest,
   PendingReplyRegistry,
   selectEvictionVictims,
@@ -52,6 +60,14 @@ import {
   type TabSearch,
   type TerminalTabSummary,
 } from './live-terminal-screen'
+import {
+  IGNORED_SUBFOLDERS,
+  MAX_LIST_FOLDERS,
+  parseFolderKey,
+  resolveTerminalFolders,
+  sameFolderPath,
+  type WireTerminalFolderOption,
+} from './live-terminal-folders'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
 export { extractReplyBlockCommand, isCommandLanguage, isTranscriptLanguage, normalizeReplyCommand }
@@ -66,10 +82,12 @@ interface Scope {
   workspace: string
   baseProject: string
   session: string | null
+  homeSignIn?: boolean
   abort?: () => void
 }
 
 interface Tab extends Scope {
+  cwdRoot: string
   info: TerminalInfo
   manager: TerminalManager
   screen: Terminal
@@ -84,12 +102,23 @@ interface Tab extends Scope {
   commandCompleted: boolean
   activeWaiters: number
   replaying: boolean
+  signInAgentId?: AgentId
+  signInBusySeen?: boolean
+  signInChecked?: boolean
+}
+
+export interface WireProjectScript {
+  id: string
+  name: string
+  command: string
+  icon?: ProjectScriptIcon
 }
 
 const PORT = 'gpui'
 const CTRL_C = '\x03'
 const AGENT_TERMINAL_COLS = 100
 const AGENT_TERMINAL_ROWS = 24
+const HOME_SIGN_IN_WORKSPACE = '__kettu_home_sign_in__'
 
 function shellEnvironment(): NodeJS.ProcessEnv {
   // Keep PATH, HOME and native shell discovery, without giving the PTY any
@@ -113,7 +142,9 @@ function summary({ info, screen }: Tab): TerminalTabSummary {
 export class TerminalService {
   private readonly tabs = new Map<string, Tab>()
   private readonly opening = new Set<Scope>()
+  private readonly listedScopes = new Map<number, Scope>()
   private readonly pendingReplies = new PendingReplyRegistry()
+  private latestProjects: readonly Project[] | null = null
   private agentRunTail: Promise<void> = Promise.resolve()
   private lastDetachedBusy = 0
   private closed = false
@@ -148,10 +179,170 @@ export class TerminalService {
   }
 
   private matchesWorkspace(id: number, expected: string): boolean {
+    if (expected === HOME_SIGN_IN_WORKSPACE) return true
     try {
       return this.ctx.workspace(id, expected) === expected
     } catch {
       return false
+    }
+  }
+
+  private extractProjectScripts(
+    projects: readonly Project[],
+    baseProject: string,
+  ): WireProjectScript[] {
+    const scripts: WireProjectScript[] = []
+    const platform = this.platform()
+    const matched = projects.find(
+      (p) => p && typeof p.path === 'string' && sameFolderPath(p.path, baseProject, platform),
+    )
+    if (matched && Array.isArray(matched.scripts)) {
+      for (const item of matched.scripts) {
+        if (
+          !item ||
+          typeof item.id !== 'string' ||
+          typeof item.name !== 'string' ||
+          typeof item.command !== 'string' ||
+          !item.id.trim() ||
+          !item.name.trim()
+        ) {
+          continue
+        }
+        scripts.push({
+          id: item.id,
+          name: item.name.trim().slice(0, 80),
+          command: redactTerminalText(item.command).slice(0, 240),
+          ...(isProjectScriptIcon(item.icon) ? { icon: item.icon } : {}),
+        })
+      }
+    }
+    return scripts
+  }
+
+  private cachedProjectsFor(baseProject: string, workspace: string): readonly Project[] | null {
+    const platform = this.platform()
+    if (
+      this.latestProjects !== null &&
+      this.latestProjects.some(
+        (p) =>
+          p &&
+          typeof p.path === 'string' &&
+          (sameFolderPath(p.path, baseProject, platform) ||
+            sameFolderPath(p.path, workspace, platform)),
+      )
+    ) {
+      return this.latestProjects
+    }
+    const dir = this.ctx.projectDirectory
+    if (!dir) return null
+    const byBase = dir.get(baseProject)
+    if (byBase) return [byBase]
+    const byWorkspace = workspace !== baseProject ? dir.get(workspace) : undefined
+    return byWorkspace ? [byWorkspace] : []
+  }
+
+  private async fetchProjectsStrict(): Promise<Project[]> {
+    try {
+      const projects = await this.ctx.port.request('projects.list', undefined)
+      if (!Array.isArray(projects)) throw new PreviewError('request_failed')
+      this.latestProjects = projects
+      return projects
+    } catch (error) {
+      const code = portErrorCode(error)
+      if (code === 'unknown_method' || code === 'unsupported') {
+        throw new PreviewError('unsupported_op')
+      }
+      if (code === 'forbidden' || code === 'restricted') {
+        throw new PreviewError('operation_restricted')
+      }
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+  }
+
+  private async listProjectMetadata(
+    baseProject: string,
+    workspace: string,
+  ): Promise<{
+    scripts: WireProjectScript[]
+    folders: string[]
+    folderOptions: WireTerminalFolderOption[]
+  }> {
+    let projects = this.cachedProjectsFor(baseProject, workspace)
+    if (projects === null) {
+      try {
+        projects = await this.fetchProjectsStrict()
+      } catch (error) {
+        if (error instanceof PreviewError && error.code === 'unsupported_op') {
+          projects = []
+        } else {
+          throw error
+        }
+      }
+    }
+    const scripts = this.extractProjectScripts(projects, baseProject)
+    const { options: folderOptions } = resolveTerminalFolders(
+      workspace,
+      baseProject,
+      projects,
+      this.platform(),
+    )
+    const folders: string[] = []
+    try {
+      const entries = await readdir(workspace, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const name = entry.name
+        if (!name || name.startsWith('.') || IGNORED_SUBFOLDERS.has(name)) continue
+        folders.push(name)
+      }
+      folders.sort((a, b) => a.localeCompare(b))
+      if (folders.length > MAX_LIST_FOLDERS) folders.length = MAX_LIST_FOLDERS
+    } catch {
+      // Unreadable directory or virtual test workspace degrades cleanly.
+    }
+    return { scripts, folders, folderOptions }
+  }
+
+  private emitSignInStatus(
+    tab: Tab,
+    phase: 'running' | 'checking' | 'checked',
+    state: 'signed-in' | 'required' | 'unknown',
+  ): void {
+    if (this.closed || !tab.signInAgentId) return
+    if (tab.detached || this.session(tab.id) !== tab.session) return
+    if (!tab.homeSignIn && !this.matchesWorkspace(tab.id, tab.workspace)) return
+    this.ctx.emit(tab.id, {
+      action: 'signInStatus',
+      project: tab.workspace,
+      session: tab.session,
+      terminal: tab.info.id,
+      agentId: tab.signInAgentId,
+      phase,
+      state,
+    })
+  }
+
+  private async checkSignInStatus(tab: Tab): Promise<void> {
+    const agentId = tab.signInAgentId
+    if (!agentId || this.closed) return
+    this.emitSignInStatus(tab, 'checking', 'unknown')
+    let state: 'signed-in' | 'required' | 'unknown' = 'unknown'
+    try {
+      let list
+      try {
+        list = await this.ctx.port.request('agents.check', { agentId })
+      } catch {
+        list = await this.ctx.port.request('agents.list', undefined)
+      }
+      const matched = Array.isArray(list) ? list.find((item) => item?.id === agentId) : undefined
+      if (matched?.signIn === 'signed-in' || matched?.signIn === 'required') {
+        state = matched.signIn
+      }
+    } catch {
+      state = 'unknown'
+    }
+    if (this.tabs.get(tab.info.id) === tab) {
+      this.emitSignInStatus(tab, 'checked', state)
     }
   }
 
@@ -218,6 +409,34 @@ export class TerminalService {
     return busy
   }
 
+  /** Queries live busy terminals across all active tabs for update idle checks (tri-state fail-closed). */
+  async busyTerminals(timeoutMs = 2000): Promise<{ ok: boolean; items: BusyTerminal[] }> {
+    if (this.closed) return { ok: false, items: [] }
+    const liveTabs = [...this.tabs.values()].filter((tab) => tab.info.exitCode === null)
+    if (liveTabs.length === 0) return { ok: true, items: [] }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const work = Promise.all(
+        liveTabs.map(async (tab) => {
+          const detected = await tab.manager.busy().catch(() => null)
+          if (detected && detected.length > 0) return detected
+          return tab.info.busy
+            ? [{ id: tab.info.id, projectPath: tab.workspace, title: tab.info.title }]
+            : []
+        }),
+      ).then((lists) => ({ ok: true as const, items: lists.flat() }))
+      const timeout = new Promise<{ ok: false; items: BusyTerminal[] }>((resolve) => {
+        timer = setTimeout(() => resolve({ ok: false, items: [] }), Math.max(10, timeoutMs))
+        timer.unref?.()
+      })
+      return await Promise.race([work, timeout])
+    } catch {
+      return { ok: false, items: [] }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   private syncDetachedBusy(): void {
     if (this.closed) return
     const busyCount = this.countDetachedBusy()
@@ -231,8 +450,19 @@ export class TerminalService {
     if (!tab) return
     const wasBusy = tab.info.busy
     tab.info = info
+    if (info.busy) {
+      tab.signInBusySeen = true
+    }
     if ((wasBusy && !info.busy) || info.exitCode !== null) {
       tab.commandCompleted = true
+    }
+    if (
+      tab.signInAgentId &&
+      !tab.signInChecked &&
+      (info.exitCode !== null || (wasBusy && !info.busy))
+    ) {
+      tab.signInChecked = true
+      void this.checkSignInStatus(tab)
     }
     if (info.exitCode !== null && this.isDetachedDraft(tab)) {
       this.stop(tab)
@@ -292,6 +522,10 @@ export class TerminalService {
     this.tabs.delete(tab.info.id)
     clearTimeout(tab.timer)
     tab.timer = undefined
+    if (tab.signInAgentId && !tab.signInChecked && !this.closed) {
+      tab.signInChecked = true
+      void this.ctx.port.request('agents.check', { agentId: tab.signInAgentId }).catch(() => {})
+    }
     tab.screen.dispose()
     try {
       tab.manager.kill(tab.info.id)
@@ -343,6 +577,7 @@ export class TerminalService {
   private async buildTabManager(
     scope: Scope,
     dimensions: { cols: number; rows: number },
+    projectRoot = scope.workspace,
   ): Promise<{
     screen: Terminal
     manager: TerminalManager
@@ -353,7 +588,7 @@ export class TerminalService {
     const { TerminalManager } = await import('../../../src/terminal-host/terminals')
     if (this.closed || !this.opening.has(scope)) throw new PreviewError('session_closed')
     const projects = new ProjectRegistry(platform)
-    projects.set([scope.workspace])
+    projects.set(scope.homeSignIn ? [] : [projectRoot])
     const screen = createTerminalScreen(dimensions.cols, dimensions.rows)
     // Each manager has exactly one registered root. An in-flight create for
     // another project cannot change its project registry or inherit its port.
@@ -424,39 +659,67 @@ export class TerminalService {
   private async create(
     scope: Scope,
     dimensions: { cols: number; rows: number },
-    signIn?: unknown,
+    options: {
+      signIn?: unknown
+      folder?: string
+      targetProjectPath?: string
+      command?: { text: string; run: false }
+    } = {},
   ): Promise<Tab> {
-    const { screen, manager, bindTab } = await this.buildTabManager(scope, dimensions)
+    const cwdRoot = options.targetProjectPath ?? scope.workspace
+    const { screen, manager, bindTab } = await this.buildTabManager(scope, dimensions, cwdRoot)
     try {
-      const command =
-        signIn === undefined ? null : await resolveTerminalSignIn(this.ctx.port, signIn)
-      if (command !== null) {
+      const signInCommand =
+        options.signIn === undefined
+          ? null
+          : await resolveTerminalSignIn(this.ctx.port, options.signIn)
+      const signInAgentId =
+        signInCommand !== null &&
+        options.signIn &&
+        typeof options.signIn === 'object' &&
+        isAgentId((options.signIn as { agentId?: unknown }).agentId)
+          ? (options.signIn as { agentId: AgentId }).agentId
+          : undefined
+      if (signInCommand !== null) {
         if (
           this.closed ||
           !this.opening.has(scope) ||
           this.session(scope.id) !== scope.session ||
-          !this.matchesWorkspace(scope.id, scope.workspace) ||
-          redactTerminalText(command) !== command
+          (!scope.homeSignIn && !this.matchesWorkspace(scope.id, scope.workspace)) ||
+          redactTerminalText(signInCommand) !== signInCommand
         )
           throw new PreviewError('operation_restricted')
-        manager.setAuthCommands([command])
+        manager.setAuthCommands([signInCommand])
       }
-      const info = await manager.create(PORT, {
-        projectPath: scope.workspace,
-        ...dimensions,
-        ...(command !== null ? { command: { text: command, run: true } } : {}),
-        ...(scope.session === null ? {} : { sessionId: scope.session }),
-      })
+      const command =
+        signInCommand !== null
+          ? { text: signInCommand, run: true }
+          : options.command !== undefined
+            ? options.command
+            : undefined
+      const info = scope.homeSignIn
+        ? await manager.signIn(PORT, {
+            command: signInCommand!,
+            ...dimensions,
+          })
+        : await manager.create(PORT, {
+            projectPath: cwdRoot,
+            ...(options.folder ? { folder: options.folder } : {}),
+            ...dimensions,
+            ...(command !== undefined ? { command } : {}),
+            ...(scope.session === null ? {} : { sessionId: scope.session }),
+          })
       if (
         this.closed ||
         !this.opening.has(scope) ||
         this.session(scope.id) !== scope.session ||
-        !this.matchesWorkspace(scope.id, scope.workspace)
+        (!scope.homeSignIn && !this.matchesWorkspace(scope.id, scope.workspace))
       )
         throw new PreviewError('session_closed')
       const now = this.now()
       const tab: Tab = {
         ...scope,
+        cwdRoot,
         screen,
         manager,
         info,
@@ -468,11 +731,15 @@ export class TerminalService {
         commandCompleted: false,
         activeWaiters: 0,
         replaying: false,
+        ...(signInAgentId !== undefined ? { signInAgentId } : {}),
       }
       bindTab(tab)
       this.tabs.set(info.id, tab)
       this.wireDsrResponder(tab)
       this.schedule(tab)
+      if (signInAgentId !== undefined) {
+        this.emitSignInStatus(tab, 'running', 'unknown')
+      }
       return tab
     } catch {
       screen.dispose()
@@ -536,6 +803,7 @@ export class TerminalService {
       const now = this.now()
       const tab: Tab = {
         ...scope,
+        cwdRoot: scope.workspace,
         screen,
         manager,
         info,
@@ -994,11 +1262,56 @@ export class TerminalService {
     const fields = (...keys: string[]): void => checkTerminalFields(raw, ...keys)
     try {
       const session = this.session(id)
+      if (action === 'signIn') {
+        fields('cols', 'rows', 'signIn')
+        if (raw.project !== HOME_SIGN_IN_WORKSPACE || raw.signIn === undefined) {
+          invalidTerminalRequest()
+        }
+        const dimensions = parseTerminalSize(raw.cols, raw.rows)
+        const scope: Scope = {
+          id,
+          workspace: HOME_SIGN_IN_WORKSPACE,
+          baseProject: HOME_SIGN_IN_WORKSPACE,
+          session,
+          homeSignIn: true,
+        }
+        this.opening.add(scope)
+        try {
+          const tab = await this.create(scope, dimensions, { signIn: raw.signIn })
+          return {
+            project: HOME_SIGN_IN_WORKSPACE,
+            session,
+            action: 'signIn',
+            tab: summary(tab),
+            agentId: tab.signInAgentId ?? null,
+          }
+        } finally {
+          this.opening.delete(scope)
+        }
+      }
+
       if (action === 'list' || action === 'create') {
-        fields(...(action === 'create' ? ['cols', 'rows', 'signIn'] : []))
+        fields(
+          ...(action === 'create'
+            ? ['cols', 'rows', 'signIn', 'folder', 'folderKey', 'command']
+            : []),
+        )
         const workspace = this.ctx.workspace(id, raw.project)
         const header = { project: workspace, session, action }
         const dimensions = action === 'create' ? parseTerminalSize(raw.cols, raw.rows) : null
+        const createFolder = action === 'create' ? parseCreateFolder(raw.folder) : undefined
+        const folderKey = action === 'create' ? parseFolderKey(raw.folderKey) : undefined
+        const putCommand = action === 'create' ? parsePutCommand(raw.command) : undefined
+        if (folderKey === '') invalidTerminalRequest()
+        if (
+          raw.signIn !== undefined &&
+          (putCommand !== undefined || createFolder !== undefined || folderKey !== undefined)
+        ) {
+          invalidTerminalRequest()
+        }
+        if (folderKey !== undefined && createFolder !== undefined) {
+          invalidTerminalRequest()
+        }
         const scope: Scope = { id, workspace, baseProject: workspace, session }
         this.opening.add(scope)
         try {
@@ -1006,6 +1319,30 @@ export class TerminalService {
             const verified = await this.verifySessionSummary(session, workspace)
             if (!verified) throw new PreviewError('operation_restricted')
             scope.baseProject = verified.baseProject
+          }
+          let targetProjectPath: string | undefined
+          let resolvedFolder = createFolder
+          if (dimensions && folderKey !== undefined) {
+            const cached = this.cachedProjectsFor(scope.baseProject, workspace)
+            let resolved = resolveTerminalFolders(
+              workspace,
+              scope.baseProject,
+              cached ?? [],
+              this.platform(),
+            )
+            if (!resolved.candidates.some((item) => item.key === folderKey)) {
+              const freshProjects = await this.fetchProjectsStrict()
+              resolved = resolveTerminalFolders(
+                workspace,
+                scope.baseProject,
+                freshProjects,
+                this.platform(),
+              )
+            }
+            const chosen = resolved.candidates.find((item) => item.key === folderKey)
+            if (!chosen) throw new PreviewError('create_failed')
+            targetProjectPath = chosen.targetProjectPath
+            resolvedFolder = chosen.relativeFolder
           }
           if (
             this.closed ||
@@ -1015,7 +1352,12 @@ export class TerminalService {
           )
             throw new PreviewError('session_closed')
           if (dimensions) {
-            const tab = await this.create(scope, dimensions, raw.signIn)
+            const tab = await this.create(scope, dimensions, {
+              ...(raw.signIn !== undefined ? { signIn: raw.signIn } : {}),
+              ...(targetProjectPath !== undefined ? { targetProjectPath } : {}),
+              ...(resolvedFolder !== undefined ? { folder: resolvedFolder } : {}),
+              ...(putCommand !== undefined ? { command: putCommand } : {}),
+            })
             return { ...header, tab: summary(tab) }
           }
         } finally {
@@ -1066,7 +1408,7 @@ export class TerminalService {
             continue
           }
           if (tab.session === null && !tab.detached) {
-            await tab.manager.assign(workspace, session)
+            await tab.manager.assign(tab.cwdRoot, session)
             tab.session = session
             tab.baseProject = scope.baseProject
           }
@@ -1088,7 +1430,20 @@ export class TerminalService {
           }
         }
         this.syncDetachedBusy()
-        return { ...header, tabs, preservedDraftCount, reclaimedCount }
+        this.listedScopes.set(id, { id, workspace, baseProject: scope.baseProject, session })
+        const { scripts, folders, folderOptions } = await this.listProjectMetadata(
+          scope.baseProject,
+          workspace,
+        )
+        return {
+          ...header,
+          tabs,
+          preservedDraftCount,
+          reclaimedCount,
+          scripts,
+          folders,
+          folderOptions,
+        }
       }
 
       if (action === 'runReply') {
@@ -1173,6 +1528,96 @@ export class TerminalService {
         }
       }
 
+      if (action === 'runProjectScript') {
+        fields('scriptId')
+        const { scriptId } = parseRunProjectScriptRequest(raw)
+        if (session === null) throw new PreviewError('session_not_started')
+        const workspace = this.ctx.workspace(id, raw.project)
+        if (typeof this.ctx.terminalRow === 'function' && this.resolveBoundRow(session) !== id) {
+          throw new PreviewError('operation_restricted')
+        }
+        const scope: Scope = { id, workspace, baseProject: workspace, session }
+        this.opening.add(scope)
+        try {
+          const verified = await this.verifySessionSummary(session, workspace)
+          if (!verified) throw new PreviewError('operation_restricted')
+          scope.baseProject = verified.baseProject
+          if (
+            this.closed ||
+            !this.opening.has(scope) ||
+            this.session(id) !== session ||
+            !this.matchesWorkspace(id, workspace)
+          ) {
+            throw new PreviewError('session_closed')
+          }
+          const result = await this.ctx.port.request('sessions.runProjectScript', {
+            sessionId: session,
+            scriptId,
+          })
+          if (!result || typeof result.terminalId !== 'string' || result.terminalId.length === 0) {
+            throw new PreviewError('request_failed')
+          }
+          const tab = this.tabs.get(result.terminalId)
+          if (
+            this.closed ||
+            !this.opening.has(scope) ||
+            this.session(id) !== session ||
+            !this.matchesWorkspace(id, workspace)
+          ) {
+            if (tab) this.stop(tab)
+            throw new PreviewError('session_closed')
+          }
+          if (
+            !tab ||
+            tab.detached ||
+            tab.id !== id ||
+            tab.session !== session ||
+            tab.workspace !== workspace
+          ) {
+            throw new PreviewError('session_closed')
+          }
+          this.schedule(tab)
+          return {
+            action: 'runProjectScript',
+            project: workspace,
+            session,
+            tab: summary(tab),
+          }
+        } finally {
+          this.opening.delete(scope)
+        }
+      }
+
+      if (action === 'closeAll') {
+        fields('terminals')
+        const workspace =
+          raw.project === HOME_SIGN_IN_WORKSPACE
+            ? HOME_SIGN_IN_WORKSPACE
+            : this.ctx.workspace(id, raw.project)
+        let filter: Set<string> | null = null
+        if (raw.terminals !== undefined) {
+          if (!Array.isArray(raw.terminals) || raw.terminals.length > 64) {
+            invalidTerminalRequest()
+          }
+          filter = new Set(raw.terminals.map((entry) => parseTerminalId(entry)))
+        }
+        const closed: string[] = []
+        for (const tab of [...this.tabs.values()]) {
+          if (
+            tab.detached ||
+            tab.id !== id ||
+            tab.workspace !== workspace ||
+            tab.session !== session
+          ) {
+            continue
+          }
+          if (filter && !filter.has(tab.info.id)) continue
+          closed.push(tab.info.id)
+          this.stop(tab)
+        }
+        return { project: workspace, session, action, closed }
+      }
+
       if (
         typeof action !== 'string' ||
         ![
@@ -1182,6 +1627,7 @@ export class TerminalService {
           'search',
           'rename',
           'restart',
+          'clear',
           'kill',
           'takeOver',
           'handBack',
@@ -1191,7 +1637,17 @@ export class TerminalService {
         invalidTerminalRequest()
       const terminalId = parseTerminalId(terminal)
       let workspace: string
-      if (action === 'kill') {
+      if (raw.project === HOME_SIGN_IN_WORKSPACE) {
+        if (
+          action === 'restart' ||
+          action === 'takeOver' ||
+          action === 'handBack' ||
+          action === 'revokeAccess'
+        ) {
+          throw new PreviewError('operation_restricted')
+        }
+        workspace = HOME_SIGN_IN_WORKSPACE
+      } else if (action === 'kill') {
         fields('terminal')
         try {
           workspace = this.ctx.workspace(id, raw.project)
@@ -1340,8 +1796,8 @@ export class TerminalService {
               scope.baseProject = tab.baseProject
             }
             const dirCheck = new ProjectRegistry(this.platform())
-            dirCheck.set([workspace])
-            const matched = await dirCheck.match(workspace)
+            dirCheck.set([tab.cwdRoot])
+            const matched = await dirCheck.match(tab.cwdRoot)
             if (!matched) throw new PreviewError('create_failed')
             if (
               this.closed ||
@@ -1401,6 +1857,13 @@ export class TerminalService {
             tab.restarting = false
           }
         }
+        case 'clear': {
+          fields('terminal')
+          tab.screen.reset()
+          if (tab.search) tab.search.dirty = true
+          this.schedule(tab)
+          break
+        }
         case 'kill':
           fields('terminal')
           this.stop(tab)
@@ -1421,18 +1884,33 @@ export class TerminalService {
       event.type !== 'projects.changed'
     )
       return
-    const ended = (scope: Scope): boolean => {
+    const platform = this.platform()
+    if (event.type === 'projects.changed') {
+      this.latestProjects = event.projects
+    }
+    const ended = (scope: Scope, cwdRoot?: string): boolean => {
       if (event.type === 'session.removed') return scope.session === event.sessionId
       if (event.type === 'session.summary') {
         if (scope.session !== event.summary.id) return false
-        const nextWorkspace = activeWorkspaceOf(event.summary, this.platform())
+        const nextWorkspace = activeWorkspaceOf(event.summary, platform)
         if (nextWorkspace !== scope.workspace) return true
         if (event.summary.projectPath) scope.baseProject = event.summary.projectPath
         return false
       }
-      return !event.projects.some(
-        (p) => p.path === scope.baseProject && !p.archivedAt && !p.missing,
+      const alive = event.projects.some(
+        (p) => sameFolderPath(p.path, scope.baseProject, platform) && !p.archivedAt && !p.missing,
       )
+      if (!alive) return true
+      if (cwdRoot && !sameFolderPath(cwdRoot, scope.workspace, platform)) {
+        const resolved = resolveTerminalFolders(
+          scope.workspace,
+          scope.baseProject,
+          event.projects,
+          platform,
+        )
+        return !resolved.allowedRoots.some((root) => sameFolderPath(root, cwdRoot, platform))
+      }
+      return false
     }
     for (const scope of [...this.opening]) {
       if (ended(scope)) {
@@ -1440,8 +1918,33 @@ export class TerminalService {
         scope.abort?.()
       }
     }
+    for (const [rowId, scope] of [...this.listedScopes.entries()]) {
+      if (ended(scope)) {
+        this.listedScopes.delete(rowId)
+      } else if (
+        event.type === 'projects.changed' &&
+        !this.closed &&
+        this.session(rowId) === scope.session &&
+        this.matchesWorkspace(rowId, scope.workspace)
+      ) {
+        const { options: folderOptions } = resolveTerminalFolders(
+          scope.workspace,
+          scope.baseProject,
+          event.projects,
+          platform,
+        )
+        const scripts = this.extractProjectScripts(event.projects, scope.baseProject)
+        this.ctx.emit(rowId, {
+          action: 'folders',
+          project: scope.workspace,
+          session: scope.session,
+          folderOptions,
+          scripts,
+        })
+      }
+    }
     for (const tab of [...this.tabs.values()]) {
-      if (ended(tab)) {
+      if (ended(tab, tab.cwdRoot)) {
         const detached = this.isDetachedDraft(tab)
         this.stop(tab)
         if (!detached) {
@@ -1462,6 +1965,8 @@ export class TerminalService {
     this.lastDetachedBusy = 0
     const pendingScopes = [...this.opening]
     this.opening.clear()
+    this.listedScopes.clear()
+    this.latestProjects = null
     for (const scope of pendingScopes) scope.abort?.()
     this.pendingReplies.clear()
     for (const tab of [...this.tabs.values()]) this.stop(tab)

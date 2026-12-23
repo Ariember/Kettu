@@ -75,15 +75,20 @@ export type TerminalControlKind = 'idle' | 'agent' | 'you' | 'asks'
 export interface TerminalTabSummary {
   terminal: string
   name: string
+  title?: string
   exitCode: number | null
   busy: boolean
   cols: number
   rows: number
+  createdAt?: number
   opener?: TerminalOpener
+  ownerAgentId?: string | null
   agentAllowed?: boolean
   agentAsks?: boolean
   control?: TerminalControlKind
   waitingPassword?: boolean
+  localUrl?: string | null
+  signIn?: boolean
 }
 
 export interface TerminalScreenFrame {
@@ -270,14 +275,18 @@ export function localTerminalSummary(
     TerminalInfo,
     | 'id'
     | 'name'
+    | 'title'
     | 'shell'
     | 'exitCode'
     | 'busy'
+    | 'createdAt'
     | 'owner'
     | 'agentAllowed'
     | 'agentAsks'
     | 'control'
     | 'waiting'
+    | 'localUrl'
+    | 'signIn'
   >,
   screen: Pick<Terminal, 'cols' | 'rows'>,
 ): TerminalTabSummary {
@@ -286,13 +295,24 @@ export function localTerminalSummary(
   const rawControl = info.control?.kind
   const control: TerminalControlKind =
     rawControl === 'agent' || rawControl === 'you' || rawControl === 'asks' ? rawControl : 'idle'
+  const safeLocalUrl =
+    typeof info.localUrl === 'string' &&
+    info.localUrl.length > 0 &&
+    redact(info.localUrl) === info.localUrl
+      ? info.localUrl
+      : null
   return {
     ...terminalSummary(info, screen),
+    title: redact(info.title || info.shell),
+    createdAt: info.createdAt,
     opener,
+    ownerAgentId: info.owner?.agentId ?? null,
     agentAllowed: Boolean(info.agentAllowed),
     agentAsks: Boolean(info.agentAsks),
     control,
     waitingPassword: info.waiting === 'password',
+    localUrl: safeLocalUrl,
+    signIn: info.signIn === true,
   }
 }
 

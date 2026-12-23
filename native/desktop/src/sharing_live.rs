@@ -1,7 +1,7 @@
 //! Live local desktop sharing state and `service = "sharing"` bridge for GPUI `--live` mode.
-//! Off on every launch and never persisted; entering Settings only queries `{ action: "status" }`.
-//! Install and start both require explicit revision-bound confirmation, while stop is always
-//! immediate without confirmation and preempts in-flight install/start requests.
+//! Tracks local desktop sharing status (read-only status queries + push updates), immediate
+//! viewer disconnect (`disconnectAll`), immediate stop (`stop`), and the global active sharing
+//! indicator. Plugin installation and enablement follow upstream's Marketplace single-home flow.
 mod view;
 
 use gpui::{Context, Window};
@@ -74,61 +74,10 @@ impl Snapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PendingConfirm {
-    Install { revision: u64 },
-    Start { revision: u64 },
-}
-
-impl PendingConfirm {
-    pub(crate) fn still_valid_for(self, snapshot: &Snapshot) -> bool {
-        match self {
-            Self::Install { revision } => {
-                snapshot.revision == revision
-                    && snapshot.supported
-                    && (!snapshot.installed
-                        || snapshot.reason.as_deref() == Some("version_mismatch"))
-                    && snapshot.state != SharingPhase::Installing
-            }
-            Self::Start { revision } => {
-                snapshot.revision == revision
-                    && snapshot.supported
-                    && snapshot.listening
-                    && snapshot.installed
-                    && snapshot.reason.as_deref() != Some("version_mismatch")
-                    && !snapshot.enabled
-                    && !matches!(
-                        snapshot.state,
-                        SharingPhase::Installing
-                            | SharingPhase::Starting
-                            | SharingPhase::Ready
-                            | SharingPhase::Sharing
-                    )
-            }
-        }
-    }
-
-    pub(crate) fn payload(self) -> Value {
-        match self {
-            Self::Install { revision } => json!({
-                "action": "install",
-                "confirmed": true,
-                "revision": revision,
-            }),
-            Self::Start { revision } => json!({
-                "action": "start",
-                "confirmed": true,
-                "revision": revision,
-            }),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingKind {
     Load,
-    Install,
-    Start,
     Stop,
+    DisconnectAll,
 }
 
 struct Pending {
@@ -143,7 +92,6 @@ pub(crate) struct State {
     pending: Option<Pending>,
     pub(crate) failed: bool,
     pub(crate) last_error: Option<String>,
-    pub(crate) confirm: Option<PendingConfirm>,
 }
 
 impl State {
@@ -155,6 +103,12 @@ impl State {
         self.pending
             .as_ref()
             .is_some_and(|p| p.kind == PendingKind::Stop)
+    }
+
+    pub(crate) fn is_disconnecting(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.kind == PendingKind::DisconnectAll)
     }
 
     pub(crate) fn needs_load(&self) -> bool {
@@ -201,12 +155,6 @@ impl State {
     }
 
     fn record_error(&mut self, code: String) {
-        if matches!(
-            code.as_str(),
-            "conflict" | "not_found" | "operation_restricted" | "not_listening" | "not_installed"
-        ) {
-            self.confirm = None;
-        }
         self.last_error = Some(code);
         if self.snapshot.is_none() {
             self.failed = true;
@@ -214,11 +162,6 @@ impl State {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
-        if let Some(confirm) = self.confirm
-            && !confirm.still_valid_for(&snapshot)
-        {
-            self.confirm = None;
-        }
         self.snapshot = Some(snapshot);
         self.failed = false;
         self.last_error = None;
@@ -241,9 +184,13 @@ pub(crate) fn progress_percent(progress: Option<f32>) -> Option<u8> {
 
 pub(crate) fn safe_reason_message(t: Theme, code: &str) -> &'static str {
     match code {
-        "unsupported" | "unsupported_platform" | "unsupported_op" => t.tr(
+        "unsupported" | "unsupported_platform" => t.tr(
             "Local desktop sharing is not supported on this computer.",
             "此电脑暂不支持本机桌面共享。",
+        ),
+        "unsupported_op" => t.tr(
+            "This desktop sharing action is unavailable in the current host service.",
+            "当前主机服务暂不支持该桌面共享操作。",
         ),
         "not_installed" => t.tr(
             "The official Remote Desktop component is not installed yet.",
@@ -315,80 +262,34 @@ impl Workbench {
     }
 
     pub(crate) fn refresh_live_sharing(&mut self, cx: &mut Context<Self>) {
-        if self.live_sharing.is_busy() {
+        if self.live_sharing.is_busy() || !self.services_ready() {
             return;
         }
-        self.live_sharing.confirm = None;
         self.request_sharing(json!({ "action": "status" }), PendingKind::Load, cx);
     }
 
-    pub(crate) fn stage_sharing_install(&mut self, cx: &mut Context<Self>) {
-        if self.live_sharing.is_busy() {
+    /// Immediately disconnects all active remote viewers without disabling local desktop sharing.
+    pub(crate) fn disconnect_all_live_sharing_viewers(&mut self, cx: &mut Context<Self>) {
+        if self.live_sharing.is_stopping() || self.live_sharing.is_disconnecting() {
             return;
         }
-        let Some(snapshot) = self.live_sharing.snapshot.as_ref() else {
-            return;
-        };
-        let confirm = PendingConfirm::Install {
-            revision: snapshot.revision,
-        };
-        if confirm.still_valid_for(snapshot) {
-            self.live_sharing.confirm = Some(confirm);
+        if let Some(token) =
+            self.send_service("sharing", 0, json!({ "action": "disconnectAll" }), cx)
+        {
+            self.live_sharing.pending = Some(Pending {
+                id: 0,
+                token,
+                kind: PendingKind::DisconnectAll,
+            });
             self.live_sharing.last_error = None;
-            cx.notify();
+        } else {
+            self.live_sharing.record_error("request_failed".to_owned());
         }
-    }
-
-    pub(crate) fn stage_sharing_start(&mut self, cx: &mut Context<Self>) {
-        if self.live_sharing.is_busy() {
-            return;
-        }
-        let Some(snapshot) = self.live_sharing.snapshot.as_ref() else {
-            return;
-        };
-        let confirm = PendingConfirm::Start {
-            revision: snapshot.revision,
-        };
-        if confirm.still_valid_for(snapshot) {
-            self.live_sharing.confirm = Some(confirm);
-            self.live_sharing.last_error = None;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn cancel_sharing_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.live_sharing.confirm.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_sharing_action(&mut self, cx: &mut Context<Self>) {
-        if self.live_sharing.is_busy() {
-            return;
-        }
-        let Some(confirm) = self.live_sharing.confirm.take() else {
-            return;
-        };
-        let Some(snapshot) = self.live_sharing.snapshot.as_ref() else {
-            self.live_sharing.last_error = Some("conflict".to_owned());
-            cx.notify();
-            return;
-        };
-        if !confirm.still_valid_for(snapshot) {
-            self.live_sharing.last_error = Some("conflict".to_owned());
-            cx.notify();
-            return;
-        }
-        let kind = match confirm {
-            PendingConfirm::Install { .. } => PendingKind::Install,
-            PendingConfirm::Start { .. } => PendingKind::Start,
-        };
-        self.request_sharing(confirm.payload(), kind, cx);
+        cx.notify();
     }
 
     /// Immediately stops sharing or interrupts an in-flight install/start without confirmation.
     pub(crate) fn stop_live_sharing(&mut self, cx: &mut Context<Self>) {
-        self.live_sharing.confirm = None;
         if let Some(token) = self.send_service("sharing", 0, json!({ "action": "stop" }), cx) {
             self.live_sharing.pending = Some(Pending {
                 id: 0,
@@ -463,38 +364,39 @@ mod tests {
     }
 
     #[test]
-    fn install_and_start_confirmations_bind_to_revision_and_prerequisites() {
-        let off_uninstalled: Snapshot =
-            serde_json::from_value(sample_snapshot(2, false, false, false, "off")).unwrap();
-        let install = PendingConfirm::Install { revision: 2 };
-        assert!(install.still_valid_for(&off_uninstalled));
-        assert_eq!(
-            install.payload(),
-            json!({ "action": "install", "confirmed": true, "revision": 2 })
-        );
-        // Start requires listening + installed.
-        assert!(!PendingConfirm::Start { revision: 2 }.still_valid_for(&off_uninstalled));
+    fn state_tracks_load_errors_and_global_indicator_visibility() {
+        let mut state = State::default();
+        assert!(state.needs_load());
+        assert!(!state.is_busy());
 
-        let ready_to_start: Snapshot =
-            serde_json::from_value(sample_snapshot(3, true, true, false, "off")).unwrap();
-        assert!(!install.still_valid_for(&ready_to_start));
-        let start = PendingConfirm::Start { revision: 3 };
-        assert!(start.still_valid_for(&ready_to_start));
-        assert_eq!(
-            start.payload(),
-            json!({ "action": "start", "confirmed": true, "revision": 3 })
-        );
-        // Stale revision invalidates staged start confirmation.
-        let newer: Snapshot =
-            serde_json::from_value(sample_snapshot(4, true, true, false, "off")).unwrap();
-        assert!(!start.still_valid_for(&newer));
+        state.pending = Some(Pending {
+            id: 0,
+            token: 1,
+            kind: PendingKind::Load,
+        });
+        assert!(!state.needs_load());
+        assert!(state.receive(0, 1, Err("operation_restricted".to_owned())));
+        assert!(state.failed);
+        assert_eq!(state.last_error.as_deref(), Some("operation_restricted"));
 
-        // Version mismatch blocks start and permits explicit reinstall.
-        let mut mismatch_val = sample_snapshot(5, true, true, false, "failed");
-        mismatch_val["reason"] = json!("version_mismatch");
-        let mismatch: Snapshot = serde_json::from_value(mismatch_val).unwrap();
-        assert!(PendingConfirm::Install { revision: 5 }.still_valid_for(&mismatch));
-        assert!(!PendingConfirm::Start { revision: 5 }.still_valid_for(&mismatch));
+        // Receiving a valid snapshot clears failed/last_error and updates indicator visibility.
+        assert!(state.receive(0, 0, Ok(sample_snapshot(2, true, true, false, "off"))));
+        assert!(!state.failed);
+        assert!(state.last_error.is_none());
+        assert!(
+            !state
+                .snapshot
+                .as_ref()
+                .is_some_and(Snapshot::show_global_indicator)
+        );
+
+        assert!(state.receive(0, 0, Ok(sample_snapshot(3, true, true, true, "ready"))));
+        assert!(
+            state
+                .snapshot
+                .as_ref()
+                .is_some_and(Snapshot::show_global_indicator)
+        );
     }
 
     #[test]
@@ -503,12 +405,12 @@ mod tests {
             pending: Some(Pending {
                 id: 0,
                 token: 10,
-                kind: PendingKind::Install,
+                kind: PendingKind::Load,
             }),
             ..Default::default()
         };
 
-        // Push progress update arrives while install is in flight.
+        // Push progress update arrives while install is running in Marketplace.
         let mut installing = sample_snapshot(2, true, false, false, "installing");
         installing["progress"] = json!(0.45);
         assert!(state.receive(0, 0, Ok(installing)));
@@ -524,7 +426,7 @@ mod tests {
             token: 11,
             kind: PendingKind::Stop,
         });
-        // Superseded install error (token 10) is ignored.
+        // Superseded request error (token 10) is ignored.
         assert!(!state.receive(0, 10, Err("install_failed".to_owned())));
         assert!(state.is_stopping());
 
@@ -536,5 +438,29 @@ mod tests {
         // Older push is ignored.
         assert!(!state.receive(0, 0, Ok(sample_snapshot(2, true, true, true, "sharing"))));
         assert_eq!(state.snapshot.as_ref().map(|s| s.revision), Some(3));
+    }
+
+    #[test]
+    fn disconnect_all_clears_viewers_while_keeping_sharing_ready() {
+        let mut state = State::default();
+        assert!(state.receive(0, 0, Ok(sample_snapshot(4, true, true, true, "sharing"))));
+        assert_eq!(state.snapshot.as_ref().map(|s| s.viewer_count), Some(1));
+
+        state.pending = Some(Pending {
+            id: 0,
+            token: 21,
+            kind: PendingKind::DisconnectAll,
+        });
+        assert!(state.is_disconnecting());
+
+        // DisconnectAll returns ready snapshot with 0 viewers and sharing still enabled.
+        assert!(state.receive(0, 21, Ok(sample_snapshot(5, true, true, true, "ready"))));
+        assert!(!state.is_disconnecting());
+        assert!(!state.is_busy());
+        let snap = state.snapshot.as_ref().unwrap();
+        assert_eq!(snap.state, SharingPhase::Ready);
+        assert!(snap.enabled);
+        assert_eq!(snap.viewer_count, 0);
+        assert!(snap.controller.is_none());
     }
 }

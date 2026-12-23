@@ -12,6 +12,7 @@ import {
   PROVIDER_MAX_MODELS,
   PROVIDER_MAX_NAME_CHARS,
   PROVIDER_MAX_URL_CHARS,
+  PROVIDER_NEW_MODELS,
   PROVIDER_PROTOCOLS,
   isModelReasoningLevel,
   isProviderAuthKind,
@@ -26,10 +27,12 @@ import {
   type ProviderCreateInput,
   type ProviderEndpoints,
   type ProviderModel,
+  type ProviderNewModels,
   type ProviderProbeMode,
   type ProviderProtocol,
   type ProviderQuotaMode,
   type ProviderQuotaSpec,
+  type ProviderRefreshBalancesInput,
   type ProviderRefreshModelsInput,
   type ProviderSyncApplyInput,
   type ProviderTestInput,
@@ -93,7 +96,7 @@ function validateHttpUrl(value: unknown, key: string): string {
   return trimmed
 }
 
-function validateEndpoints(value: unknown, requireAtLeastOne: boolean): ProviderEndpoints {
+export function validateEndpoints(value: unknown, requireAtLeastOne: boolean): ProviderEndpoints {
   const o = fields(value, 'endpoints')
   const out: ProviderEndpoints = {}
   let count = 0
@@ -252,10 +255,24 @@ function validateModel(value: unknown): ProviderModel {
   if (reasoningLevels !== undefined) out.reasoningLevels = reasoningLevels
   if (protocols !== undefined) out.protocols = protocols
   if (typeof o.recommended === 'boolean') out.recommended = o.recommended
+  if (o.contextFilled === true && contextWindow !== null) out.contextFilled = true
   if (typeof o.isNew === 'boolean') out.isNew = o.isNew
+  if (isTime(o.newSince)) out.newSince = o.newSince
   if (typeof o.missingUpstream === 'boolean') out.missingUpstream = o.missingUpstream
+  if (isTime(o.missingSince)) out.missingSince = o.missingSince
   if (typeof o.userModified === 'boolean') out.userModified = o.userModified
   return out
+}
+
+function isTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function validateNewModels(value: unknown): ProviderNewModels {
+  if (!PROVIDER_NEW_MODELS.includes(value as ProviderNewModels)) {
+    throw invalidParams(`newModels must be one of ${PROVIDER_NEW_MODELS.join(', ')}`)
+  }
+  return value as ProviderNewModels
 }
 
 function validateModels(value: unknown): ProviderModel[] {
@@ -401,6 +418,13 @@ export function validateProviderCreate(params: unknown): ProviderCreateInput {
   if (o.quotaSpec !== undefined) out.quotaSpec = validateQuotaSpec(o.quotaSpec)
   if (o.budget !== undefined) out.budget = validateBudget(o.budget)
   if (o.models !== undefined) out.models = validateModels(o.models)
+  if (o.modelsPicked !== undefined) {
+    if (typeof o.modelsPicked !== 'boolean') {
+      throw invalidParams('modelsPicked must be a boolean')
+    }
+    out.modelsPicked = o.modelsPicked
+  }
+  if (o.newModels !== undefined) out.newModels = validateNewModels(o.newModels)
   return out
 }
 
@@ -438,6 +462,17 @@ export function validateProviderUpdate(params: unknown): {
   if (p.quotaSpec !== undefined) patch.quotaSpec = validateQuotaSpec(p.quotaSpec)
   if (p.budget !== undefined) patch.budget = validateBudget(p.budget)
   if (p.models !== undefined) patch.models = validateModels(p.models)
+  if (p.disabled !== undefined) {
+    if (typeof p.disabled !== 'boolean') throw invalidParams('patch.disabled must be a boolean')
+    patch.disabled = p.disabled
+  }
+  if (p.newModels !== undefined) {
+    patch.newModels = p.newModels === null ? null : validateNewModels(p.newModels)
+  }
+  if (p.turnedOn !== undefined) {
+    if (p.turnedOn !== false) throw invalidParams('patch.turnedOn can only be false')
+    patch.turnedOn = false
+  }
   return { providerId, patch }
 }
 
@@ -501,24 +536,30 @@ export function validateProviderSyncApply(params: unknown): ProviderSyncApplyInp
   return out
 }
 
+function refreshedProviderIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > PROVIDER_MAX_COUNT) {
+    throw invalidParams(
+      `providerIds must be an array of at most ${PROVIDER_MAX_COUNT} provider ids`,
+    )
+  }
+  return [...new Set(value.map((id) => validateProviderId(id)))]
+}
+
+export function validateProviderRefreshBalances(
+  params: unknown,
+): ProviderRefreshBalancesInput | undefined {
+  if (params === undefined || params === null) return undefined
+  const { providerIds } = fields(params)
+  return providerIds === undefined ? {} : { providerIds: refreshedProviderIds(providerIds) }
+}
+
 export function validateProviderRefreshModels(
   params: unknown,
 ): ProviderRefreshModelsInput | undefined {
   if (params === undefined || params === null) return undefined
   const o = fields(params)
   const out: ProviderRefreshModelsInput = {}
-  if (o.providerIds !== undefined) {
-    if (!Array.isArray(o.providerIds) || o.providerIds.length > PROVIDER_MAX_COUNT) {
-      throw invalidParams(
-        `providerIds must be an array of at most ${PROVIDER_MAX_COUNT} provider ids`,
-      )
-    }
-    const ids: string[] = []
-    for (const item of o.providerIds) {
-      ids.push(validateProviderId(item))
-    }
-    out.providerIds = [...new Set(ids)]
-  }
+  if (o.providerIds !== undefined) out.providerIds = refreshedProviderIds(o.providerIds)
   if (o.force !== undefined) {
     if (typeof o.force !== 'boolean') throw invalidParams('force must be a boolean')
     out.force = o.force

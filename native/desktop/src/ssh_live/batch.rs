@@ -209,7 +209,7 @@ impl Workbench {
             return;
         };
         let payload = json!({"action":"importCsv", "importToken":preview.import_token, "credentialId":draft.credential_id,
-            "confirmed":true,"expectedRevision":preview.revision});
+            "expectedRevision":preview.revision});
         self.dispatch_ssh_mutation(payload, cx);
     }
 }

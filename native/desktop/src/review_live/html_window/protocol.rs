@@ -13,8 +13,6 @@ pub(super) const CANCEL_JSON: &str = r#"{"kind":"cancel"}"#;
 pub(super) const ERR_REQUEST_FAILED: &str = "request_failed";
 pub(super) const ERR_OPERATION_RESTRICTED: &str = "operation_restricted";
 pub(super) const ERR_AGENT_UNAVAILABLE: &str = "agent_unavailable";
-#[cfg_attr(windows, allow(dead_code))]
-pub(super) const ERR_UNSUPPORTED_OP: &str = "unsupported_op";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WebResourceKind {

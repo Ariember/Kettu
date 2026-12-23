@@ -2397,26 +2397,54 @@ describe('bundled session router packaging and module format', () => {
 })
 
 describe('deferred --help probing and transient timeout recovery (#7855)', () => {
+  /** For a retry that starts a process of its own. */
+  const PROCESS_WAIT = { timeout: 4_000 }
+
   async function startScriptedHelpRouter(options: {
     sessionFlag?: string
     sessionArgs?: readonly string[]
     helpTimeoutMs: number
     helpRetryDelayMs: number
     helpScript: string
-    initDelayMs?: number
+    /** Answers `initialize` only once the second `--help` ran and the router saw it end. */
+    initAfterRetry?: boolean
     emitSpoofNotification?: boolean
   }) {
     const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-help-')))
     dirs.push(dir)
     const counterFile = path.join(dir, 'help-count.txt')
+    const initFile = path.join(dir, 'init-answered')
+    const pidFile = path.join(dir, 'help-pid.txt')
     const adapter = path.join(dir, 'adapter.mjs')
     await writeFile(
       adapter,
       `
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const counterFile = ${JSON.stringify(counterFile)}
+const initFile = ${JSON.stringify(initFile)}
+const pidFile = ${JSON.stringify(pidFile)}
+const once = (ready, then) => {
+  const timer = setInterval(() => {
+    if (!ready()) return
+    clearInterval(timer)
+    then()
+  }, 5)
+}
+// A process that ended still has its pid until its parent took note of the end.
+const retryEnded = () => {
+  try {
+    if (Number(readFileSync(counterFile, 'utf8')) < 2) return false
+    process.kill(Number(readFileSync(pidFile, 'utf8')), 0)
+    return false
+  } catch (error) {
+    return error.code === 'ESRCH'
+  }
+}
+// Fails as a killed process does, once 'initialize' was answered.
+const failAfterInit = () =>
+  once(() => existsSync(initFile), () => process.kill(process.pid, 'SIGKILL'))
 if (process.argv.includes('--help')) {
   ;(() => {
     let attempt = 0
@@ -2424,6 +2452,7 @@ if (process.argv.includes('--help')) {
       attempt = Number(readFileSync(counterFile, 'utf8')) || 0
     } catch {}
     attempt += 1
+    writeFileSync(pidFile, String(process.pid))
     writeFileSync(counterFile, String(attempt))
     ${options.helpScript}
   })()
@@ -2452,6 +2481,7 @@ if (process.argv.includes('--help')) {
             id: message.id,
             result: { protocolVersion: 1, agentCapabilities: {}, _meta: seen },
           }) + '\\n',
+          () => writeFileSync(initFile, ''),
         )
         return
       }
@@ -2461,8 +2491,10 @@ if (process.argv.includes('--help')) {
           : { _meta: seen }
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n')
     }
-    if (message.method === 'initialize' && ${options.initDelayMs ?? 0} > 0) {
-      setTimeout(reply, ${options.initDelayMs ?? 0})
+    if (message.method === 'initialize' && ${options.initAfterRetry === true}) {
+      // On POSIX, ESRCH means the parent already reaped the child; on Windows there are no
+      // zombies, so give the router's event loop a brief tick to drain the closed pipe.
+      once(retryEnded, () => (process.platform === 'win32' ? setTimeout(reply, 100) : reply()))
     } else {
       reply()
     }
@@ -2527,16 +2559,19 @@ if (process.argv.includes('--help')) {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      // Both tries get this long, so it is far more than a process needs to start.
+      helpTimeoutMs: 2_000,
       helpRetryDelayMs: 60,
-      initDelayMs: 320,
+      initAfterRetry: true,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          setTimeout(() => process.exit(0), 30_000)
           return
         }
-        process.stdout.write('Usage: agy acp\\n  --dangerously-skip-permissions\\n  --app-data-dir\\n')
-        process.exit(0)
+        process.stdout.end(
+          'Usage: agy acp\\n  --dangerously-skip-permissions\\n  --app-data-dir\\n',
+          () => process.exit(0),
+        )
       `,
     })
 
@@ -2550,19 +2585,21 @@ if (process.argv.includes('--help')) {
     expect(notifications).toEqual([])
   })
 
-  it('marks pending on initialize timeout, recovers via background retry, and notifies capabilities', async () => {
+  it('marks pending when --help fails after initialize, recovers via background retry, and notifies capabilities', async () => {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 50,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
-        process.stdout.write('Usage: agy acp\\n  --dangerously-skip-permissions\\n  --app-data-dir\\n')
-        process.exit(0)
+        process.stdout.end(
+          'Usage: agy acp\\n  --dangerously-skip-permissions\\n  --app-data-dir\\n',
+          () => process.exit(0),
+        )
       `,
     })
 
@@ -2584,7 +2621,7 @@ if (process.argv.includes('--help')) {
           },
         },
       ])
-    })
+    }, PROCESS_WAIT)
 
     const resumed = await request('session/resume', {
       sessionId: 's-1',
@@ -2598,15 +2635,17 @@ if (process.argv.includes('--help')) {
   it('recovers on demand during session/resume before the background retry timer fires', async () => {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 5_000,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
-        process.stdout.write('Usage: agy acp\\n  --dangerously-skip-permissions\\n')
-        process.exit(0)
+        process.stdout.end(
+          'Usage: agy acp\\n  --dangerously-skip-permissions\\n',
+          () => process.exit(0),
+        )
       `,
     })
 
@@ -2636,15 +2675,14 @@ if (process.argv.includes('--help')) {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 50,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
-        process.stdout.write('Usage: old-agy acp\\n')
-        process.exit(0)
+        process.stdout.end('Usage: old-agy acp\\n', () => process.exit(0))
       `,
     })
 
@@ -2662,7 +2700,7 @@ if (process.argv.includes('--help')) {
           },
         },
       ])
-    })
+    }, PROCESS_WAIT)
 
     const refused = await request('session/resume', {
       sessionId: 's-old',
@@ -2672,20 +2710,22 @@ if (process.argv.includes('--help')) {
     expect(refused.error?.data).toEqual({ reason: 'no_session_flag' })
   })
 
-  it('does not cache truncated partial --help output on timeout and recovers all declared flags on retry', async () => {
+  it('does not cache truncated partial --help output of a killed probe and recovers all declared flags on retry', async () => {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 50,
       helpScript: `
         if (attempt === 1) {
           process.stdout.write('Usage: agy acp\\n  --app-data-dir\\n')
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
-        process.stdout.write('Usage: agy acp\\n  --app-data-dir\\n  --dangerously-skip-permissions\\n')
-        process.exit(0)
+        process.stdout.end(
+          'Usage: agy acp\\n  --app-data-dir\\n  --dangerously-skip-permissions\\n',
+          () => process.exit(0),
+        )
       `,
     })
 
@@ -2705,7 +2745,7 @@ if (process.argv.includes('--help')) {
           },
         },
       ])
-    })
+    }, PROCESS_WAIT)
   })
 
   it('drops child-originated _kettu/router_capabilities notifications', async () => {
@@ -2715,8 +2755,7 @@ if (process.argv.includes('--help')) {
       helpRetryDelayMs: 50,
       emitSpoofNotification: true,
       helpScript: `
-        process.stdout.write('Usage: old-agy acp\\n')
-        process.exit(0)
+        process.stdout.end('Usage: old-agy acp\\n', () => process.exit(0))
       `,
     })
 

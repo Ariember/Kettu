@@ -11,7 +11,8 @@ import type { AgentId } from '@shared/agents'
 import type { ModeRank } from '@shared/permission-modes'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { FromSession, UserContent } from '@shared/thread'
-import { BotManager, type BotManagerDeps, type BotSessionBridge } from './manager'
+import { BotManager } from './manager'
+import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
 
 function makeHostSettings(): HostSettings {
   return {
@@ -186,7 +187,7 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
   let fake: ReturnType<typeof createFakeBridge>
   const managers: BotManager[] = []
 
-  function makeManager(): BotManager {
+  function makeManager(bridge: Partial<BotSessionBridge> = {}): BotManager {
     const manager = new BotManager({
       userDataPath: tmpDir,
       hostName: () => 'Test Mac',
@@ -194,7 +195,7 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
       projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 0 }],
       agents: () => [fakeAgent('claude-code', 'Claude Code')],
       settings: () => makeHostSettings(),
-      sessions: fake.bridge,
+      sessions: Object.assign(fake.bridge, bridge),
       emit: () => {},
       log: () => {},
       now: () => clock,
@@ -202,6 +203,20 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
     })
     managers.push(manager)
     return manager
+  }
+
+  /**
+   * Loads a manager after a restart and waits for the recovery `load()` leaves running: it settles
+   * hand-offs too, so a turn ending meanwhile could return before its report was delivered.
+   */
+  async function loadAndRecover(manager: BotManager) {
+    const recovery = vi.spyOn(
+      manager as unknown as { runStartupRecovery(): Promise<void> },
+      'runStartupRecovery',
+    )
+    await manager.load()
+    expect(recovery).toHaveBeenCalledTimes(1)
+    await recovery.mock.results[0]!.value
   }
 
   async function startTurn(manager: BotManager, sessionId: string) {
@@ -871,8 +886,7 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
     // Reload host while W_A is ready and W_B is still running.
     clock += 5_000
     const second = makeManager()
-    await second.load()
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await loadAndRecover(second)
 
     expect((await second.workOf(botA.id)).find((r) => r.id === h1.requestId)?.status).toBe(
       'running',
@@ -921,8 +935,7 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
       interrupted: { at: clock, reason: 'restart', waitingForUser: true, waitingBackground: false },
     })
     const third = makeManager()
-    await third.load()
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await loadAndRecover(third)
 
     expect((await third.workOf(botB.id)).find((r) => r.id === hIntChild.requestId)?.status).toBe(
       'waiting_user',
@@ -1079,7 +1092,51 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
     })
   })
 
-  it('preserves permission ceilings, loop guard, external-origin refusal, and single-hop parity', async () => {
+  it.each([true, false])(
+    'keeps on work whether a channel asked for it once the hand-off has ended (%s)',
+    async (channel) => {
+      const manager = makeManager()
+      await manager.load()
+      const botA = await createBot(manager, 'Bot A', 'bot-a', 'full')
+      const botB = await createBot(manager, 'Bot B', 'bot-b', 'full')
+      const came = (id: string): boolean => {
+        if (id === 'user-session') return channel
+        const start = manager.sessionStart(id)
+        return start.channel || start.from.some(came)
+      }
+      fake.bridge.cameThroughChannel = came
+      fake.starterRanks.set('user-session', 4)
+      const h1 = await manager.handoff({
+        byUser: true,
+        botId: botA.id,
+        sessionId: 'user-session',
+        text: 'Look into it',
+        title: 'Look',
+      })
+      const mainA = h1.botSessionId!
+      fake.starterRanks.set(mainA, 4)
+      const h2 = await manager.handoff({
+        botId: botB.id,
+        sessionId: mainA,
+        text: 'Read the log',
+        title: 'Read',
+      })
+      expect(came(h2.botSessionId!)).toBe(channel)
+
+      await manager.onLocalSessionUpdate({ sessionId: mainA, status: 'ready', permissionCount: 0 })
+      await finishTurn(manager, h2.botSessionId!, 'Found it.')
+      await manager.onLocalSessionUpdate({ sessionId: mainA, status: 'ready', permissionCount: 0 })
+      expect(fake.handoffEntries.find((e) => e.entryId === h1.entryId)?.status).toBe('completed')
+      expect(came(mainA)).toBe(false)
+      expect(came(h2.botSessionId!)).toBe(channel)
+
+      const again = makeManager()
+      await again.load()
+      expect(again.sessionStart(h2.botSessionId!).channel).toBe(channel)
+    },
+  )
+
+  it('preserves permission ceilings, loop guard, and single-hop parity', async () => {
     const manager = makeManager()
     await manager.load()
     const botA = await createBot(manager, 'Bot A', 'bot-a', 'commands')
@@ -1117,20 +1174,7 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
       manager.handoff({ botId: botB.id, sessionId: hC.botSessionId!, text: 'Loop to B' }),
     ).rejects.toThrow("already on this job's chain")
 
-    // 3. External-origin work remains refused from handoff_to_bot.
-    const externalWork = await manager.dispatch({
-      botId: botA.id,
-      targetHostId: null,
-      projectPath: '/Users/dev/app',
-      title: 'Answer external issue comment',
-      prompt: 'Reply to comment',
-      source: { kind: 'channel', channelKey: 'plugin:gh:issues', chatId: 'KettuAI/Kettu' },
-    })
-    await expect(
-      manager.handoff({ botId: botB.id, sessionId: externalWork.sessionId!, text: 'Delegate it' }),
-    ).rejects.toThrow('This work came from outside')
-
-    // 4. Non-nested single-hop handoff completes immediately on its first turn.
+    // 3. Non-nested single-hop handoff completes immediately on its first turn.
     const single = await manager.handoff({
       botId: botA.id,
       sessionId: 'user-single',
@@ -1143,6 +1187,117 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
       botId: botA.id,
       status: 'completed',
       result: 'Direct single-hop answer.',
+    })
+  })
+
+  it('takes a job from a plugin at once, held to how far the user lets the plugin go', async () => {
+    let ceiling: ModeRank = 3
+    const pluginCeiling = vi.fn(async () => ceiling)
+    const manager = makeManager({ pluginCeiling })
+    await manager.load()
+    const full = await createBot(manager, 'Bot A', 'bot-a', 'full')
+    const reads = await createBot(manager, 'Bot B', 'bot-b', 'read')
+    for (const [bot, rank, level] of [
+      [full, 1, 'read'],
+      [full, 3, 'commands'],
+      [full, 4, 'full'],
+      [reads, 4, 'read'],
+    ] as const) {
+      ceiling = rank
+      const job = { botId: bot.id, sessionId: 'plugin:p0123456789ab', text: 'Look at it' }
+      expect(await manager.handoffAsk(job)).toBeNull()
+      const { requestId } = await manager.handoff(job)
+      const work = (await manager.workOf(bot.id)).find((item) => item.id === requestId)
+      expect(work?.level).toBe(level)
+      expect(pluginCeiling).toHaveBeenLastCalledWith('p0123456789ab', bot.agentId)
+    }
+  })
+
+  describe('work from outside', () => {
+    async function outsideWork(manager: BotManager, botId: string): Promise<string> {
+      const work = await manager.dispatch({
+        botId,
+        targetHostId: null,
+        projectPath: '/Users/dev/app',
+        title: 'Answer a comment',
+        prompt: 'Reply to the comment',
+        source: { kind: 'channel', channelKey: 'plugin:gh:issues', chatId: 'acme/app' },
+      })
+      return work.sessionId!
+    }
+    const levelOf = async (manager: BotManager, botId: string, requestId?: string) =>
+      (await manager.workOf(botId)).find((item) => item.id === requestId)?.level
+
+    it('is handed on at once when it may do more than read, never above its own level', async () => {
+      const manager = makeManager()
+      await manager.load()
+      const botA = await createBot(manager, 'Bot A', 'bot-a', 'full')
+      const botB = await createBot(manager, 'Bot B', 'bot-b', 'full')
+      const botC = await createBot(manager, 'Bot C', 'bot-c', 'full')
+      const secret = await createBot(manager, 'Secret', 'secret', 'full')
+      const closed = await createBot(manager, 'Closed', 'closed', 'full')
+      await manager.update(secret.id, { collab: { private: true, exceptions: [botA.id] } })
+      await manager.update(closed.id, { collab: { acceptHandoffs: false } })
+      await manager.update(botA.id, {
+        channels: { 'plugin:gh:issues': { enabled: true, maxLevel: 'commands' } },
+      })
+      const work = await outsideWork(manager, botA.id)
+      fake.bridge.turnLevel = (id) => (id === work ? 'write' : null)
+
+      const job = { botId: botB.id, sessionId: work, text: 'Look at it' }
+      expect(await manager.handoffAsk(job)).toBeNull()
+      const first = await manager.handoff(job)
+      expect(await levelOf(manager, botB.id, first.requestId)).toBe('write')
+
+      const sessionB = first.botSessionId!
+      expect(manager.handoffTrailOf(sessionB)).toEqual({
+        origin: 'outside',
+        chain: [botA.id, botB.id],
+        botId: botB.id,
+      })
+      fake.bridge.turnLevel = () => 'full'
+      for (const [target, why] of [
+        [botA, "already on this job's chain"],
+        [secret, 'not found'],
+        [closed, 'does not take work from other Bots'],
+      ] as const) {
+        const next = { botId: target.id, sessionId: sessionB, text: 'Go on' }
+        await expect(manager.handoff(next)).rejects.toThrow(why)
+        await expect(manager.handoffAsk(next)).rejects.toThrow(why)
+      }
+      const second = await manager.handoff({ botId: botC.id, sessionId: sessionB, text: 'Go on' })
+      expect(await levelOf(manager, botC.id, second.requestId)).toBe('write')
+    })
+
+    it('waits for the owner when it may only read, also after a restart', async () => {
+      const manager = makeManager()
+      await manager.load()
+      const botA = await createBot(manager, 'Bot A', 'bot-a', 'full')
+      const botB = await createBot(manager, 'Bot B', 'bot-b', 'full')
+      const botC = await createBot(manager, 'Bot C', 'bot-c', 'full')
+      const work = await outsideWork(manager, botA.id)
+      const job = { botId: botB.id, sessionId: work, text: 'Look at it', contextSummary: 'Notes' }
+
+      await expect(manager.handoff(job)).rejects.toMatchObject({ code: 'forbidden' })
+      expect(await manager.workOf(botB.id)).toEqual([])
+      expect(await manager.handoffAsk(job)).toMatchObject({
+        botId: botA.id,
+        handoff: { botId: botB.id, handle: 'bot-b', text: 'Look at it\n\nNotes' },
+      })
+      // The owner's own turn there asks nobody.
+      fake.bridge.turnLevel = () => 'own'
+      expect(await manager.handoffAsk(job)).toBeNull()
+      fake.bridge.turnLevel = () => null
+
+      const allowed = await manager.handoff({ ...job, allowedByOwner: true })
+      expect(await levelOf(manager, botB.id, allowed.requestId)).toBe('read')
+
+      const again = makeManager()
+      await again.load()
+      const next = { botId: botC.id, sessionId: allowed.botSessionId!, text: 'Go on' }
+      expect(again.handoffTrailOf(next.sessionId).origin).toBe('outside')
+      await expect(again.handoff(next)).rejects.toMatchObject({ code: 'forbidden' })
+      expect(await again.handoffAsk(next)).toMatchObject({ handoff: { botId: botC.id } })
     })
   })
 

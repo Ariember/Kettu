@@ -4,7 +4,18 @@
 // model offered, the values the user last chose, and the models the user pinned or last used.
 
 import path from 'node:path'
-import { MAX_PINNED_MODELS, MAX_RECENT_MODELS, type AgentOptions } from '@shared/agent-host'
+import {
+  MAX_PINNED_MODELS,
+  mergePinnedModels,
+  MAX_RECENT_MODELS,
+  reorderPinnedModels,
+  type AgentOptions,
+} from '@shared/agent-host'
+import {
+  isKettuManagedModelChoice,
+  isKettuManagedModelValue,
+  moveProviderRefs,
+} from '@shared/agent-providers'
 import { harnessOf, isStartMode } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import { modeOptionIdFor } from '@shared/permission-modes'
@@ -24,6 +35,7 @@ import {
   type SlashCommand,
 } from '@shared/thread'
 import { hasEmptyAgyModelTable, isSuspiciousAgyModelShrink } from './acp/agy-model'
+import { nameDevinModels } from './acp/devin-models'
 import { fallbackClaudeEffortOption, resolveClaudeModelChoiceValue } from './claude/config'
 import { peerSpeedOptionId, resolveCrossSpeedOption } from './codex/config'
 import { HostError, notFound } from './errors'
@@ -81,6 +93,7 @@ export function stripKettuToolSkills(commands: readonly SlashCommand[]): SlashCo
       description: command.description,
       ...(command.inputHint !== undefined ? { inputHint: command.inputHint } : {}),
       ...(command.kind !== undefined ? { kind: command.kind } : {}),
+      ...(command.stackable ? { stackable: true } : {}),
       ...(command.source !== undefined ? { source: { ...command.source } } : {}),
     })
   }
@@ -466,6 +479,300 @@ export function preValidateStartValues(
   return null
 }
 
+function isSyntheticModelInConfig(model: ConfigOption | undefined, modelValue: string): boolean {
+  if (isKettuManagedModelValue(modelValue)) return true
+  const matches = model?.choices?.filter((item) => item.value === modelValue) ?? []
+  return matches.length > 0 && matches.every(isKettuManagedModelChoice)
+}
+
+/**
+ * Strips Kettu-managed synthetic provider models (`kettu_*`, `custom:kettu:*`, `group: "kettu"`,
+ * etc.) from incoming session config and per-model option maps before writing to native cache.
+ * When an incoming model option consists exclusively of synthetic provider models, returns
+ * `onlySyntheticModels: true` so the caller refuses to overwrite or seed native options.
+ */
+function stripSyntheticModelsFromConfig(
+  config: readonly ConfigOption[],
+  modelLevels?: Readonly<Record<string, ConfigOption | null>>,
+  modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+):
+  | { onlySyntheticModels: true }
+  | {
+      onlySyntheticModels: false
+      config: ConfigOption[]
+      modelLevels?: Readonly<Record<string, ConfigOption | null>>
+      modelSpeeds?: Readonly<Record<string, ConfigOption | null>>
+    } {
+  const removedModelValues = new Set<string>()
+  const nextConfig: ConfigOption[] = []
+  let configChanged = false
+
+  for (const option of config) {
+    if (option.category === 'model' && option.type === 'select') {
+      const choices = option.choices ?? []
+      const kept: NonNullable<ConfigOption['choices']> = []
+      for (const choice of choices) {
+        if (isKettuManagedModelChoice(choice)) {
+          removedModelValues.add(choice.value)
+          configChanged = true
+        } else {
+          kept.push(choice)
+        }
+      }
+      // A native model can share its value with a synthetic one, and its cached data stays.
+      for (const choice of kept) removedModelValues.delete(choice.value)
+      const valueIsSynthetic =
+        typeof option.value === 'string' &&
+        (isKettuManagedModelValue(option.value) || removedModelValues.has(option.value))
+      if ((choices.length > 0 && kept.length === 0) || (choices.length === 0 && valueIsSynthetic)) {
+        return { onlySyntheticModels: true }
+      }
+      if (valueIsSynthetic) {
+        configChanged = true
+        nextConfig.push({
+          ...option,
+          value: kept[0]!.value,
+          ...(option.choices !== undefined ? { choices: kept } : {}),
+        })
+      } else if (kept.length !== choices.length) {
+        nextConfig.push({ ...option, choices: kept })
+      } else {
+        nextConfig.push(option)
+      }
+      continue
+    }
+    nextConfig.push(option)
+  }
+
+  const isRemoved = (key: string): boolean =>
+    isKettuManagedModelValue(key) || removedModelValues.has(key)
+
+  let nextModelLevels = modelLevels
+  if (modelLevels && Object.keys(modelLevels).some(isRemoved)) {
+    const cleaned: Record<string, ConfigOption | null> = {}
+    for (const [key, value] of Object.entries(modelLevels)) {
+      if (!isRemoved(key)) cleaned[key] = value
+    }
+    nextModelLevels = cleaned
+  }
+
+  let nextModelSpeeds = modelSpeeds
+  if (modelSpeeds && Object.keys(modelSpeeds).some(isRemoved)) {
+    const cleaned: Record<string, ConfigOption | null> = {}
+    for (const [key, value] of Object.entries(modelSpeeds)) {
+      if (!isRemoved(key)) cleaned[key] = value
+    }
+    nextModelSpeeds = cleaned
+  }
+
+  return {
+    onlySyntheticModels: false,
+    config: configChanged ? nextConfig : [...config],
+    modelLevels: nextModelLevels,
+    modelSpeeds: nextModelSpeeds,
+  }
+}
+
+/**
+ * Strips Kettu-managed synthetic provider models (`kettu_*`, `custom:kettu:*`, `group: "kettu"`,
+ * etc.) from a cached native `AgentOptions` entry so temporary provider-run sessions never
+ * pollute or remain stuck in `agent-options.json`.
+ */
+export function sanitizeAgentOptionsEntry(entry: AgentOptions): {
+  entry: AgentOptions | null
+  changed: boolean
+} {
+  let changed = false
+  const removedModelValues = new Set<string>()
+  const modelOptionIds = new Set<string>()
+  let hadModelOption = false
+  let droppedModelOption = false
+
+  const nextConfig: ConfigOption[] = []
+  for (const option of entry.config) {
+    if (option.category === 'model' && option.type === 'select') {
+      hadModelOption = true
+      modelOptionIds.add(option.id)
+      const choices = option.choices ?? []
+      const kept: NonNullable<ConfigOption['choices']> = []
+      for (const choice of choices) {
+        if (isKettuManagedModelChoice(choice)) {
+          removedModelValues.add(choice.value)
+          changed = true
+        } else {
+          kept.push(choice)
+        }
+      }
+      // A native model can share its value with a synthetic one, and its cached data stays.
+      for (const choice of kept) removedModelValues.delete(choice.value)
+      const valueIsSynthetic =
+        typeof option.value === 'string' &&
+        (isKettuManagedModelValue(option.value) || removedModelValues.has(option.value))
+      if ((choices.length > 0 && kept.length === 0) || (choices.length === 0 && valueIsSynthetic)) {
+        if (typeof option.value === 'string') removedModelValues.add(option.value)
+        droppedModelOption = true
+        changed = true
+        continue
+      }
+      if (valueIsSynthetic) {
+        changed = true
+        nextConfig.push({
+          ...option,
+          value: kept[0]!.value,
+          ...(option.choices !== undefined ? { choices: kept } : {}),
+        })
+      } else if (kept.length !== choices.length) {
+        nextConfig.push({ ...option, choices: kept })
+      } else {
+        nextConfig.push(option)
+      }
+      continue
+    }
+    nextConfig.push(option)
+  }
+
+  // If the entire cached model list was synthetic, top-level thought_level / model_config options
+  // from that temporary provider run do not represent native defaults either.
+  const finalConfig = droppedModelOption
+    ? nextConfig.filter((option) => {
+        if (option.category === 'thought_level' || option.category === 'model_config') {
+          changed = true
+          return false
+        }
+        return true
+      })
+    : nextConfig
+
+  const isRemovedModel = (value: string): boolean =>
+    isKettuManagedModelValue(value) || removedModelValues.has(value)
+
+  const nextLevels: Record<string, ConfigOption> = {}
+  for (const [model, option] of Object.entries(entry.levels)) {
+    if (isRemovedModel(model)) {
+      changed = true
+      continue
+    }
+    nextLevels[model] = option
+  }
+
+  const nextNoLevels = entry.noLevels?.filter((model) => {
+    if (isRemovedModel(model)) {
+      changed = true
+      return false
+    }
+    return true
+  })
+
+  let nextSpeeds: Record<string, ConfigOption> | undefined
+  if (entry.speeds) {
+    const keptSpeeds: Record<string, ConfigOption> = {}
+    for (const [model, option] of Object.entries(entry.speeds)) {
+      if (isRemovedModel(model)) {
+        changed = true
+        continue
+      }
+      keptSpeeds[model] = option
+    }
+    if (Object.keys(keptSpeeds).length > 0) nextSpeeds = keptSpeeds
+  }
+
+  const nextNoSpeeds = entry.noSpeeds?.filter((model) => {
+    if (isRemovedModel(model)) {
+      changed = true
+      return false
+    }
+    return true
+  })
+
+  const nextRemembered: Record<string, string | boolean> = {}
+  for (const [id, value] of Object.entries(entry.remembered)) {
+    if (
+      typeof value === 'string' &&
+      (modelOptionIds.has(id) || id === 'model') &&
+      isRemovedModel(value)
+    ) {
+      changed = true
+      continue
+    }
+    nextRemembered[id] = value
+  }
+
+  let nextDefaults: Record<string, Record<string, string | boolean>> | undefined
+  if (entry.defaults) {
+    const cleanedDefaults: Record<string, Record<string, string | boolean>> = {}
+    for (const [folder, values] of Object.entries(entry.defaults)) {
+      const cleanedValues: Record<string, string | boolean> = {}
+      for (const [id, value] of Object.entries(values)) {
+        if (
+          typeof value === 'string' &&
+          (modelOptionIds.has(id) || id === 'model') &&
+          isRemovedModel(value)
+        ) {
+          changed = true
+          continue
+        }
+        cleanedValues[id] = value
+      }
+      if (Object.keys(cleanedValues).length > 0) cleanedDefaults[folder] = cleanedValues
+      else changed = true
+    }
+    if (Object.keys(cleanedDefaults).length > 0) nextDefaults = cleanedDefaults
+  }
+
+  const nextPinned = entry.pinned?.filter((model) => {
+    if (isRemovedModel(model)) {
+      changed = true
+      return false
+    }
+    return true
+  })
+
+  const nextRecent = entry.recent?.filter((model) => {
+    if (isRemovedModel(model)) {
+      changed = true
+      return false
+    }
+    return true
+  })
+
+  if (!changed) return { entry, changed: false }
+
+  const provisional = entry.provisional === true || (hadModelOption && droppedModelOption)
+  const next: AgentOptions = {
+    agentId: entry.agentId,
+    config: finalConfig,
+    levels: nextLevels,
+    ...(nextNoLevels && nextNoLevels.length > 0 ? { noLevels: nextNoLevels } : {}),
+    ...(nextSpeeds ? { speeds: nextSpeeds } : {}),
+    ...(nextNoSpeeds && nextNoSpeeds.length > 0 ? { noSpeeds: nextNoSpeeds } : {}),
+    remembered: nextRemembered,
+    ...(nextDefaults ? { defaults: nextDefaults } : {}),
+    observedAt: entry.observedAt,
+    ...(provisional ? { provisional: true } : {}),
+    ...(nextPinned && nextPinned.length > 0 ? { pinned: nextPinned } : {}),
+    ...(nextRecent && nextRecent.length > 0 ? { recent: nextRecent } : {}),
+    ...(entry.startMode !== undefined ? { startMode: entry.startMode } : {}),
+  }
+  return { entry: holdsNothing(next) ? null : next, changed: true }
+}
+
+/** Whether an entry has neither options of the agent nor anything the user chose, as its pins. */
+function holdsNothing(entry: AgentOptions): boolean {
+  return (
+    entry.config.length === 0 &&
+    [
+      entry.levels,
+      entry.noLevels,
+      entry.speeds,
+      entry.noSpeeds,
+      entry.remembered,
+      entry.defaults,
+      entry.pinned,
+      entry.recent,
+    ].every((kept) => Object.keys(kept ?? {}).length === 0)
+  )
+}
+
 /** 根据最新会话配置（及可选按模型预上报的思考等级映射）同步更新每个模型的思考等级缓存与无思考等级列表。 */
 function updateModelLevels(
   levels: Record<string, ConfigOption>,
@@ -478,6 +785,7 @@ function updateModelLevels(
 
   if (modelLevels) {
     for (const [modelValue, option] of Object.entries(modelLevels)) {
+      if (isKettuManagedModelValue(modelValue)) continue
       if (option) {
         delete nextLevels[modelValue]
         nextLevels[modelValue] = option
@@ -490,7 +798,7 @@ function updateModelLevels(
   }
 
   const model = config.find((o) => o.category === 'model' && o.type === 'select')
-  if (model && typeof model.value === 'string') {
+  if (model && typeof model.value === 'string' && !isSyntheticModelInConfig(model, model.value)) {
     const level = config.find((o) => o.category === 'thought_level' && o.type === 'select')
     if (level) {
       // 最近观测到的模型放至末尾，便于按最久未见顺序淘汰；同时从无思考等级列表中移除。
@@ -554,6 +862,7 @@ function updateModelSpeeds(
 
   if (modelSpeeds) {
     for (const [modelValue, option] of Object.entries(modelSpeeds)) {
+      if (isKettuManagedModelValue(modelValue)) continue
       if (option) {
         const existing = preserveExistingValues ? nextSpeeds[modelValue] : undefined
         delete nextSpeeds[modelValue]
@@ -569,7 +878,7 @@ function updateModelSpeeds(
   }
 
   const model = config.find((o) => o.category === 'model' && o.type === 'select')
-  if (model && typeof model.value === 'string') {
+  if (model && typeof model.value === 'string' && !isSyntheticModelInConfig(model, model.value)) {
     const speed = findSpeedOption(config)
     if (speed) {
       const existing = preserveExistingValues ? nextSpeeds[model.value] : undefined
@@ -631,8 +940,11 @@ export class AgentOptionsStore {
 
   async load(): Promise<void> {
     const file = await this.deps.file.load()
+    let sanitized = false
     for (const [agentId, entry] of Object.entries(file.agents) as [AgentId, AgentOptions][]) {
-      this.byAgent.set(agentId, entry)
+      const cleaned = sanitizeAgentOptionsEntry(entry)
+      if (cleaned.changed) sanitized = true
+      if (cleaned.entry) this.byAgent.set(agentId, cleaned.entry)
     }
     for (const [agentId, fingerprint] of Object.entries(file.configFingerprints ?? {}) as [
       AgentId,
@@ -650,6 +962,41 @@ export class AgentOptionsStore {
         this.commands.set(agentId, entry)
       }
     }
+    if (sanitized) this.saveFile()
+  }
+
+  /**
+   * Purges any synthetic Kettu provider models (`kettu_*`, `custom:kettu:*`, `group: "kettu"`)
+   * from `agentId`'s cached options and broadcasts the cleaned state when changed.
+   */
+  purgeSyntheticModels(agentId: AgentId): boolean {
+    const current = this.byAgent.get(agentId)
+    if (!current) return false
+    const cleaned = sanitizeAgentOptionsEntry(current)
+    if (!cleaned.changed) return false
+    if (cleaned.entry === null) {
+      this.byAgent.delete(agentId)
+      this.saveFile()
+      this.deps.changed({
+        agentId,
+        config: [],
+        levels: {},
+        remembered: {},
+        observedAt: this.now(),
+        provisional: true,
+      })
+      return true
+    }
+    this.put(cleaned.entry)
+    return true
+  }
+
+  /** Points remembered model choices at a provider's new id. */
+  moveProvider(fromId: string, toId: string): void {
+    for (const entry of [...this.byAgent.values()]) {
+      const next = moveProviderRefs(entry, fromId, toId)
+      if (next !== entry) this.put(next)
+    }
   }
 
   flush(): Promise<void> {
@@ -662,6 +1009,12 @@ export class AgentOptionsStore {
 
   get(agentId: AgentId): AgentOptions | null {
     return this.byAgent.get(agentId) ?? null
+  }
+
+  /** The agent's entry when it has options the agent gave, not only what the user chose. */
+  withConfig(agentId: AgentId): AgentOptions | null {
+    const entry = this.get(agentId)
+    return entry && entry.config.length > 0 ? entry : null
   }
 
   /** Last persisted external config fingerprint for `agentId`, or null when none was recorded. */
@@ -710,6 +1063,11 @@ export class AgentOptionsStore {
     options?: { allowAgyShrink?: boolean; externalConfigChanged?: boolean },
   ): ReplacedValue[] {
     if (config.length === 0) return []
+    const stripped = stripSyntheticModelsFromConfig(config, modelLevels, modelSpeeds)
+    if (stripped.onlySyntheticModels) return []
+    config = stripped.config
+    modelLevels = stripped.modelLevels
+    modelSpeeds = stripped.modelSpeeds
     const current = this.byAgent.get(agentId)
     // Transient network or upstream model-table errors can cause Antigravity `session/new` to
     // return a degraded mode-only config or a single-model fallback (e.g. Hydrogen-only); never
@@ -819,8 +1177,13 @@ export class AgentOptionsStore {
     modelLevels?: Readonly<Record<string, ConfigOption | null>>,
     modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
   ): void {
+    const stripped = stripSyntheticModelsFromConfig(config, modelLevels, modelSpeeds)
+    if (stripped.onlySyntheticModels) return
+    config = stripped.config
+    modelLevels = stripped.modelLevels
+    modelSpeeds = stripped.modelSpeeds
     const current = this.byAgent.get(agentId)
-    if (current) {
+    if (current && current.config.length > 0) {
       // Do not let an old pre-upgrade session update or a transient degraded Antigravity response
       // clobber an existing cached model catalog with an empty or single-model fallback list.
       if (
@@ -864,9 +1227,11 @@ export class AgentOptionsStore {
     if (kept.length === 0) return
     const provisional: AgentOptions = {
       agentId,
-      config: kept,
       levels: {},
       remembered: {},
+      // What the user chose before any options were kept.
+      ...current,
+      config: kept,
       observedAt: this.now(),
       provisional: true,
     }
@@ -893,6 +1258,11 @@ export class AgentOptionsStore {
   ): void {
     const current = this.byAgent.get(agentId)
     if (!current) return
+    const syntheticModelChoice =
+      option.category === 'model' &&
+      typeof value === 'string' &&
+      isSyntheticModelInConfig(option, value)
+    if (syntheticModelChoice) return
     const remembered = REMEMBERED_CATEGORIES.has(option.category)
       ? { ...current.remembered, [option.id]: value }
       : current.remembered
@@ -922,8 +1292,11 @@ export class AgentOptionsStore {
       hadSpeed,
       true,
     )
+    const modelOption = config.find((o) => o.category === 'model' && o.type === 'select')
     const model = option.category === 'model' ? modelInUse(config) : null
-    this.put(model ? withRecent(next, model) : next)
+    this.put(
+      model && !isSyntheticModelInConfig(modelOption, model) ? withRecent(next, model) : next,
+    )
   }
 
   /**
@@ -1012,14 +1385,15 @@ export class AgentOptionsStore {
 
   /**
    * Sets the agent's pins to `models`, in their order, or clears them with none. Throws when the
-   * agent has no options kept, or when they are more than `MAX_PINNED_MODELS`.
+   * agent has no options kept, or when they are more than `MAX_PINNED_MODELS`. Pins an older client
+   * does not show stay, as `mergePinnedModels` says.
    */
   setPinned(agentId: AgentId, models: readonly string[]): void {
-    if (models.length > MAX_PINNED_MODELS) {
+    const current = this.byAgent.get(agentId)
+    const unique = mergePinnedModels(current?.pinned ?? [], models)
+    if (models.length > MAX_PINNED_MODELS || unique.length > MAX_PINNED_MODELS) {
       throw new HostError('conflict', t('agent.pinsFull', { count: MAX_PINNED_MODELS }))
     }
-    const unique = [...new Set(models)]
-    const current = this.byAgent.get(agentId)
     if (!current) {
       if (unique.length === 0) return
       this.put({
@@ -1029,20 +1403,40 @@ export class AgentOptionsStore {
         levels: {},
         pinned: unique,
         observedAt: this.now(),
+        // The agent's own options are still to be read.
+        provisional: true,
       })
       return
     }
     this.put(withList(current, 'pinned', unique))
   }
 
+  /** Puts the agent's pins in the order `models` names them, adding and dropping none. */
+  reorderPinned(agentId: AgentId, models: readonly string[]): void {
+    const current = this.byAgent.get(agentId)
+    if (!current?.pinned) return
+    this.put(withList(current, 'pinned', reorderPinnedModels(current.pinned, models)))
+  }
+
   /** A session of the agent with these options is used, so its model leads the recent ones. */
   used(agentId: AgentId, config: readonly ConfigOption[]): void {
     const current = this.byAgent.get(agentId)
+    const modelOption = config.find((o) => o.category === 'model' && o.type === 'select')
     const model = modelInUse(config)
-    if (current && model) this.put(withRecent(current, model))
+    if (current && model && !isSyntheticModelInConfig(modelOption, model)) {
+      this.put(withRecent(current, model))
+    }
   }
 
-  private put(next: AgentOptions): void {
+  private put(entry: AgentOptions): void {
+    // The levels kept here also name the models a new session has not shown the effort of yet.
+    const next =
+      harnessOf(entry.agentId) === 'devin'
+        ? {
+            ...entry,
+            config: nameDevinModels(entry.config, new Map(Object.entries(entry.levels))),
+          }
+        : entry
     const before = this.byAgent.get(next.agentId)
     this.byAgent.set(next.agentId, next)
     if (before && contentOf(before) === contentOf(next)) {
@@ -1297,6 +1691,7 @@ function optionOf(value: unknown): ConfigOption | null {
           ...(typeof c.description === 'string' ? { description: c.description } : {}),
           ...(typeof c.group === 'string' ? { group: c.group } : {}),
           ...(c.older === true ? { older: true as const } : {}),
+          ...(c.featured === true ? { featured: true as const } : {}),
           ...(typeof c.shownAs === 'string' ? { shownAs: c.shownAs } : {}),
           ...(typeof c.modelId === 'string' ? { modelId: c.modelId } : {}),
         },
@@ -1344,6 +1739,7 @@ function slashCommandOf(value: unknown): SlashCommand | null {
     description: value.description,
     ...(typeof value.inputHint === 'string' ? { inputHint: value.inputHint } : {}),
     ...(kind !== undefined ? { kind } : {}),
+    ...(value.stackable === true ? { stackable: true } : {}),
     ...(source !== undefined ? { source } : {}),
   }
 }
@@ -1361,7 +1757,6 @@ export function parseAgentOptionsFile(data: Record<string, unknown>): AgentOptio
     const entry = data.agents[agentId]
     if (!isRecord(entry) || !Array.isArray(entry.config)) continue
     const config = entry.config.map(optionOf).filter((o): o is ConfigOption => o !== null)
-    if (config.length === 0) continue
     const levels: Record<string, ConfigOption> = {}
     if (isRecord(entry.levels)) {
       for (const [model, option] of Object.entries(entry.levels)) {
@@ -1399,7 +1794,7 @@ export function parseAgentOptionsFile(data: Record<string, unknown>): AgentOptio
     // 剔除已出现在 levels / speeds 中的模型，保持持久化数据一致。
     const noLevels = modelList(entry.noLevels, MAX_LEVELS).filter((m) => !(m in levels))
     const noSpeeds = modelList(entry.noSpeeds, MAX_LEVELS).filter((m) => !(m in speeds))
-    agents[agentId] = {
+    const rawEntry: AgentOptions = {
       agentId,
       config,
       levels,
@@ -1409,10 +1804,12 @@ export function parseAgentOptionsFile(data: Record<string, unknown>): AgentOptio
       remembered,
       ...(Object.keys(defaults).length > 0 ? { defaults } : {}),
       observedAt,
-      ...(entry.provisional === true ? { provisional: true } : {}),
+      ...(entry.provisional === true || config.length === 0 ? { provisional: true } : {}),
       ...(pinned.length > 0 ? { pinned } : {}),
       ...(recent.length > 0 ? { recent } : {}),
     }
+    const sanitized = sanitizeAgentOptionsEntry(rawEntry).entry
+    if (sanitized && !holdsNothing(sanitized)) agents[agentId] = sanitized
   }
   const configFingerprints: Partial<Record<AgentId, string>> = {}
   if (isRecord(data.configFingerprints)) {

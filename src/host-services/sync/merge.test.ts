@@ -9,11 +9,9 @@ import {
   createActiveRecord,
   createTombstoneRecord,
   mergeCollectionItem,
-  mergeScalarFields,
   pruneExpiredTombstones,
   SyncBackupIndexError,
   SyncBackupStore,
-  type ScalarFieldMap,
 } from './merge'
 
 const tempDirs: string[] = []
@@ -48,34 +46,6 @@ afterEach(async () => {
 })
 
 describe('sync merge engine & local backup rollback', () => {
-  it('merges scalar settings per-field with deterministic Lamport LWW', () => {
-    const local: ScalarFieldMap = {
-      'appearance.theme': { value: 'dark', lamport: 5, updatedAt: 1000, deviceId: 'dev_a' },
-      'appearance.zoom': { value: 1.0, lamport: 2, updatedAt: 1000, deviceId: 'dev_a' },
-      'general.sendKey': { value: 'enter', lamport: 3, updatedAt: 2000, deviceId: 'dev_a' },
-    }
-    const remote: ScalarFieldMap = {
-      'appearance.theme': { value: 'light', lamport: 4, updatedAt: 9999, deviceId: 'dev_b' },
-      'appearance.zoom': { value: 1.2, lamport: 3, updatedAt: 1000, deviceId: 'dev_b' },
-      'general.sendKey': { value: 'mod-enter', lamport: 3, updatedAt: 2000, deviceId: 'dev_b' },
-      'general.language': { value: 'zh-CN', lamport: 1, updatedAt: 500, deviceId: 'dev_b' },
-    }
-
-    const ab = mergeScalarFields(local, remote)
-    const ba = mergeScalarFields(remote, local)
-
-    // Lamport 更高者胜出
-    expect(ab.merged['appearance.theme']?.value).toBe('dark')
-    expect(ab.merged['appearance.zoom']?.value).toBe(1.2)
-    // 同 Lamport、同时间戳按 deviceId 确定性打破平局
-    expect(ab.merged['general.sendKey']?.value).toBe('mod-enter')
-    // 远端独有字段合入
-    expect(ab.merged['general.language']?.value).toBe('zh-CN')
-    expect(ab.nextLamport).toBe(5)
-    // 满足交换律，双端结果严格一致
-    expect(ab.merged).toEqual(ba.merged)
-  })
-
   it('prevents tombstone resurrection from stale offline devices and prunes expired tombstones after 90 days', () => {
     const baseVal = { id: 'cmd-1', content: '# Deploy\nrun deploy' }
     const baseChecksum = computeSyncChecksum(baseVal)
@@ -115,6 +85,25 @@ describe('sync merge engine & local backup rollback', () => {
     const pruned = pruneExpiredTombstones({ 'command:deploy': res.record }, after91Days)
     expect(pruned.prunedIds).toEqual(['command:deploy'])
     expect(Object.keys(pruned.kept)).toEqual([])
+  })
+
+  it('reports no conflict over fields that 0.1.94 and earlier leave out (#9080)', () => {
+    const record = (deviceId: string, value: Record<string, unknown>) =>
+      createActiveRecord({
+        domain: 'optional',
+        itemId: 'model-provider:openai',
+        value: { kind: 'model_provider', id: 'openai', ...value },
+        lamport: 1,
+        updatedAt: 1,
+        deviceId,
+        baseChecksum: null,
+      })
+    const local = record('dev_a', { name: 'OpenAI', endpointsModified: true, routeId: 'cn' })
+    const same = record('dev_b', { name: 'OpenAI' })
+    const merged = mergeCollectionItem(local, same)
+    expect(merged).toMatchObject({ winner: 'remote', conflict: null })
+    expect(merged.record.baseChecksum).toBe(same.checksum)
+    expect(mergeCollectionItem(local, record('dev_b', { name: 'Other' })).winner).toBe('conflict')
   })
 
   it('preserves both local and remote copies on concurrent edits without silent data loss', () => {

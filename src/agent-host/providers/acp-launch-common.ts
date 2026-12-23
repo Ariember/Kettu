@@ -2,7 +2,12 @@
 // base URL is made to fit what a harness appends, and the user's own folder they may be given.
 
 import { randomBytes } from 'node:crypto'
+import path from 'node:path'
 import type { AcpProviderLaunchInput, ProviderUserContext } from './acp-launch'
+
+export function userPaths(user: Pick<ProviderUserContext, 'platform'>): path.PlatformPath {
+  return user.platform === 'win32' ? path.win32 : path.posix
+}
 
 /** Sent as the key when a provider needs none, for a harness that wants one set. */
 export const KEYLESS = 'local-no-key'

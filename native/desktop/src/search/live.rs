@@ -147,6 +147,8 @@ pub(super) enum Notice {
     Indexing,
     Limited,
     ArchivedLimited,
+    Unsupported,
+    Restricted,
     Failed,
     BadReply,
 }
@@ -162,7 +164,7 @@ impl Notice {
         (!long_enough(&query_words(query))).then_some(Self::Short)
     }
 
-    pub(super) fn label(self, t: Theme) -> &'static str {
+    pub(super) fn label_for(self, t: Theme, remote: bool) -> &'static str {
         match self {
             Self::Short => t.tr(
                 "Type at least 2 characters to search conversations.",
@@ -173,16 +175,46 @@ impl Notice {
                 "搜索内容过长，请缩短至 200 个 UTF-16 单元以内。",
             ),
             Self::Invalid => t.tr("Check the search text.", "请检查搜索内容。"),
-            Self::Connecting => t.tr("Connecting to local services…", "正在连接本机服务…"),
-            Self::Offline => t.tr(
-                "Reconnect to search local conversations.",
-                "请重新连接本机服务后再搜索对话。",
-            ),
-            Self::Searching => t.tr("Searching local conversations…", "正在搜索本机对话…"),
-            Self::Indexing => t.tr(
-                "Indexing local history. Some results may be missing.",
-                "正在为本机历史建立索引，结果可能不完整。",
-            ),
+            Self::Connecting => {
+                if remote {
+                    t.tr("Connecting to remote computer…", "正在连接远程电脑…")
+                } else {
+                    t.tr("Connecting to local services…", "正在连接本机服务…")
+                }
+            }
+            Self::Offline => {
+                if remote {
+                    t.tr(
+                        "Reconnect to search conversations on this computer.",
+                        "请重新连接远程电脑后再搜索对话。",
+                    )
+                } else {
+                    t.tr(
+                        "Reconnect to search local conversations.",
+                        "请重新连接本机服务后再搜索对话。",
+                    )
+                }
+            }
+            Self::Searching => {
+                if remote {
+                    t.tr("Searching conversations…", "正在搜索对话…")
+                } else {
+                    t.tr("Searching local conversations…", "正在搜索本机对话…")
+                }
+            }
+            Self::Indexing => {
+                if remote {
+                    t.tr(
+                        "Indexing conversation history. Some results may be missing.",
+                        "正在为对话历史建立索引，结果可能不完整。",
+                    )
+                } else {
+                    t.tr(
+                        "Indexing local history. Some results may be missing.",
+                        "正在为本机历史建立索引，结果可能不完整。",
+                    )
+                }
+            }
             Self::Limited => t.tr(
                 "Showing the first 50 matching conversations.",
                 "仅显示前 50 个匹配的对话。",
@@ -191,11 +223,31 @@ impl Notice {
                 "Showing the first 50 matching archived sessions.",
                 "仅显示前 50 个匹配的归档会话。",
             ),
-            Self::Failed => t.tr(
-                "Could not search local conversations.",
-                "搜索本机对话失败。",
+            Self::Unsupported => t.tr(
+                "This host does not support conversation search.",
+                "此主机暂不支持对话搜索。",
             ),
-            Self::BadReply => t.tr("Invalid search response.", "本机搜索响应无效。"),
+            Self::Restricted => t.tr(
+                "Conversation search is unavailable on this host.",
+                "当前主机无法搜索对话。",
+            ),
+            Self::Failed => {
+                if remote {
+                    t.tr("Could not search conversations.", "搜索对话失败。")
+                } else {
+                    t.tr(
+                        "Could not search local conversations.",
+                        "搜索本机对话失败。",
+                    )
+                }
+            }
+            Self::BadReply => {
+                if remote {
+                    t.tr("Invalid search response.", "搜索响应无效。")
+                } else {
+                    t.tr("Invalid search response.", "本机搜索响应无效。")
+                }
+            }
         }
     }
 
@@ -310,6 +362,8 @@ impl History {
             Err(code) => Stage::Failed(match code.as_str() {
                 "text_too_long" => Notice::Long,
                 "invalid_request" => Notice::Invalid,
+                "unsupported_op" => Notice::Unsupported,
+                "operation_restricted" | "auth_required" => Notice::Restricted,
                 _ => Notice::Failed,
             }),
         };
@@ -918,5 +972,33 @@ mod tests {
             assert!(reveal.next_page(10 + i));
         }
         assert!(!reveal.next_page(10 + MAX_PAGES));
+    }
+
+    #[test]
+    fn unsupported_and_restricted_history_errors_map_without_retry() {
+        let mut history = History {
+            query: "saved".into(),
+            include_archived: false,
+            stage: Stage::Pending { id: 0, token: 4 },
+        };
+        assert!(history.receive(0, 4, true, Err("unsupported_op".into()), &[]));
+        assert_eq!(history.notice(), Some(Notice::Unsupported));
+        assert!(!Notice::Unsupported.retryable());
+
+        history.stage = Stage::Pending { id: 0, token: 5 };
+        assert!(history.receive(0, 5, true, Err("operation_restricted".into()), &[]));
+        assert_eq!(history.notice(), Some(Notice::Restricted));
+        assert!(!Notice::Restricted.retryable());
+
+        let zh = Theme {
+            dark: false,
+            zh: true,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        assert!(!Notice::Searching.label_for(zh, true).contains("本机"));
+        assert!(Notice::Searching.label_for(zh, false).contains("本机"));
     }
 }

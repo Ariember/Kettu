@@ -463,8 +463,8 @@ describe('reading the search index from another connection', () => {
   })
 
   it('removes obsolete index format files without touching the current index file', () => {
-    expect(INDEX_FORMAT).toBe(4)
-    expect(INDEX_FILE).toBe('search-4.db')
+    expect(INDEX_FORMAT).toBe(5)
+    expect(INDEX_FILE).toBe('search-5.db')
 
     const file = tempFile()
     const dir = path.dirname(file)
@@ -476,6 +476,9 @@ describe('reading the search index from another connection', () => {
     const legacyV3 = path.join(dir, 'search-3.db')
     const legacyV3Wal = `${legacyV3}-wal`
     const legacyV3Shm = `${legacyV3}-shm`
+    const legacyV4 = path.join(dir, 'search-4.db')
+    const legacyV4Wal = `${legacyV4}-wal`
+    const legacyV4Shm = `${legacyV4}-shm`
     writeFileSync(legacyV1, 'old-v1')
     writeFileSync(legacyV1Wal, 'old-v1-wal')
     writeFileSync(legacyV2, 'bloated-v2'.repeat(1_000))
@@ -484,6 +487,9 @@ describe('reading the search index from another connection', () => {
     writeFileSync(legacyV3, 'bloated-v3'.repeat(1_000))
     writeFileSync(legacyV3Wal, 'old-v3-wal')
     writeFileSync(legacyV3Shm, 'old-v3-shm')
+    writeFileSync(legacyV4, 'bloated-v4'.repeat(1_000))
+    writeFileSync(legacyV4Wal, 'old-v4-wal')
+    writeFileSync(legacyV4Shm, 'old-v4-shm')
 
     const current = SearchIndex.open(file, log)
     SearchIndex.removeObsolete(dir)
@@ -496,8 +502,24 @@ describe('reading the search index from another connection', () => {
     expect(existsSync(legacyV3)).toBe(false)
     expect(existsSync(legacyV3Wal)).toBe(false)
     expect(existsSync(legacyV3Shm)).toBe(false)
+    expect(existsSync(legacyV4)).toBe(false)
+    expect(existsSync(legacyV4Wal)).toBe(false)
+    expect(existsSync(legacyV4Shm)).toBe(false)
     expect(existsSync(file)).toBe(true)
     current.close()
+  })
+
+  it('folds the WAL on writer and ignores fold requests on read-only handles', () => {
+    const file = tempFile()
+    const writer = SearchIndex.open(file, log)
+    fill(writer, 's1', 1, [message(0, 'wal fold content '.repeat(200))])
+    expect(writer.foldWal(0)).toBe(true)
+    const reader = SearchIndex.openReader(file, log)!
+    expect(reader.foldWal(0)).toBe(true)
+    expect(() => reader.foldWalToClose()).not.toThrow()
+    reader.close()
+    expect(() => writer.foldWalToClose()).not.toThrow()
+    writer.close()
   })
 
   it('enforces auto_vacuum=INCREMENTAL, cache_size=-16000, and temp_store=FILE on writer and reader', () => {

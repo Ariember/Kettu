@@ -80,14 +80,30 @@ function makeMockPort(options = {}) {
   }
 }
 
-function makeMockContext({ bindings, workspaces, summaries, frames, hiddenError = 'SECRET_LEAK' }) {
+function makeMockContext({
+  bindings,
+  workspaces,
+  summaries,
+  frames,
+  projectDirectory,
+  projects,
+  portCalls,
+  hiddenError = 'SECRET_LEAK',
+}) {
   return {
     port: {
       async request(method, params) {
-        assert.equal(method, 'sessions.summary')
-        return { summary: summaries.get(params.sessionId) ?? null }
+        portCalls?.push(method)
+        if (method === 'sessions.summary') {
+          return { summary: summaries.get(params.sessionId) ?? null }
+        }
+        if (method === 'projects.list' && projects !== undefined) {
+          return typeof projects === 'function' ? await projects() : projects
+        }
+        assert.fail(`unexpected host RPC in remote terminal test: ${method}`)
       },
     },
+    ...(projectDirectory !== undefined ? { projectDirectory } : {}),
     project() {
       assert.fail('RemoteTerminalService must use ctx.workspace, never ctx.project')
     },
@@ -254,6 +270,18 @@ export async function verifyLiveRemoteTerminal(
           remoteTabs.set(id, restarted)
           return restarted
         },
+        'terminals.rename': ({ id, name }) => {
+          const prev = remoteTabs.get(id)
+          assert.ok(prev)
+          const trimmed = name.trim()
+          const renamed = {
+            ...prev,
+            name: trimmed || null,
+            namedBy: trimmed ? 'user' : null,
+          }
+          remoteTabs.set(id, renamed)
+          return renamed
+        },
         'terminals.kill': ({ id }) => {
           kills.push(id)
           remoteTabs.delete(id)
@@ -308,7 +336,7 @@ export async function verifyLiveRemoteTerminal(
       assert.equal(replayFrame.session, 'sess-1')
       assert.equal(acks.length, 0, 'attach replay characters must not be acknowledged')
 
-      // Forbidden & unsupported actions fail explicitly without calling remote RPC.
+      // Forbidden & invalid actions fail explicitly without calling remote RPC.
       const callsBefore = mock.calls.length
       await assert.rejects(send(0, { action: 'takeOver', terminal: 'user-existing' }), {
         code: 'operation_restricted',
@@ -316,8 +344,12 @@ export async function verifyLiveRemoteTerminal(
       await assert.rejects(send(0, { action: 'handBack', terminal: 'user-existing' }), {
         code: 'operation_restricted',
       })
-      await assert.rejects(send(0, { action: 'rename', terminal: 'user-existing', name: 'x' }), {
-        code: 'unsupported_op',
+      await assert.rejects(
+        send(0, { action: 'rename', terminal: 'user-existing', name: 'bad\nname' }),
+        { code: 'invalid_request' },
+      )
+      await assert.rejects(send(0, { action: 'rename', terminal: 'agent-owned', name: 'x' }), {
+        code: 'not_found',
       })
       await assert.rejects(
         send(0, { action: 'create', cols: 80, rows: 24, command: { text: 'id', run: true } }),
@@ -333,6 +365,54 @@ export async function verifyLiveRemoteTerminal(
         code: 'not_found',
       })
       assert.equal(mock.calls.length, callsBefore)
+
+      // Remote rename forwards `terminals.rename`, updates tab summary, and supports clearing to shell title.
+      const renamed = await send(0, {
+        action: 'rename',
+        terminal: 'user-existing',
+        name: '  Deploy  ',
+      })
+      assert.equal(renamed.tab.name, 'Deploy')
+      assert.deepEqual(mock.calls.at(-1), {
+        method: 'terminals.rename',
+        params: { id: 'user-existing', name: 'Deploy' },
+      })
+      const clearedName = await send(0, {
+        action: 'rename',
+        terminal: 'user-existing',
+        name: '',
+      })
+      assert.equal(clearedName.tab.name, 'zsh')
+      assert.deepEqual(mock.calls.at(-1), {
+        method: 'terminals.rename',
+        params: { id: 'user-existing', name: '' },
+      })
+      // Restore original tab name so downstream assertions keep seeing `dev-shell`,
+      // then verify older hosts returning `unknown_method` map to `unsupported_op` without revoking access.
+      await send(0, { action: 'rename', terminal: 'user-existing', name: 'dev-shell' })
+      const prevRenameHandler = ({ id, name }) => {
+        const prev = remoteTabs.get(id)
+        assert.ok(prev)
+        const trimmed = name.trim()
+        const next = { ...prev, name: trimmed || null, namedBy: trimmed ? 'user' : null }
+        remoteTabs.set(id, next)
+        return next
+      }
+      mock.setHandlers({
+        'terminals.rename': () => {
+          throw new PortRequestError({ code: 'unknown_method', message: 'unknown method' })
+        },
+      })
+      await assert.rejects(
+        send(0, { action: 'rename', terminal: 'user-existing', name: 'Fallback' }),
+        { code: 'unsupported_op' },
+      )
+      assert.equal(
+        frames.some((f) => f.action === 'restricted'),
+        false,
+        'unsupported remote rename must not revoke panel access',
+      )
+      mock.setHandlers({ 'terminals.rename': prevRenameHandler })
 
       // Streaming terminal.data renders, redacts secrets, acks live chars, and never bounces DSR/OSC as input.
       const chunk =
@@ -635,6 +715,417 @@ export async function verifyLiveRemoteTerminal(
       )
       assert.deepEqual(detaches, ['win-wt-tab'])
       assert.deepEqual(kills, [])
+    } finally {
+      await service.close()
+    }
+  }
+
+  // 5. Remote create with relative subfolders (POSIX & Windows hosts), invalid/escaping folder
+  //    handling without revoking panel access, and local clear without remote RPC.
+  {
+    const frames = []
+    const createCalls = []
+    let createSeq = 0
+    const posixRoot = '/remote/monorepo'
+    const winRoot = 'C:\\Remote\\Monorepo'
+    const mock = makeMockPort({
+      allowed: true,
+      handlers: {
+        'terminals.list': () => [],
+        'terminals.create': (params) => {
+          createCalls.push(params)
+          if (params.folder === 'symlink-escape') {
+            throw new PortRequestError({
+              code: 'restricted',
+              message: `Outside project ${hidden}`,
+            })
+          }
+          const id = `sub-${++createSeq}`
+          return makeRemoteInfo({
+            id,
+            projectPath: params.projectPath,
+            sessionId: params.sessionId ?? null,
+          })
+        },
+        'terminals.attach': ({ id }) => ({ replay: `ready:${id}\r\n` }),
+        'terminals.detach': () => {},
+      },
+    })
+    const bindings = new Map([
+      [0, 'sess-posix'],
+      [1, 'sess-win'],
+    ])
+    const workspaces = new Map([
+      [0, posixRoot],
+      [1, winRoot],
+    ])
+    const summaries = new Map([
+      ['sess-posix', { id: 'sess-posix', projectPath: posixRoot, archivedAt: null }],
+      ['sess-win', { id: 'sess-win', projectPath: winRoot, archivedAt: null }],
+    ])
+    const ctx = {
+      ...makeMockContext({ bindings, workspaces, summaries, frames, hiddenError: hidden }),
+      session(id) {
+        if (!bindings.has(id)) throw new PreviewError('session_not_started')
+        return bindings.get(id)
+      },
+    }
+    const service = new RemoteTerminalService(ctx, mock.port)
+    let tok = 0
+    try {
+      // Windows-style relative subfolder sent to a POSIX remote host is normalized to `/`.
+      const posixSub = await service.handle(0, ++tok, {
+        action: 'create',
+        project: posixRoot,
+        cols: 80,
+        rows: 24,
+        folder: '.\\packages\\api\\',
+      })
+      assert.equal(posixSub.tab.terminal, 'sub-1')
+      assert.deepEqual(createCalls.at(-1), {
+        projectPath: posixRoot,
+        folder: 'packages/api',
+        cols: 80,
+        rows: 24,
+        sessionId: 'sess-posix',
+      })
+
+      // Dot / empty folder omits `folder` so the host opens at project root.
+      await service.handle(0, ++tok, {
+        action: 'create',
+        project: posixRoot,
+        cols: 80,
+        rows: 24,
+        folder: './',
+      })
+      assert.equal('folder' in createCalls.at(-1), false)
+
+      // Cross-platform subfolder targeting a Windows remote host.
+      const winSub = await service.handle(1, ++tok, {
+        action: 'create',
+        project: winRoot,
+        cols: 90,
+        rows: 26,
+        folder: 'apps\\desktop/src',
+      })
+      assert.equal(winSub.tab.terminal, 'sub-3')
+      assert.deepEqual(createCalls.at(-1), {
+        projectPath: winRoot,
+        folder: 'apps/desktop/src',
+        cols: 90,
+        rows: 26,
+        sessionId: 'sess-win',
+      })
+
+      // Invalid / escaping relative folders are rejected before any remote RPC.
+      const callsBeforeBad = mock.calls.length
+      for (const badFolder of [
+        '../etc',
+        '/etc/passwd',
+        '\\Windows\\System32',
+        '\\\\host\\share',
+        'C:\\Repo\\sub',
+        'packages/../../secret',
+        'packages/\u0000null',
+      ]) {
+        await assert.rejects(
+          service.handle(0, ++tok, {
+            action: 'create',
+            project: posixRoot,
+            cols: 80,
+            rows: 24,
+            folder: badFolder,
+          }),
+          { code: 'invalid_request' },
+        )
+      }
+      assert.equal(mock.calls.length, callsBeforeBad)
+
+      // Host-rejected folder (`restricted` from ProjectRegistry.folderIn) maps to `create_failed`
+      // without leaking message details or revoking existing remote tabs.
+      frames.length = 0
+      await assert.rejects(
+        service.handle(0, ++tok, {
+          action: 'create',
+          project: posixRoot,
+          cols: 80,
+          rows: 24,
+          folder: 'symlink-escape',
+        }),
+        { code: 'create_failed' },
+      )
+      assert.equal(JSON.stringify(frames).includes(hidden), false)
+      assert.equal(
+        frames.some((f) => f.action === 'restricted' || f.action === 'removed'),
+        false,
+        'host-side invalid folder must not revoke panel access or drop live tabs',
+      )
+
+      // Remote clear updates local screen buffer without any remote RPC.
+      const callsBeforeClear = mock.calls.length
+      frames.length = 0
+      await service.handle(0, ++tok, {
+        action: 'clear',
+        project: posixRoot,
+        terminal: 'sub-1',
+      })
+      assert.equal(mock.calls.length, callsBeforeClear)
+      await waitFor(
+        frames,
+        (f) =>
+          f.action === 'screen' &&
+          f.terminal === 'sub-1' &&
+          !f.lines.some((line) => line.includes('ready:sub-1')),
+        'remote clear screen refresh',
+      )
+    } finally {
+      await service.close()
+    }
+  }
+
+  // 7. Remote multi-folder / multi-repo `+` menu reuses projectDirectory/projects.changed cache
+  //    (zero files.list tree scan, zero projects.list on list, real error propagation on cache miss).
+  {
+    const frames = []
+    const rootDir = '/remote/monorepo'
+    const apiDir = '/remote/monorepo/packages/api'
+    const addedDir = '/remote/shared-utils'
+    const wtDir = '/remote/worktrees/monorepo-feat'
+    const remoteTerminals = [
+      makeRemoteInfo({
+        id: 'rt-added-existing',
+        projectPath: addedDir,
+        sessionId: 'sess-multi',
+        name: 'shared',
+        createdAt: 10,
+      }),
+    ]
+    let remoteProjects = [
+      {
+        path: rootDir,
+        name: 'monorepo',
+        missing: false,
+        folders: [rootDir, addedDir],
+        repositories: [
+          { path: rootDir, name: 'monorepo', source: 'root', git: true },
+          { path: apiDir, name: 'api', source: 'discovered', git: true },
+        ],
+      },
+    ]
+    let projectsListHook = null
+    const portCalls = []
+    const createCalls = []
+    const listCalls = []
+    const mock = makeMockPort({
+      handlers: {
+        'terminals.list': (params) => {
+          listCalls.push(params)
+          return remoteTerminals
+        },
+        'terminals.create': (params) => {
+          createCalls.push(params)
+          const id = `rt-created-${createCalls.length}`
+          const info = makeRemoteInfo({
+            id,
+            projectPath: params.projectPath,
+            sessionId: params.sessionId ?? null,
+            createdAt: 20 + createCalls.length,
+          })
+          remoteTerminals.push(info)
+          return info
+        },
+        'terminals.attach': (params) => ({
+          replay: `attached:${params.id}\r\n`,
+          cols: 80,
+          rows: 24,
+        }),
+        'terminals.detach': () => undefined,
+        'terminals.restart': (params) => {
+          const found = remoteTerminals.find((t) => t.id === params.id)
+          return makeRemoteInfo({ ...found, exitCode: null })
+        },
+      },
+    })
+    const bindings = new Map([
+      [0, 'sess-multi'],
+      [1, 'sess-wt'],
+    ])
+    const workspaces = new Map([
+      [0, rootDir],
+      [1, wtDir],
+    ])
+    const summaries = new Map([
+      ['sess-multi', { id: 'sess-multi', projectPath: rootDir, archivedAt: null }],
+      [
+        'sess-wt',
+        {
+          id: 'sess-wt',
+          projectPath: rootDir,
+          archivedAt: null,
+          worktree: { path: wtDir, branch: 'feat/r', state: 'ready' },
+        },
+      ],
+    ])
+    const projectDirectory = {
+      get(targetPath) {
+        return remoteProjects.find((p) => p.path === targetPath)
+      },
+    }
+    const ctx = makeMockContext({
+      bindings,
+      workspaces,
+      summaries,
+      frames,
+      projectDirectory,
+      projects: async () => (projectsListHook ? await projectsListHook() : remoteProjects),
+      portCalls,
+    })
+    const service = new RemoteTerminalService(ctx, mock.port)
+    let tok = 0
+    try {
+      // Multi-folder list reuses projectDirectory with ZERO projects.list / files.list calls,
+      // queries unfiltered terminals.list({}), includes added-folder tab, and returns folderOptions.
+      const listed = await service.handle(0, ++tok, { action: 'list', project: rootDir })
+      assert.deepEqual(listCalls.at(-1), {})
+      assert.deepEqual(
+        portCalls.filter((m) => m !== 'sessions.summary'),
+        [],
+        'remote list must not call projects.list or files.list when projectDirectory cache is used',
+      )
+      assert.equal(listed.folders, undefined, 'remote list must not scan files.list full tree')
+      assert.equal(listed.tabs.length, 1)
+      assert.equal(listed.tabs[0].terminal, 'rt-added-existing')
+      assert.equal(listed.folderOptions.length, 3)
+      const [, apiOpt, addedOpt] = listed.folderOptions
+      assert.equal(apiOpt.source, 'discovered')
+      assert.equal(apiOpt.hint, 'packages/api')
+      assert.equal(addedOpt.source, 'added')
+      assert.equal(addedOpt.name, 'shared-utils')
+
+      // Creating via cached discovered/added folderKey avoids extra projects.list RPCs.
+      const portCallsBeforeCreate = portCalls.length
+      await service.handle(0, ++tok, {
+        action: 'create',
+        project: rootDir,
+        cols: 80,
+        rows: 24,
+        folderKey: apiOpt.key,
+      })
+      assert.deepEqual(createCalls.at(-1), {
+        projectPath: rootDir,
+        folder: 'packages/api',
+        cols: 80,
+        rows: 24,
+        sessionId: 'sess-multi',
+      })
+      const createdAdded = await service.handle(0, ++tok, {
+        action: 'create',
+        project: rootDir,
+        cols: 80,
+        rows: 24,
+        folderKey: addedOpt.key,
+      })
+      assert.deepEqual(createCalls.at(-1), {
+        projectPath: addedDir,
+        cols: 80,
+        rows: 24,
+        sessionId: 'sess-multi',
+      })
+      assert.equal(createdAdded.tab.terminal, 'rt-created-2')
+      assert.deepEqual(
+        portCalls.slice(portCallsBeforeCreate).filter((m) => m !== 'sessions.summary'),
+        [],
+        'cached folderKey create must not issue extra projects.list RPC',
+      )
+
+      // On cache miss for an unknown folderKey, network/offline failure surfaces agent_unavailable
+      // (never silently swallowed as an empty list or false create_failed).
+      const createsBeforeMiss = createCalls.length
+      projectsListHook = async () => {
+        throw new PortRequestError({ code: 'host_offline', message: 'host disconnected' })
+      }
+      await assert.rejects(
+        service.handle(0, ++tok, {
+          action: 'create',
+          project: rootDir,
+          cols: 80,
+          rows: 24,
+          folderKey: '0123456789abcdef',
+        }),
+        { code: 'agent_unavailable' },
+      )
+      assert.equal(createCalls.length, createsBeforeMiss)
+      projectsListHook = null
+
+      // Re-list after disconnect recovery, then verify forged folderKey fails with create_failed
+      // once projects.list genuinely succeeds without that folder.
+      await service.handle(0, ++tok, { action: 'list', project: rootDir })
+      await assert.rejects(
+        service.handle(0, ++tok, {
+          action: 'create',
+          project: rootDir,
+          cols: 80,
+          rows: 24,
+          folderKey: '0123456789abcdef',
+        }),
+        { code: 'create_failed' },
+      )
+      assert.equal(createCalls.length, createsBeforeMiss)
+
+      // Remote linked worktree outside project roots gets empty folderOptions with zero extra RPCs.
+      const portCallsBeforeWt = portCalls.length
+      const wtListed = await service.handle(1, ++tok, { action: 'list', project: wtDir })
+      assert.deepEqual(wtListed.folderOptions, [])
+      assert.deepEqual(
+        portCalls.slice(portCallsBeforeWt).filter((m) => m !== 'sessions.summary'),
+        [],
+      )
+
+      // projects.changed removing addedDir drops added-folder tabs and pushes updated folderOptions.
+      frames.length = 0
+      remoteProjects = [
+        {
+          path: rootDir,
+          name: 'monorepo',
+          missing: false,
+          folders: [rootDir],
+          repositories: [
+            { path: rootDir, name: 'monorepo', source: 'root', git: true },
+            { path: apiDir, name: 'api', source: 'discovered', git: true },
+          ],
+        },
+      ]
+      service.receive({ type: 'projects.changed', projects: remoteProjects })
+      assert(
+        frames.some(
+          (f) => f.id === 0 && f.action === 'removed' && f.terminal === 'rt-added-existing',
+        ),
+      )
+      assert(
+        frames.some((f) => f.id === 0 && f.action === 'removed' && f.terminal === 'rt-created-2'),
+      )
+      const pushed = frames.find((f) => f.id === 0 && f.action === 'folders')
+      assert(pushed)
+      assert.equal(pushed.folderOptions.length, 2)
+
+      // Permission error on cache-miss projects.list propagates operation_restricted and revokes access.
+      projectsListHook = async () => {
+        throw new PortRequestError({ code: 'forbidden', message: 'revoked' })
+      }
+      await assert.rejects(
+        service.handle(0, ++tok, {
+          action: 'create',
+          project: rootDir,
+          cols: 80,
+          rows: 24,
+          folderKey: 'fedcba9876543210',
+        }),
+        { code: 'operation_restricted' },
+      )
+      assert(
+        frames.some((f) => f.id === 0 && f.action === 'restricted'),
+        'permission error on projects.list must surface restriction, not empty list',
+      )
     } finally {
       await service.close()
     }

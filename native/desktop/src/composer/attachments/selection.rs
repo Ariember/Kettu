@@ -40,13 +40,19 @@ impl Serialize for Bytes {
 enum Source {
     File {
         path: String,
-        size: u64,
-        modified: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        modified: Option<i64>,
     },
     Image {
         path: String,
-        size: u64,
-        modified: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        modified: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thumb: Option<String>,
     },
     Folder {
         path: String,
@@ -58,6 +64,8 @@ enum Source {
     Picture {
         name: String,
         data: Bytes,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thumb: Option<String>,
     },
 }
 
@@ -93,7 +101,7 @@ impl Selection {
         path.rsplit('/').next().unwrap_or(path)
     }
 
-    pub(super) fn copy(&self) -> Option<&Arc<[u8]>> {
+    pub(in crate::composer) fn copy(&self) -> Option<&Arc<[u8]>> {
         match &self.source {
             Source::Copy { data, .. } | Source::Picture { data, .. } => Some(&data.0),
             _ => None,
@@ -102,28 +110,103 @@ impl Selection {
 
     pub(super) fn size(&self) -> u64 {
         match &self.source {
-            Source::Image { size, .. } | Source::File { size, .. } => *size,
+            Source::Image { size, .. } | Source::File { size, .. } => size.unwrap_or(0),
             Source::Folder { .. } => 0,
             Source::Copy { data, .. } | Source::Picture { data, .. } => data.0.len() as u64,
         }
     }
 
+    pub(super) fn is_remote_project(&self) -> bool {
+        matches!(
+            &self.source,
+            Source::File { size: None, .. } | Source::Image { size: None, .. }
+        )
+    }
+
+    /// Creates a validated remote project-relative attachment selection without touching local disk.
+    /// The remote host performs canonical containment, file kind, and size verification on send.
+    pub(super) fn from_remote_project(
+        project: &str,
+        rel_path: String,
+        is_dir: bool,
+        is_image: bool,
+    ) -> Result<Self, Problem> {
+        if project.is_empty()
+            || files_live::relative_path("", &rel_path).as_deref() != Some(rel_path.as_str())
+        {
+            return Err(Problem::Restricted);
+        }
+        if rel_path.split('/').any(restricted) {
+            return Err(Problem::Restricted);
+        }
+        let source = if is_dir {
+            Source::Folder { path: rel_path }
+        } else if is_image {
+            Source::Image {
+                path: rel_path,
+                size: None,
+                modified: None,
+                thumb: None,
+            }
+        } else {
+            Source::File {
+                path: rel_path,
+                size: None,
+                modified: None,
+            }
+        };
+        Ok(Self {
+            project: Some(project.to_owned()),
+            source,
+        })
+    }
+
     pub(super) fn from_bytes(name: String, bytes: Vec<u8>, image: bool) -> Result<Self, Problem> {
+        Self::from_bytes_with_thumb(name, bytes, image, None)
+    }
+
+    pub(super) fn from_image_bytes(
+        name: String,
+        bytes: Vec<u8>,
+        thumb: Option<String>,
+    ) -> Result<Self, Problem> {
+        Self::from_bytes_with_thumb(name, bytes, true, thumb)
+    }
+
+    fn from_bytes_with_thumb(
+        name: String,
+        bytes: Vec<u8>,
+        image: bool,
+        thumb: Option<String>,
+    ) -> Result<Self, Problem> {
         if bytes.len() as u64 > COPY_BYTES {
             return Err(Problem::CopySize);
         }
         if image && !model_image(&bytes) {
             return Err(Problem::Image);
         }
+        let valid_thumb = thumb.filter(|url| super::host_sync::is_valid_thumb_data_url(url));
         let data = Bytes(bytes.into());
         Ok(Self {
             project: None,
             source: if image {
-                Source::Picture { name, data }
+                Source::Picture {
+                    name,
+                    data,
+                    thumb: valid_thumb,
+                }
             } else {
                 Source::Copy { name, data }
             },
         })
+    }
+
+    pub(super) fn replace_filename_ext(name: &str, ext: &str) -> String {
+        let stem = name
+            .rsplit_once('.')
+            .filter(|(head, tail)| !head.is_empty() && !tail.is_empty() && tail.len() <= 5)
+            .map_or(name, |(head, _)| head);
+        format!("{stem}.{ext}")
     }
 }
 
@@ -386,8 +469,32 @@ pub(super) fn selected(path: PathBuf, project: &str, remaining: u64) -> Result<S
         if !project.is_empty() && canonical.starts_with(project) {
             return Err(Problem::Restricted);
         }
+        if image {
+            // Read up to MAX_BYTES so oversized external images can be downscaled to fit
+            // IMAGE_SIDE (2000px) and `remaining` (<= 3.75 MiB), matching upstream `prepareImage`.
+            let data = read_copy(&canonical, &info, MAX_BYTES)?;
+            if !model_image(&data) {
+                return Err(Problem::Image);
+            }
+            let needs_scale = data.len() as u64 > remaining
+                || super::preview::parse_image_dimensions(&data).is_some_and(|(w, h)| {
+                    w > super::host_sync::IMAGE_SIDE || h > super::host_sync::IMAGE_SIDE
+                });
+            if needs_scale
+                && let Some(scaled) =
+                    super::host_sync::scale_image_for_attachment(&data, remaining as usize)
+            {
+                let renamed = Selection::replace_filename_ext(name, scaled.extension);
+                return Selection::from_image_bytes(renamed, scaled.bytes, scaled.thumb_data_url);
+            }
+            if data.len() as u64 > remaining {
+                return Err(Problem::CopySize);
+            }
+            let thumb = super::host_sync::build_image_thumb_data_url(&data);
+            return Selection::from_image_bytes(name.to_owned(), data, thumb);
+        }
         let data = read_copy(&canonical, &info, remaining)?;
-        return Selection::from_bytes(name.to_owned(), data, image);
+        return Selection::from_bytes(name.to_owned(), data, false);
     };
     let source = if info.is_dir() {
         Source::Folder { path }
@@ -402,16 +509,39 @@ pub(super) fn selected(path: PathBuf, project: &str, remaining: u64) -> Result<S
             .map_err(|_| Problem::Unavailable)?
             .as_millis() as i64;
         if image {
+            // Downscale oversized in-project static images (> 2000px or > remaining) into a
+            // bounded picture copy so 4K/HiDPI project screenshots do not fail CopySize.
+            let should_probe_scale = size > remaining
+                || super::preview::ImagePreview::from_path(&canonical, COPY_BYTES)
+                    .and_then(|p| p.dimensions())
+                    .is_some_and(|(w, h)| {
+                        w > super::host_sync::IMAGE_SIDE || h > super::host_sync::IMAGE_SIDE
+                    });
+            if should_probe_scale {
+                let data = read_copy(&canonical, &info, MAX_BYTES)?;
+                if model_image(&data)
+                    && let Some(scaled) =
+                        super::host_sync::scale_image_for_attachment(&data, remaining as usize)
+                {
+                    let renamed = Selection::replace_filename_ext(name, scaled.extension);
+                    return Selection::from_image_bytes(
+                        renamed,
+                        scaled.bytes,
+                        scaled.thumb_data_url,
+                    );
+                }
+            }
             Source::Image {
                 path,
-                size,
-                modified,
+                size: Some(size),
+                modified: Some(modified),
+                thumb: None,
             }
         } else {
             Source::File {
                 path,
-                size,
-                modified,
+                size: Some(size),
+                modified: Some(modified),
             }
         }
     };
@@ -452,6 +582,49 @@ mod tests {
     }
 
     #[test]
+    fn remote_project_selections_omit_local_stat_and_block_unsafe_paths() {
+        let remote_root = "kettu-host:0123456789abcdef0123456789abcdef:/srv/repo";
+        let file =
+            Selection::from_remote_project(remote_root, "src/app.ts".into(), false, false).unwrap();
+        assert!(file.is_remote_project());
+        assert_eq!(
+            to_value(&file).unwrap(),
+            json!({"kind": "file", "path": "src/app.ts"})
+        );
+        let img = Selection::from_remote_project(remote_root, "img/logo.png".into(), false, true)
+            .unwrap();
+        assert!(img.image());
+        assert!(img.is_remote_project());
+        assert_eq!(
+            to_value(&img).unwrap(),
+            json!({"kind": "image", "path": "img/logo.png"})
+        );
+        let dir = Selection::from_remote_project(remote_root, "docs".into(), true, false).unwrap();
+        assert!(dir.folder());
+        assert_eq!(
+            to_value(&dir).unwrap(),
+            json!({"kind": "folder", "path": "docs"})
+        );
+        assert_eq!(
+            Selection::from_remote_project(remote_root, ".env".into(), false, false),
+            Err(Problem::Restricted)
+        );
+        assert_eq!(
+            Selection::from_remote_project(remote_root, "../escape.ts".into(), false, false),
+            Err(Problem::Restricted)
+        );
+        assert_eq!(
+            Selection::from_remote_project(remote_root, ".git/config".into(), false, false),
+            Err(Problem::Restricted)
+        );
+        assert_eq!(
+            check("other-project", 1, std::iter::once(&file)),
+            Err(Problem::Project)
+        );
+        assert_eq!(check(remote_root, 1, std::iter::once(&file)), Ok(()));
+    }
+
+    #[test]
     fn project_selections_are_bound_to_their_original_root() {
         let item = Selection {
             project: Some("chosen".into()),
@@ -483,8 +656,8 @@ mod tests {
             project: Some("project".into()),
             source: Source::File {
                 path: "file.bin".into(),
-                size,
-                modified: 10,
+                size: Some(size),
+                modified: Some(10),
             },
         };
         let big = make_file(MAX_BYTES);

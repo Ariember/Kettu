@@ -1,14 +1,35 @@
-//! Live session worktree inspection, redacted on-demand setup log viewer, and
-//! confirmed setup recovery actions (`worktrees.inspect`, `worktrees.setupLog`,
-//! `worktrees.retrySetup`, `worktrees.skipSetup`) for GPUI `--live` mode.
+//! Live session worktree management (`worktrees.inspect`, `worktrees.setupLog`,
+//! direct `worktrees.retrySetup`/`worktrees.skipSetup`, confirmed `worktrees.remove`,
+//! `worktrees.addRepository`) plus project worktree settings, repository discovery /
+//! deep scan, icon detection, MCP overview, and host folder browser panels.
+pub(crate) mod folders;
+pub(crate) mod icons;
+mod project;
+mod settings;
 mod view;
 
-use crate::{Pane, Workbench, ui::Theme};
+use crate::{Pane, Workbench, terminal_live::CloseAllOutcome, ui::Theme};
 use gpui::{AnyElement, Context, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::{collections::HashSet, time::Duration};
 
 const MAX_CLIENT_LOG_CHARS: usize = 24_000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum PanelMode {
+    #[default]
+    SessionWorktree,
+    WorktreeSettings {
+        project_path: String,
+        project_name: String,
+    },
+    ProjectConfig {
+        project_path: String,
+        project_name: String,
+    },
+    FolderBrowser,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,6 +48,15 @@ pub(super) enum WorktreePhase {
 pub(super) enum FailureStage {
     Copy,
     Setup,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum RemovalChoice {
+    Branch,
+    #[default]
+    Worktree,
+    AtStake,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -53,6 +83,15 @@ pub(super) struct WorktreeRepo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct AddableWorktreeRepo {
+    pub handle: String,
+    pub name: String,
+    #[serde(default)]
+    pub location: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct WorktreeSnapshot {
     pub branch: String,
     pub base: String,
@@ -65,15 +104,27 @@ pub(super) struct WorktreeSnapshot {
     pub uncommitted: usize,
     pub unpushed: usize,
     pub merged: bool,
+    #[serde(default)]
+    pub unsaved_head: bool,
+    #[serde(default)]
+    pub unlisted: bool,
     pub other_sessions: usize,
+    #[serde(default)]
+    pub other_session_titles: Vec<String>,
     pub can_retry_setup: bool,
     pub can_skip_setup: bool,
     pub can_view_setup_log: bool,
+    #[serde(default)]
+    pub can_remove: bool,
+    #[serde(default)]
+    pub removal_choice: RemovalChoice,
     pub failure: Option<WorktreeFailure>,
     #[serde(default)]
     pub repositories: Vec<WorktreeRepo>,
     #[serde(default)]
     pub repositories_omitted: usize,
+    #[serde(default)]
+    pub addable_repositories: Vec<AddableWorktreeRepo>,
     #[serde(default)]
     pub kept_count: usize,
 }
@@ -85,6 +136,39 @@ enum InspectResponse {
     Worktree {
         version: u32,
         worktree: Box<WorktreeSnapshot>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RemovedWorktreeSummary {
+    pub branch: String,
+    pub state: WorktreePhase,
+    pub deleted_branch: bool,
+    pub kept_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GitRefusedError {
+    pub message: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum RemoveResponse {
+    #[serde(rename_all = "camelCase")]
+    Removed {
+        branch: String,
+        state: WorktreePhase,
+        deleted_branch: bool,
+        #[serde(default)]
+        kept_reasons: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    GitRefused {
+        message: String,
+        #[serde(default)]
+        truncated: bool,
     },
 }
 
@@ -107,32 +191,26 @@ enum PushEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SetupAction {
-    Retry,
-    Skip,
-}
-
-impl SetupAction {
-    fn wire_name(self) -> &'static str {
-        match self {
-            Self::Retry => "retrySetup",
-            Self::Skip => "skipSetup",
-        }
-    }
+pub(super) enum WorktreeAction {
+    RetrySetup,
+    SkipSetup,
+    RemoveKeepBranch,
+    RemoveDeleteBranch,
+    AddRepository,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ConfirmTarget {
-    pub action: SetupAction,
+pub(super) struct RemoveConfirmState {
     pub version: u32,
-    pub branch: String,
-    pub phase: WorktreePhase,
+    pub stop_others: bool,
+    pub conflict: bool,
+    pub git_refused: Option<GitRefusedError>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PendingAction {
     pub token: u32,
-    pub action: SetupAction,
+    pub action: WorktreeAction,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,16 +223,19 @@ pub(super) enum Snapshot {
 pub(crate) struct State {
     pub(crate) visible: bool,
     pub(crate) owner: Option<usize>,
+    pub(super) mode: PanelMode,
     pub(super) bound_row: Option<usize>,
     pub(super) loading: bool,
     inspect_token: Option<u32>,
     dirty: bool,
+    open_remove_after_inspect: bool,
     pub(super) version: u32,
     pub(super) snapshot: Option<Snapshot>,
     pub(super) error: Option<String>,
     pub(super) action_pending: Option<PendingAction>,
     pub(super) action_error: Option<String>,
-    pub(super) confirm: Option<ConfirmTarget>,
+    pub(super) remove_confirm: Option<RemoveConfirmState>,
+    pub(super) remove_killing_terminals: bool,
     pub(super) log_open: bool,
     pub(super) log_loading: bool,
     log_token: Option<u32>,
@@ -162,6 +243,10 @@ pub(crate) struct State {
     pub(super) log_text: Option<String>,
     log_end: Option<u32>,
     pub(super) log_truncated: bool,
+    settings: settings::SettingsState,
+    project: project::ProjectState,
+    folders: folders::FolderBrowserState,
+    touch_tokens: HashSet<u32>,
 }
 
 impl State {
@@ -169,12 +254,14 @@ impl State {
         self.loading = false;
         self.inspect_token = None;
         self.dirty = false;
+        self.open_remove_after_inspect = false;
         self.version = 0;
         self.snapshot = None;
         self.error = None;
         self.action_pending = None;
         self.action_error = None;
-        self.confirm = None;
+        self.remove_confirm = None;
+        self.remove_killing_terminals = false;
         self.clear_log();
     }
 
@@ -202,6 +289,16 @@ impl State {
         }
     }
 
+    pub(crate) fn addable_repositories(&self) -> &[AddableWorktreeRepo] {
+        self.current_worktree()
+            .map_or(&[], |wt| wt.addable_repositories.as_slice())
+    }
+
+    pub(crate) fn adding_repository(&self) -> bool {
+        self.action_pending
+            .is_some_and(|pending| pending.action == WorktreeAction::AddRepository)
+    }
+
     fn needs_inspect(&self) -> bool {
         !self.loading
             && self.action_pending.is_none()
@@ -215,16 +312,28 @@ impl State {
                 self.snapshot = Some(Snapshot::None);
                 self.error = None;
                 self.action_error = None;
-                self.confirm = None;
+                self.remove_confirm = None;
+                self.open_remove_after_inspect = false;
                 self.clear_log();
             }
             InspectResponse::Worktree { version, worktree } => {
-                if let Some(confirm) = &self.confirm {
-                    let still_matches = confirm.version == version
-                        && confirm.branch == worktree.branch
-                        && confirm.phase == worktree.state;
-                    if !still_matches {
-                        self.confirm = None;
+                let want_remove = self.open_remove_after_inspect && worktree.can_remove;
+                self.open_remove_after_inspect = false;
+                if want_remove {
+                    self.remove_confirm = Some(RemoveConfirmState {
+                        version,
+                        stop_others: false,
+                        conflict: false,
+                        git_refused: None,
+                    });
+                } else if let Some(confirm) = &mut self.remove_confirm {
+                    if !worktree.can_remove {
+                        self.remove_confirm = None;
+                    } else if confirm.version != version {
+                        confirm.version = version;
+                        confirm.stop_others = false;
+                        confirm.conflict = false;
+                        confirm.git_refused = None;
                     }
                 }
                 if !worktree.can_view_setup_log {
@@ -253,7 +362,6 @@ impl State {
         if serde_json::from_value::<PushEvent>(value).is_err() {
             return false;
         }
-        self.confirm = None;
         self.dirty = true;
         true
     }
@@ -282,7 +390,10 @@ impl State {
         id: usize,
         token: u32,
         result: Result<Value, String>,
-    ) -> Option<(SetupAction, Result<(), String>)> {
+    ) -> Option<(
+        WorktreeAction,
+        Result<Option<RemovedWorktreeSummary>, String>,
+    )> {
         if self.bound_row != Some(id) {
             return None;
         }
@@ -291,27 +402,75 @@ impl State {
             return None;
         }
         self.action_pending = None;
-        match result {
-            Ok(value) => match serde_json::from_value::<InspectResponse>(value) {
-                Ok(parsed) => {
-                    self.confirm = None;
-                    self.apply_inspect_payload(parsed);
-                    Some((pending.action, Ok(())))
-                }
-                Err(_) => {
-                    let code = "request_failed".to_owned();
+        match pending.action {
+            WorktreeAction::RemoveKeepBranch | WorktreeAction::RemoveDeleteBranch => match result {
+                Ok(value) => match serde_json::from_value::<RemoveResponse>(value) {
+                    Ok(RemoveResponse::Removed {
+                        branch,
+                        state,
+                        deleted_branch,
+                        kept_reasons,
+                    }) => {
+                        self.remove_confirm = None;
+                        self.dirty = true;
+                        self.action_error = None;
+                        Some((
+                            pending.action,
+                            Ok(Some(RemovedWorktreeSummary {
+                                branch,
+                                state,
+                                deleted_branch,
+                                kept_reasons,
+                            })),
+                        ))
+                    }
+                    Ok(RemoveResponse::GitRefused { message, truncated }) => {
+                        if let Some(confirm) = &mut self.remove_confirm {
+                            confirm.git_refused = Some(GitRefusedError { message, truncated });
+                        }
+                        self.action_error = None;
+                        Some((pending.action, Err("git_refused".to_owned())))
+                    }
+                    Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.action_error = Some(code.clone());
+                        Some((pending.action, Err(code)))
+                    }
+                },
+                Err(code) => {
+                    if code == "conflict" {
+                        if let Some(confirm) = &mut self.remove_confirm {
+                            confirm.conflict = true;
+                            confirm.git_refused = None;
+                        }
+                        self.dirty = true;
+                    }
                     self.action_error = Some(code.clone());
                     Some((pending.action, Err(code)))
                 }
             },
-            Err(code) => {
-                if code == "conflict" {
-                    self.confirm = None;
-                    self.dirty = true;
+            WorktreeAction::RetrySetup
+            | WorktreeAction::SkipSetup
+            | WorktreeAction::AddRepository => match result {
+                Ok(value) => match serde_json::from_value::<InspectResponse>(value) {
+                    Ok(parsed) => {
+                        self.apply_inspect_payload(parsed);
+                        Some((pending.action, Ok(None)))
+                    }
+                    Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.action_error = Some(code.clone());
+                        Some((pending.action, Err(code)))
+                    }
+                },
+                Err(code) => {
+                    if code == "conflict" {
+                        self.dirty = true;
+                    }
+                    self.action_error = Some(code.clone());
+                    Some((pending.action, Err(code)))
                 }
-                self.action_error = Some(code.clone());
-                Some((pending.action, Err(code)))
-            }
+            },
         }
     }
 
@@ -352,6 +511,14 @@ impl State {
         }
         true
     }
+
+    pub(crate) fn owns_project_token(&self, token: u32) -> bool {
+        token != 0
+            && (self.touch_tokens.contains(&token)
+                || self.settings.owns_token(token)
+                || self.project.owns_token(token)
+                || self.folders.owns_token(token))
+    }
 }
 
 fn append_capped_log(
@@ -382,8 +549,8 @@ fn append_capped_log(
 pub(super) fn error_label(code: &str, t: Theme) -> &'static str {
     match code {
         "conflict" => t.tr(
-            "Worktree state changed. Refreshed the latest status; review before retrying.",
-            "工作树状态已变化，已重新获取最新状态，请确认后再操作。",
+            "Worktree state changed since it was inspected. Check again before retrying.",
+            "工作树状态在检查后发生了变化，请重新检查后再操作。",
         ),
         "not_found" => t.tr(
             "This session no longer has a bound worktree.",
@@ -394,15 +561,23 @@ pub(super) fn error_label(code: &str, t: Theme) -> &'static str {
             "当前会话未在本机服务中处于活动状态。",
         ),
         "operation_restricted" => t.tr(
-            "This worktree action is not permitted in the current state.",
-            "当前状态下不允许执行此工作树操作。",
+            "This action is not permitted in the current state.",
+            "当前状态下不允许执行此操作。",
+        ),
+        "project_unavailable" => t.tr(
+            "This project is no longer available. Refresh and try again.",
+            "该项目已不可用，请刷新后重试。",
+        ),
+        "invalid_request" => t.tr(
+            "Check the entered value and try again.",
+            "请检查输入内容后重试。",
         ),
         other => crate::host::live::label(other, t),
     }
 }
 
 impl Workbench {
-    fn active_session_has_worktree(&self) -> bool {
+    pub(crate) fn active_session_has_worktree(&self) -> bool {
         self.sessions.get(self.active).is_some_and(|session| {
             session
                 .worktree
@@ -412,6 +587,23 @@ impl Workbench {
     }
 
     pub(crate) fn open_live_worktree_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_live_worktree_panel(false, window, cx);
+    }
+
+    pub(crate) fn open_live_worktree_remove(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_live_worktree_panel(true, window, cx);
+    }
+
+    fn open_live_worktree_panel(
+        &mut self,
+        open_remove: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active >= self.sessions.len() {
             return;
         }
@@ -429,26 +621,121 @@ impl Workbench {
             );
             return;
         }
+        self.live_worktrees.mode = PanelMode::SessionWorktree;
         self.live_worktrees.visible = true;
         self.live_worktrees.owner = Some(self.active);
         self.live_worktrees.bind_row(self.active);
         self.live_worktrees.dirty = true;
+        self.live_worktrees.open_remove_after_inspect = open_remove;
         self.close_turn_review(cx);
         self.show_pane(Some(Pane::Git), cx);
         self.focus_panel(window, cx);
+        if open_remove {
+            self.load_terminals(cx);
+        }
         self.request_worktree_inspect(cx);
         cx.notify();
+    }
+
+    pub(crate) fn touch_live_project(&mut self, project_path: &str, cx: &mut Context<Self>) {
+        if !self.services_ready() {
+            return;
+        }
+        let Some(handle) = self
+            .live
+            .as_ref()
+            .and_then(|live| live.project_handle(project_path))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if let Some(token) = self.send_service(
+            "projects",
+            0,
+            json!({ "action": "touch", "handle": handle }),
+            cx,
+        ) {
+            self.live_worktrees.touch_tokens.insert(token);
+        }
+    }
+
+    pub(crate) fn owns_worktree_project_token(&self, id: usize, token: u32) -> bool {
+        id == 0 && self.live_worktrees.owns_project_token(token)
+    }
+
+    /// Routes `"projects"` service replies and `deepScanProgress` pushes belonging to
+    /// `worktrees_live` (settings, project config, deep scan, icon detection, MCP,
+    /// folder browser, and `projects.touch`). Returns `true` if handled.
+    pub(crate) fn receive_worktree_project_event(
+        &mut self,
+        id: usize,
+        token: u32,
+        result: Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if id != 0 {
+            return false;
+        }
+        if token == 0 {
+            if let Ok(data) = &result
+                && data["event"] == "deepScanProgress"
+            {
+                if self.live_worktrees.project.receive_deep_scan_progress(data) {
+                    cx.notify();
+                }
+                return true;
+            }
+            return false;
+        }
+        if self.live_worktrees.touch_tokens.remove(&token) {
+            return true;
+        }
+        if self.live_worktrees.settings.owns_token(token) {
+            self.receive_worktree_settings_reply(token, result, cx);
+            return true;
+        }
+        if self.live_worktrees.project.owns_token(token) {
+            self.receive_project_config_reply(token, result, cx);
+            return true;
+        }
+        if self.live_worktrees.folders.owns_token(token) {
+            self.receive_folder_browser_reply(token, result, cx);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn render_live_worktree_info(
         &mut self,
         width: f32,
         height: f32,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ensure_worktree_loaded(cx);
-        view::render(self, width, height, cx)
+        match self.live_worktrees.mode.clone() {
+            PanelMode::SessionWorktree => {
+                self.ensure_worktree_loaded(cx);
+                view::render(self, width, height, cx)
+            }
+            PanelMode::WorktreeSettings {
+                project_path,
+                project_name,
+            } => {
+                self.sync_worktree_settings_inputs(window, cx);
+                settings::render(self, &project_path, &project_name, width, height, cx)
+            }
+            PanelMode::ProjectConfig {
+                project_path,
+                project_name,
+            } => {
+                self.sync_project_config_inputs(window, cx);
+                project::render(self, &project_path, &project_name, width, height, cx)
+            }
+            PanelMode::FolderBrowser => {
+                self.sync_folder_browser_inputs(window, cx);
+                folders::render(self, width, height, cx)
+            }
+        }
     }
 
     pub(crate) fn receive_worktrees(
@@ -464,7 +751,10 @@ impl Workbench {
         }
         if token == 0 {
             if self.live_worktrees.receive_push(id, result) {
-                if self.live_worktrees.visible && self.live_worktrees.needs_inspect() {
+                if self.live_worktrees.visible
+                    && matches!(self.live_worktrees.mode, PanelMode::SessionWorktree)
+                    && self.live_worktrees.needs_inspect()
+                {
                     self.request_worktree_inspect(cx);
                 }
                 cx.notify();
@@ -483,19 +773,59 @@ impl Workbench {
             .is_some_and(|pending| pending.token == token)
         {
             if let Some((action, outcome)) = self.live_worktrees.receive_action(id, token, result) {
+                let t = self.theme;
                 match outcome {
-                    Ok(()) => {
+                    Ok(Some(removed)) => {
+                        let deleted_branch =
+                            removed.deleted_branch || removed.state == WorktreePhase::Gone;
+                        let msg = if !removed.kept_reasons.is_empty() {
+                            removed.kept_reasons.join("; ")
+                        } else if deleted_branch {
+                            if t.zh {
+                                format!("已删除工作树及分支「{}」。", removed.branch)
+                            } else {
+                                format!("Removed worktree and branch “{}”.", removed.branch)
+                            }
+                        } else if action == WorktreeAction::RemoveDeleteBranch {
+                            if t.zh {
+                                format!("已删除工作树，分支「{}」已保留。", removed.branch)
+                            } else {
+                                format!("Removed worktree; kept branch “{}”.", removed.branch)
+                            }
+                        } else {
+                            t.tr("Removed worktree folder.", "已删除工作树目录。")
+                                .to_owned()
+                        };
+                        self.notice(msg, cx);
+                        if self.live_git.is_bound_session(self.active) {
+                            self.live_git.refresh();
+                        }
+                        self.request_worktree_inspect(cx);
+                    }
+                    Ok(None) => {
                         let msg = match action {
-                            SetupAction::Retry => self
-                                .theme
-                                .tr("Retrying worktree setup…", "正在重新初始化工作树…"),
-                            SetupAction::Skip => self.theme.tr(
+                            WorktreeAction::RetrySetup => {
+                                t.tr("Retrying worktree setup…", "正在重新初始化工作树…")
+                            }
+                            WorktreeAction::SkipSetup => t.tr(
                                 "Skipped setup. Session can continue.",
                                 "已跳过初始化，会话可继续。",
                             ),
+                            WorktreeAction::AddRepository => {
+                                t.tr("Added repository to worktree.", "已将仓库加入当前工作树。")
+                            }
+                            WorktreeAction::RemoveKeepBranch
+                            | WorktreeAction::RemoveDeleteBranch => {
+                                t.tr("Worktree updated.", "工作树状态已更新。")
+                            }
                         };
                         self.notice(msg, cx);
-                        if action == SetupAction::Retry && self.live_worktrees.log_open {
+                        if action == WorktreeAction::AddRepository
+                            && self.live_git.is_bound_session(self.active)
+                        {
+                            self.live_git.refresh_repositories();
+                        }
+                        if action == WorktreeAction::RetrySetup && self.live_worktrees.log_open {
                             self.live_worktrees.log_text = None;
                             self.live_worktrees.log_end = None;
                             self.live_worktrees.log_truncated = false;
@@ -504,7 +834,13 @@ impl Workbench {
                         }
                     }
                     Err(code) => {
-                        if code == "conflict" {
+                        if code == "conflict"
+                            && !matches!(
+                                action,
+                                WorktreeAction::RemoveKeepBranch
+                                    | WorktreeAction::RemoveDeleteBranch
+                            )
+                        {
                             self.request_worktree_inspect(cx);
                         }
                     }
@@ -520,7 +856,7 @@ impl Workbench {
         }
     }
 
-    fn ensure_worktree_loaded(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_worktree_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || self.active >= self.sessions.len() {
             return;
         }
@@ -536,7 +872,7 @@ impl Workbench {
         if !self.active_session_has_worktree() {
             self.live_worktrees.snapshot = Some(Snapshot::None);
             self.live_worktrees.error = None;
-            self.live_worktrees.confirm = None;
+            self.live_worktrees.remove_confirm = None;
             self.live_worktrees.clear_log();
             return;
         }
@@ -556,84 +892,297 @@ impl Workbench {
             self.live_worktrees.loading = true;
             self.live_worktrees.inspect_token = Some(token);
             self.live_worktrees.dirty = false;
+            self.live_worktrees.action_error = None;
+            if let Some(confirm) = &mut self.live_worktrees.remove_confirm {
+                confirm.conflict = false;
+                confirm.git_refused = None;
+            }
             cx.notify();
         }
     }
 
     pub(super) fn close_live_worktree_info(&mut self, cx: &mut Context<Self>) {
         self.live_worktrees.visible = false;
-        self.live_worktrees.confirm = None;
+        self.live_worktrees.remove_confirm = None;
+        self.live_worktrees.mode = PanelMode::SessionWorktree;
         cx.notify();
     }
 
-    pub(super) fn begin_worktree_confirm(&mut self, action: SetupAction, cx: &mut Context<Self>) {
-        if self.live_worktrees.action_pending.is_some() {
-            return;
-        }
-        let (branch, phase) = {
-            let Some(wt) = self.live_worktrees.current_worktree() else {
-                return;
-            };
-            let allowed = match action {
-                SetupAction::Retry => wt.can_retry_setup,
-                SetupAction::Skip => wt.can_skip_setup,
-            };
-            if !allowed || self.live_worktrees.version == 0 {
-                return;
-            }
-            (wt.branch.clone(), wt.state)
-        };
-        self.live_worktrees.action_error = None;
-        self.live_worktrees.confirm = Some(ConfirmTarget {
-            action,
-            version: self.live_worktrees.version,
-            branch,
-            phase,
-        });
-        cx.notify();
+    /// Direct setup retry matching upstream `worktree-state.tsx` (no extra confirmation dialog).
+    pub(super) fn retry_worktree_setup(&mut self, cx: &mut Context<Self>) {
+        self.run_direct_setup_action(WorktreeAction::RetrySetup, cx);
     }
 
-    pub(super) fn cancel_worktree_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.live_worktrees.action_pending.is_some() {
-            return;
-        }
-        self.live_worktrees.confirm = None;
-        cx.notify();
+    /// Direct setup skip matching upstream `worktree-state.tsx` (no extra confirmation dialog).
+    pub(super) fn skip_worktree_setup(&mut self, cx: &mut Context<Self>) {
+        self.run_direct_setup_action(WorktreeAction::SkipSetup, cx);
     }
 
-    pub(super) fn confirm_worktree_action(&mut self, cx: &mut Context<Self>) {
+    fn run_direct_setup_action(&mut self, action: WorktreeAction, cx: &mut Context<Self>) {
         if self.live.is_none()
             || !self.services_ready()
             || self.live_worktrees.action_pending.is_some()
         {
             return;
         }
-        let Some(target) = self.live_worktrees.confirm.clone() else {
+        let version = self.live_worktrees.version;
+        let allowed = self.live_worktrees.current_worktree().is_some_and(|wt| {
+            version != 0
+                && match action {
+                    WorktreeAction::RetrySetup => wt.can_retry_setup,
+                    WorktreeAction::SkipSetup => wt.can_skip_setup,
+                    _ => false,
+                }
+        });
+        if !allowed {
             return;
+        }
+        let wire_action = match action {
+            WorktreeAction::RetrySetup => "retrySetup",
+            WorktreeAction::SkipSetup => "skipSetup",
+            _ => return,
         };
-        let Some(wt) = self.live_worktrees.current_worktree() else {
-            self.live_worktrees.confirm = None;
+        let payload = json!({
+            "action": wire_action,
+            "version": version,
+        });
+        if let Some(token) = self.send_service("worktrees", self.active, payload, cx) {
+            self.live_worktrees.action_pending = Some(PendingAction { token, action });
+            self.live_worktrees.action_error = None;
             cx.notify();
-            return;
-        };
-        if target.version != self.live_worktrees.version
-            || target.branch != wt.branch
-            || target.phase != wt.state
+        }
+    }
+
+    /// Opens the upstream-matching `RemoveWorktreeDialog` confirmation section and
+    /// preloads active worktree terminals so they can be closed before removal.
+    pub(super) fn open_remove_worktree_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.live_worktrees.action_pending.is_some()
+            || self.live_worktrees.remove_killing_terminals
         {
-            self.live_worktrees.confirm = None;
-            self.request_worktree_inspect(cx);
+            return;
+        }
+        let version = self.live_worktrees.version;
+        let can_remove = self
+            .live_worktrees
+            .current_worktree()
+            .is_some_and(|wt| wt.can_remove && version != 0);
+        if !can_remove {
+            return;
+        }
+        self.load_terminals(cx);
+        self.live_worktrees.action_error = None;
+        self.live_worktrees.remove_confirm = Some(RemoveConfirmState {
+            version,
+            stop_others: false,
+            conflict: false,
+            git_refused: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn toggle_remove_stop_others(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if let Some(confirm) = &mut self.live_worktrees.remove_confirm {
+            confirm.stop_others = checked;
             cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_remove_worktree_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.live_worktrees.action_pending.is_some()
+            || self.live_worktrees.remove_killing_terminals
+        {
+            return;
+        }
+        self.live_worktrees.remove_confirm = None;
+        self.live_worktrees.action_error = None;
+        cx.notify();
+    }
+
+    /// Terminates live terminals attached to the active session's worktree or any other
+    /// session row sharing that worktree folder, using existing `terminal_live` helpers.
+    fn close_worktree_terminals_for_remove(&mut self, cx: &mut Context<Self>) -> bool {
+        let active_row = self.active;
+        let wt_path = self
+            .sessions
+            .get(active_row)
+            .and_then(|s| s.worktree.as_ref())
+            .map(|wt| wt.path.clone())
+            .filter(|p| !p.trim().is_empty());
+
+        let mut closed_any = matches!(
+            self.close_all_live_terminals(None, false, true, cx),
+            CloseAllOutcome::ClosedImmediate
+        );
+
+        let Some(wt_path) = wt_path else {
+            return closed_any;
+        };
+
+        let other_targets: Vec<(usize, Vec<String>)> = self
+            .live_terminal
+            .panels
+            .iter()
+            .filter(|&(&row_id, _)| row_id != active_row)
+            .filter_map(|(&row_id, panel)| {
+                let row_in_worktree = panel.matches(&wt_path, false)
+                    || self.sessions.get(row_id).is_some_and(|sess| {
+                        sess.worktree.as_ref().is_some_and(|wt| wt.path == wt_path)
+                            || sess.workspace_folder() == Some(wt_path.as_str())
+                    });
+                if !row_in_worktree {
+                    return None;
+                }
+                let open_ids: Vec<String> = panel
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.info.exit_code.is_none())
+                    .map(|tab| tab.info.terminal.clone())
+                    .collect();
+                (!open_ids.is_empty()).then_some((row_id, open_ids))
+            })
+            .collect();
+
+        for (row_id, terminals) in other_targets {
+            if self
+                .send_service(
+                    "terminal",
+                    row_id,
+                    json!({
+                        "action": "closeAll",
+                        "project": wt_path,
+                        "terminals": terminals,
+                    }),
+                    cx,
+                )
+                .is_some()
+            {
+                closed_any = true;
+            }
+        }
+        closed_any
+    }
+
+    fn send_remove_worktree_request(
+        &mut self,
+        version: u32,
+        delete_branch: bool,
+        stop_others: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_worktrees.action_pending.is_some()
+        {
+            return;
+        }
+        let Some(wt) = self.live_worktrees.current_worktree() else {
+            self.live_worktrees.remove_confirm = None;
+            cx.notify();
+            return;
+        };
+        if !wt.can_remove
+            || version != self.live_worktrees.version
+            || (wt.other_sessions > 0 && !stop_others)
+        {
+            return;
+        }
+        let branch_mode = if delete_branch { "delete" } else { "keep" };
+        let action = if delete_branch {
+            WorktreeAction::RemoveDeleteBranch
+        } else {
+            WorktreeAction::RemoveKeepBranch
+        };
+        let payload = json!({
+            "action": "remove",
+            "version": version,
+            "branch": branch_mode,
+            "stopOthers": stop_others,
+        });
+        if let Some(token) = self.send_service("worktrees", self.active, payload, cx) {
+            self.live_worktrees.action_pending = Some(PendingAction { token, action });
+            self.live_worktrees.action_error = None;
+            if let Some(confirm) = &mut self.live_worktrees.remove_confirm {
+                confirm.git_refused = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_remove_worktree(&mut self, delete_branch: bool, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_worktrees.action_pending.is_some()
+            || self.live_worktrees.remove_killing_terminals
+        {
+            return;
+        }
+        let Some(confirm) = self.live_worktrees.remove_confirm.clone() else {
+            return;
+        };
+        if confirm.conflict {
+            return;
+        }
+        let Some(wt) = self.live_worktrees.current_worktree() else {
+            self.live_worktrees.remove_confirm = None;
+            cx.notify();
+            return;
+        };
+        if !wt.can_remove
+            || confirm.version != self.live_worktrees.version
+            || (wt.other_sessions > 0 && !confirm.stop_others)
+        {
+            return;
+        }
+        let closed_terminals = self.close_worktree_terminals_for_remove(cx);
+        if !closed_terminals {
+            self.send_remove_worktree_request(
+                confirm.version,
+                delete_branch,
+                confirm.stop_others,
+                cx,
+            );
+            return;
+        }
+        let target_row = self.active;
+        let version = confirm.version;
+        let stop_others = confirm.stop_others;
+        self.live_worktrees.remove_killing_terminals = true;
+        self.live_worktrees.action_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // Brief yield so closed PTY processes release worktree folder locks (notably on Windows).
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.live_worktrees.remove_killing_terminals = false;
+                if app.active == target_row && app.live_worktrees.version == version {
+                    app.send_remove_worktree_request(version, delete_branch, stop_others, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn add_worktree_repository(&mut self, repo_handle: String, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_worktrees.action_pending.is_some()
+            || self.live_worktrees.version == 0
+        {
             return;
         }
         let payload = json!({
-            "action": target.action.wire_name(),
-            "version": target.version,
-            "confirmed": true,
+            "action": "addRepository",
+            "version": self.live_worktrees.version,
+            "repoHandle": repo_handle,
         });
         if let Some(token) = self.send_service("worktrees", self.active, payload, cx) {
             self.live_worktrees.action_pending = Some(PendingAction {
                 token,
-                action: target.action,
+                action: WorktreeAction::AddRepository,
             });
             self.live_worktrees.action_error = None;
             cx.notify();
@@ -711,13 +1260,18 @@ mod tests {
                 "exists": true,
                 "branchExists": true,
                 "head": "f0e1d2c3b4a5968778695a4b3c2d1e0f11223344",
-                "uncommitted": 2,
-                "unpushed": 1,
-                "merged": false,
+                "uncommitted": 0,
+                "unpushed": 0,
+                "merged": true,
+                "unsavedHead": false,
+                "unlisted": false,
                 "otherSessions": 0,
+                "otherSessionTitles": [],
                 "canRetrySetup": state == "setup-failed",
                 "canSkipSetup": state == "setup" || state == "setup-failed",
                 "canViewSetupLog": state == "setup" || state == "setup-failed" || state == "ready",
+                "canRemove": state == "ready" || state == "setup-failed" || state == "missing",
+                "removalChoice": "branch",
                 "failure": if state == "setup-failed" {
                     json!({
                         "stage": "setup",
@@ -730,13 +1284,16 @@ mod tests {
                 },
                 "repositories": [],
                 "repositoriesOmitted": 0,
+                "addableRepositories": [
+                    { "handle": "0123456789abcdef0123456789abcdef", "name": "backend", "location": "backend" }
+                ],
                 "keptCount": 0
             }
         })
     }
 
     #[test]
-    fn phase_deserializes_all_wire_states() {
+    fn phase_and_removal_choice_deserialize_all_wire_values() {
         let pairs = [
             ("creating", WorktreePhase::Creating),
             ("setup", WorktreePhase::Setup),
@@ -750,6 +1307,18 @@ mod tests {
             let parsed: WorktreePhase = serde_json::from_value(json!(wire)).unwrap();
             assert_eq!(parsed, expected);
         }
+        assert_eq!(
+            serde_json::from_value::<RemovalChoice>(json!("branch")).unwrap(),
+            RemovalChoice::Branch
+        );
+        assert_eq!(
+            serde_json::from_value::<RemovalChoice>(json!("worktree")).unwrap(),
+            RemovalChoice::Worktree
+        );
+        assert_eq!(
+            serde_json::from_value::<RemovalChoice>(json!("atStake")).unwrap(),
+            RemovalChoice::AtStake
+        );
     }
 
     #[test]
@@ -759,101 +1328,136 @@ mod tests {
         state.loading = true;
         state.inspect_token = Some(10);
 
-        // Wrong row and wrong token must be ignored.
         assert!(!state.receive_inspect(2, 10, Ok(sample_worktree_json(1, "ready"))));
         assert!(!state.receive_inspect(1, 11, Ok(sample_worktree_json(1, "ready"))));
         assert!(state.snapshot.is_none());
 
-        // Exact row + token updates snapshot.
         assert!(state.receive_inspect(1, 10, Ok(sample_worktree_json(1, "setup-failed"))));
         assert_eq!(state.version, 1);
-        assert_eq!(
-            state.current_worktree().unwrap().state,
-            WorktreePhase::SetupFailed
-        );
+        let wt = state.current_worktree().unwrap();
+        assert_eq!(wt.state, WorktreePhase::SetupFailed);
+        assert!(wt.can_remove);
+        assert_eq!(wt.removal_choice, RemovalChoice::Branch);
+        assert_eq!(wt.addable_repositories.len(), 1);
 
-        // Switching row clears previous row's snapshot and pending confirmation.
-        state.confirm = Some(ConfirmTarget {
-            action: SetupAction::Retry,
+        state.remove_confirm = Some(RemoveConfirmState {
             version: 1,
-            branch: "kettu/fix-auth".into(),
-            phase: WorktreePhase::SetupFailed,
+            stop_others: true,
+            conflict: false,
+            git_refused: None,
         });
         state.bind_row(2);
         assert!(state.snapshot.is_none());
-        assert!(state.confirm.is_none());
+        assert!(state.remove_confirm.is_none());
         assert_eq!(state.version, 0);
     }
 
     #[test]
-    fn action_conflict_clears_confirmation_and_marks_dirty() {
+    fn remove_conflict_marks_confirm_conflict_and_dirty_for_recheck() {
         let mut state = State::default();
         state.bind_row(1);
         state.inspect_token = Some(4);
-        assert!(state.receive_inspect(1, 4, Ok(sample_worktree_json(3, "setup-failed"))));
-        state.confirm = Some(ConfirmTarget {
-            action: SetupAction::Retry,
+        assert!(state.receive_inspect(1, 4, Ok(sample_worktree_json(3, "ready"))));
+        state.remove_confirm = Some(RemoveConfirmState {
             version: 3,
-            branch: "kettu/fix-auth".into(),
-            phase: WorktreePhase::SetupFailed,
+            stop_others: false,
+            conflict: false,
+            git_refused: None,
         });
         state.action_pending = Some(PendingAction {
-            token: 5,
-            action: SetupAction::Retry,
+            token: 9,
+            action: WorktreeAction::RemoveDeleteBranch,
         });
-
-        let outcome = state.receive_action(1, 5, Err("conflict".into()));
-        assert_eq!(
+        let outcome = state.receive_action(1, 9, Err("conflict".into()));
+        assert!(matches!(
             outcome,
-            Some((SetupAction::Retry, Err("conflict".to_owned())))
-        );
-        assert!(state.confirm.is_none());
+            Some((WorktreeAction::RemoveDeleteBranch, Err(ref code))) if code == "conflict"
+        ));
+        assert!(state.remove_confirm.as_ref().is_some_and(|c| c.conflict));
         assert!(state.dirty);
-        assert_eq!(state.action_error.as_deref(), Some("conflict"));
     }
 
     #[test]
-    fn setup_log_rejects_stale_version_and_caps_buffer() {
+    fn remove_git_refused_is_decoded_as_failure_preserving_confirm_for_retry() {
         let mut state = State::default();
         state.bind_row(1);
-        state.inspect_token = Some(1);
-        assert!(state.receive_inspect(1, 1, Ok(sample_worktree_json(2, "setup"))));
-        state.log_open = true;
-        state.log_loading = true;
-        state.log_token = Some(2);
-
-        // Stale version response is ignored without overwriting text.
-        assert!(state.receive_log(
+        state.inspect_token = Some(4);
+        assert!(state.receive_inspect(1, 4, Ok(sample_worktree_json(3, "ready"))));
+        state.remove_confirm = Some(RemoveConfirmState {
+            version: 3,
+            stop_others: false,
+            conflict: false,
+            git_refused: None,
+        });
+        state.action_pending = Some(PendingAction {
+            token: 10,
+            action: WorktreeAction::RemoveKeepBranch,
+        });
+        let outcome = state.receive_action(
             1,
-            2,
+            10,
             Ok(json!({
-                "version": 1,
-                "log": "old output",
-                "end": 10,
-                "reset": true,
-                "truncated": false
+                "kind": "gitRefused",
+                "message": "fatal: failed to delete directory: Permission denied",
+                "truncated": true
             })),
+        );
+        assert!(matches!(
+            outcome,
+            Some((WorktreeAction::RemoveKeepBranch, Err(ref code))) if code == "git_refused"
         ));
-        assert!(state.log_text.is_none());
+        let confirm = state
+            .remove_confirm
+            .as_ref()
+            .expect("confirm stays open for retry");
+        assert!(!confirm.conflict);
+        let refused = confirm
+            .git_refused
+            .as_ref()
+            .expect("git_refused message saved");
+        assert!(refused.message.contains("Permission denied"));
+        assert!(refused.truncated);
+        assert!(!state.dirty);
+    }
 
-        // Matching version appends and caps keeping tail.
-        let huge = "x".repeat(MAX_CLIENT_LOG_CHARS + 50) + "TAIL";
-        state.log_loading = true;
-        state.log_token = Some(3);
-        assert!(state.receive_log(
+    #[test]
+    fn remove_success_clears_confirmation_and_returns_summary() {
+        let mut state = State::default();
+        state.bind_row(1);
+        state.inspect_token = Some(5);
+        assert!(state.receive_inspect(1, 5, Ok(sample_worktree_json(2, "ready"))));
+        state.remove_confirm = Some(RemoveConfirmState {
+            version: 2,
+            stop_others: false,
+            conflict: false,
+            git_refused: None,
+        });
+        state.action_pending = Some(PendingAction {
+            token: 12,
+            action: WorktreeAction::RemoveDeleteBranch,
+        });
+        let outcome = state.receive_action(
             1,
-            3,
+            12,
             Ok(json!({
-                "version": 2,
-                "log": huge,
-                "end": 30000,
-                "reset": true,
-                "truncated": false
+                "kind": "removed",
+                "branch": "kettu/fix-auth",
+                "state": "gone",
+                "deletedBranch": true,
+                "keptReasons": []
             })),
+        );
+        assert!(matches!(
+            outcome,
+            Some((
+                WorktreeAction::RemoveDeleteBranch,
+                Ok(Some(RemovedWorktreeSummary {
+                    deleted_branch: true,
+                    ..
+                }))
+            ))
         ));
-        let text = state.log_text.as_deref().unwrap();
-        assert_eq!(text.chars().count(), MAX_CLIENT_LOG_CHARS);
-        assert!(text.ends_with("TAIL"));
-        assert!(state.log_truncated);
+        assert!(state.remove_confirm.is_none());
+        assert!(state.dirty);
     }
 }

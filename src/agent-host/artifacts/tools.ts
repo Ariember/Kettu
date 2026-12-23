@@ -49,6 +49,8 @@ import {
 } from '@shared/artifact-comments'
 import { CLI_AGENTS_DEFAULT_LABEL, CLI_AGENTS_STARTER } from '@shared/cli-agents'
 import { isExternalStarter } from '@shared/external-mcp'
+import { pluginOfStarter } from '@shared/plugin-caller'
+import { SHEET_LIMITS } from '@shared/artifact-sheet'
 import {
   ARTIFACT_TYPES,
   type ArtifactTypeInfo,
@@ -102,8 +104,15 @@ export interface ExternalCallerInfo {
   starterId: string
   /** 客户端展示名（如 `claude-code`、`cursor` 或 `External MCP`）。 */
   label: string
-  /** 接入传输类型。 */
-  transport: 'bridge' | 'http'
+  /** 接入传输类型；`plugin` 为插件脚本经 `tools.call` 发起。 */
+  transport: 'bridge' | 'http' | 'plugin'
+}
+
+/** How a caller without a session says which project a tool works in, for the error that asks. */
+export function projectHint({ transport }: ExternalCallerInfo): string {
+  return transport === 'plugin'
+    ? 'Name the project in the call: tools.call(name, input, { project }).'
+    : 'Connect from a registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.'
 }
 
 /**
@@ -125,6 +134,8 @@ export interface ArtifactToolsDeps {
   store: ArtifactStore
   /** A session's title, null for one without a title, or undefined for one Kettu forgot. */
   sessionTitle(sessionId: string): string | null | undefined
+  /** The title of the plugin that wrote an artifact; null for one that is gone. */
+  pluginTitle?(pluginId: string): string | null
   /**
    * The session's running turn, compared by identity, so that what it reads or writes counts as
    * using the artifact only while that same turn runs. Null between turns.
@@ -1309,6 +1320,8 @@ export class ArtifactTools {
     if (sessionId === null || sessionId === NO_SESSION) return 'user'
     if (sessionId === CLI_AGENTS_STARTER) return CLI_AGENTS_DEFAULT_LABEL
     if (isExternalStarter(sessionId)) return 'External MCP'
+    const pluginId = pluginOfStarter(sessionId)
+    if (pluginId !== null) return this.deps.pluginTitle?.(pluginId) ?? 'A plugin'
     const known = this.deps.sessionTitle(sessionId)
     if (known === undefined) return 'Deleted session'
     return known ?? 'Untitled session'
@@ -1326,8 +1339,7 @@ export class ArtifactTools {
   private requireProject(caller: Caller): string {
     if (caller.external && caller.project === '') {
       throw invalid(
-        'Creating an artifact from external MCP requires a project directory. Connect from a ' +
-          'registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.',
+        `Creating an artifact outside a session needs a project. ${projectHint(caller.external)}`,
       )
     }
     return caller.project
@@ -1584,8 +1596,7 @@ export class ArtifactTools {
     if (caller.external && dir === '') {
       throw new ToolError(
         'invalid',
-        `${path}: reading local source files requires a working directory (connect from a ` +
-          'project folder or set the X-Kettu-Project HTTP header).',
+        `${path}: reading a source file needs a project’s folder. ${projectHint(caller.external)}`,
       )
     }
     try {
@@ -2307,6 +2318,11 @@ async function sheetFromFile(
   }
   const [path, bytes] = given[0]!
   const read = await readSheetFile(path, bytes)
+  if (read && 'failed' in read && read.failed === 'too_large') {
+    throw invalid(
+      `${path} is over the most a sheet holds: ${SHEET_LIMITS.rows} rows, ${SHEET_LIMITS.columns} columns, ${SHEET_LIMITS.cells} filled cells and 20 MiB.`,
+    )
+  }
   if (!read || 'failed' in read) {
     throw invalid(
       `${path} could not be read as ${path.toLowerCase().endsWith('.csv') ? 'UTF-8 CSV' : 'an Excel workbook'}.`,

@@ -1,5 +1,5 @@
-//! Compact local official protocol-bridge status, explicit install confirmation,
-//! and cancel/retry card placed next to agent protocol-conversion toggles.
+//! Compact local official protocol-bridge status, direct install/retry, and cancel card
+//! placed next to cross-protocol agent bindings (aligned with upstream `ProtocolBridgeRowStatus`).
 use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, relative};
 
 use super::super::controls::{
@@ -7,9 +7,7 @@ use super::super::controls::{
 };
 use crate::{
     Workbench,
-    providers_live::{
-        BridgeInstallConfirm, BridgePhase, BridgeSnapshot, progress_percent, safe_bridge_reason,
-    },
+    providers_live::{BridgePhase, BridgeSnapshot, progress_percent, safe_bridge_reason},
     ui::{Theme, col, icon, row},
 };
 
@@ -20,7 +18,6 @@ pub(super) struct BridgeCardState {
     pub(super) cancelling: bool,
     pub(super) failed: bool,
     pub(super) last_error: Option<String>,
-    pub(super) confirm: Option<BridgeInstallConfirm>,
 }
 
 impl BridgeCardState {
@@ -33,7 +30,6 @@ impl BridgeCardState {
             cancelling: b.is_cancelling(),
             failed: b.failed,
             last_error: b.last_error.clone(),
-            confirm: b.confirm,
         }
     }
 }
@@ -137,117 +133,13 @@ fn status_summary(t: Theme, state: &BridgeCardState) -> String {
                 .to_owned()
             } else {
                 t.tr(
-                    "Required for cross-protocol routes (e.g. Anthropic ↔ OpenAI). Installing verifies the official signature and never auto-enables conversion.",
-                    "跨协议转换（如 Anthropic ↔ OpenAI）需先安装官方签名组件。安装仅验证并落盘，不会自动开启任何转换开关。",
+                    "Required for cross-protocol routes (e.g. Anthropic ↔ OpenAI). Downloads and verifies the signed official bridge component automatically when conversion is enabled.",
+                    "跨协议路由（如 Anthropic ↔ OpenAI）需要官方签名协议转换组件。开启协议转换时会自动下载并校验，也可在此直接安装。",
                 )
                 .to_owned()
             }
         }
     }
-}
-
-fn render_install_confirm(
-    t: Theme,
-    narrow: bool,
-    snap: &BridgeSnapshot,
-    confirm: BridgeInstallConfirm,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let version_part = if snap.version.is_empty() {
-        t.tr("pinned official release", "仓库固定官方版本")
-            .to_owned()
-    } else {
-        format!("v{}", snap.version)
-    };
-    let summary = if t.zh {
-        format!(
-            "官方协议转换组件 · {version_part} · 官方签名清单与 SHA-256 摘要校验 · rev {}",
-            confirm.revision
-        )
-    } else {
-        format!(
-            "Official protocol bridge · {version_part} · Signed manifest & SHA-256 verification · rev {}",
-            confirm.revision
-        )
-    };
-    let warning = t.tr(
-        "Downloads the pinned official release into this profile only after your confirmation. Does not auto-enable protocol conversion on any agent or alter desktop sharing state.",
-        "仅在你确认后下载仓库固定版本并校验官方签名与摘要；不会自动开启任何智能体的协议转换，也不影响本机桌面共享状态。",
-    );
-
-    let body = col()
-        .flex_1()
-        .min_w_0()
-        .gap(px(4.))
-        .child(
-            row()
-                .gap(px(6.))
-                .child(icon("Shield01Icon", 14., t.c("settings-warn-ink")))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(t.ui - 0.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("shell-strong"))
-                        .child(t.tr(
-                            "Confirm downloading official protocol bridge",
-                            "确认下载并安装官方协议转换组件",
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .font_family("JetBrains Mono")
-                .text_size(px(t.ui - 2.))
-                .text_color(t.c("shell-ink"))
-                .child(SharedString::from(summary)),
-        )
-        .child(
-            div()
-                .text_size(px(t.ui - 1.5))
-                .line_height(px(16.))
-                .text_color(t.c("settings-warn-ink"))
-                .child(SharedString::from(warning.to_owned())),
-        );
-
-    let actions = row()
-        .gap(px(6.))
-        .flex_wrap()
-        .child(ghost_btn(
-            t,
-            "live-bridge-cancel-confirm",
-            t.tr("Cancel", "取消"),
-            cx,
-            |this, _, cx| this.cancel_provider_bridge_confirm(cx),
-        ))
-        .child(primary_btn(
-            t,
-            "live-bridge-confirm-install",
-            t.tr("Confirm install", "确认安装"),
-            Some("CheckmarkCircle02Icon"),
-            cx,
-            |this, _, cx| this.confirm_provider_bridge_install(cx),
-        ));
-
-    let inner = if narrow {
-        col().gap(px(8.)).child(body).child(actions)
-    } else {
-        row()
-            .gap(px(12.))
-            .justify_between()
-            .items_start()
-            .child(body)
-            .child(div().flex_shrink_0().child(actions))
-    };
-
-    div()
-        .px(px(14.))
-        .py(px(10.))
-        .bg(t.c("settings-warn-bg"))
-        .border_t_1()
-        .border_color(t.c("border-subtle"))
-        .child(inner)
 }
 
 fn render_bridge_error(
@@ -420,11 +312,11 @@ pub(super) fn render_bridge_card(
             };
             actions = actions.child(primary_btn(
                 t,
-                "live-bridge-stage-install",
+                "live-bridge-install",
                 install_label,
                 Some("Download01Icon"),
                 cx,
-                |this, _, cx| this.stage_provider_bridge_install(cx),
+                |this, _, cx| this.install_provider_bridge(cx),
             ));
         }
         actions = actions.child(ghost_btn(
@@ -469,12 +361,6 @@ pub(super) fn render_bridge_card(
         && state.snapshot.is_some()
     {
         box_card = box_card.child(render_bridge_error(t, narrow, code, state.busy, cx));
-    }
-
-    if let (Some(snap), Some(confirm)) = (state.snapshot.as_ref(), state.confirm)
-        && confirm.still_valid_for(snap)
-    {
-        box_card = box_card.child(render_install_confirm(t, narrow, snap, confirm, cx));
     }
 
     box_card

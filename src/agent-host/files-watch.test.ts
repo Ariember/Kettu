@@ -222,4 +222,76 @@ describe('FilesWatches native integration', () => {
     watches.stop()
     expect(fake.handles[0]!.closed).toBe(true)
   })
+
+  it('delivers changed entry names, supports partialFolders, and honors reconcileOnOpen=false with ready()', async () => {
+    vi.useFakeTimers()
+    const fake = createFakeNativeKernel()
+    const events: Array<{ portId: string; projectPath: string; names: readonly string[] | null }> =
+      []
+    const watches = new FilesWatches({
+      platform: 'linux',
+      debounceMs: 20,
+      intervalMs: 50,
+      reconcileOnOpen: false,
+      nativeWatch: fake.kernel,
+      changed: (portId, projectPath, names) => events.push({ portId, projectPath, names }),
+      log: () => {},
+    })
+
+    watches.add('/repo', 'p1', '/repo')
+    await watches.ready('/repo')
+    await vi.advanceTimersByTimeAsync(100)
+    // reconcileOnOpen=false suppresses the initial post-open reconcile notification.
+    expect(events).toEqual([])
+
+    // partialFolders parents are included in per-folder native targets on Linux.
+    watches.listed('/repo', {
+      paths: ['src/a.ts'],
+      folders: [],
+      ignoredFolders: [],
+      partialFolders: ['packages/app/data'],
+      truncated: true,
+    })
+    await vi.waitFor(() => expect(fake.handles[0]!.targetUpdates).toHaveLength(1))
+    expect(fake.handles[0]!.targetUpdates[0]!.map((t) => t.id)).toEqual([
+      '',
+      'packages',
+      'src',
+      'packages/app',
+    ])
+
+    // Batches all visible entry paths in a single change event instead of stopping at the first.
+    fake.handles[0]!.emit({
+      kind: 'change',
+      entries: [
+        { targetId: '', path: 'README.md' },
+        { targetId: 'src', path: 'a.ts' },
+      ],
+      truncated: false,
+      rescan: false,
+      fatal: false,
+    })
+    await vi.advanceTimersByTimeAsync(25)
+    expect(events).toEqual([
+      { portId: 'p1', projectPath: '/repo', names: ['README.md', 'src/a.ts'] },
+    ])
+    events.length = 0
+
+    // notify(root) and truncated events pass null for names.
+    watches.notify('/repo')
+    expect(events).toEqual([{ portId: 'p1', projectPath: '/repo', names: null }])
+    events.length = 0
+
+    fake.handles[0]!.emit({
+      kind: 'change',
+      entries: [{ targetId: '', path: 'a.ts' }],
+      truncated: true,
+      rescan: false,
+      fatal: false,
+    })
+    await vi.advanceTimersByTimeAsync(60)
+    expect(events).toEqual([{ portId: 'p1', projectPath: '/repo', names: null }])
+
+    watches.stop()
+  })
 })

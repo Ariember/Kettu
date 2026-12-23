@@ -15,7 +15,9 @@ import type { AgentId } from '@shared/agents'
 import type { Routine, RoutineRun } from '@shared/routines'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { FromSession, UserContent } from '@shared/thread'
-import { BotManager, type BotManagerDeps, type BotSessionBridge } from './manager'
+import { BotManager } from './manager'
+import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
+import { BotStorage } from './storage'
 
 function makeHostSettings(): HostSettings {
   return {
@@ -201,6 +203,53 @@ describe('Bot work hold release and reconciliation (#5864)', () => {
   afterEach(async () => {
     for (const made of managers.splice(0)) await made.dispose()
     await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('leaves work cut off between two scheduled runs to the user unless an update cut it off', async () => {
+    for (const [reason, resumed] of [
+      ['restart', false],
+      ['crash', false],
+      ['update', true],
+    ] as const) {
+      const first = makeManager()
+      await first.load()
+      const bot = await first.create({
+        name: `Loop Bot ${reason}`,
+        handle: `loop-${reason}`,
+        agentId: 'claude-code',
+        grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+        limits: { ...DEFAULT_BOT_LIMITS, maxConcurrent: 2 },
+      })
+      const req = await first.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/Users/dev/app',
+        title: `Watch CI ${reason}`,
+        prompt: 'Check CI every 5 minutes',
+      })
+      await first.dispose()
+
+      clock += 5_000
+      fake.workStates.set(req.sessionId!, {
+        status: 'closed',
+        permissionCount: 0,
+        error: null,
+        lastTurnEndedAt: clock - 2_000,
+        workPending: false,
+        interrupted: { at: clock - 1_000, reason, waitingBackground: true, scheduled: true },
+      })
+
+      const second = makeManager()
+      await second.load()
+      await vi.waitFor(() => {
+        const line = resumed ? 'was cut off and resumed' : 'it waits for the user'
+        expect(logs.some((l) => l.message.includes(req.id) && l.message.includes(line))).toBe(true)
+      })
+      expect(logs.some((l) => l.message.includes(`${req.id} was cut off and resumed`))).toBe(
+        resumed,
+      )
+      await second.dispose()
+    }
   })
 
   it('retries skipped request-failed worktree cleanup once idle and releases bot work hold after cut-off resume', async () => {
@@ -824,6 +873,46 @@ describe('Bot work hold release and reconciliation (#5864)', () => {
     expect(reconciled.endedAt).not.toBeNull()
   })
 
+  it('finishes work once nothing is owed to it and never reopens it for a late result (#7862)', async () => {
+    const manager = makeManager()
+    await manager.load()
+    const bot = await manager.create({
+      name: 'Ops Bot',
+      handle: 'ops',
+      agentId: 'codex',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+      limits: { ...DEFAULT_BOT_LIMITS, maxConcurrent: 2 },
+    })
+    await manager.sendMain({ botId: bot.id, text: 'Restart nginx' })
+    const request = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Restart nginx',
+      prompt: 'Restart nginx over SSH',
+    })
+    clock += 1_000
+    const update = {
+      sessionId: request.sessionId!,
+      status: 'ready' as const,
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn' as const,
+    }
+    const statusOf = async () =>
+      (await manager.workOf(bot.id)).find((item) => item.id === request.id)?.status
+
+    await manager.onLocalSessionUpdate({ ...update, workPending: true })
+    expect(await statusOf()).toBe('running')
+    await manager.onLocalSessionUpdate({ ...update, workPending: false })
+    expect(await statusOf()).toBe('delivered')
+
+    await manager.onLocalSessionUpdate({ ...update, workPending: true })
+    expect(await statusOf()).toBe('delivered')
+    await manager.onLocalSessionUpdate({ ...update, status: 'running', workPending: false })
+    expect(await statusOf()).toBe('delivered')
+  })
+
   it('keeps a Bot-bound routine running on pre-turn ready (lastTurnEndedAt === null) until its first turn finishes (#6943)', async () => {
     const manager = makeManager()
     await manager.load()
@@ -1431,12 +1520,16 @@ describe('Bot work hold release and reconciliation (#5864)', () => {
     expect(req3.archivedAt).toBe(clock + 90)
     expect(dispatchCounts.get(req3.id)).toBe(1)
 
-    // Verify bots-requests.json persisted the adopted sessionId, startedAt, and statuses cleanly.
-    const rawLedger = JSON.parse(
-      await readFile(path.join(tmpDir, 'state', 'bots-requests.json'), 'utf8'),
-    ) as { requests: BotRequest[] }
-    const saved1 = rawLedger.requests.find((r) => r.id === req1.id)!
-    const saved2 = rawLedger.requests.find((r) => r.id === req2.id)!
+    // Verify the adopted sessionId, startedAt, and statuses were saved cleanly.
+    const checkStorage = new BotStorage(tmpDir, () => {})
+    let savedRequests: Awaited<ReturnType<BotStorage['loadRequests']>>
+    try {
+      savedRequests = await checkStorage.loadRequests()
+    } finally {
+      await checkStorage.close()
+    }
+    const saved1 = savedRequests.find((r) => r.id === req1.id)!
+    const saved2 = savedRequests.find((r) => r.id === req2.id)!
     expect(saved1).toMatchObject({
       status: 'running',
       sessionId: 'win-sess-running-1',
@@ -1956,7 +2049,11 @@ describe('Bot work hold release and reconciliation (#5864)', () => {
             return {
               ok: false,
               code: 'failed',
-              message: 'Channel frame exceeded 32 MiB limit',
+              // The dispatch's own probe comes first and logs its failure apart from the sweeps'.
+              message:
+                findCalls.length === 1
+                  ? 'Probe after dispatch failed'
+                  : 'Channel frame exceeded 32 MiB limit',
             }
           }
           if (probeMode === 'malformed') {
@@ -1997,7 +2094,6 @@ describe('Bot work hold release and reconciliation (#5864)', () => {
     expect(dispatchCount).toBe(1)
 
     // 2. Both host_online and periodic waiting_host reconciliation ticks fail closed on `failed`.
-    logs.length = 0
     await manager.onRemoteEvent({
       kind: 'host_online',
       hostId: 'win11-31',
@@ -2367,8 +2463,6 @@ describe('Bot work hold release and reconciliation (#5864)', () => {
       return m
     }
 
-    const ledgerPath = path.join(tmpDir, 'state', 'bots-requests.json')
-
     // 1. Initial dispatch creates remote-attempt-1, which then fails remotely.
     const manager1 = createManager()
     await manager1.load()
@@ -2418,12 +2512,15 @@ describe('Bot work hold release and reconciliation (#5864)', () => {
     expect(retried1.sessionId).toBeNull()
     expect(retried1.ignoredRemoteSessionIds).toEqual(['remote-attempt-1'])
 
-    const savedAfterRetry1 = JSON.parse(await readFile(ledgerPath, 'utf8')) as {
-      requests: BotRequest[]
+    const checkStorage = new BotStorage(tmpDir, () => {})
+    try {
+      const savedAfterRetry1 = await checkStorage.loadRequests()
+      expect(savedAfterRetry1.find((r) => r.id === req.id)?.ignoredRemoteSessionIds).toEqual([
+        'remote-attempt-1',
+      ])
+    } finally {
+      await checkStorage.close()
     }
-    expect(savedAfterRetry1.requests.find((r) => r.id === req.id)?.ignoredRemoteSessionIds).toEqual(
-      ['remote-attempt-1'],
-    )
 
     // 3. Restart Kettu (dispose and recreate BotManager from persisted storage).
     await manager1.dispose()

@@ -494,6 +494,39 @@ describe('Cline tool facts', () => {
     })
   })
 
+  it('resolves apply_patch targets for both Windows and deduplicated POSIX cwds', () => {
+    const winPatch = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '@@',
+      '-old',
+      '+new',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { input: winPatch }, 'C:\\work\\app')).toMatchObject({
+      title: "Edit file 'docs\\guide.md'",
+      toolKind: 'edit',
+      locations: [{ path: 'C:\\work\\app\\docs\\guide.md' }],
+      content: [
+        { type: 'diff', path: 'C:\\work\\app\\docs\\guide.md', oldText: 'old', newText: 'new' },
+      ],
+    })
+
+    const dedupPatch = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '*** Update File: /work/app/docs/guide.md',
+      '@@',
+      '-a',
+      '+b',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { input: dedupPatch }, CWD)).toMatchObject({
+      title: "Edit file 'docs/guide.md'",
+      locations: [{ path: '/work/app/docs/guide.md' }],
+    })
+  })
+
   it('reads what a tool returned as text', () => {
     expect(outputText([{ query: 'a', result: 'one', success: true }, { error: 'two' }])).toBe(
       'one\ntwo',

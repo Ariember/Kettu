@@ -237,6 +237,68 @@ export async function verifyReplicaStreamAppend({ ReplicaManager }) {
 
     await manager.close()
   }
+
+  // 3. Live ReplicaManager resolves user entries with from.handoff via reviewEntry()
+  //    and rejects ordinary user entries.
+  {
+    const session = makeSession({ id: 'sess-handoff-replica' })
+    let clientMessages = []
+    const port = {
+      async request(method) {
+        if (method === 'sessions.open') {
+          return {
+            session,
+            entries: [
+              { kind: 'user', id: 'u-normal', content: [{ type: 'text', text: 'Run check' }] },
+              {
+                kind: 'user',
+                id: 'u-handoff',
+                content: [{ type: 'text', text: 'raw handoff body' }],
+                from: {
+                  sessionId: 'sess-bot',
+                  title: 'Ops Bot',
+                  ended: { agentName: 'Codex', stopReason: 'end_turn' },
+                  handoff: {
+                    id: 'ho-rep-1',
+                    botId: 'bot-rep-1',
+                    name: 'Ops Bot',
+                    title: 'Staging audit',
+                    status: 'completed',
+                    result: 'All green.',
+                    tookMs: 5_000,
+                    files: [{ name: 'audit.md', path: 'out/audit.md', bytes: 1024 }],
+                  },
+                },
+              },
+            ],
+            seq: 1,
+            older: null,
+            plan: null,
+          }
+        }
+        return undefined
+      },
+    }
+    const manager = new ReplicaManager({
+      port,
+      projectPath: null,
+      live: true,
+      batchWindowMs: 5,
+      emit: (frame) => {
+        if (frame.op === 'thread') clientMessages = applyFrame(clientMessages, frame)
+      },
+    })
+    await manager.attachNewSession(0, session.id)
+    assert.equal(clientMessages.length, 2)
+    assert.equal(clientMessages[0].kind, 'user')
+    assert.equal(clientMessages[1].kind, 'tool')
+    assert.equal(clientMessages[1].info?.review?.kind, 'bot_handoff_result')
+    assert.equal(manager.reviewEntry(0, session.id, clientMessages[0].anchor), undefined)
+    const resolved = manager.reviewEntry(0, session.id, clientMessages[1].anchor)
+    assert.equal(resolved?.kind, 'user')
+    assert.equal(resolved?.id, 'u-handoff')
+    await manager.close()
+  }
 }
 
 if (import.meta.main) {

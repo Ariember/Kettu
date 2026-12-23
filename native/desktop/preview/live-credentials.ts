@@ -6,7 +6,7 @@ import { lstat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import type { HostToMain } from '@shared/host-control'
 import { writeLog } from '@shared/log/process-log'
-import type { MarketServer } from '@shared/marketplace'
+import type { MarketKeyState, MarketKeysPatch, MarketServer } from '@shared/marketplace'
 import type { McpInstallEntry } from '@shared/mcp-discovery'
 import type { AgentHost } from '../../../src/agent-host/host'
 import { privateFolder } from '../../../src/daemon/key'
@@ -131,6 +131,7 @@ function pushMarketKeys(host: Pick<AgentHost, 'setMarketKeys'>, contents: Market
       contents.botChannelSecrets,
       contents.providerKeys,
       contents.providerKeysPlainText,
+      contents.providerKeyAddresses,
     )
   } catch {
     logCode('warn', 'credentials_host_push_failed')
@@ -281,7 +282,7 @@ export class LiveCredentials {
           message.callId,
           host,
           (error) => host.providerKeyResult(message.callId, error),
-          () => this.store.setProviderKey(message.providerId, message.value),
+          () => this.store.setProviderKey(message.providerId, message.value, message.addresses),
         )
         return true
       case 'host:market-oauth':
@@ -317,6 +318,7 @@ export class LiveCredentials {
       assertAlive()
       const {
         providerKeys,
+        providerKeyAddresses,
         values,
         oauth,
         agentEnv,
@@ -326,6 +328,7 @@ export class LiveCredentials {
       } = this.store.contentsForHost()
       return {
         providerKeys,
+        providerKeyAddresses,
         mcpValues: values,
         mcpOauth: oauth,
         agentEnv,
@@ -429,6 +432,66 @@ export class LiveCredentials {
         if (publishFailed && error === publishError) {
           throw error instanceof PreviewError ? error : new PreviewError('request_failed')
         }
+        const code = mapCredentialError(error)
+        logCode('warn', code)
+        throw mapCredentialErrorToPreviewError(code)
+      }
+    })
+  }
+
+  marketKeyState(): MarketKeyState {
+    return this.store.state()
+  }
+
+  agentEnvState(): Record<string, string[]> {
+    return this.store.agentEnvState()
+  }
+
+  /**
+   * Sets or clears individual declared MCP server secret inputs on the serialized MarketKeys
+   * queue, aligning with upstream `marketplace.setKeys` without leaking secrets or raw errors.
+   */
+  async setMarketKeys(patch: MarketKeysPatch): Promise<MarketKeyState> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    return this.runExclusive(async () => {
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const hasSecretWrite =
+        patch !== null &&
+        typeof patch === 'object' &&
+        patch.values !== null &&
+        typeof patch.values === 'object' &&
+        Object.values(patch.values).some((v) => typeof v === 'string' && v.trim().length > 0)
+      try {
+        if (hasSecretWrite && !(await this.cipher.available())) {
+          throw new MarketKeysError('unavailable', 'cannot encrypt')
+        }
+        await this.prepareWrite()
+        if (this.closed) throw new PreviewError('operation_restricted')
+        return await this.store.set(patch)
+      } catch (error) {
+        const code = mapCredentialError(error)
+        logCode('warn', code)
+        throw mapCredentialErrorToPreviewError(code)
+      }
+    })
+  }
+
+  /**
+   * Sets or clears a single agent environment variable in MarketKeys on the serialized queue,
+   * aligning with upstream `marketplace.setAgentEnv`.
+   */
+  async setAgentEnv(agentId: string, variable: string, value: string | null): Promise<void> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    await this.runExclusive(async () => {
+      if (this.closed) throw new PreviewError('operation_restricted')
+      try {
+        if (typeof value === 'string' && value.length > 0 && !(await this.cipher.available())) {
+          throw new MarketKeysError('unavailable', 'cannot encrypt')
+        }
+        await this.prepareWrite()
+        if (this.closed) throw new PreviewError('operation_restricted')
+        await this.store.setAgentEnv(agentId, variable, value)
+      } catch (error) {
         const code = mapCredentialError(error)
         logCode('warn', code)
         throw mapCredentialErrorToPreviewError(code)

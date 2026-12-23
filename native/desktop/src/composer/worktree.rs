@@ -26,12 +26,162 @@ const DEFAULT_BRANCH_TEMPLATE: &str = "kettu/{slug}";
 const EXAMPLE_SLUG: &str = "fix-rss-feed-dates";
 const MAX_BRANCH_LENGTH: usize = 100;
 const MAX_BRANCH_TEMPLATE_LENGTH: usize = 200;
+pub(crate) const WORKTREE_DEFAULT_REPO_LIMIT: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct CreateWorktree {
-    pub base: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+#[serde(untagged)]
+pub(crate) enum CreateWorktree {
+    New {
+        base: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repositories: Option<Vec<String>>,
+    },
+    Existing {
+        path: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorktreeRepoCandidate {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub is_cwd: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultRepositories {
+    All,
+    List(Vec<String>),
+}
+
+impl DefaultRepositories {
+    fn from_wire(value: Option<Value>) -> Option<Self> {
+        match value? {
+            Value::String(s) if s == "all" => Some(Self::All),
+            Value::Array(items) => {
+                let paths: Vec<String> = items
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .filter(|p| !p.trim().is_empty())
+                    .collect();
+                Some(Self::List(paths))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn default_selected_worktree_repos(
+    candidates: &[WorktreeRepoCandidate],
+    setting: Option<&DefaultRepositories>,
+    limit: usize,
+) -> Vec<String> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    match setting {
+        Some(DefaultRepositories::All) => candidates.iter().map(|c| c.path.clone()).collect(),
+        Some(DefaultRepositories::List(saved)) => candidates
+            .iter()
+            .filter(|c| saved.iter().any(|s| same_worktree_folder(s, &c.path)))
+            .map(|c| c.path.clone())
+            .collect(),
+        None => {
+            if candidates.len() <= limit {
+                candidates.iter().map(|c| c.path.clone()).collect()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_selected_worktree_repos(
+    candidates: &[WorktreeRepoCandidate],
+    user_picked: Option<&[String]>,
+    setting: Option<&DefaultRepositories>,
+    limit: usize,
+) -> Vec<String> {
+    match user_picked {
+        None => default_selected_worktree_repos(candidates, setting, limit),
+        Some(picked) => candidates
+            .iter()
+            .filter(|c| picked.iter().any(|p| same_worktree_folder(p, &c.path)))
+            .map(|c| c.path.clone())
+            .collect(),
+    }
+}
+
+/// Resolves which repository supplies the worktree base-branch list and default base,
+/// mirroring upstream `worktree-repos.ts::resolveWorktreeBaseRepo`.
+pub(crate) fn resolve_worktree_base_repo(
+    project: &str,
+    multi_repo: bool,
+    selected_repos: &[String],
+) -> Option<String> {
+    if !multi_repo {
+        return (!project.is_empty()).then(|| project.to_owned());
+    }
+    if selected_repos.is_empty() {
+        return None;
+    }
+    if selected_repos.len() == 1 {
+        return Some(selected_repos[0].clone());
+    }
+    if !project.is_empty() {
+        let mut best: Option<(&str, usize)> = None;
+        for repo in selected_repos {
+            if is_cwd_within_worktree(project, repo) {
+                let len = repo.len();
+                if best.is_none_or(|(_, best_len)| len > best_len) {
+                    best = Some((repo.as_str(), len));
+                }
+            }
+        }
+        if let Some((path, _)) = best {
+            return Some(path.to_owned());
+        }
+    }
+    Some(selected_repos[0].clone())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExistingWorktreeSelection {
+    pub path: String,
+    pub branch: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorktreeBranchAction {
+    pub mode: String,
+    #[serde(default)]
+    pub open_session_id: Option<String>,
+    #[serde(default)]
+    pub open_session_title: Option<String>,
+    #[serde(default)]
+    pub project_path: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PickedWorktreeBranch {
+    pub branch: String,
+    pub open_session_idx: Option<usize>,
+    pub open_session_title: Option<String>,
+    pub target_project: Option<String>,
+    pub worktree_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -166,6 +316,194 @@ impl SessionWorktree {
         }
         Some(self.cwd.as_deref().unwrap_or(self.path.as_str()))
     }
+
+    pub(crate) fn is_usable_existing(&self) -> bool {
+        !self.is_unreadable()
+            && !matches!(
+                self.state.as_str(),
+                "removed" | "gone" | "missing" | "setup-failed"
+            )
+    }
+}
+
+pub(crate) fn same_worktree_folder(a: &str, b: &str) -> bool {
+    let windows = a.contains('\\')
+        || b.contains('\\')
+        || a.as_bytes()
+            .get(1)
+            .is_some_and(|c| *c == b':' && a.as_bytes()[0].is_ascii_alphabetic())
+        || b.as_bytes()
+            .get(1)
+            .is_some_and(|c| *c == b':' && b.as_bytes()[0].is_ascii_alphabetic());
+    let norm = |folder: &str| {
+        let slashed = folder.replace('\\', "/");
+        let trimmed = slashed.trim_end_matches('/');
+        if windows {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+pub(crate) fn worktree_folder_basename(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DraftWhere {
+    #[default]
+    Local,
+    Worktree,
+    Existing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeTrayState {
+    pub effective_where: DraftWhere,
+    pub active_existing: Option<ExistingWorktreeSelection>,
+    pub listed_existing: Option<ExistingWorktreeSelection>,
+}
+
+pub(crate) fn resolve_worktree_tray_state(
+    existing: Option<&ExistingWorktreeSelection>,
+    manual: Option<DraftWhere>,
+    fallback_where: Where,
+    host_supports_existing: bool,
+) -> WorktreeTrayState {
+    let listed_existing = host_supports_existing.then(|| existing.cloned()).flatten();
+    if let Some(listed) = &listed_existing
+        && manual == Some(DraftWhere::Existing)
+    {
+        return WorktreeTrayState {
+            effective_where: DraftWhere::Existing,
+            active_existing: Some(listed.clone()),
+            listed_existing,
+        };
+    }
+    let effective_where = match manual {
+        Some(DraftWhere::Local) => DraftWhere::Local,
+        Some(DraftWhere::Worktree) => DraftWhere::Worktree,
+        _ => match fallback_where {
+            Where::Local => DraftWhere::Local,
+            Where::Worktree => DraftWhere::Worktree,
+        },
+    };
+    WorktreeTrayState {
+        effective_where,
+        active_existing: None,
+        listed_existing,
+    }
+}
+
+pub(crate) fn resolve_picked_worktree_branch(
+    branch_name: &str,
+    wire_action: Option<&WorktreeBranchAction>,
+    sessions: &[crate::session::Session],
+    active: usize,
+    current_project: &str,
+) -> Option<PickedWorktreeBranch> {
+    if let Some(act) = wire_action {
+        let open_session_idx = act
+            .open_session_id
+            .as_deref()
+            .and_then(|id| {
+                sessions.iter().position(|s| {
+                    !s.archived && s.session_available() && s.live.session_key() == Some(id)
+                })
+            })
+            .or_else(|| {
+                let wt_path = act.worktree_path.as_deref()?;
+                sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, s)| {
+                        *idx != active
+                            && !s.archived
+                            && s.session_available()
+                            && s.worktree
+                                .as_ref()
+                                .is_some_and(|wt| same_worktree_folder(&wt.path, wt_path))
+                    })
+                    .max_by_key(|(_, s)| s.started_at)
+                    .map(|(idx, _)| idx)
+            });
+        let open_session_title = open_session_idx
+            .and_then(|idx| sessions.get(idx))
+            .map(|s| {
+                s.generated_title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(&s.title)
+                    .to_owned()
+            })
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| act.open_session_title.clone());
+        if act.mode == "actions"
+            && let (Some(project_path), Some(worktree_path)) =
+                (act.project_path.as_ref(), act.worktree_path.as_ref())
+        {
+            return Some(PickedWorktreeBranch {
+                branch: act
+                    .branch
+                    .clone()
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| branch_name.to_owned()),
+                open_session_idx,
+                open_session_title,
+                target_project: Some(project_path.clone()),
+                worktree_path: Some(worktree_path.clone()),
+            });
+        }
+        if open_session_idx.is_some() {
+            return Some(PickedWorktreeBranch {
+                branch: branch_name.to_owned(),
+                open_session_idx,
+                open_session_title,
+                target_project: None,
+                worktree_path: None,
+            });
+        }
+    }
+    if current_project.is_empty() {
+        return None;
+    }
+    let matched_idx = sessions
+        .iter()
+        .enumerate()
+        .filter(|(idx, s)| {
+            *idx != active
+                && !s.archived
+                && s.session_available()
+                && same_worktree_folder(&s.project, current_project)
+                && s.worktree
+                    .as_ref()
+                    .is_some_and(|wt| wt.branch == branch_name)
+        })
+        .max_by_key(|(_, s)| s.started_at)
+        .map(|(idx, _)| idx)?;
+    let session = &sessions[matched_idx];
+    let wt = session.worktree.as_ref()?;
+    let title = session
+        .generated_title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(&session.title)
+        .to_owned();
+    let usable = wt.is_usable_existing();
+    Some(PickedWorktreeBranch {
+        branch: branch_name.to_owned(),
+        open_session_idx: Some(matched_idx),
+        open_session_title: (!title.trim().is_empty()).then_some(title),
+        target_project: usable.then(|| session.project.clone()),
+        worktree_path: usable.then(|| wt.path.clone()),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,9 +550,17 @@ pub(crate) struct RepoWorkspace {
     pub branch_template: String,
     pub default_workspace: ProjectWorkspaceOverride,
     pub template_failed: bool,
+    pub multi_repo: bool,
+    pub plain_root: bool,
+    pub candidates: Vec<WorktreeRepoCandidate>,
+    pub default_repositories: Option<DefaultRepositories>,
 }
 
 impl RepoWorkspace {
+    pub(crate) fn has_local_git(&self) -> bool {
+        !self.plain_root && (self.branch.is_some() || self.oid.is_some())
+    }
+
     pub(crate) fn current_base(&self) -> Option<&str> {
         self.branch.as_deref().or(self.oid.as_deref())
     }
@@ -249,6 +595,8 @@ pub(crate) struct LocalBranch {
     pub committed_at: Option<i64>,
     #[serde(default)]
     pub in_worktree: bool,
+    #[serde(default)]
+    pub worktree_action: Option<WorktreeBranchAction>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -634,6 +982,10 @@ fn demo_workspace(branch: &str, oid: &str) -> RepoWorkspace {
         branch_template: DEFAULT_BRANCH_TEMPLATE.to_owned(),
         default_workspace: ProjectWorkspaceOverride::Inherit,
         template_failed: false,
+        multi_repo: false,
+        plain_root: false,
+        candidates: Vec::new(),
+        default_repositories: None,
     }
 }
 
@@ -661,6 +1013,7 @@ fn demo_branches(current: &str, oid: &str) -> WorkspaceBranches {
                 oid: Some(hash.to_owned()),
                 committed_at: Some(at),
                 in_worktree: in_wt,
+                worktree_action: None,
             })
             .collect(),
         remote_branches: vec![
@@ -687,6 +1040,7 @@ pub(crate) struct State {
     status_failed: bool,
     status_dirty: bool,
     pub(super) branches: Option<WorkspaceBranches>,
+    branches_repo: Option<String>,
     branches_pending: Option<u32>,
     branches_error: bool,
     switching: Option<(u32, String, bool)>,
@@ -694,9 +1048,12 @@ pub(crate) struct State {
     template_saving: Option<(u32, String, String)>,
     template_save_error: Option<String>,
     prefix_dirty: bool,
-    manual: HashMap<String, Where>,
+    manual: HashMap<String, DraftWhere>,
+    existing: HashMap<String, ExistingWorktreeSelection>,
+    picked_worktree: Option<PickedWorktreeBranch>,
     remembered: HashMap<String, Where>,
     base: HashMap<String, String>,
+    selected_repos: HashMap<String, Vec<String>>,
     pub(super) slug: String,
     demo_branch: HashMap<String, String>,
     demo_template: HashMap<String, String>,
@@ -802,6 +1159,7 @@ impl State {
             status_failed: false,
             status_dirty: false,
             branches: None,
+            branches_repo: None,
             branches_pending: None,
             branches_error: false,
             switching: None,
@@ -810,8 +1168,11 @@ impl State {
             template_save_error: None,
             prefix_dirty: false,
             manual: HashMap::new(),
+            existing: HashMap::new(),
+            picked_worktree: None,
             remembered: HashMap::new(),
             base: HashMap::new(),
+            selected_repos: HashMap::new(),
             slug: String::new(),
             demo_branch: HashMap::new(),
             demo_template: HashMap::new(),
@@ -836,6 +1197,7 @@ impl State {
         self.status_failed = false;
         self.status_dirty = false;
         self.branches = None;
+        self.branches_repo = None;
         self.branches_pending = None;
         self.branches_error = false;
         self.switching = None;
@@ -843,6 +1205,7 @@ impl State {
         self.template_saving = None;
         self.template_save_error = None;
         self.prefix_dirty = false;
+        self.picked_worktree = None;
         self.page = Page::Home;
     }
 
@@ -859,11 +1222,29 @@ impl State {
 
     pub(crate) fn clear_after_create(&mut self, project: &str) {
         self.manual.remove(project);
+        self.existing.remove(project);
+        self.picked_worktree = None;
         self.slug.clear();
+    }
+
+    pub(crate) fn select_existing_worktree(
+        &mut self,
+        project: &str,
+        selection: ExistingWorktreeSelection,
+    ) {
+        self.existing.insert(project.to_owned(), selection);
+        self.manual.insert(project.to_owned(), DraftWhere::Existing);
+    }
+
+    pub(crate) fn choose_existing_where(&mut self, project: &str) {
+        if self.existing.contains_key(project) {
+            self.manual.insert(project.to_owned(), DraftWhere::Existing);
+        }
     }
 
     pub(crate) fn reset_for_open(&mut self) {
         self.page = Page::Home;
+        self.picked_worktree = None;
         self.switch_error = None;
         self.template_save_error = None;
         self.prefix_dirty = false;
@@ -885,6 +1266,7 @@ impl State {
         self.status_failed = false;
         self.status_dirty = false;
         self.branches = None;
+        self.branches_repo = None;
         self.branches_pending = None;
         self.branches_error = false;
         self.switching = None;
@@ -892,6 +1274,7 @@ impl State {
         self.template_saving = None;
         self.template_save_error = None;
         self.prefix_dirty = false;
+        self.picked_worktree = None;
         self.page = Page::Home;
     }
 
@@ -915,16 +1298,88 @@ impl State {
         }
     }
 
-    pub(crate) fn effective_where(&self, project: &str, global_policy: usize) -> Where {
+    pub(crate) fn tray_state(
+        &self,
+        project: &str,
+        global_policy: usize,
+        host_supports_existing: bool,
+    ) -> WorktreeTrayState {
         let project_override = self
             .repo(project)
             .map_or(ProjectWorkspaceOverride::Inherit, |r| r.default_workspace);
-        resolve_where(
-            self.manual.get(project).copied(),
+        let fallback_where = resolve_where(
+            None,
             project_override,
             global_policy,
             self.remembered.get(project).copied(),
+        );
+        resolve_worktree_tray_state(
+            self.existing.get(project),
+            self.manual.get(project).copied(),
+            fallback_where,
+            host_supports_existing,
         )
+    }
+
+    pub(crate) fn selected_repos_for(&self, project: &str, repo: &RepoWorkspace) -> Vec<String> {
+        if !repo.multi_repo {
+            return Vec::new();
+        }
+        resolve_selected_worktree_repos(
+            &repo.candidates,
+            self.selected_repos.get(project).map(Vec::as_slice),
+            repo.default_repositories.as_ref(),
+            WORKTREE_DEFAULT_REPO_LIMIT,
+        )
+    }
+
+    pub(crate) fn active_base_repo(&self, project: &str, repo: &RepoWorkspace) -> Option<String> {
+        if !repo.multi_repo {
+            return (!project.is_empty()).then(|| project.to_owned());
+        }
+        let selected = self.selected_repos_for(project, repo);
+        resolve_worktree_base_repo(project, true, &selected)
+    }
+
+    pub(crate) fn default_base_for_target(
+        &self,
+        project: &str,
+        repo: &RepoWorkspace,
+        target_repo: &str,
+    ) -> Option<String> {
+        if same_worktree_folder(target_repo, project) && repo.has_local_git() {
+            return repo.current_base().map(str::to_owned);
+        }
+        if self
+            .branches_repo
+            .as_deref()
+            .is_some_and(|loaded| same_worktree_folder(loaded, target_repo))
+            && let Some(list) = self.branches.as_ref()
+            && let Some(cur) = list.branches.iter().find(|b| b.current)
+        {
+            return Some(cur.name.clone());
+        }
+        if let Some(cand) = repo
+            .candidates
+            .iter()
+            .find(|c| same_worktree_folder(&c.path, target_repo))
+            && let Some(branch) = &cand.branch
+        {
+            return Some(branch.clone());
+        }
+        Some("HEAD".to_owned())
+    }
+
+    pub(crate) fn chosen_base_for_target(
+        &self,
+        project: &str,
+        repo: &RepoWorkspace,
+        target_repo: &str,
+    ) -> Option<String> {
+        self.base
+            .get(target_repo)
+            .cloned()
+            .or_else(|| self.default_base_for_target(project, repo, target_repo))
     }
 
     pub(crate) fn chosen_base<'a>(
@@ -1007,6 +1462,14 @@ enum WireWorkspace {
         default_workspace: String,
         #[serde(default)]
         template_failed: bool,
+        #[serde(default)]
+        multi_repo: bool,
+        #[serde(default)]
+        plain_root: bool,
+        #[serde(default)]
+        candidates: Vec<WorktreeRepoCandidate>,
+        #[serde(default)]
+        default_repositories: Option<Value>,
     },
 }
 
@@ -1047,6 +1510,14 @@ impl Workbench {
         if in_workflow {
             return false;
         }
+        if self
+            .composer
+            .worktree
+            .existing
+            .contains_key(&session.project)
+        {
+            return true;
+        }
         if self.live.is_some() {
             // Trust the authoritative git.status probe over the startup project scan,
             // which may time out before detecting repositories on large Windows trees.
@@ -1067,6 +1538,22 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn open_new_session_in_worktree(
+        &mut self,
+        project: String,
+        selection: ExistingWorktreeSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer
+            .worktree
+            .select_existing_worktree(&project, selection);
+        self.new_session(Some(project), window, cx);
+        self.composer.drafts.current.launch_mode = super::LaunchMode::Chat;
+        self.ensure_composer_workspace(cx);
+        cx.notify();
+    }
+
     pub(crate) fn worktree_request_for_create(
         &self,
         index: usize,
@@ -1075,19 +1562,42 @@ impl Workbench {
             return Ok(None);
         }
         let project = &self.sessions[index].project;
-        let where_ = self
-            .composer
-            .worktree
-            .effective_where(project, self.settings.new_session_workspace);
-        if where_ != Where::Worktree {
+        let tray =
+            self.composer
+                .worktree
+                .tray_state(project, self.settings.new_session_workspace, true);
+        if let Some(existing) = tray.active_existing {
+            return Ok(Some(CreateWorktree::Existing {
+                path: existing.path,
+            }));
+        }
+        if tray.effective_where != DraftWhere::Worktree {
             return Ok(None);
         }
         let repo = self.composer.worktree.repo(project);
-        let base = repo
-            .and_then(|r| self.composer.worktree.chosen_base(project, r))
-            .or_else(|| self.composer.worktree.base.get(project).map(String::as_str))
-            .unwrap_or("HEAD")
-            .to_owned();
+        let (base, repositories) = if let Some(repo) = repo.filter(|r| r.multi_repo) {
+            let selected = self.composer.worktree.selected_repos_for(project, repo);
+            if selected.is_empty() {
+                return Err("select_worktree_repo");
+            }
+            let base_repo = resolve_worktree_base_repo(project, true, &selected);
+            let base = base_repo
+                .as_deref()
+                .and_then(|target| {
+                    self.composer
+                        .worktree
+                        .chosen_base_for_target(project, repo, target)
+                })
+                .unwrap_or_else(|| "HEAD".to_owned());
+            (base, Some(selected))
+        } else {
+            let base = repo
+                .and_then(|r| self.composer.worktree.chosen_base(project, r))
+                .or_else(|| self.composer.worktree.base.get(project).map(String::as_str))
+                .unwrap_or("HEAD")
+                .to_owned();
+            (base, None)
+        };
         let branch = if let Some(named) = self.composer.worktree.current_named_branch(project) {
             if branch_problem(&named).is_some() {
                 return Err("invalid_branch_name");
@@ -1096,7 +1606,11 @@ impl Workbench {
         } else {
             None
         };
-        Ok(Some(CreateWorktree { base, branch }))
+        Ok(Some(CreateWorktree::New {
+            base,
+            branch,
+            repositories,
+        }))
     }
 
     pub(super) fn ensure_composer_workspace(&mut self, cx: &mut Context<Self>) {
@@ -1141,12 +1655,40 @@ impl Workbench {
             self.composer.worktree.status_dirty = false;
             self.request_workspace_status(&project, cx);
         }
+        let branches_target = self.active_branches_target(&project);
         let need_branches = self.composer.open_menu == Some(ComposerMenu::Worktree)
-            && self.composer.worktree.branches.is_none()
+            && branches_target.is_some()
+            && (self.composer.worktree.branches.is_none()
+                || self.composer.worktree.branches_repo.as_deref() != branches_target.as_deref())
             && !self.composer.worktree.branches_error
             && self.composer.worktree.branches_pending.is_none();
-        if need_branches {
-            self.request_workspace_branches(&project, cx);
+        if let Some(target_repo) = branches_target
+            && need_branches
+        {
+            self.request_workspace_branches(&project, Some(&target_repo), cx);
+        }
+    }
+
+    fn active_branches_target(&self, project: &str) -> Option<String> {
+        let repo = self.composer.worktree.repo(project);
+        match self.composer.worktree.page {
+            Page::LocalBranch => repo
+                .filter(|r| r.has_local_git())
+                .map(|_| project.to_owned()),
+            Page::Base => repo.and_then(|r| self.composer.worktree.active_base_repo(project, r)),
+            _ => {
+                let tray = self.composer.worktree.tray_state(
+                    project,
+                    self.settings.new_session_workspace,
+                    true,
+                );
+                if tray.effective_where == DraftWhere::Worktree {
+                    repo.and_then(|r| self.composer.worktree.active_base_repo(project, r))
+                } else {
+                    repo.filter(|r| r.has_local_git())
+                        .map(|_| project.to_owned())
+                }
+            }
         }
     }
 
@@ -1165,13 +1707,19 @@ impl Workbench {
         }
     }
 
-    fn request_workspace_branches(&mut self, project: &str, cx: &mut Context<Self>) {
-        if let Some(token) = self.send_service(
-            "git",
-            self.active,
-            json!({"action": "workspaceBranches", "project": project}),
-            cx,
-        ) {
+    fn request_workspace_branches(
+        &mut self,
+        project: &str,
+        repo_path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = repo_path.unwrap_or(project);
+        let mut payload = json!({"action": "workspaceBranches", "project": project});
+        if !same_worktree_folder(target, project) {
+            payload["repo"] = json!(target);
+        }
+        if let Some(token) = self.send_service("git", self.active, payload, cx) {
+            self.composer.worktree.branches_repo = Some(target.to_owned());
             self.composer.worktree.branches_pending = Some(token);
             self.composer.worktree.branches_error = false;
         } else {
@@ -1225,6 +1773,10 @@ impl Workbench {
                     branch_template,
                     default_workspace,
                     template_failed,
+                    multi_repo,
+                    plain_root,
+                    candidates,
+                    default_repositories,
                 }) => {
                     let repo_project = wt.project.clone();
                     wt.status = Some(WorkspaceSnapshot::Repo(RepoWorkspace {
@@ -1240,6 +1792,10 @@ impl Workbench {
                         },
                         default_workspace: ProjectWorkspaceOverride::from_wire(&default_workspace),
                         template_failed,
+                        multi_repo,
+                        plain_root,
+                        candidates,
+                        default_repositories: DefaultRepositories::from_wire(default_repositories),
                     }));
                     wt.status_failed = false;
                     if let Some(live) = &mut self.live {
@@ -1410,6 +1966,7 @@ impl Workbench {
         if self.composer.worktree.page == Page::Name && next != Page::Name {
             self.commit_worktree_prefix(cx);
         }
+        self.composer.worktree.picked_worktree = None;
         self.composer.worktree.page = next;
         match next {
             Page::Home => {
@@ -1433,10 +1990,14 @@ impl Workbench {
                 let project = self.composer.worktree.project.clone();
                 if self.live.is_some()
                     && !project.is_empty()
-                    && self.composer.worktree.branches.is_none()
+                    && let Some(target_repo) = self.active_branches_target(&project)
+                    && (self.composer.worktree.branches.is_none()
+                        || self.composer.worktree.branches_repo.as_deref()
+                            != Some(target_repo.as_str()))
                     && self.composer.worktree.branches_pending.is_none()
                 {
-                    self.request_workspace_branches(&project, cx);
+                    self.composer.worktree.branches = None;
+                    self.request_workspace_branches(&project, Some(&target_repo), cx);
                 }
             }
             Page::Name => {
@@ -1492,6 +2053,14 @@ impl Workbench {
             return true;
         }
         if self.composer.worktree.page != Page::Home {
+            if self.composer.worktree.page == Page::LocalBranch
+                && self.composer.worktree.picked_worktree.is_some()
+            {
+                self.composer.worktree.picked_worktree = None;
+                self.composer.worktree.focus_search = true;
+                cx.notify();
+                return true;
+            }
             if self.composer.worktree.page == Page::Name && self.composer.worktree.prefix_dirty {
                 self.composer.worktree.prefix_dirty = false;
                 self.composer.worktree.template_save_error = None;
@@ -1520,16 +2089,73 @@ impl Workbench {
             .repo(project)
             .map_or(ProjectWorkspaceOverride::Inherit, |r| r.default_workspace);
         self.composer.worktree.switch_error = None;
+        let draft_where = match next {
+            Where::Local => DraftWhere::Local,
+            Where::Worktree => DraftWhere::Worktree,
+        };
         self.composer
             .worktree
             .manual
-            .insert(project.to_owned(), next);
+            .insert(project.to_owned(), draft_where);
         if should_remember_choice(project_override, self.settings.new_session_workspace) {
             self.composer
                 .worktree
                 .remembered
                 .insert(project.to_owned(), next);
         }
+        cx.notify();
+    }
+
+    fn toggle_worktree_repo(&mut self, project: &str, repo_path: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.composer.worktree.repo(project).cloned() else {
+            return;
+        };
+        if !repo.multi_repo {
+            return;
+        }
+        let mut selected = self.composer.worktree.selected_repos_for(project, &repo);
+        if let Some(pos) = selected
+            .iter()
+            .position(|p| same_worktree_folder(p, repo_path))
+        {
+            selected.remove(pos);
+        } else {
+            selected.push(repo_path.to_owned());
+        }
+        self.set_worktree_selected_repos(project, selected, cx);
+    }
+
+    fn set_worktree_selected_repos(
+        &mut self,
+        project: &str,
+        next: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_base_repo = self
+            .composer
+            .worktree
+            .repo(project)
+            .and_then(|r| self.composer.worktree.active_base_repo(project, r));
+        self.composer
+            .worktree
+            .selected_repos
+            .insert(project.to_owned(), next);
+        let next_base_repo = self
+            .composer
+            .worktree
+            .repo(project)
+            .and_then(|r| self.composer.worktree.active_base_repo(project, r));
+        if prev_base_repo != next_base_repo {
+            self.composer.worktree.branches = None;
+            self.composer.worktree.branches_repo = None;
+            self.composer.worktree.branches_error = false;
+        }
+        cx.notify();
+    }
+
+    fn select_existing_worktree_where(&mut self, project: &str, cx: &mut Context<Self>) {
+        self.composer.worktree.switch_error = None;
+        self.composer.worktree.choose_existing_where(project);
         cx.notify();
     }
 
@@ -1620,13 +2246,31 @@ impl Workbench {
         match self.composer.worktree.page {
             Page::LocalBranch => {
                 let matches = filtered_local_branches(&list, &repo, &query);
-                if let Some(first) = matches.iter().find(|b| !b.in_worktree) {
-                    if !first.current {
+                if let Some(first) = matches.first() {
+                    if first.in_worktree {
+                        if let Some(picked) = resolve_picked_worktree_branch(
+                            &first.name,
+                            first.worktree_action.as_ref(),
+                            &self.sessions,
+                            self.active,
+                            &project,
+                        ) {
+                            if picked.worktree_path.is_some() {
+                                self.composer.worktree.picked_worktree = Some(picked);
+                                cx.notify();
+                            } else if let Some(idx) = picked.open_session_idx {
+                                self.composer.open_menu = None;
+                                self.open_session(idx, window, cx);
+                            }
+                            return;
+                        }
+                    } else if !first.current {
                         self.switch_local_branch(first.name.clone(), false, window, cx);
+                        return;
                     } else {
                         self.worktree_go(Page::Home, window, cx);
+                        return;
                     }
-                    return;
                 }
                 if !query.is_empty()
                     && !list.branches.iter().any(|b| b.name == query)
@@ -1636,12 +2280,19 @@ impl Workbench {
                 }
             }
             Page::Base => {
-                let current = repo.current_base().map(str::to_owned);
-                let picked = self.composer.worktree.base.get(&project).cloned();
+                let Some(target_repo) = self.composer.worktree.active_base_repo(&project, &repo)
+                else {
+                    return;
+                };
+                let current =
+                    self.composer
+                        .worktree
+                        .default_base_for_target(&project, &repo, &target_repo);
+                let picked = self.composer.worktree.base.get(&target_repo).cloned();
                 let (local, remote) =
                     filtered_base_branches(&list, current.as_deref(), picked.as_deref(), &query);
                 if let Some(first) = local.into_iter().chain(remote).next() {
-                    self.choose_worktree_base(&project, first, current.as_deref(), window, cx);
+                    self.choose_worktree_base(&target_repo, first, current.as_deref(), window, cx);
                 }
             }
             _ => {}
@@ -1767,16 +2418,17 @@ impl Workbench {
         let t = self.theme;
         let project = self.sessions[index].project.as_str();
         let repo = self.composer.worktree.repo(project);
-        let where_ = self
-            .composer
-            .worktree
-            .effective_where(project, self.settings.new_session_workspace);
-        let is_worktree = where_ == Where::Worktree;
+        let tray =
+            self.composer
+                .worktree
+                .tray_state(project, self.settings.new_session_workspace, true);
+        let is_existing = tray.active_existing.is_some();
+        let is_worktree = tray.effective_where == DraftWhere::Worktree;
         let open = focused && self.composer.open_menu == Some(ComposerMenu::Worktree);
         let wash = t.c("composer-hover-fill").opacity(0.65);
         let mono = self.settings.code_family();
 
-        let icon_name = if is_worktree {
+        let icon_name = if is_existing || is_worktree {
             "GitForkIcon"
         } else if repo.is_some_and(RepoWorkspace::is_detached) {
             "GitCommitIcon"
@@ -1784,7 +2436,78 @@ impl Workbench {
             "GitBranchIcon"
         };
 
-        let trigger_label: gpui::AnyElement = if is_worktree {
+        let trigger_label: gpui::AnyElement = if let Some(existing) = tray.active_existing {
+            row()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.c(if open {
+                            "text-primary"
+                        } else {
+                            "composer-muted"
+                        }))
+                        .child(if t.zh { "工作树 ·" } else { "Worktree ·" }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono)
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.c(if open {
+                            "text-primary"
+                        } else {
+                            "composer-muted"
+                        }))
+                        .child(existing.branch),
+                )
+                .into_any_element()
+        } else if is_worktree && repo.is_some_and(|r| r.multi_repo) {
+            let count = repo.map_or(0, |r| {
+                self.composer.worktree.selected_repos_for(project, r).len()
+            });
+            let count_label = if t.zh {
+                format!("{count} 个仓库")
+            } else if count == 1 {
+                "1 repo".to_owned()
+            } else {
+                format!("{count} repos")
+            };
+            row()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.c(if open {
+                            "text-primary"
+                        } else {
+                            "composer-muted"
+                        }))
+                        .child(if t.zh { "工作树 ·" } else { "Worktree ·" }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.c(if open {
+                            "text-primary"
+                        } else {
+                            "composer-muted"
+                        }))
+                        .child(count_label),
+                )
+                .into_any_element()
+        } else if is_worktree {
             let base = repo
                 .and_then(|r| {
                     self.composer
@@ -1956,17 +2679,114 @@ impl Workbench {
             return None;
         }
         let project = self.sessions[index].project.as_str();
-        let where_ = self
-            .composer
-            .worktree
-            .effective_where(project, self.settings.new_session_workspace);
-        if where_ != Where::Worktree {
+        let tray =
+            self.composer
+                .worktree
+                .tray_state(project, self.settings.new_session_workspace, true);
+        if let Some(existing) = tray.active_existing {
+            let t = self.theme;
+            let mono = self.settings.code_family();
+            let line = row()
+                .w_full()
+                .h(px(22.))
+                .mt(px(4.))
+                .px(px(11.))
+                .gap(px(6.))
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(t.c("text-secondary"))
+                .child(icon("GitForkIcon", 12., t.c("text-tertiary")))
+                .child(
+                    row()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(4.))
+                        .overflow_hidden()
+                        .child(if t.zh {
+                            "将在已有工作树"
+                        } else {
+                            "Starts in existing worktree on"
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono)
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-primary"))
+                                .child(existing.branch),
+                        )
+                        .when(t.zh, |r| r.child("中启动会话")),
+                );
+            return Some(line);
+        }
+        if tray.effective_where != DraftWhere::Worktree {
             return None;
         }
         let repo = self.composer.worktree.repo(project)?;
-        let base = self.composer.worktree.chosen_base(project, repo)?;
         let t = self.theme;
         let mono = self.settings.code_family();
+        if repo.multi_repo {
+            let selected = self.composer.worktree.selected_repos_for(project, repo);
+            if selected.is_empty() {
+                return Some(
+                    row()
+                        .w_full()
+                        .h(px(22.))
+                        .mt(px(4.))
+                        .px(px(11.))
+                        .gap(px(6.))
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(t.c("warning"))
+                        .child(icon("Alert02Icon", 12., t.c("warning")))
+                        .child(div().min_w_0().flex_1().truncate().child(t.tr(
+                            "Select at least one repository for the worktree.",
+                            "请至少选择一个要创建工作树的仓库。",
+                        ))),
+                );
+            }
+            let base_repo = resolve_worktree_base_repo(project, true, &selected);
+            let base = base_repo
+                .as_deref()
+                .and_then(|target| {
+                    self.composer
+                        .worktree
+                        .chosen_base_for_target(project, repo, target)
+                })
+                .unwrap_or_else(|| "HEAD".to_owned());
+            let named = self
+                .composer
+                .worktree
+                .current_named_branch(project)
+                .filter(|b| branch_problem(b).is_none());
+            let count = selected.len();
+            let summary = if t.zh {
+                if let Some(branch) = named {
+                    format!("为 {count} 个仓库从 {base} 切出新分支 {branch}")
+                } else {
+                    format!("为 {count} 个仓库从 {base} 切出新分支，发出时由 Kettu 起名。")
+                }
+            } else if let Some(branch) = named {
+                format!("Starts {count} repos on {branch}, cut from {base}.")
+            } else {
+                format!("Starts {count} repos on a new branch, cut from {base}.")
+            };
+            return Some(
+                row()
+                    .w_full()
+                    .h(px(22.))
+                    .mt(px(4.))
+                    .px(px(11.))
+                    .gap(px(6.))
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(t.c("text-secondary"))
+                    .child(icon("GitForkIcon", 12., t.c("text-tertiary")))
+                    .child(div().min_w_0().flex_1().truncate().child(summary)),
+            );
+        }
+        let base = self.composer.worktree.chosen_base(project, repo)?;
         let base_display = self.composer.worktree.base_label(repo, base);
         let detached = self.composer.worktree.base_is_commit(repo, base);
         let oid = if !detached && repo.current_base() == Some(base) {
@@ -2113,10 +2933,12 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         let mono = self.settings.code_family();
-        let where_ = self
-            .composer
-            .worktree
-            .effective_where(project, self.settings.new_session_workspace);
+        let tray =
+            self.composer
+                .worktree
+                .tray_state(project, self.settings.new_session_workspace, true);
+        let where_ = tray.effective_where;
+        let is_existing = where_ == DraftWhere::Existing && tray.active_existing.is_some();
         let local_label = repo
             .and_then(RepoWorkspace::local_label)
             .unwrap_or_else(|| t.tr("Local", "本地").to_owned());
@@ -2155,7 +2977,7 @@ impl Workbench {
                     .justify_center()
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(where_ == Where::Local, |d| {
+                    .when(where_ == DraftWhere::Local, |d| {
                         d.bg(t.c("segment-thumb"))
                             .border_1()
                             .border_color(thumb_border)
@@ -2166,7 +2988,7 @@ impl Workbench {
                     .child(icon(
                         local_icon,
                         14.,
-                        t.c(if where_ == Where::Local {
+                        t.c(if where_ == DraftWhere::Local {
                             "segment-text-active"
                         } else {
                             "segment-icon"
@@ -2177,12 +2999,12 @@ impl Workbench {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.5))
-                            .font_weight(if where_ == Where::Local {
+                            .font_weight(if where_ == DraftWhere::Local {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(t.c(if where_ == Where::Local {
+                            .text_color(t.c(if where_ == DraftWhere::Local {
                                 "segment-text-active"
                             } else {
                                 "segment-text"
@@ -2201,7 +3023,7 @@ impl Workbench {
                     .justify_center()
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(where_ == Where::Worktree, |d| {
+                    .when(where_ == DraftWhere::Worktree, |d| {
                         d.bg(t.c("segment-thumb"))
                             .border_1()
                             .border_color(thumb_border)
@@ -2212,7 +3034,7 @@ impl Workbench {
                     .child(icon(
                         "GitForkIcon",
                         14.,
-                        t.c(if where_ == Where::Worktree {
+                        t.c(if where_ == DraftWhere::Worktree {
                             "segment-text-active"
                         } else {
                             "segment-icon"
@@ -2223,12 +3045,12 @@ impl Workbench {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.5))
-                            .font_weight(if where_ == Where::Worktree {
+                            .font_weight(if where_ == DraftWhere::Worktree {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(t.c(if where_ == Where::Worktree {
+                            .text_color(t.c(if where_ == DraftWhere::Worktree {
                                 "segment-text-active"
                             } else {
                                 "segment-text"
@@ -2239,8 +3061,109 @@ impl Workbench {
 
         let mut body = col().w_full().child(seg_track);
 
-        if where_ == Where::Local {
-            if let Some(repo) = repo {
+        if let Some(listed) = tray.listed_existing {
+            let project_existing = project.to_owned();
+            let folder_name = worktree_folder_basename(&listed.path).to_owned();
+            let full_path = listed.path.clone();
+            body = body.child(
+                row()
+                    .id("worktree-existing-row")
+                    .mt(px(6.))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.c(if is_existing {
+                        "primary-from"
+                    } else {
+                        "border-subtle"
+                    }))
+                    .bg(if is_existing {
+                        t.c("bg-selected")
+                    } else {
+                        t.c("bg-surface")
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_existing_worktree_where(&project_existing, cx);
+                    }))
+                    .child(icon(
+                        "GitForkIcon",
+                        14.,
+                        t.c(if is_existing {
+                            "primary-from"
+                        } else {
+                            "text-tertiary"
+                        }),
+                    ))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                row()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono)
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .child(listed.branch),
+                                    )
+                                    .child(branch_badge(
+                                        t.tr("Existing", "已有工作树"),
+                                        if is_existing {
+                                            "primary-from"
+                                        } else {
+                                            "text-tertiary"
+                                        },
+                                        t,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono)
+                                    .text_size(px(11.))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(folder_name),
+                            ),
+                    )
+                    .when(is_existing, |r| {
+                        r.child(icon("Tick02Icon", 13.5, t.c("primary-from")))
+                    }),
+            );
+        }
+
+        if is_existing {
+            body = body.child(
+                div()
+                    .px(px(6.))
+                    .pt(px(8.))
+                    .pb(px(3.))
+                    .whitespace_normal()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr(
+                        "Starts a new session in this existing worktree. Switch to Local or New worktree above at any time.",
+                        "将在此已有工作树中启动新会话，可随时在上方切回本地或新工作树。",
+                    )),
+            );
+        } else if where_ == DraftWhere::Local {
+            if let Some(repo) = repo.filter(|r| r.has_local_git()) {
                 let branch_display = repo
                     .local_label()
                     .unwrap_or_else(|| t.tr("Local", "本地").to_owned());
@@ -2378,6 +3301,199 @@ impl Workbench {
             let invalid = named
                 .as_deref()
                 .is_some_and(|name| branch_problem(name).is_some());
+            let multi_repo = repo.is_some_and(|r| r.multi_repo);
+            let plain_root = repo.is_some_and(|r| r.plain_root);
+            let selected_repos = repo
+                .filter(|r| r.multi_repo)
+                .map(|r| self.composer.worktree.selected_repos_for(project, r))
+                .unwrap_or_default();
+
+            if let Some(repo) = repo.filter(|r| r.multi_repo && !r.candidates.is_empty()) {
+                let total = repo.candidates.len();
+                let selected_count = selected_repos.len();
+                let all_selected = selected_count == total;
+                let project_toggle_all = project.to_owned();
+                let all_paths: Vec<String> =
+                    repo.candidates.iter().map(|c| c.path.clone()).collect();
+
+                let mut repo_list = col()
+                    .id("worktree-repo-picker-list")
+                    .w_full()
+                    .max_h(px(176.))
+                    .overflow_y_scroll()
+                    .p(px(4.))
+                    .gap(px(2.));
+                for (ix, cand) in repo.candidates.iter().enumerate() {
+                    let checked = selected_repos
+                        .iter()
+                        .any(|item| same_worktree_folder(item, &cand.path));
+                    let project_row = project.to_owned();
+                    let path_row = cand.path.clone();
+                    let full_tip = cand.path.clone();
+                    repo_list = repo_list.child(
+                        row()
+                            .id(("worktree-repo-row", ix))
+                            .role(gpui::Role::CheckBox)
+                            .aria_selected(checked)
+                            .w_full()
+                            .h(px(28.))
+                            .px(px(6.))
+                            .gap(px(7.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(full_tip.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_worktree_repo(&project_row, &path_row, cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .rounded(px(3.5))
+                                    .border_1()
+                                    .border_color(t.c(if checked {
+                                        "control-on"
+                                    } else {
+                                        "border-default"
+                                    }))
+                                    .when(checked, |d| d.bg(t.c("control-on")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(checked, |d| {
+                                        d.child(icon("Tick02Icon", 10., t.c("bg-surface")))
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(t.c("text-primary"))
+                                            .child(cand.name.clone()),
+                                    )
+                                    .when(cand.is_cwd, |r| {
+                                        r.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(t.tr("(current)", "（当前）")),
+                                        )
+                                    }),
+                            )
+                            .when_some(cand.branch.clone(), |r, br| {
+                                r.child(
+                                    div()
+                                        .max_w(px(110.))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(mono)
+                                        .text_size(px(11.))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(br),
+                                )
+                            }),
+                    );
+                }
+
+                let picker = col()
+                    .mt(px(6.))
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        row()
+                            .w_full()
+                            .h(px(28.))
+                            .px(px(10.))
+                            .gap(px(8.))
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(t.c("border-subtle"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(t.tr("Repositories", "仓库")),
+                            )
+                            .child(
+                                row()
+                                    .flex_shrink_0()
+                                    .gap(px(8.))
+                                    .when(total > 1, |r| {
+                                        r.child(
+                                            div()
+                                                .id("worktree-repos-toggle-all")
+                                                .role(gpui::Role::Button)
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-secondary"))
+                                                .hover(|s| s.text_color(t.c("text-primary")))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let next = if all_selected {
+                                                        Vec::new()
+                                                    } else {
+                                                        all_paths.clone()
+                                                    };
+                                                    this.set_worktree_selected_repos(
+                                                        &project_toggle_all,
+                                                        next,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if all_selected {
+                                                    t.tr("Clear", "清空")
+                                                } else {
+                                                    t.tr("Select all", "全选")
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(format!("{selected_count}/{total}")),
+                                    ),
+                            ),
+                    )
+                    .child(repo_list)
+                    .child(
+                        row()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .gap(px(8.))
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(t.c("border-subtle"))
+                            .text_size(px(11.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(t.tr("Up to 8 auto-selected", "最多自动勾选 8 个")),
+                            )
+                            .child(div().flex_shrink_0().child(t.tr("Same branch", "同名分支"))),
+                    );
+                body = body.child(picker);
+            }
 
             let mut card = col()
                 .mt(px(6.))
@@ -2387,15 +3503,26 @@ impl Workbench {
                 .border_1()
                 .border_color(t.c("border-subtle"));
 
-            if let Some(repo) = repo {
+            let base_repo_target =
+                repo.and_then(|r| self.composer.worktree.active_base_repo(project, r));
+            let has_base_target = base_repo_target.is_some();
+
+            if let (Some(repo), Some(target_repo)) = (repo, base_repo_target.as_deref()) {
                 let base_ref = self
                     .composer
                     .worktree
-                    .chosen_base(project, repo)
-                    .unwrap_or("HEAD");
-                let base_display = self.composer.worktree.base_label(repo, base_ref);
-                let is_commit = self.composer.worktree.base_is_commit(repo, base_ref);
-                let is_remote = self.composer.worktree.base_is_remote(base_ref);
+                    .chosen_base_for_target(project, repo, target_repo)
+                    .unwrap_or_else(|| "HEAD".to_owned());
+                let is_root_target =
+                    same_worktree_folder(target_repo, project) && repo.has_local_git();
+                let base_display = if is_root_target {
+                    self.composer.worktree.base_label(repo, &base_ref)
+                } else {
+                    base_ref.clone()
+                };
+                let is_commit =
+                    is_root_target && self.composer.worktree.base_is_commit(repo, &base_ref);
+                let is_remote = self.composer.worktree.base_is_remote(&base_ref);
                 let base_icon = if is_remote {
                     "CloudIcon"
                 } else if is_commit {
@@ -2403,12 +3530,13 @@ impl Workbench {
                 } else {
                     "GitBranchIcon"
                 };
-                let base_oid_short = if is_commit {
+                let show_base_oid = !multi_repo || selected_repos.len() <= 1;
+                let base_oid_short = if !show_base_oid || is_commit || !is_root_target {
                     None
                 } else {
                     self.composer
                         .worktree
-                        .base_oid(repo, base_ref)
+                        .base_oid(repo, &base_ref)
                         .map(|oid| short_oid(oid).to_owned())
                 };
 
@@ -2523,7 +3651,7 @@ impl Workbench {
                 worktree_setting_row(
                     "worktree-name-row",
                     t.tr("Branch", "分支"),
-                    repo.is_some(),
+                    has_base_target,
                     false,
                     t,
                     name_content,
@@ -2534,6 +3662,46 @@ impl Workbench {
             );
 
             body = body.child(card);
+
+            if multi_repo && selected_repos.is_empty() {
+                body = body.child(
+                    row()
+                        .items_start()
+                        .gap(px(7.))
+                        .px(px(6.))
+                        .pt(px(8.))
+                        .child(icon("Alert02Icon", 13., t.c("warning")))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .whitespace_normal()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(t.c("warning"))
+                                .child(t.tr(
+                                    "Select at least one repository for the worktree.",
+                                    "请至少选择一个要创建工作树的仓库。",
+                                )),
+                        ),
+                );
+            }
+            if multi_repo && plain_root {
+                body = body.child(
+                    div()
+                        .px(px(6.))
+                        .pt(px(8.))
+                        .pb(px(2.))
+                        .whitespace_normal()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr(
+                            "Non-Git files in this folder stay shared; checked repositories get their own branches.",
+                            "此目录内的非 Git 文件保持共享，勾选的仓库会各自切出独立分支。",
+                        )),
+                );
+            }
 
             if let Some(repo) = repo
                 && repo.uncommitted > 0
@@ -2579,6 +3747,146 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         let mono = self.settings.code_family();
+        if let Some(picked) = self.composer.worktree.picked_worktree.clone() {
+            let open_idx = picked.open_session_idx;
+            let open_title = picked.open_session_title.clone();
+            let new_target = picked
+                .worktree_path
+                .clone()
+                .map(|path| ExistingWorktreeSelection {
+                    path,
+                    branch: picked.branch.clone(),
+                });
+            let project_owned = project.to_owned();
+            return col()
+                .w_full()
+                .gap(px(4.))
+                .child(
+                    row()
+                        .w_full()
+                        .h(px(30.))
+                        .px(px(2.))
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .id("worktree-picked-back")
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.composer.worktree.picked_worktree = None;
+                                    this.composer.worktree.focus_search = true;
+                                    cx.notify();
+                                }))
+                                .child(icon("ArrowLeft01Icon", 14., t.c("text-secondary"))),
+                        )
+                        .child(icon("FolderLinksIcon", 14., t.c("text-secondary")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-primary"))
+                                .child(picked.branch),
+                        ),
+                )
+                .when_some(picked.worktree_path, |c, path| {
+                    let tip = path.clone();
+                    c.child(
+                        div()
+                            .id("picked-worktree-path")
+                            .px(px(8.))
+                            .pb(px(4.))
+                            .truncate()
+                            .font_family(mono)
+                            .text_size(px(11.))
+                            .text_color(t.c("text-tertiary"))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(path),
+                    )
+                })
+                .child(
+                    row()
+                        .id("worktree-action-open")
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .when(open_idx.is_none(), |r| r.opacity(0.45))
+                        .when_some(open_idx, |r, idx| {
+                            r.cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.composer.open_menu = None;
+                                    this.composer.worktree.picked_worktree = None;
+                                    this.open_session(idx, window, cx);
+                                }))
+                        })
+                        .child(icon("LinkSquare02Icon", 14., t.c("text-secondary")))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.5))
+                                .text_color(t.c("text-primary"))
+                                .child(t.tr("Open worktree session", "打开工作树会话")),
+                        )
+                        .when_some(open_title, |r, label| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(label),
+                            )
+                        }),
+                )
+                .child(
+                    row()
+                        .id("worktree-action-new")
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .when(new_target.is_none(), |r| r.opacity(0.45))
+                        .when_some(new_target, |r, selection| {
+                            r.cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.composer.worktree.select_existing_worktree(
+                                        &project_owned,
+                                        selection.clone(),
+                                    );
+                                    this.composer.worktree.switch_error = None;
+                                    this.worktree_go(Page::Home, window, cx);
+                                }))
+                        })
+                        .child(icon("Add01Icon", 14., t.c("text-secondary")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(t.c("text-primary"))
+                                .child(t.tr("New session in worktree", "在工作树中新建会话")),
+                        ),
+                );
+        }
         let mut page = col().w_full().child(worktree_page_header(
             t.tr("Switch branch", "切换分支"),
             t,
@@ -2754,7 +4062,18 @@ impl Workbench {
                     let is_current = branch.current;
                     let is_switching = switching_name == Some(branch.name.as_str());
                     let name = branch.name.clone();
-                    let disabled = occupied || busy;
+                    let picked = occupied
+                        .then(|| {
+                            resolve_picked_worktree_branch(
+                                &branch.name,
+                                branch.worktree_action.as_ref(),
+                                &self.sessions,
+                                self.active,
+                                project,
+                            )
+                        })
+                        .flatten();
+                    let disabled = busy || (occupied && picked.is_none());
                     let item = row()
                         .id(("worktree-local-branch", ix))
                         .h(px(30.))
@@ -2767,7 +4086,15 @@ impl Workbench {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if is_current {
+                                    if let Some(picked) = picked.clone() {
+                                        if picked.worktree_path.is_some() {
+                                            this.composer.worktree.picked_worktree = Some(picked);
+                                            cx.notify();
+                                        } else if let Some(idx) = picked.open_session_idx {
+                                            this.composer.open_menu = None;
+                                            this.open_session(idx, window, cx);
+                                        }
+                                    } else if is_current {
                                         this.worktree_go(Page::Home, window, cx);
                                     } else {
                                         this.switch_local_branch(name.clone(), false, window, cx);
@@ -2880,6 +4207,10 @@ impl Workbench {
         let (Some(repo), Some(list)) = (repo, self.composer.worktree.branches.as_ref()) else {
             return page.child(worktree_loading(t));
         };
+        let Some(target_repo) = self.composer.worktree.active_base_repo(project, repo) else {
+            return page.child(worktree_loading(t));
+        };
+        let is_root_target = same_worktree_folder(&target_repo, project) && repo.has_local_git();
 
         let query = self
             .composer
@@ -2890,8 +4221,11 @@ impl Workbench {
             .to_string()
             .trim()
             .to_owned();
-        let current = repo.current_base().map(str::to_owned);
-        let picked = self.composer.worktree.base.get(project).cloned();
+        let current = self
+            .composer
+            .worktree
+            .default_base_for_target(project, repo, &target_repo);
+        let picked = self.composer.worktree.base.get(&target_repo).cloned();
         let active_base = picked.as_deref().or(current.as_deref());
         let (local, remote) =
             filtered_base_branches(list, current.as_deref(), picked.as_deref(), &query);
@@ -2937,10 +4271,14 @@ impl Workbench {
                 for (ix, name) in local.into_iter().enumerate() {
                     let is_current = current.as_deref() == Some(name.as_str());
                     let is_selected = active_base == Some(name.as_str());
-                    let is_commit = repo.is_detached() && is_current;
-                    let display = self.composer.worktree.base_label(repo, &name);
+                    let is_commit = is_root_target && repo.is_detached() && is_current;
+                    let display = if is_root_target {
+                        self.composer.worktree.base_label(repo, &name)
+                    } else {
+                        name.clone()
+                    };
                     let at = times.get(name.as_str()).copied().flatten();
-                    let project_owned = project.to_owned();
+                    let target_owned = target_repo.clone();
                     let current_owned = current.clone();
                     let chosen = name.clone();
                     rows = rows.child(
@@ -2956,7 +4294,7 @@ impl Workbench {
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.choose_worktree_base(
-                                    &project_owned,
+                                    &target_owned,
                                     chosen.clone(),
                                     current_owned.as_deref(),
                                     window,
@@ -3005,7 +4343,7 @@ impl Workbench {
                 for (ix, name) in remote.into_iter().enumerate() {
                     let is_selected = active_base == Some(name.as_str());
                     let at = times.get(name.as_str()).copied().flatten();
-                    let project_owned = project.to_owned();
+                    let target_owned = target_repo.clone();
                     let current_owned = current.clone();
                     let chosen = name.clone();
                     rows = rows.child(
@@ -3021,7 +4359,7 @@ impl Workbench {
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.choose_worktree_base(
-                                    &project_owned,
+                                    &target_owned,
                                     chosen.clone(),
                                     current_owned.as_deref(),
                                     window,
@@ -3302,8 +4640,10 @@ impl Workbench {
                         .hover(|s| s.bg(t.c("bg-hover")))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.composer.worktree.branches = None;
+                            this.composer.worktree.branches_repo = None;
                             this.composer.worktree.branches_error = false;
-                            this.request_workspace_branches(&project_owned, cx);
+                            let target = this.active_branches_target(&project_owned);
+                            this.request_workspace_branches(&project_owned, target.as_deref(), cx);
                             cx.notify();
                         }))
                         .child(t.tr("Retry", "重试")),
@@ -3627,6 +4967,7 @@ mod tests {
                     oid: Some("1111111".into()),
                     committed_at: Some(200),
                     in_worktree: false,
+                    worktree_action: None,
                 },
                 LocalBranch {
                     name: "main".into(),
@@ -3634,6 +4975,7 @@ mod tests {
                     oid: Some("2222222".into()),
                     committed_at: Some(100),
                     in_worktree: false,
+                    worktree_action: None,
                 },
             ],
             remote_branches: vec![
@@ -3656,5 +4998,173 @@ mod tests {
         let (local_q, remote_q) = filtered_base_branches(&list, Some("main"), None, "origin");
         assert!(local_q.is_empty());
         assert_eq!(remote_q, vec!["origin/main"]);
+    }
+
+    #[test]
+    fn existing_worktree_tray_state_allows_switching_away_and_back() {
+        let sel = ExistingWorktreeSelection {
+            path: "/repo/.kettu/worktrees/feat-x".into(),
+            branch: "kettu/feat-x".into(),
+        };
+        let active =
+            resolve_worktree_tray_state(Some(&sel), Some(DraftWhere::Existing), Where::Local, true);
+        assert_eq!(active.effective_where, DraftWhere::Existing);
+        assert_eq!(active.active_existing.as_ref(), Some(&sel));
+        assert_eq!(active.listed_existing.as_ref(), Some(&sel));
+
+        // Switching to Local keeps `listed_existing` so the user can switch back.
+        let away =
+            resolve_worktree_tray_state(Some(&sel), Some(DraftWhere::Local), Where::Worktree, true);
+        assert_eq!(away.effective_where, DraftWhere::Local);
+        assert_eq!(away.active_existing, None);
+        assert_eq!(away.listed_existing.as_ref(), Some(&sel));
+
+        // Older hosts hide existing worktree selection.
+        let unsupported = resolve_worktree_tray_state(
+            Some(&sel),
+            Some(DraftWhere::Existing),
+            Where::Worktree,
+            false,
+        );
+        assert_eq!(unsupported.effective_where, DraftWhere::Worktree);
+        assert_eq!(unsupported.active_existing, None);
+        assert_eq!(unsupported.listed_existing, None);
+
+        assert_eq!(
+            serde_json::to_value(CreateWorktree::Existing {
+                path: "/repo/.kettu/worktrees/feat-x".into(),
+            })
+            .unwrap(),
+            json!({ "path": "/repo/.kettu/worktrees/feat-x" })
+        );
+        assert_eq!(
+            serde_json::to_value(CreateWorktree::New {
+                base: "main".into(),
+                branch: Some("kettu/new".into()),
+                repositories: None,
+            })
+            .unwrap(),
+            json!({ "base": "main", "branch": "kettu/new" })
+        );
+        assert_eq!(
+            serde_json::to_value(CreateWorktree::New {
+                base: "main".into(),
+                branch: Some("kettu/multi".into()),
+                repositories: Some(vec!["/ws/web".into(), "/ws/api".into()]),
+            })
+            .unwrap(),
+            json!({
+                "base": "main",
+                "branch": "kettu/multi",
+                "repositories": ["/ws/web", "/ws/api"]
+            })
+        );
+        assert!(same_worktree_folder(r"E:\code\Kettu\", "e:/code/kettu"));
+        assert_eq!(
+            worktree_folder_basename(r"E:\code\Kettu\.kettu\worktrees\feat-x\"),
+            "feat-x"
+        );
+    }
+
+    #[test]
+    fn multi_repo_selection_defaults_limits_and_base_repo_match_upstream() {
+        let make =
+            |path: &str, name: &str, branch: Option<&str>, is_cwd: bool| WorktreeRepoCandidate {
+                path: path.into(),
+                name: name.into(),
+                source: "discovered".into(),
+                branch: branch.map(str::to_owned),
+                is_cwd,
+            };
+        let candidates = vec![
+            make("/ws/packages/web", "web", Some("main"), false),
+            make("/ws/packages/api", "api", Some("develop"), false),
+        ];
+
+        // <= 8 defaults to all candidates; explicit user pick filters to valid candidates.
+        assert_eq!(
+            default_selected_worktree_repos(&candidates, None, WORKTREE_DEFAULT_REPO_LIMIT),
+            vec!["/ws/packages/web", "/ws/packages/api"]
+        );
+        assert_eq!(
+            resolve_selected_worktree_repos(
+                &candidates,
+                Some(&["/ws/packages/api".into(), "/ws/deleted".into()]),
+                None,
+                WORKTREE_DEFAULT_REPO_LIMIT,
+            ),
+            vec!["/ws/packages/api"]
+        );
+        // Project setting overrides default list.
+        let saved = DefaultRepositories::List(vec!["/ws/packages/web".into()]);
+        assert_eq!(
+            resolve_selected_worktree_repos(
+                &candidates,
+                None,
+                Some(&saved),
+                WORKTREE_DEFAULT_REPO_LIMIT
+            ),
+            vec!["/ws/packages/web"]
+        );
+        // > 8 repos default to empty unless setting is `All`.
+        let nine: Vec<WorktreeRepoCandidate> = (1..=9)
+            .map(|i| make(&format!("/ws/r{i}"), &format!("r{i}"), Some("main"), false))
+            .collect();
+        assert!(
+            default_selected_worktree_repos(&nine, None, WORKTREE_DEFAULT_REPO_LIMIT).is_empty()
+        );
+        assert_eq!(
+            default_selected_worktree_repos(
+                &nine,
+                Some(&DefaultRepositories::All),
+                WORKTREE_DEFAULT_REPO_LIMIT
+            )
+            .len(),
+            9
+        );
+
+        // Base repo resolution: 0 -> None, 1 -> sole repo, many -> deepest containing project else first.
+        assert_eq!(resolve_worktree_base_repo("/ws", true, &[]), None);
+        assert_eq!(
+            resolve_worktree_base_repo("/ws", true, &["/ws/packages/api".into()]),
+            Some("/ws/packages/api".into())
+        );
+        assert_eq!(
+            resolve_worktree_base_repo(
+                "/ws/packages/api",
+                true,
+                &["/ws".into(), "/ws/packages/api".into()],
+            ),
+            Some("/ws/packages/api".into())
+        );
+        assert_eq!(
+            resolve_worktree_base_repo(
+                "/ws",
+                true,
+                &["/ws/packages/web".into(), "/ws/packages/api".into()],
+            ),
+            Some("/ws/packages/web".into())
+        );
+    }
+
+    #[test]
+    fn resolve_picked_worktree_branch_supports_archived_owner_rediscovery() {
+        let action = WorktreeBranchAction {
+            mode: "actions".into(),
+            open_session_id: None,
+            open_session_title: None,
+            project_path: Some("/repo".into()),
+            worktree_path: Some("/repo/.kettu/worktrees/feat-archived".into()),
+            branch: Some("kettu/feat-archived".into()),
+        };
+        let picked =
+            resolve_picked_worktree_branch("kettu/feat-archived", Some(&action), &[], 0, "/repo")
+                .expect("rediscovered archived Kettu worktree");
+        assert_eq!(picked.open_session_idx, None);
+        assert_eq!(picked.target_project.as_deref(), Some("/repo"));
+        assert_eq!(
+            picked.worktree_path.as_deref(),
+            Some("/repo/.kettu/worktrees/feat-archived")
+        );
     }
 }

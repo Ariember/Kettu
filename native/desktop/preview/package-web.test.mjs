@@ -4,7 +4,7 @@ import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
-import { copyWebBundle } from './package-web.mjs'
+import { copyWebBundle, copyInstalledWeb, installWeb } from './package-web.mjs'
 
 const dir = await mkdtemp(join(tmpdir(), 'kettu-desktop-web-'))
 const source = join(dir, 'dist')
@@ -48,6 +48,36 @@ try {
   await assert.rejects(copyWebBundle(source, target))
   assert.equal(await readFile(join(target, 'assets', 'entry.js'), 'utf8'), '// browser entry')
   assert.deepEqual(await readdir(join(dir, 'runtime')), ['web'])
+  const viewers = join(dir, 'viewers')
+  const output = join(dir, 'out')
+  await mkdir(join(viewers, 'chunks'), { recursive: true })
+  await assert.rejects(installWeb(source, output), { code: 'ENOENT' })
+  assert.deepEqual(await readdir(output), [])
+  await mkdir(join(viewers, 'assets'))
+  for (const name of ['document', 'slides', 'sheet']) {
+    for (const ext of ['js', 'css']) await writeFile(join(viewers, name + '.' + ext), name)
+  }
+  await writeFile(join(viewers, 'parts.json'), '{}')
+  await writeFile(join(viewers, 'lib2.css'), 'body {}')
+  await writeFile(join(viewers, 'private.txt'), 'never package')
+  await writeFile(join(viewers, 'chunks', 'data.js'), '// shared')
+  await writeFile(join(viewers, 'assets', 'text.woff2'), 'font')
+  await installWeb(source, output)
+  await assert.rejects(installWeb(source, output), /previous web/)
+  for (const name of ['desktop-runtime', 'daemon-runtime']) {
+    const bundle = join(dir, name)
+    await copyInstalledWeb(bundle, output)
+    assert.equal(
+      await readFile(join(bundle, 'web', 'index.html'), 'utf8'),
+      await readFile(join(source, 'index.html'), 'utf8'),
+    )
+    const copied = join(bundle, 'viewers')
+    assert.equal(await readFile(join(copied, 'chunks', 'data.js'), 'utf8'), '// shared')
+    assert.equal(await readFile(join(copied, 'lib2.css'), 'utf8'), 'body {}')
+    assert.equal(await readFile(join(copied, 'assets', 'text.woff2'), 'utf8'), 'font')
+    assert.equal(await readFile(join(copied, 'sheet.js'), 'utf8'), 'sheet')
+    assert.ok(!(await readdir(copied)).includes('private.txt'))
+  }
 } finally {
   await rm(dir, { recursive: true, force: true })
 }

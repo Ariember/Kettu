@@ -36,6 +36,10 @@ fn shortcut(stroke: &Keystroke, mac: bool) -> bool {
         && stroke.key.eq_ignore_ascii_case("t")
 }
 
+fn shortcut_allowed(recording: bool, stroke: &Keystroke, mac: bool) -> bool {
+    !recording && shortcut(stroke, mac)
+}
+
 impl NativeThemes {
     fn recover(&mut self, preview: bool) {
         let current = std::mem::take(&mut self.active);
@@ -68,7 +72,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_remote_workspace() || !shortcut(&event.keystroke, cfg!(target_os = "macos")) {
+        if self.is_remote_workspace()
+            || !shortcut_allowed(
+                self.settings.recording_shortcut(),
+                &event.keystroke,
+                cfg!(target_os = "macos"),
+            )
+        {
             return false;
         }
         window.prevent_default();
@@ -118,7 +128,7 @@ impl Workbench {
         if self.is_remote_workspace() || self.onboarding.is_some() {
             return None;
         }
-        Some(paint::protected(|| {
+        Some(paint::always_protected(|| {
             let t = self.theme;
             let title = t.setting("common:themeRecovery.title");
             let message = match reason {
@@ -272,6 +282,15 @@ mod tests {
                 shortcut(&Keystroke::parse(binding).unwrap(), mac),
                 expected,
                 "{binding}"
+            );
+            assert_eq!(
+                shortcut_allowed(false, &Keystroke::parse(binding).unwrap(), mac),
+                expected,
+                "not recording: {binding}"
+            );
+            assert!(
+                !shortcut_allowed(true, &Keystroke::parse(binding).unwrap(), mac),
+                "recording suppresses: {binding}"
             );
         }
     }

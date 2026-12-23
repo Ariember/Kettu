@@ -319,10 +319,11 @@ impl Workbench {
 
 pub(super) fn render(
     t: Theme,
-    state: &NativeThemes,
+    settings: &Settings,
     entry: &Entry,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let state = &settings.appearance.themes;
     let draft = state
         .manager
         .css
@@ -390,14 +391,14 @@ pub(super) fn render(
                     })
                     .bg(t.c("bg-code-block"))
                     .p(px(10.))
-                    .font_family("JetBrains Mono")
-                    .line_height(px(18.))
+                    .font(settings.code_font())
+                    .line_height(px((settings.code_px() * 1.5).max(16.)))
                     .child(
                         Textarea::new(&draft.input)
                             .appearance(false)
                             .bordered(false)
                             .h(px(144.))
-                            .text_size(px(12.))
+                            .text_size(px(settings.code_px()))
                             .text_color(t.c("shell-ink")),
                     ),
             )
@@ -437,7 +438,12 @@ pub(super) fn render(
 }
 
 impl Settings {
-    pub(in crate::settings) fn theme_text_sizes(&self, dark: bool, base: f32) -> (f32, f32) {
+    pub(in crate::settings) fn theme_text_sizes(
+        &self,
+        dark: bool,
+        base_ui: f32,
+        base_prose: f32,
+    ) -> (f32, f32) {
         let values = &self.appearance.themes.active.variant(dark).values;
         let get = |key: &str| {
             values
@@ -445,11 +451,16 @@ impl Settings {
                 .copied()
                 .filter(|px| (10.0..=20.0).contains(px))
         };
-        let ui = get("ui-size").unwrap_or(13.);
+        let default_ui = f32::from(crate::settings::DEFAULT_UI_SIZE);
+        let ui = get("ui-size")
+            .map(|v| (v + base_ui - default_ui).clamp(10.0, 20.0))
+            .unwrap_or(base_ui);
         // The renderer's thread-prose-size defaults to prose-size minus one.
+        let default_prose = f32::from(crate::settings::DEFAULT_TEXT_SIZE - 1);
         let prose = get("thread-prose-size")
             .or_else(|| get("prose-size").map(|v| v - 1.))
-            .unwrap_or(base);
+            .map(|v| (v + base_prose - default_prose).clamp(10.0, 24.0))
+            .unwrap_or(base_prose);
         (ui, prose)
     }
 
@@ -478,8 +489,10 @@ mod tests {
         light.values.insert("ui-size".into(), 15.);
         light.values.insert("prose-size".into(), 18.);
         light.values.insert("text-code".into(), 15.);
-        assert_eq!(settings.theme_text_sizes(false, 13.), (15., 17.));
-        assert_eq!(settings.theme_text_sizes(true, 13.), (13., 13.));
+        assert_eq!(settings.theme_text_sizes(false, 13., 14.), (15., 17.));
+        assert_eq!(settings.theme_text_sizes(false, 15., 16.), (17., 19.));
+        assert_eq!(settings.theme_text_sizes(true, 13., 13.), (13., 13.));
+        assert_eq!(settings.theme_text_sizes(true, 15., 13.), (15., 13.));
         assert_eq!(settings.theme_code_size(11.), 14.);
         settings
             .appearance
@@ -491,7 +504,8 @@ mod tests {
             .insert("code-size".into(), 16.);
         assert_eq!(settings.theme_code_size(11.), 16.);
         settings.appearance.themes.active = Package::default();
-        assert_eq!(settings.theme_text_sizes(false, 13.), (13., 13.));
+        assert_eq!(settings.theme_text_sizes(false, 13., 13.), (13., 13.));
+        assert_eq!(settings.theme_text_sizes(false, 15., 16.), (15., 16.));
         assert_eq!(settings.theme_code_size(11.), 11.);
     }
 }

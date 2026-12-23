@@ -1,8 +1,10 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ProxySettings } from '@shared/settings'
+import { privateSocketPath, type SocketPath } from '@shared/socket-port'
 import { SettingsStore } from '../host-services/settings'
 import { HELP, parseCommand, PROXY_HELP } from './args'
 import {
@@ -15,19 +17,29 @@ import {
 import {
   applyDaemonProcessProxy,
   ownRelayBypassUrl,
+  proxiedFetch,
   resetDaemonProcessProxyForTests,
 } from './proxy'
 import { buildProxyReport, formatProxyReport, runProxyCommand } from './proxy-cli'
 import { buildDaemonInstallEnv } from './remote-updater'
 
-const cleanup: Array<{ server?: ControlServer; dir: string }> = []
+const cleanup: Array<{
+  server?: ControlServer
+  httpServer?: http.Server
+  socket?: SocketPath
+  dir?: string
+}> = []
 
 afterEach(async () => {
   resetDaemonProcessProxyForTests()
   while (cleanup.length > 0) {
     const entry = cleanup.pop()!
     await entry.server?.close()
-    await rm(entry.dir, { recursive: true, force: true })
+    if (entry.httpServer) {
+      await new Promise<void>((resolve) => entry.httpServer!.close(() => resolve()))
+    }
+    await entry.socket?.remove()
+    if (entry.dir) await rm(entry.dir, { recursive: true, force: true })
   }
 })
 
@@ -40,8 +52,9 @@ async function makeTempDir(prefix: string): Promise<string> {
 async function startProxyControl(
   overrides: Partial<ControlHandlers>,
 ): Promise<{ socketPath: string; dir: string }> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-proxy-cli-'))
-  const socketPath = path.join(dir, 'control.sock')
+  const dir = await makeTempDir('kettu-proxy-cli-')
+  const socket = await privateSocketPath('proxy-cli')
+  const socketPath = socket.path
   const stub = async () => {
     throw new Error('unexpected call')
   }
@@ -58,8 +71,12 @@ async function startProxyControl(
     'pair.answer': stub,
     'direct.get': stub,
     'direct.port': stub,
+    'direct.listen': stub,
     'direct.add': stub,
     'direct.remove': stub,
+    'direct.web': stub,
+    'web-admin.get': stub,
+    'web-admin.set': stub,
     'terminal.get': stub,
     'terminal.set': stub,
     'relay.get': stub,
@@ -102,7 +119,7 @@ async function startProxyControl(
     ...overrides,
   }
   const server = await serveControl(socketPath, handlers, () => {})
-  cleanup.push({ server, dir })
+  cleanup.push({ server, socket })
   return { socketPath, dir }
 }
 
@@ -263,6 +280,64 @@ describe('kettu proxy reporting, credential redaction, and ownRelay NO_PROXY (#5
       '10.0.0.0/8,localhost,127.0.0.1,::1,relay.corp.internal',
     )
   })
+
+  it('routes proxiedFetch through a live HTTP proxy and bypasses loopback without recursion', async () => {
+    const proxyRequests: Array<{ url?: string; auth?: string }> = []
+    const proxyServer = http.createServer((req, res) => {
+      proxyRequests.push({
+        url: req.url,
+        auth:
+          typeof req.headers['proxy-authorization'] === 'string'
+            ? req.headers['proxy-authorization']
+            : undefined,
+      })
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('via-proxy')
+    })
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve))
+    cleanup.push({ httpServer: proxyServer })
+    const proxyPort = (proxyServer.address() as { port: number }).port
+
+    let directHits = 0
+    const directServer = http.createServer((_req, res) => {
+      directHits++
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('direct-loopback')
+    })
+    await new Promise<void>((resolve) => directServer.listen(0, '127.0.0.1', resolve))
+    cleanup.push({ httpServer: directServer })
+    const directPort = (directServer.address() as { port: number }).port
+
+    let currentProxy: ProxySettings = {
+      mode: 'custom',
+      url: `http://alice:s3cr3t@127.0.0.1:${proxyPort}`,
+      noProxy: '',
+    }
+    const doFetch = proxiedFetch(
+      () => currentProxy,
+      { PATH: process.env.PATH },
+      () => 'https://relay.corp.internal:4443',
+    )
+
+    const proxiedRes = await doFetch('http://example.invalid/ping', { method: 'GET' })
+    expect(proxiedRes.status).toBe(200)
+    expect(await proxiedRes.text()).toBe('via-proxy')
+    expect(proxyRequests).toHaveLength(1)
+    expect(proxyRequests[0]?.url).toBe('http://example.invalid/ping')
+    expect(proxyRequests[0]?.auth).toBe(`Basic ${Buffer.from('alice:s3cr3t').toString('base64')}`)
+
+    const directRes = await doFetch(`http://127.0.0.1:${directPort}/local`, { method: 'GET' })
+    expect(directRes.status).toBe(200)
+    expect(await directRes.text()).toBe('direct-loopback')
+    expect(directHits).toBe(1)
+    expect(proxyRequests).toHaveLength(1)
+
+    currentProxy = { mode: 'off' }
+    const afterOff = await doFetch(`http://127.0.0.1:${directPort}/local2`, { method: 'GET' })
+    expect(await afterOff.text()).toBe('direct-loopback')
+    expect(directHits).toBe(2)
+    expect(proxyRequests).toHaveLength(1)
+  })
 })
 
 describe('kettu proxy live control and offline settings.json execution (#5159)', () => {
@@ -335,7 +410,9 @@ describe('kettu proxy live control and offline settings.json execution (#5159)',
 
   it('reads and writes settings.json offline when the daemon is not running', async () => {
     const dataDir = await makeTempDir('kettu-proxy-offline-')
-    const socketPath = path.join(dataDir, 'missing.sock')
+    const offlineSocket = await privateSocketPath('proxy-offline')
+    cleanup.push({ socket: offlineSocket })
+    const socketPath = offlineSocket.path
 
     // Seed an active ownRelay in settings.json.
     const seeded = await SettingsStore.load(dataDir)

@@ -11,6 +11,7 @@ import { isScopeUnavailable } from '../../../src/host-services/sync/manager'
 import {
   exportPortableWorkspace,
   type ExportedSyncItems,
+  type LocalBotOwnerIdentity,
 } from '../../../src/host-services/sync/provider'
 import type {
   CollectionChangePlan,
@@ -464,6 +465,7 @@ export class WorkspaceReview {
     decision: ReviewRequest,
     deviceId: string,
     check: () => void,
+    owner?: LocalBotOwnerIdentity,
   ): Promise<void> {
     const { index, choice } = decision
     if (choice === 'takeover') {
@@ -485,7 +487,10 @@ export class WorkspaceReview {
         Object.hasOwn(before.optional, itemId)
       )
         throw new PreviewError('conflict')
-      await manager.takeoverBotPersona(saved.id, { hostId: null, hostName: null, deviceId })
+      await manager.takeoverBotPersona(
+        saved.id,
+        owner ?? { hostId: null, hostName: null, deviceId },
+      )
       check()
       await this.refresh(manager)
       return

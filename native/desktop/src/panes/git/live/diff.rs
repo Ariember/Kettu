@@ -8,7 +8,7 @@ use crate::{
     Workbench,
     git_live::{
         Change, Diff, DiffPreview, DiffPreviewResolution, Repo, Request, Snapshot, State,
-        workspace_relative_from_repo_path,
+        SubRepoSnapshot, subrepo_file_in_workspace, workspace_relative_from_repo_path,
     },
     ui::{Theme, col, icon, row},
 };
@@ -49,6 +49,8 @@ fn header_meta(
             .map_or_else(|| repo_path.clone(), |old| format!("{old} → {repo_path}"));
         let open_file_path = if *status == Change::Deleted {
             None
+        } else if preview.subrepo_handle.is_some() {
+            subrepo_file_in_workspace(preview.subrepo_location.as_deref(), repo_path)
         } else {
             let prefix = repo.and_then(|r| r.workspace_prefix.as_deref());
             workspace_relative_from_repo_path(workspace, prefix, repo_path).map(str::to_owned)
@@ -61,12 +63,24 @@ fn header_meta(
             open_file_path,
         };
     }
+    let fallback_open = if preview.subrepo_handle.is_some() {
+        preview
+            .subrepo_target_path
+            .as_deref()
+            .and_then(|p| subrepo_file_in_workspace(preview.subrepo_location.as_deref(), p))
+    } else {
+        Some(preview.workspace_path.clone())
+    };
+    let path = preview
+        .subrepo_target_path
+        .as_deref()
+        .unwrap_or(&preview.workspace_path);
     HeaderMeta {
         status: None,
-        display_path: preview.workspace_path.clone(),
-        copy_path: preview.workspace_path.clone(),
+        display_path: path.to_owned(),
+        copy_path: path.to_owned(),
         counts: None,
-        open_file_path: Some(preview.workspace_path.clone()),
+        open_file_path: fallback_open,
     }
 }
 
@@ -140,9 +154,23 @@ impl Workbench {
                 .into_any_element();
         };
 
+        if let Some(dialog) = &state.dialog {
+            return root
+                .child(super::render_dialog(state, dialog, t, cx))
+                .into_any_element();
+        }
+
         let header = render_header(state, workspace, preview, width, t, cx);
+        let encoding_picker = preview
+            .diff_encoding
+            .as_ref()
+            .filter(|_| state.preview_encoding_menu_open)
+            .map(|enc| super::render_encoding_picker("live-diff-enc", enc, true, t, cx));
         let body = render_body(state, preview, has_worktree, t, cx);
-        root.child(header).child(body).into_any_element()
+        root.child(header)
+            .when_some(encoding_picker, |d, picker| d.child(picker))
+            .child(body)
+            .into_any_element()
     }
 }
 
@@ -166,6 +194,18 @@ fn render_header(
 ) -> Div {
     let meta = header_meta(preview, workspace, state.repo(), state.version);
     let writing = state.writing();
+    let discard_target = (preview.resolved_version == state.version
+        && state.version != 0
+        && !writing
+        && state.active_repo_view().is_some_and(|r| !r.blocked()))
+    .then(|| match &preview.resolution {
+        DiffPreviewResolution::Matched {
+            repo_path, status, ..
+        } if *status != Change::Conflicted => Some((repo_path.clone(), *status)),
+        _ => None,
+    })
+    .flatten();
+    let is_subrepo_preview = preview.subrepo_handle.is_some();
     let copy_path = meta.copy_path;
     let copy_tip: SharedString = format!(
         "{} · {}",
@@ -242,16 +282,62 @@ fn render_header(
             meta.counts.filter(|_| width >= 300.),
             |d, (added, deleted)| d.child(line_counts(added, deleted, t)),
         )
+        .when_some(preview.diff_encoding.as_ref(), |d, enc| {
+            let label = enc
+                .active_label()
+                .unwrap_or_else(|| t.tr("Encoding", "编码").to_owned());
+            d.child(
+                pane_btn(
+                    "live-diff-encoding",
+                    Some("TextFontIcon"),
+                    if width >= 380. { label } else { String::new() },
+                    state.preview_encoding_menu_open,
+                    writing,
+                    t,
+                )
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t.tr("File encoding", "文件编码")).build(window, cx)
+                })
+                .when(!writing, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| {
+                        this.live_git.toggle_preview_encoding_menu();
+                        cx.notify();
+                    }))
+                }),
+            )
+        })
         .child(
             icon_tool_btn("live-diff-refresh", "RefreshIcon", false, writing, t)
                 .tooltip(move |window, cx| Tooltip::new(t.tr("Refresh", "刷新")).build(window, cx))
                 .when(!writing, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| {
-                        this.live_git.refresh();
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        if is_subrepo_preview {
+                            this.live_git.refresh_subrepo();
+                        } else {
+                            this.live_git.refresh();
+                        }
                         cx.notify();
                     }))
                 }),
         )
+        .when_some(discard_target, |d, (repo_path, status)| {
+            d.child(
+                icon_tool_btn(
+                    "live-diff-discard-file",
+                    "ArrowTurnBackwardIcon",
+                    false,
+                    false,
+                    t,
+                )
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t.tr("Discard changes", "还原此文件更改")).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.live_git.review_discard_path(&repo_path, status);
+                    cx.notify();
+                })),
+            )
+        })
         .when_some(meta.open_file_path, |d, open_path| {
             d.child(
                 icon_tool_btn("live-diff-open-file", "FolderOpenIcon", false, false, t)
@@ -285,6 +371,74 @@ fn render_body(
             cx,
         )
         .when(has_worktree, |d| d.child(worktree_info_btn(t, cx)));
+    }
+    if let Some(handle) = preview.subrepo_handle.as_deref() {
+        let sub = state.active_subrepo.as_ref().filter(|s| s.handle == handle);
+        return match sub.and_then(|s| s.status.as_ref()) {
+            None if state.failure == Some(Request::SubrepoStatus) => empty(
+                t.tr("Could not load Git status.", "无法读取 Git 状态。"),
+                true,
+                true,
+                t,
+                cx,
+            )
+            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
+            None => loading_skeleton(t.tr("Loading Git status…", "正在读取 Git 状态…"), t),
+            Some(SubRepoSnapshot::Stale) => empty(
+                t.tr("Couldn’t refresh Git status.", "无法刷新 Git 状态。"),
+                true,
+                true,
+                t,
+                cx,
+            )
+            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
+            Some(SubRepoSnapshot::Empty) => centered_notice(
+                "GitBranchIcon",
+                false,
+                t.tr("Not a Git repository", "不是 Git 仓库"),
+                t.tr(
+                    "This repository folder is not available as a Git repository.",
+                    "该子仓库目录当前不是可用的 Git 仓库。",
+                ),
+                t,
+            )
+            .child(open_git_btn("live-diff-subrepo-empty-git", t, cx)),
+            Some(SubRepoSnapshot::Repo(_)) => {
+                if preview.resolved_version != state.version {
+                    return loading_skeleton(t.tr("Loading diff…", "正在加载差异…"), t);
+                }
+                match &preview.resolution {
+                    DiffPreviewResolution::Pending => {
+                        loading_skeleton(t.tr("Loading diff…", "正在加载差异…"), t)
+                    }
+                    DiffPreviewResolution::NotGitRepo => centered_notice(
+                        "GitBranchIcon",
+                        false,
+                        t.tr("Not a Git repository", "不是 Git 仓库"),
+                        t.tr(
+                            "This repository folder is not available as a Git repository.",
+                            "该子仓库目录当前不是可用的 Git 仓库。",
+                        ),
+                        t,
+                    )
+                    .child(open_git_btn("live-diff-subrepo-not-repo-git", t, cx)),
+                    DiffPreviewResolution::NotInWorkingTree => centered_notice(
+                        "FileNotFoundIcon",
+                        false,
+                        t.tr("No working tree changes", "工作区没有未提交改动"),
+                        t.tr(
+                            "This file currently matches HEAD or is no longer modified in the working tree.",
+                            "该文件当前与 HEAD 一致，或已不在工作区更改列表中。",
+                        ),
+                        t,
+                    )
+                    .child(open_git_btn("live-diff-subrepo-missing-git", t, cx)),
+                    DiffPreviewResolution::Matched { status, .. } => {
+                        render_matched_diff(preview, *status, t, cx)
+                    }
+                }
+            }
+        };
     }
     match &state.status {
         None if state.failure == Some(Request::Status) => empty(
@@ -767,5 +921,36 @@ mod tests {
         assert!(this_has_worktree(true, false, Some(&wt)));
         assert!(!this_has_worktree(true, true, Some(&wt)));
         assert!(!this_has_worktree(false, false, Some(&wt)));
+    }
+
+    #[test]
+    fn header_meta_resolves_nested_subrepo_file_and_hides_external_or_deleted() {
+        let mut sub_preview = DiffPreview::for_test(
+            "packages/web/src/app.tsx",
+            4,
+            9,
+            DiffPreviewResolution::Matched {
+                repo_path: "src/app.tsx".into(),
+                old_path: None,
+                status: Change::Modified,
+                insertions: Some(5),
+                deletions: Some(2),
+            },
+        );
+        sub_preview.subrepo_handle = Some("aaaaaaaaaaaaaaaa".into());
+        sub_preview.subrepo_location = Some("packages/web".into());
+        sub_preview.subrepo_target_path = Some("src/app.tsx".into());
+
+        let meta = header_meta(&sub_preview, "/multi", None, 9);
+        assert_eq!(meta.display_path, "src/app.tsx");
+        assert_eq!(
+            meta.open_file_path.as_deref(),
+            Some("packages/web/src/app.tsx")
+        );
+
+        // Externally added subrepo (location == None) keeps Diff openable but hides Open file.
+        sub_preview.subrepo_location = None;
+        let ext_meta = header_meta(&sub_preview, "/multi", None, 9);
+        assert_eq!(ext_meta.open_file_path, None);
     }
 }

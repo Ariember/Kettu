@@ -1,22 +1,28 @@
-//! Single-file artifact export over `artifacts.export`, background base64 decoding,
-//! strict destination validation, and atomic no-overwrite disk writes.
+//! Single-file and multi-file artifact export over `artifacts.export` and `artifacts.file`,
+//! background base64 decoding, strict destination validation, and atomic no-overwrite disk writes.
 use std::{
+    collections::HashSet,
     io,
     path::{Component, Path, PathBuf},
 };
 
-use gpui::{ClipboardItem, Context};
+use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     Page, Workbench,
-    artifacts_live::{ArtifactContent, LiveKind, artifact_error_label, format_bytes_short},
+    artifacts_live::{
+        ArtifactContent, LiveKind, artifact_error_label, format_bytes_short, frame_window,
+    },
     base64::decode_base64,
+    market_live::slots::Entry as SlotEntry,
     ui::Theme,
 };
 
 pub(crate) const MAX_ARTIFACT_EXPORT_BYTES: usize = 6 * 1024 * 1024;
+pub(crate) const MAX_ARTIFACT_BUNDLE_BYTES: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_ARTIFACT_BUNDLE_FILES: usize = 128;
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
     "app", "bash", "bat", "cjs", "cmd", "com", "command", "cpl", "dll", "dmg", "exe", "hta", "htm",
@@ -37,6 +43,9 @@ pub(crate) enum ExportFormat {
     Pptx,
     Xlsx,
     Csv,
+    Html,
+    Png,
+    PageImage,
 }
 
 impl ExportFormat {
@@ -47,6 +56,8 @@ impl ExportFormat {
             Self::Pptx => "pptx",
             Self::Xlsx => "xlsx",
             Self::Csv => "csv",
+            Self::Html => "html",
+            Self::Png | Self::PageImage => "png",
         }
     }
 
@@ -57,20 +68,36 @@ impl ExportFormat {
             Self::Pptx => t.tr("PowerPoint (.pptx)", "导出 PPT (.pptx)"),
             Self::Xlsx => t.tr("Excel (.xlsx)", "导出 Excel (.xlsx)"),
             Self::Csv => t.tr("CSV (.csv)", "导出 CSV (.csv)"),
+            Self::Html => t.tr("Export HTML", "导出 HTML"),
+            Self::Png => t.tr("Export PNG (.png)", "导出图片 (.png)"),
+            Self::PageImage => t.tr("Copy screenshot", "复制页面截图"),
         }
     }
 
     pub(crate) fn for_kind(kind: LiveKind) -> &'static [Self] {
+        let can_capture = frame_window::supports_native_frame_window();
         match kind {
             LiveKind::Document => &[Self::Docx, Self::Md],
-            LiveKind::Slides => &[Self::Pptx],
+            LiveKind::Slides => {
+                if can_capture {
+                    &[Self::Pptx, Self::Png]
+                } else {
+                    &[Self::Pptx]
+                }
+            }
             LiveKind::Sheet => &[Self::Xlsx, Self::Csv],
-            LiveKind::Canvas | LiveKind::Web => &[],
+            LiveKind::Canvas | LiveKind::Web => {
+                if can_capture {
+                    &[Self::Html, Self::Png, Self::PageImage]
+                } else {
+                    &[Self::Html]
+                }
+            }
         }
     }
 
     pub(crate) fn requires_non_empty(self) -> bool {
-        matches!(self, Self::Docx | Self::Pptx | Self::Xlsx)
+        matches!(self, Self::Docx | Self::Pptx | Self::Xlsx | Self::Png)
     }
 }
 
@@ -93,6 +120,23 @@ pub(crate) struct ReadyExport {
     pub(crate) base64: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct ExportBundleFile {
+    pub(crate) path: String,
+    pub(crate) size: usize,
+    pub(crate) base64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadyBundleExport {
+    pub(crate) artifact_id: String,
+    pub(crate) version: u64,
+    pub(crate) format: ExportFormat,
+    pub(crate) suggested_folder: String,
+    pub(crate) total_size: usize,
+    pub(crate) files: Vec<ExportBundleFile>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ExportPayload {
@@ -105,6 +149,16 @@ enum ExportPayload {
         extension: ExportFormat,
         size: usize,
         base64: String,
+    },
+    ReadyBundle {
+        id: String,
+        version: u64,
+        format: ExportFormat,
+        #[serde(rename = "suggestedFolder")]
+        suggested_folder: String,
+        #[serde(rename = "totalSize")]
+        total_size: usize,
+        files: Vec<ExportBundleFile>,
     },
     TooLarge {
         id: String,
@@ -126,6 +180,7 @@ enum ExportPayload {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExportOutcome {
     Ready(ReadyExport),
+    ReadyBundle(ReadyBundleExport),
     TooLarge {
         size: u64,
         max_bytes: u64,
@@ -184,6 +239,32 @@ pub(crate) fn parse_export_response(
                 suggested_name,
                 size,
                 base64,
+            })
+        }
+        ExportPayload::ReadyBundle {
+            id,
+            version,
+            format,
+            suggested_folder,
+            total_size,
+            files,
+        } => {
+            if id != pending.artifact_id
+                || version != pending.version
+                || format != pending.format
+                || files.is_empty()
+                || files.len() > MAX_ARTIFACT_BUNDLE_FILES
+                || total_size > MAX_ARTIFACT_BUNDLE_BYTES
+            {
+                return ExportOutcome::Error("invalid_response".into());
+            }
+            ExportOutcome::ReadyBundle(ReadyBundleExport {
+                artifact_id: id,
+                version,
+                format,
+                suggested_folder,
+                total_size,
+                files,
             })
         }
         ExportPayload::TooLarge {
@@ -290,7 +371,9 @@ pub(crate) fn validate_export_destination(
     let final_path = match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => {
             let lower = ext.to_ascii_lowercase();
-            if EXECUTABLE_EXTENSIONS.contains(&lower.as_str()) || lower != expected {
+            if lower != expected
+                || (format != ExportFormat::Html && EXECUTABLE_EXTENSIONS.contains(&lower.as_str()))
+            {
                 return Err(ExportSaveError::RejectedExtension);
             }
             path.to_path_buf()
@@ -330,6 +413,133 @@ pub(crate) fn decode_and_save_export(
         }
     })?;
     Ok(dest)
+}
+
+pub(crate) fn safe_suggested_folder(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .take(76)
+        .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
+        .collect();
+    let stem = clean.trim_matches(['.', ' ']);
+    if stem.is_empty() || is_windows_reserved(stem) {
+        "Artifact".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
+pub(crate) fn validate_bundle_relative_path(
+    rel: &str,
+    format: ExportFormat,
+) -> Result<PathBuf, ExportSaveError> {
+    if rel.is_empty()
+        || rel.len() > 512
+        || rel.chars().any(char::is_control)
+        || rel.contains('\\')
+        || rel.starts_with('/')
+    {
+        return Err(ExportSaveError::InvalidDestination);
+    }
+    let mut out = PathBuf::new();
+    for seg in rel.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains(':')
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_windows_reserved(seg)
+        {
+            return Err(ExportSaveError::InvalidDestination);
+        }
+        out.push(seg);
+    }
+    if let Some(ext) = out.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        let allowed_html_asset = format == ExportFormat::Html
+            && matches!(
+                lower.as_str(),
+                "html" | "htm" | "js" | "mjs" | "cjs" | "svg"
+            );
+        let allowed_md_svg = format == ExportFormat::Md && lower == "svg";
+        if !allowed_html_asset && !allowed_md_svg && EXECUTABLE_EXTENSIONS.contains(&lower.as_str())
+        {
+            return Err(ExportSaveError::RejectedExtension);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_and_save_bundle_export(
+    parent_dir: &Path,
+    ready: &ReadyBundleExport,
+) -> Result<PathBuf, ExportSaveError> {
+    if !parent_dir.is_absolute() || !parent_dir.is_dir() {
+        return Err(ExportSaveError::InvalidDestination);
+    }
+    if ready.files.is_empty() || ready.files.len() > MAX_ARTIFACT_BUNDLE_FILES {
+        return Err(ExportSaveError::DecodeFailed);
+    }
+    let folder_name = safe_suggested_folder(&ready.suggested_folder);
+    let root = parent_dir.join(&folder_name);
+    if root.exists() {
+        return Err(ExportSaveError::AlreadyExists);
+    }
+
+    let mut seen_lower = HashSet::new();
+    let mut decoded: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(ready.files.len());
+    let mut total_bytes = 0usize;
+    for file in &ready.files {
+        let rel = validate_bundle_relative_path(&file.path, ready.format)?;
+        let key = file.path.to_ascii_lowercase();
+        if !seen_lower.insert(key) {
+            return Err(ExportSaveError::InvalidDestination);
+        }
+        let bytes = if file.base64.is_empty() {
+            Vec::new()
+        } else {
+            decode_base64(&file.base64, MAX_ARTIFACT_EXPORT_BYTES)
+                .ok_or(ExportSaveError::DecodeFailed)?
+        };
+        if bytes.len() != file.size {
+            return Err(ExportSaveError::DecodeFailed);
+        }
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .ok_or(ExportSaveError::DecodeFailed)?;
+        if total_bytes > MAX_ARTIFACT_BUNDLE_BYTES {
+            return Err(ExportSaveError::DecodeFailed);
+        }
+        decoded.push((root.join(rel), bytes));
+    }
+    if total_bytes != ready.total_size {
+        return Err(ExportSaveError::DecodeFailed);
+    }
+
+    std::fs::create_dir(&root).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            ExportSaveError::AlreadyExists
+        } else {
+            ExportSaveError::Io
+        }
+    })?;
+
+    for (dest, bytes) in decoded {
+        if let Some(parent) = dest.parent()
+            && parent != root
+        {
+            std::fs::create_dir_all(parent).map_err(|_| ExportSaveError::Io)?;
+        }
+        crate::export::save_bytes(&dest, &bytes).map_err(|err| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                ExportSaveError::AlreadyExists
+            } else {
+                ExportSaveError::Io
+            }
+        })?;
+    }
+    Ok(root)
 }
 
 pub(crate) fn export_save_error_label(
@@ -379,9 +589,18 @@ impl Workbench {
         format: ExportFormat,
         cx: &mut Context<Self>,
     ) {
+        if format == ExportFormat::Png {
+            self.request_live_artifact_png_export(None, cx);
+            return;
+        }
+        if format == ExportFormat::PageImage {
+            self.capture_live_artifact_page_image(None, cx);
+            return;
+        }
         if self.live.is_none()
             || !self.services_ready()
             || self.live_artifacts.export_in_flight.is_some()
+            || self.live_export.is_busy()
         {
             return;
         }
@@ -418,6 +637,101 @@ impl Workbench {
             self.live_artifacts.export_error = None;
             self.live_artifacts.export_notice = None;
             cx.notify();
+        }
+    }
+
+    /// Exports the currently open artifact through a plugin's `export.format` slot.
+    pub(crate) fn request_live_artifact_plugin_export(
+        &mut self,
+        entry: SlotEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_artifacts.export_in_flight.is_some()
+            || self.live_export.is_busy()
+        {
+            return;
+        }
+        if self.plugin_needs_setup(&entry.plugin_id) {
+            self.navigate(Page::Marketplace, window, cx);
+            self.open_market_views(entry.plugin_id, window, cx);
+            return;
+        }
+        let Some(detail) = self.live_artifacts.detail.as_ref() else {
+            return;
+        };
+        if detail.summary.deleted_at.is_some() {
+            return;
+        }
+        let artifact_id = detail.summary.id.clone();
+        let version = detail.version;
+        let title = if detail.title.trim().is_empty() {
+            detail.summary.title.clone()
+        } else {
+            detail.title.clone()
+        };
+        match (&detail.summary.kind, &detail.content) {
+            (
+                LiveKind::Document,
+                ArtifactContent::Document {
+                    markdown,
+                    truncated: false,
+                    ..
+                },
+            ) => {
+                let text = markdown.clone();
+                self.dispatch_artifact_plugin_export_text(
+                    entry,
+                    artifact_id,
+                    version,
+                    title,
+                    "document",
+                    text,
+                    cx,
+                );
+            }
+            (LiveKind::Document, ArtifactContent::Document { .. }) => {
+                self.request_artifact_source_for_plugin_export(
+                    entry,
+                    artifact_id,
+                    version,
+                    title,
+                    "document",
+                    crate::export::ArtifactSourceFetch::ExportMd,
+                    cx,
+                );
+            }
+            (LiveKind::Sheet, ArtifactContent::Sheet { .. }) => {
+                let sheet = self.live_artifacts.selected_sheet;
+                self.request_artifact_source_for_plugin_export(
+                    entry,
+                    artifact_id,
+                    version,
+                    title,
+                    "sheet",
+                    crate::export::ArtifactSourceFetch::ExportCsv { sheet },
+                    cx,
+                );
+            }
+            (LiveKind::Web, ArtifactContent::Web(web)) => {
+                let path = if web.entry_path.trim().is_empty() {
+                    "index.html".to_owned()
+                } else {
+                    web.entry_path.clone()
+                };
+                self.request_artifact_source_for_plugin_export(
+                    entry,
+                    artifact_id,
+                    version,
+                    title,
+                    "page",
+                    crate::export::ArtifactSourceFetch::ReadFile { path },
+                    cx,
+                );
+            }
+            _ => {}
         }
     }
 
@@ -495,6 +809,9 @@ impl Workbench {
             }
             ExportOutcome::Ready(ready) => {
                 self.begin_live_artifact_save_dialog(ready, cx);
+            }
+            ExportOutcome::ReadyBundle(bundle) => {
+                self.begin_live_artifact_bundle_save_dialog(bundle, cx);
             }
         }
     }
@@ -609,6 +926,111 @@ impl Workbench {
         })
         .detach();
     }
+
+    fn begin_live_artifact_bundle_save_dialog(
+        &mut self,
+        ready: ReadyBundleExport,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.theme;
+        let expected_gen = self.live_artifacts.export_generation;
+        let expected_row = self.active;
+        let expected_id = ready.artifact_id.clone();
+        let expected_ver = ready.version;
+        let format = ready.format;
+        let file_count = ready.files.len();
+        let folder_label = safe_suggested_folder(&ready.suggested_folder);
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                t.tr(
+                    "Choose parent folder for exported files",
+                    "选择用于保存导出文件夹的目标目录",
+                )
+                .into(),
+            ),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let parent = match picker.await {
+                Ok(Ok(Some(mut dirs))) if !dirs.is_empty() => dirs.remove(0),
+                Ok(Ok(None)) | Ok(Ok(Some(_))) => return,
+                _ => {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.export_target_still_current(
+                            expected_row,
+                            expected_gen,
+                            &expected_id,
+                            expected_ver,
+                        ) {
+                            app.live_artifacts.export_error = Some(
+                                t.tr(
+                                    "Could not open the folder picker.",
+                                    "无法打开系统目录选择对话框。",
+                                )
+                                .to_owned(),
+                            );
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+
+            let still_current = this
+                .update(cx, |app, _| {
+                    app.export_target_still_current(
+                        expected_row,
+                        expected_gen,
+                        &expected_id,
+                        expected_ver,
+                    )
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+
+            let saved = cx
+                .background_executor()
+                .spawn(async move { decode_and_save_bundle_export(&parent, &ready) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if !app.export_target_still_current(
+                    expected_row,
+                    expected_gen,
+                    &expected_id,
+                    expected_ver,
+                ) {
+                    return;
+                }
+                match saved {
+                    Ok(dest_dir) => {
+                        let name = dest_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&folder_label);
+                        app.live_artifacts.export_error = None;
+                        app.live_artifacts.export_notice = Some(if t.zh {
+                            format!("已导出文件夹：{name}（共 {file_count} 个文件）")
+                        } else {
+                            format!("Exported folder: {name} ({file_count} files)")
+                        });
+                    }
+                    Err(err) => {
+                        app.live_artifacts.export_notice = None;
+                        app.live_artifacts.export_error =
+                            Some(export_save_error_label(err, format, t));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]
@@ -710,5 +1132,64 @@ mod tests {
             safe_suggested_name("notes.md", ExportFormat::Md),
             "notes.md"
         );
+    }
+
+    #[test]
+    fn bundle_export_writes_markdown_and_images_and_rejects_traversal() {
+        let dir =
+            std::env::temp_dir().join(format!("kettu-art-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            validate_bundle_relative_path("../escape.md", ExportFormat::Md),
+            Err(ExportSaveError::InvalidDestination)
+        );
+        assert_eq!(
+            validate_bundle_relative_path("images/bad.exe", ExportFormat::Md),
+            Err(ExportSaveError::RejectedExtension)
+        );
+        assert!(validate_bundle_relative_path("images/chart.png", ExportFormat::Md).is_ok());
+        assert!(validate_bundle_relative_path("app.js", ExportFormat::Html).is_ok());
+
+        let bundle = ReadyBundleExport {
+            artifact_id: "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3".into(),
+            version: 1,
+            format: ExportFormat::Md,
+            suggested_folder: "Q4 Report".into(),
+            total_size: 12,
+            files: vec![
+                ExportBundleFile {
+                    path: "index.md".into(),
+                    size: 8,
+                    base64: "IyBSZXBvcnQ=".into(),
+                },
+                ExportBundleFile {
+                    path: "images/pic.png".into(),
+                    size: 4,
+                    base64: "iVBORw==".into(),
+                },
+            ],
+        };
+        let out_dir = decode_and_save_bundle_export(&dir, &bundle).unwrap();
+        assert_eq!(out_dir, dir.join("Q4 Report"));
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("index.md")).unwrap(),
+            "# Report"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("images").join("pic.png")).unwrap(),
+            vec![0x89, 0x50, 0x4e, 0x47]
+        );
+        assert_eq!(
+            decode_and_save_bundle_export(&dir, &bundle),
+            Err(ExportSaveError::AlreadyExists)
+        );
+
+        let html_dest =
+            validate_export_destination(&dir.join("demo.html"), ExportFormat::Html).unwrap();
+        assert_eq!(html_dest, dir.join("demo.html"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,7 +18,7 @@ export const TITLE_CHARS = 60
 export const SUMMARY_RETRY_MS = 5 * 60_000
 
 // As words, so Gemini is not taken for a mini model.
-const SMALL_MODEL = /\b(haiku|mini|flash|nano)\b/i
+export const SMALL_MODEL = /\b(haiku|mini|flash|nano)\b/i
 
 const INSTRUCTION =
   "Write a title of at most six words for each message below, in the message's own language. " +
@@ -282,10 +282,14 @@ export async function askSmallModelWithModel(
         ? (option?.choices?.find((choice) => choice.value === effectiveValue)?.name ??
           effectiveValue)
         : null
-    const messages = activityAware
-      ? await connection.collect(setup.sessionId, request.prompt, { onActivity })
-      : await connection.collect(setup.sessionId, request.prompt)
-    return { messages, model: resolvedModel }
+    const options = activityAware ? { onActivity } : undefined
+    if (!connection.collectWithUsage) {
+      const messages = await connection.collect(setup.sessionId, request.prompt, options)
+      return { messages, model: resolvedModel }
+    }
+    const turn = await connection.collectWithUsage(setup.sessionId, request.prompt, options)
+    runtime.used?.({ ...turn, model: turn.model ?? effectiveValue }, setup.sessionId)
+    return { messages: turn.texts, model: resolvedModel }
   }
   const guard = new Promise<never>((_, reject) => {
     failGuard = reject

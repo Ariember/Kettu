@@ -148,6 +148,7 @@ pub(super) struct Layer {
 pub(super) struct Artwork {
     pub icons: BTreeMap<u32, Arc<RenderImage>>,
     pub layers: [BTreeMap<String, Layer>; 2],
+    pub covers: [Option<Arc<RenderImage>>; 2],
     pub apps: [Option<Arc<RgbaImage>>; 2],
     pub trays: [Option<Arc<RgbaImage>>; 2],
     pub bytes: usize,
@@ -286,6 +287,16 @@ impl Package {
             if let Some(id) = variant.tray {
                 art.trays[index] = source(id, ICON).map(|image| Arc::new(square(&image, 32)));
                 failed |= art.trays[index].is_none();
+            }
+            if let Some(id) = variant.cover {
+                if let Some(cover) = source(id, BACKDROP)
+                    && cover.as_raw().len() <= budget
+                {
+                    budget -= cover.as_raw().len();
+                    art.covers[index] = Some(Arc::new(RenderImage::new([Frame::new(bgra(cover))])));
+                } else {
+                    failed = true;
+                }
             }
             for id in variant
                 .ui

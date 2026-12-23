@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     Page, Workbench,
-    split::{SplitModel, SplitTreeNode},
+    split::{PaneItem, SplitModel, SplitTreeNode},
 };
 
 const MAX_SPLIT_PANES: usize = 9;
@@ -341,9 +341,9 @@ pub(crate) fn parse_saved_split(raw: &Value) -> Option<SavedSplitLayout> {
     })
 }
 
-fn filter_live_tree<'a>(
-    node: &SplitTreeNode<usize>,
-    session_key: &impl Fn(usize) -> Option<&'a str>,
+fn filter_live_tree<'a, T: Copy>(
+    node: &SplitTreeNode<T>,
+    session_key: &impl Fn(T) -> Option<&'a str>,
     seen: &mut Vec<String>,
 ) -> Option<RawNode> {
     match node {
@@ -397,8 +397,40 @@ fn filter_live_tree<'a>(
     }
 }
 
+/// Convert a typed live split tree into a canonical saved layout containing
+/// only persisted `Session` panes, always pruning standalone `NewChat` panes
+/// and unsent drafts while falling back focus cleanly.
+pub(crate) fn capture_saved_split_typed<'a>(
+    tree: &SplitTreeNode<PaneItem>,
+    active: PaneItem,
+    session_key: impl Fn(usize) -> Option<&'a str>,
+) -> Option<SavedSplitLayout> {
+    let key_for = |item: PaneItem| match item {
+        PaneItem::Session(idx) => session_key(idx),
+        PaneItem::NewChat(_) => None,
+    };
+    let mut seen = Vec::new();
+    let filtered = filter_live_tree(tree, &key_for, &mut seen)?;
+    if seen.len() < 2 || seen.len() > MAX_SPLIT_PANES {
+        return None;
+    }
+    let focus = key_for(active)
+        .filter(|key| seen.iter().any(|existing| existing == key))
+        .map(str::to_owned)
+        .unwrap_or_else(|| seen[0].clone());
+    let (normalized, _) = normalize_raw_node(filtered)?;
+    if !matches!(normalized, SavedSplitNode::Split { .. }) {
+        return None;
+    }
+    Some(SavedSplitLayout {
+        root: normalized.with_units(SPLIT_SHARE_UNITS as u16),
+        focus,
+    })
+}
+
 /// Convert a live split tree into a canonical saved layout containing only
 /// stable session keys, pruning unsent drafts and unavailable panes.
+#[cfg(test)]
 pub(crate) fn capture_saved_split<'a>(
     tree: &SplitTreeNode<usize>,
     active: usize,
@@ -528,8 +560,8 @@ pub(crate) fn resolve_saved_split(
 
 impl Workbench {
     fn capture_live_split(&self) -> Option<SavedSplitLayout> {
-        let (tree, active) = self.split.export_tree()?;
-        capture_saved_split(&tree, active, |idx| {
+        let (tree, active) = self.split.export_typed_tree()?;
+        capture_saved_split_typed(&tree, active, |idx| {
             self.sessions
                 .get(idx)
                 .and_then(super::available_session_key)
@@ -874,5 +906,68 @@ mod tests {
         let snap: super::super::Snapshot = serde_json::from_value(payload).unwrap();
         assert!(snap.last_split.is_some());
         assert_eq!(parse_saved_split(snap.last_split.as_ref().unwrap()), None);
+    }
+
+    #[test]
+    fn capture_typed_prunes_standalone_new_chat_panes_and_falls_back_focus() {
+        let tree = SplitTreeNode::Split {
+            row: true,
+            share: 1.0,
+            children: vec![
+                SplitTreeNode::Pane {
+                    item: PaneItem::Session(1),
+                    share: 0.4,
+                },
+                SplitTreeNode::Pane {
+                    item: PaneItem::NewChat(2),
+                    share: 0.2,
+                },
+                SplitTreeNode::Pane {
+                    item: PaneItem::Session(3),
+                    share: 0.4,
+                },
+            ],
+        };
+        // Even if slot 2 had a key in a mock map, PaneItem::NewChat is never persisted.
+        let saved = capture_saved_split_typed(&tree, PaneItem::NewChat(2), |idx| match idx {
+            1 => Some("sess-1"),
+            2 => Some("should-not-persist"),
+            3 => Some("sess-3"),
+            _ => None,
+        })
+        .expect("two real sessions remain");
+        assert_eq!(saved.focus, "sess-1");
+        assert_eq!(
+            saved.to_wire_value(),
+            json!({
+                "root": split("row", 1.0, vec![
+                    pane("sess-1", 0.5),
+                    pane("sess-3", 0.5),
+                ]),
+                "focus": "sess-1",
+            })
+        );
+
+        // One real session + one standalone NewChat collapses to None.
+        let single_real = SplitTreeNode::Split {
+            row: true,
+            share: 1.0,
+            children: vec![
+                SplitTreeNode::Pane {
+                    item: PaneItem::Session(1),
+                    share: 0.5,
+                },
+                SplitTreeNode::Pane {
+                    item: PaneItem::NewChat(2),
+                    share: 0.5,
+                },
+            ],
+        };
+        assert_eq!(
+            capture_saved_split_typed(&single_real, PaneItem::NewChat(2), |idx| {
+                (idx == 1).then_some("sess-1")
+            }),
+            None
+        );
     }
 }

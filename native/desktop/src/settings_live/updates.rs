@@ -60,6 +60,13 @@ fn patch_contains(patch: Option<&Value>, section: &str, key: &str) -> bool {
         .is_some_and(|fields| fields.contains_key(key))
 }
 
+fn desktop_update_prefs_changed(patch: Option<&Value>) -> bool {
+    patch_contains(patch, "updates", "channel")
+        || patch_contains(patch, "updates", "automatic")
+        || patch_contains(patch, "updates", "source")
+        || patch_contains(patch, "cloud", "enabled")
+}
+
 fn filter_patch_excluding(patch: &Value, excluded: Option<&Value>) -> Option<Value> {
     let mut kept = Map::new();
     for (section, fields) in patch.as_object()? {
@@ -164,6 +171,9 @@ pub(super) fn apply_external_update(
         state.last_session = None;
         state.split.clear_remembered();
     }
+    if desktop_update_prefs_changed(remote_diff.as_ref()) {
+        state.system.desktop_update.mark_preferences_changed();
+    }
     // Marketplace and built-in tool settings are deliberately omitted from the
     // public snapshot. A committed sync can change only these private fields.
     ui_changed || event_data["marketplaceChanged"] == true
@@ -226,6 +236,11 @@ pub(super) fn apply_patch_ack(
     if !saved.general.restore_last_session {
         state.last_session = None;
         state.split.clear_remembered();
+    }
+    if desktop_update_prefs_changed(sent_patch)
+        || desktop_update_prefs_changed(remote_diff.as_ref())
+    {
+        state.system.desktop_update.mark_preferences_changed();
     }
     ui_changed
 }
@@ -598,5 +613,60 @@ mod tests {
         ));
         assert!(!settings.board_placement_floating);
         assert_eq!(settings.new_session_board, 2);
+    }
+
+    #[test]
+    fn desktop_update_preference_changes_mark_updater_for_sync() {
+        use crate::settings::update_preferences::{Automatic, Source};
+
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 1);
+
+        // Unrelated setting changes should not trigger desktop update preference sync.
+        let unrelated = settings_with(|s| s.terminal_font_size = 15);
+        let unrelated_event = json!({
+            "event": "updated",
+            "revision": 2,
+            "settings": capture(&unrelated),
+        });
+        assert!(apply_external_update(
+            &mut state,
+            &mut settings,
+            &unrelated_event
+        ));
+        assert!(!state.system.desktop_update.needs_preference_sync());
+
+        // External change to updates.source or cloud.enabled marks desktop_update for sync.
+        let remote = settings_with(|s| {
+            s.terminal_font_size = 15;
+            s.release.source = Source::Github;
+        });
+        let remote_event = json!({
+            "event": "updated",
+            "revision": 3,
+            "settings": capture(&remote),
+        });
+        assert!(apply_external_update(
+            &mut state,
+            &mut settings,
+            &remote_event
+        ));
+        assert_eq!(settings.release.source, Source::Github);
+        assert!(state.system.desktop_update.needs_preference_sync());
+
+        // Patch ack for updates.automatic also marks desktop_update for sync.
+        let mut state = loaded_state(&settings, 3);
+        settings.release.automatic = Automatic::Restart;
+        let sent = capture(&settings);
+        let patch = delta(state.baseline.as_ref().unwrap(), &sent).unwrap();
+        let saved = snapshot_from(&settings, Some(4));
+        assert!(!apply_patch_ack(
+            &mut state,
+            &mut settings,
+            &sent,
+            Some(&patch),
+            &saved
+        ));
+        assert!(state.system.desktop_update.needs_preference_sync());
     }
 }

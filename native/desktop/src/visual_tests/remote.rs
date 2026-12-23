@@ -254,7 +254,12 @@ pub(super) async fn exercise(
                                 reply["hosts"][0]["directAddresses"]=data["selection"].clone();
                                 app.receive_hosts(id,token,Ok(reply),window,cx);
                             }
-                            ("hosts", "list") => {
+                            ("settings", "hostWorkspaces") => app.receive_settings(id, token, Ok(json!({"revision":1,"workspaces":[]})),window,cx),
+                    ("settings", "hostFilter") => app.receive_settings(id, token, Ok(json!({"action":action,"filter":data["filter"]})),window,cx),
+                    ("market","views.list") => app.receive_market(id,token,Ok(json!({"action":"views.list","plugins":[],"badges":{},"pendingProjectAdds":[]})),window,cx),
+                    ("market","slots.list") => app.receive_market(id,token,Ok(json!({"entries":[]})),window,cx),
+                    ("hosts","workspacePage") => app.receive_hosts(id,token,Ok(json!({"action":action,"hostId":data["hostId"],"kind":data["kind"],"items":[],"total":0})),window,cx),
+                    ("hosts", "list") => {
                                 app.receive_hosts(id, token, Ok(hosts_snapshot()), window, cx);
                             }
                             ("hosts", "updateRelay" | "cancelPairing" | "dismissPairing") => {

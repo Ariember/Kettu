@@ -2,7 +2,7 @@
 // questions, elicitations, workflows, GenUI), and in-session tool/thought contents.
 // All extraction rules run in the native Rust host kernel.
 
-import type { ThreadEntry, ToolEntry } from '@shared/thread'
+import { isValidEntryId, type ThreadEntry, type ToolEntry } from '@shared/thread'
 import { fromNativeIndexedMessage, resolveNativeSearchKernel } from './native-search'
 
 export interface IndexedMessage {
@@ -49,6 +49,7 @@ export function indexedMessage(
   entry: ThreadEntry,
   options: { includeStreaming?: boolean } = {},
 ): IndexedMessage | null {
+  if (!isValidEntryId(entry.id)) return null
   const extracted = resolveNativeSearchKernel().extractSearchIndexedMessage(
     pos,
     JSON.stringify(entry),
@@ -69,9 +70,16 @@ export function messageChanges(entries: readonly { pos: number; entry: ThreadEnt
 } {
   if (entries.length === 0) return { upserts: [], removed: [], deferred: [] }
   const raw = resolveNativeSearchKernel().extractSearchMessageChanges(JSON.stringify(entries))
+  const upserts: IndexedMessage[] = []
+  const removed = [...raw.removed]
+  for (const item of raw.upserts) {
+    const message = fromNativeIndexedMessage(item)
+    if (isValidEntryId(message.entryId)) upserts.push(message)
+    else removed.push(message.pos)
+  }
   return {
-    upserts: raw.upserts.map(fromNativeIndexedMessage),
-    removed: raw.removed,
+    upserts,
+    removed,
     deferred: raw.deferred,
   }
 }

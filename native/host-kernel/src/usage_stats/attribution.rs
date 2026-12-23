@@ -12,6 +12,7 @@ use crate::usage_stats::pricing::harness_of;
 pub struct NativeSourceStatsInput {
     pub agent_id: String,
     pub source: String,
+    pub rows: Option<f64>,
 }
 
 #[napi(object, use_nullable = true)]
@@ -42,8 +43,16 @@ struct SourcesContext<'a> {
     shared_with: &'a HashMap<String, String>,
     logs: HashMap<&'a str, Option<bool>>,
     log_stat_agents: HashSet<&'a str>,
+    log_stat_harnesses: HashSet<&'a str>,
     base_readers: HashSet<&'a str>,
     dynamic_base_readers: HashSet<&'a str>,
+}
+
+fn has_log_rows(ctx: &SourcesContext<'_>, agent_id: &str) -> bool {
+    let harness = harness_of(agent_id);
+    let has_reader = ctx.logs.contains_key(agent_id) || ctx.base_readers.contains(harness);
+    let shared = has_reader && !ctx.dynamic_base_readers.contains(harness);
+    ctx.log_stat_agents.contains(agent_id) || (shared && ctx.log_stat_harnesses.contains(harness))
 }
 
 fn counts_logs_inner(
@@ -61,26 +70,31 @@ fn counts_logs_inner(
         return counts_logs_inner(ctx, owner, visited);
     }
     if let Some(&found) = ctx.logs.get(agent_id) {
-        return match found {
-            None => ctx.log_stat_agents.contains(agent_id),
-            Some(v) => v,
-        };
+        return found != Some(false) && has_log_rows(ctx, agent_id);
     }
     let base = harness_of(agent_id);
     if base == agent_id || ctx.disabled.contains(base) || !ctx.base_readers.contains(base) {
         return false;
     }
     if ctx.dynamic_base_readers.contains(base) {
-        return ctx.log_stat_agents.contains(agent_id);
+        return has_log_rows(ctx, agent_id);
     }
     match ctx.logs.get(base) {
         Some(Some(false)) | None => false,
-        Some(Some(true)) | Some(None) => ctx.log_stat_agents.contains(agent_id),
+        Some(Some(true)) | Some(None) => has_log_rows(ctx, agent_id),
     }
 }
 
 #[napi]
 pub fn usage_resolve_sources(input: NativeResolveSourcesInput) -> HashMap<String, String> {
+    let log_stat_agents: HashSet<&str> = input
+        .stats
+        .iter()
+        .filter(|s| s.source == "log" && s.rows.unwrap_or(1.0) > 0.0)
+        .map(|s| s.agent_id.as_str())
+        .collect();
+    let log_stat_harnesses: HashSet<&str> =
+        log_stat_agents.iter().map(|id| harness_of(id)).collect();
     let ctx = SourcesContext {
         from_computer: input.from_computer,
         disabled: input
@@ -94,12 +108,8 @@ pub fn usage_resolve_sources(input: NativeResolveSourcesInput) -> HashMap<String
             .iter()
             .map(|entry| (entry.agent_id.as_str(), entry.found))
             .collect(),
-        log_stat_agents: input
-            .stats
-            .iter()
-            .filter(|s| s.source == "log")
-            .map(|s| s.agent_id.as_str())
-            .collect(),
+        log_stat_agents,
+        log_stat_harnesses,
         base_readers: input.base_readers.iter().map(String::as_str).collect(),
         dynamic_base_readers: input
             .dynamic_base_readers
@@ -222,6 +232,7 @@ pub struct NativeProjectUsage {
     pub agent_id: String,
     pub project: Option<String>,
     pub scratch: bool,
+    pub plugin: Option<String>,
     pub input: f64,
     pub output: f64,
     pub reasoning: f64,
@@ -362,10 +373,12 @@ mod tests {
                 NativeSourceStatsInput {
                     agent_id: "claude-code~work".to_string(),
                     source: "log".to_string(),
+                    rows: Some(1.0),
                 },
                 NativeSourceStatsInput {
                     agent_id: "claude-code~extra".to_string(),
                     source: "kettu".to_string(),
+                    rows: Some(1.0),
                 },
             ],
             base_readers: vec!["claude-code".to_string()],

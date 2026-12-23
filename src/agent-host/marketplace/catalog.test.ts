@@ -11,10 +11,13 @@ import {
   SECTIONS,
   type CatalogFile,
 } from './catalog'
+import { catalogServer, REGISTRY_URL } from './registry'
 
 const KLING_GLOBAL_ID = 'io.github.klingai-dev/kling-ai'
 const KLING_CN_ID = 'io.github.klingai-dev/kling-ai-cn'
 const GITHUB_ID = 'io.github.github/github-mcp-server'
+
+const { KETTU_CHECK_REGISTRY } = process.env
 
 function registryEntry(name: string, title: string, url: string) {
   return {
@@ -87,6 +90,14 @@ describe('Marketplace curated catalog', () => {
     expect(featured?.ids).toContain(KLING_GLOBAL_ID)
     expect(design?.ids).toContain(KLING_GLOBAL_ID)
     expect(design?.ids).toContain(KLING_CN_ID)
+  })
+
+  it('lists each server once under the use it has, with only servers it knows', () => {
+    const uses = SECTIONS.filter((section) => section.id !== 'featured').flatMap((s) => s.ids)
+    expect(new Set(uses).size).toBe(uses.length)
+    expect([...uses].sort()).toEqual(Object.keys(LISTINGS).sort())
+    const featured = SECTIONS.find((section) => section.id === 'featured')!.ids
+    expect(featured.filter((id) => !uses.includes(id))).toEqual([])
   })
 
   it('parses Kling AI Global and China registry entries as browser OAuth Streamable HTTP servers', () => {
@@ -284,4 +295,220 @@ describe('Marketplace curated catalog', () => {
     const stillStale = await service.catalog(false, true)
     expect(stillStale.stale).toBe(true)
   })
+})
+
+describe('the command of a registry package', () => {
+  const positional = (value: string) => ({ type: 'positional', value })
+  const named = (name: string, value?: string) => ({
+    type: 'named',
+    name,
+    ...(value === undefined ? { isRequired: true } : { value }),
+  })
+
+  /** The command Kettu starts for a package, or null when it lists the entry as one it cannot run. */
+  function runs(
+    registryType: 'npm' | 'pypi',
+    identifier: string,
+    version: string,
+    runtimeArguments: object[],
+    packageArguments: object[] = [],
+  ): string | null {
+    const transport = { type: 'stdio' }
+    const pkg = {
+      ...{ registryType, identifier, version, transport },
+      ...{ runtimeArguments, packageArguments },
+    }
+    const spec = catalogServer({
+      server: { name: 'com.example/server', version: '1.0.0', packages: [pkg] },
+    })?.spec
+    return spec?.type === 'stdio' ? [spec.command, ...spec.args].join(' ') : null
+  }
+
+  it('puts a positional runtime argument after the package', () => {
+    // io.github.firebase/firebase-mcp
+    expect(runs('npm', 'firebase-tools', '14.27.0', [positional('mcp')])).toBe(
+      'npx -y firebase-tools@14.27.0 mcp',
+    )
+    // io.github.oraios/serena
+    expect(
+      runs('pypi', 'serena-agent', '1.5.3', [
+        named('-p', '3.13'),
+        positional('start-mcp-server'),
+        positional('--project-from-cwd'),
+        { type: 'named', name: '--context', default: 'desktop-app' },
+      ]),
+    ).toBe(
+      'uvx -p 3.13 serena-agent==1.5.3 start-mcp-server --project-from-cwd --context desktop-app',
+    )
+  })
+
+  it('runs the command --from or --package takes from the package', () => {
+    // com.microsoft/azure, its PyPI package
+    expect(
+      runs(
+        'pypi',
+        'msmcp-azure',
+        '3.0.0',
+        [named('--from', 'msmcp-azure==3.0.0'), positional('azmcp')],
+        [positional('server'), positional('start')],
+      ),
+    ).toBe('uvx --from msmcp-azure==3.0.0 azmcp server start')
+    expect(runs('npm', '@a/cli', '1.0.0', [positional('--package=@a/cli'), positional('a')])).toBe(
+      'npx -y --package=@a/cli a',
+    )
+    // The option left open for the package, and one with no command.
+    expect(runs('npm', 'a', '1.0.0', [named('-y'), named('-p')], [positional('a-mcp')])).toBe(
+      'npx -y -y -p a@1.0.0 a-mcp',
+    )
+    expect(runs('pypi', 'a', '1.0.0', [named('--from', 'a[mcp]')])).toBe('uvx --from a[mcp] a')
+  })
+
+  it('names the package once and keeps its extras', () => {
+    expect(runs('npm', 'a', '1.0.0', [positional('-y'), positional('a'), positional('mcp')])).toBe(
+      'npx -y -y a@1.0.0 mcp',
+    )
+    expect(runs('pypi', 'a_b', '1.0.0', [positional('A-B[mcp]')])).toBe('uvx a_b[mcp]==1.0.0')
+  })
+
+  it('takes an option with its value in either form, and never hands npx an unknown one', () => {
+    for (const python of [[named('--python', '3.13')], [positional('--python=3.13')]]) {
+      expect(runs('pypi', 'a', '1.0.0', [...python, positional('serve')])).toMatch(
+        /^uvx --python[ =]3\.13 a==1\.0\.0 serve$/,
+      )
+    }
+    expect(runs('npm', 'a', '1.0.0', [named('--port', '80'), named('-p', 'other')])).toBe(
+      'npx -y a@1.0.0 --port 80 -p other',
+    )
+    expect(runs('pypi', 'a', '1.0.0', [named('--unknown', 'other')])).toBeNull()
+  })
+
+  it('cannot run an entry whose command would run anything but its package', () => {
+    const npm = (...args: object[]) => runs('npm', 'a', '1.0.0', args)
+    const pypi = (...args: object[]) => runs('pypi', 'a', '1.0.0', args)
+    expect(npm(named('--package', 'other'), positional('a'))).toBeNull()
+    expect(npm(named('--package', 'other'))).toBeNull()
+    expect(npm(named('-p', 'a'), named('-p', 'other'), positional('a'))).toBeNull()
+    expect(npm(named('-p', 'a@npm:other'), positional('a'))).toBeNull()
+    expect(npm(named('-p', 'a'), positional('npx'), positional('other'))).toBeNull()
+    expect(npm(named('--call', 'other'))).toBeNull()
+    expect(npm(named('--registry', 'https://npm.example.com'))).toBeNull()
+    expect(runs('npm', 'a', 'npm:other@1.0.0', [])).toBeNull()
+    expect(pypi(named('--from', 'other'), positional('a'))).toBeNull()
+    expect(pypi(named('--from', 'a @ git+https://example.com/a'), positional('a'))).toBeNull()
+    expect(pypi(named('--from', 'a'), positional('./other'))).toBeNull()
+    expect(pypi(named('--from', 'a'), positional('uvx'), positional('other'))).toBeNull()
+    expect(pypi(named('--from', 'a'), positional('python'), positional('other.py'))).toBeNull()
+    expect(pypi(named('--index-url', 'https://pypi.example.com'))).toBeNull()
+  })
+})
+
+interface WithdrawnListing {
+  id: string
+  status: string
+  /** The entry the Registry's note names in its place, when it names one. */
+  replacement: string | null
+  note: string
+}
+
+/** The curated entries the Registry has withdrawn, and those it gave no answer about. */
+async function withdrawnListings(
+  ids: readonly string[],
+  fetcher: typeof fetch,
+): Promise<{ withdrawn: WithdrawnListing[]; unchecked: string[] }> {
+  const withdrawn: WithdrawnListing[] = []
+  const unchecked: string[] = []
+  const waiting = [...ids]
+  const check = async (id: string): Promise<void> => {
+    const url = `${REGISTRY_URL}/servers/${encodeURIComponent(id)}/versions/latest`
+    const response = await fetcher(url, { signal: AbortSignal.timeout(15_000) })
+    if (response.status === 404) {
+      withdrawn.push({ id, status: 'missing', replacement: null, note: '' })
+      return
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const entry = (await response.json()) as { _meta?: Record<string, Record<string, unknown>> }
+    const meta = entry._meta?.['io.modelcontextprotocol.registry/official']
+    if (typeof meta?.status !== 'string') throw new Error('the answer has no status')
+    if (meta.status === 'active') return
+    const note = typeof meta.statusMessage === 'string' ? meta.statusMessage : ''
+    const named =
+      note.match(/(?<![\w./:-])[\w-]+(?:\.[\w-]+)+\/[\w-]+(?:\.[\w-]+)*(?![\w/])/g) ?? []
+    const replacement = named.find((name) => name !== id && !/^(?:www\.)?git\w+\.com\//.test(name))
+    withdrawn.push({ id, status: meta.status, replacement: replacement ?? null, note })
+  }
+  await Promise.all(
+    Array.from({ length: 6 }, async () => {
+      for (let id = waiting.shift(); id !== undefined; id = waiting.shift()) {
+        try {
+          await check(id)
+        } catch (error) {
+          unchecked.push(`${id}: ${(error as Error).message}`)
+        }
+      }
+    }),
+  )
+  return { withdrawn, unchecked }
+}
+
+describe('curated entries the Registry has withdrawn', () => {
+  it('names each with its replacement, and tells no answer from a good one', async () => {
+    const official = (meta: object) => ({
+      _meta: { 'io.modelcontextprotocol.registry/official': meta },
+    })
+    const answers: Record<string, () => Response> = {
+      'a.b/active': () => jsonResponse(official({ status: 'active' })),
+      'a.b/old': () =>
+        jsonResponse(
+          official({ status: 'deprecated', statusMessage: 'Replaced by com.new/mcp, see docs.' }),
+        ),
+      'a.b/older': () =>
+        jsonResponse(
+          official({
+            status: 'deprecated',
+            statusMessage: 'See https://a.b/docs. Use a.b/older2.',
+          }),
+        ),
+      'a.b/unsaid': () => jsonResponse(official({ status: 'deprecated' })),
+      'a.b/gone': () => new Response(null, { status: 404 }),
+      'a.b/busy': () => new Response(null, { status: 503 }),
+      'a.b/odd': () => jsonResponse({}),
+    }
+    const { withdrawn, unchecked } = await withdrawnListings(
+      [...Object.keys(answers), 'a.b/offline'],
+      async (input) => {
+        const id = decodeURIComponent(String(input).split('/servers/')[1]!.split('/')[0]!)
+        if (!answers[id]) throw new Error('offline')
+        return answers[id]()
+      },
+    )
+    expect(withdrawn.map((item) => [item.id, item.status, item.replacement]).sort()).toEqual([
+      ['a.b/gone', 'missing', null],
+      ['a.b/old', 'deprecated', 'com.new/mcp'],
+      ['a.b/older', 'deprecated', 'a.b/older2'],
+      ['a.b/unsaid', 'deprecated', null],
+    ])
+    expect(unchecked.sort()).toEqual([
+      'a.b/busy: HTTP 503',
+      'a.b/odd: the answer has no status',
+      'a.b/offline: offline',
+    ])
+  })
+
+  // Reads the public Registry, so it runs only when asked for:
+  // KETTU_CHECK_REGISTRY=1 pnpm vitest run src/agent-host/marketplace/catalog.test.ts
+  it.runIf(KETTU_CHECK_REGISTRY === '1')(
+    'has none among the listed servers',
+    async () => {
+      const { withdrawn, unchecked } = await withdrawnListings(Object.keys(LISTINGS), fetch)
+      const lines = [
+        ...withdrawn.map(
+          ({ id, status, replacement, note }) =>
+            `${status}: ${id} -> ${replacement ?? 'no replacement named'}${note && ` (${note})`}`,
+        ),
+        ...unchecked.map((line) => `NOT CHECKED, the Registry gave no answer: ${line}`),
+      ]
+      expect(lines.sort(), lines.join('\n')).toEqual([])
+    },
+    300_000,
+  )
 })

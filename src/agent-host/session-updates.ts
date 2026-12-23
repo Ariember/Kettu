@@ -3,6 +3,7 @@
 
 import type { PlanLimit } from '@shared/agent-host'
 import type { Platform } from '@shared/platform'
+import { startsWithPromptHeader, stripPromptHeaders } from '@shared/prompt-headers'
 import type { SwarmMemberInfo } from '@shared/swarm'
 import {
   stripLegacyBotContextFromContent,
@@ -118,7 +119,8 @@ export type MapperEffect =
   | { kind: 'limits-allowed' }
   // Extra usage starts or stops letting requests through while the plan's used-up windows refuse them.
   | { kind: 'extra-usage'; inUse: boolean }
-  | { kind: 'title'; title: string | null }
+  // `byUser`: the user named the session in the agent itself, so the title is not the agent's own.
+  | { kind: 'title'; title: string | null; byUser?: true }
   // The adapter's native session title generator failed or cannot run for this session, so the
   // host may fall back to its own lightweight title writer.
   | { kind: 'titleFallback' }
@@ -137,7 +139,8 @@ export type MapperEffect =
   // full list of background tasks, background subagents among them, so that list alone decides.
   | { kind: 'backgroundRunning'; running: boolean; listed: boolean }
   // How many jobs the agent scheduled to wake the session later, such as cron and /loop wakeups.
-  | { kind: 'scheduled'; jobs: number }
+  // `recurring`: those of them that repeat, for an agent that tells them apart.
+  | { kind: 'scheduled'; jobs: number; recurring?: number }
   // The agent finished its reply and is idle waiting for background work (sub-agents, background
   // commands, or scheduled timers) while keeping its prompt open.
   | { kind: 'waitingBackground'; waiting: boolean }
@@ -223,6 +226,20 @@ export function firstUserMessage(thread: ThreadState): string | null {
 
 const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim()
 
+/** Whether the user gave this title with a `/rename <title>` message of the thread. */
+export function renamedByMessage(title: string, thread: ThreadState): boolean {
+  const command = `/rename ${collapse(title)}`
+  return thread.order.some((id) => {
+    const entry = thread.byId[id]
+    return (
+      entry?.kind === 'user' &&
+      collapse(
+        entry.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n'),
+      ) === command
+    )
+  })
+}
+
 /**
  * Whether a title is only the first user message again: the whole of it, whatever its spacing, or
  * the message cut and ending in an ellipsis. Adapters send the first message as the title just
@@ -242,11 +259,11 @@ export function repeatsFirstMessage(title: string, message: string | null): bool
  * Bot main context, or mid-message Bot mention guidance) and any blank lines the host added after it.
  */
 const AHEAD_BLOCK =
-  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>)(?:[ \t]*\r?\n)*/
+  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|diagram-note>[\s\S]*?<\/diagram-note>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>)(?:[ \t]*\r?\n)*/
 
 /** A replayed user message's text without any internal Kettu preamble blocks sent ahead of it. */
 export function withoutAhead(text: string): string {
-  if (!text.includes('<kettu-')) return text
+  if (!text.includes('<kettu-') && !text.includes('<diagram-note>')) return text
   let rest = text
   for (;;) {
     const next = rest.replace(AHEAD_BLOCK, '')
@@ -258,7 +275,7 @@ export function withoutAhead(text: string): string {
 }
 
 const AHEAD_TAG =
-  /^\s*(?:<kettu-(?:guide|memory|workspace|bot-context|bot-mention)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
+  /^\s*(?:<diagram-note>|<kettu-(?:guide|memory|workspace|bot-context|bot-mention)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
 
 /**
  * A title an agent made from the first prompt, without what Kettu sent ahead of it. Empty when
@@ -266,8 +283,8 @@ const AHEAD_TAG =
  */
 export function titleWithoutAhead(title: string): string {
   let text = title
-  while (AHEAD_TAG.test(text)) {
-    const rest = withoutAhead(text)
+  while (AHEAD_TAG.test(text) || startsWithPromptHeader(text)) {
+    const rest = stripPromptHeaders(withoutAhead(text))
     if (rest === text) return ''
     text = rest
   }
@@ -582,7 +599,7 @@ export function messageEntryId(
   messageId: string | null | undefined,
   options?: { preferSuffix?: boolean },
 ): string | null {
-  if (!messageId) return null
+  if (typeof messageId !== 'string' || messageId === '') return null
   const key = `${kind}:${messageId}`
   const bound = ctx.scope?.messages?.get(key)
   if (bound !== undefined) return bound
@@ -631,7 +648,7 @@ export function findMessageEntryId(
   kind: 'agent' | 'thought' | 'user',
   messageId: string | null | undefined,
 ): string | null {
-  if (!messageId) return null
+  if (typeof messageId !== 'string' || messageId === '') return null
   const bound = ctx.scope?.messages?.get(`${kind}:${messageId}`)
   if (bound !== undefined && ctx.thread.byId[bound]?.kind === kind) return bound
   if (!ctx.replaying && (kind === 'agent' || kind === 'thought')) {
@@ -653,6 +670,7 @@ export function findMessageEntryId(
 
 /** Finds the bound or newest open (pending/in_progress) tool entry matching `toolCallId`. */
 export function findActiveToolEntryId(ctx: MapperContext, toolCallId: string): string | null {
+  if (typeof toolCallId !== 'string' || toolCallId === '') return null
   const bound = ctx.scope?.tools?.get(toolCallId)
   if (bound !== undefined) return ctx.thread.byId[bound]?.kind === 'tool' ? bound : null
   const base = `t:${toolCallId}`
@@ -664,8 +682,16 @@ export function findActiveToolEntryId(ctx: MapperContext, toolCallId: string): s
   return null
 }
 
+/** Whether the row a tool call's update changes already has content. */
+export function hasToolContent(ctx: MapperContext, toolCallId: string): boolean {
+  const id = findActiveToolEntryId(ctx, toolCallId)
+  const entry = id === null ? undefined : ctx.thread.byId[id]
+  return entry?.kind === 'tool' && entry.content.length > 0
+}
+
 /** Finds the bound or newest tool entry matching `toolCallId`, including terminal entries. */
 export function findToolEntryId(ctx: MapperContext, toolCallId: string): string | null {
+  if (typeof toolCallId !== 'string' || toolCallId === '') return null
   const bound = ctx.scope?.tools?.get(toolCallId)
   if (bound !== undefined) return ctx.thread.byId[bound]?.kind === 'tool' ? bound : null
   const base = `t:${toolCallId}`
@@ -678,6 +704,7 @@ export function findToolEntryId(ctx: MapperContext, toolCallId: string): string 
 
 /** Resolves a tool call's entry ID, disambiguating collisions with settled or trimmed entries. */
 export function toolEntryId(ctx: MapperContext, toolCallId: string): string {
+  if (typeof toolCallId !== 'string' || toolCallId === '') return ctx.nextId()
   const bound = ctx.scope?.tools?.get(toolCallId)
   if (bound !== undefined) return bound
   const open = findActiveToolEntryId(ctx, toolCallId)
@@ -694,6 +721,7 @@ export function toolEntryId(ctx: MapperContext, toolCallId: string): string {
 
 /** Resolves a compaction's entry ID, continuing an in-progress one or disambiguating collisions. */
 export function compactionEntryId(ctx: MapperContext, compactionId: string): string {
+  if (typeof compactionId !== 'string' || compactionId === '') return ctx.nextId()
   const bound = ctx.scope?.compactions?.get(compactionId)
   if (bound !== undefined) return bound
   const base = `c:${compactionId}`
@@ -721,6 +749,7 @@ export function compactionEntryId(ctx: MapperContext, compactionId: string): str
 
 /** Resolves the entry ID for an inter-session message, disambiguating collisions across turns. */
 export function sessionMessageEntryId(ctx: MapperContext, messageId: string): string {
+  if (typeof messageId !== 'string' || messageId === '') return ctx.nextId()
   const bound = ctx.scope?.sessionMessages?.get(messageId)
   if (bound !== undefined) return bound
   const id = allocateUnique(ctx, `sm:${messageId}`)
@@ -731,6 +760,7 @@ export function sessionMessageEntryId(ctx: MapperContext, messageId: string): st
 
 /** Resolves the entry ID for an external plan, disambiguating collisions across turns. */
 export function planEntryId(ctx: MapperContext, planId: string): string {
+  if (typeof planId !== 'string' || planId === '') return ctx.nextId()
   const bound = ctx.scope?.plans?.get(planId)
   if (bound !== undefined) return bound
   const id = allocateUnique(ctx, `p:${planId}`)
@@ -741,6 +771,7 @@ export function planEntryId(ctx: MapperContext, planId: string): string {
 
 /** Finds the bound or newest plan entry matching `planId`, without creating a new binding. */
 export function findPlanEntryId(ctx: MapperContext, planId: string): string | null {
+  if (typeof planId !== 'string' || planId === '') return null
   const bound = ctx.scope?.plans?.get(planId)
   if (bound !== undefined) return ctx.thread.byId[bound]?.kind === 'plan' ? bound : null
   const base = `p:${planId}`

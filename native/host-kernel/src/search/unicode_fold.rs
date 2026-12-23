@@ -28,9 +28,37 @@ pub(crate) fn is_fast_foldable(text: &str) -> bool {
 }
 
 #[inline]
+fn is_hangul_syllable(ch: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&ch)
+}
+
+/// Composes a Hangul vowel or trailing consonant onto a preceding leading consonant or LV syllable,
+/// matching `joinHangul` in `@shared/search-fold`.
+#[inline]
+fn join_hangul(before: char, ch: char) -> Option<char> {
+    let b = before as u32;
+    let c = ch as u32;
+    if (0x1100..=0x1112).contains(&b) && (0x1161..=0x1175).contains(&c) {
+        let s_index = (b - 0x1100) * 588 + (c - 0x1161) * 28;
+        return char::from_u32(0xAC00 + s_index);
+    }
+    if (0xAC00..=0xD7A3).contains(&b)
+        && (b - 0xAC00).is_multiple_of(28)
+        && (0x11A8..=0x11C2).contains(&c)
+    {
+        return char::from_u32(b + (c - 0x11A7));
+    }
+    None
+}
+
+#[inline]
 fn fold_char_into(ch: char, ascii_simple_lower: bool, out: &mut String) {
     use unicode_normalization::char::{decompose_canonical, is_combining_mark};
 
+    if is_hangul_syllable(ch) {
+        out.push(ch);
+        return;
+    }
     if ch.is_ascii() && (ascii_simple_lower || ch != 'I') {
         out.push(ch.to_ascii_lowercase());
         return;
@@ -48,7 +76,8 @@ fn fold_char_into(ch: char, ascii_simple_lower: bool, out: &mut String) {
     });
 }
 
-/// Folds `text` by removing case and combining marks, matching `@shared/search-fold` `foldBulk`.
+/// Folds `text` by removing case and combining marks while keeping Hangul syllables composed,
+/// matching `@shared/search-fold` `foldBulk`.
 pub(crate) fn fold_bulk(text: &str, ascii_simple_lower: bool) -> String {
     if text.is_empty() {
         return String::new();
@@ -70,6 +99,14 @@ pub(crate) fn fold_bulk(text: &str, ascii_simple_lower: bool) -> String {
         return out;
     }
     for ch in text.chars() {
+        if ('\u{1161}'..='\u{11C2}').contains(&ch)
+            && let Some(prev) = out.chars().next_back()
+            && let Some(joined) = join_hangul(prev, ch)
+        {
+            out.pop();
+            out.push(joined);
+            continue;
+        }
         fold_char_into(ch, ascii_simple_lower, &mut out);
     }
     out
@@ -86,6 +123,15 @@ pub(crate) fn fold_with_map(text: &str, ascii_simple_lower: bool) -> (String, Ve
     let mut from = Vec::with_capacity(text.len() + 1);
     let mut orig_u16 = 0usize;
     for ch in text.chars() {
+        if ('\u{1161}'..='\u{11C2}').contains(&ch)
+            && let Some(prev) = out.chars().next_back()
+            && let Some(joined) = join_hangul(prev, ch)
+        {
+            out.pop();
+            out.push(joined);
+            orig_u16 += ch.len_utf16();
+            continue;
+        }
         let before_bytes = out.len();
         fold_char_into(ch, ascii_simple_lower, &mut out);
         let added_u16 = utf16_len(&out[before_bytes..]);
@@ -295,8 +341,10 @@ mod tests {
         // Turkish dotless i when ascii_simple_lower is false.
         assert_eq!(fold_bulk("I İ Ì", false), "ı ı ı");
         assert_eq!(fold_bulk("I İ Ì", true), "i i i");
-        // Hangul decomposes to Jamo under NFD.
-        assert_eq!(fold_bulk("한", true), "\u{1112}\u{1161}\u{11AB}");
+        // Hangul syllables stay composed (NFC), and decomposed Hangul Jamo composes into syllables.
+        assert_eq!(fold_bulk("한", true), "한");
+        assert_eq!(fold_bulk("\u{1112}\u{1161}\u{11AB}", true), "한");
+        assert_eq!(fold_bulk("한글 검색", true), "한글 검색");
     }
 
     #[test]
@@ -306,6 +354,11 @@ mod tests {
         assert_eq!(folded, "🦊cafe!");
         // 🦊 is 2 UTF-16 units (0, 0), C=2, a=3, f=4, e=5, combining acute (6) dropped, !=7, end=8.
         assert_eq!(from, vec![0, 0, 2, 3, 4, 5, 7, 8]);
+
+        // Decomposed Hangul Jamo maps back to the start of the syllable in the original text.
+        let (hangul_folded, hangul_from) = fold_with_map("\u{1112}\u{1161}\u{11AB}!", true);
+        assert_eq!(hangul_folded, "한!");
+        assert_eq!(hangul_from, vec![0, 3, 4]);
     }
 
     #[test]

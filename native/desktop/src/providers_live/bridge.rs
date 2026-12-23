@@ -52,25 +52,6 @@ impl BridgeSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BridgeInstallConfirm {
-    pub(crate) revision: u64,
-}
-
-impl BridgeInstallConfirm {
-    pub(crate) fn still_valid_for(self, snapshot: &BridgeSnapshot) -> bool {
-        snapshot.revision == self.revision && snapshot.can_install()
-    }
-
-    pub(crate) fn payload(self) -> Value {
-        json!({
-            "action": "install",
-            "confirmed": true,
-            "revision": self.revision,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingKind {
     Load,
     Install,
@@ -89,7 +70,6 @@ pub(crate) struct BridgeState {
     pending: Option<Pending>,
     pub(crate) failed: bool,
     pub(crate) last_error: Option<String>,
-    pub(crate) confirm: Option<BridgeInstallConfirm>,
 }
 
 impl BridgeState {
@@ -157,18 +137,6 @@ impl BridgeState {
     }
 
     fn record_error(&mut self, code: String) {
-        if matches!(
-            code.as_str(),
-            "conflict"
-                | "not_found"
-                | "operation_restricted"
-                | "unsupported"
-                | "unsupported_platform"
-                | "unsupported_op"
-                | "invalid_request"
-        ) {
-            self.confirm = None;
-        }
         self.last_error = Some(code);
         if self.snapshot.is_none() {
             self.failed = true;
@@ -176,11 +144,6 @@ impl BridgeState {
     }
 
     fn apply_snapshot(&mut self, snapshot: BridgeSnapshot) {
-        if let Some(confirm) = self.confirm
-            && !confirm.still_valid_for(&snapshot)
-        {
-            self.confirm = None;
-        }
         self.snapshot = Some(snapshot);
         self.failed = false;
         self.last_error = None;
@@ -217,6 +180,10 @@ pub(crate) fn safe_bridge_reason(t: Theme, code: &str) -> &'static str {
         "install_failed" | "download_failed" => t.tr(
             "Could not download or install the official protocol bridge component.",
             "无法下载或安装官方协议转换组件。",
+        ),
+        "offline" => t.tr(
+            "Network unavailable. Check your connection and retry installing the protocol bridge.",
+            "当前网络不可用，请检查网络连接后重试安装协议转换组件。",
         ),
         "cancelled" | "aborted" => t.tr(
             "Protocol bridge installation was cancelled.",
@@ -260,51 +227,44 @@ impl Workbench {
         if self.live_providers.bridge.is_busy() {
             return;
         }
-        self.live_providers.bridge.confirm = None;
         self.request_provider_bridge(json!({ "action": "status" }), PendingKind::Load, cx);
     }
 
-    pub(crate) fn stage_provider_bridge_install(&mut self, cx: &mut Context<Self>) {
-        if self.live_providers.bridge.is_busy() {
+    /// Directly ensures the official signed protocol bridge is installed without an extra
+    /// confirmation step, matching upstream `protocolBridge.ensure` + `ProtocolBridgeRowStatus`.
+    pub(crate) fn install_provider_bridge(&mut self, cx: &mut Context<Self>) {
+        if self.live_providers.bridge.is_busy() || self.live_providers.bridge.is_installing() {
             return;
         }
-        let Some(snapshot) = self.live_providers.bridge.snapshot.as_ref() else {
+        if let Some(snapshot) = self.live_providers.bridge.snapshot.as_ref()
+            && !snapshot.can_install()
+        {
             return;
-        };
-        let confirm = BridgeInstallConfirm {
-            revision: snapshot.revision,
-        };
-        if confirm.still_valid_for(snapshot) {
-            self.live_providers.bridge.confirm = Some(confirm);
-            self.live_providers.bridge.last_error = None;
-            cx.notify();
         }
-    }
-
-    pub(crate) fn cancel_provider_bridge_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.live_providers.bridge.confirm.take().is_some() {
-            cx.notify();
+        if self.services_ready() {
+            self.request_provider_bridge(json!({ "action": "ensure" }), PendingKind::Install, cx);
         }
     }
 
-    pub(crate) fn confirm_provider_bridge_install(&mut self, cx: &mut Context<Self>) {
-        if self.live_providers.bridge.is_busy() {
+    /// Ensures the local or remote protocol bridge is installed when a cross-protocol provider
+    /// binding is turned on or conversion is enabled, matching upstream `ensureBridgeFor`.
+    pub(crate) fn ensure_provider_bridge(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
             return;
         }
-        let Some(confirm) = self.live_providers.bridge.confirm.take() else {
-            return;
-        };
-        let Some(snapshot) = self.live_providers.bridge.snapshot.as_ref() else {
-            self.live_providers.bridge.last_error = Some("conflict".to_owned());
-            cx.notify();
-            return;
-        };
-        if !confirm.still_valid_for(snapshot) {
-            self.live_providers.bridge.last_error = Some("conflict".to_owned());
-            cx.notify();
+        if self.live_providers.bridge.is_installing() || self.live_providers.bridge.is_busy() {
             return;
         }
-        self.request_provider_bridge(confirm.payload(), PendingKind::Install, cx);
+        if self
+            .live_providers
+            .bridge
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.can_install())
+        {
+            return;
+        }
+        self.request_provider_bridge(json!({ "action": "ensure" }), PendingKind::Install, cx);
     }
 
     /// Immediately cancels an in-flight protocol bridge installation without confirmation.
@@ -312,7 +272,6 @@ impl Workbench {
         if self.live_providers.bridge.is_cancelling() {
             return;
         }
-        self.live_providers.bridge.confirm = None;
         if let Some(token) =
             self.send_service("providerBridge", 0, json!({ "action": "cancel" }), cx)
         {
@@ -437,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_confirm_clears_on_revision_bump_and_install_payload_is_explicit() {
+    fn ready_installed_blocks_reinstall_while_failed_or_mismatch_allows_retry() {
         let mut state = BridgeState {
             pending: Some(Pending {
                 id: 0,
@@ -451,25 +410,7 @@ mod tests {
             4,
             Ok(snap_json(5, false, "idle", None, Some("not_installed")))
         ));
-        let confirm = BridgeInstallConfirm { revision: 5 };
-        assert!(confirm.still_valid_for(state.snapshot.as_ref().unwrap()));
-        assert_eq!(
-            confirm.payload(),
-            json!({
-                "action": "install",
-                "confirmed": true,
-                "revision": 5,
-            })
-        );
-        state.confirm = Some(confirm);
-
-        // Any newer snapshot invalidates the revision-bound confirmation.
-        assert!(state.receive(
-            0,
-            0,
-            Ok(snap_json(6, false, "idle", None, Some("not_installed")))
-        ));
-        assert!(state.confirm.is_none());
+        assert!(state.snapshot.as_ref().unwrap().can_install());
 
         // Ready + installed disallows install; version_mismatch allows reinstall.
         assert!(state.receive(0, 0, Ok(snap_json(7, true, "ready", None, None))));
@@ -478,6 +419,12 @@ mod tests {
             0,
             0,
             Ok(snap_json(8, true, "failed", None, Some("version_mismatch")))
+        ));
+        assert!(state.snapshot.as_ref().unwrap().can_install());
+        assert!(state.receive(
+            0,
+            0,
+            Ok(snap_json(9, false, "failed", None, Some("offline")))
         ));
         assert!(state.snapshot.as_ref().unwrap().can_install());
     }

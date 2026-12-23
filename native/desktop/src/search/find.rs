@@ -1275,7 +1275,7 @@ impl Workbench {
         }
 
         if let Some(notice) = live_notice {
-            let msg = notice.find_label(t);
+            let msg = notice.find_label_for(t, self.is_remote_workspace());
             let is_err = notice.is_error();
             let mut strip = strip_base("find-scope-strip", is_err, SharedString::from(msg))
                 .child(icon(

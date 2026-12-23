@@ -71,15 +71,16 @@ impl DownloadOpenParams {
     }
 }
 
-fn is_raw_path_relative(raw_path: &str, is_windows: bool) -> bool {
-    let cleaned = raw_path.trim();
-    !(cleaned.is_empty()
-        || cleaned == "~"
-        || cleaned.starts_with("~/")
-        || cleaned.starts_with("~\\")
-        || cleaned.starts_with('/')
-        || (is_windows && cleaned.starts_with('\\'))
-        || is_absolute_for_platform(cleaned, is_windows))
+pub(super) fn is_raw_path_relative(raw_path: &str, is_windows: bool) -> bool {
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return false;
+    }
+    !(raw_path == "~"
+        || raw_path.starts_with("~/")
+        || raw_path.starts_with("~\\")
+        || raw_path.starts_with('/')
+        || (is_windows && raw_path.starts_with('\\'))
+        || is_absolute_for_platform(raw_path, is_windows))
 }
 
 fn map_open_io_error(err: &io::Error, detail: &'static str) -> TransferError {

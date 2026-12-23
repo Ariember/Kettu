@@ -173,14 +173,20 @@ impl SessionNotice {
         }
     }
 
-    pub(super) fn find_label(self, t: Theme) -> &'static str {
+    pub(super) fn find_label_for(self, t: Theme, remote: bool) -> &'static str {
         match self {
             Self::TooLong => t.tr(
                 "Shorten the search to 200 UTF-16 units or fewer.",
                 "搜索内容过长，请缩短至 200 个 UTF-16 单元以内。",
             ),
             Self::Invalid => t.tr("Check the search text.", "请检查搜索内容。"),
-            Self::Connecting => t.tr("Connecting to local services…", "正在连接本机服务…"),
+            Self::Connecting => {
+                if remote {
+                    t.tr("Connecting to remote computer…", "正在连接远程电脑…")
+                } else {
+                    t.tr("Connecting to local services…", "正在连接本机服务…")
+                }
+            }
             Self::Offline => t.tr(
                 "Disconnected. Showing loaded messages only.",
                 "已断开连接，仅查找已加载消息。",
@@ -199,10 +205,16 @@ impl SessionNotice {
         }
     }
 
-    pub(super) fn outline_label(self, t: Theme) -> &'static str {
+    pub(super) fn outline_label_for(self, t: Theme, remote: bool) -> &'static str {
         match self {
             Self::TooLong | Self::Invalid => t.tr("Check the filter text.", "请检查筛选内容。"),
-            Self::Connecting => t.tr("Connecting to local services…", "正在连接本机服务…"),
+            Self::Connecting => {
+                if remote {
+                    t.tr("Connecting to remote computer…", "正在连接远程电脑…")
+                } else {
+                    t.tr("Connecting to local services…", "正在连接本机服务…")
+                }
+            }
             Self::Offline => t.tr(
                 "Disconnected. Showing loaded messages only.",
                 "已断开连接，仅显示已加载消息的大纲。",

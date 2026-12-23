@@ -10,7 +10,7 @@ import {
   type SyncStorageBackend,
   type SyncBackendUnavailableReason,
 } from '@shared/config-sync'
-import { parsePluginSyncBackendId } from '@shared/plugin-sync'
+import { parsePluginSyncBackendId, type PluginSyncBackendInfo } from '@shared/plugin-sync'
 import { ownRelayProblem, isAccessKey } from '@shared/remote/own-relay'
 import { isOwnRelayId, SYNC_FEATURE } from '@shared/remote/relay'
 import { orderedEnabledOwnRelays, type OwnRelayConfig, type SettingsFile } from '@shared/settings'
@@ -41,6 +41,11 @@ interface Choice extends Location {
   reason?: SyncBackendUnavailableReason
 }
 
+export interface PluginSyncBackendSource {
+  pluginSyncBackends(): PluginSyncBackendInfo[]
+  subscribeSyncBackends(listener: (backends: PluginSyncBackendInfo[]) => void): () => void
+}
+
 interface Sources {
   profile: string
   cipher: IdentityCipher
@@ -51,6 +56,10 @@ interface Sources {
   checkStore(file: string): Promise<void>
   features?: Pick<OwnRelayCapabilities, 'ensure'>
   relayFetch?: typeof createPinnedRelayFetch
+  /** Optional live `host:plugin-state` backend source (e.g. `LivePluginRemote`). */
+  pluginState?: PluginSyncBackendSource
+  /** Notified whenever enabled plugin sync backends change. */
+  onPluginBackendsChanged?: (details: { currentUnavailable: boolean }) => void
 }
 
 const invalid = () => new PreviewError('invalid_request')
@@ -128,14 +137,43 @@ export class LocalSyncBackends {
   private review?: { owner: Owner; revision: number; choices: Choice[] }
   private readonly features: Pick<OwnRelayCapabilities, 'ensure'>
   private selecting = false
+  private hasPluginStateEvent = false
+  private unsubPluginState?: () => void
   constructor(private readonly sources: Sources) {
     this.features = sources.features ?? new OwnRelayCapabilities()
+    this.unsubPluginState = sources.pluginState?.subscribeSyncBackends(() => {
+      this.hasPluginStateEvent = true
+      this.onPluginBackendsChanged()
+    })
   }
   get relayPush() {
     return this.current?.relayPush ?? true
   }
   get isOfficial() {
     return !this.current || this.current.location.id === official
+  }
+
+  /** Invalidates any cached backend menu review and reports whether a selected plugin backend vanished. */
+  onPluginBackendsChanged(): boolean {
+    this.review = undefined
+    this.revision++
+    const currentId = this.current?.location.id
+    const currentUnavailable =
+      currentId !== undefined &&
+      parsePluginSyncBackendId(currentId) !== null &&
+      !this.plugins().some((entry) => entry.id === currentId)
+    try {
+      this.sources.onPluginBackendsChanged?.({ currentUnavailable })
+    } catch {
+      // Isolate observer errors from plugin state updates.
+    }
+    return currentUnavailable
+  }
+
+  close() {
+    this.unsubPluginState?.()
+    this.unsubPluginState = undefined
+    this.clear()
   }
 
   clear() {
@@ -205,7 +243,12 @@ export class LocalSyncBackends {
 
   private plugins(): Choice[] {
     const choices: Choice[] = []
-    for (const backend of this.sources.plugins.list()) {
+    const rawList =
+      this.sources.pluginState &&
+      (this.hasPluginStateEvent || this.sources.pluginState.pluginSyncBackends().length > 0)
+        ? this.sources.pluginState.pluginSyncBackends()
+        : this.sources.plugins.list()
+    for (const backend of rawList) {
       const parsed = parsePluginSyncBackendId(backend.id)
       if (
         !parsed ||

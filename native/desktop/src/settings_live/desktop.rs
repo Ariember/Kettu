@@ -1,7 +1,14 @@
 //! Desktop integration is local only. Saving a profile, importing preferences or
 //! receiving a remote patch never grants permission to register an OS login item.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 mod login;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 mod quit;
+mod tray_platform;
+mod tray_state;
+pub(crate) mod tray_widgets;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -30,8 +37,13 @@ pub(super) struct State {
     general_active: bool,
     applying_login: bool,
     quit: quit::Shortcut,
+    pub(crate) widgets: tray_widgets::State,
     #[cfg(windows)]
     pub(super) tray: windows::Tray,
+    #[cfg(target_os = "macos")]
+    pub(super) tray: macos::Tray,
+    #[cfg(target_os = "linux")]
+    pub(super) tray: linux::Tray,
 }
 
 impl State {
@@ -47,6 +59,7 @@ impl State {
         // No later status read can acknowledge a write made by an older host.
         // Already-authorized OS writes still finish on the background executor.
         self.clear_quit_hint();
+        self.widgets.close();
         self.login_request = None;
         self.general_active = false;
         self.login_status = LoginStatus::Unknown;
@@ -66,6 +79,10 @@ impl State {
         Self {
             #[cfg(windows)]
             tray: windows::Tray::new(_opened_at_login),
+            #[cfg(target_os = "macos")]
+            tray: macos::Tray::new(_opened_at_login),
+            #[cfg(target_os = "linux")]
+            tray: linux::Tray::new(_opened_at_login),
             ..Self::default()
         }
     }
@@ -223,7 +240,7 @@ impl Workbench {
 
     pub(crate) fn tray_supported(&self) -> bool {
         self.live.is_none()
-            || (cfg!(windows)
+            || (cfg!(any(windows, target_os = "macos", target_os = "linux"))
                 && !self.is_remote_workspace()
                 && self.system_notifications_available())
     }
@@ -237,12 +254,44 @@ impl Workbench {
 
     pub(super) fn move_to_background(&self, window: &Window) {
         #[cfg(windows)]
-        if self.live_settings.desktop.tray.visible() && self.settings.tray_icon_visible {
-            super::hide_native_window(window);
-            return;
+        let tray_visible = self.live_settings.desktop.tray.visible();
+        #[cfg(target_os = "macos")]
+        let tray_visible = self.live_settings.desktop.tray.visible();
+        #[cfg(target_os = "linux")]
+        let tray_visible = self.live_settings.desktop.tray.visible();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        let tray_visible = false;
+
+        #[cfg(target_os = "linux")]
+        let is_wayland = linux::is_wayland_window(window);
+        #[cfg(not(target_os = "linux"))]
+        let is_wayland = false;
+
+        match tray_platform::plan_background_hide(
+            tray_platform::current_platform(),
+            tray_visible,
+            self.settings.tray_icon_visible,
+            is_wayland,
+        ) {
+            tray_platform::BackgroundHideAction::HideNativeWindow => {
+                #[cfg(windows)]
+                super::hide_native_window(window);
+                #[cfg(target_os = "linux")]
+                if !linux::hide_native_window(window) {
+                    window.minimize_window();
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
+                window.minimize_window();
+            }
+            tray_platform::BackgroundHideAction::HideApp => {
+                #[cfg(target_os = "macos")]
+                macos::hide_native_app();
+                #[cfg(not(target_os = "macos"))]
+                window.minimize_window();
+            }
+            // With no tray icon (or on Wayland), the taskbar/panel must still offer a way back.
+            tray_platform::BackgroundHideAction::MinimizeWindow => window.minimize_window(),
         }
-        // With no tray icon, the taskbar must still offer a way back.
-        window.minimize_window();
     }
 
     pub(crate) fn sync_desktop_indicators(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -270,6 +319,10 @@ impl Workbench {
         }
         #[cfg(windows)]
         self.sync_windows_indicators(window, cx);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_indicators(window, cx);
+        #[cfg(target_os = "linux")]
+        self.sync_linux_indicators(window, cx);
     }
 }
 

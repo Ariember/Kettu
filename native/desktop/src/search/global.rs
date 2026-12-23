@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+};
 
 use gpui::{
     AnyElement, BoxShadow, Context, Div, Entity, FontWeight, MouseButton, ScrollHandle,
@@ -13,9 +16,10 @@ use crate::{
     Page, Pane, Workbench,
     catalog::{MarketKindFilter, MarketSpace, MarketSubView, WorkflowEntryOrigin},
     session::{ExampleArtifact, Session},
-    settings::SectionId,
+    settings::{SectionId, SidebarPage},
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
+    worktrees_live::icons::ProjectIcon,
 };
 
 use super::index::{
@@ -27,7 +31,7 @@ use super::resources::{LiveResourcesStamp, ResourceBanner};
 
 const RECENT_LIMIT: usize = 6;
 const ALL_GROUP_LIMIT: usize = 3;
-const SCOPE_EMPTY_LIMIT: usize = 25;
+const SCOPE_EMPTY_LIMIT: usize = 20;
 const SCOPE_QUERY_LIMIT: usize = 50;
 
 const ALL_SETTINGS_SECTIONS: &[SectionId] = &[
@@ -50,6 +54,7 @@ const ALL_SETTINGS_SECTIONS: &[SectionId] = &[
     SectionId::Permissions,
     SectionId::Artifacts,
     SectionId::Usage,
+    SectionId::Migration,
     SectionId::Storage,
     SectionId::Advanced,
     SectionId::Updates,
@@ -85,10 +90,15 @@ impl GlobalScope {
         Self::Settings,
     ];
 
-    const REMOTE_WORKSPACE: [Self; 4] = [
+    const REMOTE_WORKSPACE: [Self; 9] = [
         Self::All,
         Self::Sessions,
+        Self::Bots,
+        Self::Tasks,
+        Self::Workflows,
         Self::Conversations,
+        Self::Artifacts,
+        Self::Routines,
         Self::Projects,
     ];
 
@@ -96,8 +106,8 @@ impl GlobalScope {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
 
-    fn available(_live: bool) -> &'static [Self] {
-        &Self::ALL
+    fn bit(self) -> u16 {
+        1u16 << self.index()
     }
 
     fn available_for(_live: bool, remote_workspace: bool) -> &'static [Self] {
@@ -108,13 +118,6 @@ impl GlobalScope {
         }
     }
 
-    fn tab_index(self, live: bool) -> usize {
-        Self::available(live)
-            .iter()
-            .position(|&s| s == self)
-            .unwrap_or(0)
-    }
-
     fn tab_index_for(self, live: bool, remote_workspace: bool) -> usize {
         Self::available_for(live, remote_workspace)
             .iter()
@@ -122,10 +125,16 @@ impl GlobalScope {
             .unwrap_or(0)
     }
 
-    pub(super) fn step(self, delta: isize, live: bool) -> Self {
-        let tabs = Self::available(live);
-        let next = (self.tab_index(live) as isize + delta).rem_euclid(tabs.len() as isize);
+    pub(super) fn step_for(self, delta: isize, live: bool, remote_workspace: bool) -> Self {
+        let tabs = Self::available_for(live, remote_workspace);
+        let next = (self.tab_index_for(live, remote_workspace) as isize + delta)
+            .rem_euclid(tabs.len() as isize);
         tabs[next as usize]
+    }
+
+    #[cfg(test)]
+    pub(super) fn step(self, delta: isize, live: bool) -> Self {
+        self.step_for(delta, live, false)
     }
 
     pub(super) fn label(self, t: Theme) -> &'static str {
@@ -250,11 +259,13 @@ impl EntryKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GlobalAction {
     NewSession,
+    RestartSession,
     NewBot,
     NewWorkflow,
     ManageRoles,
     NewRole,
     OpenProject,
+    ImportSessions,
     OpenOverview,
     OpenTasks,
     OpenUsage,
@@ -270,14 +281,22 @@ pub(super) enum GlobalAction {
     StarKettu,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrontRestartMode {
+    Offered,
+    Waiting,
+}
+
 impl GlobalAction {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 21] = [
         Self::NewSession,
+        Self::RestartSession,
         Self::NewBot,
         Self::NewWorkflow,
         Self::ManageRoles,
         Self::NewRole,
         Self::OpenProject,
+        Self::ImportSessions,
         Self::OpenOverview,
         Self::OpenTasks,
         Self::OpenArtifacts,
@@ -293,39 +312,58 @@ impl GlobalAction {
         Self::StarKettu,
     ];
 
-    fn available_live(self) -> bool {
-        matches!(
-            self,
+    fn page_gate(self) -> Option<Page> {
+        match self {
+            Self::NewBot | Self::OpenBots => Some(Page::Bots),
+            Self::NewWorkflow | Self::OpenMarketplace | Self::OpenWorkflows => {
+                Some(Page::Marketplace)
+            }
+            Self::ManageRoles | Self::NewRole | Self::ImportSessions | Self::OpenSettings => {
+                Some(Page::Settings)
+            }
+            Self::OpenOverview | Self::OpenTasks => Some(Page::Overview),
+            Self::OpenUsage => Some(Page::Usage),
+            Self::OpenArtifacts => Some(Page::Artifacts),
+            Self::OpenRoutines => Some(Page::Routines),
+            Self::OpenRemoteDesktop => Some(Page::RemoteDesktop),
             Self::NewSession
-                | Self::NewBot
-                | Self::NewWorkflow
-                | Self::ManageRoles
-                | Self::NewRole
-                | Self::OpenProject
-                | Self::OpenOverview
-                | Self::OpenTasks
-                | Self::OpenArtifacts
-                | Self::OpenRoutines
-                | Self::OpenMarketplace
-                | Self::OpenWorkflows
-                | Self::OpenUsage
-                | Self::OpenBots
-                | Self::OpenRemoteDesktop
-                | Self::OpenSettings
-                | Self::ShowShortcuts
-                | Self::ToggleSidebar
-        )
+            | Self::RestartSession
+            | Self::OpenProject
+            | Self::ShowShortcuts
+            | Self::ToggleSidebar
+            | Self::StarKettu => None,
+        }
+    }
+
+    fn sidebar_page(self) -> Option<SidebarPage> {
+        match self {
+            Self::OpenOverview => Some(SidebarPage::Overview),
+            Self::OpenArtifacts => Some(SidebarPage::Artifacts),
+            Self::OpenRoutines => Some(SidebarPage::Routines),
+            Self::OpenMarketplace => Some(SidebarPage::Marketplace),
+            Self::OpenUsage => Some(SidebarPage::Usage),
+            Self::OpenRemoteDesktop => Some(SidebarPage::RemoteDesktop),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn available_live(self) -> bool {
+        self.available_in(true, false, false)
     }
 
     fn available_in(self, live: bool, demo: bool, remote_workspace: bool) -> bool {
         if remote_workspace {
-            return matches!(
-                self,
-                Self::NewSession | Self::ShowShortcuts | Self::ToggleSidebar
-            );
+            if !live || matches!(self, Self::StarKettu | Self::ImportSessions) {
+                return false;
+            }
+            return self.page_gate().is_none_or(Page::available_on_host);
         }
         if live {
-            return self.available_live();
+            return self.page_gate().is_none_or(Page::available_in_live);
+        }
+        if matches!(self, Self::ImportSessions | Self::RestartSession) {
+            return false;
         }
         if !demo && matches!(self, Self::OpenRemoteDesktop) {
             return false;
@@ -336,11 +374,13 @@ impl GlobalAction {
     fn label(self, t: Theme) -> &'static str {
         match self {
             Self::NewSession => t.tr("New session", "新建会话"),
+            Self::RestartSession => t.tr("Restart session", "重启会话"),
             Self::NewBot => t.tr("New Bot", "新建 Bot"),
             Self::NewWorkflow => t.tr("New workflow", "新建工作流"),
             Self::ManageRoles => t.tr("Manage roles", "管理角色"),
             Self::NewRole => t.tr("New role", "新建角色"),
             Self::OpenProject => t.tr("Open project…", "打开项目…"),
+            Self::ImportSessions => t.tr("Import sessions…", "导入会话…"),
             Self::OpenOverview => t.tr("Open Overview", "打开总览"),
             Self::OpenTasks => t.tr("Open Tasks", "打开任务"),
             Self::OpenUsage => t.tr("Open Usage", "打开用量"),
@@ -360,10 +400,12 @@ impl GlobalAction {
     fn icon(self) -> &'static str {
         match self {
             Self::NewSession => "PencilEdit02Icon",
+            Self::RestartSession => "RefreshIcon",
             Self::NewBot | Self::NewRole => "Add01Icon",
             Self::NewWorkflow | Self::OpenWorkflows => "FlowIcon",
             Self::ManageRoles => "UserStar01Icon",
             Self::OpenProject => "FolderOpenIcon",
+            Self::ImportSessions => "InboxDownloadIcon",
             Self::OpenOverview => "KanbanIcon",
             Self::OpenTasks => "Layers01Icon",
             Self::OpenUsage => "PieChartIcon",
@@ -382,6 +424,9 @@ impl GlobalAction {
     fn keywords(self) -> &'static str {
         match self {
             Self::NewSession => "new session chat thread start create 新建会话 新建对话",
+            Self::RestartSession => {
+                "restart session reload refresh cancel scheduled 重启会话 重启 取消重启"
+            }
             Self::NewBot => "new bot bots agent assistant automation 新建机器人 创建机器人",
             Self::NewWorkflow => {
                 "new workflow workflows pipeline flow yaml 新建工作流 创建工作流 创建流程"
@@ -390,6 +435,9 @@ impl GlobalAction {
             Self::NewRole => "new role roles persona prompt create 新建角色 创建角色",
             Self::OpenProject => {
                 "open project folder directory repo workspace 打开项目 打开文件夹 仓库"
+            }
+            Self::ImportSessions => {
+                "import sessions migrate cli claude codex history 导入会话 迁移会话"
             }
             Self::OpenOverview => {
                 "open overview kanban review inbox board 打开总览 总览 看板 审批 收件箱"
@@ -465,8 +513,28 @@ pub(super) enum GlobalTarget {
     LiveArtifact(String),
     LiveRoutine(String),
     Section(SectionId),
+    PluginSetting {
+        plugin_id: String,
+        setting_key: String,
+    },
     Action(GlobalAction),
     SwitchScope(GlobalScope),
+    ExpandScope(GlobalScope),
+    ExpandActions,
+    ExpandPluginGroup(String),
+    PluginSidebarPage(Box<crate::market_live::slots::Entry>),
+    PluginDeclaredAction {
+        plugin_id: String,
+        action_id: String,
+        title: String,
+    },
+    PluginHome(String),
+    PluginSearchResult {
+        entry: Box<crate::market_live::slots::Entry>,
+        row_id: String,
+        open: Option<super::plugins::PluginSearchOpen>,
+        url: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -478,6 +546,10 @@ pub(super) enum LeadingVisual {
         label: String,
     },
     Folder,
+    Project {
+        path: String,
+        is_git: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -532,13 +604,23 @@ struct GlobalCacheKey {
     sessions: Vec<SessionMetaStamp>,
     live: bool,
     remote_workspace: bool,
+    workspace_includes_local: bool,
+    active_host_filter: Option<String>,
+    front_restart: Option<FrontRestartMode>,
+    repo_starred: bool,
+    live_projects_hash: u64,
+    sidebar_pages: [bool; 7],
     history_token: Option<u32>,
     resources_stamp: LiveResourcesStamp,
+    plugin_search_revision: u64,
+    plugin_slots_stamp: u64,
     active_session: usize,
     catalog_revision: u64,
     query: String,
     scope: GlobalScope,
     include_archived: bool,
+    expanded_scopes: u16,
+    expanded_actions: bool,
     zh: bool,
 }
 
@@ -547,6 +629,9 @@ pub(super) struct GlobalState {
     pub(super) scope: GlobalScope,
     remote_workspace: bool,
     pub(super) include_archived: bool,
+    pub(super) has_remote_matches: bool,
+    expanded_scopes: u16,
+    expanded_actions: bool,
     pub(super) selected: usize,
     pub(super) scopes_scroll: ScrollHandle,
     pub(super) list_scroll: ScrollHandle,
@@ -558,18 +643,57 @@ pub(super) struct GlobalState {
     pub(super) rows: Vec<GlobalRow>,
 }
 
+fn workspace_remote_query_for<'a>(
+    scope: GlobalScope,
+    trimmed: &'a str,
+    include_local: bool,
+) -> Option<(&'static str, &'a str)> {
+    match scope {
+        GlobalScope::All => {
+            if !trimmed.is_empty() {
+                Some(("search", trimmed))
+            } else if !include_local {
+                Some(("sessions", ""))
+            } else {
+                None
+            }
+        }
+        GlobalScope::Sessions => Some(("sessions", trimmed)),
+        GlobalScope::Bots => Some(("bots", trimmed)),
+        GlobalScope::Tasks => Some(("tasks", trimmed)),
+        GlobalScope::Workflows => Some(("workflows", trimmed)),
+        GlobalScope::Conversations => {
+            let words = query_words(trimmed);
+            long_enough(&words).then_some(("conversations", trimmed))
+        }
+        GlobalScope::Artifacts => Some(("artifacts", trimmed)),
+        GlobalScope::Routines => Some(("routines", trimmed)),
+        GlobalScope::Projects => Some(("projects", trimmed)),
+        GlobalScope::Settings => None,
+    }
+}
+
+fn should_remote_replace_empty(
+    has_remote_panel: bool,
+    local_rows_empty: bool,
+    include_local: bool,
+    remote_active: bool,
+) -> bool {
+    has_remote_panel && local_rows_empty && (!include_local || remote_active)
+}
+
 fn coerce_remote_scope(current: GlobalScope, requested: GlobalScope) -> GlobalScope {
     if GlobalScope::REMOTE_WORKSPACE.contains(&requested) {
         return requested;
     }
-    let prev = current.step(-1, true);
+    let prev = current.step_for(-1, true, false);
     let delta = if requested == prev { -1 } else { 1 };
     let mut probe = requested;
     for _ in 0..GlobalScope::ALL.len() {
         if GlobalScope::REMOTE_WORKSPACE.contains(&probe) {
             return probe;
         }
-        probe = probe.step(delta, true);
+        probe = probe.step_for(delta, true, false);
     }
     GlobalScope::All
 }
@@ -578,10 +702,26 @@ impl GlobalState {
     pub(super) fn reset_for_open(&mut self) {
         self.scope = GlobalScope::All;
         self.include_archived = false;
+        self.has_remote_matches = false;
+        self.expanded_scopes = 0;
+        self.expanded_actions = false;
         self.selected = 0;
         self.cache_key = None;
         self.scopes_scroll.scroll_to_item(0);
         self.list_scroll.scroll_to_item(0);
+    }
+
+    pub(super) fn clear_expanded(&mut self) {
+        self.expanded_scopes = 0;
+        self.expanded_actions = false;
+    }
+
+    pub(super) fn is_scope_expanded(&self, scope: GlobalScope) -> bool {
+        (self.expanded_scopes & scope.bit()) != 0
+    }
+
+    pub(super) fn expand_scope(&mut self, scope: GlobalScope) {
+        self.expanded_scopes |= scope.bit();
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -590,6 +730,7 @@ impl GlobalState {
 
     pub(super) fn clear_results(&mut self) {
         self.invalidate();
+        self.has_remote_matches = false;
         self.selected = 0;
         self.words.clear();
         self.counts.fill(0);
@@ -599,7 +740,12 @@ impl GlobalState {
     }
 
     pub(super) fn set_scope(&mut self, scope: GlobalScope, live: bool) {
-        let scope = if self.remote_workspace {
+        self.set_scope_for(scope, live, self.remote_workspace);
+    }
+
+    pub(super) fn set_scope_for(&mut self, scope: GlobalScope, live: bool, remote_workspace: bool) {
+        self.remote_workspace = remote_workspace;
+        let scope = if remote_workspace {
             coerce_remote_scope(self.scope, scope)
         } else {
             scope
@@ -609,7 +755,7 @@ impl GlobalState {
             self.selected = 0;
             self.cache_key = None;
             self.scopes_scroll
-                .scroll_to_item(scope.tab_index_for(live, self.remote_workspace));
+                .scroll_to_item(scope.tab_index_for(live, remote_workspace));
             self.list_scroll.scroll_to_item(0);
         }
     }
@@ -658,6 +804,73 @@ fn has_live_workspace_data(sessions: &[Session]) -> bool {
         .any(|s| !s.messages.is_empty() || !s.project.trim().is_empty())
 }
 
+fn project_parent_dir(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sep = trimmed.rfind(['/', '\\'])?;
+    let parent = &trimmed[..sep];
+    if parent.is_empty() {
+        trimmed.starts_with('/').then(|| "/".to_owned())
+    } else if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+        Some(format!("{parent}\\"))
+    } else {
+        Some(parent.to_owned())
+    }
+}
+
+fn hash_project_icon(icon: &ProjectIcon, h: &mut DefaultHasher) {
+    match icon {
+        ProjectIcon::Icon { value, color } => {
+            0u8.hash(h);
+            value.hash(h);
+            color.hash(h);
+        }
+        ProjectIcon::Emoji { value } => {
+            1u8.hash(h);
+            value.hash(h);
+        }
+        ProjectIcon::Image { value, data_url } => {
+            2u8.hash(h);
+            value.hash(h);
+            data_url.hash(h);
+        }
+    }
+}
+
+fn section_description(sec: SectionId, t: Theme) -> &'static str {
+    match sec {
+        SectionId::General => t.setting("pages.general"),
+        SectionId::Appearance => t.setting("pages.appearance"),
+        SectionId::Conversation => t.setting("pages.conversation"),
+        SectionId::Notifications => t.setting("pages.notifications"),
+        SectionId::Shortcuts => t.setting("pages.shortcuts"),
+        SectionId::Account => t.setting("pages.account"),
+        SectionId::Browser => t.setting("pages.browser"),
+        SectionId::Remote => t.setting("pages.remote"),
+        SectionId::Agents => t.setting("pages.agents"),
+        SectionId::Roles => t.setting("pages.roles"),
+        SectionId::Harnesses => t.setting("pages.harnesses"),
+        SectionId::Providers => t.setting("pages.providers"),
+        SectionId::Memory => t.setting("pages.memory"),
+        SectionId::Workflows => t.setting("pages.workflows"),
+        SectionId::Bots => t.setting("pages.bots"),
+        SectionId::Devtools => t.setting("pages.devtools"),
+        SectionId::Permissions => t.setting("pages.permissions"),
+        SectionId::Artifacts => t.setting("pages.artifactsSection"),
+        SectionId::Usage => t.tr(
+            "Token usage, cost tracking and plan quotas.",
+            "Token 用量、费用统计与套餐额度。",
+        ),
+        SectionId::Migration => t.setting("pages.migration"),
+        SectionId::Storage => t.setting("pages.storage"),
+        SectionId::Advanced => t.setting("pages.advanced"),
+        SectionId::Updates => t.setting("pages.updates"),
+        SectionId::About => t.setting("pages.about"),
+    }
+}
+
 fn section_keywords(sec: SectionId) -> &'static str {
     match sec {
         SectionId::General => "general language startup tray 通用 语言 启动 托盘",
@@ -681,6 +894,9 @@ fn section_keywords(sec: SectionId) -> &'static str {
         SectionId::Permissions => "permissions security sandbox 权限 安全",
         SectionId::Artifacts => "artifacts preview slides canvas 产物 作品 预览",
         SectionId::Usage => "usage tokens quota cost 用量 额度",
+        SectionId::Migration => {
+            "import migrate migration orca t3 paseo cli sessions bot zip 导入 迁移"
+        }
         SectionId::Storage => "storage archived cache 存储 归档 缓存",
         SectionId::Advanced => "advanced proxy diagnostics debug 高级 代理 调试",
         SectionId::Updates => "updates version channel 更新 版本",
@@ -763,52 +979,141 @@ impl Workbench {
             .collect()
     }
 
+    fn live_projects_stamp(&self) -> u64 {
+        let Some(live) = self.live.as_ref() else {
+            return 0;
+        };
+        let mut h = DefaultHasher::new();
+        live.projects.len().hash(&mut h);
+        for p in &live.projects {
+            p.path.hash(&mut h);
+            p.name.hash(&mut h);
+            p.missing.hash(&mut h);
+            p.git.hash(&mut h);
+            p.pinned_at().hash(&mut h);
+            p.folders.hash(&mut h);
+            p.missing_folders.hash(&mut h);
+            if let Some(meta) = self.sidebar.projects.meta.by_path.get(&p.path) {
+                meta.name.hash(&mut h);
+                meta.last_activity_at.hash(&mut h);
+                if let Some(icon) = meta.icon.as_ref() {
+                    hash_project_icon(icon, &mut h);
+                }
+            }
+            self.sidebar
+                .projects
+                .meta
+                .icon_images
+                .contains_key(&p.path)
+                .hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn front_session_restart(&self, include_local: bool) -> Option<(usize, FrontRestartMode)> {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.page != Page::Chat
+            || !include_local
+        {
+            return None;
+        }
+        let id = self.active;
+        let sess = self.sessions.get(id)?;
+        if sess.is_draft() || sess.archived || listed_key(sess).is_none() {
+            return None;
+        }
+        match self.session_controls.row(id).and_then(|row| row.restart) {
+            Some(crate::session_controls::RestartState::Running) => None,
+            Some(crate::session_controls::RestartState::Waiting) => {
+                Some((id, FrontRestartMode::Waiting))
+            }
+            None => Some((id, FrontRestartMode::Offered)),
+        }
+    }
+
     fn sync_global_results(&mut self, raw_query: &str) {
         let t = self.theme;
         let live = self.live.is_some();
         let remote_workspace = self.is_remote_workspace();
+        let include_local = self.workspace_includes_local();
+        let front_restart = self
+            .front_session_restart(include_local)
+            .map(|(_, mode)| mode);
+        let repo_starred = live && self.is_repository_starred();
         self.finder.global.remote_workspace = remote_workspace;
         if remote_workspace && !GlobalScope::REMOTE_WORKSPACE.contains(&self.finder.global.scope) {
             self.finder.global.scope = GlobalScope::All;
         }
         let ready = self.services_ready();
         let trimmed = raw_query.trim().to_owned();
-        let session_stamps: Vec<SessionMetaStamp> = self
-            .sessions
-            .iter()
-            .map(|s| SessionMetaStamp {
-                msg_stamp: if live {
-                    SessionStamp::default()
-                } else {
-                    SessionStamp::of(s)
-                },
-                live_key: if ready {
-                    listed_key(s).map(str::to_owned)
-                } else {
-                    None
-                },
-                artifact: if live {
-                    None
-                } else {
-                    self.live_example_artifact(s)
-                },
-                archived: s.archived,
-                pinned: s.pinned,
-                running: s.running,
-                waiting: s.waiting,
-                title: s.title.clone(),
-                project: s.project.clone(),
-            })
-            .collect();
+        let session_stamps: Vec<SessionMetaStamp> = if include_local {
+            self.sessions
+                .iter()
+                .map(|s| SessionMetaStamp {
+                    msg_stamp: if live {
+                        SessionStamp::default()
+                    } else {
+                        SessionStamp::of(s)
+                    },
+                    live_key: if ready {
+                        listed_key(s).map(str::to_owned)
+                    } else {
+                        None
+                    },
+                    artifact: if live {
+                        None
+                    } else {
+                        self.live_example_artifact(s)
+                    },
+                    archived: s.archived,
+                    pinned: s.pinned,
+                    running: s.running,
+                    waiting: s.waiting,
+                    title: s.title.clone(),
+                    project: s.project.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let key = GlobalCacheKey {
             sessions: session_stamps,
             live,
             remote_workspace,
-            history_token: self.finder.history.hits().map(|(token, _)| token),
-            resources_stamp: self.live_resources_stamp(t),
+            workspace_includes_local: include_local,
+            active_host_filter: self.live_hosts.workspaces.active_filter.clone(),
+            front_restart,
+            repo_starred,
+            live_projects_hash: if include_local {
+                self.live_projects_stamp()
+            } else {
+                0
+            },
+            sidebar_pages: self.settings.sidebar_pages,
+            history_token: if include_local {
+                self.finder.history.hits().map(|(token, _)| token)
+            } else {
+                None
+            },
+            resources_stamp: if include_local {
+                self.live_resources_stamp(t)
+            } else {
+                LiveResourcesStamp::default()
+            },
+            plugin_search_revision: if include_local {
+                self.finder.plugins.revision
+            } else {
+                0
+            },
+            plugin_slots_stamp: if include_local {
+                self.plugin_search_slots_stamp()
+            } else {
+                0
+            },
             active_session: self.active,
-            catalog_revision: if live {
+            catalog_revision: if live || !include_local {
                 0
             } else {
                 self.catalog.search_revision(t)
@@ -816,6 +1121,8 @@ impl Workbench {
             query: trimmed.clone(),
             scope: self.finder.global.scope,
             include_archived: self.finder.global.include_archived,
+            expanded_scopes: self.finder.global.expanded_scopes,
+            expanded_actions: self.finder.global.expanded_actions,
             zh: t.zh,
         };
         if self.finder.global.cache_key.as_ref() == Some(&key) {
@@ -823,231 +1130,301 @@ impl Workbench {
         }
         let words = query_words(&trimmed);
         let folded_query = words.join(" ");
-        let include_archived = self.finder.global.include_archived;
+        let include_archived = include_local && self.finder.global.include_archived;
         let scope = self.finder.global.scope;
         let workspace_populated = self.demo && has_live_workspace_data(&self.sessions);
 
         let mut candidates: Vec<SearchCandidate> = Vec::new();
         let mut archived_hidden_matches = 0usize;
 
-        // Keep host ranking, but take titles, projects and visibility from the
-        // current catalog even when the session has never had a local replica.
-        let mut history = HashMap::new();
-        if let Some((token, hits)) = self.finder.history.hits() {
-            for (rank, hit) in hits.iter().enumerate() {
-                history.insert(hit.session_id.as_str(), (token, rank, hit));
-            }
-        }
-
-        // 1. Sessions & unique Projects
-        let mut project_counts: Vec<(String, usize, i64)> = Vec::new();
-        for (idx, s) in self.sessions.iter().enumerate() {
-            if s.is_draft() || (live && key.sessions[idx].live_key.is_none()) {
-                continue;
-            }
-            let project_label = if let Some(live) = &self.live {
-                live.project_name(&s.project).to_owned()
-            } else if s.project.trim().is_empty() {
-                t.tr("No project", "无项目").to_owned()
-            } else {
-                s.project.clone()
-            };
-            let title_folded = fold_str(&s.title);
-            let hay = fold_str(&format!("{} {}", s.title, project_label));
-
-            if let Some(id) = key.sessions[idx].live_key.as_deref()
-                && let Some(&(token, rank, hit)) = history.get(id)
-            {
-                candidates.push(SearchCandidate {
-                    kind: EntryKind::Conversation,
-                    visual: LeadingVisual::Agent(s.agent),
-                    title: s.title.clone(),
-                    meta: Some(project_label.clone()),
-                    detail: Some(hit.snippet.clone()),
-                    trailing: hit.matches.map(|count| message_badge(count as usize, t)),
-                    shortcut: None,
-                    exact_terms: Vec::new(),
-                    folded_primary: String::new(),
-                    folded_haystack: String::new(),
-                    recency: -(rank as i64),
-                    target: GlobalTarget::History { token, rank },
-                });
-            }
-
-            if s.archived && !include_archived {
-                if !words.is_empty() && matches_all_words(&hay, &words) {
-                    archived_hidden_matches += 1;
-                }
-                continue;
-            }
-
-            if !s.archived && !s.project.trim().is_empty() {
-                let rec = if idx == self.active {
-                    20_000
-                } else {
-                    10_000 - idx as i64
-                };
-                if let Some(existing) = project_counts.iter_mut().find(|p| p.0 == s.project) {
-                    existing.1 += 1;
-                    existing.2 = existing.2.max(rec);
-                } else {
-                    project_counts.push((s.project.clone(), 1, rec));
+        if include_local {
+            // Keep host ranking, but take titles, projects and visibility from the
+            // current catalog even when the session has never had a local replica.
+            let mut history = HashMap::new();
+            if let Some((token, hits)) = self.finder.history.hits() {
+                for (rank, hit) in hits.iter().enumerate() {
+                    history.insert(hit.session_id.as_str(), (token, rank, hit));
                 }
             }
 
-            let mut trailing_parts = Vec::new();
-            if s.archived {
-                trailing_parts.push(t.tr("Archived", "已归档").to_owned());
-            } else if s.waiting {
-                trailing_parts.push(t.tr("Needs approval", "待审批").to_owned());
-            } else if s.running {
-                trailing_parts.push(t.tr("Running", "运行中").to_owned());
-            }
-            // Unopened or partially paged replicas have no reliable total.
-            if !live {
-                let msg_count = s.messages.len();
-                trailing_parts.push(if t.zh {
-                    format!("{msg_count} 条")
-                } else if msg_count == 1 {
-                    "1 msg".to_owned()
-                } else {
-                    format!("{msg_count} msgs")
-                });
-            }
-
-            let recency = if idx == self.active {
-                50_000
-            } else if s.pinned {
-                40_000 - idx as i64
-            } else {
-                30_000 - idx as i64
-            };
-
-            candidates.push(SearchCandidate {
-                kind: EntryKind::Session,
-                visual: LeadingVisual::Agent(s.agent),
-                title: s.title.clone(),
-                meta: Some(project_label),
-                detail: None,
-                trailing: (!trailing_parts.is_empty()).then(|| trailing_parts.join(" · ")),
-                shortcut: None,
-                exact_terms: Vec::new(),
-                folded_primary: title_folded,
-                folded_haystack: hay,
-                recency,
-                target: GlobalTarget::Session {
-                    index: idx,
-                    archived: s.archived,
-                },
-            });
-        }
-
-        if include_archived
-            && !remote_workspace
-            && scope.supports_archived()
-            && let Some((token, _, hits)) = self.finder.history.archived_hits()
-        {
-            for (rank, hit) in hits.iter().enumerate() {
-                let title = if hit.title.trim().is_empty() {
-                    t.tr("Untitled session", "未命名会话").to_owned()
-                } else {
-                    hit.title.clone()
-                };
-                let project = if hit.project_name.trim().is_empty() {
+            // 1. Sessions & unique Projects
+            let mut project_counts: Vec<(String, usize, i64)> = Vec::new();
+            for (idx, s) in self.sessions.iter().enumerate() {
+                if s.is_draft() || (live && key.sessions[idx].live_key.is_none()) {
+                    continue;
+                }
+                let project_label = if let Some(live) = &self.live {
+                    live.project_name(&s.project).to_owned()
+                } else if s.project.trim().is_empty() {
                     t.tr("No project", "无项目").to_owned()
                 } else {
-                    hit.project_name.clone()
+                    s.project.clone()
                 };
-                let archived = t.tr("Archived", "已归档");
-                let trailing = match hit.matches {
-                    Some(count) => format!("{archived} · {}", message_badge(count as usize, t)),
-                    None => archived.to_owned(),
-                };
-                let kind = if hit.snippet.is_some() {
-                    EntryKind::Conversation
+                let title_folded = fold_str(&s.title);
+                let hay = fold_str(&format!("{} {}", s.title, project_label));
+
+                if let Some(id) = key.sessions[idx].live_key.as_deref()
+                    && let Some(&(token, rank, hit)) = history.get(id)
+                {
+                    candidates.push(SearchCandidate {
+                        kind: EntryKind::Conversation,
+                        visual: LeadingVisual::Agent(s.agent),
+                        title: s.title.clone(),
+                        meta: Some(project_label.clone()),
+                        detail: Some(hit.snippet.clone()),
+                        trailing: hit.matches.map(|count| message_badge(count as usize, t)),
+                        shortcut: None,
+                        exact_terms: Vec::new(),
+                        folded_primary: String::new(),
+                        folded_haystack: String::new(),
+                        recency: -(rank as i64),
+                        target: GlobalTarget::History { token, rank },
+                    });
+                }
+
+                if s.archived && !include_archived {
+                    if !words.is_empty() && matches_all_words(&hay, &words) {
+                        archived_hidden_matches += 1;
+                    }
+                    continue;
+                }
+
+                if !s.archived && !s.project.trim().is_empty() {
+                    let rec = if idx == self.active {
+                        20_000
+                    } else {
+                        10_000 - idx as i64
+                    };
+                    let owner = self
+                        .live
+                        .as_ref()
+                        .and_then(|live_state| live_state.project_for_folder(&s.project))
+                        .map(|p| p.path.as_str())
+                        .unwrap_or(s.project.as_str());
+                    if let Some(existing) = project_counts.iter_mut().find(|p| p.0 == owner) {
+                        existing.1 += 1;
+                        existing.2 = existing.2.max(rec);
+                    } else {
+                        project_counts.push((owner.to_owned(), 1, rec));
+                    }
+                }
+
+                let mut trailing_parts = Vec::new();
+                if s.archived {
+                    trailing_parts.push(t.tr("Archived", "已归档").to_owned());
+                } else if s.waiting {
+                    trailing_parts.push(t.tr("Needs approval", "待审批").to_owned());
+                } else if s.running {
+                    trailing_parts.push(t.tr("Running", "运行中").to_owned());
+                }
+                // Unopened or partially paged replicas have no reliable total.
+                if !live {
+                    let msg_count = s.messages.len();
+                    trailing_parts.push(if t.zh {
+                        format!("{msg_count} 条")
+                    } else if msg_count == 1 {
+                        "1 msg".to_owned()
+                    } else {
+                        format!("{msg_count} msgs")
+                    });
+                }
+
+                let recency = if idx == self.active {
+                    50_000
+                } else if s.pinned {
+                    40_000 - idx as i64
                 } else {
-                    EntryKind::Session
+                    30_000 - idx as i64
                 };
-                let folded_primary = fold_str(&title);
-                let folded_haystack = fold_str(&format!("{title} {project}"));
+
                 candidates.push(SearchCandidate {
-                    kind,
-                    visual: LeadingVisual::Agent(crate::host::live::mark(&hit.agent)),
-                    title,
-                    meta: Some(project),
-                    detail: hit.snippet.clone(),
-                    trailing: Some(trailing),
+                    kind: EntryKind::Session,
+                    visual: LeadingVisual::Agent(s.agent),
+                    title: s.title.clone(),
+                    meta: Some(project_label),
+                    detail: None,
+                    trailing: (!trailing_parts.is_empty()).then(|| trailing_parts.join(" · ")),
                     shortcut: None,
                     exact_terms: Vec::new(),
-                    folded_primary,
-                    folded_haystack,
-                    recency: -(rank as i64),
-                    target: GlobalTarget::ArchiveHistory { token, rank },
+                    folded_primary: title_folded,
+                    folded_haystack: hay,
+                    recency,
+                    target: GlobalTarget::Session {
+                        index: idx,
+                        archived: s.archived,
+                    },
+                });
+            }
+
+            if include_archived
+                && !remote_workspace
+                && scope.supports_archived()
+                && let Some((token, _, hits)) = self.finder.history.archived_hits()
+            {
+                for (rank, hit) in hits.iter().enumerate() {
+                    let title = if hit.title.trim().is_empty() {
+                        t.tr("Untitled session", "未命名会话").to_owned()
+                    } else {
+                        hit.title.clone()
+                    };
+                    let project = if hit.project_name.trim().is_empty() {
+                        t.tr("No project", "无项目").to_owned()
+                    } else {
+                        hit.project_name.clone()
+                    };
+                    let archived = t.tr("Archived", "已归档");
+                    let trailing = match hit.matches {
+                        Some(count) => format!("{archived} · {}", message_badge(count as usize, t)),
+                        None => archived.to_owned(),
+                    };
+                    let kind = if hit.snippet.is_some() {
+                        EntryKind::Conversation
+                    } else {
+                        EntryKind::Session
+                    };
+                    let folded_primary = fold_str(&title);
+                    let folded_haystack = fold_str(&format!("{title} {project}"));
+                    candidates.push(SearchCandidate {
+                        kind,
+                        visual: LeadingVisual::Agent(crate::host::live::mark(&hit.agent)),
+                        title,
+                        meta: Some(project),
+                        detail: hit.snippet.clone(),
+                        trailing: Some(trailing),
+                        shortcut: None,
+                        exact_terms: Vec::new(),
+                        folded_primary,
+                        folded_haystack,
+                        recency: -(rank as i64),
+                        target: GlobalTarget::ArchiveHistory { token, rank },
+                    });
+                }
+            }
+
+            if let Some(live_state) = self.live.as_ref() {
+                let count_by_path: HashMap<&str, (usize, i64)> = project_counts
+                    .iter()
+                    .map(|(path, count, rec)| (path.as_str(), (*count, *rec)))
+                    .collect();
+                for (proj_ix, proj) in live_state.projects.iter().enumerate() {
+                    if proj.missing {
+                        continue;
+                    }
+                    let meta_entry = self.sidebar.projects.meta.by_path.get(&proj.path);
+                    let title = meta_entry
+                        .map(|m| m.name.trim())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let name = proj.name.trim();
+                            (!name.is_empty()).then_some(name)
+                        })
+                        .unwrap_or(proj.path.as_str())
+                        .to_owned();
+                    let (count, sess_rec) = count_by_path
+                        .get(proj.path.as_str())
+                        .copied()
+                        .unwrap_or((0, 0));
+                    let trail = (count > 0).then(|| {
+                        if t.zh {
+                            format!("{count} 个会话")
+                        } else if count == 1 {
+                            "1 session".to_owned()
+                        } else {
+                            format!("{count} sessions")
+                        }
+                    });
+                    let base_rec = if proj.pinned_at().is_some() {
+                        15_000 - proj_ix as i64
+                    } else {
+                        8_000 - proj_ix as i64
+                    };
+                    let rec = sess_rec.max(base_rec);
+                    let all_folders = proj.all_folders().join(" ");
+                    let folded_primary = fold_str(&title);
+                    let folded_haystack = fold_str(&format!("{title} {all_folders}"));
+                    candidates.push(SearchCandidate {
+                        kind: EntryKind::Project,
+                        visual: LeadingVisual::Project {
+                            path: proj.path.clone(),
+                            is_git: proj.git,
+                        },
+                        title,
+                        meta: project_parent_dir(&proj.path),
+                        detail: None,
+                        trailing: trail,
+                        shortcut: None,
+                        exact_terms: vec![folded_primary.clone()],
+                        folded_primary,
+                        folded_haystack,
+                        recency: rec,
+                        target: GlobalTarget::Project(proj.path.clone()),
+                    });
+                }
+            } else {
+                for (proj, count, rec) in project_counts {
+                    let trail = if t.zh {
+                        format!("{count} 个会话")
+                    } else if count == 1 {
+                        "1 session".to_owned()
+                    } else {
+                        format!("{count} sessions")
+                    };
+                    let folded = fold_str(&proj);
+                    candidates.push(SearchCandidate {
+                        kind: EntryKind::Project,
+                        visual: LeadingVisual::Folder,
+                        title: proj.clone(),
+                        meta: None,
+                        detail: None,
+                        trailing: Some(trail),
+                        shortcut: None,
+                        exact_terms: Vec::new(),
+                        folded_primary: folded.clone(),
+                        folded_haystack: folded,
+                        recency: rec,
+                        target: GlobalTarget::Project(proj),
+                    });
+                }
+            }
+
+            // Search the same live examples as the artifacts page. Session titles
+            // can be renamed or shared by unrelated chats.
+            for (idx, stamp) in key.sessions.iter().enumerate() {
+                let Some(artifact) = stamp.artifact else {
+                    continue;
+                };
+                let s = &self.sessions[idx];
+                let title = artifact.title(t);
+                let meta = format!("{} · {}", s.project, artifact.label(t));
+                let hay = fold_str(&format!("{title} {meta} {}", s.title));
+                candidates.push(SearchCandidate {
+                    kind: EntryKind::Artifact,
+                    visual: LeadingVisual::Glyph(artifact.icon()),
+                    title: title.to_owned(),
+                    meta: Some(meta),
+                    detail: None,
+                    trailing: Some(artifact.version().to_owned()),
+                    shortcut: None,
+                    exact_terms: Vec::new(),
+                    folded_primary: fold_str(title),
+                    folded_haystack: hay,
+                    recency: 35_000 - artifact as i64 * 1_000 - idx as i64,
+                    target: GlobalTarget::Artifact {
+                        session_ix: idx,
+                        open_deck: artifact == ExampleArtifact::RetentionDeck,
+                    },
                 });
             }
         }
-
-        for (proj, count, rec) in project_counts {
-            let trail = if t.zh {
-                format!("{count} 个会话")
-            } else if count == 1 {
-                "1 session".to_owned()
-            } else {
-                format!("{count} sessions")
-            };
-            let folded = fold_str(&proj);
-            candidates.push(SearchCandidate {
-                kind: EntryKind::Project,
-                visual: LeadingVisual::Folder,
-                title: proj.clone(),
-                meta: None,
-                detail: None,
-                trailing: Some(trail),
-                shortcut: None,
-                exact_terms: Vec::new(),
-                folded_primary: folded.clone(),
-                folded_haystack: folded,
-                recency: rec,
-                target: GlobalTarget::Project(proj),
-            });
-        }
-
-        // Search the same live examples as the artifacts page. Session titles
-        // can be renamed or shared by unrelated chats.
-        for (idx, stamp) in key.sessions.iter().enumerate() {
-            let Some(artifact) = stamp.artifact else {
-                continue;
-            };
-            let s = &self.sessions[idx];
-            let title = artifact.title(t);
-            let meta = format!("{} · {}", s.project, artifact.label(t));
-            let hay = fold_str(&format!("{title} {meta} {}", s.title));
-            candidates.push(SearchCandidate {
-                kind: EntryKind::Artifact,
-                visual: LeadingVisual::Glyph(artifact.icon()),
-                title: title.to_owned(),
-                meta: Some(meta),
-                detail: None,
-                trailing: Some(artifact.version().to_owned()),
-                shortcut: None,
-                exact_terms: Vec::new(),
-                folded_primary: fold_str(title),
-                folded_haystack: hay,
-                recency: 35_000 - artifact as i64 * 1_000 - idx as i64,
-                target: GlobalTarget::Artifact {
-                    session_ix: idx,
-                    open_deck: artifact == ExampleArtifact::RetentionDeck,
-                },
-            });
-        }
         self.finder.global.cache_key = Some(key);
-        if live && !remote_workspace {
+        if live && include_local {
             self.collect_live_resource_candidates(t, &mut candidates);
+            self.collect_plugin_setting_candidates(t, &mut candidates);
         }
         // In a fresh workspace the built-in templates belong to the marketplace.
         // User-created or edited drafts remain searchable before the first chat.
         for (wf_ix, wf) in self.catalog.workflows.iter().enumerate() {
-            if live || (!workspace_populated && !wf.dirty) {
+            if live || !include_local || (!workspace_populated && !wf.dirty) {
                 continue;
             }
             let name = wf.name(t).to_owned();
@@ -1077,7 +1454,11 @@ impl Workbench {
             });
         }
 
-        let routines: &[_] = if live { &[] } else { &self.catalog.routines };
+        let routines: &[_] = if live || !include_local {
+            &[]
+        } else {
+            &self.catalog.routines
+        };
         for (r_ix, routine) in routines.iter().enumerate() {
             let name = routine.name(t).to_owned();
             let sched = routine.schedule.display(t);
@@ -1105,7 +1486,7 @@ impl Workbench {
         }
 
         // 3. The sample and test-host scenes search their in-memory threads.
-        if !live && long_enough(&words) {
+        if !live && include_local && long_enough(&words) {
             let conv_hits = collect_conversation_hits(
                 &self.sessions,
                 &words,
@@ -1117,19 +1498,20 @@ impl Workbench {
             candidates.extend(conv_hits.entries);
         }
 
-        // 4. Settings sections (23 sections)
+        // 4. Settings sections (available only when Page::Settings is available)
         if !remote_workspace {
             for (sec_ix, &sec) in ALL_SETTINGS_SECTIONS.iter().enumerate() {
                 if live && !sec.available_in_live() {
                     continue;
                 }
                 let title = sec.title(t).to_owned();
-                let hay = fold_str(&format!("{title} {}", section_keywords(sec)));
+                let desc = section_description(sec, t);
+                let hay = fold_str(&format!("{title} {desc} {}", section_keywords(sec)));
                 candidates.push(SearchCandidate {
                     kind: EntryKind::Section,
                     visual: LeadingVisual::Glyph(sec.icon()),
                     title: title.clone(),
-                    meta: Some(t.tr("Settings", "设置").to_owned()),
+                    meta: Some(desc.to_owned()),
                     detail: None,
                     trailing: None,
                     shortcut: None,
@@ -1142,19 +1524,44 @@ impl Workbench {
             }
         }
 
-        // The isolated host has no installed remote desktop provider, and remote
-        // workspace child windows stay scoped to chat sessions.
+        // Actions available for the current workspace (aligned with Page::available_on_host()
+        // on remote hosts and Page::available_in_live() on local live hosts).
         for (act_ix, act) in GlobalAction::ALL.into_iter().enumerate() {
             if !act.available_in(live, self.demo, remote_workspace) {
                 continue;
             }
-            let title = act.label(t).to_owned();
-            let hay = fold_str(&format!("{title} {}", act.keywords()));
+            if act == GlobalAction::RestartSession && front_restart.is_none() {
+                continue;
+            }
+            if act == GlobalAction::StarKettu && repo_starred {
+                continue;
+            }
+            let title = if act == GlobalAction::RestartSession
+                && front_restart == Some(FrontRestartMode::Waiting)
+            {
+                t.tr("Cancel scheduled restart", "取消计划中的重启")
+                    .to_owned()
+            } else {
+                act.label(t).to_owned()
+            };
+            let hidden_in_sidebar = act
+                .sidebar_page()
+                .is_some_and(|sp| !self.settings.sidebar_pages[sp.index()]);
+            let hidden_meta =
+                hidden_in_sidebar.then(|| t.tr("Hidden from sidebar", "已从侧边栏隐藏").to_owned());
+            let hay = if hidden_in_sidebar {
+                fold_str(&format!(
+                    "{title} {} hidden from sidebar 已从侧边栏隐藏 隐藏",
+                    act.keywords()
+                ))
+            } else {
+                fold_str(&format!("{title} {}", act.keywords()))
+            };
             candidates.push(SearchCandidate {
                 kind: EntryKind::Action,
                 visual: LeadingVisual::Glyph(act.icon()),
                 title: title.clone(),
-                meta: None,
+                meta: hidden_meta,
                 detail: None,
                 trailing: None,
                 shortcut: act.shortcut_action(),
@@ -1204,6 +1611,13 @@ impl Workbench {
             }
         }
 
+        enum MoreAction {
+            Scope(GlobalScope),
+            ExpandScope(GlobalScope),
+            ExpandActions,
+            ExpandPlugin(String),
+        }
+
         let mut blocks = Vec::new();
         let mut rows = Vec::new();
         let mut child_cursor = 0usize;
@@ -1211,7 +1625,7 @@ impl Workbench {
         let mut push_group = |heading: String,
                               items: &[SearchCandidate],
                               total: usize,
-                              more_scope: Option<GlobalScope>| {
+                              more_action: Option<MoreAction>| {
             if items.is_empty() {
                 return;
             }
@@ -1234,14 +1648,23 @@ impl Workbench {
                 child_cursor += 1;
             }
 
-            if scope == GlobalScope::All
-                && total > items.len()
-                && let Some(target_scope) = more_scope
+            if total > items.len()
+                && let Some(action) = more_action
             {
                 let show_all_label = if t.zh {
                     format!("显示全部 {total} 条")
                 } else {
                     format!("Show all {total}")
+                };
+                let target = match action {
+                    MoreAction::Scope(target_scope) => GlobalTarget::SwitchScope(target_scope),
+                    MoreAction::ExpandScope(target_scope) => {
+                        GlobalTarget::ExpandScope(target_scope)
+                    }
+                    MoreAction::ExpandActions => GlobalTarget::ExpandActions,
+                    MoreAction::ExpandPlugin(plugin_id) => {
+                        GlobalTarget::ExpandPluginGroup(plugin_id)
+                    }
                 };
                 let row_ix = rows.len();
                 rows.push(GlobalRow {
@@ -1251,13 +1674,22 @@ impl Workbench {
                     detail: None,
                     trailing: None,
                     shortcut: None,
-                    target: GlobalTarget::SwitchScope(target_scope),
+                    target,
                     scroll_child_ix: child_cursor,
                 });
                 blocks.push(FlatBlock::Item(row_ix));
                 child_cursor += 1;
             }
         };
+
+        let plugin_groups = if scope == GlobalScope::All && include_local {
+            self.collect_plugin_groups(&trimmed, &words, t)
+        } else {
+            Vec::new()
+        };
+        for group in &plugin_groups {
+            counts[GlobalScope::All.index()] += group.candidates.len();
+        }
 
         if scope != GlobalScope::All {
             let target_kind = EntryKind::GROUP_ORDER
@@ -1270,7 +1702,10 @@ impl Workbench {
                     .unwrap_or(0);
                 let list = &by_kind[slot];
                 if !list.is_empty() {
-                    let limit = if words.is_empty() {
+                    let expanded = self.finder.global.is_scope_expanded(scope);
+                    let limit = if expanded {
+                        list.len()
+                    } else if words.is_empty() {
                         SCOPE_EMPTY_LIMIT
                     } else {
                         SCOPE_QUERY_LIMIT
@@ -1288,7 +1723,12 @@ impl Workbench {
                     } else {
                         scope.latest_heading(t).to_owned()
                     };
-                    push_group(heading, slice, list.len(), None);
+                    push_group(
+                        heading,
+                        slice,
+                        list.len(),
+                        (!expanded).then_some(MoreAction::ExpandScope(scope)),
+                    );
                 }
             }
         } else if words.is_empty() {
@@ -1319,18 +1759,78 @@ impl Workbench {
                 actions.len(),
                 None,
             );
+            for group in plugin_groups {
+                let total = group.candidates.len();
+                if total == 0 {
+                    continue;
+                }
+                let expanded = self
+                    .finder
+                    .plugins
+                    .expanded_plugins
+                    .contains(&group.plugin_id);
+                let take = if expanded {
+                    total
+                } else {
+                    total.min(ALL_GROUP_LIMIT)
+                };
+                push_group(
+                    group.plugin_name,
+                    &group.candidates[..take],
+                    total,
+                    (!expanded).then_some(MoreAction::ExpandPlugin(group.plugin_id)),
+                );
+            }
         } else {
+            // Follow upstream `GLOBAL_GROUP_ORDER`:
+            // session..project, action, plugin groups, then settings sections.
             for (slot, kind) in EntryKind::GROUP_ORDER.into_iter().enumerate() {
+                if kind == EntryKind::Section {
+                    for group in &plugin_groups {
+                        let total = group.candidates.len();
+                        if total == 0 {
+                            continue;
+                        }
+                        let expanded = self
+                            .finder
+                            .plugins
+                            .expanded_plugins
+                            .contains(&group.plugin_id);
+                        let take = if expanded {
+                            total
+                        } else {
+                            total.min(ALL_GROUP_LIMIT)
+                        };
+                        push_group(
+                            group.plugin_name.clone(),
+                            &group.candidates[..take],
+                            total,
+                            (!expanded)
+                                .then_some(MoreAction::ExpandPlugin(group.plugin_id.clone())),
+                        );
+                    }
+                }
                 let list = &by_kind[slot];
                 if list.is_empty() {
                     continue;
                 }
-                let take = list.len().min(ALL_GROUP_LIMIT);
+                let expanded_action =
+                    kind == EntryKind::Action && self.finder.global.expanded_actions;
+                let take = if expanded_action {
+                    list.len()
+                } else {
+                    list.len().min(ALL_GROUP_LIMIT)
+                };
+                let more = if kind == EntryKind::Action {
+                    (!expanded_action).then_some(MoreAction::ExpandActions)
+                } else {
+                    kind.scope().map(MoreAction::Scope)
+                };
                 push_group(
                     kind.group_heading(t).to_owned(),
                     &list[..take],
                     list.len(),
-                    kind.scope(),
+                    more,
                 );
             }
         }
@@ -1362,17 +1862,39 @@ impl Workbench {
         let live = self.live.is_some();
         if live
             && self.finder.global.cache_key.as_ref().is_none_or(|key| {
-                self.finder.global_input.as_ref().is_none_or(|input| {
-                    let input = input.read(cx);
-                    input.is_composing() || input.value().trim() != key.query
-                })
+                key.active_host_filter != self.live_hosts.workspaces.active_filter
+                    || key.workspace_includes_local != self.workspace_includes_local()
+                    || self.finder.global_input.as_ref().is_none_or(|input| {
+                        let input = input.read(cx);
+                        input.is_composing() || input.value().trim() != key.query
+                    })
             })
         {
+            self.finder.global.invalidate();
+            cx.notify();
             return;
         }
         match target {
             GlobalTarget::SwitchScope(scope) => {
-                self.finder.global.set_scope(scope, live);
+                let remote = self.is_remote_workspace();
+                self.finder.global.expand_scope(scope);
+                self.finder.global.set_scope_for(scope, live, remote);
+                if let Some(inp) = self.finder.global_input.clone() {
+                    inp.update(cx, |s, cx| s.focus(window, cx));
+                }
+                cx.notify();
+            }
+            GlobalTarget::ExpandScope(scope) => {
+                self.finder.global.expand_scope(scope);
+                self.finder.global.invalidate();
+                if let Some(inp) = self.finder.global_input.clone() {
+                    inp.update(cx, |s, cx| s.focus(window, cx));
+                }
+                cx.notify();
+            }
+            GlobalTarget::ExpandActions => {
+                self.finder.global.expanded_actions = true;
+                self.finder.global.invalidate();
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -1421,7 +1943,26 @@ impl Workbench {
                 }
             }
             GlobalTarget::Project(project) => {
-                self.new_session(Some(project), window, cx);
+                if live {
+                    let canonical = self
+                        .services_ready()
+                        .then(|| {
+                            self.live
+                                .as_ref()
+                                .and_then(|live_state| live_state.project(&project))
+                                .filter(|p| !p.missing)
+                                .map(|p| p.path.clone())
+                        })
+                        .flatten();
+                    if let Some(canonical) = canonical {
+                        self.new_session(Some(canonical), window, cx);
+                    } else {
+                        self.finder.global.invalidate();
+                        self.notice(crate::host::live::label("not_found", self.theme), cx);
+                    }
+                } else {
+                    self.new_session(Some(project), window, cx);
+                }
             }
             GlobalTarget::Artifact {
                 session_ix,
@@ -1463,7 +2004,7 @@ impl Workbench {
                 self.open_live_search_routine(routine_id, window, cx);
             }
             GlobalTarget::Section(section) => {
-                if self.is_remote_workspace() {
+                if !self.page_available(Page::Settings) {
                     self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
                     return;
                 }
@@ -1474,7 +2015,43 @@ impl Workbench {
                     self.navigate(Page::Settings, window, cx);
                 }
             }
+            GlobalTarget::PluginSetting {
+                plugin_id,
+                setting_key,
+            } => {
+                self.dismiss(window, cx);
+                self.open_market_plugin_setting(plugin_id, setting_key, window, cx);
+            }
             GlobalTarget::Action(action) => self.run_global_action(action, window, cx),
+            GlobalTarget::ExpandPluginGroup(plugin_id) => {
+                self.finder.plugins.expand_plugin(plugin_id);
+                self.finder.global.invalidate();
+                if let Some(inp) = self.finder.global_input.clone() {
+                    inp.update(cx, |s, cx| s.focus(window, cx));
+                }
+                cx.notify();
+            }
+            GlobalTarget::PluginSidebarPage(entry) => {
+                self.execute_plugin_sidebar_page(*entry, window, cx);
+            }
+            GlobalTarget::PluginDeclaredAction {
+                plugin_id,
+                action_id,
+                title,
+            } => {
+                self.execute_plugin_declared_action(plugin_id, action_id, title, window, cx);
+            }
+            GlobalTarget::PluginHome(plugin_id) => {
+                self.open_plugin_search_home(plugin_id, window, cx);
+            }
+            GlobalTarget::PluginSearchResult {
+                entry,
+                row_id,
+                open,
+                url,
+            } => {
+                self.execute_plugin_search_result(*entry, row_id, open, url, window, cx);
+            }
         }
     }
 
@@ -1490,12 +2067,23 @@ impl Workbench {
         }
         match action {
             GlobalAction::NewSession => {
-                let proj = self
-                    .sessions
-                    .get(self.active)
-                    .map(|s| s.project.clone())
-                    .filter(|p| !p.trim().is_empty());
+                let proj = self.new_session_shortcut_project();
                 self.new_session(proj, window, cx);
+            }
+            GlobalAction::RestartSession => {
+                let include_local = self.workspace_includes_local();
+                let Some((id, mode)) = self.front_session_restart(include_local) else {
+                    return;
+                };
+                self.dismiss(window, cx);
+                match mode {
+                    FrontRestartMode::Offered => {
+                        let _ = self.request_session_restart(id, cx);
+                    }
+                    FrontRestartMode::Waiting => {
+                        let _ = self.cancel_session_restart(id, cx);
+                    }
+                }
             }
             GlobalAction::NewBot => {
                 self.navigate(Page::Bots, window, cx);
@@ -1530,6 +2118,12 @@ impl Workbench {
             GlobalAction::OpenProject => {
                 self.dismiss(window, cx);
                 self.prompt_open_project(window, cx);
+            }
+            GlobalAction::ImportSessions => {
+                self.dismiss(window, cx);
+                if self.live.is_some() && !self.is_remote_workspace() {
+                    self.open_migration_cli_sessions(None, false, window, cx);
+                }
             }
             GlobalAction::OpenOverview => self.navigate(Page::Overview, window, cx),
             GlobalAction::OpenTasks => {
@@ -1568,13 +2162,17 @@ impl Workbench {
             }
             GlobalAction::StarKettu => {
                 self.dismiss(window, cx);
-                self.notice(
-                    self.theme.tr(
-                        "External browser actions are disabled in isolated preview mode.",
-                        "隔离预览模式下未连接外部浏览器打开 GitHub。",
-                    ),
-                    cx,
-                );
+                if self.live.is_some() {
+                    self.star_from_palette(window, cx);
+                } else {
+                    self.notice(
+                        self.theme.tr(
+                            "External browser actions are disabled in isolated preview mode.",
+                            "隔离预览模式下未连接外部浏览器打开 GitHub。",
+                        ),
+                        cx,
+                    );
+                }
             }
         }
     }
@@ -1596,9 +2194,26 @@ impl Workbench {
         let query_raw = input.read(cx).value();
         let trimmed = query_raw.trim();
         let composing = input.read(cx).is_composing();
-        let notice = self.sync_history_query(trimmed, composing, cx);
+        let include_local = self.workspace_includes_local();
         let scope = self.finder.global.scope;
-        let resource_banner = if remote_workspace || notice.is_some_and(Notice::invalid_query) {
+        let notice = if include_local {
+            self.sync_history_query(trimmed, composing, cx)
+        } else {
+            self.finder.history = Default::default();
+            None
+        };
+        if live && include_local {
+            self.ensure_market_views_surfaces_loaded(cx);
+        }
+        let plugin_searching = if !include_local || notice.is_some_and(Notice::invalid_query) {
+            if !include_local {
+                self.finder.plugins.clear_all();
+            }
+            false
+        } else {
+            self.sync_plugin_search_query(trimmed, composing, scope, cx)
+        };
+        let resource_banner = if !include_local || notice.is_some_and(Notice::invalid_query) {
             None
         } else {
             self.sync_live_search_resources(scope, cx)
@@ -1609,11 +2224,16 @@ impl Workbench {
             self.sync_global_results(trimmed);
         }
 
-        let notice = notice.filter(|n| {
-            n.invalid_query()
-                || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
-                || (scope == GlobalScope::Sessions && self.finder.global.include_archived)
-        });
+        let notice = notice
+            .filter(|n| {
+                n.invalid_query()
+                    || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
+                    || (scope == GlobalScope::Sessions && self.finder.global.include_archived)
+            })
+            .or_else(|| {
+                (plugin_searching && self.finder.global.rows.is_empty())
+                    .then_some(Notice::Searching)
+            });
         let resource_banner = resource_banner.filter(|banner| {
             !(matches!(banner, ResourceBanner::LoadingMore) && notice == Some(Notice::Searching))
         });
@@ -1642,10 +2262,43 @@ impl Workbench {
             } else {
                 0.
             };
-        let max_list_h = (h - 240. - notice_h).clamp(160., 420.);
-
         let include_archived = self.finder.global.include_archived;
         let show_archived_toggle = !remote_workspace && scope.supports_archived();
+        let remote_include_archived = show_archived_toggle && include_archived;
+
+        let remote_query_pair = (!composing && !notice.is_some_and(Notice::invalid_query))
+            .then(|| workspace_remote_query_for(scope, trimmed, include_local))
+            .flatten();
+        let remote_matches = remote_query_pair.and_then(|(kind, remote_query)| {
+            self.prepare_workspace_search(kind, remote_query, remote_include_archived, cx)
+                .and_then(|_| {
+                    self.render_workspace_search(kind, remote_query, remote_include_archived, cx)
+                })
+        });
+        let remote_active = remote_query_pair
+            .filter(|_| remote_matches.is_some())
+            .is_some_and(|(kind, remote_query)| {
+                self.workspace_search_has_results_or_loading(
+                    kind,
+                    remote_query,
+                    remote_include_archived,
+                )
+            });
+        self.finder.global.has_remote_matches = remote_matches.is_some();
+        let remote_replaces_empty = should_remote_replace_empty(
+            remote_matches.is_some(),
+            self.finder.global.rows.is_empty(),
+            include_local,
+            remote_active,
+        );
+        let remote_h = if remote_replaces_empty {
+            (h - 240. - notice_h).clamp(160., 420.)
+        } else if remote_matches.is_some() {
+            (h * 0.22).min(140.)
+        } else {
+            0.
+        };
+        let max_list_h = (h - 240. - notice_h - remote_h).clamp(120., 420.);
 
         // 1. Top search bar
         let field = Input::new(input)
@@ -1683,8 +2336,11 @@ impl Workbench {
                                 state.focus(window, cx);
                             });
                             this.finder.global.selected = 0;
+                            this.finder.global.clear_expanded();
                             this.finder.global.invalidate();
                             this.finder.history = Default::default();
+                            this.finder.plugins.on_query_edited();
+                            this.clear_workspace_search();
                             cx.notify();
                         }))
                         .child(icon("CancelCircleIcon", 14., tone(t, 0.27, 0.30))),
@@ -1719,7 +2375,22 @@ impl Workbench {
         for &sc in GlobalScope::available_for(live, remote_workspace) {
             let i = sc.index();
             let active_tab = sc == scope;
-            let count = (sc != GlobalScope::All).then(|| self.finder.global.counts[i]);
+            let remote_count = if sc != GlobalScope::All
+                && !composing
+                && live
+                && !remote_workspace
+                && let Some((rk, rq)) = workspace_remote_query_for(sc, trimmed, include_local)
+            {
+                self.workspace_search_scope_count(
+                    rk,
+                    rq,
+                    sc.supports_archived() && include_archived,
+                )
+            } else {
+                0
+            };
+            let count = (sc != GlobalScope::All)
+                .then(|| self.finder.global.counts[i].saturating_add(remote_count));
             let focus_inp = focus_for_scope.clone();
             scopes_strip = scopes_strip.child(
                 row()
@@ -1812,6 +2483,8 @@ impl Workbench {
                                     this.finder.global.include_archived =
                                         !this.finder.global.include_archived;
                                     this.finder.global.selected = 0;
+                                    this.finder.global.clear_expanded();
+                                    this.finder.plugins.expanded_plugins.clear();
                                     this.finder.global.invalidate();
                                     focus_for_arch.update(cx, |state, cx| state.focus(window, cx));
                                     cx.notify();
@@ -1831,7 +2504,9 @@ impl Workbench {
             });
 
         // 3. Results list or empty state
-        let list_body: AnyElement = if self.finder.global.rows.is_empty() && notice.is_some() {
+        let list_body: AnyElement = if self.finder.global.rows.is_empty()
+            && (notice.is_some() || remote_replaces_empty)
+        {
             div().into_any_element()
         } else if let Some(ref banner) = empty_resource_banner {
             self.render_global_resource_empty(banner, scope, input, cx)
@@ -1890,6 +2565,25 @@ impl Workbench {
                             LeadingVisual::Folder => {
                                 icon("FolderMark", 17., t.c("project-folder-body"))
                                     .into_any_element()
+                            }
+                            LeadingVisual::Project { path, is_git } => {
+                                let spec = self
+                                    .sidebar
+                                    .projects
+                                    .meta
+                                    .by_path
+                                    .get(path.as_str())
+                                    .and_then(|m| m.icon.as_ref());
+                                let cached =
+                                    self.sidebar.projects.meta.icon_images.get(path.as_str());
+                                crate::worktrees_live::icons::render_project_icon_mark(
+                                    spec,
+                                    cached,
+                                    *is_git,
+                                    17.,
+                                    t.c("project-folder-body"),
+                                    t,
+                                )
                             }
                             LeadingVisual::Glyph(glyph) => icon(
                                 glyph,
@@ -2051,7 +2745,12 @@ impl Workbench {
                         .gap(px(8.))
                         .text_size(px(12.5))
                         .text_color(t.c("text-secondary"))
-                        .child(div().flex_1().min_w_0().child(status.label(t)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(status.label_for(t, remote_workspace)),
+                        )
                         .when(status.retryable(), |line| {
                             line.child(
                                 row()
@@ -2087,7 +2786,12 @@ impl Workbench {
                         .gap(px(8.))
                         .text_size(px(12.5))
                         .text_color(t.c("text-secondary"))
-                        .child(div().flex_1().min_w_0().child(banner.label(t)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(banner.label_for(t, remote_workspace)),
+                        )
                         .when(banner.retryable(), |line| {
                             line.child(
                                 row()
@@ -2108,6 +2812,17 @@ impl Workbench {
                                     .child(retry),
                             )
                         }),
+                )
+            })
+            .when_some(remote_matches, |card, results| {
+                card.child(
+                    div()
+                        .id("workspace-search-results")
+                        .w_full()
+                        .max_h(px(remote_h))
+                        .overflow_y_scroll()
+                        .px(px(10.))
+                        .child(results),
                 )
             })
             .child(list_body);
@@ -2150,6 +2865,17 @@ impl Workbench {
                 .text_size(px(12.))
                 .text_color(muted(t))
                 .child(hints)
+                .when(
+                    plugin_searching && !self.finder.global.rows.is_empty() && notice.is_none(),
+                    |f| {
+                        f.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(muted(t))
+                                .child(t.tr("Searching plugins…", "正在搜索插件…")),
+                        )
+                    },
+                )
                 .when(include_archived && show_archived_toggle, |f| {
                     f.child(
                         div()
@@ -2187,7 +2913,7 @@ impl Workbench {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("shell-row"))
                     .text_center()
-                    .child(banner.label(t)),
+                    .child(banner.label_for(t, self.is_remote_workspace())),
             )
             .when(banner.retryable(), |el| {
                 el.child(
@@ -2256,8 +2982,8 @@ impl Workbench {
             Some(if scope == GlobalScope::All {
                 if self.is_remote_workspace() {
                     t.tr(
-                        "Searched sessions, conversations, projects and actions.",
-                        "已搜索会话、对话、项目和操作。",
+                        "Searched sessions, Bots, tasks, workflows, conversations, artifacts, routines, projects and actions.",
+                        "已搜索会话、Bot、需求、工作流、对话、产物、定时任务、项目和操作。",
                     )
                     .to_owned()
                 } else {
@@ -2285,7 +3011,9 @@ impl Workbench {
             && scope.supports_archived()
             && !trimmed.is_empty()
             && !short_conv
-            && (arch_matches > 0 || matches!(scope, GlobalScope::Conversations | GlobalScope::All));
+            && (arch_matches > 0
+                || !self.workspace_includes_local()
+                || matches!(scope, GlobalScope::Conversations | GlobalScope::All));
 
         let focus_inp = input.clone();
         col()
@@ -2354,6 +3082,8 @@ impl Workbench {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.finder.global.include_archived = true;
                                     this.finder.global.selected = 0;
+                                    this.finder.global.clear_expanded();
+                                    this.finder.plugins.expanded_plugins.clear();
                                     this.finder.global.invalidate();
                                     focus_inp.update(cx, |state, cx| state.focus(window, cx));
                                     cx.notify();
@@ -2511,10 +3241,13 @@ mod tests {
     #[test]
     fn live_actions_open_enabled_pages_and_distinguish_open_bots_from_new_bot() {
         for act in [
+            GlobalAction::RestartSession,
             GlobalAction::NewBot,
             GlobalAction::NewWorkflow,
             GlobalAction::ManageRoles,
             GlobalAction::NewRole,
+            GlobalAction::OpenProject,
+            GlobalAction::ImportSessions,
             GlobalAction::OpenOverview,
             GlobalAction::OpenTasks,
             GlobalAction::OpenArtifacts,
@@ -2525,19 +3258,26 @@ mod tests {
             GlobalAction::OpenBots,
             GlobalAction::OpenRemoteDesktop,
             GlobalAction::OpenSettings,
+            GlobalAction::StarKettu,
         ] {
             assert!(act.available_live(), "{act:?} should be available in live");
         }
         assert!(
-            !GlobalAction::StarKettu.available_live(),
-            "StarKettu should stay disabled in live"
+            !GlobalAction::ImportSessions.available_in(false, true, false),
+            "ImportSessions requires live host"
+        );
+        assert!(
+            !GlobalAction::RestartSession.available_in(false, true, false),
+            "RestartSession requires live host"
         );
         assert!(GlobalAction::OpenRemoteDesktop.available_in(true, false, false));
         assert!(GlobalAction::OpenRemoteDesktop.available_in(false, true, false));
         assert!(!GlobalAction::OpenRemoteDesktop.available_in(false, false, false));
         assert!(!GlobalAction::OpenRemoteDesktop.available_in(true, false, true));
+        assert_eq!(GlobalAction::RestartSession.icon(), "RefreshIcon");
         assert_eq!(GlobalAction::OpenBots.icon(), "BotIcon");
         assert_eq!(GlobalAction::NewBot.icon(), "Add01Icon");
+        assert_eq!(GlobalAction::ImportSessions.icon(), "InboxDownloadIcon");
         assert_eq!(GlobalAction::OpenRemoteDesktop.icon(), "ComputerIcon");
 
         for zh in [false, true] {
@@ -2558,6 +3298,11 @@ mod tests {
                 GlobalAction::NewWorkflow.label(t)
             );
             for (act, query) in [
+                (GlobalAction::RestartSession, "restart session"),
+                (GlobalAction::RestartSession, "重启会话"),
+                (GlobalAction::RestartSession, "取消重启"),
+                (GlobalAction::ImportSessions, "import sessions"),
+                (GlobalAction::ImportSessions, "导入会话"),
                 (GlobalAction::OpenOverview, "overview"),
                 (GlobalAction::OpenOverview, "总览"),
                 (GlobalAction::OpenTasks, "tasks"),
@@ -2609,32 +3354,28 @@ mod tests {
     }
 
     #[test]
-    fn remote_workspace_global_search_limits_scopes_and_actions_to_chat() {
+    fn remote_workspace_global_search_matches_host_available_scopes_and_actions() {
         use GlobalScope::*;
-        assert_eq!(
-            GlobalScope::available_for(true, true),
-            &[All, Sessions, Conversations, Projects]
-        );
-        assert_eq!(coerce_remote_scope(All, All.step(1, true)), Sessions);
-        assert_eq!(
-            coerce_remote_scope(Sessions, Sessions.step(1, true)),
-            Conversations
-        );
-        assert_eq!(
-            coerce_remote_scope(Conversations, Conversations.step(1, true)),
-            Projects
-        );
-        assert_eq!(coerce_remote_scope(Projects, Projects.step(1, true)), All);
-        assert_eq!(coerce_remote_scope(All, All.step(-1, true)), Projects);
-        assert_eq!(
-            coerce_remote_scope(Projects, Projects.step(-1, true)),
-            Conversations
-        );
-        assert_eq!(
-            coerce_remote_scope(Conversations, Conversations.step(-1, true)),
-            Sessions
-        );
-        assert_eq!(coerce_remote_scope(Sessions, Sessions.step(-1, true)), All);
+        let expected_remote = [
+            All,
+            Sessions,
+            Bots,
+            Tasks,
+            Workflows,
+            Conversations,
+            Artifacts,
+            Routines,
+            Projects,
+        ];
+        assert_eq!(GlobalScope::available_for(true, true), &expected_remote);
+        for (i, &scope) in expected_remote.iter().enumerate() {
+            let next = expected_remote[(i + 1) % expected_remote.len()];
+            let prev = expected_remote[(i + expected_remote.len() - 1) % expected_remote.len()];
+            assert_eq!(scope.step_for(1, true, true), next);
+            assert_eq!(scope.step_for(-1, true, true), prev);
+        }
+        assert_eq!(coerce_remote_scope(Projects, Settings), All);
+        assert_eq!(coerce_remote_scope(All, Settings), Projects);
 
         let remote_actions: Vec<GlobalAction> = GlobalAction::ALL
             .into_iter()
@@ -2644,9 +3385,162 @@ mod tests {
             remote_actions,
             vec![
                 GlobalAction::NewSession,
+                GlobalAction::RestartSession,
+                GlobalAction::NewBot,
+                GlobalAction::NewWorkflow,
+                GlobalAction::OpenProject,
+                GlobalAction::OpenOverview,
+                GlobalAction::OpenTasks,
+                GlobalAction::OpenArtifacts,
+                GlobalAction::OpenRoutines,
+                GlobalAction::OpenMarketplace,
+                GlobalAction::OpenWorkflows,
+                GlobalAction::OpenUsage,
+                GlobalAction::OpenBots,
                 GlobalAction::ShowShortcuts,
                 GlobalAction::ToggleSidebar,
             ]
         );
+        // Local-only actions that require desktop Settings, RD, migration, or local browser
+        // must remain unavailable on remote workspaces.
+        for local_only in [
+            GlobalAction::ManageRoles,
+            GlobalAction::NewRole,
+            GlobalAction::ImportSessions,
+            GlobalAction::OpenRemoteDesktop,
+            GlobalAction::OpenSettings,
+            GlobalAction::StarKettu,
+        ] {
+            assert!(
+                !local_only.available_in(true, false, true),
+                "{local_only:?} must stay disabled on remote workspaces"
+            );
+        }
+    }
+
+    #[test]
+    fn project_parent_dir_handles_unix_and_windows_paths() {
+        assert_eq!(
+            project_parent_dir("/workspace/Orbit").as_deref(),
+            Some("/workspace")
+        );
+        assert_eq!(
+            project_parent_dir("/workspace/Orbit/").as_deref(),
+            Some("/workspace")
+        );
+        assert_eq!(project_parent_dir("/Orbit").as_deref(), Some("/"));
+        assert_eq!(
+            project_parent_dir(r"E:\code\Kettu").as_deref(),
+            Some(r"E:\code")
+        );
+        assert_eq!(project_parent_dir(r"C:\Kettu").as_deref(), Some(r"C:\"));
+        assert_eq!(project_parent_dir("Orbit"), None);
+    }
+
+    #[test]
+    fn global_state_tracks_and_resets_scope_and_action_expansions() {
+        let mut state = GlobalState::default();
+        assert!(!state.is_scope_expanded(GlobalScope::Sessions));
+        state.expand_scope(GlobalScope::Sessions);
+        state.expanded_actions = true;
+        state.has_remote_matches = true;
+        assert!(state.is_scope_expanded(GlobalScope::Sessions));
+        assert!(!state.is_scope_expanded(GlobalScope::Bots));
+        state.clear_expanded();
+        assert!(!state.is_scope_expanded(GlobalScope::Sessions));
+        assert!(!state.expanded_actions);
+        state.reset_for_open();
+        assert!(!state.has_remote_matches);
+    }
+
+    #[test]
+    fn workspace_remote_query_maps_host_index_scopes() {
+        use GlobalScope::*;
+        assert_eq!(workspace_remote_query_for(All, "", true), None);
+        assert_eq!(
+            workspace_remote_query_for(All, "", false),
+            Some(("sessions", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(All, "deploy", true),
+            Some(("search", "deploy"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(All, "deploy", false),
+            Some(("search", "deploy"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Sessions, "", true),
+            Some(("sessions", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Sessions, "deploy", true),
+            Some(("sessions", "deploy"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Bots, "", true),
+            Some(("bots", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Bots, "captain", true),
+            Some(("bots", "captain"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Tasks, "", true),
+            Some(("tasks", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Tasks, "migrate", true),
+            Some(("tasks", "migrate"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Workflows, "", true),
+            Some(("workflows", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Workflows, "deploy", true),
+            Some(("workflows", "deploy"))
+        );
+        assert_eq!(workspace_remote_query_for(Conversations, "", true), None);
+        assert_eq!(workspace_remote_query_for(Conversations, "a", true), None);
+        assert_eq!(
+            workspace_remote_query_for(Conversations, "deploy", true),
+            Some(("conversations", "deploy"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Conversations, "部署", true),
+            Some(("conversations", "部署"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Artifacts, "", true),
+            Some(("artifacts", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Artifacts, "deck", true),
+            Some(("artifacts", "deck"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Routines, "", true),
+            Some(("routines", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Routines, "nightly", true),
+            Some(("routines", "nightly"))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Projects, "", true),
+            Some(("projects", ""))
+        );
+        assert_eq!(
+            workspace_remote_query_for(Projects, "kettu", true),
+            Some(("projects", "kettu"))
+        );
+        assert_eq!(workspace_remote_query_for(Settings, "deploy", true), None);
+
+        assert!(should_remote_replace_empty(true, true, false, false));
+        assert!(should_remote_replace_empty(true, true, true, true));
+        assert!(!should_remote_replace_empty(true, true, true, false));
+        assert!(!should_remote_replace_empty(true, false, true, true));
+        assert!(!should_remote_replace_empty(false, true, false, true));
     }
 }

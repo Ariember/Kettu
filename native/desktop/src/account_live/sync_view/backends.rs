@@ -69,7 +69,8 @@ struct Menu {
     action: String,
     revision: u64,
     selected: Option<usize>,
-    relay_push: bool,
+    #[serde(rename = "relayPush")]
+    _relay_push: bool,
     items: Vec<Entry>,
 }
 
@@ -105,9 +106,6 @@ impl Menu {
             {
                 Some(json!({"action":"syncBackends","index":i,"revision":self.revision}))
             }
-            Edit::Relay if self.selected == Some(0) => Some(
-                json!({"action":"syncBackends","relayPush":!self.relay_push,"revision":self.revision}),
-            ),
             Edit::List => Some(json!({"action":"syncBackends"})),
             _ => None,
         }
@@ -117,7 +115,6 @@ impl Menu {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Edit {
     List,
-    Relay,
     Change(usize),
 }
 
@@ -128,7 +125,6 @@ pub(in crate::account_live) struct Picker {
     menu: Option<Menu>,
     pending: Option<(usize, u32, Edit)>,
     failed: bool,
-    preview_relay: Option<bool>,
 }
 
 impl Picker {
@@ -167,10 +163,6 @@ impl Picker {
                 && match op {
                     Edit::List => true,
                     Edit::Change(index) => m.selected == Some(index),
-                    Edit::Relay => self
-                        .menu
-                        .as_ref()
-                        .is_some_and(|p| p.relay_push != m.relay_push),
                 }
         });
         self.failed = next.is_none();
@@ -238,12 +230,6 @@ impl Workbench {
     }
 
     fn request_backend_change(&mut self, op: Edit, cx: &mut Context<Self>) {
-        if self.demo && op == Edit::Relay {
-            let preview = &mut self.live_account.backends.preview_relay;
-            *preview = Some(!preview.unwrap_or(true));
-            cx.notify();
-            return;
-        }
         if self.live.is_none()
             || self.is_remote_workspace()
             || !self.services_ready()
@@ -284,7 +270,7 @@ impl Workbench {
         true
     }
 
-    fn manage_sync_relays(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn manage_sync_relays(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme;
         ghost_btn(
             t,
@@ -470,14 +456,6 @@ impl Workbench {
         if picker.menu.as_ref().is_some_and(|m| m.selected.is_none()) {
             return self.sync_storage_group(cx);
         }
-        let relay = picker
-            .menu
-            .as_ref()
-            .map(|m| m.relay_push)
-            .or(picker.preview_relay)
-            .unwrap_or(true);
-        let disabled =
-            picker.pending.is_some() || picker.failed || !self.demo && picker.menu.is_none();
         let count = picker.menu.as_ref().map_or(0, |m| {
             m.items.iter().filter(|e| e.kind == Kind::Plugin).count()
         });
@@ -491,27 +469,15 @@ impl Workbench {
             })
             .replace("{{count}}", &count.to_string())
         };
-        card(t, false)
-            .child(setting_row(
-                t,
-                "relay-push",
-                rows,
-                true,
-                t.setting("sync.free.relaySyncName"),
-                Some(t.setting("sync.free.relaySyncDesc")),
-                switch_btn(t, "free-relay-push", relay, disabled, cx, |app, _, cx| {
-                    app.request_backend_change(Edit::Relay, cx)
-                }),
-            ))
-            .child(setting_row(
-                t,
-                "backend",
-                rows,
-                false,
-                t.setting("sync.free.pluginBackendName"),
-                Some(&desc),
-                self.sync_backend_control(true, cx),
-            ))
+        card(t, false).child(setting_row(
+            t,
+            "backend",
+            rows,
+            true,
+            t.setting("sync.free.pluginBackendName"),
+            Some(&desc),
+            self.sync_backend_control(true, cx),
+        ))
     }
     pub(super) fn sync_storage_group(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -557,6 +523,21 @@ impl Workbench {
                 })
             })
             .child(self.sync_backend_control(false, cx));
+        let show_relay_push = self.relay_push_on_remote_page();
+        let relay_desc = if self
+            .live_account
+            .sync
+            .snapshot()
+            .is_some_and(|s| s.relay_failed)
+        {
+            t.tr(
+                "The cloud sync finished, but a paired computer missed the notice. Sync manually on that computer.",
+                "云同步已完成，但有配对电脑未收到通知。请在该电脑上手动同步。",
+            )
+        } else {
+            t.setting("sync.backend.relayPushDesc")
+        };
+        let rows = self.settings.row_state();
         col()
             .child(group_head(
                 t,
@@ -565,15 +546,33 @@ impl Workbench {
                 None,
                 Some(t.setting("sync.backend.description")),
             ))
-            .child(card(t, false).child(setting_row(
-                t,
-                "backend",
-                self.settings.row_state(),
-                true,
-                t.setting("sync.backend.storageName"),
-                Some(&desc),
-                controls,
-            )))
+            .child(
+                card(t, false)
+                    .child(setting_row(
+                        t,
+                        "backend",
+                        rows,
+                        true,
+                        t.setting("sync.backend.storageName"),
+                        Some(&desc),
+                        controls,
+                    ))
+                    .when(show_relay_push, |c| {
+                        c.child(setting_row(
+                            t,
+                            "relay-push",
+                            rows,
+                            false,
+                            t.setting("sync.backend.relayPushName"),
+                            Some(relay_desc),
+                            self.preference_control(
+                                Choice::Relay,
+                                status_pill(t, PillTone::Neutral, t.tr("Unavailable", "暂不可用")),
+                                cx,
+                            ),
+                        ))
+                    }),
+            )
             .when(own.is_some(), |el| {
                 el.child(
                     div()
@@ -606,10 +605,6 @@ mod tests {
         assert_eq!(
             menu.request(Edit::Change(2)),
             Some(json!({"action":"syncBackends","index":2,"revision":2}))
-        );
-        assert_eq!(
-            menu.request(Edit::Relay),
-            Some(json!({"action":"syncBackends","relayPush":false,"revision":2}))
         );
         assert!(Menu::parse(&fixture(3)).is_none());
         let mut extra = fixture(0);

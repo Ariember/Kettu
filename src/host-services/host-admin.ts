@@ -1,9 +1,11 @@
 // The host's parent answering its owner's devices beyond their sessions: the host's part of the
 // settings and the host's actions in Settings, with the same checks as local calls.
 
+import type { ThemeComponentSource } from '@shared/theme-components/files'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import type { AgentStatus } from '@shared/agent-host'
 import type { ComputerUseStatus } from '@shared/computer-use'
 import type { AdminAnswer, HostToMain } from '@shared/host-control'
 import type { RunningWork } from '@shared/ipc'
@@ -11,10 +13,12 @@ import type { Platform } from '@shared/platform'
 import type { MarketKeyState } from '@shared/marketplace'
 import { PortRequestError, type PortErrorCode } from '@shared/port-rpc'
 import type { DeviceActivity } from '@shared/remote/activity'
+import { MAX_MESSAGE } from '@shared/remote/channel'
 import {
   DEVICE_ID,
   isDesktopPairingDevice,
   isDiscoveryApprovalDevice,
+  isWebAdminDevice,
   normalizeDeviceName,
   type PairedDevice,
 } from '@shared/remote/device'
@@ -57,10 +61,7 @@ import {
 } from '@shared/config-sync'
 import { parseBotTakeoverFallback, parseTakeoverBotId } from './sync/validation'
 import {
-  parseArchivedBotWorkRetentionDays,
   parseCleanableCategories,
-  type ArchivedBotWorkPruneOptions,
-  type ArchivedBotWorkPruneResult,
   type CleanableStorageCategoryId,
   type StorageCleanResult,
   type StorageScanResult,
@@ -91,7 +92,7 @@ import {
   type ThemeMarketplaceInstallResult,
 } from '@shared/themes'
 import { isRetiredHarness } from '@shared/agents'
-import { isHarnessId } from '@shared/thread'
+import { isHarnessId, type HarnessId } from '@shared/thread'
 import type {
   SshAuditQuery,
   SshBatchImportOptions,
@@ -103,6 +104,7 @@ import type {
   SshVaultSnapshot,
 } from '@shared/ssh-vault'
 import {
+  skipTarget,
   isReleaseHighlightLang,
   isReleaseHighlightTheme,
   isUpdateConfirmationAction,
@@ -120,13 +122,32 @@ import { isDesktopAppBinary } from '../agent-host/desktop-app-binary'
 import { isAbsolutePath } from '../agent-host/paths'
 import type { AgentFolders } from './agent-folders'
 import type { Avatars } from './avatars'
-import { isExecutableFile } from './executable'
+import { isExecutableFile, type ExecutableFileOptions } from './executable'
 import { t } from './i18n'
 import { createLogger } from './log'
 import { MarketKeysError } from './market-keys'
 import { SshSecretsError } from './ssh-secrets'
 import type { SettingsStore } from './settings'
-import { assertSafeScratchRootOnDisk, SettingsError } from './settings-schema'
+import {
+  assertSafeScratchSettingsOnDisk,
+  mergeSettings,
+  SettingsError,
+  validateSettingsPatch,
+} from './settings-schema'
+import {
+  parseAddOwnRelayInput,
+  parseOwnRelayInput,
+  parseRelayModeInput,
+  parseRelayOrderInput,
+  parseUpdateOwnRelayInput,
+} from './own-relay'
+import type {
+  AddOwnRelayInput,
+  OwnRelayCheck,
+  OwnRelayInput,
+  UpdateOwnRelayInput,
+} from '@shared/remote/own-relay'
+import { isOwnRelayId, type RelayRoutingMode } from '@shared/remote/relay'
 import type { SshAuditLog } from './ssh-audit'
 import { inspectLocalSshKeyFile } from './ssh-key-file'
 import type { SshVault } from './ssh-vault'
@@ -145,6 +166,11 @@ const log = createLogger('host-admin')
 const PATH_CHARS = 32_767
 const FILE_NAME_CHARS = 255
 const AVATAR_URL_CHARS = 8_192
+
+/** The largest PDF whose base64, with room for the answer around it, fits one channel message. */
+export const PRINT_PDF_MAX_BYTES = Math.floor((MAX_MESSAGE - 64 * 1024) / 4) * 3
+
+export type RunnableProgramOptions = ExecutableFileOptions
 
 /** A call refused with the code its caller is answered, such as `invalid_params`. */
 export class AdminError extends Error {
@@ -178,14 +204,27 @@ export function pairingCode(value: unknown): number {
 }
 
 /** A program the host may run, as a dialog picked it or a device typed it; refused otherwise. */
-export async function runnableProgram(file: string, platform: Platform): Promise<string> {
-  if (!(await isExecutableFile(file, platform))) {
+export async function runnableProgram(
+  file: string,
+  platform: Platform,
+  options?: ExecutableFileOptions,
+): Promise<string> {
+  if (!(await isExecutableFile(file, platform, options))) {
     throw invalid(t('hostAdmin.notProgram', { path: file }))
   }
   if (await isDesktopAppBinary(file, platform)) {
     throw invalid(t('hostAdmin.desktopAppProgram', { path: file }))
   }
   return file
+}
+
+/** The program the agent host found on PATH for a harness whose picked one is gone, if any. */
+export function foundProgram(
+  statuses: readonly Pick<AgentStatus, 'harnessId' | 'reason'>[],
+  harnessId: HarnessId,
+): string | null {
+  const reason = statuses.find((status) => status.harnessId === harnessId)?.reason
+  return (reason?.kind === 'cannot-run' && reason.missing?.found) || null
 }
 
 /** An absolute path on the host as a device typed it, normalized. */
@@ -268,6 +307,18 @@ export interface AdminRemote {
   retryDirect(): void
   retryRelay(): void
   measureRelays(): Promise<void>
+  /** Checks the owner's own relay and switches to it once it passed; the key is never answered. */
+  useOwnRelay(input: OwnRelayInput): Promise<OwnRelayCheck>
+  /** Adds a new verified self-hosted relay entry under its own ID. */
+  addOwnRelay?(input: AddOwnRelayInput): Promise<OwnRelayCheck>
+  /** Updates an existing self-hosted relay entry by ID. */
+  updateOwnRelay?(input: UpdateOwnRelayInput): Promise<OwnRelayCheck>
+  /** Removes a saved self-hosted relay entry and purges its key. */
+  removeOwnRelay?(id: string): Promise<void>
+  /** Updates the host relay slot priority order. */
+  reorderRelays?(order: string[]): Promise<void>
+  /** Updates the host relay routing mode (`'priority'` or `'auto'`). */
+  setRelayMode?(mode: RelayRoutingMode): Promise<void>
 }
 
 /** Publishing artifacts, whose methods check their own arguments. */
@@ -308,6 +359,7 @@ export interface AdminThemes {
     select: ThemeSelect,
   ): Promise<ThemeMarketplaceInstallResult>
   readPackageCss?(id: string): Promise<string | null>
+  readComponents?(id: string): Promise<ThemeComponentSource[]>
   readTweakCss?(id: string): Promise<string>
   readPackageAssetBytes?(
     id: string,
@@ -345,6 +397,8 @@ export interface AdminUpdates {
   ): UpdateStatus
   revokeRemoteDevice?(deviceId: string): void
   dismiss(): void
+  /** Skips a version on this computer, or with null stops skipping. */
+  skip?(version: string | null): UpdateStatus
   releaseNotes?(version: unknown, options?: ReleaseNotesRequestOptions): Promise<ReleaseNotes>
   releaseNotesRange?(
     version: unknown,
@@ -373,7 +427,6 @@ export interface AdminDiagnostics {
 export interface AdminStorage {
   scan(): Promise<StorageScanResult>
   clean(categories: readonly CleanableStorageCategoryId[]): Promise<StorageCleanResult>
-  pruneArchivedBotWork?(options?: ArchivedBotWorkPruneOptions): Promise<ArchivedBotWorkPruneResult>
 }
 
 export interface HostAdminDeps {
@@ -445,7 +498,7 @@ export interface HostAdminDeps {
   /** A page as a PNG; the host's own windows render it, so the daemon has none. */
   png:
     ((id: unknown, version: unknown, page: unknown, size: unknown) => Promise<Buffer | null>) | null
-  /** A typed version's PDF; null where nothing renders artifacts. */
+  /** An artifact version's PDF; null where nothing renders artifacts. */
   printPdf?: ((id: unknown, version: unknown) => Promise<Buffer>) | null
   /** A problem report's bundle for an owner's device, built with the host's own logs. */
   report?: (request: ReportRequest) => Promise<DeviceReport>
@@ -457,6 +510,11 @@ export interface HostAdminDeps {
   remoteAlwaysOn?: boolean
   /** Allows paired native desktop apps to open pairing codes for this headless daemon host. */
   remotePair?: boolean
+  /**
+   * Headless daemon capability: honors `settings.remote.webRemoteAdmin` so authenticated web
+   * clients can manage relays, discoverability, and device pairing. Never enabled on desktop hosts.
+   */
+  allowWebRemoteAdmin?: boolean
   /** Kettu's cloud services have no switch on this host, as under the daemon, so they stay on. */
   cloudAlwaysOn?: boolean
   /** Tells every owner's device but `except`, or only `deviceId`. */
@@ -498,7 +556,14 @@ export class HostAdmin {
         return { error: { code: error.code, message: error.message } }
       }
       if (error instanceof PortRequestError) {
-        return { error: { code: error.code, message: error.message } }
+        return {
+          error: {
+            code: error.code,
+            message: error.message,
+            ...(error.log !== undefined ? { log: error.log } : {}),
+            ...(error.data !== undefined ? { data: error.data } : {}),
+          },
+        }
       }
       if (error instanceof SettingsError) {
         return { error: { code: 'invalid_params', message: error.message } }
@@ -515,9 +580,9 @@ export class HostAdmin {
 
   /** The settings changed: devices hear the host's part when it is not what they last heard. */
   settingsChanged(file: SettingsFile): void {
-    // Revoke any open pairing code whose caller lost pairing authorization.
+    // Revoke any open pairing code whose caller lost pairing authorization (e.g. webRemoteAdmin turned off).
     for (const [codeId, deviceId] of [...this.codes]) {
-      if (this.canPairDevice(deviceId)) continue
+      if (this.canPairDevice(deviceId, file)) continue
       this.codes.delete(codeId)
       this.deps.remote.closePairing(codeId)
     }
@@ -686,6 +751,7 @@ export class HostAdmin {
     const part = hostSettingsPart(file)
     // The file keeps the desktop app's default, which a host that always serves never reads.
     if (this.deps.remoteAlwaysOn) part.remote.enabled = true
+    if (!this.deps.allowWebRemoteAdmin) part.remote.webRemoteAdmin = false
     if (this.deps.cloudAlwaysOn) part.cloud = { enabled: true, marketplaceCatalog: false }
     if (!this.deps.computerStatus) delete part.computerUse
     if (this.deps.remoteDesktopSupported === false) delete part.remoteDesktop
@@ -697,13 +763,42 @@ export class HostAdmin {
     return this.deps.remoteStatus().devices.find((entry) => entry.id === deviceId)
   }
 
+  /**
+   * Remote access as `deviceId` reads it: the device sessions, which say where each of the
+   * owner's devices connects from, go only to a device paired with this host.
+   */
+  private remoteStatusFor(deviceId: string): RemoteStatus {
+    const status = this.deps.remoteStatus()
+    if (status.sessions === undefined) return status
+    if (status.devices.some((entry) => entry.id === deviceId)) return status
+    const hidden: RemoteStatus = { ...status }
+    delete hidden.sessions
+    return hidden
+  }
+
+  /** Whether headless web remote administration is both supported by this host and enabled. */
+  private isWebRemoteAdminEnabled(file: SettingsFile = this.deps.settings.get()): boolean {
+    return this.deps.allowWebRemoteAdmin === true && file.remote.webRemoteAdmin === true
+  }
+
+  /** Whether `deviceId` is an authenticated web client currently authorized to manage this host. */
+  private canWebAdminDevice(deviceId: string, file?: SettingsFile): boolean {
+    return this.isWebRemoteAdminEnabled(file) && isWebAdminDevice(this.deviceOf(deviceId))
+  }
+
   /** Whether `deviceId` is a paired native client allowed to approve discovery requests. */
   private canApproveDiscovery(deviceId: string): boolean {
     return isDiscoveryApprovalDevice(this.deviceOf(deviceId))
   }
 
-  private canPairDevice(deviceId: string): boolean {
-    return this.deps.remotePair === true && isDesktopPairingDevice(this.deviceOf(deviceId))
+  /** Whether `deviceId` may open pairing codes on this daemon (paired desktop, or authorized web). */
+  private canPairDevice(deviceId: string, file?: SettingsFile): boolean {
+    if (this.deps.remotePair !== true) return false
+    const device = this.deviceOf(deviceId)
+    return (
+      isDesktopPairingDevice(device) ||
+      (this.isWebRemoteAdminEnabled(file) && isWebAdminDevice(device))
+    )
   }
 
   /** The pairing code id if `deviceId` opened it, otherwise null. */
@@ -769,11 +864,12 @@ export class HostAdmin {
         const update = fields(params)
         const { patch } = update
         const record = fields(patch)
-        const readOnly = readOnlyHostKeys(record)
+        const webRemoteAdmin = this.canWebAdminDevice(deviceId)
+        const readOnly = readOnlyHostKeys(record, { webRemoteAdmin })
         if (readOnly.length > 0) {
           throw invalid(`Only the host itself can change these settings: ${readOnly.join(', ')}`)
         }
-        const { client } = splitSettingsPatch(record as SettingsPatch)
+        const { client } = splitSettingsPatch(record as SettingsPatch, { webRemoteAdmin })
         if (client) {
           const keys = Object.keys(client).join(', ')
           throw invalid(`A device keeps these settings itself, not the host: ${keys}`)
@@ -792,17 +888,11 @@ export class HostAdmin {
           throw invalid('Remote desktop is not supported on this host')
         }
         assertRemoteSettingsPatchAllowed(settings.get(), record)
-        const generalPatch = record.general
-        if (
-          typeof generalPatch === 'object' &&
-          generalPatch !== null &&
-          !Array.isArray(generalPatch) &&
-          typeof (generalPatch as Record<string, unknown>).scratchRoot === 'string'
-        ) {
-          await assertSafeScratchRootOnDisk(
-            (generalPatch as Record<string, unknown>).scratchRoot as string,
-          )
-        }
+        const validated = validateSettingsPatch(record)
+        const merged = mergeSettings(settings.get(), validated)
+        await assertSafeScratchSettingsOnDisk(merged, validated, {
+          userDataPath: settings.dataPath,
+        })
         // Keep the comparison adjacent to the synchronous write, after any path checks.
         if (Object.hasOwn(update, 'expectedComputerApps')) {
           checkAppRemoval(
@@ -848,7 +938,9 @@ export class HostAdmin {
         const { harnessId, path: file } = fields(params)
         if (!isHarnessId(harnessId) || isRetiredHarness(harnessId))
           throw invalid(`Unknown harness "${String(harnessId)}"`)
-        const program = await runnableProgram(typedPath(file, 'path', platform), platform)
+        const program = await runnableProgram(typedPath(file, 'path', platform), platform, {
+          allowNodeScripts: true,
+        })
         settings.setAgentBinary(harnessId, program)
         return this.hostPart()
       }
@@ -871,7 +963,7 @@ export class HostAdmin {
         return this.deps.marketKeys.setAgentEnv(agentId, variable, value)
       }
       case 'remote.status':
-        return this.deps.remoteStatus()
+        return this.remoteStatusFor(deviceId)
       case 'remote.pair': {
         if (!this.canPairDevice(deviceId)) {
           throw new AdminError('forbidden', t('hostAdmin.pairHostOnly'))
@@ -951,6 +1043,8 @@ export class HostAdmin {
         }
         return (await remote.removeDevice(targetId)) ? null : 'not_removed'
       }
+      case 'remote.disconnectDevice':
+        throw new AdminError('forbidden', t('hostAdmin.disconnectHostOnly'))
       case 'remote.activity':
         return remote.activity(deviceIdArg(fields(params).id))
       case 'remote.reset':
@@ -964,13 +1058,78 @@ export class HostAdmin {
       case 'remote.measureRelays':
         await remote.measureRelays()
         return null
-      case 'remote.useOwnRelay':
-      case 'remote.addOwnRelay':
-      case 'remote.updateOwnRelay':
-      case 'remote.removeOwnRelay':
-      case 'remote.reorderRelays':
-      case 'remote.setRelayMode':
-        throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+      case 'remote.useOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        const input = parseOwnRelayInput(params)
+        if (!input) {
+          throw invalid('Own relay input must specify a relay URL and optional key or pin')
+        }
+        return remote.useOwnRelay(input)
+      }
+      case 'remote.addOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.addOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const input = parseAddOwnRelayInput(params)
+        if (!input) {
+          throw invalid('Add own relay input must specify a relay URL and valid key/pin/name')
+        }
+        return remote.addOwnRelay(input)
+      }
+      case 'remote.updateOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.updateOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const input = parseUpdateOwnRelayInput(params)
+        if (!input) {
+          throw invalid('Update own relay input must specify a valid own relay id and fields')
+        }
+        return remote.updateOwnRelay(input)
+      }
+      case 'remote.removeOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.removeOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const id = fields(params).id
+        if (!isOwnRelayId(id)) throw invalid('"id" must be a valid own relay identifier')
+        await remote.removeOwnRelay(id)
+        return null
+      }
+      case 'remote.reorderRelays': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.reorderRelays) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const order = parseRelayOrderInput(fields(params).order)
+        if (!order) throw invalid('"order" must be an array of relay slot identifiers')
+        await remote.reorderRelays(order)
+        return null
+      }
+      case 'remote.setRelayMode': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.setRelayMode) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const mode = parseRelayModeInput(fields(params).mode)
+        if (!mode) throw invalid('"mode" must be "priority" or "auto"')
+        await remote.setRelayMode(mode)
+        return null
+      }
       case 'host.info':
         return this.deps.info()
       case 'host.restart': {
@@ -1139,6 +1298,16 @@ export class HostAdmin {
       case 'updates.dismiss':
         this.updates().dismiss()
         return null
+      case 'updates.skip': {
+        const { version } = fields(params)
+        const updates = this.requireUpdatePermission(deviceId)
+        const target = version === null ? null : skipTarget(version, updates.getStatus().current)
+        if (version !== null && !target) {
+          throw invalid('"version" must be null or a release version newer than the running one')
+        }
+        if (!updates.skip) throw new AdminError('unavailable', t('hostAdmin.noUpdates'))
+        return updates.skip(target)
+      }
       case 'updates.releaseNotes': {
         const record = fields(params)
         const version = normalizeReleaseVersion(record.version)
@@ -1318,6 +1487,11 @@ export class HostAdmin {
         if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
         return (await this.deps.themes.readPackageCss?.(id)) ?? null
       }
+      case 'themes.components': {
+        const { id } = fields(params)
+        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
+        return (await this.deps.themes.readComponents?.(id)) ?? []
+      }
       case 'themes.readTweakCss': {
         const { id } = fields(params)
         if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
@@ -1471,7 +1645,15 @@ export class HostAdmin {
       case 'artifacts.printPdf': {
         if (!this.deps.printPdf) throw new AdminError('unavailable', t('hostAdmin.noPrint'))
         const { id, version } = fields(params)
-        return (await this.deps.printPdf(id, version)).toString('base64')
+        const pdf = await this.deps.printPdf(id, version)
+        if (pdf.byteLength > PRINT_PDF_MAX_BYTES) {
+          throw new PortRequestError({
+            code: 'unsupported',
+            message: t('hostAdmin.pdfTooLarge'),
+            log: `PDF of ${pdf.byteLength} bytes exceeds the ${PRINT_PDF_MAX_BYTES} byte limit`,
+          })
+        }
+        return pdf.toString('base64')
       }
       case 'host.report': {
         if (!this.deps.report) throw new AdminError('unavailable', t('hostAdmin.noReports'))
@@ -1790,23 +1972,6 @@ export class HostAdmin {
           throw invalid('categories must be a non-empty list of cleanable storage categories')
         }
         return this.deps.storage.clean(categories)
-      }
-      case 'storage.pruneArchivedBotWork': {
-        if (!this.deps.storage?.pruneArchivedBotWork) {
-          throw new AdminError('unavailable', t('hostAdmin.noStorage'))
-        }
-        let options: ArchivedBotWorkPruneOptions | undefined
-        if (params !== undefined) {
-          const obj = fields(params)
-          if (obj.retentionDays !== undefined) {
-            const days = parseArchivedBotWorkRetentionDays(obj.retentionDays)
-            if (days === null) {
-              throw invalid('retentionDays must be an integer between 1 and 365')
-            }
-            options = { retentionDays: days }
-          }
-        }
-        return this.deps.storage.pruneArchivedBotWork(options)
       }
     }
   }

@@ -1,11 +1,16 @@
-//! Sidebar project groups, inline group/project editors, and live project menu items.
+//! Sidebar project groups, inline group/project editors, multi-root Edit Project dialog,
+//! folder health/status badges, and live project menu items.
+pub(crate) mod edit_dialog;
+pub(crate) mod edit_model;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Role, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    AnyElement, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, Hsla, Image,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -18,6 +23,7 @@ use super::{
 use crate::{
     Workbench,
     ui::{Theme, col, icon, row},
+    worktrees_live::icons::{ProjectIcon, render_project_icon_mark},
 };
 
 pub(crate) const MAX_GROUP_NAME_CHARS: usize = 100;
@@ -53,9 +59,10 @@ pub(crate) enum LiveSessionSort {
 impl LiveSessionSort {
     pub(super) fn to_sidebar_mode(self) -> SessionSortMode {
         match self {
-            Self::Activity | Self::Custom => SessionSortMode::Activity,
+            Self::Activity => SessionSortMode::Activity,
             Self::Created => SessionSortMode::Created,
             Self::Name => SessionSortMode::Title,
+            Self::Custom => SessionSortMode::Custom,
         }
     }
 }
@@ -74,16 +81,27 @@ pub(crate) enum LivePinnedSort {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProjectMeta {
     pub name: String,
+    pub custom_name: bool,
+    pub missing: bool,
     pub group_id: Option<String>,
     pub session_sort: LiveSessionSort,
+    pub session_order: Vec<String>,
     pub order: Option<usize>,
     pub last_activity_at: Option<u64>,
+    pub icon: Option<ProjectIcon>,
+    pub folders: Vec<String>,
+    pub missing_folders: Vec<String>,
+    pub repositories: Vec<crate::host::live::projects::ProjectRepository>,
+    pub ignore_repositories: Vec<String>,
+    pub suggested_folders: Vec<crate::host::live::projects::SuggestedFolder>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NoProjectMeta {
     pub session_sort: LiveSessionSort,
+    pub session_order: Vec<String>,
     pub pinned_session_sort: LivePinnedSort,
+    pub pinned_session_order: Vec<String>,
     pub pinned_project_order: Vec<String>,
 }
 
@@ -113,6 +131,20 @@ pub(crate) enum PendingOp {
     RenameProject {
         path: String,
     },
+    EditProject {
+        path: String,
+        previous_folders: Vec<String>,
+    },
+    LoadProjectMcp {
+        path: String,
+    },
+    ToggleProjectMcp {
+        path: String,
+        server_id: String,
+    },
+    AllowProjectMcpConfig {
+        path: String,
+    },
     SetSessionSort {
         target: SortTarget,
     },
@@ -120,9 +152,13 @@ pub(crate) enum PendingOp {
     RescanProject {
         path: String,
     },
+    ArchiveCheck {
+        path: String,
+    },
     ArchiveProject {
         path: String,
         name: String,
+        force: bool,
     },
     UnarchiveProject {
         path: String,
@@ -139,10 +175,14 @@ impl PendingOp {
             Self::DeleteGroup { .. } => "deleteGroup",
             Self::ReorderGroups => "reorderGroups",
             Self::MoveProject { .. } => "move",
-            Self::RenameProject { .. } => "update",
+            Self::RenameProject { .. } | Self::EditProject { .. } => "update",
+            Self::LoadProjectMcp { .. } => "mcp",
+            Self::ToggleProjectMcp { .. } => "toggleMcp",
+            Self::AllowProjectMcpConfig { .. } => "allowMcpConfig",
             Self::SetSessionSort { .. } => "setSessionSort",
             Self::SetPinnedOrder => "setPinnedOrder",
             Self::RescanProject { .. } => "rescan",
+            Self::ArchiveCheck { .. } => "archiveCheck",
             Self::ArchiveProject { .. } => "archive",
             Self::UnarchiveProject { .. } => "unarchive",
         }
@@ -158,6 +198,8 @@ pub(crate) struct ProjectsMetaState {
     pub action_error: Option<String>,
     pub groups: Vec<ProjectGroup>,
     pub by_path: HashMap<String, ProjectMeta>,
+    pub icon_images: HashMap<String, Arc<Image>>,
+    pub icon_data_urls: HashMap<String, String>,
     pub archived_projects: Vec<ArchivedProject>,
     pub no_project: NoProjectMeta,
     pub reload_needed: bool,
@@ -177,7 +219,9 @@ impl ProjectsMetaState {
     }
 
     pub(crate) fn has_pending_write(&self) -> bool {
-        !self.pending_ops.is_empty()
+        self.pending_ops
+            .values()
+            .any(|op| !matches!(op, PendingOp::LoadProjectMcp { .. }))
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -189,7 +233,9 @@ impl ProjectsMetaState {
             PendingOp::CreateGroup { assign_path } => assign_path.as_deref() == Some(path),
             PendingOp::MoveProject { path: p, .. }
             | PendingOp::RenameProject { path: p }
+            | PendingOp::EditProject { path: p, .. }
             | PendingOp::RescanProject { path: p }
+            | PendingOp::ArchiveCheck { path: p, .. }
             | PendingOp::ArchiveProject { path: p, .. } => p == path,
             PendingOp::SetSessionSort {
                 target: SortTarget::Project(p),
@@ -236,6 +282,8 @@ impl ProjectsMetaState {
         self.action_error = None;
         self.groups.clear();
         self.by_path.clear();
+        self.icon_images.clear();
+        self.icon_data_urls.clear();
         self.archived_projects.clear();
         self.no_project = NoProjectMeta::default();
         self.reload_needed = false;
@@ -260,11 +308,22 @@ pub(super) enum ProjectEditor {
     },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveConfirmState {
+    pub path: String,
+    pub checking: bool,
+    pub active_sessions: usize,
+    pub running_sessions: usize,
+    pub running_work_count: usize,
+    pub has_drafts: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct SidebarProjectsState {
     pub(crate) meta: ProjectsMetaState,
     pub(crate) collapsed_groups: HashSet<String>,
-    pub(crate) confirm_archive: Option<String>,
+    pub(crate) confirm_archive: Option<ArchiveConfirmState>,
+    pub(crate) edit_dialog: Option<edit_dialog::EditProjectDialogState>,
     pub(super) editor: Option<ProjectEditor>,
     editor_sub: Option<Subscription>,
 }
@@ -278,6 +337,7 @@ impl SidebarProjectsState {
     pub(crate) fn disconnect(&mut self) {
         self.meta.disconnect();
         self.confirm_archive = None;
+        self.edit_dialog = None;
         self.close_editor();
     }
 
@@ -285,10 +345,15 @@ impl SidebarProjectsState {
         let valid_groups: HashSet<&str> = self.meta.groups.iter().map(|g| g.id.as_str()).collect();
         self.collapsed_groups
             .retain(|id| valid_groups.contains(id.as_str()));
-        if let Some(path) = &self.confirm_archive
-            && !self.meta.by_path.contains_key(path)
+        if let Some(confirm) = &self.confirm_archive
+            && !self.meta.by_path.contains_key(&confirm.path)
         {
             self.confirm_archive = None;
+        }
+        if let Some(dialog) = &self.edit_dialog
+            && !self.meta.by_path.contains_key(&dialog.path)
+        {
+            self.edit_dialog = None;
         }
         let close = match &self.editor {
             Some(ProjectEditor::RenameGroup { group_id, .. }) => {
@@ -809,14 +874,75 @@ impl Workbench {
         scroller
     }
 
-    pub(super) fn open_archive_project_confirm(&mut self, path: String, cx: &mut Context<Self>) {
-        if path.trim().is_empty() {
-            return;
+    /// Renders a project's custom sidebar icon (decoded image, emoji, or tinted built-in icon).
+    /// Returns `None` when the project uses the default folder mark or while an image decodes.
+    pub(super) fn render_live_custom_project_icon(
+        &self,
+        path: &str,
+        size: f32,
+        default_color: Hsla,
+    ) -> Option<AnyElement> {
+        let spec = self
+            .sidebar
+            .projects
+            .meta
+            .by_path
+            .get(path)
+            .and_then(|meta| meta.icon.as_ref())?;
+        let image = self.sidebar.projects.meta.icon_images.get(path);
+        match spec {
+            ProjectIcon::Image { .. } if image.is_none() => return None,
+            ProjectIcon::Emoji { value } if value.trim().is_empty() => return None,
+            _ => {}
         }
-        self.sidebar.close_popups();
-        self.sidebar.projects.close_editor();
-        self.sidebar.projects.confirm_archive = Some(path);
-        cx.notify();
+        Some(render_project_icon_mark(
+            Some(spec),
+            image,
+            false,
+            size,
+            default_color,
+            self.theme,
+        ))
+    }
+
+    /// Computes multi-root folder health (primary missing, missing added folders, total added
+    /// folders) for a live project so sidebar rows can render missing / `+N` badges.
+    #[allow(dead_code)]
+    pub(crate) fn project_folder_health(
+        &self,
+        project_key: &str,
+    ) -> Option<edit_model::ProjectFolderHealth> {
+        let project = self.live.as_ref()?.project(project_key)?;
+        Some(edit_model::ProjectFolderHealth::from_project(project))
+    }
+
+    /// Renders a compact sidebar pill when a project has missing folders or multiple source
+    /// folders (`+N`), suitable for wiring into `sidebar.rs`'s project header row.
+    pub(crate) fn render_project_folder_status_badge(
+        &self,
+        project_key: &str,
+    ) -> Option<AnyElement> {
+        let health = self.project_folder_health(project_key)?;
+        let t = self.theme;
+        let label = health.badge_label(t)?;
+        let (bg, fg) = if health.any_missing() {
+            (t.c("danger-tint"), t.c("danger"))
+        } else {
+            (t.c("shell-chip"), t.c("shell-muted"))
+        };
+        Some(
+            row()
+                .flex_shrink_0()
+                .h(px(17.))
+                .px(px(5.))
+                .rounded(px(999.))
+                .bg(bg)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(label)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn append_project_archive_confirm_if_active(
@@ -826,9 +952,15 @@ impl Workbench {
         child_ix: &mut usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        if self.sidebar.projects.confirm_archive.as_deref() != Some(project_key) {
+        let Some(confirm) = self
+            .sidebar
+            .projects
+            .confirm_archive
+            .as_ref()
+            .filter(|c| c.path == project_key)
+        else {
             return scroller;
-        }
+        };
         let Some(live) = &self.live else {
             return scroller;
         };
@@ -837,12 +969,36 @@ impl Workbench {
         let pinned = live
             .project(project_key)
             .is_some_and(|p| p.pinned_at().is_some());
-        let blocker = self.project_archive_blocker(project_key);
+        let hard_error = self.project_archive_precondition_error(project_key);
+        let stops_running = confirm.running_sessions > 0 || confirm.running_work_count > 0;
+        let submit_disabled = hard_error.is_some() || confirm.checking;
         let path_confirm = project_key.to_owned();
         let title = if t.zh {
             format!("归档「{name}」？")
         } else {
             format!("Archive “{name}”?")
+        };
+        let active_note = (confirm.active_sessions > 0).then(|| {
+            if t.zh {
+                format!("{} 个活跃会话将移至已归档。", confirm.active_sessions)
+            } else if confirm.active_sessions == 1 {
+                "1 active session will move to Archived.".to_owned()
+            } else {
+                format!(
+                    "{} active sessions will move to Archived.",
+                    confirm.active_sessions
+                )
+            }
+        });
+        let running_note = if stops_running {
+            let count = confirm.running_sessions.max(confirm.running_work_count);
+            Some(if t.zh {
+                format!("此项目有 {count} 个运行中的会话或后台任务，归档时会先停止它们。")
+            } else {
+                format!("{count} running session(s) or background task(s) will be stopped.")
+            })
+        } else {
+            None
         };
         scroller = scroller.child(
             col()
@@ -855,7 +1011,11 @@ impl Workbench {
                 .rounded(px(8.))
                 .bg(t.c("bg-surface"))
                 .border_1()
-                .border_color(t.c("border-default"))
+                .border_color(if stops_running {
+                    t.c("danger-border")
+                } else {
+                    t.c("border-default")
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" {
@@ -884,6 +1044,44 @@ impl Workbench {
                             "项目将从侧栏隐藏，本地目录、设置与历史会话均会保留，可随时在「已归档」中恢复。",
                         )),
                 )
+                .when(confirm.checking, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("shell-faint"))
+                            .child(t.tr("Checking running work…", "正在检查运行中的任务…")),
+                    )
+                })
+                .when_some(active_note, |el, note| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("shell-muted"))
+                            .whitespace_normal()
+                            .child(note),
+                    )
+                })
+                .when_some(running_note, |el, note| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("warning"))
+                            .whitespace_normal()
+                            .child(note),
+                    )
+                })
+                .when(confirm.has_drafts, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("warning"))
+                            .whitespace_normal()
+                            .child(t.tr(
+                                "Unsent drafts in this project will be discarded if archived now.",
+                                "此项目存在未发送草稿，继续归档将隐藏这些会话。",
+                            )),
+                    )
+                })
                 .when(pinned, |el| {
                     el.child(
                         div()
@@ -895,7 +1093,7 @@ impl Workbench {
                             )),
                     )
                 })
-                .when_some(blocker, |el, reason| {
+                .when_some(hard_error, |el, reason| {
                     el.child(
                         div()
                             .text_size(px(11.5))
@@ -939,23 +1137,35 @@ impl Workbench {
                                 .rounded(px(6.))
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .when(blocker.is_none(), |btn| {
+                                .when(!submit_disabled, |btn| {
                                     btn.cursor_pointer()
                                         .focusable()
                                         .tab_stop(true)
-                                        .bg(t.c("shell-select"))
-                                        .text_color(t.c("shell-ink"))
+                                        .bg(if stops_running {
+                                            t.c("danger-tint")
+                                        } else {
+                                            t.c("shell-select")
+                                        })
+                                        .text_color(if stops_running {
+                                            t.c("danger")
+                                        } else {
+                                            t.c("shell-ink")
+                                        })
                                         .hover(|s| s.bg(t.c("shell-chip")))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.archive_live_project(&path_confirm, cx);
+                                            this.force_archive_live_project(&path_confirm, cx);
                                         }))
                                 })
-                                .when(blocker.is_some(), |btn| {
+                                .when(submit_disabled, |btn| {
                                     btn.opacity(0.45)
                                         .bg(t.c("shell-hover"))
                                         .text_color(t.c("shell-faint"))
                                 })
-                                .child(t.tr("Archive", "归档项目")),
+                                .child(if stops_running {
+                                    t.tr("Stop & archive", "停止运行并归档")
+                                } else {
+                                    t.tr("Archive", "归档项目")
+                                }),
                         ),
                 ),
         );
@@ -1397,8 +1607,10 @@ impl Workbench {
             LivePinnedSort::Activity,
             LivePinnedSort::Created,
             LivePinnedSort::Name,
+            LivePinnedSort::Custom,
         ]
         .into_iter()
+        .filter(|&mode| mode != LivePinnedSort::Custom || current == LivePinnedSort::Custom)
         .enumerate()
         {
             let active = current == mode;
@@ -1461,7 +1673,49 @@ impl Workbench {
 
         if has_handle && ready {
             let path = project_key.to_owned();
+            let path_edit = project_key.to_owned();
+            let path_settings = project_key.to_owned();
+            let path_worktrees = project_key.to_owned();
             let current_name = live.project_name(project_key).to_owned();
+            items.push(
+                self.render_popup_item(
+                    "proj-menu-edit",
+                    "PencilEdit01Icon",
+                    t.tr("Edit project…", "编辑项目…"),
+                    None,
+                    cx.listener(move |this, _, window, cx| {
+                        this.sidebar.close_popups();
+                        this.open_edit_project_dialog(path_edit.clone(), window, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+            items.push(
+                self.render_popup_item(
+                    "proj-menu-settings",
+                    "Settings02Icon",
+                    t.tr("Project settings…", "项目设置…"),
+                    None,
+                    cx.listener(move |this, _, window, cx| {
+                        this.sidebar.close_popups();
+                        this.open_project_config(path_settings.clone(), window, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+            items.push(
+                self.render_popup_item(
+                    "proj-menu-worktree-settings",
+                    "GitForkIcon",
+                    t.tr("Worktree settings…", "工作树设置…"),
+                    None,
+                    cx.listener(move |this, _, window, cx| {
+                        this.sidebar.close_popups();
+                        this.open_project_worktree_settings(path_worktrees.clone(), window, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
             items.push(
                 self.render_popup_item(
                     "proj-menu-rename",
@@ -1483,6 +1737,47 @@ impl Workbench {
 
         // Persisted session sort section (works for both real projects with handle and No project).
         if is_scratch || has_handle {
+            let finished_count = self.project_finished_archivable_count(project_key);
+            if ready && finished_count > 0 {
+                let archive_proj = project_key.to_owned();
+                items.push(
+                    self.render_popup_item(
+                        "proj-menu-archive-finished",
+                        "Archive01Icon",
+                        t.tr("Archive finished sessions", "归档已完成会话"),
+                        Some(finished_count.to_string()),
+                        cx.listener(move |this, _, window, cx| {
+                            this.sidebar.close_popups();
+                            this.archive_finished_sessions_in_project(&archive_proj, window, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+            if ready {
+                let import_proj = (!is_scratch).then(|| project_key.to_owned());
+                items.push(
+                    self.render_popup_item(
+                        "proj-menu-import-sessions",
+                        "ComputerTerminal01Icon",
+                        t.tr("Import CLI sessions…", "导入 CLI 会话…"),
+                        None,
+                        cx.listener(move |this, _, window, cx| {
+                            this.sidebar.close_popups();
+                            this.settings
+                                .open_section(crate::settings::SectionId::Migration);
+                            this.navigate(crate::Page::Settings, window, cx);
+                            this.open_migration_cli_sessions(
+                                import_proj.clone(),
+                                is_scratch,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
             items.push(menu_divider(t).into_any_element());
             items.push(
                 div()
@@ -1498,8 +1793,12 @@ impl Workbench {
                 LiveSessionSort::Activity,
                 LiveSessionSort::Created,
                 LiveSessionSort::Name,
+                LiveSessionSort::Custom,
             ]
             .into_iter()
+            .filter(|&mode| {
+                mode != LiveSessionSort::Custom || current_sort == LiveSessionSort::Custom
+            })
             .enumerate()
             {
                 let active = current_sort == mode;
@@ -1749,15 +2048,44 @@ impl Workbench {
                     )
                     .into_any_element(),
                 );
+                let path_deep_scan = project_key.to_owned();
+                items.push(
+                    self.render_popup_item(
+                        "proj-menu-deepscan",
+                        "Search01Icon",
+                        t.tr("Deep scan repositories…", "深度扫描仓库…"),
+                        None,
+                        cx.listener(move |this, _, window, cx| {
+                            this.sidebar.close_popups();
+                            this.open_project_deep_scan(path_deep_scan.clone(), window, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
                 let path_archive = project_key.to_owned();
                 items.push(
                     self.render_popup_item(
                         "proj-menu-archive",
                         "Archive01Icon",
-                        t.tr("Archive project…", "归档项目…"),
+                        t.tr("Archive project", "归档项目"),
                         None,
                         cx.listener(move |this, _, _, cx| {
-                            this.open_archive_project_confirm(path_archive.clone(), cx);
+                            this.sidebar.close_popups();
+                            this.request_archive_live_project(&path_archive, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+                let path_remove = project_key.to_owned();
+                items.push(
+                    self.render_popup_item(
+                        "proj-menu-remove",
+                        "Delete02Icon",
+                        t.tr("Remove project…", "移除项目…"),
+                        None,
+                        cx.listener(move |this, _, window, cx| {
+                            this.sidebar.close_popups();
+                            this.open_project_remove_confirm(path_remove.clone(), window, cx);
                         }),
                     )
                     .into_any_element(),
@@ -1807,7 +2135,10 @@ mod tests {
         });
         state.collapsed_groups.insert("g1".into());
         state.collapsed_groups.insert("gone".into());
-        state.confirm_archive = Some("/gone".into());
+        state.confirm_archive = Some(ArchiveConfirmState {
+            path: "/gone".into(),
+            ..ArchiveConfirmState::default()
+        });
         state.meta.archived_projects.push(ArchivedProject {
             path: "/old".into(),
             name: "Old".into(),

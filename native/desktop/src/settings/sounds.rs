@@ -37,6 +37,17 @@ impl Preset {
         }
     }
 
+    pub(crate) fn duration_ms(self) -> u64 {
+        match self {
+            Self::Glass => 320,
+            Self::Pop => 155,
+            Self::Tink => 215,
+            Self::Chime => 340,
+            Self::Basso => 295,
+            Self::None => 0,
+        }
+    }
+
     pub(crate) fn samples(self) -> Option<&'static [u8]> {
         Some(match self {
             Self::Glass => include_bytes!(concat!(env!("OUT_DIR"), "/glass.wav")),
@@ -78,6 +89,36 @@ impl Scenario {
         }
     }
 
+    pub(crate) fn description(self, t: Theme) -> &'static str {
+        match self {
+            Self::Approval => t.setting("notifications.sound.scenarioDescriptions.approval"),
+            Self::TurnEnded => t.setting("notifications.sound.scenarioDescriptions.turnEnded"),
+            Self::Bot => t.setting("notifications.sound.scenarioDescriptions.bot"),
+            Self::Subtask => t.setting("notifications.sound.scenarioDescriptions.subtask"),
+            Self::Error => t.setting("notifications.sound.scenarioDescriptions.error"),
+        }
+    }
+
+    pub(crate) fn row_id(self) -> &'static str {
+        match self {
+            Self::Approval => "notify-sound-row-approval",
+            Self::TurnEnded => "notify-sound-row-turn-ended",
+            Self::Bot => "notify-sound-row-bot",
+            Self::Subtask => "notify-sound-row-subtask",
+            Self::Error => "notify-sound-row-error",
+        }
+    }
+
+    pub(crate) fn menu_option_id(self) -> &'static str {
+        match self {
+            Self::Approval => "notify-sound-approval-opt",
+            Self::TurnEnded => "notify-sound-turn-ended-opt",
+            Self::Bot => "notify-sound-bot-opt",
+            Self::Subtask => "notify-sound-subtask-opt",
+            Self::Error => "notify-sound-error-opt",
+        }
+    }
+
     pub(crate) fn menu(self) -> &'static str {
         match self {
             Self::Approval => "notify-sound-approval",
@@ -97,6 +138,17 @@ pub(crate) struct Sounds {
     bot: Preset,
     subtask: Preset,
     error: Preset,
+}
+
+impl Sounds {
+    /// Picks the approval preset first (matching the Settings preview card),
+    /// or the first unmuted scenario preset if approval is muted.
+    pub(crate) fn first_playable(&self) -> Option<(Scenario, Preset)> {
+        Scenario::ALL.into_iter().find_map(|scenario| {
+            let preset = self[scenario];
+            (preset != Preset::None).then_some((scenario, preset))
+        })
+    }
 }
 
 impl Default for Sounds {
@@ -239,6 +291,39 @@ mod tests {
             );
             assert!(wave[44..].iter().any(|sample| *sample != 0));
             assert!(!waves[..i].contains(wave));
+        }
+    }
+
+    #[test]
+    fn preset_durations_and_first_playable_match_shared_contract() {
+        assert_eq!(Preset::Glass.duration_ms(), 320);
+        assert_eq!(Preset::Pop.duration_ms(), 155);
+        assert_eq!(Preset::Tink.duration_ms(), 215);
+        assert_eq!(Preset::Chime.duration_ms(), 340);
+        assert_eq!(Preset::Basso.duration_ms(), 295);
+        assert_eq!(Preset::None.duration_ms(), 0);
+
+        let mut sounds = Sounds::default();
+        assert_eq!(
+            sounds.first_playable(),
+            Some((Scenario::Approval, Preset::Glass))
+        );
+        sounds[Scenario::Approval] = Preset::None;
+        assert_eq!(
+            sounds.first_playable(),
+            Some((Scenario::TurnEnded, Preset::Pop))
+        );
+        for scenario in Scenario::ALL {
+            sounds[scenario] = Preset::None;
+        }
+        assert_eq!(sounds.first_playable(), None);
+
+        let mut row_ids = std::collections::HashSet::new();
+        let mut opt_ids = std::collections::HashSet::new();
+        for scenario in Scenario::ALL {
+            assert_ne!(scenario.row_id(), scenario.menu());
+            assert!(row_ids.insert(scenario.row_id()));
+            assert!(opt_ids.insert(scenario.menu_option_id()));
         }
     }
 }

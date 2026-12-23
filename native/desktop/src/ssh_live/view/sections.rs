@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use gpui::{Context, Div, Window, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 use gpui_component::input::{Input, InputEvent, InputState};
 use time::{OffsetDateTime, UtcOffset};
 
@@ -9,12 +9,14 @@ use crate::{
     settings::{
         SectionId, SubPage,
         controls::{
-            PillTone, card, empty_state_card, ghost_btn, group_head, inline_select_menu, nav_row,
-            primary_btn, secondary_btn, select_trigger, setting_row, status_pill, subpage_header,
-            switch_btn,
+            PillTone, card, danger_btn, empty_state_card, ghost_btn, group_head,
+            inline_select_menu, nav_row, primary_btn, secondary_btn, select_trigger, setting_row,
+            status_pill, subpage_header, switch_btn,
         },
     },
-    ssh_live::{ConfirmAction, Snapshot, SshAuditEntry, SshServer, safe_error_text},
+    ssh_live::{
+        DeleteTarget, Snapshot, SshAuditEntry, SshForward, SshLease, SshServer, safe_error_text,
+    },
     ui::{Theme, col, icon, row},
 };
 
@@ -73,6 +75,33 @@ fn group_values(servers: &[SshServer]) -> Vec<String> {
     groups
 }
 
+fn format_lease_remaining(expires_at: Option<i64>, t: Theme) -> String {
+    let Some(expires) = expires_at else {
+        return t.setting("sshServers.leases.thisSession").to_owned();
+    };
+    let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let diff_sec = expires.saturating_sub(now).max(0) / 1_000;
+    let mins = diff_sec / 60;
+    if mins >= 60 {
+        let hours = mins / 60;
+        let rem = mins % 60;
+        if rem > 0 {
+            t.setting("sshServers.leases.leftHoursMins")
+                .replace("{{hours}}", &hours.to_string())
+                .replace("{{minutes}}", &rem.to_string())
+        } else {
+            t.setting("sshServers.leases.leftHours")
+                .replace("{{hours}}", &hours.to_string())
+        }
+    } else if mins > 0 {
+        t.setting("sshServers.leases.leftMins")
+            .replace("{{minutes}}", &mins.to_string())
+    } else {
+        t.setting("sshServers.leases.leftSecs")
+            .replace("{{seconds}}", &diff_sec.to_string())
+    }
+}
+
 fn matches_server(server: &SshServer, query: &str, group: Option<&str>) -> bool {
     if group.is_some_and(|name| {
         if name.is_empty() {
@@ -86,6 +115,7 @@ fn matches_server(server: &SshServer, query: &str, group: Option<&str>) -> bool 
     query.is_empty()
         || [&server.alias, &server.host, &server.username, &server.note]
             .into_iter()
+            .chain(server.name.iter())
             .chain(server.groups.iter())
             .any(|s| s.to_lowercase().contains(query))
 }
@@ -245,51 +275,23 @@ impl Workbench {
         let t = self.theme;
         let state = self.settings.row_state();
         let live = self.live.is_some();
-        let control = if let Some(ConfirmAction::ToggleEnabled(enabled)) = self.live_ssh.confirm {
-            row()
-                .gap(px(6.))
-                .child(ghost_btn(
-                    t,
-                    "btn-ssh-toggle-cancel",
-                    t.setting("sshServers.actions.cancel"),
-                    cx,
-                    |this, _, cx| {
-                        this.live_ssh.confirm = None;
-                        cx.notify();
-                    },
-                ))
-                .child(primary_btn(
-                    t,
-                    "btn-ssh-toggle-confirm",
-                    if enabled {
-                        t.tr("Confirm enable", "确认启用")
-                    } else {
-                        t.tr("Confirm disable", "确认禁用")
-                    },
-                    None,
-                    cx,
-                    move |this, _, cx| this.confirm_toggle_ssh_enabled(enabled, cx),
-                ))
-                .into_any_element()
-        } else {
-            let enabled = !snap.enabled;
-            switch_btn(
-                t,
-                "sw-live-ssh-enabled",
-                snap.enabled,
-                self.live_ssh.busy(),
-                cx,
-                move |this, _, cx| {
-                    if live {
-                        this.live_ssh.confirm = Some(ConfirmAction::ToggleEnabled(enabled));
-                    } else {
-                        this.settings.ssh_enabled = enabled;
-                    }
+        let enabled = !snap.enabled;
+        let control = switch_btn(
+            t,
+            "sw-live-ssh-enabled",
+            snap.enabled,
+            self.live_ssh.busy(),
+            cx,
+            move |this, _, cx| {
+                if live {
+                    this.toggle_ssh_enabled(enabled, cx);
+                } else {
+                    this.settings.ssh_enabled = enabled;
                     cx.notify();
-                },
-            )
-            .into_any_element()
-        };
+                }
+            },
+        )
+        .into_any_element();
         let ready = snap
             .servers
             .iter()
@@ -357,13 +359,18 @@ impl Workbench {
                 today,
             ),
         ];
+        let enabled_desc = if snap.enabled {
+            t.setting("sshServers.enabled.description")
+        } else {
+            t.setting("sshServers.enabled.offDescription")
+        };
         let mut body = card(t, false).child(setting_row(
             t,
             "devtools-ssh-enabled",
             state,
             true,
             t.setting("sshServers.enabled.name"),
-            Some(t.setting("sshServers.enabled.description")),
+            Some(enabled_desc),
             control,
         ));
         for (id, target, glyph, title, desc, meta) in rows {
@@ -475,6 +482,8 @@ impl Workbench {
             body = body.child(counts.warning(t, limited, cx));
         }
         let open = self.settings.open_menu;
+        let checking_any = !self.live_ssh.checking_ids.is_empty();
+        let selecting = self.live_ssh.select_mode || !self.live_ssh.selected_ids.is_empty();
         let actions = row()
             .flex_wrap()
             .gap(px(8.))
@@ -487,6 +496,45 @@ impl Workbench {
                     None,
                     group_options[group],
                     cx,
+                ))
+            })
+            .when(self.live.is_some() && !snap.servers.is_empty(), |el| {
+                el.child(
+                    secondary_btn(
+                        t,
+                        "btn-ssh-check-all",
+                        if checking_any {
+                            t.setting("sshServers.list.checkingAll")
+                        } else {
+                            t.setting("sshServers.list.checkAll")
+                        },
+                        Some("RefreshIcon"),
+                        cx,
+                        |this, _, cx| this.probe_all_ssh_servers(cx),
+                    )
+                    .when(checking_any, |btn| btn.opacity(0.6).cursor_default()),
+                )
+                .child(ghost_btn(
+                    t,
+                    "btn-ssh-toggle-select",
+                    if selecting {
+                        t.tr("Done", "完成")
+                    } else {
+                        t.tr("Select", "批量选择")
+                    },
+                    cx,
+                    move |this, _, cx| {
+                        if selecting {
+                            this.live_ssh.select_mode = false;
+                            this.live_ssh.selected_ids.clear();
+                            if this.live_ssh.confirm == Some(DeleteTarget::Selected) {
+                                this.live_ssh.confirm = None;
+                            }
+                        } else {
+                            this.live_ssh.select_mode = true;
+                        }
+                        cx.notify();
+                    },
                 ))
             })
             .when(self.live.is_some(), |el| {
@@ -502,6 +550,10 @@ impl Workbench {
                 ))
             });
         body = body.child(actions);
+        if selecting && self.live.is_some() {
+            let visible_ids: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+            body = body.child(self.render_ssh_bulk_toolbar(t, snap, &visible_ids, window, cx));
+        }
         if open == Some("ssh-list-groups") {
             let options: Vec<_> = group_options
                 .iter()
@@ -586,7 +638,35 @@ impl Workbench {
             }
         }
         body = body.child(self.ssh_show_more(servers.len(), cx));
-        if let (Some(leases), Some(forwards)) = (snap.active_leases, snap.active_forwards)
+        let config_names: Vec<&str> = snap
+            .servers
+            .iter()
+            .filter(|s| s.source.as_deref() == Some("ssh_config"))
+            .map(|s| s.display_name())
+            .take(3)
+            .collect();
+        if !config_names.is_empty() {
+            let note = t
+                .setting("sshServers.list.configNote")
+                .replace("{{names}}", &config_names.join(", "))
+                .replace("<code>", "")
+                .replace("</code>", "");
+            body = body.child(
+                div()
+                    .text_size(px(t.ui - 1.5))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(note)),
+            );
+        }
+        if !snap.leases.is_empty() {
+            body = body.child(self.render_ssh_leases_section(t, &snap.leases, cx));
+        }
+        if !snap.forwards.is_empty() {
+            body = body.child(self.render_ssh_forwards_section(t, &snap.forwards, cx));
+        }
+        if snap.leases.is_empty()
+            && snap.forwards.is_empty()
+            && let (Some(leases), Some(forwards)) = (snap.active_leases, snap.active_forwards)
             && (leases > 0 || forwards > 0)
         {
             let counts = if t.zh {
@@ -608,6 +688,433 @@ impl Workbench {
             ));
         }
         body
+    }
+
+    fn render_ssh_bulk_toolbar(
+        &mut self,
+        t: Theme,
+        snap: &Snapshot,
+        visible_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = self.live_ssh.selected_ids.len();
+        let all_ids = visible_ids.to_vec();
+        let selected_vec: Vec<String> = self.live_ssh.selected_ids.iter().cloned().collect();
+        let confirming_del = self.live_ssh.confirm == Some(DeleteTarget::Selected);
+        let group_input = if let Some(ent) = &self.live_ssh.bulk_group_input {
+            ent.clone()
+        } else {
+            let ent = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(t.setting("sshServers.more.newGroupPlaceholder"))
+            });
+            self.live_ssh.bulk_group_input = Some(ent.clone());
+            ent
+        };
+        let open = self.settings.open_menu;
+        let cred_menu = "ssh-bulk-credential";
+
+        let count_label = if t.zh {
+            format!("已选 {count} 台服务器")
+        } else {
+            format!("{count} selected")
+        };
+
+        let mut bar = col()
+            .p(px(10.))
+            .gap(px(8.))
+            .rounded(px(8.))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("accent"))
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(t.ui - 0.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("shell-ink"))
+                                    .child(SharedString::from(count_label)),
+                            )
+                            .child(ghost_btn(
+                                t,
+                                "btn-ssh-bulk-select-all",
+                                t.setting("sshServers.importTab.selectAll"),
+                                cx,
+                                move |this, _, cx| {
+                                    for id in &all_ids {
+                                        this.live_ssh.selected_ids.insert(id.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .when(count > 0, |el| {
+                                el.child(ghost_btn(
+                                    t,
+                                    "btn-ssh-bulk-clear",
+                                    t.setting("sshServers.importTab.selectNone"),
+                                    cx,
+                                    |this, _, cx| {
+                                        this.live_ssh.selected_ids.clear();
+                                        if this.live_ssh.confirm == Some(DeleteTarget::Selected) {
+                                            this.live_ssh.confirm = None;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    )
+                    .when(count > 0, |el| {
+                        el.child(if confirming_del {
+                            row()
+                                .gap(px(6.))
+                                .child(ghost_btn(
+                                    t,
+                                    "btn-ssh-bulk-del-cancel",
+                                    t.setting("sshServers.actions.cancel"),
+                                    cx,
+                                    |this, _, cx| {
+                                        this.live_ssh.confirm = None;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(danger_btn(
+                                    t,
+                                    "btn-ssh-bulk-del-ok",
+                                    t.tr("Confirm delete", "确认删除"),
+                                    true,
+                                    cx,
+                                    |this, _, cx| this.confirm_delete_selected_ssh_servers(cx),
+                                ))
+                        } else {
+                            let probe_ids = selected_vec.clone();
+                            row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(secondary_btn(
+                                    t,
+                                    "btn-ssh-bulk-check",
+                                    t.setting("sshServers.actions.check"),
+                                    Some("RefreshIcon"),
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.probe_ssh_servers(probe_ids.clone(), false, cx)
+                                    },
+                                ))
+                                .child(ghost_btn(
+                                    t,
+                                    "btn-ssh-bulk-tier-std",
+                                    t.tr("Standard", "标准"),
+                                    cx,
+                                    |this, _, cx| {
+                                        this.bulk_update_ssh_servers(
+                                            serde_json::json!({ "tier": "standard" }),
+                                            cx,
+                                        )
+                                    },
+                                ))
+                                .child(ghost_btn(
+                                    t,
+                                    "btn-ssh-bulk-tier-prod",
+                                    t.setting("sshServers.badges.production"),
+                                    cx,
+                                    |this, _, cx| {
+                                        this.bulk_update_ssh_servers(
+                                            serde_json::json!({ "tier": "production" }),
+                                            cx,
+                                        )
+                                    },
+                                ))
+                                .child(select_trigger(
+                                    t,
+                                    cred_menu,
+                                    open,
+                                    None,
+                                    t.tr("Bind sign-in…", "绑定登录方式…"),
+                                    cx,
+                                ))
+                                .child(danger_btn(
+                                    t,
+                                    "btn-ssh-bulk-del",
+                                    t.tr("Delete selected", "删除所选"),
+                                    false,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.live_ssh.confirm = Some(DeleteTarget::Selected);
+                                        cx.notify();
+                                    },
+                                ))
+                        })
+                    }),
+            );
+
+        if count > 0 {
+            let group_ent = group_input.clone();
+            bar = bar.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(div().w(px(170.)).child(Input::new(&group_input).w_full()))
+                    .child(secondary_btn(
+                        t,
+                        "btn-ssh-bulk-set-group",
+                        t.tr("Set group", "设为分组"),
+                        None,
+                        cx,
+                        move |this, _, cx| {
+                            let val = group_ent.read(cx).value().trim().to_owned();
+                            let groups: Vec<String> =
+                                if val.is_empty() { vec![] } else { vec![val] };
+                            this.bulk_update_ssh_servers(
+                                serde_json::json!({ "replaceGroups": groups }),
+                                cx,
+                            );
+                        },
+                    )),
+            );
+            if open == Some(cred_menu) {
+                let mut options: Vec<(usize, &str, Option<&str>)> = vec![
+                    (0, t.setting("sshServers.login.methodConfig"), None),
+                    (1, t.setting("sshServers.fields.unboundCredential"), None),
+                ];
+                options.extend(
+                    snap.credentials
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (i + 2, c.name.as_str(), Some(super::auth_label(c, t)))),
+                );
+                let cred_ids: Vec<String> = snap.credentials.iter().map(|c| c.id.clone()).collect();
+                bar = bar.child(inline_select_menu(
+                    t,
+                    cred_menu,
+                    0,
+                    &options,
+                    cx,
+                    move |this, idx, _, cx| {
+                        let patch = match idx {
+                            0 => {
+                                serde_json::json!({ "signIn": "ssh_config", "credentialId": null })
+                            }
+                            1 => {
+                                serde_json::json!({ "signIn": "credential", "credentialId": null })
+                            }
+                            n => {
+                                let Some(cid) = cred_ids.get(n - 2) else {
+                                    return;
+                                };
+                                serde_json::json!({ "signIn": "credential", "credentialId": cid })
+                            }
+                        };
+                        this.bulk_update_ssh_servers(patch, cx);
+                    },
+                ));
+            }
+        }
+        bar
+    }
+
+    fn render_ssh_leases_section(
+        &self,
+        t: Theme,
+        leases: &[SshLease],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut section = col().mt(px(8.)).gap(px(6.)).child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-ink"))
+                        .child(t.setting("sshServers.leases.groupTitle")),
+                )
+                .when(leases.len() > 1, |el| {
+                    el.child(ghost_btn(
+                        t,
+                        "btn-ssh-revoke-all-leases",
+                        t.setting("sshServers.leases.revokeAll"),
+                        cx,
+                        |this, _, cx| this.revoke_ssh_lease(None, cx),
+                    ))
+                }),
+        );
+        for (idx, lease) in leases.iter().enumerate() {
+            let lease_id = lease.id.clone();
+            let servers_label = if lease.server_aliases.is_empty() {
+                lease.server_ids.join(", ")
+            } else {
+                lease.server_aliases.join(", ")
+            };
+            let level_label = if lease.level == "exec" {
+                t.setting("sshServers.leases.runCommands")
+            } else {
+                t.setting("sshServers.leases.readOnly")
+            };
+            let agent = if lease.agent_name.is_empty() {
+                t.tr("Agent", "智能体")
+            } else {
+                lease.agent_name.as_str()
+            };
+            section = section.child(
+                row()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.c("bg-surface"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .justify_between()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(t.ui - 1.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("shell-ink"))
+                                            .child(SharedString::from(agent.to_owned())),
+                                    )
+                                    .child(status_pill(t, PillTone::Neutral, level_label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(t.ui - 1.5))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(SharedString::from(format!(
+                                        "{servers_label} · {}",
+                                        format_lease_remaining(lease.expires_at, t)
+                                    ))),
+                            ),
+                    )
+                    .child(ghost_btn(
+                        t,
+                        ("btn-ssh-revoke-lease", idx),
+                        t.setting("sshServers.leases.revoke"),
+                        cx,
+                        move |this, _, cx| this.revoke_ssh_lease(Some(&lease_id), cx),
+                    )),
+            );
+        }
+        section
+    }
+
+    fn render_ssh_forwards_section(
+        &self,
+        t: Theme,
+        forwards: &[SshForward],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut section = col().mt(px(8.)).gap(px(6.)).child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-ink"))
+                        .child(t.setting("sshServers.forwards.title")),
+                )
+                .when(forwards.len() > 1, |el| {
+                    el.child(ghost_btn(
+                        t,
+                        "btn-ssh-stop-all-forwards",
+                        t.setting("sshServers.forwards.stopAll"),
+                        cx,
+                        |this, _, cx| this.stop_ssh_forward(None, cx),
+                    ))
+                }),
+        );
+        for (idx, fwd) in forwards.iter().enumerate() {
+            let fwd_id = fwd.id.clone();
+            let preview_url = fwd.preview_url.clone();
+            let server_label = if fwd.server_alias.is_empty() {
+                fwd.server_id.clone()
+            } else {
+                fwd.server_alias.clone()
+            };
+            let mapping = format!(
+                "{}:{} -> {}:{}",
+                fwd.remote_host, fwd.remote_port, fwd.local_host, fwd.local_port
+            );
+            section = section.child(
+                row()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.c("bg-surface"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .justify_between()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(t.ui - 1.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("shell-ink"))
+                                    .child(SharedString::from(server_label)),
+                            )
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(t.ui - 2.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(SharedString::from(mapping)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .when(!preview_url.is_empty(), |el| {
+                                let url = preview_url.clone();
+                                el.child(ghost_btn(
+                                    t,
+                                    ("btn-ssh-copy-fwd", idx),
+                                    t.setting("sshServers.forwards.copyUrl"),
+                                    cx,
+                                    move |this, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            url.clone(),
+                                        ));
+                                        let msg = this
+                                            .theme
+                                            .setting("sshServers.toast.forwardCopied")
+                                            .replace("{{url}}", &url);
+                                        this.notice(&msg, cx);
+                                    },
+                                ))
+                            })
+                            .child(ghost_btn(
+                                t,
+                                ("btn-ssh-stop-fwd", idx),
+                                t.setting("sshServers.forwards.stop"),
+                                cx,
+                                move |this, _, cx| this.stop_ssh_forward(Some(&fwd_id), cx),
+                            )),
+                    ),
+            );
+        }
+        section
     }
 
     fn ssh_credentials_page(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Div {

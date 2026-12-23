@@ -125,6 +125,9 @@ impl Workbench {
         if let Some(code) = &m.mutation_error {
             page = page.child(error_banner(t, error_label(code, t), None));
         }
+        if !m.forgotten.is_empty() {
+            page = page.child(self.render_forgotten_notices(&m.forgotten, cx));
+        }
         if ov.importable > 0 {
             page = page.child(self.memory_import_notice(ov, cx));
         }
@@ -341,13 +344,13 @@ impl Workbench {
                 let label = if loading {
                     t.setting("memory.loading").to_owned()
                 } else if short {
-                    t.setting("memory.showMore_other").replace(
-                        "{{count}}",
-                        &count
-                            .unwrap_or(c.projects.len())
-                            .saturating_sub(10)
-                            .to_string(),
-                    )
+                    let remaining = count.unwrap_or(c.projects.len()).saturating_sub(10);
+                    let key = if !t.zh && remaining == 1 {
+                        "memory.showMore_one"
+                    } else {
+                        "memory.showMore_other"
+                    };
+                    t.setting(key).replace("{{count}}", &remaining.to_string())
                 } else {
                     t.setting("memory.loadMore").to_owned()
                 };
@@ -644,6 +647,7 @@ impl Workbench {
                     .max_w(px(124.))
                     .bg(t.c("bg-subtle"))
                     .hover(|el| el.bg(t.c("shell-hover")))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.choose_memory_project(Some(path.clone()), cx);
@@ -704,5 +708,118 @@ impl Workbench {
                     }),
             )
             .child(trailing)
+    }
+
+    fn render_forgotten_notices(&self, notices: &[ForgottenNotice], cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let busy_any = self.live_memory.mutation_busy();
+        let mut stack = col().mt(px(12.)).gap(px(8.));
+        for (idx, notice) in notices.iter().enumerate() {
+            let count = notice.undos.len();
+            let key = if !t.zh && count == 1 {
+                "memory.forgotten_one"
+            } else {
+                "memory.forgotten_other"
+            };
+            let title = t
+                .setting(key)
+                .replace("{{plugin}}", &notice.plugin)
+                .replace("{{count}}", &count.to_string());
+            let plugin_undo = notice.plugin.clone();
+            let single_undo = (count == 1).then(|| notice.undos[0].clone());
+            let plugin_dismiss = notice.plugin.clone();
+            let undoing = self.live_memory.is_plugin_undo_busy(&notice.plugin);
+            let undo_label = if undoing {
+                t.tr("Undoing…", "撤销中…")
+            } else {
+                t.tr("Undo", "撤销")
+            };
+            let undo_btn = secondary_btn(
+                t,
+                SharedString::from(format!("memory-forgotten-undo-{idx}")),
+                undo_label,
+                Some("Undo02Icon"),
+                cx,
+                move |this, _, cx| {
+                    if !this.live_memory.mutation_busy() {
+                        if let Some(undo_id) = single_undo.as_ref() {
+                            this.undo_live_memory(undo_id.clone(), cx);
+                        } else {
+                            this.undo_forgotten_memory_plugin(plugin_undo.clone(), cx);
+                        }
+                    }
+                },
+            )
+            .when(busy_any, |el| el.opacity(0.5).cursor_default());
+            let dismiss_btn = row()
+                .id(SharedString::from(format!(
+                    "memory-forgotten-dismiss-{idx}"
+                )))
+                .role(Role::Button)
+                .aria_label(t.tr("Dismiss", "关闭"))
+                .focusable()
+                .tab_stop(true)
+                .size(px(28.))
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|el| el.bg(t.c("shell-hover")))
+                .child(icon("Cancel01Icon", 13., t.c("shell-muted")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss_forgotten_memory_plugin(&plugin_dismiss, cx);
+                }));
+            let container = if self.settings.narrow_page {
+                col()
+            } else {
+                row().justify_between()
+            };
+            stack = stack.child(
+                container
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(10.))
+                            .child(icon("PuzzleIcon", 15., t.c("shell-muted")))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(t.ui))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("shell-strong"))
+                                            .child(title),
+                                    )
+                                    .when(count == 1 && !notice.title.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(t.ui - 1.))
+                                                .text_color(t.c("shell-muted"))
+                                                .child(notice.title.clone()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .flex_shrink_0()
+                            .child(undo_btn)
+                            .child(dismiss_btn),
+                    ),
+            );
+        }
+        stack
     }
 }

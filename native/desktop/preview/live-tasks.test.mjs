@@ -399,9 +399,15 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
           }
           case 'tasks.update': {
             const task = store.get(params.taskId)
+            if (params.title !== undefined) task.title = params.title
             if (params.pinned !== undefined)
               task.pinnedAt = params.pinned ? 1_700_000_055_000 : null
+            if (params.archived !== undefined)
+              task.archivedAt = params.archived ? 1_700_000_056_000 : null
             if (params.unread !== undefined) task.unread = params.unread
+            if (params.permissionMode !== undefined) {
+              task.permission = { level: params.permissionMode, mode: params.permissionMode }
+            }
             task.updatedAt += 1000
             return task
           }
@@ -415,6 +421,79 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
             task.endedAt = 1_700_000_060_000
             task.updatedAt += 1000
             return task
+          }
+          case 'tasks.delete': {
+            store.delete(params.taskId)
+            return undefined
+          }
+          case 'tasks.runLocal': {
+            const task = store.get(params.taskId)
+            task.needs = []
+            task.needsYou = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.extendSendBackLimit': {
+            const task = store.get(params.taskId)
+            task.needs = []
+            task.error = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.extendCircuitBreaker': {
+            const task = store.get(params.taskId)
+            if (task.circuitBreaker) {
+              task.circuitBreaker.tripped = null
+              if (params.unlimited) {
+                task.circuitBreaker.maxRounds = null
+                task.circuitBreaker.maxDurationMinutes = null
+              } else if (params.addRounds) {
+                task.circuitBreaker.maxRounds =
+                  (task.circuitBreaker.maxRounds ?? 0) + params.addRounds
+              } else if (params.addDurationMinutes) {
+                task.circuitBreaker.maxDurationMinutes =
+                  (task.circuitBreaker.maxDurationMinutes ?? 0) + params.addDurationMinutes
+              }
+            }
+            task.needs = task.needs.filter((n) => n.kind !== 'circuit_breaker')
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.ignorePlanLimits': {
+            const task = store.get(params.taskId)
+            task.needs = []
+            task.needsYou = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.setAutoPool': {
+            const task = store.get(params.taskId)
+            task.autoPool = params.pool
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.allowSharedReview': {
+            const task = store.get(params.taskId)
+            task.needs = []
+            task.needsYou = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.publishWorkflow': {
+            return undefined
+          }
+          case 'tasks.checkRoles': {
+            return {
+              missing: [
+                {
+                  role: 'qa-reviewer',
+                  steps: [{ id: 'plan', hostId: null, host: null }],
+                  roles: [{ ref: 'reviewer', title: 'Reviewer' }],
+                  sameNameAgent: null,
+                },
+              ],
+              unchecked: [],
+            }
           }
           case 'tasks.completeStep': {
             const task = store.get(params.taskId)
@@ -485,6 +564,49 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
                 updatedAt: 1_700_000_016_000,
               },
             ]
+          }
+          case 'sessions.snapshot': {
+            const isArchived = params.sessionId === 'sess-archived-hist'
+            return {
+              session: {
+                id: params.sessionId,
+                title: isArchived ? '01 Plan · Archived history' : '02 Build · Embedded step chat',
+                status: isArchived ? 'ready' : 'working',
+                archivedAt: isArchived ? 1_700_000_050_000 : null,
+              },
+              entries: [
+                {
+                  kind: 'user',
+                  id: 'u-1',
+                  kettu: true,
+                  content: [{ type: 'text', text: 'Implement step feature.' }],
+                  at: 1_700_000_020_000,
+                },
+                {
+                  kind: 'agent',
+                  id: 'a-1',
+                  markdown: 'Working on implementation now.',
+                  attachments: [],
+                  streaming: false,
+                  at: 1_700_000_021_000,
+                },
+                {
+                  kind: 'tool',
+                  id: 't-1',
+                  title: 'edit_file',
+                  status: 'done',
+                },
+              ],
+              seq: 3,
+              older: null,
+              plan: null,
+            }
+          }
+          case 'sessions.prompt': {
+            return undefined
+          }
+          case 'sessions.cancel': {
+            return undefined
           }
           case 'workflows.list': {
             return [...workflowLibrary]
@@ -735,7 +857,7 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   assert.equal(retried.task.error, false)
   assert.equal(retried.task.needs.length, 0)
 
-  // Send-back limit stuck cannot be bypassed by retry.
+  // 5b. Send-back limit stuck supports extendSendBackLimit directly.
   const limitTask = makeTaskView({
     id: 'task-limit',
     rounds: [
@@ -758,18 +880,15 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   })
   store.set('task-limit', limitTask)
   await service.handle(0, 14, { action: 'get', taskId: 'task-limit' })
-  await assert.rejects(
-    () =>
-      service.handle(0, 15, {
-        action: 'retry',
-        taskId: 'task-limit',
-        stepId: 'plan',
-        roundId: 'round-lim-1',
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
+  const extendedLimit = await service.handle(0, 15, {
+    action: 'extendSendBackLimit',
+    taskId: 'task-limit',
+    stepId: 'plan',
+  })
+  assert.equal(extendedLimit.action, 'extendSendBackLimit')
+  assert.equal(extendedLimit.task.needs.length, 0)
 
-  // 6. Pin enforces agent step only, blocks permissionMode escalation, allows pin & clear.
+  // 6. Pin enforces agent step only, validates permissionMode values, allows pin & clear.
   await assert.rejects(
     () =>
       service.handle(0, 16, {
@@ -788,7 +907,7 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
         stepId: 'build',
         pick: { agentId: 'codex', permissionMode: 'full_access' },
       }),
-    { name: 'PreviewError', code: 'unexpected_field' },
+    { name: 'PreviewError', code: 'invalid_request' },
   )
   await assert.rejects(
     () =>
@@ -816,7 +935,7 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   })
   assert.equal(unpinned.task.pins.build, undefined)
 
-  // 7. Update & note enforce field allowlists (no permissionMode escalation).
+  // 7. Update validates upstream fields (title, pinned, archived, unread, permissionMode).
   await assert.rejects(
     () =>
       service.handle(0, 21, {
@@ -824,16 +943,20 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
         taskId: 'task-101',
         permissionMode: 'full_access',
       }),
-    { name: 'PreviewError', code: 'unexpected_field' },
+    { name: 'PreviewError', code: 'invalid_request' },
   )
   const updated = await service.handle(0, 22, {
     action: 'update',
     taskId: 'task-101',
+    title: 'Renamed task title',
     pinned: true,
     unread: false,
+    permissionMode: 'accept-edits',
   })
+  assert.equal(updated.task.title, 'Renamed task title')
   assert.equal(updated.task.pinned, true)
   assert.equal(updated.task.unread, false)
+  assert.equal(updated.task.permissionLevel, 'accept-edits')
 
   const noted = await service.handle(0, 23, {
     action: 'note',
@@ -857,6 +980,71 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
     () => service.handle(0, 26, { action: 'cancel', taskId: 'task-101', confirmed: true }),
     { name: 'PreviewError', code: 'conflict' },
   )
+
+  // 8a. Delete requires explicit confirmation (matches upstream DeleteTaskDialog) and ended status.
+  await assert.rejects(() => service.handle(0, 261, { action: 'delete', taskId: 'task-101' }), {
+    name: 'PreviewError',
+    code: 'invalid_request',
+  })
+  await assert.rejects(
+    () => service.handle(0, 262, { action: 'delete', taskId: 'task-breaker', confirmed: true }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const deletedTask = await service.handle(0, 263, {
+    action: 'delete',
+    taskId: 'task-101',
+    confirmed: true,
+  })
+  assert.equal(deletedTask.action, 'delete')
+  assert.equal(deletedTask.taskId, 'task-101')
+
+  // 8a2. Circuit breaker extension, runLocal, ignorePlanLimits, setAutoPool, allowSharedReview, checkRoles.
+  const extendedBreaker = await service.handle(0, 264, {
+    action: 'extendCircuitBreaker',
+    taskId: 'task-breaker',
+    addRounds: 5,
+    note: 'Allow five more rounds.',
+  })
+  assert.equal(extendedBreaker.action, 'extendCircuitBreaker')
+  assert.equal(extendedBreaker.task.circuitBreakerTripped, false)
+  assert.equal(extendedBreaker.task.circuitBreaker.maxRounds, 10)
+
+  const localRes = await service.handle(0, 265, {
+    action: 'runLocal',
+    taskId: 'task-breaker',
+    stepId: 'plan',
+  })
+  assert.equal(localRes.action, 'runLocal')
+
+  const ignoredLimits = await service.handle(0, 266, {
+    action: 'ignorePlanLimits',
+    taskId: 'task-breaker',
+    stepId: 'plan',
+    note: 'Proceed despite limit.',
+  })
+  assert.equal(ignoredLimits.action, 'ignorePlanLimits')
+
+  const poolRes = await service.handle(0, 267, {
+    action: 'setAutoPool',
+    taskId: 'task-breaker',
+    pool: [{ agentId: 'codex', model: 'gpt-5.4' }],
+  })
+  assert.equal(poolRes.action, 'setAutoPool')
+  assert.equal(poolRes.task.autoPool.length, 1)
+
+  const sharedReview = await service.handle(0, 268, {
+    action: 'allowSharedReview',
+    taskId: 'task-breaker',
+    stepId: 'plan',
+  })
+  assert.equal(sharedReview.action, 'allowSharedReview')
+
+  const roleCheckRes = await service.handle(0, 269, {
+    action: 'checkRoles',
+    workflowId: 'wf-delivery',
+  })
+  assert.equal(roleCheckRes.action, 'checkRoles')
+  assert.equal(roleCheckRes.missing[0].role, 'qa-reviewer')
 
   // 8b. Recovery, manual collab completion, retrigger, linked sessions, and blocked auto-approve.
   const collabWf = makeWorkflow()
@@ -888,6 +1076,112 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   store.set('task-recovery', recoveryTask)
   await service.handle(0, 201, { action: 'get', taskId: 'task-recovery' })
 
+  // Embedded step session read/prompt/cancel enforce task round ownership.
+  await assert.rejects(
+    () =>
+      service.handle(0, 2011, {
+        action: 'readStepSession',
+        taskId: 'task-recovery',
+        sessionId: 'sess-other-task',
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  const stepSnap = await service.handle(0, 2012, {
+    action: 'readStepSession',
+    taskId: 'task-recovery',
+    sessionId: 'sess-build-ask',
+  })
+  assert.equal(stepSnap.action, 'readStepSession')
+  assert.equal(stepSnap.sessionId, 'sess-build-ask')
+  assert.equal(stepSnap.status, 'working')
+  assert.equal(stepSnap.entries.length, 3)
+  assert.equal(stepSnap.entries[0].role, 'kettu')
+  assert.equal(stepSnap.entries[1].role, 'assistant')
+  assert.equal(stepSnap.entries[2].role, 'tool')
+
+  const promptedSnap = await service.handle(0, 2013, {
+    action: 'promptStepSession',
+    taskId: 'task-recovery',
+    sessionId: 'sess-build-ask',
+    text: 'Please also cover edge cases.',
+  })
+  assert.equal(promptedSnap.action, 'promptStepSession')
+  assert.ok(
+    calls.some(
+      ([m, p]) =>
+        m === 'sessions.prompt' &&
+        p?.sessionId === 'sess-build-ask' &&
+        p?.content?.[0]?.text === 'Please also cover edge cases.',
+    ),
+  )
+
+  const cancelledStepSess = await service.handle(0, 2014, {
+    action: 'cancelStepSession',
+    taskId: 'task-recovery',
+    sessionId: 'sess-build-ask',
+  })
+  assert.equal(cancelledStepSess.action, 'cancelStepSession')
+  assert.ok(calls.some(([m, p]) => m === 'sessions.cancel' && p?.sessionId === 'sess-build-ask'))
+
+  // Archived step session is browsable read-only without unarchiving, and rejects writes.
+  const archivedTask = makeTaskView({
+    id: 'task-archived-step',
+    rounds: [
+      {
+        ...makeTaskView().rounds[0],
+        id: 'round-arch-1',
+        stepId: 'plan',
+        n: 1,
+        state: 'done',
+        sessionId: 'sess-archived-hist',
+      },
+    ],
+  })
+  store.set('task-archived-step', archivedTask)
+  await service.handle(0, 2015, { action: 'get', taskId: 'task-archived-step' })
+  const archivedSnap = await service.handle(0, 2016, {
+    action: 'readStepSession',
+    taskId: 'task-archived-step',
+    sessionId: 'sess-archived-hist',
+  })
+  assert.equal(archivedSnap.archived, true)
+  assert.equal(archivedSnap.entries.length, 3)
+
+  // Archiving and restoring a task via tasks.update projects archived + archivedAt accurately.
+  const archUpdated = await service.handle(0, 20161, {
+    action: 'update',
+    taskId: 'task-archived-step',
+    archived: true,
+  })
+  assert.equal(archUpdated.task.archived, true)
+  assert.equal(typeof archUpdated.task.archivedAt, 'number')
+  const restoredUpdated = await service.handle(0, 20162, {
+    action: 'update',
+    taskId: 'task-archived-step',
+    archived: false,
+  })
+  assert.equal(restoredUpdated.task.archived, false)
+  assert.equal(restoredUpdated.task.archivedAt, undefined)
+  await assert.rejects(
+    () =>
+      service.handle(0, 2017, {
+        action: 'promptStepSession',
+        taskId: 'task-archived-step',
+        sessionId: 'sess-archived-hist',
+        text: 'Must not write to archived history',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 2018, {
+        action: 'cancelStepSession',
+        taskId: 'task-archived-step',
+        sessionId: 'sess-archived-hist',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
   // clearAsking requires confirmation and exact bound roundId.
   await assert.rejects(
     () =>
@@ -916,20 +1210,40 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
     taskId: 'task-recovery',
     stepId: 'build',
     roundId: 'round-ask-1',
-    confirmed: true,
   })
   assert.equal(cleared.action, 'clearAsking')
   assert.equal(cleared.task.needs.length, 0)
 
-  // reopenRound enforces confirmation, round binding, and send_back_limit restriction.
+  // reopenRound enforces round binding and send_back_limit restriction without extra confirm.
+  const limitReopenTask = makeTaskView({
+    id: 'task-limit-reopen',
+    rounds: [
+      {
+        ...makeTaskView().rounds[0],
+        id: 'round-lim-2',
+        state: 'stuck',
+        stuck: { reason: 'send_back_limit', detail: 'Limit reached' },
+      },
+    ],
+    needs: [
+      {
+        kind: 'stuck',
+        stepId: 'plan',
+        roundId: 'round-lim-2',
+        reason: 'send_back_limit',
+        detail: 'Limit reached',
+      },
+    ],
+  })
+  store.set('task-limit-reopen', limitReopenTask)
+  await service.handle(0, 2041, { action: 'get', taskId: 'task-limit-reopen' })
   await assert.rejects(
     () =>
       service.handle(0, 205, {
         action: 'reopenRound',
-        taskId: 'task-limit',
+        taskId: 'task-limit-reopen',
         stepId: 'plan',
-        roundId: 'round-lim-1',
-        confirmed: true,
+        roundId: 'round-lim-2',
       }),
     { name: 'PreviewError', code: 'operation_restricted' },
   )
@@ -939,11 +1253,10 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
     stepId: 'build',
     roundId: 'round-ask-1',
     note: 'Resume final verification.',
-    confirmed: true,
   })
   assert.equal(reopened.action, 'reopenRound')
 
-  // completeStep only runs on live collab steps with confirmation.
+  // completeStep only runs on live collab steps directly without extra confirmation.
   await assert.rejects(
     () =>
       service.handle(0, 207, {
@@ -951,7 +1264,6 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
         taskId: 'task-recovery',
         stepId: 'plan',
         roundId: 'round-ask-1',
-        confirmed: true,
       }),
     { name: 'PreviewError', code: 'conflict' },
   )
@@ -961,12 +1273,11 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
     stepId: 'build',
     roundId: 'round-ask-1',
     note: 'Collab finished.',
-    confirmed: true,
   })
   assert.equal(completed.action, 'completeStep')
   assert.equal(completed.task.status, 'done')
 
-  // retriggerStep requires confirmation, exact expectedRoundId, non-empty instructions on agent steps.
+  // retriggerStep runs directly without extra confirmation; still validates expectedRoundId & non-empty text.
   await assert.rejects(
     () =>
       service.handle(0, 209, {
@@ -975,7 +1286,6 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
         stepId: 'build',
         expectedRoundId: 'round-wrong',
         text: 'Try again with new spec.',
-        confirmed: true,
       }),
     { name: 'PreviewError', code: 'conflict' },
   )
@@ -987,7 +1297,6 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
         stepId: 'build',
         expectedRoundId: 'round-ask-1',
         text: '   ',
-        confirmed: true,
       }),
     { name: 'PreviewError', code: 'empty_text' },
   )
@@ -997,7 +1306,6 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
     stepId: 'build',
     expectedRoundId: 'round-ask-1',
     text: 'Re-run build with stricter check.',
-    confirmed: true,
   })
   assert.equal(retriggered.action, 'retriggerStep')
   assert.equal(retriggered.task.status, 'running')
@@ -1077,14 +1385,13 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   )
   assert.equal(calls.filter(([m]) => m === 'tasks.saveWorkflow').length, callsBeforeDrift)
 
-  // Refresh with real hash, save succeeds, passes workflows.list read-back, strips secrets, never runs/publishes.
+  // Refresh with real hash, save succeeds directly without extra confirmed requirement, passes workflows.list read-back.
   draftTask.workflowHash = DRAFT_HASH
   await service.handle(0, 218, { action: 'get', taskId: 'task-draft-done' })
   const savedWf = await service.handle(0, 219, {
     action: 'saveWorkflow',
     taskId: 'task-draft-done',
     expectedWorkflowHash: DRAFT_HASH,
-    confirmed: true,
   })
   assert.equal(savedWf.action, 'saveWorkflow')
   assert.equal(savedWf.workflow.id, 'wf-saved-task-draft-done')
@@ -1097,6 +1404,14 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
     calls.some(([m]) => m === 'tasks.start' || m === 'tasks.publishWorkflow'),
     false,
   )
+
+  // publishWorkflow invokes tasks.publishWorkflow on eligible completed task.
+  const publishedWf = await service.handle(0, 2191, {
+    action: 'publishWorkflow',
+    taskId: 'task-draft-done',
+  })
+  assert.equal(publishedWf.action, 'publishWorkflow')
+  assert.equal(publishedWf.taskId, 'task-draft-done')
 
   // Duplicate save rejected via local cache AND after workflows.changed cache clear via host library check.
   await assert.rejects(
@@ -1254,8 +1569,18 @@ async function verifyAuthorizedProjectProjection(TasksService, ProjectDirectory)
 
   const emitted = []
   const rawTasks = [
-    makeTaskView({ id: 'task-a', projectPath: repoA, title: 'Task in repo A' }),
-    makeTaskView({ id: 'task-b', projectPath: repoB, title: 'Task in repo B' }),
+    makeTaskView({
+      id: 'task-a',
+      projectPath: repoA,
+      title: 'Task in repo A',
+      from: { sessionId: 'sess-bot-main' },
+    }),
+    makeTaskView({
+      id: 'task-b',
+      projectPath: repoB,
+      title: 'Task in repo B',
+      from: { sessionId: '   ' },
+    }),
     makeTaskView({ id: 'task-archived', projectPath: archivedRepo, title: 'Task in archived' }),
     makeTaskView({ id: 'task-unauth', projectPath: unauthorizedRepo, title: 'Task unauthorized' }),
     makeTaskView({
@@ -1281,7 +1606,10 @@ async function verifyAuthorizedProjectProjection(TasksService, ProjectDirectory)
   const listed = await service.handle(0, 1, { action: 'list' })
   const byId = new Map(listed.tasks.map((task) => [task.id, task]))
   assert.equal(byId.get('task-a')?.projectPath, repoA)
+  assert.equal(byId.get('task-a')?.fromSessionId, 'sess-bot-main')
   assert.equal(byId.get('task-b')?.projectPath, repoB)
+  assert.equal('fromSessionId' in byId.get('task-b'), false)
+  assert.equal('fromSessionId' in byId.get('task-archived'), false)
   assert.notEqual(byId.get('task-a')?.projectPath, byId.get('task-b')?.projectPath)
   assert.equal('projectPath' in byId.get('task-archived'), false)
   assert.equal('projectPath' in byId.get('task-unauth'), false)

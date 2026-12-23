@@ -172,13 +172,14 @@ function sameLiveAgents(a: readonly LiveAgent[] | undefined, b: readonly LiveAge
 function projectStatuses(
   statuses: readonly AgentStatus[],
   onStatus?: (status: AgentStatus) => void,
+  agentOrder?: readonly AgentId[],
 ): LiveAgent[] {
   const byId = new Map<AgentId, AgentStatus>()
   for (const status of statuses) {
     if (visible(status)) byId.set(status.id, status)
   }
   const agents: LiveAgent[] = []
-  for (const id of sortAgentIds(byId.keys())) {
+  for (const id of sortAgentIds(byId.keys(), agentOrder)) {
     const status = byId.get(id)!
     onStatus?.(status)
     agents.push(toLiveAgent(status))
@@ -212,8 +213,13 @@ export class LiveAgentCatalog {
   private calibrated = false
   private loadSeq = 0
   private lastEmitted?: LiveAgent[]
+  private order?: readonly AgentId[]
 
   constructor(private readonly onCheckUpdate?: () => void) {}
+
+  setOrder(order: readonly AgentId[] | undefined): void {
+    this.order = order ? [...order] : undefined
+  }
 
   get isCalibrated(): boolean {
     return this.calibrated
@@ -289,13 +295,13 @@ export class LiveAgentCatalog {
       if (isTrackable(status)) this.statuses.set(status.id, status)
     }
     this.calibrated = true
-    const agents = projectStatuses([...this.statuses.values()], onStatus)
+    const agents = projectStatuses([...this.statuses.values()], onStatus, this.order)
     this.lastEmitted = agents
     return agents
   }
 
   nextFrame(): LiveAgentsFrame | undefined {
-    const agents = projectStatuses([...this.statuses.values()])
+    const agents = projectStatuses([...this.statuses.values()], undefined, this.order)
     if (sameLiveAgents(this.lastEmitted, agents)) return
     if (!this.calibrated && !this.lastEmitted && !agents.some((a) => isUsableState(a.state))) return
     this.lastEmitted = agents

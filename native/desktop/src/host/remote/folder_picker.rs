@@ -2,7 +2,11 @@
 //! Uses only server-issued opaque handles from `projects` (`browseRoots`,
 //! `browseDir`, `chooseFolder`); never touches local disk, `realpath`, or
 //! the native OS file dialog.
-use gpui::{AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, Role, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, Subscription, Window,
+    div, prelude::*, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,6 +20,7 @@ use crate::{
 enum PickerOp {
     Roots,
     Dir,
+    Path,
     Choose,
 }
 
@@ -77,6 +82,10 @@ pub(super) struct FolderPickerState {
     parent: Option<RemoteDirHandle>,
     entries: Vec<RemoteDirEntry>,
     truncated: bool,
+    editing_path: bool,
+    path_input: Option<Entity<InputState>>,
+    path_input_sub: Option<Subscription>,
+    path_error: Option<&'static str>,
 }
 
 pub(super) enum PickerTransition {
@@ -87,6 +96,7 @@ pub(super) enum PickerTransition {
 
 fn picker_error_code(code: &str) -> &'static str {
     match code {
+        "invalid_request" => "invalid_request",
         "operation_restricted" => "operation_restricted",
         "project_unavailable" | "not_found" => "project_unavailable",
         "session_closed" => "session_closed",
@@ -96,6 +106,8 @@ fn picker_error_code(code: &str) -> &'static str {
 
 fn picker_error_label(code: &str, zh: bool) -> &'static str {
     match (code, zh) {
+        ("invalid_request", true) => "请输入有效的远端绝对路径。",
+        ("invalid_request", false) => "Enter a valid absolute path on this remote host.",
         ("operation_restricted", true) => "远端主机未开放目录浏览。",
         ("operation_restricted", false) => "Folder browsing is restricted on this remote host.",
         ("project_unavailable", true) => "所选远端目录已不可用，请刷新重试。",
@@ -122,6 +134,8 @@ impl FolderPickerState {
         self.parent = None;
         self.entries.clear();
         self.truncated = false;
+        self.editing_path = false;
+        self.path_error = None;
     }
 
     fn begin_dir(&mut self, token: Option<u32>) {
@@ -130,6 +144,16 @@ impl FolderPickerState {
         self.pending_token = token;
         self.pending_op = token.map(|_| PickerOp::Dir);
         self.error = token.is_none().then_some("session_closed");
+        self.editing_path = false;
+        self.path_error = None;
+    }
+
+    fn begin_path(&mut self, token: Option<u32>) {
+        self.loading = token.is_some();
+        self.submitting = false;
+        self.pending_token = token;
+        self.pending_op = token.map(|_| PickerOp::Path);
+        self.path_error = token.is_none().then_some("session_closed");
     }
 
     fn begin_choose(&mut self, token: Option<u32>) {
@@ -150,6 +174,8 @@ impl FolderPickerState {
         self.pending_token = None;
         self.pending_op = None;
         self.error = None;
+        self.editing_path = false;
+        self.path_error = None;
     }
 
     pub(super) fn disconnect(&mut self) {
@@ -172,7 +198,11 @@ impl FolderPickerState {
         let value = match result {
             Ok(value) => value,
             Err(code) => {
-                self.error = Some(picker_error_code(&code));
+                if op == Some(PickerOp::Path) {
+                    self.path_error = Some(picker_error_code(&code));
+                } else {
+                    self.error = Some(picker_error_code(&code));
+                }
                 return PickerTransition::None;
             }
         };
@@ -198,16 +228,26 @@ impl FolderPickerState {
                     None => PickerTransition::None,
                 }
             }
-            Some(PickerOp::Dir) => {
+            Some(PickerOp::Dir | PickerOp::Path) => {
                 let Ok(reply) = serde_json::from_value::<BrowseDirReply>(value) else {
-                    self.error = Some("request_failed");
+                    if op == Some(PickerOp::Path) {
+                        self.path_error = Some("request_failed");
+                    } else {
+                        self.error = Some("request_failed");
+                    }
                     return PickerTransition::None;
                 };
                 if reply.action != "browseDir" || reply.current.handle.is_empty() {
-                    self.error = Some("request_failed");
+                    if op == Some(PickerOp::Path) {
+                        self.path_error = Some("request_failed");
+                    } else {
+                        self.error = Some("request_failed");
+                    }
                     return PickerTransition::None;
                 }
                 self.error = None;
+                self.path_error = None;
+                self.editing_path = false;
                 self.current = Some(reply.current);
                 self.parent = reply.parent;
                 self.entries = reply.entries;
@@ -253,9 +293,148 @@ impl Workbench {
         cx.notify();
     }
 
-    fn close_remote_folder_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn remote_folder_picker_open(&self) -> bool {
+        self.overlay.is_none()
+            && self
+                .live_remote
+                .folder_picker()
+                .is_some_and(|picker| picker.open)
+    }
+
+    pub(crate) fn close_remote_folder_picker(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = self.live_remote.folder_picker_mut() {
             picker.close();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remote_folder_picker_editing_path(&self) -> bool {
+        self.remote_folder_picker_open()
+            && self
+                .live_remote
+                .folder_picker()
+                .is_some_and(|picker| picker.editing_path)
+    }
+
+    pub(crate) fn remote_folder_picker_is_composing(&self, cx: &Context<Self>) -> bool {
+        self.live_remote
+            .folder_picker()
+            .and_then(|picker| picker.path_input.as_ref())
+            .is_some_and(|input| input.read(cx).is_composing())
+    }
+
+    pub(crate) fn focus_remote_folder_path_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.remote_folder_picker_open() {
+            return;
+        }
+        let placeholder = self
+            .theme
+            .tr("Enter remote folder path…", "输入远端目录路径…")
+            .to_owned();
+        let current_path = self
+            .live_remote
+            .folder_picker()
+            .and_then(|picker| picker.current.as_ref().map(|c| c.path.clone()))
+            .unwrap_or_default();
+        let existing = self
+            .live_remote
+            .folder_picker()
+            .and_then(|picker| picker.path_input.clone());
+        let input = if let Some(existing) = existing {
+            existing
+        } else {
+            let created = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .validate(|value, _| {
+                        !value.contains('\0') && value.encode_utf16().count() <= 4096
+                    })
+            });
+            let sub = cx.subscribe_in(
+                &created,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(picker) = this.live_remote.folder_picker_mut()
+                            && picker.path_error.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.submit_remote_folder_path(window, cx);
+                    }
+                    _ => {}
+                },
+            );
+            if let Some(picker) = self.live_remote.folder_picker_mut() {
+                picker.path_input = Some(created.clone());
+                picker.path_input_sub = Some(sub);
+            }
+            created
+        };
+        if let Some(picker) = self.live_remote.folder_picker_mut() {
+            let was_editing = picker.editing_path;
+            picker.editing_path = true;
+            picker.path_error = None;
+            if !was_editing {
+                input.update(cx, |state, cx| {
+                    state.set_value(current_path, window, cx);
+                    state.focus(window, cx);
+                    state.select_all(window, cx);
+                });
+            } else {
+                input.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                    state.select_all(window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_remote_folder_path_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(picker) = self.live_remote.folder_picker_mut() else {
+            return false;
+        };
+        if !picker.editing_path {
+            return false;
+        }
+        picker.editing_path = false;
+        picker.path_error = None;
+        cx.notify();
+        true
+    }
+
+    fn submit_remote_folder_path(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_remote_workspace() || !self.remote_folder_picker_open() {
+            return;
+        }
+        let raw = self
+            .live_remote
+            .folder_picker()
+            .and_then(|picker| picker.path_input.as_ref())
+            .map(|input| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            if let Some(picker) = self.live_remote.folder_picker_mut() {
+                picker.path_error = Some("invalid_request");
+            }
+            cx.notify();
+            return;
+        }
+        let token = self.send_service(
+            "projects",
+            0,
+            json!({"action": "browsePath", "path": raw}),
+            cx,
+        );
+        if let Some(picker) = self.live_remote.folder_picker_mut() {
+            picker.begin_path(token);
         }
         cx.notify();
     }
@@ -454,6 +633,107 @@ impl Workbench {
             .as_ref()
             .map(|c| c.path.clone())
             .unwrap_or_else(|| t.tr("Select a root folder…", "请选择根目录…").to_owned());
+        let path_slot: AnyElement = if picker.editing_path
+            && let Some(input) = picker.path_input.as_ref()
+        {
+            row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if picker.path_error.is_some() {
+                            t.c("danger")
+                        } else {
+                            t.c("focus")
+                        })
+                        .bg(t.c("bg-app"))
+                        .child(
+                            Input::new(input)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .disabled(busy)
+                                .px_0()
+                                .py_0()
+                                .w_full(),
+                        ),
+                )
+                .child(
+                    row()
+                        .id("remote-picker-path-go")
+                        .role(Role::Button)
+                        .aria_label(t.tr("Open path", "前往路径"))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .bg(t.c("bg-app"))
+                        .text_size(px(12.))
+                        .text_color(t.c("text-primary"))
+                        .when(!busy, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_remote_folder_path(window, cx);
+                                }))
+                        })
+                        .when(busy, |el| el.opacity(0.5))
+                        .child(t.tr("Go", "前往")),
+                )
+                .into_any_element()
+        } else {
+            row()
+                .id("remote-picker-path-bar")
+                .role(Role::Button)
+                .aria_label(t.tr("Edit remote folder path", "编辑远端目录路径"))
+                .flex_1()
+                .min_w_0()
+                .h(px(26.))
+                .px(px(8.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-app"))
+                .items_center()
+                .when(!busy, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus_remote_folder_path_input(window, cx);
+                        }))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(current_path_text),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(if cfg!(target_os = "macos") {
+                            "⌘L"
+                        } else {
+                            "Ctrl+L"
+                        }),
+                )
+                .into_any_element()
+        };
         toolbar = toolbar.child(
             row()
                 .w_full()
@@ -486,16 +766,16 @@ impl Workbench {
                         .child(icon("ArrowUp01Icon", 13., t.c("text-secondary")))
                         .child(t.tr("Up", "上级")),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(t.c("text-secondary"))
-                        .child(current_path_text),
-                ),
+                .child(path_slot),
         );
+        if let Some(err) = picker.path_error {
+            toolbar = toolbar.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("danger"))
+                    .child(picker_error_label(err, t.zh)),
+            );
+        }
 
         let body: AnyElement = if let Some(err) = picker.error {
             let msg = picker_error_label(err, t.zh);
@@ -716,9 +996,13 @@ impl Workbench {
                     }),
                 )
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
+                    if event.keystroke.key == "escape"
+                        && !this.remote_folder_picker_is_composing(cx)
+                    {
                         cx.stop_propagation();
-                        this.close_remote_folder_picker(cx);
+                        if !this.cancel_remote_folder_path_edit(cx) {
+                            this.close_remote_folder_picker(cx);
+                        }
                     }
                 }))
                 .child(card)
@@ -802,5 +1086,45 @@ mod tests {
         picker.close();
         assert!(!picker.open);
         assert!(!picker.owns_token(6));
+    }
+
+    #[test]
+    fn picker_browse_path_updates_directory_and_surfaces_inline_path_errors() {
+        let mut picker = FolderPickerState::default();
+        picker.begin_open(Some(20));
+        picker.editing_path = true;
+
+        // Invalid path keeps path editor open and sets inline path_error without wiping main state.
+        picker.begin_path(Some(21));
+        assert!(matches!(
+            picker.receive(21, Err("invalid_request".to_owned())),
+            PickerTransition::None
+        ));
+        assert!(picker.editing_path);
+        assert_eq!(picker.path_error, Some("invalid_request"));
+        assert!(picker.error.is_none());
+
+        // Valid browsePath reply updates current dir and closes path editor.
+        picker.begin_path(Some(22));
+        assert!(matches!(
+            picker.receive(
+                22,
+                Ok(json!({
+                    "action": "browseDir",
+                    "current": {"handle": "h-sub", "path": "/home/alice/projects"},
+                    "parent": {"handle": "h-home", "path": "/home/alice"},
+                    "entries": [{"handle": "h-kettu", "name": "kettu"}],
+                    "truncated": false
+                }))
+            ),
+            PickerTransition::None
+        ));
+        assert!(!picker.editing_path);
+        assert!(picker.path_error.is_none());
+        assert_eq!(
+            picker.current.as_ref().unwrap().path,
+            "/home/alice/projects"
+        );
+        assert_eq!(picker.entries.len(), 1);
     }
 }

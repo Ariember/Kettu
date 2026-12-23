@@ -230,32 +230,29 @@ export async function verifyLiveAccess(AccessService) {
   const send = async (data, rowId = 0) =>
     assertNoSecrets(await service.handle(rowId, ++token, data))
 
-  // 1. Strict request validation: reject unknown actions, extra fields, unconfirmed mutations, wildcards, and bulk flags.
+  // 1. Strict request validation: reject unknown actions, extra fields, wildcards, and bulk flags.
   for (const [bad, code] of [
     [null, 'invalid_request'],
     [[], 'invalid_request'],
     [{}, 'invalid_request'],
     [{ action: 'enableRemote' }, 'invalid_request'],
     [{ action: 'pairDevice' }, 'invalid_request'],
-    [{ action: 'revokeAll', confirmed: true }, 'invalid_request'],
-    [{ action: 'stopAll', confirmed: true }, 'invalid_request'],
+    [{ action: 'revokeAll' }, 'invalid_request'],
+    [{ action: 'stopAll' }, 'invalid_request'],
     [{ action: 'list', sessionId: SESSION_ACTIVE }, 'unexpected_field'],
     [{ action: 'refresh', all: true }, 'unexpected_field'],
-    [{ action: 'revokeDevice', deviceId: 'ios-sim:00008110-AAA1' }, 'invalid_request'],
     [
-      { action: 'revokeDevice', deviceId: 'ios-sim:00008110-AAA1', confirmed: false },
-      'invalid_request',
+      { action: 'revokeDevice', deviceId: 'ios-sim:00008110-AAA1', confirmed: true },
+      'unexpected_field',
     ],
-    [{ action: 'forgetDevice', deviceId: 'ios-sim:00008110-AAA1' }, 'invalid_request'],
     [
-      { action: 'forgetDevice', deviceId: 'ios-sim:00008110-AAA1', confirmed: false },
-      'invalid_request',
+      { action: 'forgetDevice', deviceId: 'ios-sim:00008110-AAA1', confirmed: true },
+      'unexpected_field',
     ],
     [
       {
         action: 'forgetDevice',
         deviceId: 'ios-sim:00008110-AAA1',
-        confirmed: true,
         sessionId: SESSION_ACTIVE,
       },
       'unexpected_field',
@@ -264,18 +261,16 @@ export async function verifyLiveAccess(AccessService) {
       {
         action: 'forgetDevice',
         deviceId: 'ios-sim:00008110-AAA1',
-        confirmed: true,
         all: true,
       },
       'unexpected_field',
     ],
-    [{ action: 'forgetDevice', deviceId: '*', confirmed: true }, 'invalid_request'],
-    [{ action: 'forgetDevice', deviceId: 'unknown:abc', confirmed: true }, 'invalid_request'],
+    [{ action: 'forgetDevice', deviceId: '*' }, 'invalid_request'],
+    [{ action: 'forgetDevice', deviceId: 'unknown:abc' }, 'invalid_request'],
     [
       {
         action: 'forgetDevice',
         deviceId: 'ios-sim:00008110-AAA1',
-        confirmed: true,
         expectedRevision: 0,
       },
       'invalid_request',
@@ -284,41 +279,30 @@ export async function verifyLiveAccess(AccessService) {
       {
         action: 'revokeDevice',
         deviceId: 'ios-sim:00008110-AAA1',
-        confirmed: true,
         sessionId: SESSION_ACTIVE,
       },
       'unexpected_field',
     ],
-    [{ action: 'revokeDevice', deviceId: '*', confirmed: true }, 'invalid_request'],
-    [{ action: 'revokeDevice', deviceId: 'unknown:abc', confirmed: true }, 'invalid_request'],
-    [{ action: 'revokeLease', leaseId: 'lease-visible-1' }, 'invalid_request'],
-    [
-      { action: 'revokeLease', leaseId: 'lease-visible-1', confirmed: true, all: true },
-      'unexpected_field',
-    ],
-    [{ action: 'revokeLease', leaseId: '*', confirmed: true }, 'invalid_request'],
-    [{ action: 'revokeLease', leaseId: 'all', confirmed: true }, 'invalid_request'],
-    [{ action: 'revokeLease', leaseId: '', confirmed: true }, 'invalid_request'],
-    [{ action: 'stopForward', forwardId: 'fwd-visible-1' }, 'invalid_request'],
-    [
-      { action: 'stopForward', forwardId: 'fwd-visible-1', confirmed: true, all: true },
-      'unexpected_field',
-    ],
+    [{ action: 'revokeDevice', deviceId: '*' }, 'invalid_request'],
+    [{ action: 'revokeDevice', deviceId: 'unknown:abc' }, 'invalid_request'],
+    [{ action: 'revokeLease', leaseId: 'lease-visible-1', confirmed: true }, 'unexpected_field'],
+    [{ action: 'revokeLease', leaseId: 'lease-visible-1', all: true }, 'unexpected_field'],
+    [{ action: 'revokeLease', leaseId: '*' }, 'invalid_request'],
+    [{ action: 'revokeLease', leaseId: 'all' }, 'invalid_request'],
+    [{ action: 'revokeLease', leaseId: '' }, 'invalid_request'],
+    [{ action: 'stopForward', forwardId: 'fwd-visible-1', confirmed: true }, 'unexpected_field'],
+    [{ action: 'stopForward', forwardId: 'fwd-visible-1', all: true }, 'unexpected_field'],
     [
       {
         action: 'stopForward',
         forwardId: 'fwd-visible-1',
-        confirmed: true,
         sessionId: SESSION_ACTIVE,
       },
       'unexpected_field',
     ],
-    [{ action: 'stopForward', forwardId: '*', confirmed: true }, 'invalid_request'],
-    [{ action: 'stopForward', forwardId: 'ALL', confirmed: true }, 'invalid_request'],
-    [
-      { action: 'stopForward', forwardId: 'fwd-visible-1', confirmed: true, expectedRevision: 0 },
-      'invalid_request',
-    ],
+    [{ action: 'stopForward', forwardId: '*' }, 'invalid_request'],
+    [{ action: 'stopForward', forwardId: 'ALL' }, 'invalid_request'],
+    [{ action: 'stopForward', forwardId: 'fwd-visible-1', expectedRevision: 0 }, 'invalid_request'],
   ]) {
     await assert.rejects(() => service.handle(0, ++token, bad), {
       name: 'PreviewError',
@@ -357,7 +341,6 @@ export async function verifyLiveAccess(AccessService) {
       send({
         action: 'revokeLease',
         leaseId: 'lease-hidden-bot',
-        confirmed: true,
         expectedRevision: first.revision,
       }),
     { name: 'PreviewError', code: 'operation_restricted' },
@@ -367,7 +350,6 @@ export async function verifyLiveAccess(AccessService) {
       send({
         action: 'stopForward',
         forwardId: 'fwd-hidden-bot',
-        confirmed: true,
         expectedRevision: first.revision,
       }),
     { name: 'PreviewError', code: 'operation_restricted' },
@@ -387,7 +369,6 @@ export async function verifyLiveAccess(AccessService) {
       service.handle(5, ++token, {
         action: 'revokeDevice',
         deviceId: 'ios-sim:00008110-AAA1',
-        confirmed: true,
         expectedRevision: draftSnap.revision,
       }),
     { name: 'PreviewError', code: 'session_not_started' },
@@ -399,19 +380,17 @@ export async function verifyLiveAccess(AccessService) {
       send({
         action: 'revokeLease',
         leaseId: 'lease-visible-1',
-        confirmed: true,
         expectedRevision: first.revision,
       }),
     { name: 'PreviewError', code: 'conflict' },
   )
 
-  // 6. Exact confirmed single-target mutations work and re-read fresh host state.
+  // 6. Direct single-target mutations work without extra confirmation and re-read fresh host state.
   calls.length = 0
   const afterDevice = await send(
     {
       action: 'revokeDevice',
       deviceId: 'ios-sim:00008110-AAA1',
-      confirmed: true,
       expectedRevision: draftSnap.revision,
     },
     0,
@@ -427,7 +406,6 @@ export async function verifyLiveAccess(AccessService) {
     {
       action: 'revokeLease',
       leaseId: 'lease-visible-1',
-      confirmed: true,
       expectedRevision: afterDevice.revision,
     },
     0,
@@ -446,7 +424,6 @@ export async function verifyLiveAccess(AccessService) {
     {
       action: 'stopForward',
       forwardId: 'fwd-visible-1',
-      confirmed: true,
       expectedRevision: afterLease.revision,
     },
     0,
@@ -463,7 +440,6 @@ export async function verifyLiveAccess(AccessService) {
       send({
         action: 'revokeLease',
         leaseId: 'lease-never-existed',
-        confirmed: true,
         expectedRevision: afterForward.revision,
       }),
     { name: 'PreviewError', code: 'not_found' },
@@ -475,7 +451,6 @@ export async function verifyLiveAccess(AccessService) {
       send({
         action: 'revokeLease',
         leaseId: 'lease-visible-2',
-        confirmed: true,
         expectedRevision: afterForward.revision,
       }),
     { name: 'PreviewError', code: 'conflict' },
@@ -490,7 +465,6 @@ export async function verifyLiveAccess(AccessService) {
       send({
         action: 'revokeLease',
         leaseId: 'lease-visible-2',
-        confirmed: true,
         expectedRevision: beforeDisappear.revision,
       }),
     { name: 'PreviewError', code: 'conflict' },
@@ -518,7 +492,6 @@ export async function verifyLiveAccess(AccessService) {
       send({
         action: 'stopForward',
         forwardId: 'fwd-race-1',
-        confirmed: true,
         expectedRevision: withRaceFwd.revision,
       }),
     { name: 'PreviewError', code: 'conflict' },
@@ -532,7 +505,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'revokeDevice',
           deviceId: 'ios:unknown-device-999',
-          confirmed: true,
           expectedRevision: withRaceFwd.revision,
         },
         0,
@@ -545,7 +517,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'forgetDevice',
           deviceId: 'ios:unknown-device-999',
-          confirmed: true,
           expectedRevision: withRaceFwd.revision,
         },
         5,
@@ -559,7 +530,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'revokeDevice',
           deviceId: 'ios-sim:00008110-AAA1',
-          confirmed: true,
           expectedRevision: withRaceFwd.revision,
         },
         0,
@@ -572,7 +542,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'forgetDevice',
           deviceId: 'ios-sim:00008110-AAA1',
-          confirmed: true,
           expectedRevision: withRaceFwd.revision,
         },
         5,
@@ -596,7 +565,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'forgetDevice',
           deviceId: 'ios-sim:00008110-AAA1',
-          confirmed: true,
           expectedRevision: withRaceFwd.revision,
         },
         5,
@@ -613,7 +581,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'forgetDevice',
           deviceId: 'ios-sim:00008110-AAA1',
-          confirmed: true,
           expectedRevision: draftBeforeForget.revision,
         },
         5,
@@ -631,7 +598,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'forgetDevice',
           deviceId: 'ios-sim:00008110-AAA1',
-          confirmed: true,
           expectedRevision: draftBeforeForget.revision,
         },
         5,
@@ -647,7 +613,6 @@ export async function verifyLiveAccess(AccessService) {
     {
       action: 'forgetDevice',
       deviceId: 'ios-sim:00008110-AAA1',
-      confirmed: true,
       expectedRevision: readyForForget.revision,
     },
     5,
@@ -672,7 +637,6 @@ export async function verifyLiveAccess(AccessService) {
         {
           action: 'forgetDevice',
           deviceId: 'android:emulator-5554',
-          confirmed: true,
           expectedRevision: afterForget.revision,
         },
         5,

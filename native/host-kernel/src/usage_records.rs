@@ -20,7 +20,10 @@ pub use antigravity::{
     NativeAntigravityTranscriptRequest, NativeAntigravityTranscriptResult,
     NativeAntigravityTranscriptStep,
 };
-pub use claude::{NativeClaudeScanRequest, NativeClaudeScanResult};
+pub use claude::{
+    NativeClaudeScanRequest, NativeClaudeScanResult, NativeModelTotal, NativeRunningTotal,
+    NativeSessionTotals,
+};
 pub use codex::{
     NativeCodexRolloutRequest, NativeCodexRolloutResult, NativeCodexTimelineEvent,
     NativeCodexTimelineRequest, NativeCodexTimelineResult, NativeCodexTokens,

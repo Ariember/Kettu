@@ -16,6 +16,7 @@ import {
   scanCodexTimelineNative,
 } from '../native-records'
 import { discoverCodexRolloutsNative } from '../native-stats'
+import { discoverExtraCodexHomes } from './discovery'
 
 type Json = Record<string, unknown>
 
@@ -99,28 +100,48 @@ function resolveExtraCodexRoots(
 export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
   // A deferred rollout is read again only once it or the files it waits on change.
   const deferred = new Map<string, Deferred>()
+  const resolveHomes = (
+    env: ScanContext['env'],
+    home: string,
+    platform: Platform,
+    extraPaths?: readonly string[],
+    excludePaths?: readonly string[],
+  ): { homes: string[]; directDirs: string[] } => {
+    const primary = codexHome(env, home, platform)
+    const homes = [primary]
+    if (agentId === 'codex') {
+      for (const discovered of discoverExtraCodexHomes(primary, home, platform, excludePaths)) {
+        if (!homes.includes(discovered)) homes.push(discovered)
+      }
+    }
+    const extra = resolveExtraCodexRoots(extraPaths, home, platform)
+    for (const h of extra.homes) {
+      if (!homes.includes(h)) homes.push(h)
+    }
+    return { homes, directDirs: extra.directDirs }
+  }
   return {
     agentId,
-    locations: (env, home, platform = process.platform, extraPaths) => {
+    locations: (env, home, platform = process.platform, extraPaths, excludePaths) => {
       const p = platform === 'win32' ? path.win32 : path.posix
-      const root = codexHome(env, home, platform)
-      const list = [p.join(root, 'sessions'), p.join(root, 'archived_sessions')]
-      const extra = resolveExtraCodexRoots(extraPaths, home, platform)
-      for (const h of extra.homes) {
+      const { homes, directDirs } = resolveHomes(env, home, platform, extraPaths, excludePaths)
+      const list: string[] = []
+      for (const h of homes) {
         list.push(p.join(h, 'sessions'), p.join(h, 'archived_sessions'))
       }
-      for (const d of extra.directDirs) list.push(d)
+      for (const d of directDirs) list.push(d)
       return [...new Set(list)]
     },
     forAgent: (id) => createCodexReader(id),
     async scan(ctx) {
-      const root = codexHome(ctx.env, ctx.home, ctx.platform)
-      const extra = resolveExtraCodexRoots(ctx.extraPaths, ctx.home, ctx.platform)
-      const discovered = await discoverCodexRolloutsNative(
-        [root, ...extra.homes],
-        extra.directDirs,
+      const { homes, directDirs } = resolveHomes(
+        ctx.env,
+        ctx.home,
         ctx.platform,
+        ctx.extraPaths,
+        ctx.excludePaths,
       )
+      const discovered = await discoverCodexRolloutsNative(homes, directDirs, ctx.platform)
       for (const warning of discovered.warnings) ctx.log('warn', warning)
       if (!discovered.foundAny) return false
 

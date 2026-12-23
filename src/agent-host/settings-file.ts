@@ -1,10 +1,10 @@
 // Claude Code's settings file in an agent's folder: read as a JSON object and written back whole,
 // so what a caller does not touch stays as the user left it.
 
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { t } from './i18n'
-import { notifyStorageWrite } from './storage'
+import { notifyStorageWrite, renameWithRetry } from './storage'
 
 let atomicWriteSeq = 0
 const fileLocks = new Map<string, Promise<void>>()
@@ -81,7 +81,7 @@ export async function writeTextAtomic(file: string, text: string): Promise<void>
   try {
     await mkdir(path.dirname(file), { recursive: true })
     await writeFile(temp, text, { mode: 0o600 })
-    await rename(temp, file)
+    await renameWithRetry(temp, file)
     notifyStorageWrite(file, true)
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {})

@@ -1,9 +1,10 @@
 mod live;
+pub(super) mod plugin_cards;
 mod review;
 use std::sync::Arc;
 
 use crate::host::review::Review;
-use gpui::{AnyElement, Div, Entity, FontWeight, Hsla, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Div, Entity, FontWeight, Hsla, div, prelude::*, px};
 use gpui_component::{
     input::{Input, InputState},
     scroll::ScrollableElement as _,
@@ -88,10 +89,13 @@ pub(crate) struct OverviewState {
     batch_selected: Vec<ReviewKey>,
     drawer_open: bool,
     drawer_tab: DrawerTab,
+    drawer_show_all_messages: bool,
     dismissed_decks: Vec<usize>,
     resolved_log: Vec<ResolvedRecord>,
     notes: Vec<(ReviewKey, Entity<InputState>)>,
     live: live::LiveOverviewUi,
+    pub(super) plugin_cards: plugin_cards::PluginCardsState,
+    pub(super) inline_plugins: plugin_cards::PluginCardsState,
 }
 
 impl OverviewState {
@@ -373,6 +377,9 @@ impl Workbench {
             .sync_rows(&all_items, active_tab, self.host.is_some());
         if self.host.is_none() {
             self.ensure_overview_input(window, cx);
+        }
+        if active_tab == OverviewTab::Panorama {
+            self.sync_overview_plugin_cards(cx);
         }
         let topbar =
             self.render_overview_topbar(active_tab, pending_count, resolved.len(), width, cx);
@@ -903,7 +910,24 @@ impl Workbench {
             )
             .child(
                 row()
+                    .flex_wrap()
                     .gap(px(8.0))
+                    .when(s_idx != self.active && !self.split.contains(s_idx), |r| {
+                        r.child(
+                            action_btn(
+                                "ov-open-split",
+                                Some("Layout2ColumnIcon"),
+                                t.tr("Split", "分屏"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_session_in_split(s_idx, false, window, cx);
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         action_btn(
                             "ov-open-chat",
@@ -1026,7 +1050,11 @@ impl Workbench {
                         .child(fact_chip(
                             t.tr("Mode", "执行模式"),
                             if self.live.is_some() {
-                                t.tr("Local agent", "本机智能体")
+                                if self.is_remote_workspace() {
+                                    t.tr("Remote agent", "远端智能体")
+                                } else {
+                                    t.tr("Local agent", "本机智能体")
+                                }
                             } else if self.host.is_some() {
                                 t.tr("Test host", "测试主机")
                             } else {
@@ -1054,32 +1082,32 @@ impl Workbench {
             .child(detail_card);
 
         if let Some(summary) = latest_assistant {
-            let excerpt: SharedString = summary
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .into();
-            content = content.child(
-                surface_card(t)
-                    .p(px(14.0))
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("text-tertiary"))
-                            .child(t.tr("LATEST SESSION CONTEXT", "会话最新上下文")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(t.ui))
-                            .line_height(px(20.0))
-                            .text_color(t.c("text-secondary"))
-                            .child(excerpt),
-                    ),
-            );
+            let trimmed = summary.trim();
+            if !trimmed.is_empty() {
+                content = content.child(
+                    surface_card(t)
+                        .p(px(14.0))
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("text-tertiary"))
+                                .child(t.tr("LATEST SESSION CONTEXT", "会话最新上下文")),
+                        )
+                        .child(
+                            div()
+                                .id("ov-latest-context-scroll")
+                                .max_h(px(220.0))
+                                .overflow_y_scrollbar()
+                                .whitespace_normal()
+                                .text_size(px(t.ui))
+                                .line_height(px(20.0))
+                                .text_color(t.c("text-secondary"))
+                                .child(trimmed.to_owned()),
+                        ),
+                );
+            }
         }
 
         if self.host.is_none()
@@ -1697,6 +1725,12 @@ impl Workbench {
             deliveries_section = deliveries_section.child(list_card);
         }
 
+        let plugin_cards = self.render_plugin_card_slot(
+            plugin_cards::CardSlotKind::Overview,
+            (width - if narrow { 32.0 } else { 64.0 }).min(1040.0),
+            cx,
+        );
+
         div()
             .id("ov-pano-scroll")
             .flex_1()
@@ -1714,7 +1748,8 @@ impl Workbench {
                     .gap(px(24.0))
                     .child(pulse_row)
                     .child(running_section)
-                    .child(deliveries_section),
+                    .child(deliveries_section)
+                    .when_some(plugin_cards, |el, cards| el.child(cards)),
             )
             .into_any_element()
     }

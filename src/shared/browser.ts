@@ -95,6 +95,12 @@ export function isFixedFrameViewport(viewport: PageSize | null): viewport is Pag
  */
 export const MIN_BROWSER_FRAME_SIDE = 120
 
+/** Minimum docked DevTools slot side (in window pixels) before placing the native DevTools view. */
+export const MIN_DEVTOOLS_FRAME_SIDE = 40
+
+/** Default minimum CSS pixel height of the docked DevTools split panel. */
+export const MIN_DEVTOOLS_PANEL_HEIGHT = 140
+
 /**
  * Maximum desktop logical viewport height for narrow panes (4:1 relative to 1280px desktop width),
  * preventing extreme aspect ratios from collapsing the scaled page into a sliver.
@@ -109,6 +115,33 @@ export function isUsableBrowserFrame(frame: Pick<BrowserBounds, 'width' | 'heigh
     frame.width >= MIN_BROWSER_FRAME_SIDE &&
     frame.height >= MIN_BROWSER_FRAME_SIDE
   )
+}
+
+/** Whether `frame` is large enough to display the docked DevTools native view. */
+export function isUsableDevToolsFrame(frame: Pick<BrowserBounds, 'width' | 'height'>): boolean {
+  return (
+    Number.isFinite(frame.width) &&
+    Number.isFinite(frame.height) &&
+    frame.width >= MIN_DEVTOOLS_FRAME_SIDE &&
+    frame.height >= MIN_DEVTOOLS_FRAME_SIDE
+  )
+}
+
+/**
+ * Minimum CSS pixel height for a browser split pane so its native view keeps at least
+ * `minContentSide` window pixels after accounting for renderer zoom and sibling chrome
+ * (such as the in-page find bar or DevTools header and expanded console error list).
+ */
+export function browserSplitMinHeight(
+  minContentSide: number,
+  chromeHeight: number,
+  zoom = 1,
+  floorHeight = 0,
+): number {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1
+  const safeChrome = Number.isFinite(chromeHeight) && chromeHeight > 0 ? Math.ceil(chromeHeight) : 0
+  const safeFloor = Number.isFinite(floorHeight) && floorHeight > 0 ? Math.ceil(floorHeight) : 0
+  return Math.max(safeFloor, Math.ceil(minContentSide / safeZoom) + safeChrome)
 }
 
 /**
@@ -573,6 +606,199 @@ export interface BrowserJavaScriptDialog {
   defaultPrompt: string
   /** Page URL reported with the dialog, used to display the originating site. */
   url: string | null
+}
+
+/** Display mode of the built-in browser's DevTools for a tab. */
+export const BROWSER_DEVTOOLS_MODES = ['closed', 'docked', 'detached'] as const
+export type BrowserDevToolsMode = (typeof BROWSER_DEVTOOLS_MODES)[number]
+
+export function isBrowserDevToolsMode(value: unknown): value is BrowserDevToolsMode {
+  return value === 'closed' || value === 'docked' || value === 'detached'
+}
+
+/** Snapshot returned when main freezes a docked DevTools view behind a renderer overlay. */
+export interface BrowserDevToolsFreezeResult {
+  still: string | null
+}
+
+/** Options passed to Electron's in-page find on a browser tab. */
+export interface BrowserFindOptions {
+  forward?: boolean
+  /** Electron's `findNext`: true begins a new finding session, false steps within the active one. */
+  findNext?: boolean
+  matchCase?: boolean
+}
+
+/** Builds Electron `findInPage` options: `start` begins a new session (`findNext: true`), `step` continues it (`findNext: false`). */
+export function browserFindRequestOptions(
+  mode: 'start' | 'step',
+  options?: { forward?: boolean; matchCase?: boolean },
+): Required<BrowserFindOptions> {
+  return {
+    forward: mode === 'start' ? true : (options?.forward ?? true),
+    findNext: mode === 'start',
+    matchCase: Boolean(options?.matchCase),
+  }
+}
+
+/** Match summary displayed in the built-in browser find bar. */
+export interface BrowserFindSummary {
+  active: number
+  total: number
+  settled: boolean
+}
+
+export const EMPTY_BROWSER_FIND_SUMMARY: BrowserFindSummary = {
+  active: 0,
+  total: 0,
+  settled: false,
+}
+
+const MAX_PENDING_FIND_RESULTS = 16
+
+/**
+ * Tracks active and out-of-order `found-in-page` updates for one find bar instance, rejecting
+ * stale events from superseded queries while buffering results that arrive before `find()` resolves.
+ */
+export interface BrowserFindTracker {
+  activeRequestId: number | null
+  floorRequestId: number
+  pendingResults: Map<number, BrowserFindSummary>
+}
+
+export function createBrowserFindTracker(): BrowserFindTracker {
+  return {
+    activeRequestId: null,
+    floorRequestId: 0,
+    pendingResults: new Map(),
+  }
+}
+
+/** Invalidates any active search before starting a new query or stopping find. */
+export function invalidateBrowserFindTracker(
+  tracker: BrowserFindTracker,
+  resetFloor = false,
+): void {
+  if (resetFloor) {
+    tracker.floorRequestId = 0
+  } else if (tracker.activeRequestId !== null) {
+    tracker.floorRequestId = Math.max(tracker.floorRequestId, tracker.activeRequestId)
+  }
+  tracker.activeRequestId = null
+  tracker.pendingResults.clear()
+}
+
+/** Discards a late IPC request id whose query or step has already been superseded. */
+export function discardBrowserFindRequest(tracker: BrowserFindTracker, requestId: number): void {
+  if (requestId > 0) {
+    tracker.floorRequestId = Math.max(tracker.floorRequestId, requestId)
+    tracker.pendingResults.delete(requestId)
+  }
+}
+
+/**
+ * Binds `requestId` returned by `find()` as the active request and returns the immediate summary
+ * update if a matching result was buffered early (or an empty settled summary when `requestId <= 0`).
+ */
+export function acceptBrowserFindRequest(
+  tracker: BrowserFindTracker,
+  requestId: number,
+): BrowserFindSummary | null {
+  if (requestId <= 0) {
+    invalidateBrowserFindTracker(tracker)
+    return { active: 0, total: 0, settled: true }
+  }
+  tracker.activeRequestId = requestId
+  tracker.floorRequestId = requestId
+  const buffered = tracker.pendingResults.get(requestId) ?? null
+  for (const id of tracker.pendingResults.keys()) {
+    if (id <= requestId) tracker.pendingResults.delete(id)
+  }
+  return buffered
+}
+
+/**
+ * Applies a `found-in-page` event to `tracker`. Returns the updated summary when it belongs to
+ * the active request, `{ closed: true }` when main closed find, or `null` when buffered or stale.
+ */
+export function applyBrowserFindResult(
+  tracker: BrowserFindTracker,
+  result: Pick<
+    BrowserFindResult,
+    'requestId' | 'activeMatchOrdinal' | 'matches' | 'finalUpdate' | 'closed'
+  >,
+):
+  | { closed: true; summary: BrowserFindSummary }
+  | { closed: false; summary: BrowserFindSummary }
+  | null {
+  if (result.closed) {
+    invalidateBrowserFindTracker(tracker, true)
+    return { closed: true, summary: EMPTY_BROWSER_FIND_SUMMARY }
+  }
+  const next: BrowserFindSummary = {
+    active: result.activeMatchOrdinal,
+    total: result.matches,
+    settled: result.finalUpdate,
+  }
+  if (tracker.activeRequestId !== null && result.requestId === tracker.activeRequestId) {
+    return { closed: false, summary: next }
+  }
+  const floor = Math.max(tracker.floorRequestId, tracker.activeRequestId ?? 0)
+  if (result.requestId > floor) {
+    tracker.pendingResults.set(result.requestId, next)
+    if (tracker.pendingResults.size > MAX_PENDING_FIND_RESULTS) {
+      const oldest = tracker.pendingResults.keys().next().value
+      if (oldest !== undefined) tracker.pendingResults.delete(oldest)
+    }
+  }
+  return null
+}
+
+/** Longest query string accepted by in-page find IPC. */
+export const BROWSER_FIND_TEXT_MAX_CHARS = 1_000
+
+/** In-page find result reported by main for a session's selected tab. */
+export interface BrowserFindResult {
+  sessionId: string
+  tabId: string
+  requestId: number
+  activeMatchOrdinal: number
+  matches: number
+  finalUpdate: boolean
+  /** True when main cleared find (e.g. Escape in page or navigation) so the bar should close. */
+  closed?: boolean
+}
+
+/** Maximum console error entries kept per browser tab. */
+export const MAX_BROWSER_CONSOLE_ERRORS = 50
+
+/** Character limits for console error entries captured from external web pages. */
+export const BROWSER_CONSOLE_ERROR_LIMITS = {
+  text: 1_000,
+  url: 512,
+  stack: 1_500,
+  maxFrames: 8,
+} as const
+
+/** Structured console error or uncaught exception captured from a browser tab via CDP. */
+export interface BrowserConsoleError {
+  id: string
+  tabId: string
+  level: 'error' | 'warn'
+  text: string
+  url: string
+  line: number
+  column: number
+  stack: string | null
+  timestamp: number
+  count: number
+}
+
+/** Console error snapshot sent from main for a session's selected tab. */
+export interface BrowserConsoleErrorsEvent {
+  sessionId: string
+  tabId: string | null
+  errors: BrowserConsoleError[]
 }
 
 /** Bounding box of an annotated page element in page viewport CSS pixels. */
@@ -1413,4 +1639,94 @@ export function browserExtensionDocsUrl(language: string): string {
   return language.toLowerCase().startsWith('zh')
     ? BROWSER_EXTENSION_DOCS_URL_ZH
     : BROWSER_EXTENSION_DOCS_URL
+}
+
+/** Arranges present surface tab keys according to a remembered order, appending new keys at the end. */
+export function arrangeSurfaceTabKeys(
+  order: readonly string[] | undefined,
+  keys: readonly string[],
+): string[] {
+  const present = new Set(keys)
+  const kept = (order ?? []).filter((key) => present.has(key))
+  const known = new Set(kept)
+  return [...kept, ...keys.filter((key) => !known.has(key))]
+}
+
+/** Merges visible surface tab keys with awaited placeholders so tabs being restored keep their slots. */
+export function mergeSurfaceTabOrder(
+  before: readonly string[],
+  keys: readonly string[],
+  awaited: ReadonlySet<string> | undefined,
+): string[] {
+  if (!awaited?.size) return [...keys]
+  const present = new Set(keys)
+  const kept = before.filter((key) => present.has(key) || awaited.has(key))
+  const keptSet = new Set(kept)
+  return [...kept, ...keys.filter((key) => !keptSet.has(key))]
+}
+
+/**
+ * Stages saved surface keys into a disjoint temporary namespace before restoring tabs after a
+ * restart so newly allocated tab ids (e.g. `t1`, `t2`) can never collide with or evict another
+ * pending saved tab's slot in `order`.
+ */
+export function stageSurfaceRestoreKeys(
+  order: readonly string[] | undefined,
+  oldKeys: readonly string[],
+): { order: string[] | undefined; stagedKeys: string[] } {
+  const used = new Set<string>(order ?? [])
+  for (const key of oldKeys) used.add(key)
+
+  const mapping = new Map<string, string>()
+  const stagedKeys: string[] = []
+  for (let index = 0; index < oldKeys.length; index++) {
+    const oldKey = oldKeys[index]!
+    const existing = mapping.get(oldKey)
+    if (existing !== undefined) {
+      stagedKeys.push(existing)
+      continue
+    }
+    const colon = oldKey.indexOf(':')
+    const prefix = colon >= 0 ? oldKey.slice(0, colon + 1) : ''
+    const rest = colon >= 0 ? oldKey.slice(colon + 1) : oldKey
+    let candidate = `${prefix}__restore__:${index}:${rest}`
+    let salt = 0
+    while (used.has(candidate)) {
+      salt += 1
+      candidate = `${prefix}__restore__:${index}:${salt}:${rest}`
+    }
+    used.add(candidate)
+    mapping.set(oldKey, candidate)
+    stagedKeys.push(candidate)
+  }
+
+  if (!order) return { order, stagedKeys }
+  let changed = false
+  const next = order.map((key) => {
+    const staged = mapping.get(key)
+    if (staged === undefined) return key
+    changed = true
+    return staged
+  })
+  return { order: changed ? next : [...order], stagedKeys }
+}
+
+/** Replaces a single surface tab key in place, removing any duplicate entry already present for `to`. */
+export function replaceSurfaceKeyInOrder(
+  order: readonly string[] | undefined,
+  from: string,
+  to: string,
+): string[] | undefined {
+  if (!order || from === to || !order.includes(from)) return undefined
+  return order.filter((key) => key !== to).map((key) => (key === from ? to : key))
+}
+
+/** Removes any unfulfilled temporary restore placeholders left in `order` after restore ends. */
+export function cleanupSurfaceRestoreKeys(
+  order: readonly string[] | undefined,
+  stagedKeys: ReadonlySet<string>,
+): string[] | undefined {
+  if (!order || stagedKeys.size === 0) return undefined
+  const next = order.filter((key) => !stagedKeys.has(key))
+  return next.length === order.length ? undefined : next
 }

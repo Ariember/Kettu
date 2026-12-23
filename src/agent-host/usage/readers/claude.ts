@@ -10,9 +10,10 @@ import type { AgentId } from '@shared/thread'
 import { configLocations } from '../../agent-details'
 import { getEnv } from '../../find-command'
 import { unchanged } from '../lines'
-import type { FileCursor, LogReader, ScanContext, UsageRow } from '../model'
+import type { FileCursor, LogReader, ScanContext, SessionTotals, UsageRow } from '../model'
 import { scanClaudeLogNative } from '../native-records'
 import { discoverClaudeLogsNative } from '../native-stats'
+import { discoverExtraClaudeHomes } from './discovery'
 
 const AGENT_ID = 'claude-code'
 
@@ -24,7 +25,7 @@ interface Pending {
 }
 
 /** `chosen` is an agent's own configuration folder, which wins over the environment's. */
-export function projectsFolder(
+function configFolder(
   env: ScanContext['env'],
   home: string,
   platform: Platform,
@@ -38,7 +39,26 @@ export function projectsFolder(
     chosen,
   ).find((item) => item.id === 'folder')?.candidates[0]
   if (!config) throw new Error('Claude Code has no configuration folder')
+  return config
+}
+
+/** `chosen` is an agent's own configuration folder, which wins over the environment's. */
+export function projectsFolder(
+  env: ScanContext['env'],
+  home: string,
+  platform: Platform,
+  chosen: string | null = null,
+): string {
+  const config = configFolder(env, home, platform, chosen)
   return (platform === 'win32' ? path.win32 : path.posix).join(config, 'projects')
+}
+
+/** The session a log belongs to, which names its file; null for a sub-agent's log. */
+function sessionOf(file: string): string | null {
+  if (/[\\/]subagents[\\/]/.test(file)) return null
+  return file.endsWith('.jsonl.zst')
+    ? path.basename(file, '.jsonl.zst')
+    : path.basename(file, '.jsonl')
 }
 
 async function readLog(
@@ -46,19 +66,23 @@ async function readLog(
   cursor: FileCursor | null,
   signal: AbortSignal,
   agentId: AgentId,
-): Promise<{ rows: UsageRow[]; cursor: FileCursor }> {
+): Promise<{ rows: UsageRow[]; cursor: FileCursor; totals: SessionTotals | undefined }> {
+  const sessionId = sessionOf(file)
   const result = await scanClaudeLogNative(
     {
       path: file,
       agentId,
+      ...(sessionId ? { sessionId } : {}),
       ...(cursor && cursor.offset > 0 && cursor.tail !== null
         ? { cursorOffset: cursor.offset, cursorTail: cursor.tail }
         : {}),
+      ...(cursor?.state ? { cursorState: cursor.state } : {}),
     },
     signal,
   )
   return {
     rows: result.rows,
+    totals: result.totals,
     cursor: {
       id: file,
       agentId,
@@ -66,7 +90,7 @@ async function readLog(
       mtimeNs: result.mtimeNs,
       offset: result.offset,
       tail: result.tail,
-      state: null,
+      state: result.stateJson,
     },
   }
 }
@@ -81,27 +105,55 @@ function resolveExtraClaudeRoot(raw: string, home: string, platform: Platform): 
   return existsSync(nested) ? nested : resolved
 }
 
+function claudeProjectRoots(
+  agentId: AgentId,
+  env: ScanContext['env'],
+  home: string,
+  platform: Platform,
+  extraPaths?: readonly string[],
+  excludePaths?: readonly string[],
+): string[] {
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const primaryConfig = configFolder(env, home, platform)
+  const roots = [p.join(primaryConfig, 'projects')]
+  if (agentId === AGENT_ID) {
+    for (const extraHome of discoverExtraClaudeHomes(
+      primaryConfig,
+      env,
+      home,
+      platform,
+      excludePaths,
+    )) {
+      const candidate = p.join(extraHome, 'projects')
+      if (!roots.includes(candidate)) roots.push(candidate)
+    }
+  }
+  for (const extra of extraPaths ?? []) {
+    const resolved = resolveExtraClaudeRoot(extra, home, platform)
+    if (resolved && !roots.includes(resolved)) roots.push(resolved)
+  }
+  return roots
+}
+
 export function createClaudeReader(agentId: AgentId = AGENT_ID): LogReader {
   return {
     agentId,
 
-    locations(env, home, platform = process.platform, extraPaths) {
-      const roots = [projectsFolder(env, home, platform)]
-      for (const extra of extraPaths ?? []) {
-        const resolved = resolveExtraClaudeRoot(extra, home, platform)
-        if (resolved && !roots.includes(resolved)) roots.push(resolved)
-      }
-      return roots
+    locations(env, home, platform = process.platform, extraPaths, excludePaths) {
+      return claudeProjectRoots(agentId, env, home, platform, extraPaths, excludePaths)
     },
 
     forAgent: (id) => createClaudeReader(id),
 
     async scan(context) {
-      const roots = [projectsFolder(context.env, context.home, context.platform)]
-      for (const extra of context.extraPaths ?? []) {
-        const resolved = resolveExtraClaudeRoot(extra, context.home, context.platform)
-        if (resolved && !roots.includes(resolved)) roots.push(resolved)
-      }
+      const roots = claudeProjectRoots(
+        agentId,
+        context.env,
+        context.home,
+        context.platform,
+        context.extraPaths,
+        context.excludePaths,
+      )
       const discovered = await discoverClaudeLogsNative(roots, context.platform)
       for (const warning of discovered.warnings) context.log('warn', warning)
       if (!discovered.foundAny) return false
@@ -132,7 +184,7 @@ export function createClaudeReader(agentId: AgentId = AGENT_ID): LogReader {
           // Not committed, so the next scan tries the file again.
           context.log('warn', `Could not read ${item.file}: ${(error as Error).message}`)
         }
-        if (read) context.commit(read.rows, read.cursor)
+        if (read) context.commit(read.rows, read.cursor, read.totals)
         context.done(item.bytes)
       }
       return true

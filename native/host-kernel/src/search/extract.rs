@@ -1009,12 +1009,95 @@ pub(crate) fn is_deferred_entry(entry: &Map<String, Value>) -> bool {
     false
 }
 
+fn is_hex64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn is_string_or_null(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Null | Value::String(_)))
+}
+
+fn is_valid_attachment(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.get("id").is_some_and(Value::is_string)
+        && matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("image" | "file" | "folder" | "text")
+        )
+        && obj.get("name").is_some_and(Value::is_string)
+        && is_string_or_null(obj.get("uri"))
+        && is_string_or_null(obj.get("mimeType"))
+        && matches!(obj.get("size"), Some(Value::Null | Value::Number(_)))
+        && match obj.get("sent") {
+            Some(Value::Null) => true,
+            Some(Value::String(s)) => {
+                matches!(s.as_str(), "image" | "embedded" | "linked" | "inline")
+            }
+            _ => false,
+        }
+        && is_string_or_null(obj.get("thumb"))
+        && is_string_or_null(obj.get("blob"))
+        && match obj.get("animated") {
+            None | Some(Value::Bool(true)) => true,
+            _ => false,
+        }
+}
+
 fn is_valid_content_ref(value: &Value) -> bool {
-    value
-        .as_object()
-        .and_then(|obj| obj.get("kind"))
-        .and_then(Value::as_str)
-        .is_some()
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    match obj.get("kind").and_then(Value::as_str) {
+        Some("image") => {
+            obj.get("mimeType").is_some_and(Value::is_string)
+                && (obj.get("data").is_some_and(Value::is_string)
+                    || obj
+                        .get("blob")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_hex64))
+        }
+        Some("audio" | "video") => {
+            obj.get("mimeType").is_some_and(Value::is_string)
+                && (obj.get("data").is_some_and(Value::is_string)
+                    || obj
+                        .get("blob")
+                        .and_then(Value::as_str)
+                        .is_some_and(|blob| !blob.is_empty()))
+                && obj.get("size").is_some_and(Value::is_number)
+                && is_string_or_null(obj.get("name"))
+        }
+        Some("link") => {
+            obj.get("uri").is_some_and(Value::is_string)
+                && obj.get("name").is_some_and(Value::is_string)
+        }
+        Some("terminal") => {
+            obj.get("terminalId").is_some_and(Value::is_string)
+                && obj.get("name").is_some_and(Value::is_string)
+        }
+        Some("page") => {
+            obj.get("tabId").is_some_and(Value::is_string)
+                && obj.get("name").is_some_and(Value::is_string)
+        }
+        Some("device") => {
+            obj.get("deviceId").is_some_and(Value::is_string)
+                && obj.get("name").is_some_and(Value::is_string)
+        }
+        Some("plugin") => {
+            obj.get("pluginId").is_some_and(Value::is_string)
+                && obj.get("source").is_some_and(Value::is_string)
+                && obj.get("item").is_some_and(Value::is_string)
+                && obj.get("word").is_some_and(Value::is_string)
+                && obj.get("name").is_some_and(Value::is_string)
+        }
+        Some("attachment") => obj.get("attachment").is_some_and(is_valid_attachment),
+        Some("unsupported") => obj.get("label").is_some_and(Value::is_string),
+        _ => false,
+    }
 }
 
 fn is_valid_user_content(value: &Value) -> bool {
@@ -1052,7 +1135,11 @@ fn is_valid_tool_content(value: &Value) -> bool {
 /// Validates a parsed JSON object read from SQLite `entries` for the six searchable kinds,
 /// matching `isThreadEntry` in `src/shared/thread.ts` so corrupt rows are skipped cleanly.
 pub(crate) fn is_valid_searchable_entry(entry: &Map<String, Value>) -> bool {
-    if !entry.get("id").is_some_and(Value::is_string) {
+    if !entry
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+    {
         return false;
     }
     match entry.get("kind").and_then(Value::as_str) {
@@ -1154,6 +1241,11 @@ pub(crate) fn indexed_message_from_value(
     entry: &Map<String, Value>,
     include_streaming: bool,
 ) -> Option<NativeIndexedMessage> {
+    let entry_id = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
     let kind = entry.get("kind").and_then(Value::as_str)?;
     if !is_searchable_kind(kind) {
         return None;
@@ -1165,11 +1257,6 @@ pub(crate) fn indexed_message_from_value(
     if text.is_empty() {
         return None;
     }
-    let entry_id = entry
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
     let role = if kind == "user" {
         "user".to_owned()
     } else {
@@ -1322,5 +1409,77 @@ mod tests {
         });
         assert!(indexed_message_from_value(1, streaming.as_object().unwrap(), false).is_none());
         assert!(indexed_message_from_value(1, streaming.as_object().unwrap(), true).is_some());
+    }
+
+    #[test]
+    fn validates_stored_media_blob_refs_and_rejects_empty_entry_ids() {
+        let valid_audio = json!({
+            "kind": "user",
+            "id": "u-audio",
+            "content": [
+                { "type": "text", "text": "voice note" },
+                {
+                    "type": "ref",
+                    "ref": {
+                        "kind": "audio",
+                        "mimeType": "audio/wav",
+                        "blob": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        "size": 100,
+                        "name": "voice.wav"
+                    }
+                }
+            ]
+        });
+        assert!(is_valid_searchable_entry(valid_audio.as_object().unwrap()));
+
+        let missing_blob = json!({
+            "kind": "user",
+            "id": "u-bad-missing",
+            "content": [
+                { "type": "text", "text": "bad" },
+                {
+                    "type": "ref",
+                    "ref": { "kind": "audio", "mimeType": "audio/wav", "size": 100, "name": "bad.wav" }
+                }
+            ]
+        });
+        assert!(!is_valid_searchable_entry(
+            missing_blob.as_object().unwrap()
+        ));
+
+        let empty_blob = json!({
+            "kind": "user",
+            "id": "u-bad-empty",
+            "content": [
+                { "type": "text", "text": "bad" },
+                {
+                    "type": "ref",
+                    "ref": {
+                        "kind": "video",
+                        "mimeType": "video/mp4",
+                        "blob": "",
+                        "size": 100,
+                        "name": "bad.mp4"
+                    }
+                }
+            ]
+        });
+        assert!(!is_valid_searchable_entry(empty_blob.as_object().unwrap()));
+
+        let empty_id = json!({
+            "kind": "agent",
+            "id": "",
+            "markdown": "reply",
+            "attachments": [],
+            "streaming": false
+        });
+        assert!(!is_valid_searchable_entry(empty_id.as_object().unwrap()));
+        assert!(indexed_message_from_value(0, empty_id.as_object().unwrap(), true).is_none());
+
+        let changes = extract_message_changes_from_json(
+            &json!([{ "pos": 0, "entry": empty_id }]).to_string(),
+        );
+        assert!(changes.upserts.is_empty());
+        assert_eq!(changes.removed, vec![0]);
     }
 }

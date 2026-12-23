@@ -5,9 +5,15 @@
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentAccount } from '@shared/agent-host'
 import { compactHostDiff } from '../threads/native-diff'
+import {
+  formatRawToolFailureOutput,
+  parseHookFailureTitle,
+  rawOutputHookCommand,
+} from '@shared/hook-failure'
 import { WORKFLOW_CARD_TOOLS, workflowToolOfCall } from '@shared/mcp-call'
 import type { Platform } from '@shared/platform'
 import {
+  isSkillCommand,
   isToolContent,
   type AgentId,
   type ConfigOption,
@@ -649,6 +655,28 @@ function mapToolCall(
     const own = acpWorkflowStructured(effectiveTitle, update.rawOutput, effectiveRawInput)
     if (own) changes.structured = own
   }
+  const rawOutputCommand = rawOutputHookCommand(update.rawOutput)
+  if (
+    rawOutputCommand &&
+    !changes.rawInput &&
+    !(existing?.kind === 'tool' && existing.rawInput) &&
+    effectiveTitle &&
+    parseHookFailureTitle(effectiveTitle) !== null
+  ) {
+    changes.rawInput = toLf(rawOutputCommand)
+  }
+  const effectiveContent = changes.content ?? (existing?.kind === 'tool' ? existing.content : [])
+  if (effectiveStatus === 'failed' && effectiveContent.length === 0 && update.rawOutput != null) {
+    const hasRawCommand = Boolean(
+      changes.rawInput ?? (existing?.kind === 'tool' ? existing.rawInput : undefined),
+    )
+    const failureText = formatRawToolFailureOutput(update.rawOutput, {
+      includeCommand: !hasRawCommand,
+    })
+    if (failureText !== null) {
+      changes.content = [{ type: 'markdown', markdown: toLf(failureText) }]
+    }
+  }
   if (!ctx.replaying && startsBackgroundWork(update)) out.effects.push({ kind: 'background' })
 
   if (existing?.kind === 'tool') {
@@ -668,7 +696,7 @@ function mapToolCall(
     locations: changes.locations ?? [],
     permission: null,
     permissionResult: null,
-    ...(raw !== undefined ? { rawInput: raw } : {}),
+    ...(changes.rawInput !== undefined ? { rawInput: changes.rawInput } : {}),
     ...(description !== undefined ? { description } : {}),
     ...(autoReview ? { autoReview } : {}),
     ...(question !== undefined ? { question } : {}),
@@ -793,6 +821,7 @@ export function isAcpCommandSkill(
 export function mapCommands(
   commands: readonly acp.AvailableCommand[],
   skills?: ReadonlySet<string>,
+  stackable?: readonly string[],
 ): SlashCommand[] {
   const listed = new Map<string, SlashCommand>()
   for (const command of commands) {
@@ -811,7 +840,20 @@ export function mapCommands(
       ...(isSkill ? { kind: 'skill' as const } : {}),
     })
   }
-  return [...listed.values()]
+  return markStackable([...listed.values()], stackable)
+}
+
+/** The commands with those `names` lists, what their agent stacks, marked; a skill already stacks. */
+export function markStackable(
+  commands: SlashCommand[],
+  names: readonly string[] | undefined,
+): SlashCommand[] {
+  if (!names || names.length === 0) return commands
+  return commands.map((command) =>
+    names.includes(command.name) && !isSkillCommand(command)
+      ? { ...command, stackable: true }
+      : command,
+  )
 }
 
 function parseTime(value: string | null | undefined, fallback: number): number {
@@ -1162,6 +1204,7 @@ export function mapSessionUpdate(
   update: acp.SessionUpdate,
   ctx: MapperContext,
   skills?: ReadonlySet<string>,
+  stackable?: readonly string[],
 ): MapperOutput {
   const out = new Output()
   switch (update.sessionUpdate) {
@@ -1184,7 +1227,7 @@ export function mapSessionUpdate(
     case 'available_commands_update':
       out.patches.push({
         op: 'session.update',
-        changes: { commands: mapCommands(update.availableCommands, skills) },
+        changes: { commands: mapCommands(update.availableCommands, skills, stackable) },
       })
       break
     case 'config_option_update':

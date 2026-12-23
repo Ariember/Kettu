@@ -102,7 +102,7 @@ impl Handoff {
                         TransferStatus::Pending
                             | TransferStatus::Failed
                             | TransferStatus::Completed
-                    ) && has_key == (self.status == TransferStatus::Completed)
+                    ) && (self.status != TransferStatus::Completed || has_key)
                 }
             }
     }
@@ -148,10 +148,6 @@ impl SyncAction {
 pub(super) enum SyncConfirm {
     EnableFresh(Starter),
     Create,
-    Copy,
-    SyncNow(SyncExtras),
-    Configure(SyncPreferences),
-    Review(Decision, usize),
     Rollback(usize, SyncExtras),
 }
 
@@ -210,59 +206,54 @@ impl SyncPreferences {
     }
 }
 
+impl SyncExtras {
+    pub(super) fn append_to(self, is_sync_now: bool, payload: &mut Value) {
+        let selected: Vec<_> = [
+            self.layout.then_some("layout"),
+            self.usage.then_some("usage"),
+            self.terminal.then_some("terminal"),
+            self.collections.then_some("collections"),
+            (self.collections && (self.collections_only || (self.client_only && !is_sync_now)))
+                .then_some("collectionsOnly"),
+            (is_sync_now && self.client_prefs).then_some("clientPrefs"),
+            (is_sync_now && self.client_prefs && self.client_only).then_some("clientOnly"),
+            if is_sync_now && self.client_prefs {
+                self.decision.map(|choice| match choice {
+                    ClientChoice::Local => "clientLocal",
+                    ClientChoice::Remote => "clientRemote",
+                })
+            } else {
+                None
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !selected.is_empty() {
+            payload["extras"] = json!(selected);
+        }
+    }
+}
+
 impl SyncConfirm {
     const fn action(self) -> SyncAction {
         match self {
             Self::EnableFresh(starter) => SyncAction::EnableFresh(starter),
             Self::Create => SyncAction::Create,
-            Self::Copy => SyncAction::Copy,
-            Self::Configure(preferences) => SyncAction::Configure(preferences),
-            Self::Review(choice, index) => SyncAction::Review(choice, index),
-            Self::SyncNow(_) => SyncAction::SyncNow,
             Self::Rollback(index, _) => SyncAction::Rollback(index),
         }
     }
 
     pub(super) fn extras_mut(&mut self) -> Option<&mut SyncExtras> {
         match self {
-            Self::SyncNow(extras) | Self::Rollback(_, extras) => Some(extras),
-            Self::EnableFresh(_)
-            | Self::Create
-            | Self::Copy
-            | Self::Configure(_)
-            | Self::Review(..) => None,
+            Self::Rollback(_, extras) => Some(extras),
+            Self::EnableFresh(_) | Self::Create => None,
         }
     }
 
     fn append_extras(self, payload: &mut Value) {
-        if let Self::SyncNow(extras) | Self::Rollback(_, extras) = self {
-            let selected: Vec<_> = [
-                extras.layout.then_some("layout"),
-                extras.usage.then_some("usage"),
-                extras.terminal.then_some("terminal"),
-                extras.collections.then_some("collections"),
-                (extras.collections
-                    && (extras.collections_only
-                        || (extras.client_only && matches!(self, Self::Rollback(..)))))
-                .then_some("collectionsOnly"),
-                (matches!(self, Self::SyncNow(_)) && extras.client_prefs).then_some("clientPrefs"),
-                (matches!(self, Self::SyncNow(_)) && extras.client_prefs && extras.client_only)
-                    .then_some("clientOnly"),
-                if matches!(self, Self::SyncNow(_)) && extras.client_prefs {
-                    extras.decision.map(|choice| match choice {
-                        ClientChoice::Local => "clientLocal",
-                        ClientChoice::Remote => "clientRemote",
-                    })
-                } else {
-                    None
-                },
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            if !selected.is_empty() {
-                payload["extras"] = json!(selected);
-            }
+        if let Self::Rollback(_, extras) = self {
+            extras.append_to(false, payload);
         }
     }
 }
@@ -580,10 +571,7 @@ pub(super) fn parse_sync_snapshot(data: Value) -> Option<SyncSnapshot> {
         })
         || (wire.fresh_themes.is_some() && (wire.has_key || wire.state != SyncHealth::NoKey))
         || (wire.reset_review
-            && (wire.state != SyncHealth::Ready
-                || !wire.has_key
-                || wire.problem.is_some()
-                || !wire.preferences.is_some_and(|p| p.enabled)))
+            && (wire.state != SyncHealth::Ready || !wire.has_key || wire.problem.is_some()))
         || (wire.reset_completed
             && (wire.state != SyncHealth::NoKey || wire.has_key || wire.problem.is_some()))
         || wire.handoff.as_ref().is_some_and(|h| {
@@ -594,7 +582,12 @@ pub(super) fn parse_sync_snapshot(data: Value) -> Option<SyncSnapshot> {
                 )
         })
         || wire.handoff_peers.as_ref().is_some_and(|peers| {
-            wire.has_key
+            (wire.has_key
+                && !(wire.state == SyncHealth::Error
+                    && matches!(
+                        wire.problem,
+                        Some(SyncProblem::Key | SyncProblem::Generation)
+                    )))
                 || !matches!(wire.state, SyncHealth::NoKey | SyncHealth::Error)
                 || peers.len() > 128
                 || !peers.iter().all(|p| valid_peer(p))
@@ -814,16 +807,20 @@ impl SyncState {
             SyncAction::Status => true,
             SyncAction::ResetReview | SyncAction::ResetVault => {
                 self.can_dispatch(SyncAction::SyncNow, ctx)
-                    && self.snapshot.as_ref().is_some_and(|s| {
-                        s.preferences.is_some_and(|p| p.enabled)
-                            && (action == SyncAction::ResetReview || s.reset_review)
-                    })
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| action == SyncAction::ResetReview || s.reset_review)
             }
             SyncAction::Handoff(choice, index) => {
                 ctx.eligible_for_actions()
                     && self.snapshot.as_ref().is_some_and(|s| match choice {
                         Transfer::Request => {
-                            !s.has_key
+                            (!s.has_key
+                                || matches!(
+                                    s.problem,
+                                    Some(SyncProblem::Key | SyncProblem::Generation)
+                                ))
                                 && s.handoff_peers
                                     .as_ref()
                                     .is_some_and(|peers| index < peers.len())
@@ -862,7 +859,11 @@ impl SyncState {
                 ctx.eligible_for_actions()
                     && self.snapshot.as_ref().is_some_and(|s| {
                         s.revision > 0
-                            && !s.has_key
+                            && (!s.has_key
+                                || matches!(
+                                    s.problem,
+                                    Some(SyncProblem::Key | SyncProblem::Generation)
+                                ))
                             && matches!(s.state, SyncHealth::NoKey | SyncHealth::Error)
                     })
             }
@@ -1619,6 +1620,61 @@ impl Workbench {
         }
     }
 
+    pub(super) fn dispatch_sync_direct(
+        &mut self,
+        action: SyncAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconcile_live_sync_context(Some(window), cx);
+        let ctx = self.live_sync_context();
+        if !self.services_ready() || !self.live_account.sync.can_dispatch(action, ctx) {
+            return;
+        }
+        self.clean_restore_input(Some(window), cx);
+        self.release_sync_prompt(window, cx);
+        self.live_account.sync.confirm = None;
+        self.dispatch_sync_action(action, None, cx);
+    }
+
+    pub(super) fn dispatch_sync_now(
+        &mut self,
+        extras: SyncExtras,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconcile_live_sync_context(Some(window), cx);
+        let ctx = self.live_sync_context();
+        if !self.services_ready()
+            || !self
+                .live_account
+                .sync
+                .can_dispatch(SyncAction::SyncNow, ctx)
+        {
+            return;
+        }
+        let revision = self.live_account.sync.snapshot.as_ref().map(|s| s.revision);
+        let Some(mut payload) = build_request_payload(SyncAction::SyncNow, revision, None) else {
+            self.live_account.sync.request_error = Some(SyncRequestError::InvalidRequest);
+            cx.notify();
+            return;
+        };
+        extras.append_to(true, &mut payload);
+        self.clean_restore_input(Some(window), cx);
+        self.release_sync_prompt(window, cx);
+        self.live_account.sync.confirm = None;
+        let id = self.active;
+        if let Some(token) = self.send_service("account", id, payload, cx) {
+            let project = self.sessions[id].project.clone();
+            self.live_account
+                .sync
+                .begin(id, project, token, SyncAction::SyncNow, ctx);
+        } else {
+            self.live_account.sync.request_error = Some(SyncRequestError::RequestFailed);
+        }
+        cx.notify();
+    }
+
     fn dispatch_sync_action(
         &mut self,
         action: SyncAction,
@@ -1699,27 +1755,19 @@ impl Workbench {
                         && self.live_account.sync.request_error().is_none()
                     {
                         self.open_sync_prompt(DialogKind::Reset, window, cx);
-                    } else if self.overlay == Some(crate::actions::Overlay::Settings) {
-                        if matches!(request, Some(SyncAction::EnableFresh(_)))
-                            && matches!(toast, Some(SyncNoticeKind::KeyCreated))
-                        {
-                            self.stage_live_sync_confirm(SyncConfirm::Copy, window, cx);
-                        } else if self
+                    } else if self.overlay == Some(crate::actions::Overlay::Settings)
+                        && self
                             .live_account
                             .sync
                             .snapshot()
                             .is_some_and(|s| s.handoff.is_some())
+                    {
+                        if watching == Some(DialogKind::Transfer) {
+                            self.open_sync_prompt(DialogKind::Transfer, window, cx);
+                        } else if watching == Some(DialogKind::Receive)
+                            || matches!(request, Some(SyncAction::Handoff(Transfer::Request, _)))
                         {
-                            if watching == Some(DialogKind::Transfer) {
-                                self.open_sync_prompt(DialogKind::Transfer, window, cx);
-                            } else if watching == Some(DialogKind::Receive)
-                                || matches!(
-                                    request,
-                                    Some(SyncAction::Handoff(Transfer::Request, _))
-                                )
-                            {
-                                self.open_sync_prompt(DialogKind::Receive, window, cx);
-                            }
+                            self.open_sync_prompt(DialogKind::Receive, window, cx);
                         }
                     }
                     self.load_live_sync(cx);
@@ -1861,7 +1909,24 @@ mod tests {
         assert!(state.can_dispatch(SyncAction::ResetVault, local));
         state.clear_transient_ui();
         assert!(!state.can_dispatch(SyncAction::ResetVault, local));
+        // Paused sync with a local key still permits reviewing and resetting the vault.
         active["preferences"]["enabled"] = json!(false);
+        let paused_review = parse_sync_snapshot(active.clone()).expect("paused reset review");
+        assert!(paused_review.reset_review);
+        let mut paused_state = SyncState {
+            snapshot: parse_sync_snapshot(json!({
+                "action":"sync", "state":"ready", "hasKey":true, "revision":5,
+                "preferences":{"enabled":false,"relayPush":false,"settings":true,
+                "clientPrefs":false,"usage":false,"layout":false,"terminal":false}
+            })),
+            ..Default::default()
+        };
+        assert!(paused_state.can_dispatch(SyncAction::ResetReview, local));
+        paused_state.begin(1, "project".into(), 11, SyncAction::ResetReview, local);
+        active["revision"] = json!(6);
+        paused_state.receive(1, 11, Some("project"), local, Ok(active.clone()));
+        assert!(paused_state.can_dispatch(SyncAction::ResetVault, local));
+        active["hasKey"] = json!(false);
         assert!(parse_sync_snapshot(active).is_none());
         for (action, name) in [
             (SyncAction::ResetReview, "syncResetReview"),
@@ -1873,6 +1938,41 @@ mod tests {
                 Some(json!({"action":name,"revision":4,"confirmed":true}))
             );
         }
+    }
+
+    #[test]
+    fn generation_mismatch_with_local_key_allows_restore_and_peer_handoff() {
+        let local = ctx(false, true, Some("owner@example.invalid"));
+        let generation_err = json!({
+            "action": "sync",
+            "state": "error",
+            "hasKey": true,
+            "revision": 7,
+            "problem": "generation",
+            "handoffPeers": ["Workstation"],
+            "preferences": {
+                "enabled": true,
+                "relayPush": false,
+                "settings": true,
+                "clientPrefs": false,
+                "usage": false,
+                "layout": false,
+                "terminal": false
+            }
+        });
+        let snapshot = parse_sync_snapshot(generation_err).expect("generation snapshot");
+        assert_eq!(snapshot.problem, Some(SyncProblem::Generation));
+        assert_eq!(
+            snapshot.handoff_peers.as_deref(),
+            Some(&["Workstation".to_string()][..])
+        );
+        let state = SyncState {
+            snapshot: Some(snapshot),
+            ..Default::default()
+        };
+        assert!(state.can_dispatch(SyncAction::Restore, local));
+        assert!(state.can_dispatch(SyncAction::Handoff(Transfer::Request, 0), local));
+        assert!(state.can_dispatch(SyncAction::ResetReview, local));
     }
 
     #[test]
@@ -2014,13 +2114,13 @@ mod tests {
         let snap = parse_sync_snapshot(projected.clone()).unwrap();
         assert_eq!(snap.preferences, Some(grant));
         let mut request = json!({});
-        SyncConfirm::SyncNow(grant.extras()).append_extras(&mut request);
+        grant.extras().append_to(true, &mut request);
         assert_eq!(request["extras"], json!(["clientPrefs", "clientOnly"]));
         let context = ctx(false, true, Some("owner@example.invalid"));
         let mut state = SyncState {
             snapshot: Some(snap),
             last_context: Some(context),
-            confirm: Some(SyncConfirm::SyncNow(grant.extras())),
+            confirm: Some(SyncConfirm::Create),
             ..Default::default()
         };
         projected["revision"] = json!(9);
@@ -2067,7 +2167,7 @@ mod tests {
                 ..Default::default()
             };
             let mut request = json!({});
-            SyncConfirm::SyncNow(extras).append_extras(&mut request);
+            extras.append_to(true, &mut request);
             assert_eq!(request["extras"], json!(["terminal", "clientPrefs", key]));
             SyncConfirm::Rollback(0, extras).append_extras(&mut request);
             assert_eq!(request["extras"], json!(["terminal"]));
@@ -2086,8 +2186,8 @@ mod tests {
         });
         sync.begin(0, "proj".into(), 3, SyncAction::Status, ctx);
         sync.receive(0, 3, Some("proj"), ctx, Ok(pending.clone()));
-        let confirm = SyncConfirm::Review(Decision::Approve, 0);
-        assert!(sync.can_dispatch(confirm.action(), ctx));
+        let review_action = SyncAction::Review(Decision::Approve, 0);
+        assert!(sync.can_dispatch(review_action, ctx));
         assert!(!sync.can_dispatch(SyncAction::Review(Decision::Approve, 1), ctx));
         assert!(sync.can_dispatch(SyncAction::Gate(Decision::Approve, 1), ctx));
         assert!(!sync.can_dispatch(SyncAction::Gate(Decision::Approve, 3), ctx));
@@ -2108,26 +2208,23 @@ mod tests {
         );
         assert!(!sync.can_dispatch(SyncAction::Review(Decision::Apply, 0), ctx));
         assert!(!sync.can_dispatch(
-            confirm.action(),
+            review_action,
             SyncContext {
                 remote: true,
                 ..ctx
             }
         ));
         assert_eq!(
-            build_request_payload(confirm.action(), Some(7), None),
+            build_request_payload(review_action, Some(7), None),
             Some(
                 json!({"action":"syncReview","choice":"approve","confirmed":true,"revision":7,"index":0})
             )
         );
-        assert!(build_request_payload(confirm.action(), None, None).is_none());
+        assert!(build_request_payload(review_action, None, None).is_none());
         let extras = sync.snapshot().unwrap().preferences.unwrap().extras();
-        for change in [
-            SyncConfirm::SyncNow(extras),
-            SyncConfirm::Rollback(0, extras),
-        ] {
+        for is_sync_now in [true, false] {
             let mut payload = json!({});
-            change.append_extras(&mut payload);
+            extras.append_to(is_sync_now, &mut payload);
             assert_eq!(payload["extras"], json!(["collections", "collectionsOnly"]));
         }
         for (field, value) in [
@@ -2468,5 +2565,42 @@ mod tests {
         assert!(sync.can_dispatch(SyncAction::Restore, alice));
         assert!(!sync.can_dispatch(SyncAction::SyncNow, alice));
         assert!(!sync.can_dispatch(SyncAction::Copy, alice));
+    }
+
+    #[test]
+    fn key_mismatch_with_existing_key_allows_restore_and_peer_handoff() {
+        let alice = ctx(false, true, Some("alice@example.test"));
+        let mut sync = SyncState::default();
+        sync.reconcile_context(alice);
+        sync.begin(0, "proj".into(), 70, SyncAction::Status, alice);
+        sync.receive(
+            0,
+            70,
+            Some("proj"),
+            alice,
+            Ok(json!({
+                "action": "sync",
+                "revision": 3,
+                "state": "error",
+                "hasKey": true,
+                "problem": "key",
+                "handoffPeers": ["Office Mac"]
+            })),
+        );
+        assert!(sync.can_dispatch(SyncAction::Restore, alice));
+        assert!(sync.can_dispatch(SyncAction::Handoff(Transfer::Request, 0), alice));
+        assert!(!sync.can_dispatch(SyncAction::Handoff(Transfer::Request, 1), alice));
+
+        // Once healthy again, existing key cannot be overwritten by restore or peer request.
+        sync.begin(0, "proj".into(), 71, SyncAction::Status, alice);
+        sync.receive(
+            0,
+            71,
+            Some("proj"),
+            alice,
+            sync_frame(4, "ready", true, None, None),
+        );
+        assert!(!sync.can_dispatch(SyncAction::Restore, alice));
+        assert!(!sync.can_dispatch(SyncAction::Handoff(Transfer::Request, 0), alice));
     }
 }

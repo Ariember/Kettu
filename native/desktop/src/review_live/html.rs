@@ -1,6 +1,6 @@
 //! Tier-2 HTML/SVG/Canvas GenUI card gating, strict untrusted result validation,
-//! and single-operation lifecycle state for isolated Windows WebView2 cards.
-use std::collections::{BTreeMap, HashSet};
+//! and single-operation lifecycle state for isolated HTML cards.
+use std::collections::HashSet;
 
 use gpui::Task;
 use serde::Deserialize;
@@ -20,16 +20,52 @@ pub(super) const MAX_ACTION_CHARS: usize = 64;
 pub(super) const MAX_LABEL_CHARS: usize = 160;
 pub(super) const MAX_SUMMARY_CHARS: usize = 300;
 pub(super) const MAX_TEXT_VALUE_CHARS: usize = 4000;
-pub(super) const MAX_LIST_ITEMS: usize = 64;
-pub(super) const MAX_LIST_ITEM_CHARS: usize = 256;
-
-/// Upper bound for complete, untruncated review in the native GPUI confirmation box.
-/// Results exceeding this budget are rejected rather than silently truncated.
-pub(super) const MAX_REVIEW_DISPLAY_CHARS: usize = 8192;
-pub(super) const MAX_REVIEW_DISPLAY_ROWS: usize = 128;
+pub(super) const MAX_LIST_ITEMS: usize = 200;
+pub(super) const MAX_LIST_ITEM_CHARS: usize = 4000;
 
 pub(super) fn supports_html_window_platform() -> bool {
-    cfg!(target_os = "windows")
+    cfg!(any(windows, target_os = "linux", target_os = "macos"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HtmlOpenMode {
+    Interactive,
+    ReadOnly,
+}
+
+pub(super) fn html_card_open_mode_for(
+    review: &Review,
+    genui: &GenUiCard,
+    platform_supported: bool,
+    live_ready: bool,
+    remote_workspace: bool,
+    has_anchor: bool,
+) -> Option<HtmlOpenMode> {
+    if !platform_supported || !live_ready || remote_workspace || !has_anchor {
+        return None;
+    }
+    if review.kind != ReviewKind::Genui || genui.mode != GenUiMode::Html {
+        return None;
+    }
+    let mode = match review.status {
+        ReviewStatus::Pending | ReviewStatus::Info => HtmlOpenMode::Interactive,
+        ReviewStatus::Applied | ReviewStatus::Declined => HtmlOpenMode::ReadOnly,
+        _ => return None,
+    };
+    if !matches!(
+        review.unsupported,
+        None | Some(ReviewUnsupported::UnsupportedKind)
+    ) {
+        return None;
+    }
+    if !genui
+        .blocked_reasons
+        .iter()
+        .all(|reason| reason == "html_mode_not_executed")
+    {
+        return None;
+    }
+    Some(mode)
 }
 
 pub(super) fn is_html_card_openable_for(
@@ -40,25 +76,15 @@ pub(super) fn is_html_card_openable_for(
     remote_workspace: bool,
     has_anchor: bool,
 ) -> bool {
-    if !platform_supported || !live_ready || remote_workspace || !has_anchor {
-        return false;
-    }
-    if review.kind != ReviewKind::Genui || genui.mode != GenUiMode::Html {
-        return false;
-    }
-    if !matches!(review.status, ReviewStatus::Pending | ReviewStatus::Info) {
-        return false;
-    }
-    if !matches!(
-        review.unsupported,
-        None | Some(ReviewUnsupported::UnsupportedKind)
-    ) {
-        return false;
-    }
-    genui
-        .blocked_reasons
-        .iter()
-        .all(|reason| reason == "html_mode_not_executed")
+    html_card_open_mode_for(
+        review,
+        genui,
+        platform_supported,
+        live_ready,
+        remote_workspace,
+        has_anchor,
+    )
+    .is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,18 +108,13 @@ pub(super) struct HtmlSubmitAction {
     pub label: Option<String>,
     pub summary: Option<String>,
     pub state: Map<String, Value>,
-    pub state_rows: Vec<(String, String)>,
     pub payload: Option<Map<String, Value>>,
-    pub payload_rows: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HtmlPendingAction {
     Dismiss,
-    Save {
-        state: Map<String, Value>,
-        state_rows: Vec<(String, String)>,
-    },
+    Save { state: Map<String, Value> },
     Submit(Box<HtmlSubmitAction>),
 }
 
@@ -174,13 +195,7 @@ fn contains_unsafe_display_char(s: &str, allow_newlines: bool) -> bool {
     })
 }
 
-struct ValidatedGenUiState {
-    state: Map<String, Value>,
-    rows: Vec<(String, String)>,
-    display_chars: usize,
-}
-
-fn validate_genui_state(value: &Value) -> Result<ValidatedGenUiState, HtmlParseError> {
+fn validate_genui_state(value: &Value) -> Result<Map<String, Value>, HtmlParseError> {
     let Some(obj) = value.as_object() else {
         return Err(HtmlParseError::Invalid);
     };
@@ -195,27 +210,17 @@ fn validate_genui_state(value: &Value) -> Result<ValidatedGenUiState, HtmlParseE
     }
 
     let mut clean = Map::with_capacity(obj.len());
-    let mut ordered = BTreeMap::new();
-    let mut display_chars = 0usize;
 
     for (key, raw_val) in obj {
         if !is_valid_genui_key(key) {
             return Err(HtmlParseError::Invalid);
         }
-        let formatted = match raw_val {
-            Value::Null => "null".to_owned(),
-            Value::Bool(b) => {
-                if *b {
-                    "true".to_owned()
-                } else {
-                    "false".to_owned()
-                }
-            }
+        match raw_val {
+            Value::Null | Value::Bool(_) => {}
             Value::Number(n) => {
                 if !n.as_f64().is_some_and(f64::is_finite) {
                     return Err(HtmlParseError::Invalid);
                 }
-                n.to_string()
             }
             Value::String(s) => {
                 if s.chars().count() > MAX_TEXT_VALUE_CHARS {
@@ -224,7 +229,6 @@ fn validate_genui_state(value: &Value) -> Result<ValidatedGenUiState, HtmlParseE
                 if contains_unsafe_display_char(s, true) {
                     return Err(HtmlParseError::Invalid);
                 }
-                s.clone()
             }
             Value::Array(items) => {
                 if items.len() > MAX_LIST_ITEMS {
@@ -241,23 +245,13 @@ fn validate_genui_state(value: &Value) -> Result<ValidatedGenUiState, HtmlParseE
                         return Err(HtmlParseError::Invalid);
                     }
                 }
-                serde_json::to_string(items).map_err(|_| HtmlParseError::Invalid)?
             }
             Value::Object(_) => return Err(HtmlParseError::Invalid),
-        };
-        display_chars = display_chars
-            .saturating_add(key.chars().count())
-            .saturating_add(formatted.chars().count());
+        }
         clean.insert(key.clone(), raw_val.clone());
-        ordered.insert(key.clone(), formatted);
     }
 
-    let rows: Vec<(String, String)> = ordered.into_iter().collect();
-    Ok(ValidatedGenUiState {
-        state: clean,
-        rows,
-        display_chars,
-    })
+    Ok(clean)
 }
 
 fn parse_optional_text(
@@ -314,15 +308,9 @@ pub(super) fn parse_window_result(raw: &str) -> Result<ParsedWindowResult, HtmlP
                 return Err(HtmlParseError::Invalid);
             }
             let raw_state = obj.get("state").ok_or(HtmlParseError::Invalid)?;
-            let validated = validate_genui_state(raw_state)?;
-            if validated.rows.len() > MAX_REVIEW_DISPLAY_ROWS
-                || validated.display_chars > MAX_REVIEW_DISPLAY_CHARS
-            {
-                return Err(HtmlParseError::TooLargeToReview);
-            }
+            let state = validate_genui_state(raw_state)?;
             Ok(ParsedWindowResult::Action(HtmlPendingAction::Save {
-                state: validated.state,
-                state_rows: validated.rows,
+                state,
             }))
         }
         "submit" => {
@@ -343,42 +331,20 @@ pub(super) fn parse_window_result(raw: &str) -> Result<ParsedWindowResult, HtmlP
             let label = parse_optional_text(obj, "label", MAX_LABEL_CHARS)?;
             let summary = parse_optional_text(obj, "summary", MAX_SUMMARY_CHARS)?;
             let raw_state = obj.get("state").ok_or(HtmlParseError::Invalid)?;
-            let validated_state = validate_genui_state(raw_state)?;
-            let (payload, payload_rows, payload_chars) = if let Some(raw_pay) = obj.get("payload") {
-                let validated_pay = validate_genui_state(raw_pay)?;
-                (
-                    Some(validated_pay.state),
-                    validated_pay.rows,
-                    validated_pay.display_chars,
-                )
+            let state = validate_genui_state(raw_state)?;
+            let payload = if let Some(raw_pay) = obj.get("payload") {
+                Some(validate_genui_state(raw_pay)?)
             } else {
-                (None, Vec::new(), 0)
+                None
             };
-
-            let total_rows = validated_state
-                .rows
-                .len()
-                .saturating_add(payload_rows.len());
-            let total_chars = action_raw
-                .chars()
-                .count()
-                .saturating_add(label.as_ref().map_or(0, |s| s.chars().count()))
-                .saturating_add(summary.as_ref().map_or(0, |s| s.chars().count()))
-                .saturating_add(validated_state.display_chars)
-                .saturating_add(payload_chars);
-            if total_rows > MAX_REVIEW_DISPLAY_ROWS || total_chars > MAX_REVIEW_DISPLAY_CHARS {
-                return Err(HtmlParseError::TooLargeToReview);
-            }
 
             Ok(ParsedWindowResult::Action(HtmlPendingAction::Submit(
                 Box::new(HtmlSubmitAction {
                     action: action_raw.to_owned(),
                     label,
                     summary,
-                    state: validated_state.state,
-                    state_rows: validated_state.rows,
+                    state,
                     payload,
-                    payload_rows,
                 }),
             )))
         }
@@ -398,6 +364,8 @@ pub(super) struct OpenHtmlResponse {
     pub handle: String,
     pub document: String,
     pub bridge_token: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,10 +435,9 @@ pub(super) struct HtmlCancelTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HtmlCardView<'a> {
+pub(super) enum HtmlCardView {
     Opening,
     WindowOpen,
-    Confirming(&'a HtmlPendingAction),
     Answering(ReviewDecision),
 }
 
@@ -489,13 +456,9 @@ enum HtmlPhase<G> {
         generation: u64,
         target: HtmlTarget,
         handle: String,
+        read_only: bool,
         _guard: G,
         _task: Option<Task<()>>,
-    },
-    Confirming {
-        target: HtmlTarget,
-        handle: String,
-        action: Box<HtmlPendingAction>,
     },
     Answering {
         token: u32,
@@ -570,7 +533,6 @@ impl<G> HtmlState<G> {
             HtmlPhase::Opening { target, .. }
             | HtmlPhase::WindowOpen { target, .. }
             | HtmlPhase::Answering { target, .. } => target,
-            HtmlPhase::Confirming { .. } => return false,
         };
         !anchor.is_some_and(|a| target.matches(row_id, a, digest))
     }
@@ -580,18 +542,13 @@ impl<G> HtmlState<G> {
         row_id: usize,
         anchor: &str,
         digest: &str,
-    ) -> Option<HtmlCardView<'_>> {
+    ) -> Option<HtmlCardView> {
         match self.phase.as_ref()? {
             HtmlPhase::Opening { target, .. } if target.matches(row_id, anchor, digest) => {
                 Some(HtmlCardView::Opening)
             }
             HtmlPhase::WindowOpen { target, .. } if target.matches(row_id, anchor, digest) => {
                 Some(HtmlCardView::WindowOpen)
-            }
-            HtmlPhase::Confirming { target, action, .. }
-                if target.matches(row_id, anchor, digest) =>
-            {
-                Some(HtmlCardView::Confirming(action.as_ref()))
             }
             HtmlPhase::Answering {
                 target, decision, ..
@@ -602,9 +559,9 @@ impl<G> HtmlState<G> {
 
     pub(super) fn active_cancellable_target(&self) -> Option<&HtmlTarget> {
         match self.phase.as_ref()? {
-            HtmlPhase::Opening { target, .. }
-            | HtmlPhase::WindowOpen { target, .. }
-            | HtmlPhase::Confirming { target, .. } => Some(target),
+            HtmlPhase::Opening { target, .. } | HtmlPhase::WindowOpen { target, .. } => {
+                Some(target)
+            }
             HtmlPhase::Answering { .. } => None,
         }
     }
@@ -630,6 +587,7 @@ impl<G> HtmlState<G> {
         &mut self,
         target: HtmlTarget,
         handle: String,
+        read_only: bool,
         guard: G,
         task: Option<Task<()>>,
     ) -> u64 {
@@ -639,6 +597,7 @@ impl<G> HtmlState<G> {
             generation,
             target,
             handle,
+            read_only,
             _guard: guard,
             _task: task,
         });
@@ -657,52 +616,24 @@ impl<G> HtmlState<G> {
         }
     }
 
-    pub(super) fn take_window_open(&mut self, generation: u64) -> Option<(HtmlTarget, String)> {
+    pub(super) fn take_window_open(
+        &mut self,
+        generation: u64,
+    ) -> Option<(HtmlTarget, String, bool)> {
         if matches!(
             self.phase,
             Some(HtmlPhase::WindowOpen { generation: g, .. }) if g == generation
         ) {
-            let Some(HtmlPhase::WindowOpen { target, handle, .. }) = self.phase.take() else {
-                unreachable!();
-            };
-            return Some((target, handle));
-        }
-        None
-    }
-
-    pub(super) fn enter_confirming(
-        &mut self,
-        target: HtmlTarget,
-        handle: String,
-        action: HtmlPendingAction,
-    ) {
-        self.phase = Some(HtmlPhase::Confirming {
-            target,
-            handle,
-            action: Box::new(action),
-        });
-    }
-
-    pub(super) fn take_confirming_matching(
-        &mut self,
-        row_id: usize,
-        anchor: &str,
-        digest: &str,
-    ) -> Option<(HtmlTarget, String, HtmlPendingAction)> {
-        if matches!(
-            self.phase,
-            Some(HtmlPhase::Confirming { ref target, .. })
-                if target.matches(row_id, anchor, digest)
-        ) {
-            let Some(HtmlPhase::Confirming {
+            let Some(HtmlPhase::WindowOpen {
                 target,
                 handle,
-                action,
+                read_only,
+                ..
             }) = self.phase.take()
             else {
                 unreachable!();
             };
-            return Some((target, handle, *action));
+            return Some((target, handle, read_only));
         }
         None
     }
@@ -736,11 +667,7 @@ impl<G> HtmlState<G> {
     pub(super) fn cancel_active(&mut self) -> Option<HtmlCancelTarget> {
         let should_clear = matches!(
             self.phase,
-            Some(
-                HtmlPhase::Opening { .. }
-                    | HtmlPhase::WindowOpen { .. }
-                    | HtmlPhase::Confirming { .. }
-            )
+            Some(HtmlPhase::Opening { .. } | HtmlPhase::WindowOpen { .. })
         );
         if !should_clear {
             return None;
@@ -750,8 +677,7 @@ impl<G> HtmlState<G> {
                 self.cancelled_open_tokens.insert(token);
                 None
             }
-            HtmlPhase::WindowOpen { target, handle, .. }
-            | HtmlPhase::Confirming { target, handle, .. } => Some(HtmlCancelTarget {
+            HtmlPhase::WindowOpen { target, handle, .. } => Some(HtmlCancelTarget {
                 row_id: target.row_id,
                 anchor: target.anchor,
                 digest: target.digest,
@@ -794,6 +720,86 @@ impl<G> HtmlState<G> {
     }
 }
 
+pub(super) fn parse_decision_render_push(
+    payload: &serde_json::Value,
+) -> Option<(u64, Option<(String, u32, u32)>)> {
+    let call_id = payload["callId"].as_u64()?;
+    let doc = payload["document"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let target = doc.map(|document| {
+        let width = payload["width"].as_u64().unwrap_or(720).clamp(120, 1_600) as u32;
+        let height = payload["height"].as_u64().unwrap_or(480).clamp(120, 2_400) as u32;
+        (document, width, height)
+    });
+    Some((call_id, target))
+}
+
+pub(super) fn build_decision_render_answer(
+    call_id: u64,
+    rendered: Result<crate::artifacts_live::frame_window::CapturedPng, &'static str>,
+) -> serde_json::Value {
+    match rendered {
+        Ok(captured) => serde_json::json!({
+            "action": "decisionRenderAnswer",
+            "callId": call_id,
+            "pngBase64": crate::base64::encode_base64(&captured.png_bytes),
+            "width": captured.width,
+            "height": captured.height,
+        }),
+        Err(_) => serde_json::json!({
+            "action": "decisionRenderAnswer",
+            "callId": call_id,
+            "pngBase64": serde_json::Value::Null,
+        }),
+    }
+}
+
+impl crate::Workbench {
+    /// Handles a `decisionRenderRequest` push from `live-service` (`host:decision-render`) by
+    /// rendering the offline sandboxed HTML document to PNG on a background thread and replying
+    /// with `action: "decisionRenderAnswer"` (or `pngBase64: null` on failure).
+    pub(crate) fn handle_live_decision_render_push(
+        &mut self,
+        payload: &serde_json::Value,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.is_remote_workspace() {
+            return;
+        }
+        let Some((call_id, target)) = parse_decision_render_push(payload) else {
+            return;
+        };
+        let Some((document, width, height)) = target else {
+            if self.live.is_some() && self.services_ready() {
+                let answer = build_decision_render_answer(call_id, Err("request_failed"));
+                let _ = self.send_service("review", 0, answer, cx);
+            }
+            return;
+        };
+        let zh = self.theme.zh;
+
+        cx.spawn(async move |this, cx| {
+            let rendered = cx
+                .background_executor()
+                .spawn(async move {
+                    super::html_window::render_decision_html_png(document, width, height, zh)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.live.is_none() || !app.services_ready() {
+                    return;
+                }
+                let answer = build_decision_render_answer(call_id, rendered);
+                let _ = app.send_service("review", 0, answer, cx);
+            });
+        })
+        .detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -832,6 +838,8 @@ mod tests {
             charts: Vec::new(),
             submit_actions: Vec::new(),
             can_save: false,
+            can_promote: false,
+            has_artifact: false,
             blocked_reasons: blocked,
         };
         let review = Review {
@@ -849,12 +857,25 @@ mod tests {
             actions: Vec::new(),
             unsupported,
             genui: Some(card.clone()),
+            decision_versions: Vec::new(),
+            ssh_access: None,
+            ssh_exec: None,
+            bot_target: None,
+            bot_channel_reply: None,
+            bot_delivery: None,
+            bot_handoff_result: None,
+            bot_links: Vec::new(),
+            work_options: Vec::new(),
+            work_questions: Vec::new(),
+            work_elicitation: None,
+            file_access: None,
+            market_publish: None,
         };
         (review, card)
     }
 
     #[test]
-    fn html_openable_allows_active_and_waiting_only_on_windows_local_live() {
+    fn html_openable_allows_active_and_waiting_on_supported_local_desktops() {
         let (waiting, waiting_card) = html_review(
             ReviewStatus::Pending,
             Some(ReviewUnsupported::UnsupportedKind),
@@ -879,7 +900,7 @@ mod tests {
             true
         ));
 
-        // Non-Windows, demo/test-host, remote workspace, missing anchor -> fallback only.
+        // An unavailable renderer, disconnected host or missing anchor cannot open a window.
         assert!(!is_html_card_openable_for(
             &waiting,
             &waiting_card,
@@ -913,15 +934,27 @@ mod tests {
             false
         ));
 
-        // Terminal states or real blockers degrade safely to fallback only.
+        // Settled submitted/dismissed HTML cards open read-only; expired/ended/failed stay fallback only.
+        for settled in [ReviewStatus::Applied, ReviewStatus::Declined] {
+            let (rev, card) = html_review(settled, None, Vec::new());
+            assert_eq!(
+                html_card_open_mode_for(&rev, &card, true, true, false, true),
+                Some(HtmlOpenMode::ReadOnly)
+            );
+            assert!(is_html_card_openable_for(
+                &rev, &card, true, true, false, true
+            ));
+        }
         for terminal in [
-            ReviewStatus::Applied,
-            ReviewStatus::Declined,
             ReviewStatus::Expired,
             ReviewStatus::Ended,
             ReviewStatus::Failed,
         ] {
             let (rev, card) = html_review(terminal, None, Vec::new());
+            assert_eq!(
+                html_card_open_mode_for(&rev, &card, true, true, false, true),
+                None
+            );
             assert!(!is_html_card_openable_for(
                 &rev, &card, true, true, false, true
             ));
@@ -965,20 +998,14 @@ mod tests {
         );
 
         let save_raw = r#"{"kind":"save","state":{"count":3,"tags":["a","b"],"enabled":true}}"#;
-        let Ok(ParsedWindowResult::Action(HtmlPendingAction::Save { state, state_rows })) =
+        let Ok(ParsedWindowResult::Action(HtmlPendingAction::Save { state })) =
             parse_window_result(save_raw)
         else {
             panic!("expected valid save result");
         };
         assert_eq!(state.get("count"), Some(&json!(3)));
-        assert_eq!(
-            state_rows,
-            vec![
-                ("count".into(), "3".into()),
-                ("enabled".into(), "true".into()),
-                ("tags".into(), r#"["a","b"]"#.into()),
-            ]
-        );
+        assert_eq!(state.get("enabled"), Some(&json!(true)));
+        assert_eq!(state.get("tags"), Some(&json!(["a", "b"])));
 
         let submit_raw = r#"{"kind":"submit","action":"apply_plan","label":"Apply","summary":"2 pods","state":{"env":"staging"},"payload":{"dryRun":false}}"#;
         let Ok(ParsedWindowResult::Action(action)) = parse_window_result(submit_raw) else {
@@ -1017,12 +1044,22 @@ mod tests {
             Err(HtmlParseError::Invalid)
         );
 
-        // Oversized review payload is rejected explicitly rather than silently truncated.
-        let mut big = Map::new();
+        // Valid states within @shared/genui 32 KiB budget succeed (no artificial 8 KiB review-box cap).
+        let mut medium = Map::new();
         for i in 0..4 {
-            big.insert(format!("k{i}"), Value::String("x".repeat(3000)));
+            medium.insert(format!("k{i}"), Value::String("x".repeat(3000)));
         }
-        let oversized = serde_json::to_string(&json!({ "kind": "save", "state": big })).unwrap();
+        let within_budget =
+            serde_json::to_string(&json!({ "kind": "save", "state": medium })).unwrap();
+        assert!(parse_window_result(&within_budget).is_ok());
+
+        // States exceeding the 32 KiB @shared/genui state limit are still rejected explicitly.
+        let mut too_big = Map::new();
+        for i in 0..10 {
+            too_big.insert(format!("k{i}"), Value::String("x".repeat(3800)));
+        }
+        let oversized =
+            serde_json::to_string(&json!({ "kind": "save", "state": too_big })).unwrap();
         assert_eq!(
             parse_window_result(&oversized),
             Err(HtmlParseError::TooLargeToReview)
@@ -1045,6 +1082,7 @@ mod tests {
         let generation = state.enter_window_open(
             target.clone(),
             handle.clone(),
+            false,
             TestGuard(dropped.clone()),
             None,
         );
@@ -1073,5 +1111,52 @@ mod tests {
             Some(HtmlOpenTokenMatch::Cancelled)
         );
         assert!(!state.is_open_or_cancelled_token(77));
+    }
+
+    #[test]
+    fn decision_render_push_parser_and_answer_builder_handle_valid_and_error_cases() {
+        assert_eq!(parse_decision_render_push(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_decision_render_push(&serde_json::json!({
+                "callId": 42,
+                "document": "   "
+            })),
+            Some((42, None))
+        );
+        assert_eq!(
+            parse_decision_render_push(&serde_json::json!({
+                "callId": 43,
+                "document": "<!doctype html><html><body>Hi</body></html>",
+                "width": 50,
+                "height": 9000
+            })),
+            Some((
+                43,
+                Some((
+                    "<!doctype html><html><body>Hi</body></html>".into(),
+                    120,
+                    2400
+                ))
+            ))
+        );
+
+        let ok_answer = build_decision_render_answer(
+            43,
+            Ok(crate::artifacts_live::frame_window::CapturedPng {
+                png_bytes: vec![0x89, 0x50, 0x4e, 0x47],
+                width: 320,
+                height: 200,
+            }),
+        );
+        assert_eq!(ok_answer["action"], "decisionRenderAnswer");
+        assert_eq!(ok_answer["callId"], 43);
+        assert_eq!(ok_answer["pngBase64"], "iVBORw==");
+        assert_eq!(ok_answer["width"], 320);
+        assert_eq!(ok_answer["height"], 200);
+
+        let err_answer = build_decision_render_answer(44, Err("unsupported_op"));
+        assert_eq!(err_answer["action"], "decisionRenderAnswer");
+        assert_eq!(err_answer["callId"], 44);
+        assert!(err_answer["pngBase64"].is_null());
     }
 }

@@ -1,7 +1,9 @@
-//! Live session handoff, delegation, and native branch switching state and
-//! service responses for GPUI `--live` mode (`sessions.switchAgent`,
-//! `sessions.delegateAgents`, `sessions.delegate`, `sessions.branches`,
-//! `sessions.switchBranch`).
+//! Live session handoff, delegation (local & cross-host), and native branch
+//! switching state and service responses for GPUI `--live` mode
+//! (`sessions.switchAgent`, `sessions.delegateAgents`, `sessions.delegate`,
+//! `sessions.dispatchRemote`, `sessions.branches`, `sessions.switchBranch`).
+mod branch_bar;
+mod cross_host;
 mod view;
 
 use std::collections::BTreeMap;
@@ -18,10 +20,20 @@ use crate::{
     ui::Theme,
 };
 
-pub(super) const MAX_HANDOFF_TEXT_CHARS: usize = 64 * 1024;
+const MAX_HANDOFF_TEXT_CHARS: usize = 64 * 1024;
+
+/// Composer `+` menu / delegation switcher availability summary
+/// (mirrors upstream `CrossHostMenuState` in `cross-host-delegation.ts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CrossHostMenuState {
+    pub visible: bool,
+    pub disabled: bool,
+    pub all_offline: bool,
+    pub online_count: usize,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum HandoffTab {
+enum HandoffTab {
     #[default]
     SwitchAgent,
     Delegate,
@@ -30,118 +42,128 @@ pub(super) enum HandoffTab {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct HandoffSessionInfo {
+struct HandoffSessionInfo {
     #[serde(default)]
-    pub title: Option<String>,
-    pub agent_id: String,
-    pub agent_name: String,
-    pub idle: bool,
+    title: Option<String>,
+    agent_id: String,
+    agent_name: String,
+    idle: bool,
     #[serde(default)]
-    pub has_background_work: bool,
+    has_background_work: bool,
     #[serde(default)]
-    pub rewound: bool,
+    rewound: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SwitchTarget {
-    pub id: String,
-    pub name: String,
-    pub harness_name: String,
-    pub state: String,
+struct SwitchTarget {
+    id: String,
+    name: String,
+    harness_name: String,
+    state: String,
     #[serde(default)]
-    pub is_current: bool,
+    is_current: bool,
 }
 
 impl SwitchTarget {
-    pub(super) fn selectable(&self) -> bool {
+    fn selectable(&self) -> bool {
         !self.is_current && matches!(self.state.as_str(), "available" | "unchecked")
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SwitchSection {
-    pub can_switch: bool,
+struct SwitchSection {
+    can_switch: bool,
     #[serde(default)]
-    pub reason: Option<String>,
+    reason: Option<String>,
     #[serde(default)]
-    pub targets: Vec<SwitchTarget>,
+    targets: Vec<SwitchTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct DelegateTarget {
-    pub id: String,
-    pub name: String,
-    pub harness_name: String,
+struct DelegateTarget {
+    id: String,
+    name: String,
+    harness_name: String,
     #[serde(default)]
-    pub is_current: bool,
-    pub status: String,
+    is_current: bool,
+    status: String,
     #[serde(default)]
-    pub inherited_mode_name: Option<String>,
+    inherited_mode_name: Option<String>,
     #[serde(default)]
-    pub inherited_mode_full_access: bool,
+    inherited_mode_full_access: bool,
 }
 
 impl DelegateTarget {
-    pub(super) fn selectable(&self) -> bool {
+    fn selectable(&self) -> bool {
         self.status == "ready"
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct DelegateSection {
-    pub can_delegate: bool,
+struct DelegateSection {
+    can_delegate: bool,
     #[serde(default)]
-    pub reason: Option<String>,
+    reason: Option<String>,
     #[serde(default)]
-    pub error: Option<String>,
+    error: Option<String>,
     #[serde(default)]
-    pub targets: Vec<DelegateTarget>,
+    targets: Vec<DelegateTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct BranchNode {
-    pub id: String,
+struct BranchNode {
+    id: String,
     #[serde(default)]
-    pub label: Option<String>,
+    label: Option<String>,
     #[serde(default)]
-    pub preview: String,
+    preview: String,
     #[serde(default)]
-    pub turn_count: u32,
+    preview_role: Option<String>,
     #[serde(default)]
-    pub depth: u32,
+    timestamp: Option<i64>,
     #[serde(default)]
-    pub is_current: bool,
+    turn_count: u32,
     #[serde(default)]
-    pub on_active_path: bool,
+    depth: u32,
+    #[serde(default)]
+    is_leaf: bool,
+    #[serde(default)]
+    is_current: bool,
+    #[serde(default)]
+    on_active_path: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BranchesSection {
+    supported: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    branch_count: u32,
+    #[serde(default)]
+    has_branches: bool,
+    #[serde(default)]
+    nodes: Vec<BranchNode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct BranchesSection {
-    pub supported: bool,
+struct HandoffSnapshot {
+    version: u32,
+    session: HandoffSessionInfo,
+    switch_agent: SwitchSection,
+    delegate: DelegateSection,
+    branches: BranchesSection,
     #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub branch_count: u32,
-    #[serde(default)]
-    pub nodes: Vec<BranchNode>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct HandoffSnapshot {
-    pub version: u32,
-    pub session: HandoffSessionInfo,
-    pub switch_agent: SwitchSection,
-    pub delegate: DelegateSection,
-    pub branches: BranchesSection,
+    cross_host: cross_host::CrossHostSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,58 +189,34 @@ struct DelegateReply {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SwitchBranchReply {
-    action: String,
-    version: u32,
-    branch_id: String,
-    branches: BranchesSection,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 enum PushEvent {
     Changed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ActionKind {
+enum ActionKind {
     SwitchAgent,
     Delegate,
-    SwitchBranch,
+    CrossHostDelegate,
+}
+
+/// Upstream `<SwitchConfirm>` confirmation step shown ONLY when switching agents
+/// while background work is active in the current session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwitchBackgroundConfirm {
+    version: u32,
+    agent_id: String,
+    agent_name: String,
+    text: String,
+    summarize: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ConfirmPlan {
-    SwitchAgent {
-        version: u32,
-        agent_id: String,
-        agent_name: String,
-        text: String,
-        summarize: bool,
-        has_background_work: bool,
-    },
-    Delegate {
-        version: u32,
-        agent_id: String,
-        agent_name: String,
-        text: String,
-        inherited_mode_name: Option<String>,
-        inherited_mode_full_access: bool,
-    },
-    SwitchBranch {
-        version: u32,
-        branch_id: String,
-        label: Option<String>,
-        preview: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PendingAction {
-    pub token: u32,
-    pub kind: ActionKind,
-    pub target_agent_id: Option<String>,
+struct PendingAction {
+    token: u32,
+    kind: ActionKind,
+    target_agent_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -235,32 +233,35 @@ enum ActionOutcome {
     DelegatedNeedsRefresh {
         agent_name: String,
     },
-    SwitchedBranch,
+    CrossHostDelegated(cross_host::DispatchedOutcome),
     Failed(String),
 }
 
 #[derive(Default)]
 pub(crate) struct State {
-    pub(super) bound_row: Option<usize>,
-    pub(super) bound_session_key: Option<String>,
-    pub(super) tab: HandoffTab,
-    pub(super) loading: bool,
+    bound_row: Option<usize>,
+    bound_session_key: Option<String>,
+    tab: HandoffTab,
+    loading: bool,
     inspect_token: Option<u32>,
     dirty: bool,
-    pub(super) snapshot: Option<HandoffSnapshot>,
-    pub(super) load_error: Option<String>,
-    pub(super) selected_switch_agent: Option<String>,
-    pub(super) selected_delegate_agent: Option<String>,
-    pub(super) summarize: bool,
-    pub(super) confirm: Option<ConfirmPlan>,
-    pub(super) action_pending: Option<PendingAction>,
-    pub(super) action_error: Option<String>,
-    pub(super) drafts: BTreeMap<String, String>,
-    pub(super) input: Option<Entity<TextareaState>>,
+    snapshot: Option<HandoffSnapshot>,
+    load_error: Option<String>,
+    selected_switch_agent: Option<String>,
+    selected_delegate_agent: Option<String>,
+    summarize: bool,
+    confirm: Option<SwitchBackgroundConfirm>,
+    action_pending: Option<PendingAction>,
+    action_error: Option<String>,
+    drafts: BTreeMap<String, String>,
+    prefilled_composer_text: Option<String>,
+    input: Option<Entity<TextareaState>>,
     input_locale_zh: Option<bool>,
     syncing_input: bool,
     subscriptions: Vec<Subscription>,
-    pub(super) scroll: ScrollHandle,
+    scroll: ScrollHandle,
+    branch_bar: branch_bar::BranchBarState,
+    cross_host: cross_host::CrossHostState,
 }
 
 impl State {
@@ -276,9 +277,11 @@ impl State {
         self.confirm = None;
         self.action_pending = None;
         self.action_error = None;
+        self.prefilled_composer_text = None;
+        self.cross_host.reset_row_state();
     }
 
-    pub(super) fn bind_session(&mut self, row: usize, session_key: Option<&str>) -> bool {
+    fn bind_session(&mut self, row: usize, session_key: Option<&str>) -> bool {
         let next_key = session_key.map(str::to_owned);
         if self.bound_row == Some(row) && self.bound_session_key == next_key {
             return false;
@@ -289,7 +292,7 @@ impl State {
         true
     }
 
-    pub(super) fn current_draft(&self) -> &str {
+    fn current_draft(&self) -> &str {
         self.bound_session_key
             .as_deref()
             .and_then(|key| self.drafts.get(key))
@@ -297,7 +300,7 @@ impl State {
             .unwrap_or("")
     }
 
-    pub(super) fn set_draft(&mut self, text: String) {
+    fn set_draft(&mut self, text: String) {
         if let Some(key) = self.bound_session_key.clone() {
             if text.is_empty() {
                 self.drafts.remove(&key);
@@ -348,15 +351,11 @@ impl State {
                 .find(|t| t.selectable())
                 .map(|t| t.id.clone());
         }
-        if let Some(confirm) = &self.confirm {
-            let matches_version = match confirm {
-                ConfirmPlan::SwitchAgent { version, .. }
-                | ConfirmPlan::Delegate { version, .. }
-                | ConfirmPlan::SwitchBranch { version, .. } => *version == snap.version,
-            };
-            if !matches_version {
-                self.confirm = None;
-            }
+        self.cross_host.reconcile_hosts(&snap.cross_host);
+        if let Some(confirm) = &self.confirm
+            && confirm.version != snap.version
+        {
+            self.confirm = None;
         }
     }
 
@@ -490,23 +489,33 @@ impl State {
                         Some(ActionOutcome::Failed(code))
                     }
                 },
-                ActionKind::SwitchBranch => {
-                    match serde_json::from_value::<SwitchBranchReply>(value) {
+                ActionKind::CrossHostDelegate => {
+                    match serde_json::from_value::<cross_host::CrossHostDelegateReply>(value) {
                         Ok(reply)
-                            if reply.action == "switchBranch" && !reply.branch_id.is_empty() =>
+                            if reply.action == "crossHostDelegate"
+                                && !reply.delegation_id.is_empty()
+                                && !reply.target_session_id.is_empty()
+                                && pending.target_agent_id.as_deref()
+                                    == Some(reply.target_agent_id.as_str()) =>
                         {
                             self.confirm = None;
                             self.action_error = None;
-                            if let Some(snap) = self.snapshot.as_mut() {
-                                snap.version = reply.version;
-                                snap.branches = reply.branches;
-                            } else {
-                                self.dirty = true;
-                            }
-                            Some(ActionOutcome::SwitchedBranch)
+                            self.dirty = true;
+                            self.clear_current_draft();
+                            let key = self.bound_session_key.clone();
+                            self.cross_host.clear_context(key.as_deref());
+                            let outcome = cross_host::DispatchedOutcome {
+                                target_host_id: reply.target_host_id,
+                                target_host_name: reply.target_host_name,
+                                target_session_id: reply.target_session_id,
+                                target_title: reply.target_title,
+                            };
+                            self.cross_host.last_dispatched = Some(outcome.clone());
+                            Some(ActionOutcome::CrossHostDelegated(outcome))
                         }
                         _ => {
-                            let code = "request_failed".to_owned();
+                            let code = "conflict".to_owned();
+                            self.dirty = true;
                             self.action_error = Some(code.clone());
                             Some(ActionOutcome::Failed(code))
                         }
@@ -517,7 +526,7 @@ impl State {
                 let code = non_empty_code(code);
                 if matches!(
                     code.as_str(),
-                    "conflict" | "session_busy" | "session_closed"
+                    "conflict" | "session_busy" | "session_closed" | "agent_unavailable"
                 ) {
                     self.confirm = None;
                     self.dirty = true;
@@ -538,21 +547,52 @@ fn non_empty_code(code: String) -> String {
     }
 }
 
-pub(super) fn session_eligible(session: &Session) -> bool {
-    !session.archived
-        && !session.running
-        && !session.waiting
-        && !session.queue.has_messages()
-        && session.session_available()
-        && !session.live.is_draft()
-        && session.live.session_key().is_some()
+fn session_bindable_flags(archived: bool, available: bool, is_draft: bool, has_key: bool) -> bool {
+    !archived && available && !is_draft && has_key
+}
+
+fn session_eligible_flags(
+    bindable: bool,
+    running: bool,
+    waiting: bool,
+    has_queued: bool,
+    status: Option<LiveStatus>,
+) -> bool {
+    bindable
+        && !running
+        && !waiting
+        && !has_queued
         && !matches!(
-            session.host_info.status,
+            status,
             Some(LiveStatus::Starting | LiveStatus::Running | LiveStatus::AwaitingPermission)
         )
 }
 
-pub(super) fn error_label(code: &str, t: Theme) -> &'static str {
+/// Whether a session can open the Handoff dialog and be inspected by the host
+/// (includes actively running sessions so cross-host delegation and branch
+/// viewing remain reachable, matching upstream).
+fn session_bindable(session: &Session) -> bool {
+    session_bindable_flags(
+        session.archived,
+        session.session_available(),
+        session.live.is_draft(),
+        session.live.session_key().is_some(),
+    )
+}
+
+/// Whether a session is idle and ready for in-place agent switching or local
+/// delegation (host-side `sessions.switchAgent` / `sessions.delegate`).
+fn session_eligible(session: &Session) -> bool {
+    session_eligible_flags(
+        session_bindable(session),
+        session.running,
+        session.waiting,
+        session.queue.has_messages(),
+        session.host_info.status,
+    )
+}
+
+fn error_label(code: &str, t: Theme) -> &'static str {
     match code {
         "conflict" => t.tr(
             "Session or agent state changed. Refreshed the latest host state; review before confirming.",
@@ -583,6 +623,18 @@ pub(super) fn error_label(code: &str, t: Theme) -> &'static str {
 }
 
 impl Workbench {
+    /// Whether the Composer `+` menu should offer local "Delegate to agent…"
+    /// (mirrors upstream `canOfferDelegation` in `delegation.ts`).
+    pub(crate) fn can_open_local_delegation(&self, id: usize) -> bool {
+        if self.live.is_none() {
+            return false;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        session_bindable(session) && !session.live.is_child()
+    }
+
     pub(crate) fn open_handoff(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let t = self.theme;
         if self.live.is_none() {
@@ -598,11 +650,11 @@ impl Workbench {
         if id >= self.sessions.len() {
             return;
         }
-        if !session_eligible(&self.sessions[id]) {
+        if !session_bindable(&self.sessions[id]) {
             self.notice(
                 t.tr(
-                    "Open a saved, idle session before handing off or switching branches.",
-                    "请针对已保存且静止的会话执行交接或分支切换。",
+                    "Open a saved, active session before handing off or switching branches.",
+                    "请先打开已保存且未归档的活动会话后再交接或切换分支。",
                 ),
                 cx,
             );
@@ -621,7 +673,74 @@ impl Workbench {
         self.live_handoff.action_error = None;
         self.live_handoff.dirty = true;
         self.ensure_handoff_input(window, cx);
+        self.ensure_cross_host_context_input(window, cx);
         self.sync_handoff_input_from_draft(window, cx);
+        self.sync_cross_host_context_input(window, cx);
+        self.overlay = Some(Overlay::Handoff);
+        self.focus.focus(window, cx);
+        if self.sessions[self.active].live.current() {
+            self.request_handoff_inspect(cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens the Handoff dialog directly on Delegate -> This computer,
+    /// pre-filling the task prompt from the composer draft when empty.
+    pub(crate) fn open_local_delegation(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.theme;
+        if self.live.is_none() {
+            self.notice(
+                t.tr(
+                    "Delegation is only available with local services.",
+                    "智能体委派仅在本机服务模式下可用。",
+                ),
+                cx,
+            );
+            return;
+        }
+        if id >= self.sessions.len() {
+            return;
+        }
+        if !session_bindable(&self.sessions[id]) || self.sessions[id].live.is_child() {
+            self.notice(
+                t.tr(
+                    "Open a saved, top-level session before delegating to another agent.",
+                    "请先打开已保存且未归档的顶层会话后再委派给其他智能体。",
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.active != id {
+            self.open_session(id, window, cx);
+        }
+        let session_key = self.sessions[self.active]
+            .live
+            .session_key()
+            .map(str::to_owned);
+        self.live_handoff
+            .bind_session(self.active, session_key.as_deref());
+        self.live_handoff.tab = HandoffTab::Delegate;
+        self.live_handoff.cross_host.scope = cross_host::DelegateScope::Local;
+        self.live_handoff.confirm = None;
+        self.live_handoff.action_error = None;
+        self.live_handoff.dirty = true;
+        if self.live_handoff.current_draft().trim().is_empty() {
+            let composer_text = self.composer.value(cx);
+            if !composer_text.trim().is_empty() {
+                self.live_handoff.prefilled_composer_text = Some(composer_text.clone());
+                self.live_handoff.set_draft(composer_text);
+            }
+        }
+        self.ensure_handoff_input(window, cx);
+        self.ensure_cross_host_context_input(window, cx);
+        self.sync_handoff_input_from_draft(window, cx);
+        self.sync_cross_host_context_input(window, cx);
         self.overlay = Some(Overlay::Handoff);
         self.focus.focus(window, cx);
         if self.sessions[self.active].live.current() {
@@ -638,7 +757,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_handoff_input(window, cx);
+        self.ensure_cross_host_context_input(window, cx);
         self.ensure_handoff_loaded(window, cx);
+        self.maybe_fetch_cross_host_target(cx);
         view::render(self, w, h, cx)
     }
 
@@ -655,13 +776,72 @@ impl Workbench {
         }
         let session_key = self.sessions[id].live.session_key().map(str::to_owned);
         if token == 0 {
-            if self
+            let modal_changed = self
                 .live_handoff
-                .receive_push(id, session_key.as_deref(), result)
-            {
+                .receive_push(id, session_key.as_deref(), result);
+            let bar_changed = self
+                .live_handoff
+                .branch_bar
+                .mark_dirty_if_bound(id, session_key.as_deref());
+            if modal_changed || bar_changed {
                 if self.overlay == Some(Overlay::Handoff) && self.live_handoff.needs_inspect() {
                     self.request_handoff_inspect(cx);
+                } else if bar_changed && self.live_handoff.branch_bar.needs_fetch() {
+                    self.request_live_branches(id, cx);
                 }
+                cx.notify();
+            }
+            return;
+        }
+        if self.live_handoff.branch_bar.fetch_token == Some(token) {
+            if self
+                .live_handoff
+                .branch_bar
+                .receive_fetch(id, token, session_key.as_deref(), result)
+            {
+                cx.notify();
+            }
+            return;
+        }
+        if self.live_handoff.branch_bar.switch_token == Some(token) {
+            if let Some(outcome) = self.live_handoff.branch_bar.receive_switch(
+                id,
+                token,
+                session_key.as_deref(),
+                result,
+            ) {
+                let t = self.theme;
+                match outcome {
+                    Ok(_) => {
+                        if let Some(snap) = self.live_handoff.snapshot.as_mut() {
+                            snap.version = self.live_handoff.branch_bar.version;
+                            snap.branches = self.live_handoff.branch_bar.branches.clone();
+                        }
+                        self.sync_live_sessions(cx);
+                        self.notice(
+                            t.tr("Switched native session branch.", "已切换会话原生分支。"),
+                            cx,
+                        );
+                    }
+                    Err(code) => {
+                        if matches!(
+                            code.as_str(),
+                            "conflict" | "session_busy" | "session_closed"
+                        ) {
+                            self.request_live_branches(id, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if self.live_handoff.cross_host.target_token == Some(token) {
+            if self
+                .live_handoff
+                .cross_host
+                .receive_target_data(token, result)
+            {
                 cx.notify();
             }
             return;
@@ -671,6 +851,17 @@ impl Workbench {
                 .live_handoff
                 .receive_inspect(id, token, session_key.as_deref(), result)
             {
+                if let Some(snap) = &self.live_handoff.snapshot {
+                    let version = snap.version;
+                    let branches = snap.branches.clone();
+                    self.live_handoff.branch_bar.sync_from_snapshot(
+                        id,
+                        session_key.as_deref(),
+                        version,
+                        &branches,
+                    );
+                }
+                self.maybe_fetch_cross_host_target(cx);
                 cx.notify();
             }
             return;
@@ -682,6 +873,7 @@ impl Workbench {
             let t = self.theme;
             match outcome {
                 ActionOutcome::SwitchedAgent { agent_name } => {
+                    self.clear_prefilled_composer_if_unchanged(window, cx);
                     self.sync_handoff_input_from_draft(window, cx);
                     self.dismiss(window, cx);
                     self.sync_live_sessions(cx);
@@ -698,6 +890,7 @@ impl Workbench {
                     child_title,
                     session,
                 } => {
+                    self.clear_prefilled_composer_if_unchanged(window, cx);
                     self.sync_handoff_input_from_draft(window, cx);
                     self.dismiss(window, cx);
                     match self.register_delegated_session(id, &agent_id, session) {
@@ -736,6 +929,7 @@ impl Workbench {
                     }
                 }
                 ActionOutcome::DelegatedNeedsRefresh { agent_name } => {
+                    self.clear_prefilled_composer_if_unchanged(window, cx);
                     self.sync_handoff_input_from_draft(window, cx);
                     self.dismiss(window, cx);
                     let msg = if t.zh {
@@ -749,17 +943,29 @@ impl Workbench {
                     };
                     self.notice(msg, cx);
                 }
-                ActionOutcome::SwitchedBranch => {
+                ActionOutcome::CrossHostDelegated(dispatched) => {
+                    self.clear_prefilled_composer_if_unchanged(window, cx);
+                    self.sync_handoff_input_from_draft(window, cx);
+                    self.sync_cross_host_context_input(window, cx);
+                    self.dismiss(window, cx);
                     self.sync_live_sessions(cx);
-                    self.notice(
-                        t.tr("Switched native session branch.", "已切换会话原生分支。"),
-                        cx,
-                    );
+                    let msg = if t.zh {
+                        format!(
+                            "已派发到 {}（{}），完成后结果会回到当前会话。",
+                            dispatched.target_host_name, dispatched.target_title
+                        )
+                    } else {
+                        format!(
+                            "Delegated to {} ({}). Its result will come back to this session.",
+                            dispatched.target_host_name, dispatched.target_title
+                        )
+                    };
+                    self.notice(msg, cx);
                 }
                 ActionOutcome::Failed(code) => {
                     if matches!(
                         code.as_str(),
-                        "conflict" | "session_busy" | "session_closed"
+                        "conflict" | "session_busy" | "session_closed" | "agent_unavailable"
                     ) {
                         self.request_handoff_inspect(cx);
                     }
@@ -809,6 +1015,19 @@ impl Workbench {
         }
     }
 
+    fn clear_prefilled_composer_if_unchanged(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prefilled) = self.live_handoff.prefilled_composer_text.take() else {
+            return;
+        };
+        if !prefilled.trim().is_empty() && self.composer.value(cx) == prefilled {
+            self.composer.set_value(String::new(), window, cx);
+        }
+    }
+
     fn ensure_handoff_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.live.is_none() || self.active >= self.sessions.len() {
             return;
@@ -822,9 +1041,10 @@ impl Workbench {
             .bind_session(self.active, session_key.as_deref())
         {
             self.sync_handoff_input_from_draft(window, cx);
+            self.sync_cross_host_context_input(window, cx);
         }
         if !self.services_ready()
-            || !session_eligible(&self.sessions[self.active])
+            || !session_bindable(&self.sessions[self.active])
             || !self.sessions[self.active].live.current()
         {
             return;
@@ -834,11 +1054,11 @@ impl Workbench {
         }
     }
 
-    pub(super) fn request_handoff_inspect(&mut self, cx: &mut Context<Self>) {
+    fn request_handoff_inspect(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none()
             || !self.services_ready()
             || self.active >= self.sessions.len()
-            || !session_eligible(&self.sessions[self.active])
+            || !session_bindable(&self.sessions[self.active])
             || !self.sessions[self.active].live.current()
         {
             return;
@@ -860,7 +1080,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn set_handoff_tab(&mut self, tab: HandoffTab, cx: &mut Context<Self>) {
+    fn set_handoff_tab(&mut self, tab: HandoffTab, cx: &mut Context<Self>) {
         if self.live_handoff.action_pending.is_some() {
             return;
         }
@@ -870,7 +1090,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn select_handoff_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
+    fn select_handoff_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
         if self.live_handoff.action_pending.is_some() {
             return;
         }
@@ -888,7 +1108,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn toggle_handoff_summarize(&mut self, cx: &mut Context<Self>) {
+    fn toggle_handoff_summarize(&mut self, cx: &mut Context<Self>) {
         if self.live_handoff.action_pending.is_some() {
             return;
         }
@@ -897,28 +1117,48 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn copy_composer_draft_into_handoff(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn copy_composer_draft_into_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.value(cx);
         if draft.trim().is_empty() {
             return;
         }
+        self.live_handoff.prefilled_composer_text = Some(draft.clone());
         self.live_handoff.set_draft(draft);
         self.sync_handoff_input_from_draft(window, cx);
         self.live_handoff.action_error = None;
         cx.notify();
     }
 
-    pub(super) fn preview_handoff_action(&mut self, cx: &mut Context<Self>) {
-        if self.live_handoff.action_pending.is_some() {
+    /// Submits an agent switch directly when no background work is running;
+    /// shows the upstream background-work confirmation step only when
+    /// `has_background_work` is true.
+    fn submit_switch_agent(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || self.live_handoff.action_pending.is_some()
+            || self.active >= self.sessions.len()
+        {
+            return;
+        }
+        if !self.services_ready() {
+            self.live_handoff.action_error = Some("disconnected".into());
+            cx.notify();
+            return;
+        }
+        if !session_eligible(&self.sessions[self.active])
+            || !self.sessions[self.active].live.current()
+        {
+            self.live_handoff.action_error = Some("session_busy".into());
+            cx.notify();
             return;
         }
         let Some(snap) = self.live_handoff.snapshot.clone() else {
             return;
         };
+        if !snap.switch_agent.can_switch {
+            self.live_handoff.action_error = Some("operation_restricted".into());
+            cx.notify();
+            return;
+        }
         let text = self.live_handoff.current_draft().to_owned();
         if text.trim().is_empty() {
             self.live_handoff.action_error = Some("empty_text".into());
@@ -930,101 +1170,145 @@ impl Workbench {
             cx.notify();
             return;
         }
-        match self.live_handoff.tab {
-            HandoffTab::SwitchAgent => {
-                if !snap.switch_agent.can_switch {
-                    self.live_handoff.action_error = Some("operation_restricted".into());
-                    cx.notify();
-                    return;
-                }
-                let Some(agent_id) = self.live_handoff.selected_switch_agent.as_deref() else {
-                    return;
-                };
-                let Some(target) = snap
-                    .switch_agent
-                    .targets
-                    .iter()
-                    .find(|t| t.id == agent_id && t.selectable())
-                else {
-                    self.live_handoff.action_error = Some("agent_unavailable".into());
-                    cx.notify();
-                    return;
-                };
-                self.live_handoff.action_error = None;
-                self.live_handoff.confirm = Some(ConfirmPlan::SwitchAgent {
-                    version: snap.version,
-                    agent_id: target.id.clone(),
-                    agent_name: target.name.clone(),
-                    text,
-                    summarize: self.live_handoff.summarize,
-                    has_background_work: snap.session.has_background_work,
-                });
-            }
-            HandoffTab::Delegate => {
-                if !snap.delegate.can_delegate {
-                    self.live_handoff.action_error = Some("operation_restricted".into());
-                    cx.notify();
-                    return;
-                }
-                let Some(agent_id) = self.live_handoff.selected_delegate_agent.as_deref() else {
-                    return;
-                };
-                let Some(target) = snap
-                    .delegate
-                    .targets
-                    .iter()
-                    .find(|t| t.id == agent_id && t.selectable())
-                else {
-                    self.live_handoff.action_error = Some("agent_unavailable".into());
-                    cx.notify();
-                    return;
-                };
-                self.live_handoff.action_error = None;
-                self.live_handoff.confirm = Some(ConfirmPlan::Delegate {
-                    version: snap.version,
-                    agent_id: target.id.clone(),
-                    agent_name: target.name.clone(),
-                    text,
-                    inherited_mode_name: target.inherited_mode_name.clone(),
-                    inherited_mode_full_access: target.inherited_mode_full_access,
-                });
-            }
-            HandoffTab::Branches => {}
+        let Some(agent_id) = self.live_handoff.selected_switch_agent.as_deref() else {
+            return;
+        };
+        let Some(target) = snap
+            .switch_agent
+            .targets
+            .iter()
+            .find(|t| t.id == agent_id && t.selectable())
+        else {
+            self.live_handoff.action_error = Some("agent_unavailable".into());
+            cx.notify();
+            return;
+        };
+        if snap.session.has_background_work {
+            self.live_handoff.action_error = None;
+            self.live_handoff.confirm = Some(SwitchBackgroundConfirm {
+                version: snap.version,
+                agent_id: target.id.clone(),
+                agent_name: target.name.clone(),
+                text,
+                summarize: self.live_handoff.summarize,
+            });
+            cx.notify();
+            return;
         }
+        self.dispatch_switch_agent(
+            snap.version,
+            target.id.clone(),
+            text,
+            self.live_handoff.summarize,
+            cx,
+        );
+    }
+
+    fn dispatch_switch_agent(
+        &mut self,
+        version: u32,
+        agent_id: String,
+        text: String,
+        summarize: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = json!({
+            "action": "switchAgent",
+            "version": version,
+            "agentId": agent_id,
+            "text": text,
+            "summarize": summarize,
+            "confirmed": true,
+        });
+        let Some(token) = self.send_service("handoff", self.active, payload, cx) else {
+            self.live_handoff.action_error = Some("disconnected".into());
+            cx.notify();
+            return;
+        };
+        self.live_handoff.action_pending = Some(PendingAction {
+            token,
+            kind: ActionKind::SwitchAgent,
+            target_agent_id: Some(agent_id),
+        });
+        self.live_handoff.action_error = None;
         cx.notify();
     }
 
-    pub(super) fn preview_branch_switch(&mut self, branch_id: String, cx: &mut Context<Self>) {
-        if self.live_handoff.action_pending.is_some() {
+    /// Submits local task delegation directly without a redundant second
+    /// confirmation step (matching upstream `delegateNow`).
+    fn submit_local_delegation(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || self.live_handoff.action_pending.is_some()
+            || self.active >= self.sessions.len()
+        {
             return;
         }
-        let Some(snap) = self.live_handoff.snapshot.as_ref() else {
+        if !self.services_ready() {
+            self.live_handoff.action_error = Some("disconnected".into());
+            cx.notify();
+            return;
+        }
+        if !session_eligible(&self.sessions[self.active])
+            || !self.sessions[self.active].live.current()
+        {
+            self.live_handoff.action_error = Some("session_busy".into());
+            cx.notify();
+            return;
+        }
+        let Some(snap) = self.live_handoff.snapshot.clone() else {
             return;
         };
-        if !snap.branches.supported || !snap.session.idle || snap.session.rewound {
+        if !snap.delegate.can_delegate {
             self.live_handoff.action_error = Some("operation_restricted".into());
             cx.notify();
             return;
         }
-        let Some(node) = snap
-            .branches
-            .nodes
-            .iter()
-            .find(|n| n.id == branch_id && !n.is_current)
-        else {
+        let text = self.live_handoff.current_draft().to_owned();
+        if text.trim().is_empty() {
+            self.live_handoff.action_error = Some("empty_text".into());
+            cx.notify();
+            return;
+        }
+        if text.chars().count() > MAX_HANDOFF_TEXT_CHARS {
+            self.live_handoff.action_error = Some("text_too_long".into());
+            cx.notify();
+            return;
+        }
+        let Some(agent_id) = self.live_handoff.selected_delegate_agent.as_deref() else {
             return;
         };
-        self.live_handoff.action_error = None;
-        self.live_handoff.confirm = Some(ConfirmPlan::SwitchBranch {
-            version: snap.version,
-            branch_id: node.id.clone(),
-            label: node.label.clone(),
-            preview: node.preview.clone(),
+        let Some(target) = snap
+            .delegate
+            .targets
+            .iter()
+            .find(|t| t.id == agent_id && t.selectable())
+        else {
+            self.live_handoff.action_error = Some("agent_unavailable".into());
+            cx.notify();
+            return;
+        };
+        let payload = json!({
+            "action": "delegate",
+            "version": snap.version,
+            "agentId": target.id,
+            "text": text,
+            "confirmed": true,
         });
+        let Some(token) = self.send_service("handoff", self.active, payload, cx) else {
+            self.live_handoff.action_error = Some("disconnected".into());
+            cx.notify();
+            return;
+        };
+        self.live_handoff.action_pending = Some(PendingAction {
+            token,
+            kind: ActionKind::Delegate,
+            target_agent_id: Some(target.id.clone()),
+        });
+        self.live_handoff.action_error = None;
         cx.notify();
     }
 
-    pub(super) fn cancel_handoff_confirm(&mut self, cx: &mut Context<Self>) {
+    fn cancel_handoff_confirm(&mut self, cx: &mut Context<Self>) {
         if self.live_handoff.action_pending.is_some() {
             return;
         }
@@ -1033,7 +1317,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn confirm_handoff_action(&mut self, cx: &mut Context<Self>) {
+    fn confirm_handoff_action(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none()
             || self.live_handoff.action_pending.is_some()
             || self.active >= self.sessions.len()
@@ -1056,73 +1340,15 @@ impl Workbench {
         let Some(plan) = self.live_handoff.confirm.clone() else {
             return;
         };
-        let (kind, target_agent_id, payload) = match plan {
-            ConfirmPlan::SwitchAgent {
-                version,
-                agent_id,
-                text,
-                summarize,
-                ..
-            } => (
-                ActionKind::SwitchAgent,
-                Some(agent_id.clone()),
-                json!({
-                    "action": "switchAgent",
-                    "version": version,
-                    "agentId": agent_id,
-                    "text": text,
-                    "summarize": summarize,
-                    "confirmed": true,
-                }),
-            ),
-            ConfirmPlan::Delegate {
-                version,
-                agent_id,
-                text,
-                ..
-            } => (
-                ActionKind::Delegate,
-                Some(agent_id.clone()),
-                json!({
-                    "action": "delegate",
-                    "version": version,
-                    "agentId": agent_id,
-                    "text": text,
-                    "confirmed": true,
-                }),
-            ),
-            ConfirmPlan::SwitchBranch {
-                version, branch_id, ..
-            } => (
-                ActionKind::SwitchBranch,
-                None,
-                json!({
-                    "action": "switchBranch",
-                    "version": version,
-                    "branchId": branch_id,
-                    "confirmed": true,
-                }),
-            ),
-        };
-        let Some(token) = self.send_service("handoff", self.active, payload, cx) else {
-            self.live_handoff.action_error = Some("disconnected".into());
-            cx.notify();
-            return;
-        };
-        self.live_handoff.action_pending = Some(PendingAction {
-            token,
-            kind,
-            target_agent_id,
-        });
-        self.live_handoff.action_error = None;
-        cx.notify();
+        self.dispatch_switch_agent(plan.version, plan.agent_id, plan.text, plan.summarize, cx);
     }
 
-    pub(super) fn is_handoff_composing(&self, cx: &Context<Self>) -> bool {
+    fn is_handoff_composing(&self, cx: &Context<Self>) -> bool {
         self.live_handoff
             .input
             .as_ref()
             .is_some_and(|ent| ent.read(cx).is_composing())
+            || self.is_cross_host_context_composing(cx)
     }
 }
 
@@ -1250,13 +1476,12 @@ mod tests {
         state.set_draft("Continue auth refactor".into());
         state.inspect_token = Some(3);
         assert!(state.receive_inspect(0, 3, Some("sess-a"), Ok(sample_snapshot_json(2, true))));
-        state.confirm = Some(ConfirmPlan::SwitchAgent {
+        state.confirm = Some(SwitchBackgroundConfirm {
             version: 2,
             agent_id: "codex".into(),
             agent_name: "Codex".into(),
             text: "Continue auth refactor".into(),
             summarize: false,
-            has_background_work: false,
         });
         state.action_pending = Some(PendingAction {
             token: 4,
@@ -1289,13 +1514,12 @@ mod tests {
         assert!(state.receive_inspect(0, 1, Some("sess-a"), Ok(sample_snapshot_json(5, false))));
         assert!(!state.snapshot.as_ref().unwrap().branches.supported);
 
-        state.confirm = Some(ConfirmPlan::Delegate {
+        state.confirm = Some(SwitchBackgroundConfirm {
             version: 5,
             agent_id: "codex".into(),
             agent_name: "Codex".into(),
             text: "Hand off message".into(),
-            inherited_mode_name: Some("Workspace write".into()),
-            inherited_mode_full_access: false,
+            summarize: false,
         });
         assert!(state.receive_push(0, Some("sess-a"), Ok(json!({ "event": "changed" }))));
         assert!(state.confirm.is_none());
@@ -1396,5 +1620,336 @@ mod tests {
             })
         );
         assert_eq!(state.current_draft(), "");
+    }
+
+    #[test]
+    fn branch_bar_fetches_switches_and_hides_single_branch() {
+        let mut bar = branch_bar::BranchBarState::default();
+        let theme = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let mut session = Session::blank("/workspace/demo".into(), theme);
+
+        assert!(bar.bind(0, Some("sess-pi"), &session));
+        assert!(bar.needs_fetch());
+        assert!(!bar.should_show_bar());
+        assert_eq!(branch_bar::block_reason(&session, &bar.branches), None);
+
+        // Running & archived sessions surface exact upstream block reasons.
+        session.running = true;
+        assert_eq!(
+            branch_bar::block_reason(&session, &bar.branches),
+            Some(branch_bar::BranchBlockReason::Running)
+        );
+        session.running = false;
+        session.archived = true;
+        assert_eq!(
+            branch_bar::block_reason(&session, &bar.branches),
+            Some(branch_bar::BranchBlockReason::Archived)
+        );
+        session.archived = false;
+
+        // Single branch does not clutter the top bar.
+        bar.fetch_token = Some(10);
+        bar.loading = true;
+        assert!(bar.receive_fetch(
+            0,
+            10,
+            Some("sess-pi"),
+            Ok(json!({
+                "action": "branches",
+                "version": 1,
+                "branches": {
+                    "supported": true,
+                    "reason": null,
+                    "branchCount": 1,
+                    "hasBranches": false,
+                    "nodes": [
+                        {
+                            "id": "leaf-1",
+                            "label": "Main",
+                            "preview": "Initial prompt",
+                            "previewRole": "user",
+                            "turnCount": 1,
+                            "depth": 0,
+                            "isLeaf": true,
+                            "isCurrent": true,
+                            "onActivePath": true
+                        }
+                    ]
+                }
+            }))
+        ));
+        assert!(!bar.should_show_bar());
+
+        // Multiple branches show the inline bar and support direct switching.
+        bar.fetch_token = Some(11);
+        bar.loading = true;
+        assert!(bar.receive_fetch(
+            0,
+            11,
+            Some("sess-pi"),
+            Ok(json!({
+                "action": "branches",
+                "version": 2,
+                "branches": {
+                    "supported": true,
+                    "reason": null,
+                    "branchCount": 2,
+                    "hasBranches": true,
+                    "nodes": [
+                        {
+                            "id": "leaf-1",
+                            "label": "Main",
+                            "preview": "Initial prompt",
+                            "turnCount": 2,
+                            "depth": 0,
+                            "isLeaf": true,
+                            "isCurrent": true,
+                            "onActivePath": true
+                        },
+                        {
+                            "id": "leaf-2",
+                            "label": null,
+                            "preview": "Alt approach",
+                            "turnCount": 1,
+                            "depth": 1,
+                            "isLeaf": true,
+                            "isCurrent": false,
+                            "onActivePath": false
+                        }
+                    ]
+                }
+            }))
+        ));
+        assert!(bar.should_show_bar());
+        assert_eq!(bar.version, 2);
+
+        // Stale token is ignored.
+        bar.switch_token = Some(12);
+        bar.switching_id = Some("leaf-2".into());
+        assert!(
+            bar.receive_switch(0, 999, Some("sess-pi"), Ok(json!({})))
+                .is_none()
+        );
+        let switched = bar.receive_switch(
+            0,
+            12,
+            Some("sess-pi"),
+            Ok(json!({
+                "action": "switchBranch",
+                "version": 3,
+                "branchId": "leaf-2",
+                "branches": {
+                    "supported": true,
+                    "reason": null,
+                    "branchCount": 2,
+                    "hasBranches": true,
+                    "nodes": [
+                        {
+                            "id": "leaf-1",
+                            "label": "Main",
+                            "preview": "Initial prompt",
+                            "turnCount": 2,
+                            "depth": 0,
+                            "isLeaf": true,
+                            "isCurrent": false,
+                            "onActivePath": false
+                        },
+                        {
+                            "id": "leaf-2",
+                            "label": null,
+                            "preview": "Alt approach",
+                            "turnCount": 1,
+                            "depth": 1,
+                            "isLeaf": true,
+                            "isCurrent": true,
+                            "onActivePath": true
+                        }
+                    ]
+                }
+            })),
+        );
+        assert_eq!(switched, Some(Ok("leaf-2".into())));
+        assert_eq!(bar.version, 3);
+        assert!(bar.branches.nodes[1].is_current);
+    }
+
+    #[test]
+    fn cross_host_state_reconciles_targets_and_preserves_draft_on_failure() {
+        let mut state = State::default();
+        state.bind_session(0, Some("sess-a"));
+        state.set_draft("Run macOS build".into());
+        state.cross_host.include_context = true;
+        state
+            .cross_host
+            .set_context(Some("sess-a"), "Context notes".into());
+
+        let mut snap = sample_snapshot_json(7, false);
+        snap["crossHost"] = json!({
+            "canDelegate": true,
+            "reason": null,
+            "contextPreview": "Origin session: Refactor auth",
+            "hosts": [
+                {
+                    "hostId": "host-mac",
+                    "name": "Mac Studio",
+                    "platform": "macOS 15",
+                    "availability": "online",
+                    "selectable": true
+                },
+                {
+                    "hostId": "host-linux",
+                    "name": "Build Box",
+                    "platform": "linux",
+                    "availability": "offline",
+                    "selectable": false
+                }
+            ]
+        });
+        state.inspect_token = Some(1);
+        assert!(state.receive_inspect(0, 1, Some("sess-a"), Ok(snap)));
+        assert_eq!(
+            state.cross_host.selected_host_id.as_deref(),
+            Some("host-mac")
+        );
+        assert!(state.cross_host.needs_target_fetch());
+
+        state.cross_host.target_token = Some(2);
+        state.cross_host.target_loading = true;
+        assert!(state.cross_host.receive_target_data(
+            2,
+            Ok(json!({
+                "action": "crossHostTarget",
+                "hostId": "host-mac",
+                "defaultAgentId": "codex",
+                "projects": [
+                    { "path": "/Users/dev/missing", "name": "missing", "missing": true },
+                    { "path": "/Users/dev/app", "name": "app", "missing": false }
+                ],
+                "agents": [
+                    { "id": "codex", "name": "Codex", "harnessName": "Codex", "state": "ready", "selectable": true }
+                ]
+            }))
+        ));
+        assert_eq!(
+            state.cross_host.effective_project_path(),
+            Some("/Users/dev/app")
+        );
+        assert_eq!(
+            state.cross_host.effective_agent().map(|a| a.id.as_str()),
+            Some("codex")
+        );
+
+        // Failure keeps both task draft and editable context draft intact.
+        state.action_pending = Some(PendingAction {
+            token: 3,
+            kind: ActionKind::CrossHostDelegate,
+            target_agent_id: Some("codex".into()),
+        });
+        let failed = state.receive_action(0, 3, Some("sess-a"), Err("agent_unavailable".into()));
+        assert_eq!(
+            failed,
+            Some(ActionOutcome::Failed("agent_unavailable".into()))
+        );
+        assert_eq!(state.current_draft(), "Run macOS build");
+        assert_eq!(
+            state.cross_host.current_context(Some("sess-a")),
+            "Context notes"
+        );
+
+        // Success clears task & context drafts and records last_dispatched outcome.
+        state.action_pending = Some(PendingAction {
+            token: 4,
+            kind: ActionKind::CrossHostDelegate,
+            target_agent_id: Some("codex".into()),
+        });
+        let ok = state.receive_action(
+            0,
+            4,
+            Some("sess-a"),
+            Ok(json!({
+                "action": "crossHostDelegate",
+                "delegationId": "rdel-1",
+                "targetHostId": "host-mac",
+                "targetHostName": "Mac Studio",
+                "targetSessionId": "sess-remote-1",
+                "targetAgentId": "codex",
+                "targetTitle": "macOS build"
+            })),
+        );
+        assert_eq!(
+            ok,
+            Some(ActionOutcome::CrossHostDelegated(
+                cross_host::DispatchedOutcome {
+                    target_host_id: "host-mac".into(),
+                    target_host_name: "Mac Studio".into(),
+                    target_session_id: "sess-remote-1".into(),
+                    target_title: "macOS build".into(),
+                }
+            ))
+        );
+        assert_eq!(state.current_draft(), "");
+        assert_eq!(state.cross_host.current_context(Some("sess-a")), "");
+        assert!(!state.cross_host.include_context);
+    }
+
+    #[test]
+    fn running_session_remains_bindable_for_cross_host_and_branches_but_not_idle() {
+        let theme = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let draft = Session::blank("/workspace/demo".into(), theme);
+        // Draft sessions without a live session key are neither bindable nor eligible.
+        assert!(!session_bindable(&draft));
+        assert!(!session_eligible(&draft));
+
+        // Bound active session is bindable even while running, while switch/local delegate wait for idle.
+        let running_bindable = session_bindable_flags(false, true, false, true);
+        assert!(running_bindable);
+        assert!(!session_eligible_flags(
+            running_bindable,
+            true,
+            false,
+            false,
+            Some(LiveStatus::Running)
+        ));
+        assert!(!session_eligible_flags(
+            running_bindable,
+            false,
+            false,
+            false,
+            Some(LiveStatus::AwaitingPermission)
+        ));
+
+        // Idle saved session is both bindable and eligible.
+        assert!(session_eligible_flags(
+            running_bindable,
+            false,
+            false,
+            false,
+            Some(LiveStatus::Ready)
+        ));
+
+        // Archived session is neither bindable nor eligible.
+        let archived_bindable = session_bindable_flags(true, true, false, true);
+        assert!(!archived_bindable);
+        assert!(!session_eligible_flags(
+            archived_bindable,
+            false,
+            false,
+            false,
+            Some(LiveStatus::Ready)
+        ));
     }
 }

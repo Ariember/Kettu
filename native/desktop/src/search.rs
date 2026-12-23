@@ -4,8 +4,10 @@ mod history_hits;
 mod index;
 mod live;
 mod outline;
+mod plugins;
 mod resources;
 
+use gpui::Focusable as _;
 use gpui::{AnyElement, Context, Entity, KeyDownEvent, Subscription, Window, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
 
@@ -41,6 +43,10 @@ pub(crate) fn archive_highlight(text: &str, query: &str, t: crate::Theme) -> Any
     )
 }
 
+pub(crate) fn plugin_icon_glyph(name: Option<&str>) -> Option<&'static str> {
+    plugins::plugin_view_icon_glyph(name)
+}
+
 #[derive(Default)]
 pub(crate) struct Search {
     global_input: Option<Entity<InputState>>,
@@ -51,12 +57,21 @@ pub(crate) struct Search {
     index: IndexStore,
     global: GlobalState,
     history: live::History,
+    plugins: plugins::PluginSearchState,
     resources: resources::LiveResources,
     reveal: Option<live::Reveal>,
     find: FindState,
     session_find: history_hits::SessionFindState,
     outline: OutlineState,
     session_outline: history_hits::SessionOutlineState,
+}
+
+fn should_clear_workspace_search_on_begin(previous: Option<Overlay>, next_mode: Mode) -> bool {
+    next_mode == Mode::Global || previous == Some(Overlay::Find(Mode::Global))
+}
+
+fn should_clear_workspace_search_for_query(query: &str) -> bool {
+    query.trim().is_empty()
 }
 
 impl Workbench {
@@ -66,11 +81,16 @@ impl Workbench {
             let sub = cx.subscribe_in(
                 &entity,
                 window,
-                |this, _, event: &InputEvent, _window, cx| {
+                |this, input, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
                         this.finder.global.selected = 0;
+                        this.finder.global.clear_expanded();
                         this.finder.global.invalidate();
                         this.finder.history = Default::default();
+                        this.finder.plugins.on_query_edited();
+                        if should_clear_workspace_search_for_query(&input.read(cx).value()) {
+                            this.clear_workspace_search();
+                        }
                         cx.notify();
                     }
                 },
@@ -191,6 +211,9 @@ impl Workbench {
 
     pub(crate) fn begin_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_finder_inputs(window, cx);
+        if should_clear_workspace_search_on_begin(self.overlay, mode) {
+            self.clear_workspace_search();
+        }
         self.finder.history = Default::default();
         self.finder.reveal = None;
         self.finder.session_find.clear_locator();
@@ -203,7 +226,9 @@ impl Workbench {
         match mode {
             Mode::Global => {
                 self.finder.global.reset_for_open();
+                self.finder.plugins.reset_for_open();
                 self.finder.resources.clear_errors_for_reopen();
+                self.clear_market_views_surfaces_error_for_reopen();
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| {
                         s.set_value(String::new(), window, cx);
@@ -300,6 +325,7 @@ impl Workbench {
 
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
+        let input_focused = input.read(cx).focus_handle(cx).is_focused(window);
 
         // Allow mode-switching shortcuts while a finder overlay is already open.
         if m.secondary(cx) && !m.alt {
@@ -354,6 +380,43 @@ impl Workbench {
             return false;
         }
 
+        // When focus is inside the embedded remote workspace results section, let
+        // Up/Down move between focusable remote rows, Enter/Space activate the focused
+        // button, Tab cycle scopes back into the input, and Esc return to the input.
+        if mode == Mode::Global && !input_focused {
+            match key {
+                "escape" if !m.shift => {
+                    input.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                    cx.stop_propagation();
+                    return true;
+                }
+                "down" | "pagedown" if !m.shift => {
+                    window.focus_next(cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                "up" | "pageup" if !m.shift => {
+                    window.focus_prev(cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                "tab" => {
+                    let dir = if m.shift { -1 } else { 1 };
+                    let live = self.live.is_some();
+                    let remote = self.is_remote_workspace();
+                    let next = self.finder.global.scope.step_for(dir, live, remote);
+                    self.finder.global.set_scope_for(next, live, remote);
+                    input.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                    cx.stop_propagation();
+                    return true;
+                }
+                "enter" | "space" => return false,
+                _ => return false,
+            }
+        }
+
         match key {
             "escape" if !m.shift => {
                 if mode == Mode::Global && !input.read(cx).value().is_empty() {
@@ -362,8 +425,11 @@ impl Workbench {
                         s.focus(window, cx);
                     });
                     self.finder.global.selected = 0;
+                    self.finder.global.clear_expanded();
                     self.finder.global.invalidate();
                     self.finder.history = Default::default();
+                    self.finder.plugins.on_query_edited();
+                    self.clear_workspace_search();
                     cx.notify();
                 } else {
                     self.dismiss(window, cx);
@@ -376,11 +442,22 @@ impl Workbench {
                 cx.stop_propagation();
                 true
             }
+            "f6" if mode == Mode::Global && self.finder.global.has_remote_matches => {
+                window.focus_next(cx);
+                cx.stop_propagation();
+                true
+            }
             "up" if !m.shift => {
                 match mode {
                     Mode::Global => {
-                        self.finder.global.move_selection(-1);
-                        cx.notify();
+                        if self.finder.global.rows.is_empty()
+                            && self.finder.global.has_remote_matches
+                        {
+                            window.focus_prev(cx);
+                        } else {
+                            self.finder.global.move_selection(-1);
+                            cx.notify();
+                        }
                     }
                     Mode::Find => self.step_find(-1, true, window, cx),
                     Mode::Outline => {
@@ -394,8 +471,15 @@ impl Workbench {
             "down" if !m.shift => {
                 match mode {
                     Mode::Global => {
-                        self.finder.global.move_selection(1);
-                        cx.notify();
+                        if self.finder.global.has_remote_matches
+                            && (self.finder.global.rows.is_empty()
+                                || self.finder.global.selected + 1 >= self.finder.global.rows.len())
+                        {
+                            window.focus_next(cx);
+                        } else {
+                            self.finder.global.move_selection(1);
+                            cx.notify();
+                        }
                     }
                     Mode::Find => self.step_find(1, true, window, cx),
                     Mode::Outline => {
@@ -441,8 +525,9 @@ impl Workbench {
                 match mode {
                     Mode::Global => {
                         let live = self.live.is_some();
-                        let next = self.finder.global.scope.step(dir, live);
-                        self.finder.global.set_scope(next, live);
+                        let remote = self.is_remote_workspace();
+                        let next = self.finder.global.scope.step_for(dir, live, remote);
+                        self.finder.global.set_scope_for(next, live, remote);
                         cx.notify();
                     }
                     Mode::Find => self.step_find(dir, true, window, cx),
@@ -465,5 +550,36 @@ impl Workbench {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_search_clears_when_opening_leaving_or_emptying_global_search() {
+        assert!(should_clear_workspace_search_on_begin(None, Mode::Global));
+        assert!(should_clear_workspace_search_on_begin(
+            Some(Overlay::Find(Mode::Global)),
+            Mode::Global
+        ));
+        assert!(should_clear_workspace_search_on_begin(
+            Some(Overlay::Find(Mode::Global)),
+            Mode::Find
+        ));
+        assert!(should_clear_workspace_search_on_begin(
+            Some(Overlay::Find(Mode::Global)),
+            Mode::Outline
+        ));
+        assert!(!should_clear_workspace_search_on_begin(None, Mode::Find));
+        assert!(!should_clear_workspace_search_on_begin(
+            Some(Overlay::Find(Mode::Find)),
+            Mode::Outline
+        ));
+
+        assert!(should_clear_workspace_search_for_query(""));
+        assert!(should_clear_workspace_search_for_query("   \t  "));
+        assert!(!should_clear_workspace_search_for_query("deploy"));
     }
 }

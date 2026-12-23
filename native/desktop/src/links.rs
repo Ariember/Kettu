@@ -2,7 +2,7 @@
 //! in the local profile separately from the user's explicit site choices.
 mod browser;
 mod dialog;
-mod local;
+pub(crate) mod local;
 pub(crate) mod preview;
 mod visits;
 
@@ -360,8 +360,13 @@ impl Workbench {
                 }
                 self.request_link_with_source(raw, true, window, cx);
             }
-            local::LinkIntent::Local(target) => {
-                self.open_session_local_target(session_ix, &target, window, cx);
+            local::LinkIntent::Local(_) => {
+                self.open_session_local_target(session_ix, raw, window, cx);
+            }
+            local::LinkIntent::Rejected(local::RejectReason::OutsideWorkspace)
+                if local::parse_outside_target(raw).is_some() =>
+            {
+                self.open_session_local_target(session_ix, raw, window, cx);
             }
             local::LinkIntent::Rejected(reason) => {
                 self.notice(local::reject_message(reason, self.theme), cx);
@@ -379,10 +384,10 @@ impl Workbench {
         if self.links.showing() || self.overlay.is_some() {
             return;
         }
-        let Some(target) = local::parse_explicit_code_file(raw) else {
+        if local::parse_explicit_code_file(raw).is_none() {
             return;
-        };
-        self.open_session_local_target(session_ix, &target, window, cx);
+        }
+        self.open_session_local_target(session_ix, raw, window, cx);
     }
 
     fn focus_link_session(
@@ -409,7 +414,7 @@ impl Workbench {
     fn open_session_local_target(
         &mut self,
         session_ix: usize,
-        target: &local::LocalTarget,
+        raw: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -460,13 +465,13 @@ impl Workbench {
             return;
         };
 
-        let resolved = match local::resolve_in_workspace(target, &workspace) {
-            Ok(resolved) => resolved,
-            Err(reason) => {
-                self.notice(local::reject_message(reason, self.theme), cx);
-                return;
-            }
-        };
+        let agent_folder = self.cached_agent_folder(&workspace).map(str::to_owned);
+
+        let resolution = local::resolve_link_scope(raw, &workspace, agent_folder.as_deref());
+        if let local::LinkResolution::Rejected(reason) = resolution {
+            self.notice(local::reject_message(reason, self.theme), cx);
+            return;
+        }
 
         if session_ix != self.active {
             self.focus_split(session_ix, window, cx);
@@ -485,11 +490,20 @@ impl Workbench {
             }
         }
 
-        let opened = match resolved.line {
-            Some(line) => {
-                self.open_live_file_at_line(&resolved.relative_path, line, true, window, cx)
+        let opened = match resolution {
+            local::LinkResolution::InWorkspace(resolved) => match resolved.line {
+                Some(line) => {
+                    self.open_live_file_at_line(&resolved.relative_path, line, true, window, cx)
+                }
+                None => self.open_live_file(&resolved.relative_path, true, cx),
+            },
+            local::LinkResolution::InAgentFolder(agent_file) => {
+                self.open_live_agent_file(&agent_file.absolute_path, agent_file.line, cx)
             }
-            None => self.open_live_file(&resolved.relative_path, true, cx),
+            local::LinkResolution::OutsideCandidate(outside) => {
+                self.inspect_outside_path(&outside.path, cx)
+            }
+            local::LinkResolution::Rejected(_) => false,
         };
         if !opened {
             self.notice(

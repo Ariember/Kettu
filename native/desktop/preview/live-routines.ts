@@ -1,7 +1,8 @@
 // Live routines service for GPUI --live mode. Translates validated UI actions into
 // real host `routines.*` calls, verifies listed routine/run ownership on every targeted call,
-// requires explicit confirmation for runNow and delete, preserves unknown/advanced host fields
-// on partial updates, and projects credential-free payloads without swallowing failures.
+// matches upstream confirmations (confirm delete only; runNow runs directly), preserves
+// untouched host fields on partial updates, and projects credential-free payloads without
+// swallowing failures.
 import path from 'node:path'
 import type { AgentStatus, HostEvent, Project, RoutineList } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
@@ -9,9 +10,11 @@ import { markdownFirstLine } from '@shared/markdown-line'
 import { isWorkflowPermissionMode, type WorkflowPermissionMode } from '@shared/permission-modes'
 import {
   canRunRoutines,
+  effectiveRoutineReportPolicy,
   isActiveRun,
   isKeptRunSessions,
   isPermissionScope,
+  isRoutineReportPolicy,
   isRunStatus,
   isRunTrigger,
   isSchedule,
@@ -22,11 +25,14 @@ import {
   ROUTINE_NAME_CHARS,
   ROUTINE_OPTION_CHARS,
   ROUTINE_OPTION_LIMIT,
+  ROUTINE_PATH_CHARS,
+  ROUTINE_READ_ROOTS_LIMIT,
   type KeptRunSessions,
   type PermissionScope,
   type RoutineChanges,
   type RoutineDraft,
   type RoutineOption,
+  type RoutineReportPolicy,
   type RoutineRun,
   type RoutineView,
   type RoutinesProblem,
@@ -55,15 +61,23 @@ const DELETE_KEYS = new Set(['action', 'routineId', 'confirmed'])
 const RUN_NOW_KEYS = new Set(['action', 'routineId', 'confirmed'])
 const CANCEL_RUN_KEYS = new Set(['action', 'routineId', 'runId'])
 const MARK_SEEN_KEYS = new Set(['action', 'routineId'])
+const MARK_ALL_SEEN_KEYS = new Set(['action', 'routineIds'])
+const READ_RUN_SESSION_KEYS = new Set(['action', 'routineId', 'sessionId'])
+const ANSWER_CHANGE_KEYS = new Set(['action', 'sessionId', 'entryId', 'decision'])
 
 const DRAFT_KEYS = new Set([
   'name',
   'prompt',
   'agentId',
   'projectPath',
+  'readRoots',
+  'botId',
+  'inheritBotAgent',
   'schedule',
   'scope',
+  'permissionMode',
   'allowSubsessions',
+  'reportPolicy',
   'timeLimitMinutes',
   'keptRunSessions',
   'options',
@@ -74,11 +88,17 @@ const CHANGE_KEYS = new Set([
   'prompt',
   'agentId',
   'projectPath',
+  'readRoots',
+  'botId',
+  'inheritBotAgent',
   'schedule',
   'scope',
+  'permissionMode',
   'allowSubsessions',
+  'reportPolicy',
   'timeLimitMinutes',
   'keptRunSessions',
+  'options',
   'enabled',
 ])
 
@@ -141,6 +161,7 @@ export interface WireRoutineRun {
   reason: 'overlap' | 'plan_limit' | 'bot_limit' | 'bot_unavailable' | null
   sessionId: string | null
   sessionTitle: string | null
+  sessionArchived: boolean
   startedAt: number | null
   endedAt: number | null
   workingMs: number
@@ -163,6 +184,7 @@ export interface WireRoutine {
   schedule: Schedule
   scope: PermissionScope
   allowSubsessions: boolean
+  reportPolicy: RoutineReportPolicy
   timeLimitMinutes: TimeLimitMinutes
   keptRunSessions: KeptRunSessions
   nextRunAt: number | null
@@ -176,6 +198,7 @@ export interface WireRoutine {
   updatedAt: number
   botId: string | null
   inheritBotAgent: boolean
+  readRoots: string[]
   readRootsCount: number
   permissionMode: WorkflowPermissionMode | null
   optionsCount: number
@@ -202,9 +225,14 @@ type ParsedRequest =
         prompt: string
         agentId: AgentId
         projectPath: string | null
+        readRoots?: string[]
+        botId?: string | null
+        inheritBotAgent?: boolean
         schedule: Schedule
         scope: PermissionScope
+        permissionMode?: WorkflowPermissionMode | null
         allowSubsessions?: boolean
+        reportPolicy?: RoutineReportPolicy
         timeLimitMinutes: TimeLimitMinutes
         keptRunSessions: KeptRunSessions
         options: RoutineOption[]
@@ -218,11 +246,17 @@ type ParsedRequest =
         prompt?: string
         agentId?: AgentId
         projectPath?: string | null
+        readRoots?: string[]
+        botId?: string | null
+        inheritBotAgent?: boolean
         schedule?: Schedule
         scope?: PermissionScope
+        permissionMode?: WorkflowPermissionMode | null
         allowSubsessions?: boolean
+        reportPolicy?: RoutineReportPolicy
         timeLimitMinutes?: TimeLimitMinutes
         keptRunSessions?: KeptRunSessions
+        options?: RoutineOption[]
         enabled?: boolean
       }
     }
@@ -231,6 +265,14 @@ type ParsedRequest =
   | { action: 'runNow'; routineId: string }
   | { action: 'cancelRun'; routineId: string; runId: string }
   | { action: 'markSeen'; routineId: string }
+  | { action: 'markAllSeen'; routineIds: string[] }
+  | { action: 'readRunSession'; routineId: string; sessionId: string }
+  | {
+      action: 'answerChange'
+      sessionId: string
+      entryId: string
+      decision: 'confirm' | 'decline'
+    }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -356,6 +398,17 @@ function parseScopeField(value: unknown): PermissionScope {
   }
   assertAllowedKeys(value, SCOPE_KEYS)
   return { level: value.level, web: value.web }
+}
+
+function parsePermissionModeField(value: unknown): WorkflowPermissionMode | null {
+  if (value === null) return null
+  if (typeof value === 'string' && isWorkflowPermissionMode(value)) return value
+  throw new PreviewError('invalid_request')
+}
+
+function parseReportPolicyField(value: unknown): RoutineReportPolicy {
+  if (!isRoutineReportPolicy(value)) throw new PreviewError('invalid_request')
+  return value
 }
 
 function parseOptionsField(value: unknown): RoutineOption[] {
@@ -514,6 +567,7 @@ function projectRun(run: unknown): WireRoutineRun | null {
   const sessionId = raw.sessionId ? safeIdentifier(raw.sessionId) : null
   const sessionTitle =
     'session' in raw && raw.session ? safeOneLine(raw.session.title, MAX_DISPLAY_CHARS) : null
+  const sessionArchived = 'session' in raw && raw.session ? raw.session.archivedAt != null : false
   const stopReason =
     typeof raw.stopReason === 'string' && STOP_REASONS.has(raw.stopReason as 'end_turn')
       ? raw.stopReason
@@ -532,6 +586,7 @@ function projectRun(run: unknown): WireRoutineRun | null {
     reason,
     sessionId,
     sessionTitle,
+    sessionArchived,
     startedAt: optTimestamp(raw.startedAt),
     endedAt: optTimestamp(raw.endedAt),
     workingMs: nonNegInt(raw.workingMs),
@@ -602,6 +657,17 @@ function projectRoutine(
   const botId = raw.botId ? safeIdentifier(raw.botId) : null
   const permissionMode =
     raw.permissionMode && isWorkflowPermissionMode(raw.permissionMode) ? raw.permissionMode : null
+  const reportPolicy = effectiveRoutineReportPolicy(
+    isRoutineReportPolicy(raw.reportPolicy) ? raw.reportPolicy : undefined,
+  )
+
+  const readRoots = Array.isArray(raw.readRoots)
+    ? raw.readRoots
+        .filter((item): item is string => typeof item === 'string' && !hasForbiddenControl(item))
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0 && item.length <= ROUTINE_PATH_CHARS)
+        .slice(0, ROUTINE_READ_ROOTS_LIMIT)
+    : []
 
   return {
     id: raw.id,
@@ -615,6 +681,7 @@ function projectRoutine(
     schedule: projectSchedule(raw.trigger.schedule),
     scope: { level: raw.scope.level, web: raw.scope.web },
     allowSubsessions: raw.allowSubsessions === true,
+    reportPolicy,
     timeLimitMinutes: raw.timeLimitMinutes,
     keptRunSessions: raw.keptRunSessions,
     nextRunAt: optTimestamp(raw.nextRunAt),
@@ -631,7 +698,8 @@ function projectRoutine(
     updatedAt: nonNegInt(raw.updatedAt),
     botId,
     inheritBotAgent: raw.inheritBotAgent === true && botId !== null,
-    readRootsCount: Array.isArray(raw.readRoots) ? raw.readRoots.length : 0,
+    readRoots,
+    readRootsCount: readRoots.length,
     permissionMode,
     optionsCount: Array.isArray(raw.options) ? raw.options.length : 0,
   }
@@ -645,6 +713,7 @@ export class RoutinesService {
   private knownRoutines = new Map<string, WireRoutine>()
   /** Active runs mapped by runId -> routineId, derived from authoritative listings/events. */
   private activeRuns = new Map<string, string>()
+  private knownRunSessions = new Map<string, Set<string>>()
 
   constructor(private readonly context: ServiceContext) {}
 
@@ -670,6 +739,12 @@ export class RoutinesService {
         return this.cancelRun(req.routineId, req.runId)
       case 'markSeen':
         return this.markSeen(req.routineId)
+      case 'markAllSeen':
+        return this.markAllSeen(req.routineIds)
+      case 'readRunSession':
+        return this.readRunSession(req.routineId, req.sessionId)
+      case 'answerChange':
+        return this.answerChange(req.sessionId, req.entryId, req.decision)
     }
   }
 
@@ -708,6 +783,17 @@ export class RoutinesService {
     this.closed = true
     this.knownRoutines.clear()
     this.activeRuns.clear()
+    this.knownRunSessions.clear()
+  }
+
+  private rememberRunSession(routineId: string, sessionId: string | null): void {
+    if (!sessionId) return
+    let set = this.knownRunSessions.get(routineId)
+    if (!set) {
+      set = new Set<string>()
+      this.knownRunSessions.set(routineId, set)
+    }
+    set.add(sessionId)
   }
 
   private trackRoutine(routine: WireRoutine): void {
@@ -718,16 +804,20 @@ export class RoutinesService {
     if (routine.activeRun && isActiveRun(routine.activeRun.status)) {
       this.activeRuns.set(routine.activeRun.id, routine.id)
     }
+    this.rememberRunSession(routine.id, routine.activeRun?.sessionId ?? null)
+    this.rememberRunSession(routine.id, routine.lastRun?.sessionId ?? null)
   }
 
   private untrackRoutine(routineId: string): void {
     this.knownRoutines.delete(routineId)
+    this.knownRunSessions.delete(routineId)
     for (const [runId, owner] of this.activeRuns) {
       if (owner === routineId) this.activeRuns.delete(runId)
     }
   }
 
   private trackRun(run: WireRoutineRun): void {
+    this.rememberRunSession(run.routineId, run.sessionId)
     if (isActiveRun(run.status)) {
       this.activeRuns.set(run.id, run.routineId)
       const existing = this.knownRoutines.get(run.routineId)
@@ -766,6 +856,33 @@ export class RoutinesService {
     return this.context.project(value)
   }
 
+  private parseReadRoots(value: unknown): string[] {
+    if (!Array.isArray(value) || value.length > ROUTINE_READ_ROOTS_LIMIT) {
+      throw new PreviewError('invalid_request')
+    }
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const item of value) {
+      if (
+        typeof item !== 'string' ||
+        item.trim().length === 0 ||
+        item.length > ROUTINE_PATH_CHARS ||
+        hasForbiddenControl(item)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      const trimmed = item.trim()
+      if (!path.isAbsolute(trimmed)) {
+        throw new PreviewError('invalid_request')
+      }
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed)
+        out.push(trimmed)
+      }
+    }
+    return out
+  }
+
   private parseRequest(data: unknown): ParsedRequest {
     if (!isRecord(data)) throw new PreviewError('invalid_request')
     const action = data.action
@@ -801,11 +918,31 @@ export class RoutinesService {
         const prompt = parsePromptField(raw.prompt)
         const agentId = parseAgentIdField(raw.agentId)
         const projectPath = this.parseProjectPath(raw.projectPath)
+        const readRoots =
+          raw.readRoots === undefined ? undefined : this.parseReadRoots(raw.readRoots)
+        let botId: string | null | undefined
+        if (raw.botId !== undefined) {
+          if (raw.botId === null || raw.botId === '') botId = null
+          else {
+            const clean = safeIdentifier(raw.botId)
+            if (!clean) throw new PreviewError('invalid_request')
+            botId = clean
+          }
+        }
+        if (raw.inheritBotAgent !== undefined && typeof raw.inheritBotAgent !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
         const schedule = parseScheduleField(raw.schedule)
         const scope = parseScopeField(raw.scope)
+        const permissionMode =
+          raw.permissionMode === undefined
+            ? undefined
+            : parsePermissionModeField(raw.permissionMode)
         if (raw.allowSubsessions !== undefined && typeof raw.allowSubsessions !== 'boolean') {
           throw new PreviewError('invalid_request')
         }
+        const reportPolicy =
+          raw.reportPolicy === undefined ? undefined : parseReportPolicyField(raw.reportPolicy)
         const timeLimitMinutes = parseTimeLimitField(raw.timeLimitMinutes)
         const keptRunSessions = parseKeptRunSessionsField(raw.keptRunSessions)
         const options = parseOptionsField(raw.options)
@@ -816,11 +953,16 @@ export class RoutinesService {
             prompt,
             agentId,
             projectPath,
+            ...(readRoots !== undefined ? { readRoots } : {}),
+            ...(botId !== undefined ? { botId } : {}),
+            ...(raw.inheritBotAgent !== undefined ? { inheritBotAgent: raw.inheritBotAgent } : {}),
             schedule,
             scope,
+            ...(permissionMode !== undefined ? { permissionMode } : {}),
             ...(raw.allowSubsessions !== undefined
               ? { allowSubsessions: raw.allowSubsessions }
               : {}),
+            ...(reportPolicy !== undefined ? { reportPolicy } : {}),
             timeLimitMinutes,
             keptRunSessions,
             options,
@@ -840,17 +982,39 @@ export class RoutinesService {
         if ('prompt' in raw) changes.prompt = parsePromptField(raw.prompt)
         if ('agentId' in raw) changes.agentId = parseAgentIdField(raw.agentId)
         if ('projectPath' in raw) changes.projectPath = this.parseProjectPath(raw.projectPath)
+        if ('readRoots' in raw) changes.readRoots = this.parseReadRoots(raw.readRoots)
+        if ('botId' in raw) {
+          if (raw.botId === null || raw.botId === '') changes.botId = null
+          else {
+            const clean = safeIdentifier(raw.botId)
+            if (!clean) throw new PreviewError('invalid_request')
+            changes.botId = clean
+          }
+        }
+        if ('inheritBotAgent' in raw) {
+          if (typeof raw.inheritBotAgent !== 'boolean') throw new PreviewError('invalid_request')
+          changes.inheritBotAgent = raw.inheritBotAgent
+        }
         if ('schedule' in raw) changes.schedule = parseScheduleField(raw.schedule)
         if ('scope' in raw) changes.scope = parseScopeField(raw.scope)
+        if ('permissionMode' in raw) {
+          changes.permissionMode = parsePermissionModeField(raw.permissionMode)
+        }
         if ('allowSubsessions' in raw) {
           if (typeof raw.allowSubsessions !== 'boolean') throw new PreviewError('invalid_request')
           changes.allowSubsessions = raw.allowSubsessions
+        }
+        if ('reportPolicy' in raw) {
+          changes.reportPolicy = parseReportPolicyField(raw.reportPolicy)
         }
         if ('timeLimitMinutes' in raw) {
           changes.timeLimitMinutes = parseTimeLimitField(raw.timeLimitMinutes)
         }
         if ('keptRunSessions' in raw) {
           changes.keptRunSessions = parseKeptRunSessionsField(raw.keptRunSessions)
+        }
+        if ('options' in raw) {
+          changes.options = parseOptionsField(raw.options)
         }
         if ('enabled' in raw) {
           if (typeof raw.enabled !== 'boolean') throw new PreviewError('invalid_request')
@@ -873,7 +1037,9 @@ export class RoutinesService {
       case 'runNow': {
         assertAllowedKeys(data, RUN_NOW_KEYS)
         const routineId = parseRoutineId(data.routineId)
-        if (data.confirmed !== true) throw new PreviewError('invalid_request')
+        if (data.confirmed !== undefined && data.confirmed !== true) {
+          throw new PreviewError('invalid_request')
+        }
         return { action: 'runNow', routineId }
       }
       case 'cancelRun': {
@@ -886,6 +1052,42 @@ export class RoutinesService {
         assertAllowedKeys(data, MARK_SEEN_KEYS)
         const routineId = parseRoutineId(data.routineId)
         return { action: 'markSeen', routineId }
+      }
+      case 'markAllSeen': {
+        assertAllowedKeys(data, MARK_ALL_SEEN_KEYS)
+        if (
+          !Array.isArray(data.routineIds) ||
+          data.routineIds.length === 0 ||
+          data.routineIds.length > 200
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        const seen = new Set<string>()
+        const routineIds: string[] = []
+        for (const item of data.routineIds) {
+          const id = parseRoutineId(item)
+          if (!seen.has(id)) {
+            seen.add(id)
+            routineIds.push(id)
+          }
+        }
+        return { action: 'markAllSeen', routineIds }
+      }
+      case 'readRunSession': {
+        assertAllowedKeys(data, READ_RUN_SESSION_KEYS)
+        const routineId = parseRoutineId(data.routineId)
+        const sessionId = safeIdentifier(data.sessionId)
+        if (!sessionId) throw new PreviewError('invalid_request')
+        return { action: 'readRunSession', routineId, sessionId }
+      }
+      case 'answerChange': {
+        assertAllowedKeys(data, ANSWER_CHANGE_KEYS)
+        const sessionId = safeIdentifier(data.sessionId)
+        const entryId = parseRunId(data.entryId)
+        if (!sessionId || (data.decision !== 'confirm' && data.decision !== 'decline')) {
+          throw new PreviewError('invalid_request')
+        }
+        return { action: 'answerChange', sessionId, entryId, decision: data.decision }
       }
       default:
         throw new PreviewError('unsupported_op')
@@ -1001,6 +1203,7 @@ export class RoutinesService {
       if (isActiveRun(projected.status)) {
         this.activeRuns.set(projected.id, routineId)
       }
+      this.rememberRunSession(routineId, projected.sessionId)
       runs.push(projected)
     }
     return { action: 'runs', routineId, runs, older: page.older ?? null }
@@ -1014,10 +1217,15 @@ export class RoutinesService {
       prompt: draft.prompt,
       agentId: draft.agentId,
       projectPath: draft.projectPath,
+      ...(draft.readRoots !== undefined ? { readRoots: draft.readRoots } : {}),
+      ...(draft.botId !== undefined ? { botId: draft.botId } : {}),
+      ...(draft.inheritBotAgent !== undefined ? { inheritBotAgent: draft.inheritBotAgent } : {}),
       options: draft.options,
       trigger: { kind: 'schedule', schedule: draft.schedule },
       scope: draft.scope,
+      ...(draft.permissionMode !== undefined ? { permissionMode: draft.permissionMode } : {}),
       ...(draft.allowSubsessions !== undefined ? { allowSubsessions: draft.allowSubsessions } : {}),
+      ...(draft.reportPolicy !== undefined ? { reportPolicy: draft.reportPolicy } : {}),
       timeLimitMinutes: draft.timeLimitMinutes,
       keptRunSessions: draft.keptRunSessions,
     }
@@ -1049,19 +1257,27 @@ export class RoutinesService {
     if (changes.prompt !== undefined) hostChanges.prompt = changes.prompt
     if (changes.agentId !== undefined) hostChanges.agentId = changes.agentId
     if (changes.projectPath !== undefined) hostChanges.projectPath = changes.projectPath
+    if (changes.readRoots !== undefined) hostChanges.readRoots = changes.readRoots
+    if (changes.botId !== undefined) hostChanges.botId = changes.botId
+    if (changes.inheritBotAgent !== undefined) {
+      hostChanges.inheritBotAgent = changes.inheritBotAgent
+    }
     if (changes.schedule !== undefined) {
       hostChanges.trigger = { kind: 'schedule', schedule: changes.schedule }
     }
     if (changes.scope !== undefined) hostChanges.scope = changes.scope
+    if (changes.permissionMode !== undefined) hostChanges.permissionMode = changes.permissionMode
     if (changes.allowSubsessions !== undefined) {
       hostChanges.allowSubsessions = changes.allowSubsessions
     }
+    if (changes.reportPolicy !== undefined) hostChanges.reportPolicy = changes.reportPolicy
     if (changes.timeLimitMinutes !== undefined) {
       hostChanges.timeLimitMinutes = changes.timeLimitMinutes
     }
     if (changes.keptRunSessions !== undefined) {
       hostChanges.keptRunSessions = changes.keptRunSessions
     }
+    if (changes.options !== undefined) hostChanges.options = changes.options
     if (changes.enabled !== undefined) hostChanges.enabled = changes.enabled
 
     const updated = await this.request<RoutineView>(() =>
@@ -1121,5 +1337,113 @@ export class RoutinesService {
     await this.request<void>(() => this.context.port.request('routines.markSeen', { routineId }))
     const refresh = await this.refreshAfterMutation()
     return { action: 'markSeen', routineId, ...refresh }
+  }
+
+  private async markAllSeen(routineIds: string[]) {
+    for (const routineId of routineIds) {
+      this.requireListedRoutine(routineId)
+    }
+    await this.request<void>(async () => {
+      await Promise.all(
+        routineIds.map((routineId) =>
+          this.context.port.request('routines.markSeen', { routineId }),
+        ),
+      )
+    })
+    const refresh = await this.refreshAfterMutation()
+    return { action: 'markAllSeen', routineIds, ...refresh }
+  }
+
+  private async readRunSession(routineId: string, sessionId: string) {
+    this.requireListedRoutine(routineId)
+    let owned = this.knownRunSessions.get(routineId)?.has(sessionId) === true
+    if (!owned) {
+      await this.fetchRuns(routineId)
+      owned = this.knownRunSessions.get(routineId)?.has(sessionId) === true
+    }
+    if (!owned) throw new PreviewError('not_found')
+    const raw = await this.request<unknown>(() =>
+      this.context.port.request('sessions.snapshot', { sessionId }),
+    )
+    if (!isRecord(raw)) throw new PreviewError('request_failed')
+    const sess = isRecord(raw.session) ? raw.session : null
+    const title = sess ? (safeOneLine(sess.title, MAX_DISPLAY_CHARS) ?? '') : ''
+    const status = sess ? (safeOneLine(sess.status, 40) ?? 'ready') : 'ready'
+    const archived = sess?.archivedAt !== undefined && sess?.archivedAt !== null
+    const rawEntries = Array.isArray(raw.entries) ? raw.entries : []
+    const entries: {
+      id: string
+      role: 'user' | 'kettu' | 'assistant' | 'thought' | 'tool' | 'notice'
+      text: string
+      at: number | null
+    }[] = []
+    for (const item of rawEntries.slice(-60)) {
+      if (!isRecord(item) || typeof item.kind !== 'string') continue
+      const id = safeIdentifier(item.id) ?? `e-${entries.length}`
+      const at = optTimestamp(item.at)
+      if (item.kind === 'user' && Array.isArray(item.content)) {
+        const parts: string[] = []
+        for (const p of item.content) {
+          if (isRecord(p) && p.type === 'text' && typeof p.text === 'string') {
+            const cleaned = p.text
+              .replace(/[\0\ud800-\udfff]/gu, '')
+              .trim()
+              .slice(0, 2000)
+            if (cleaned) parts.push(cleaned)
+          }
+        }
+        const text = parts.join('\n').trim()
+        if (text) entries.push({ id, role: item.kettu === true ? 'kettu' : 'user', text, at })
+      } else if (item.kind === 'agent' && typeof item.markdown === 'string') {
+        const text = item.markdown
+          .replace(/[\0\ud800-\udfff]/gu, '')
+          .trim()
+          .slice(0, 2000)
+        if (text) entries.push({ id, role: 'assistant', text, at })
+      } else if (item.kind === 'thought' && typeof item.markdown === 'string') {
+        const text = item.markdown
+          .replace(/[\0\ud800-\udfff]/gu, '')
+          .trim()
+          .slice(0, 600)
+        if (text) entries.push({ id, role: 'thought', text, at })
+      } else if (item.kind === 'tool') {
+        const name =
+          safeOneLine(item.title, 120) ??
+          safeOneLine(item.name, 120) ??
+          safeOneLine(item.toolName, 120) ??
+          'Tool'
+        const st = safeOneLine(item.status, 32)
+        entries.push({ id, role: 'tool', text: st ? `${name} (${st})` : name, at })
+      } else if (item.kind === 'notice') {
+        const nTitle = safeOneLine(item.title, 160) ?? ''
+        const nDesc =
+          typeof item.description === 'string'
+            ? item.description
+                .replace(/[\0\ud800-\udfff]/gu, '')
+                .trim()
+                .slice(0, 400)
+            : ''
+        const text = [nTitle, nDesc].filter(Boolean).join('\n')
+        if (text) entries.push({ id, role: 'notice', text, at })
+      }
+    }
+    return {
+      action: 'readRunSession',
+      routineId,
+      sessionId,
+      title,
+      status,
+      archived,
+      totalEntries: rawEntries.length,
+      entries,
+    }
+  }
+
+  private async answerChange(sessionId: string, entryId: string, decision: 'confirm' | 'decline') {
+    await this.request<void>(() =>
+      this.context.port.request('routines.answerChange', { sessionId, entryId, decision }),
+    )
+    const refresh = await this.refreshAfterMutation()
+    return { action: 'answerChange', sessionId, entryId, decision, ...refresh }
   }
 }

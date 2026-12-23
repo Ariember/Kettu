@@ -1602,11 +1602,30 @@ impl Workbench {
         resolved: &ResolvedPlanRing,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.render_plan_ring_button_inner(resolved, false, cx)
+    }
+
+    pub(super) fn render_plan_ring_button_for_activity_bar(
+        &self,
+        resolved: &ResolvedPlanRing,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_plan_ring_button_inner(resolved, true, cx)
+    }
+
+    fn render_plan_ring_button_inner(
+        &self,
+        resolved: &ResolvedPlanRing,
+        activity_bar: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
         let show_left = self.show_plan_limit_left();
         let pop_open = matches!(self.sidebar.popup, Some(SidebarPopup::PlanLimits));
         let usage_active = self.page == Page::Usage || pop_open;
         let hover_bg = t.c("shell-hover");
+        let btn_size = if activity_bar { 36.0 } else { 28.0 };
+        let radius = if activity_bar { 10.0 } else { 8.0 };
 
         let mut btn =
             crate::ui::test_target(row(), "plan-ring")
@@ -1614,8 +1633,8 @@ impl Workbench {
                 .role(gpui::Role::Button)
                 .aria_label(resolved.aria_label.clone())
                 .aria_expanded(pop_open)
-                .h(px(28.))
-                .rounded(px(8.))
+                .h(px(btn_size))
+                .rounded(px(radius))
                 .justify_center()
                 .flex_shrink_0()
                 .cursor_pointer()
@@ -1640,13 +1659,18 @@ impl Workbench {
                 }));
 
         if let Some(bal) = &resolved.balance {
-            btn = btn.px(px(6.)).child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(t.c("text-secondary"))
-                    .child(format_balance_amount(bal.amount, &bal.currency, t)),
-            );
+            btn = btn
+                .when(activity_bar, |el| {
+                    el.w(px(btn_size)).px(px(2.)).overflow_hidden()
+                })
+                .when(!activity_bar, |el| el.px(px(6.)))
+                .child(
+                    div()
+                        .text_size(px(if activity_bar { 10.0 } else { 12.0 }))
+                        .line_height(px(16.))
+                        .text_color(t.c("text-secondary"))
+                        .child(format_balance_amount(bal.amount, &bal.currency, t)),
+                );
         } else {
             let (stroke, gap) = compact_ring_sizes(resolved.ring_windows.len());
             let rings: Vec<(u8, LimitLevel)> = resolved
@@ -1656,7 +1680,7 @@ impl Workbench {
                 .map(|w| (shown_percent(w.percent, show_left), w.level))
                 .collect();
             btn = btn
-                .w(px(28.))
+                .w(px(btn_size))
                 .child(render_plan_rings(&rings, 20.0, stroke, gap, true, t));
         }
 
@@ -1785,12 +1809,22 @@ impl Workbench {
                 )
             });
 
+        let hover_x = if self.settings.activity_sidebar {
+            56.0
+        } else {
+            10.0
+        };
+        let hover_margin = if self.settings.activity_sidebar {
+            12.0
+        } else {
+            52.0
+        };
         Some(
             deferred(
                 anchored()
-                    .position(point(px(10.0), px(99999.0)))
+                    .position(point(px(hover_x), px(99999.0)))
                     .anchor(Anchor::BottomLeft)
-                    .snap_to_window_with_margin(px(52.0))
+                    .snap_to_window_with_margin(px(hover_margin))
                     .child(crate::ui::motion::enter(
                         body,
                         "plan-hover-in",

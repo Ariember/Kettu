@@ -122,10 +122,7 @@ impl Workbench {
             && sync.request_error().is_none()
             && self.services_ready()
         {
-            let text = if prefs.relay_push
-                && snap.relay_available
-                && !self.live_account.backends.external()
-            {
+            let text = if prefs.relay_push && snap.relay_available {
                 t.setting("sync.status.syncedWithRelay")
             } else {
                 t.setting("sync.status.syncedCloudOnly")
@@ -192,9 +189,24 @@ impl Workbench {
                             .child(label),
                     ),
             );
+        let key_mismatch = snap.has_key
+            && matches!(
+                snap.problem,
+                Some(SyncProblem::Key | SyncProblem::Generation)
+            );
         let buttons = row()
             .gap(px(8.))
             .flex_shrink_0()
+            .when(key_mismatch && self.services_ready() && !busy, |r| {
+                r.child(primary_btn(
+                    t,
+                    "live-sync-replace-key",
+                    t.setting("sync.status.replaceKey"),
+                    Some("Key01Icon"),
+                    cx,
+                    |this, window, cx| this.open_live_sync_restore(window, cx),
+                ))
+            })
             .child(
                 secondary_btn_small(
                     t,
@@ -210,11 +222,7 @@ impl Workbench {
                                 .snapshot()
                                 .is_some_and(|s| s.revision == revision)
                         {
-                            this.stage_live_sync_confirm(
-                                SyncConfirm::SyncNow(prefs.extras()),
-                                window,
-                                cx,
-                            );
+                            this.dispatch_sync_now(prefs.extras(), window, cx);
                         }
                     },
                 )
@@ -270,7 +278,7 @@ impl Workbench {
                                 .snapshot()
                                 .is_some_and(|s| s.revision == revision)
                         {
-                            this.stage_live_sync_confirm(SyncConfirm::Copy, window, cx);
+                            this.dispatch_sync_direct(SyncAction::Copy, window, cx);
                         }
                     },
                 )

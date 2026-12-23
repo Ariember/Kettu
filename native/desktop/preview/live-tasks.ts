@@ -1,8 +1,10 @@
 // Live tasks service for GPUI --live mode. Connects real `tasks.*` host methods with
-// strict parameter validation, current round/step ownership guards, and credential-free
-// whitelist projection.
+// strict parameter validation, current round/step ownership guards, full upstream recovery
+// actions (runLocal, extendSendBackLimit, extendCircuitBreaker, ignorePlanLimits, setAutoPool,
+// allowSharedReview, delete, publishWorkflow, checkRoles), and credential-free projection.
 import type { HostEvent } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
+import { isWorkflowPermissionMode, type WorkflowPermissionMode } from '@shared/permission-modes'
 import { PortRequestError } from '@shared/port-rpc'
 import {
   AUTO_MODEL_ID_CHARS,
@@ -10,8 +12,13 @@ import {
   DELIVERABLE_DETAIL_CHARS,
   DELIVERABLE_TITLE_CHARS,
   DELIVERABLE_URL_CHARS,
+  isStepInputAttachment,
+  MAX_AUTO_MODEL_POOL,
+  MAX_STEP_INPUT_ATTACHMENTS,
   MAX_STEP_INPUT_CHOICES,
   MAX_TASK_NOTES,
+  MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_ROUNDS,
   MAX_WORKFLOW_STEPS,
   outcomeName,
   STEP_HOST_CHARS,
@@ -23,17 +30,22 @@ import {
   TASK_NOTE_CHARS,
   TASK_TEXT_CHARS,
   TASK_TITLE_CHARS,
+  TOOL_NAME,
+  WORKFLOW_FILE_BYTES,
   WORKFLOW_ID_CHARS,
   WORKFLOW_NAME_CHARS,
   WORKFLOW_SHORT_NAME_CHARS,
   workflowShortName,
   workflowText,
+  type AutoModelCandidate,
   type BlockedReason,
   type CircuitBreakerKind,
   type HandIn,
+  type RoleCheck,
   type RoundState,
   type RoundView,
   type StepBy,
+  type StepInputAttachment,
   type StepMode,
   type StepPick,
   type StepState,
@@ -60,6 +72,7 @@ const MAX_NEEDS = 40
 const MAX_DELIVERABLES = 40
 const MAX_CONFLICTS = 20
 const MAX_MISSING_TOOLS = 20
+const MAX_POOL_ISSUES = 20
 
 const TASK_STATUSES = new Set<TaskStatus>(['running', 'done', 'dropped', 'cancelled'])
 const TASK_ENDS = new Set<TaskEnd>(['done', 'dropped'])
@@ -114,6 +127,7 @@ const STEP_BYS = new Set<StepBy>(['agent', 'you'])
 const HAND_INS = new Set<HandIn>(['document', 'outcome', 'note'])
 const BREAKER_KINDS = new Set<CircuitBreakerKind>(['max_rounds', 'max_duration'])
 
+const WORKFLOW_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const WORKFLOW_HASH_RE = /^[0-9a-f]{64}$/
 const DRAFT_WORKFLOW_ID_RE = /^draft:[a-z2-7]{12}$/
 const WORKFLOW_APPROVALS = new Set(['approved', 'pending', 'changed', 'official'])
@@ -130,13 +144,31 @@ const TRIGGER_INPUT_KEYS = new Set([
   'text',
   'choice',
   'outcome',
+  'attachments',
 ])
 const RETRY_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'note'])
 const CANCEL_KEYS = new Set(['action', 'taskId', 'confirmed'])
+const DELETE_KEYS = new Set(['action', 'taskId', 'confirmed'])
 const PIN_KEYS = new Set(['action', 'taskId', 'stepId', 'pick'])
-const PIN_PICK_KEYS = new Set(['agentId', 'model', 'effort'])
+const PIN_PICK_KEYS = new Set([
+  'agentId',
+  'model',
+  'effort',
+  'fast',
+  'host',
+  'project',
+  'permissionMode',
+])
 const NOTE_KEYS = new Set(['action', 'taskId', 'text'])
-const UPDATE_KEYS = new Set(['action', 'taskId', 'pinned', 'unread'])
+const UPDATE_KEYS = new Set([
+  'action',
+  'taskId',
+  'title',
+  'pinned',
+  'archived',
+  'unread',
+  'permissionMode',
+])
 const COMPLETE_STEP_KEYS = new Set([
   'action',
   'taskId',
@@ -154,12 +186,38 @@ const RETRIGGER_STEP_KEYS = new Set([
   'text',
   'choice',
   'outcome',
+  'attachments',
   'confirmed',
 ])
 const CLEAR_ASKING_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'confirmed'])
 const REOPEN_ROUND_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'note', 'confirmed'])
+const RUN_LOCAL_KEYS = new Set(['action', 'taskId', 'stepId'])
+const EXTEND_SEND_BACK_KEYS = new Set(['action', 'taskId', 'stepId'])
+const EXTEND_CIRCUIT_BREAKER_KEYS = new Set([
+  'action',
+  'taskId',
+  'addRounds',
+  'addDurationMinutes',
+  'unlimited',
+  'note',
+])
+const IGNORE_PLAN_LIMITS_KEYS = new Set(['action', 'taskId', 'stepId', 'note'])
+const SET_AUTO_POOL_KEYS = new Set(['action', 'taskId', 'pool'])
+const ALLOW_SHARED_REVIEW_KEYS = new Set(['action', 'taskId', 'stepId'])
 const SESSIONS_KEYS = new Set(['action', 'taskId'])
+const READ_STEP_SESSION_KEYS = new Set(['action', 'taskId', 'sessionId'])
+const PROMPT_STEP_SESSION_KEYS = new Set(['action', 'taskId', 'sessionId', 'text'])
+const CANCEL_STEP_SESSION_KEYS = new Set(['action', 'taskId', 'sessionId'])
 const SAVE_WORKFLOW_KEYS = new Set(['action', 'taskId', 'expectedWorkflowHash', 'confirmed'])
+const PUBLISH_WORKFLOW_KEYS = new Set(['action', 'taskId'])
+const CHECK_ROLES_KEYS = new Set([
+  'action',
+  'workflowId',
+  'text',
+  'pins',
+  'stepOverrides',
+  'stepRoles',
+])
 
 type ParsedRequest =
   | { action: 'list' }
@@ -184,10 +242,11 @@ type ParsedRequest =
       action: 'triggerInput'
       taskId: string
       stepId: string
-      roundId: string
+      roundId?: string
       text?: string
       choice?: string
       outcome?: string
+      attachments?: StepInputAttachment[]
     }
   | {
       action: 'retry'
@@ -197,49 +256,84 @@ type ParsedRequest =
       note?: string
     }
   | { action: 'cancel'; taskId: string; confirmed: true }
+  | { action: 'delete'; taskId: string; confirmed: true }
   | { action: 'pin'; taskId: string; stepId: string; pick: WireStepPick | null }
   | { action: 'note'; taskId: string; text: string }
-  | { action: 'update'; taskId: string; pinned?: boolean; unread?: boolean }
+  | {
+      action: 'update'
+      taskId: string
+      title?: string
+      pinned?: boolean
+      archived?: boolean
+      unread?: boolean
+      permissionMode?: WorkflowPermissionMode
+    }
   | {
       action: 'completeStep'
       taskId: string
       stepId: string
-      roundId: string
+      roundId?: string
       outcome?: string
       note?: string
-      confirmed: true
     }
   | {
       action: 'retriggerStep'
       taskId: string
       stepId: string
-      expectedRoundId: string | null
+      expectedRoundId?: string | null
       text?: string
       choice?: string
       outcome?: string
-      confirmed: true
+      attachments?: StepInputAttachment[]
     }
-  | { action: 'clearAsking'; taskId: string; stepId: string; roundId: string; confirmed: true }
+  | { action: 'clearAsking'; taskId: string; stepId: string; roundId: string }
   | {
       action: 'reopenRound'
       taskId: string
       stepId: string
       roundId: string
       note?: string
-      confirmed: true
     }
+  | { action: 'runLocal'; taskId: string; stepId: string }
+  | { action: 'extendSendBackLimit'; taskId: string; stepId: string }
+  | {
+      action: 'extendCircuitBreaker'
+      taskId: string
+      addRounds?: number
+      addDurationMinutes?: number
+      unlimited?: boolean
+      note?: string
+    }
+  | { action: 'ignorePlanLimits'; taskId: string; stepId?: string; note?: string }
+  | { action: 'setAutoPool'; taskId: string; pool: AutoModelCandidate[] | null }
+  | { action: 'allowSharedReview'; taskId: string; stepId: string }
   | { action: 'sessions'; taskId: string }
+  | { action: 'readStepSession'; taskId: string; sessionId: string }
+  | { action: 'promptStepSession'; taskId: string; sessionId: string; text: string }
+  | { action: 'cancelStepSession'; taskId: string; sessionId: string }
   | {
       action: 'saveWorkflow'
       taskId: string
-      expectedWorkflowHash: string
-      confirmed: true
+      expectedWorkflowHash?: string
+    }
+  | { action: 'publishWorkflow'; taskId: string }
+  | {
+      action: 'checkRoles'
+      workflowId?: string
+      text?: string
+      pins?: Record<string, StepPick>
+      stepOverrides?: Record<string, StepPick>
+      stepRoles?: Record<string, string | null>
     }
 
 export interface WireStepPick {
   agentId: string
   model?: string | null
   effort?: string | null
+  fast?: boolean
+  host?: string | null
+  project?: string | null
+  permissionMode?: WorkflowPermissionMode | null
 }
 
 export interface WireTaskStepSummary {
@@ -276,7 +370,10 @@ export interface WireTaskSummary {
   agents: string[]
   pinned: boolean
   archived: boolean
+  archivedAt?: number
   unread: boolean
+  manualUnread?: boolean
+  fromSessionId?: string
   createdAt: number
   updatedAt: number
   endedAt?: number
@@ -373,6 +470,13 @@ export interface WireWaitingStep {
   blockedKind?: string
 }
 
+export interface WirePoolIssue {
+  agentId: string
+  model?: string
+  why: string
+  resetsAt?: number
+}
+
 export type WireTaskNeed =
   | { kind: 'review'; stepId: string; roundId: string }
   | { kind: 'person'; stepId: string; roundId: string }
@@ -387,6 +491,7 @@ export type WireTaskNeed =
       missing?: string[]
       host?: string
       conflict?: string
+      issues?: WirePoolIssue[]
     }
   | { kind: 'stuck'; stepId: string; roundId: string; reason: StuckReason; detail?: string }
   | { kind: 'end_merge'; stepId: string; conflicts: string[]; error?: string }
@@ -397,6 +502,8 @@ export type WireTaskNeed =
       rounds: number
       elapsedMs: number
       limit: number
+      maxRounds?: number | null
+      maxDurationMinutes?: number | null
     }
 
 export type WireTaskDeliverable =
@@ -415,9 +522,22 @@ export interface WireSavedWorkflowRef {
 
 export interface WireTaskSaveWorkflowState {
   eligible: boolean
+  canPublish: boolean
   workflowHash?: string
   workflowDescription?: string
   saved?: WireSavedWorkflowRef
+}
+
+export interface WireCircuitBreakerState {
+  maxRounds: number | null
+  maxDurationMinutes: number | null
+  tripped: {
+    kind: CircuitBreakerKind
+    at: number
+    rounds: number
+    elapsedMs: number
+    limit: number
+  } | null
 }
 
 export interface WireTaskView extends WireTaskSummary {
@@ -429,6 +549,11 @@ export interface WireTaskView extends WireTaskSummary {
   waiting: WireWaitingStep[]
   needs: WireTaskNeed[]
   deliverables: WireTaskDeliverable[]
+  permissionLevel?: WorkflowPermissionMode | null
+  permissionMode?: string | null
+  autoPool?: AutoModelCandidate[] | null
+  autoPoolSource?: string | null
+  circuitBreaker?: WireCircuitBreakerState | null
   circuitBreakerTripped: boolean
   saveWorkflow: WireTaskSaveWorkflowState
 }
@@ -457,11 +582,73 @@ export interface WireTaskSessionsResult {
   sessions: WireTaskSession[]
 }
 
+export interface WireStepSessionMessage {
+  id: string
+  role: 'user' | 'kettu' | 'assistant' | 'thought' | 'tool' | 'notice'
+  text: string
+  toolName?: string
+  streaming?: boolean
+  pending?: boolean
+  at?: number
+}
+
+export interface WireStepSessionResult {
+  action: 'readStepSession' | 'promptStepSession'
+  revision: number
+  taskId: string
+  sessionId: string
+  title: string
+  status: string
+  archived: boolean
+  totalEntries: number
+  entries: WireStepSessionMessage[]
+}
+
+export interface WireCancelStepSessionResult {
+  action: 'cancelStepSession'
+  revision: number
+  taskId: string
+  sessionId: string
+}
+
 export interface WireSaveWorkflowResult {
   action: 'saveWorkflow'
   revision: number
   task: WireTaskView
   workflow: WireSavedWorkflowRef
+}
+
+export interface WireDeleteTaskResult {
+  action: 'delete'
+  revision: number
+  taskId: string
+}
+
+export interface WirePublishWorkflowResult {
+  action: 'publishWorkflow'
+  revision: number
+  taskId: string
+}
+
+export interface WireRoleCheckStep {
+  id: string
+  hostId: string | null
+  host: string | null
+}
+
+export interface WireRoleCheckResult {
+  action: 'checkRoles'
+  missing: {
+    role: string
+    steps: WireRoleCheckStep[]
+    roles: { ref: string; title: string }[]
+    sameNameAgent: string | null
+  }[]
+  unchecked: {
+    host: string | null
+    why: 'offline' | 'unsupported' | 'failed'
+    steps: WireRoleCheckStep[]
+  }[]
 }
 
 export interface WireTaskResult {
@@ -479,6 +666,12 @@ export interface WireTaskResult {
     | 'retriggerStep'
     | 'clearAsking'
     | 'reopenRound'
+    | 'runLocal'
+    | 'extendSendBackLimit'
+    | 'extendCircuitBreaker'
+    | 'ignorePlanLimits'
+    | 'setAutoPool'
+    | 'allowSharedReview'
   revision: number
   task: WireTaskView
 }
@@ -510,6 +703,7 @@ interface KnownRoundMeta {
   n: number
   state: RoundState
   asking: boolean
+  sessionId?: string
   stuckReason?: StuckReason
 }
 
@@ -518,6 +712,7 @@ interface KnownTaskView {
   status: TaskStatus
   circuitBreakerTripped: boolean
   saveEligible: boolean
+  canPublish: boolean
   workflowHash?: string
   savedWorkflow?: WireSavedWorkflowRef
   steps: Map<string, KnownStepMeta>
@@ -580,6 +775,34 @@ function parseOptionalSingleLine(value: unknown, maxLen: number): string | undef
   return trimmed
 }
 
+function parseOptionalPositiveInt(value: unknown, max: number): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseOptionalAttachments(value: unknown): StepInputAttachment[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > MAX_STEP_INPUT_ATTACHMENTS) {
+    throw new PreviewError('invalid_request')
+  }
+  const out: StepInputAttachment[] = []
+  for (const item of value) {
+    if (!isStepInputAttachment(item)) throw new PreviewError('invalid_request')
+    out.push({
+      kind: item.kind,
+      name: item.name.trim(),
+      ...(item.path !== undefined ? { path: item.path } : {}),
+      ...(item.mimeType !== undefined ? { mimeType: item.mimeType } : {}),
+      ...(item.dataUrl !== undefined ? { dataUrl: item.dataUrl } : {}),
+      ...(item.attachmentId !== undefined ? { attachmentId: item.attachmentId } : {}),
+    })
+  }
+  return out
+}
+
 function parsePinPick(value: unknown): WireStepPick | null {
   if (value === null) return null
   if (!isRecord(value)) throw new PreviewError('invalid_request')
@@ -606,7 +829,122 @@ function parsePinPick(value: unknown): WireStepPick | null {
     }
     effort = trimmed || null
   }
-  return { agentId, model, effort }
+  let fast: boolean | undefined
+  if (value.fast !== undefined) {
+    if (typeof value.fast !== 'boolean') throw new PreviewError('invalid_request')
+    fast = value.fast
+  }
+  let host: string | null | undefined
+  if (value.host !== undefined) {
+    if (value.host === null) host = null
+    else {
+      if (typeof value.host !== 'string') throw new PreviewError('invalid_request')
+      const trimmed = value.host.trim()
+      if (trimmed.length > STEP_HOST_CHARS || hasControlOrSurrogate(trimmed)) {
+        throw new PreviewError('invalid_request')
+      }
+      host = trimmed || null
+    }
+  }
+  let project: string | null | undefined
+  if (value.project !== undefined) {
+    if (value.project === null) project = null
+    else {
+      if (typeof value.project !== 'string') throw new PreviewError('invalid_request')
+      const trimmed = value.project.trim()
+      if (trimmed.length > 240 || hasControlOrSurrogate(trimmed)) {
+        throw new PreviewError('invalid_request')
+      }
+      project = trimmed || null
+    }
+  }
+  let permissionMode: WorkflowPermissionMode | null | undefined
+  if (value.permissionMode !== undefined) {
+    if (value.permissionMode === null) permissionMode = null
+    else if (isWorkflowPermissionMode(value.permissionMode)) permissionMode = value.permissionMode
+    else throw new PreviewError('invalid_request')
+  }
+  return {
+    agentId,
+    model,
+    effort,
+    ...(fast !== undefined ? { fast } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(project !== undefined ? { project } : {}),
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+  }
+}
+
+function parseAutoPool(value: unknown): AutoModelCandidate[] | null {
+  if (value === null) return null
+  if (!Array.isArray(value) || value.length > MAX_AUTO_MODEL_POOL) {
+    throw new PreviewError('invalid_request')
+  }
+  const seen = new Set<string>()
+  const out: AutoModelCandidate[] = []
+  for (const item of value) {
+    if (!isRecord(item)) throw new PreviewError('invalid_request')
+    checkAllowedKeys(item, new Set(['agentId', 'model']))
+    const agentId = parseRequiredId(item.agentId, MAX_ID_CHARS)
+    if (
+      !isAgentId(agentId) ||
+      harnessOf(agentId) === 'fake-agent' ||
+      !canRunWorkflowSteps(agentId)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const model = parseRequiredId(item.model, AUTO_MODEL_ID_CHARS)
+    const key = `${agentId}\0${model}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push({ agentId, model })
+    }
+  }
+  return out
+}
+
+function parseStepPicksMap(value: unknown): Record<string, StepPick> | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new PreviewError('invalid_request')
+  const entries = Object.entries(value)
+  if (entries.length > MAX_WORKFLOW_STEPS) throw new PreviewError('invalid_request')
+  const out: Record<string, StepPick> = {}
+  for (const [key, rawPick] of entries) {
+    const cleanKey = parseRequiredId(key, MAX_ID_CHARS)
+    const parsed = parsePinPick(rawPick)
+    if (parsed) {
+      out[cleanKey] = {
+        agentId: parsed.agentId as StepPick['agentId'],
+        model: parsed.model ?? null,
+        effort: parsed.effort ?? null,
+        ...(parsed.fast !== undefined ? { fast: parsed.fast } : {}),
+        ...(parsed.host !== undefined ? { host: parsed.host } : {}),
+        ...(parsed.project !== undefined ? { project: parsed.project } : {}),
+        ...(parsed.permissionMode !== undefined ? { permissionMode: parsed.permissionMode } : {}),
+      }
+    }
+  }
+  return out
+}
+
+function parseStepRolesMap(value: unknown): Record<string, string | null> | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new PreviewError('invalid_request')
+  const entries = Object.entries(value)
+  if (entries.length > MAX_WORKFLOW_STEPS) throw new PreviewError('invalid_request')
+  const out: Record<string, string | null> = {}
+  for (const [key, role] of entries) {
+    const cleanKey = parseRequiredId(key, MAX_ID_CHARS)
+    if (role === null) {
+      out[cleanKey] = null
+      continue
+    }
+    if (typeof role !== 'string' || !TOOL_NAME.test(role)) {
+      throw new PreviewError('invalid_request')
+    }
+    out[cleanKey] = role
+  }
+  return out
 }
 
 function parseRequest(data: unknown): ParsedRequest {
@@ -651,17 +989,20 @@ function parseRequest(data: unknown): ParsedRequest {
     }
     case 'triggerInput': {
       checkAllowedKeys(data, TRIGGER_INPUT_KEYS)
+      const roundId = parseOptionalId(data.roundId)
       const text = parseOptionalMultiline(data.text, TASK_TEXT_CHARS)
       const choice = parseOptionalSingleLine(data.choice, STEP_INPUT_CHOICE_CHARS)
       const outcome = parseOptionalId(data.outcome, MAX_OUTCOME_CHARS)
+      const attachments = parseOptionalAttachments(data.attachments)
       return {
         action: 'triggerInput',
         taskId: parseRequiredId(data.taskId),
         stepId: parseRequiredId(data.stepId),
-        roundId: parseRequiredId(data.roundId),
+        ...(roundId !== undefined ? { roundId } : {}),
         ...(text !== undefined ? { text } : {}),
         ...(choice !== undefined ? { choice } : {}),
         ...(outcome !== undefined ? { outcome } : {}),
+        ...(attachments !== undefined ? { attachments } : {}),
       }
     }
     case 'retry': {
@@ -681,6 +1022,15 @@ function parseRequest(data: unknown): ParsedRequest {
       if (data.confirmed !== true) throw new PreviewError('invalid_request')
       return {
         action: 'cancel',
+        taskId: parseRequiredId(data.taskId),
+        confirmed: true,
+      }
+    }
+    case 'delete': {
+      checkAllowedKeys(data, DELETE_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      return {
+        action: 'delete',
         taskId: parseRequiredId(data.taskId),
         confirmed: true,
       }
@@ -709,70 +1059,103 @@ function parseRequest(data: unknown): ParsedRequest {
     }
     case 'update': {
       checkAllowedKeys(data, UPDATE_KEYS)
+      const title = parseOptionalSingleLine(data.title, TASK_TITLE_CHARS)
+      if (data.title !== undefined && !title) throw new PreviewError('empty_text')
       if (data.pinned !== undefined && typeof data.pinned !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.archived !== undefined && typeof data.archived !== 'boolean') {
         throw new PreviewError('invalid_request')
       }
       if (data.unread !== undefined && typeof data.unread !== 'boolean') {
         throw new PreviewError('invalid_request')
       }
-      if (data.pinned === undefined && data.unread === undefined) {
+      let permissionMode: WorkflowPermissionMode | undefined
+      if (data.permissionMode !== undefined) {
+        if (!isWorkflowPermissionMode(data.permissionMode)) {
+          throw new PreviewError('invalid_request')
+        }
+        permissionMode = data.permissionMode
+      }
+      if (
+        title === undefined &&
+        data.pinned === undefined &&
+        data.archived === undefined &&
+        data.unread === undefined &&
+        permissionMode === undefined
+      ) {
         throw new PreviewError('invalid_request')
       }
       return {
         action: 'update',
         taskId: parseRequiredId(data.taskId),
+        ...(title !== undefined ? { title } : {}),
         ...(data.pinned !== undefined ? { pinned: data.pinned } : {}),
+        ...(data.archived !== undefined ? { archived: data.archived } : {}),
         ...(data.unread !== undefined ? { unread: data.unread } : {}),
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
       }
     }
     case 'completeStep': {
       checkAllowedKeys(data, COMPLETE_STEP_KEYS)
-      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      if (data.confirmed !== undefined && data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
+      const roundId = parseOptionalId(data.roundId)
       const outcome = parseOptionalId(data.outcome, MAX_OUTCOME_CHARS)
       const note = parseOptionalMultiline(data.note, TASK_NOTE_CHARS)
       return {
         action: 'completeStep',
         taskId: parseRequiredId(data.taskId),
         stepId: parseRequiredId(data.stepId),
-        roundId: parseRequiredId(data.roundId),
+        ...(roundId !== undefined ? { roundId } : {}),
         ...(outcome !== undefined ? { outcome } : {}),
         ...(note !== undefined ? { note } : {}),
-        confirmed: true,
       }
     }
     case 'retriggerStep': {
       checkAllowedKeys(data, RETRIGGER_STEP_KEYS)
-      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      if (data.confirmed !== undefined && data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
       const expectedRoundId =
-        data.expectedRoundId === null ? null : parseRequiredId(data.expectedRoundId)
+        data.expectedRoundId === undefined
+          ? undefined
+          : data.expectedRoundId === null
+            ? null
+            : parseRequiredId(data.expectedRoundId)
       const text = parseOptionalMultiline(data.text, TASK_TEXT_CHARS)
       const choice = parseOptionalSingleLine(data.choice, STEP_INPUT_CHOICE_CHARS)
       const outcome = parseOptionalId(data.outcome, MAX_OUTCOME_CHARS)
+      const attachments = parseOptionalAttachments(data.attachments)
       return {
         action: 'retriggerStep',
         taskId: parseRequiredId(data.taskId),
         stepId: parseRequiredId(data.stepId),
-        expectedRoundId,
+        ...(expectedRoundId !== undefined ? { expectedRoundId } : {}),
         ...(text !== undefined ? { text } : {}),
         ...(choice !== undefined ? { choice } : {}),
         ...(outcome !== undefined ? { outcome } : {}),
-        confirmed: true,
+        ...(attachments !== undefined ? { attachments } : {}),
       }
     }
     case 'clearAsking': {
       checkAllowedKeys(data, CLEAR_ASKING_KEYS)
-      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      if (data.confirmed !== undefined && data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
       return {
         action: 'clearAsking',
         taskId: parseRequiredId(data.taskId),
         stepId: parseRequiredId(data.stepId),
         roundId: parseRequiredId(data.roundId),
-        confirmed: true,
       }
     }
     case 'reopenRound': {
       checkAllowedKeys(data, REOPEN_ROUND_KEYS)
-      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      if (data.confirmed !== undefined && data.confirmed !== true) {
+        throw new PreviewError('invalid_request')
+      }
       const note = parseOptionalMultiline(data.note, TASK_NOTE_CHARS)
       return {
         action: 'reopenRound',
@@ -780,25 +1163,164 @@ function parseRequest(data: unknown): ParsedRequest {
         stepId: parseRequiredId(data.stepId),
         roundId: parseRequiredId(data.roundId),
         ...(note !== undefined ? { note } : {}),
-        confirmed: true,
+      }
+    }
+    case 'runLocal': {
+      checkAllowedKeys(data, RUN_LOCAL_KEYS)
+      return {
+        action: 'runLocal',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
+      }
+    }
+    case 'extendSendBackLimit': {
+      checkAllowedKeys(data, EXTEND_SEND_BACK_KEYS)
+      return {
+        action: 'extendSendBackLimit',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
+      }
+    }
+    case 'extendCircuitBreaker': {
+      checkAllowedKeys(data, EXTEND_CIRCUIT_BREAKER_KEYS)
+      const addRounds = parseOptionalPositiveInt(data.addRounds, MAX_WORKFLOW_ROUNDS)
+      const addDurationMinutes = parseOptionalPositiveInt(
+        data.addDurationMinutes,
+        MAX_WORKFLOW_DURATION_MINUTES,
+      )
+      if (data.unlimited !== undefined && typeof data.unlimited !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      const unlimited = data.unlimited
+      const note = parseOptionalMultiline(data.note, TASK_NOTE_CHARS)
+      if (addRounds === undefined && addDurationMinutes === undefined && unlimited !== true) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'extendCircuitBreaker',
+        taskId: parseRequiredId(data.taskId),
+        ...(addRounds !== undefined ? { addRounds } : {}),
+        ...(addDurationMinutes !== undefined ? { addDurationMinutes } : {}),
+        ...(unlimited !== undefined ? { unlimited } : {}),
+        ...(note !== undefined ? { note } : {}),
+      }
+    }
+    case 'ignorePlanLimits': {
+      checkAllowedKeys(data, IGNORE_PLAN_LIMITS_KEYS)
+      const stepId = parseOptionalId(data.stepId)
+      const note = parseOptionalMultiline(data.note, TASK_NOTE_CHARS)
+      return {
+        action: 'ignorePlanLimits',
+        taskId: parseRequiredId(data.taskId),
+        ...(stepId !== undefined ? { stepId } : {}),
+        ...(note !== undefined ? { note } : {}),
+      }
+    }
+    case 'setAutoPool': {
+      checkAllowedKeys(data, SET_AUTO_POOL_KEYS)
+      return {
+        action: 'setAutoPool',
+        taskId: parseRequiredId(data.taskId),
+        pool: parseAutoPool(data.pool),
+      }
+    }
+    case 'allowSharedReview': {
+      checkAllowedKeys(data, ALLOW_SHARED_REVIEW_KEYS)
+      return {
+        action: 'allowSharedReview',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
       }
     }
     case 'sessions': {
       checkAllowedKeys(data, SESSIONS_KEYS)
       return { action: 'sessions', taskId: parseRequiredId(data.taskId) }
     }
+    case 'readStepSession': {
+      checkAllowedKeys(data, READ_STEP_SESSION_KEYS)
+      return {
+        action: 'readStepSession',
+        taskId: parseRequiredId(data.taskId),
+        sessionId: parseRequiredId(data.sessionId),
+      }
+    }
+    case 'promptStepSession': {
+      checkAllowedKeys(data, PROMPT_STEP_SESSION_KEYS)
+      const text = parseOptionalMultiline(data.text, TASK_TEXT_CHARS)
+      if (!text) throw new PreviewError('invalid_request')
+      return {
+        action: 'promptStepSession',
+        taskId: parseRequiredId(data.taskId),
+        sessionId: parseRequiredId(data.sessionId),
+        text,
+      }
+    }
+    case 'cancelStepSession': {
+      checkAllowedKeys(data, CANCEL_STEP_SESSION_KEYS)
+      return {
+        action: 'cancelStepSession',
+        taskId: parseRequiredId(data.taskId),
+        sessionId: parseRequiredId(data.sessionId),
+      }
+    }
     case 'saveWorkflow': {
       checkAllowedKeys(data, SAVE_WORKFLOW_KEYS)
-      if (data.confirmed !== true) throw new PreviewError('invalid_request')
-      const expectedWorkflowHash = parseRequiredId(data.expectedWorkflowHash, 64)
-      if (!WORKFLOW_HASH_RE.test(expectedWorkflowHash)) {
+      if (data.confirmed !== undefined && data.confirmed !== true) {
         throw new PreviewError('invalid_request')
+      }
+      let expectedWorkflowHash: string | undefined
+      if (data.expectedWorkflowHash !== undefined) {
+        const parsed = parseRequiredId(data.expectedWorkflowHash, 64)
+        if (!WORKFLOW_HASH_RE.test(parsed)) throw new PreviewError('invalid_request')
+        expectedWorkflowHash = parsed
       }
       return {
         action: 'saveWorkflow',
         taskId: parseRequiredId(data.taskId),
-        expectedWorkflowHash,
-        confirmed: true,
+        ...(expectedWorkflowHash !== undefined ? { expectedWorkflowHash } : {}),
+      }
+    }
+    case 'publishWorkflow': {
+      checkAllowedKeys(data, PUBLISH_WORKFLOW_KEYS)
+      return { action: 'publishWorkflow', taskId: parseRequiredId(data.taskId) }
+    }
+    case 'checkRoles': {
+      checkAllowedKeys(data, CHECK_ROLES_KEYS)
+      const hasId = data.workflowId !== undefined
+      const hasText = data.text !== undefined
+      if (hasId === hasText) throw new PreviewError('invalid_request')
+      let workflowId: string | undefined
+      if (hasId) {
+        if (
+          typeof data.workflowId !== 'string' ||
+          data.workflowId.length > WORKFLOW_ID_CHARS ||
+          !WORKFLOW_ID_RE.test(data.workflowId)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        workflowId = data.workflowId
+      }
+      let text: string | undefined
+      if (hasText) {
+        if (typeof data.text !== 'string' || hasForbiddenMultilineChars(data.text)) {
+          throw new PreviewError('invalid_request')
+        }
+        if (data.text.trim().length === 0) throw new PreviewError('empty_text')
+        if (Buffer.byteLength(data.text, 'utf8') > WORKFLOW_FILE_BYTES) {
+          throw new PreviewError('text_too_long')
+        }
+        text = data.text
+      }
+      const pins = parseStepPicksMap(data.pins)
+      const stepOverrides = parseStepPicksMap(data.stepOverrides)
+      const stepRoles = parseStepRolesMap(data.stepRoles)
+      return {
+        action: 'checkRoles',
+        ...(workflowId !== undefined ? { workflowId } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(pins !== undefined ? { pins } : {}),
+        ...(stepOverrides !== undefined ? { stepOverrides } : {}),
+        ...(stepRoles !== undefined ? { stepRoles } : {}),
       }
     }
     default:
@@ -822,6 +1344,10 @@ function sanitizeMultiline(value: unknown, maxLen: number): string | undefined {
 
 function sanitizeTimestamp(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function sanitizePositiveInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : null
 }
 
 function sanitizeUrlWithoutCredentials(raw: unknown): string | undefined {
@@ -954,7 +1480,11 @@ function projectTaskSummary(
   const branch = sanitizeLine(raw.branch, MAX_BRANCH_CHARS)
   const endedAt = sanitizeTimestamp(raw.endedAt)
   const projectPath = resolveProjectPath ? resolveProjectPath(raw.projectPath) : undefined
+  const fromSessionId = isRecord(raw.from)
+    ? sanitizeLine(raw.from.sessionId, MAX_ID_CHARS)
+    : undefined
 
+  const archivedAt = sanitizeTimestamp(raw.archivedAt)
   return {
     id,
     ...(projectPath !== undefined ? { projectPath } : {}),
@@ -976,7 +1506,10 @@ function projectTaskSummary(
     agents,
     pinned: raw.pinnedAt !== null && raw.pinnedAt !== undefined,
     archived: raw.archivedAt !== null && raw.archivedAt !== undefined,
+    ...(archivedAt !== undefined ? { archivedAt } : {}),
     unread: raw.unread === true,
+    ...(raw.manualUnread === true ? { manualUnread: true } : {}),
+    ...(fromSessionId !== undefined ? { fromSessionId } : {}),
     createdAt,
     updatedAt,
     ...(endedAt !== undefined ? { endedAt } : {}),
@@ -990,7 +1523,21 @@ function projectStepPick(raw: unknown): WireStepPick | null {
   if (!agentId) return null
   const model = sanitizeLine(raw.model, AUTO_MODEL_ID_CHARS) ?? null
   const effort = sanitizeLine(raw.effort, MAX_EFFORT_CHARS) ?? null
-  return { agentId, model, effort }
+  const host = sanitizeLine(raw.host, STEP_HOST_CHARS)
+  const project = sanitizeLine(raw.project, 240)
+  const permissionMode =
+    typeof raw.permissionMode === 'string' && isWorkflowPermissionMode(raw.permissionMode)
+      ? raw.permissionMode
+      : undefined
+  return {
+    agentId,
+    model,
+    effort,
+    ...(typeof raw.fast === 'boolean' ? { fast: raw.fast } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(project !== undefined ? { project } : {}),
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+  }
 }
 
 function projectWorkflowStep(
@@ -1208,6 +1755,25 @@ function projectNeed(raw: TaskNeed): WireTaskNeed | null {
               .filter((m): m is string => m !== undefined)
               .slice(0, MAX_MISSING_TOOLS)
           : undefined
+      let issues: WirePoolIssue[] | undefined
+      if ('issues' in reason && Array.isArray(reason.issues)) {
+        const projected: WirePoolIssue[] = []
+        for (const item of reason.issues.slice(0, MAX_POOL_ISSUES)) {
+          if (!isRecord(item)) continue
+          const iAgent = sanitizeAgentId(item.agentId)
+          const iWhy = sanitizeLine(item.why, 40)
+          if (!iAgent || !iWhy) continue
+          const iModel = sanitizeLine(item.model, AUTO_MODEL_ID_CHARS)
+          const iResets = sanitizeTimestamp(item.resetsAt)
+          projected.push({
+            agentId: iAgent,
+            ...(iModel !== undefined ? { model: iModel } : {}),
+            why: iWhy,
+            ...(iResets !== undefined ? { resetsAt: iResets } : {}),
+          })
+        }
+        if (projected.length > 0) issues = projected
+      }
       return {
         kind: 'blocked',
         stepId,
@@ -1218,6 +1784,7 @@ function projectNeed(raw: TaskNeed): WireTaskNeed | null {
         ...(missing && missing.length > 0 ? { missing } : {}),
         ...(host !== undefined ? { host } : {}),
         ...(conflict !== undefined ? { conflict } : {}),
+        ...(issues !== undefined ? { issues } : {}),
       }
     }
     case 'stuck': {
@@ -1267,7 +1834,20 @@ function projectNeed(raw: TaskNeed): WireTaskNeed | null {
         typeof raw.limit === 'number' && Number.isSafeInteger(raw.limit) && raw.limit > 0
           ? raw.limit
           : 1
-      return { kind: 'circuit_breaker', stepId, reason, rounds, elapsedMs, limit }
+      const maxRounds = sanitizePositiveInt((raw as Record<string, unknown>).maxRounds)
+      const maxDurationMinutes = sanitizePositiveInt(
+        (raw as Record<string, unknown>).maxDurationMinutes,
+      )
+      return {
+        kind: 'circuit_breaker',
+        stepId,
+        reason,
+        rounds,
+        elapsedMs,
+        limit,
+        maxRounds,
+        maxDurationMinutes,
+      }
     }
     default:
       return null
@@ -1308,6 +1888,20 @@ function projectDeliverable(raw: TaskDeliverable): WireTaskDeliverable | null {
     default:
       return null
   }
+}
+
+function projectAutoPoolCandidates(raw: unknown): AutoModelCandidate[] | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  if (!Array.isArray(raw)) return undefined
+  const out: AutoModelCandidate[] = []
+  for (const item of raw.slice(0, MAX_AUTO_MODEL_POOL)) {
+    if (!isRecord(item)) continue
+    const agentId = sanitizeAgentId(item.agentId)
+    const model = sanitizeLine(item.model, AUTO_MODEL_ID_CHARS)
+    if (agentId && model && isAgentId(agentId)) out.push({ agentId, model })
+  }
+  return out
 }
 
 function projectTaskView(
@@ -1402,10 +1996,59 @@ function projectTaskView(
   }
 
   const text = sanitizeMultiline(raw.text, MAX_PROMPT_PREVIEW_CHARS) ?? ''
+
+  let circuitBreaker: WireCircuitBreakerState | null = null
+  if (isRecord(raw.circuitBreaker)) {
+    const rawTripped = isRecord(raw.circuitBreaker.tripped) ? raw.circuitBreaker.tripped : null
+    const trippedKind =
+      rawTripped &&
+      typeof rawTripped.kind === 'string' &&
+      BREAKER_KINDS.has(rawTripped.kind as CircuitBreakerKind)
+        ? (rawTripped.kind as CircuitBreakerKind)
+        : null
+    const tripped =
+      trippedKind && rawTripped
+        ? {
+            kind: trippedKind,
+            at: sanitizeTimestamp(rawTripped.at) ?? 0,
+            rounds:
+              typeof rawTripped.rounds === 'number' && Number.isSafeInteger(rawTripped.rounds)
+                ? rawTripped.rounds
+                : 0,
+            elapsedMs:
+              typeof rawTripped.elapsedMs === 'number' && Number.isSafeInteger(rawTripped.elapsedMs)
+                ? rawTripped.elapsedMs
+                : 0,
+            limit: sanitizePositiveInt(rawTripped.limit) ?? 1,
+          }
+        : null
+    circuitBreaker = {
+      maxRounds: sanitizePositiveInt(raw.circuitBreaker.maxRounds),
+      maxDurationMinutes: sanitizePositiveInt(raw.circuitBreaker.maxDurationMinutes),
+      tripped,
+    }
+  }
   const circuitBreakerTripped =
-    isRecord(raw.circuitBreaker) &&
-    raw.circuitBreaker.tripped !== null &&
-    raw.circuitBreaker.tripped !== undefined
+    circuitBreaker?.tripped !== null && circuitBreaker?.tripped !== undefined
+
+  const rawPerm = isRecord(raw.permission) ? raw.permission : null
+  const permissionLevel =
+    rawPerm && typeof rawPerm.level === 'string' && isWorkflowPermissionMode(rawPerm.level)
+      ? rawPerm.level
+      : null
+  const permissionMode =
+    rawPerm && typeof rawPerm.mode === 'string' ? (sanitizeLine(rawPerm.mode, 40) ?? null) : null
+
+  const rawStepModel = isRecord(raw.stepModel) ? raw.stepModel : null
+  const autoPool =
+    rawStepModel?.mode === 'auto' && rawStepModel.pool !== undefined
+      ? projectAutoPoolCandidates(rawStepModel.pool)
+      : projectAutoPoolCandidates(raw.autoPool)
+  const autoPoolSource = sanitizeLine(
+    (rawStepModel?.mode === 'auto' ? rawStepModel.poolSource : undefined) ?? raw.autoPoolSource,
+    40,
+  )
+
   const workflowHash =
     typeof raw.workflowHash === 'string' && WORKFLOW_HASH_RE.test(raw.workflowHash)
       ? raw.workflowHash
@@ -1419,6 +2062,11 @@ function projectTaskView(
     workflowHash !== undefined &&
     workflowSteps.length > 0 &&
     summary.workflowName.trim().length > 0
+  const hasFromSession =
+    isRecord(raw.from) &&
+    typeof raw.from.sessionId === 'string' &&
+    raw.from.sessionId.trim().length > 0
+  const canPublish = saveEligible && hasFromSession
 
   return {
     ...summary,
@@ -1430,9 +2078,15 @@ function projectTaskView(
     waiting,
     needs,
     deliverables,
+    permissionLevel,
+    permissionMode,
+    ...(autoPool !== undefined ? { autoPool } : {}),
+    ...(autoPoolSource !== undefined ? { autoPoolSource } : {}),
+    circuitBreaker,
     circuitBreakerTripped,
     saveWorkflow: {
       eligible: saveEligible,
+      canPublish,
       ...(workflowHash !== undefined ? { workflowHash } : {}),
       ...(workflowDescription !== undefined ? { workflowDescription } : {}),
     },
@@ -1485,6 +2139,56 @@ function projectTaskSession(raw: unknown): WireTaskSession | null {
   }
 }
 
+function projectRoleCheckSteps(raw: unknown): WireRoleCheckStep[] {
+  if (!Array.isArray(raw)) return []
+  const out: WireRoleCheckStep[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const id = sanitizeLine(item.id, MAX_ID_CHARS)
+    if (!id) continue
+    const hostId = sanitizeLine(item.hostId, 128) ?? null
+    const host = sanitizeLine(item.host, STEP_HOST_CHARS) ?? null
+    out.push({ id, hostId, host })
+  }
+  return out
+}
+
+function projectRoleCheck(raw: unknown): Omit<WireRoleCheckResult, 'action'> {
+  if (!isRecord(raw)) throw new PreviewError('request_failed')
+  const missing: WireRoleCheckResult['missing'] = []
+  if (Array.isArray(raw.missing)) {
+    for (const item of raw.missing) {
+      if (!isRecord(item)) continue
+      const role = sanitizeLine(item.role, 80)
+      if (!role) continue
+      const roles: { ref: string; title: string }[] = []
+      if (Array.isArray(item.roles)) {
+        for (const r of item.roles) {
+          if (!isRecord(r)) continue
+          const ref = sanitizeLine(r.ref, 80)
+          const title = sanitizeLine(r.title, MAX_DISPLAY_CHARS) ?? ref
+          if (ref && title) roles.push({ ref, title })
+        }
+      }
+      const sameNameAgent = sanitizeLine(item.sameNameAgent, 80) ?? null
+      missing.push({ role, steps: projectRoleCheckSteps(item.steps), roles, sameNameAgent })
+    }
+  }
+  const unchecked: WireRoleCheckResult['unchecked'] = []
+  if (Array.isArray(raw.unchecked)) {
+    for (const item of raw.unchecked) {
+      if (!isRecord(item)) continue
+      const why =
+        item.why === 'offline' || item.why === 'unsupported' || item.why === 'failed'
+          ? item.why
+          : 'failed'
+      const host = sanitizeLine(item.host, STEP_HOST_CHARS) ?? null
+      unchecked.push({ host, why, steps: projectRoleCheckSteps(item.steps) })
+    }
+  }
+  return { missing, unchecked }
+}
+
 function buildKnownTaskView(view: WireTaskView): KnownTaskView {
   const steps = new Map<string, KnownStepMeta>()
   for (const step of view.workflowSteps) {
@@ -1502,6 +2206,7 @@ function buildKnownTaskView(view: WireTaskView): KnownTaskView {
     status: view.status,
     circuitBreakerTripped: view.circuitBreakerTripped,
     saveEligible: view.saveWorkflow.eligible,
+    canPublish: view.saveWorkflow.canPublish,
     ...(view.saveWorkflow.workflowHash !== undefined
       ? { workflowHash: view.saveWorkflow.workflowHash }
       : {}),
@@ -1513,9 +2218,110 @@ function buildKnownTaskView(view: WireTaskView): KnownTaskView {
       n: r.n,
       state: r.state,
       asking: r.asking,
+      ...(r.sessionId !== undefined ? { sessionId: r.sessionId } : {}),
       ...(r.stuck ? { stuckReason: r.stuck.reason } : {}),
     })),
     needs: view.needs,
+  }
+}
+
+function extractUserContentText(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const part of content) {
+    if (isRecord(part) && part.type === 'text' && typeof part.text === 'string') {
+      const cleaned = sanitizeMultiline(part.text, MAX_PROMPT_PREVIEW_CHARS)
+      if (cleaned) parts.push(cleaned)
+    } else if (isRecord(part) && part.type === 'image') {
+      parts.push('[image]')
+    } else if (isRecord(part) && part.type === 'file') {
+      const name = sanitizeLine(part.name, 80) ?? 'file'
+      parts.push(`[file: ${name}]`)
+    }
+  }
+  return parts.join('\n').trim()
+}
+
+function projectStepSessionSnapshot(
+  action: 'readStepSession' | 'promptStepSession',
+  revision: number,
+  taskId: string,
+  sessionId: string,
+  raw: unknown,
+): WireStepSessionResult {
+  if (!isRecord(raw)) throw new PreviewError('request_failed')
+  const sess = isRecord(raw.session) ? raw.session : null
+  const title = sanitizeLine(sess?.title, MAX_DISPLAY_CHARS) ?? ''
+  const status = sanitizeLine(sess?.status, 40) ?? 'ready'
+  const archived = sess?.archivedAt !== undefined && sess?.archivedAt !== null
+  const rawEntries = Array.isArray(raw.entries) ? raw.entries : []
+  const entries: WireStepSessionMessage[] = []
+  for (const item of rawEntries.slice(-60)) {
+    if (!isRecord(item) || typeof item.kind !== 'string') continue
+    const id = sanitizeLine(item.id, MAX_ID_CHARS) ?? `e-${entries.length}`
+    const at = sanitizeTimestamp(item.at)
+    if (item.kind === 'user') {
+      const text = extractUserContentText(item.content)
+      if (!text) continue
+      entries.push({
+        id,
+        role: item.kettu === true ? 'kettu' : 'user',
+        text,
+        ...(at !== undefined ? { at } : {}),
+      })
+    } else if (item.kind === 'agent') {
+      const text = sanitizeMultiline(item.markdown, MAX_PROMPT_PREVIEW_CHARS) ?? ''
+      if (!text && item.streaming !== true) continue
+      entries.push({
+        id,
+        role: 'assistant',
+        text: text || '…',
+        ...(item.streaming === true ? { streaming: true } : {}),
+        ...(at !== undefined ? { at } : {}),
+      })
+    } else if (item.kind === 'thought') {
+      const text = sanitizeMultiline(item.markdown, 600)
+      if (!text) continue
+      entries.push({
+        id,
+        role: 'thought',
+        text,
+        ...(item.streaming === true ? { streaming: true } : {}),
+      })
+    } else if (item.kind === 'tool') {
+      const toolName =
+        sanitizeLine(item.title, 120) ??
+        sanitizeLine(item.name, 120) ??
+        sanitizeLine(item.toolName, 120) ??
+        'Tool'
+      const statusLabel = sanitizeLine(item.status, 32) ?? ''
+      const pending =
+        statusLabel === 'running' || statusLabel === 'waiting' || statusLabel === 'pending'
+      entries.push({
+        id,
+        role: 'tool',
+        text: statusLabel ? `${toolName} (${statusLabel})` : toolName,
+        toolName,
+        ...(pending ? { pending: true } : {}),
+      })
+    } else if (item.kind === 'notice') {
+      const nTitle = sanitizeLine(item.title, 160) ?? ''
+      const nDesc = sanitizeMultiline(item.description, 400) ?? ''
+      const text = [nTitle, nDesc].filter(Boolean).join('\n')
+      if (!text) continue
+      entries.push({ id, role: 'notice', text })
+    }
+  }
+  return {
+    action,
+    revision,
+    taskId,
+    sessionId,
+    title,
+    status,
+    archived,
+    totalEntries: rawEntries.length,
+    entries,
   }
 }
 
@@ -1534,6 +2340,7 @@ export class TasksService {
   private readonly knownSummaries = new Map<string, WireTaskSummary>()
   private readonly knownViews = new Map<string, KnownTaskView>()
   private readonly knownSavedWorkflows = new Map<string, WireSavedWorkflowRef>()
+  private readonly archivedStepSessions = new Set<string>()
 
   constructor(private readonly ctx: ServiceContext) {}
 
@@ -1595,7 +2402,7 @@ export class TasksService {
   private requireLatestRound(
     known: KnownTaskView,
     stepId: string,
-    roundId: string,
+    roundId: string | undefined,
     expectedState: RoundState,
   ): KnownRoundMeta {
     if (known.status !== 'running' || known.circuitBreakerTripped) {
@@ -1603,7 +2410,11 @@ export class TasksService {
     }
     const stepRounds = known.rounds.filter((r) => r.stepId === stepId)
     const latest = stepRounds[stepRounds.length - 1]
-    if (!latest || latest.id !== roundId || latest.state !== expectedState) {
+    if (
+      !latest ||
+      (roundId !== undefined && latest.id !== roundId) ||
+      latest.state !== expectedState
+    ) {
       throw new PreviewError('conflict')
     }
     return latest
@@ -1711,7 +2522,7 @@ export class TasksService {
 
         case 'triggerInput': {
           const known = this.requireKnownView(req.taskId)
-          this.requireLatestRound(known, req.stepId, req.roundId, 'person')
+          const latest = this.requireLatestRound(known, req.stepId, req.roundId, 'person')
           const step = known.steps.get(req.stepId)
           if (!step) throw new PreviewError('conflict')
           if (
@@ -1721,7 +2532,8 @@ export class TasksService {
           ) {
             throw new PreviewError('invalid_request')
           }
-          if (step.inputRequired && !req.text && !req.choice) {
+          const hasAttachments = req.attachments !== undefined && req.attachments.length > 0
+          if (step.inputRequired && !req.text && !req.choice && !hasAttachments) {
             throw new PreviewError('empty_text')
           }
           if (req.outcome !== undefined && !step.outcomes.includes(req.outcome)) {
@@ -1739,10 +2551,11 @@ export class TasksService {
           const raw = await this.ctx.port.request('tasks.triggerInput', {
             taskId: req.taskId,
             stepId: req.stepId,
-            roundId: req.roundId,
+            roundId: latest.id,
             ...(req.text !== undefined ? { text: req.text } : {}),
             ...(req.choice !== undefined ? { choice: req.choice } : {}),
             outcome: resolvedOutcome,
+            ...(hasAttachments ? { attachments: req.attachments } : {}),
           })
           const task = this.rememberView(raw)
           const result: WireTaskResult = {
@@ -1767,10 +2580,6 @@ export class TasksService {
             throw new PreviewError('conflict')
           }
           if (stuckNeed) {
-            // Never bypass send-back limits through retry, and require exact round binding.
-            if (stuckNeed.reason === 'send_back_limit') {
-              throw new PreviewError('operation_restricted')
-            }
             if (!req.roundId || req.roundId !== stuckNeed.roundId) {
               throw new PreviewError('conflict')
             }
@@ -1814,6 +2623,21 @@ export class TasksService {
           return result
         }
 
+        case 'delete': {
+          const known = this.knownViews.get(req.taskId) ?? this.knownSummaries.get(req.taskId)
+          if (!known) throw new PreviewError('not_found')
+          if (known.status === 'running') throw new PreviewError('conflict')
+          await this.ctx.port.request('tasks.delete', { taskId: req.taskId })
+          this.knownSummaries.delete(req.taskId)
+          this.knownViews.delete(req.taskId)
+          const result: WireDeleteTaskResult = {
+            action: 'delete',
+            revision: this.nextRevision(),
+            taskId: req.taskId,
+          }
+          return result
+        }
+
         case 'pin': {
           const known = this.requireKnownView(req.taskId)
           const step = known.steps.get(req.stepId)
@@ -1824,6 +2648,12 @@ export class TasksService {
                 agentId: req.pick.agentId as StepPick['agentId'],
                 model: req.pick.model ?? null,
                 effort: req.pick.effort ?? null,
+                ...(req.pick.fast !== undefined ? { fast: req.pick.fast } : {}),
+                ...(req.pick.host !== undefined ? { host: req.pick.host } : {}),
+                ...(req.pick.project !== undefined ? { project: req.pick.project } : {}),
+                ...(req.pick.permissionMode !== undefined
+                  ? { permissionMode: req.pick.permissionMode }
+                  : {}),
               }
             : null
           const raw = await this.ctx.port.request('tasks.pin', {
@@ -1862,8 +2692,11 @@ export class TasksService {
           if (!known) throw new PreviewError('not_found')
           const raw = await this.ctx.port.request('tasks.update', {
             taskId: req.taskId,
+            ...(req.title !== undefined ? { title: req.title } : {}),
             ...(req.pinned !== undefined ? { pinned: req.pinned } : {}),
+            ...(req.archived !== undefined ? { archived: req.archived } : {}),
             ...(req.unread !== undefined ? { unread: req.unread } : {}),
+            ...(req.permissionMode !== undefined ? { permissionMode: req.permissionMode } : {}),
           })
           const task = this.rememberView(raw)
           const result: WireTaskResult = {
@@ -1884,7 +2717,11 @@ export class TasksService {
           if (step.mode !== 'collab') throw new PreviewError('conflict')
           const stepRounds = known.rounds.filter((r) => r.stepId === req.stepId)
           const latest = stepRounds[stepRounds.length - 1]
-          if (!latest || latest.id !== req.roundId || !LIVE_ROUND_STATES.has(latest.state)) {
+          if (
+            !latest ||
+            (req.roundId !== undefined && latest.id !== req.roundId) ||
+            !LIVE_ROUND_STATES.has(latest.state)
+          ) {
             throw new PreviewError('conflict')
           }
           if (req.outcome !== undefined && !step.outcomes.includes(req.outcome)) {
@@ -1896,7 +2733,7 @@ export class TasksService {
           const raw = await this.ctx.port.request('tasks.completeStep', {
             taskId: req.taskId,
             stepId: req.stepId,
-            roundId: req.roundId,
+            roundId: latest.id,
             outcome: resolvedOutcome,
             ...(req.note !== undefined ? { note: req.note } : {}),
           })
@@ -1917,9 +2754,10 @@ export class TasksService {
           const stepRounds = known.rounds.filter((r) => r.stepId === req.stepId)
           const latest = stepRounds[stepRounds.length - 1]
           const currentRoundId = latest?.id ?? null
-          if (req.expectedRoundId !== currentRoundId) {
+          if (req.expectedRoundId !== undefined && req.expectedRoundId !== currentRoundId) {
             throw new PreviewError('conflict')
           }
+          const hasAttachments = req.attachments !== undefined && req.attachments.length > 0
           if (step.by === 'you') {
             if (
               step.inputChoices &&
@@ -1931,10 +2769,10 @@ export class TasksService {
             if (req.outcome !== undefined && !step.outcomes.includes(req.outcome)) {
               throw new PreviewError('invalid_request')
             }
-            if (step.inputRequired && !req.text && !req.choice) {
+            if (step.inputRequired && !req.text && !req.choice && !hasAttachments) {
               throw new PreviewError('empty_text')
             }
-          } else if (!req.text) {
+          } else if (!req.text && !hasAttachments) {
             throw new PreviewError('empty_text')
           }
           const raw = await this.ctx.port.request('tasks.retriggerStep', {
@@ -1943,6 +2781,7 @@ export class TasksService {
             ...(req.text !== undefined ? { text: req.text } : {}),
             ...(req.choice !== undefined ? { choice: req.choice } : {}),
             ...(req.outcome !== undefined ? { outcome: req.outcome } : {}),
+            ...(hasAttachments ? { attachments: req.attachments } : {}),
           })
           const task = this.rememberView(raw)
           const result: WireTaskResult = {
@@ -2006,6 +2845,122 @@ export class TasksService {
           return result
         }
 
+        case 'runLocal': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running' || known.circuitBreakerTripped) {
+            throw new PreviewError('conflict')
+          }
+          if (!known.steps.has(req.stepId)) throw new PreviewError('not_found')
+          const raw = await this.ctx.port.request('tasks.runLocal', {
+            taskId: req.taskId,
+            stepId: req.stepId,
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'runLocal',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'extendSendBackLimit': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running' || known.circuitBreakerTripped) {
+            throw new PreviewError('conflict')
+          }
+          if (!known.steps.has(req.stepId)) throw new PreviewError('not_found')
+          const raw = await this.ctx.port.request('tasks.extendSendBackLimit', {
+            taskId: req.taskId,
+            stepId: req.stepId,
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'extendSendBackLimit',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'extendCircuitBreaker': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running') throw new PreviewError('conflict')
+          const raw = await this.ctx.port.request('tasks.extendCircuitBreaker', {
+            taskId: req.taskId,
+            ...(req.addRounds !== undefined ? { addRounds: req.addRounds } : {}),
+            ...(req.addDurationMinutes !== undefined
+              ? { addDurationMinutes: req.addDurationMinutes }
+              : {}),
+            ...(req.unlimited !== undefined ? { unlimited: req.unlimited } : {}),
+            ...(req.note !== undefined ? { note: req.note } : {}),
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'extendCircuitBreaker',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'ignorePlanLimits': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running' || known.circuitBreakerTripped) {
+            throw new PreviewError('conflict')
+          }
+          if (req.stepId !== undefined && !known.steps.has(req.stepId)) {
+            throw new PreviewError('not_found')
+          }
+          const raw = await this.ctx.port.request('tasks.ignorePlanLimits', {
+            taskId: req.taskId,
+            ...(req.stepId !== undefined ? { stepId: req.stepId } : {}),
+            ...(req.note !== undefined ? { note: req.note } : {}),
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'ignorePlanLimits',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'setAutoPool': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running') throw new PreviewError('conflict')
+          const raw = await this.ctx.port.request('tasks.setAutoPool', {
+            taskId: req.taskId,
+            pool: req.pool,
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'setAutoPool',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'allowSharedReview': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running' || known.circuitBreakerTripped) {
+            throw new PreviewError('conflict')
+          }
+          if (!known.steps.has(req.stepId)) throw new PreviewError('not_found')
+          const raw = await this.ctx.port.request('tasks.allowSharedReview', {
+            taskId: req.taskId,
+            stepId: req.stepId,
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'allowSharedReview',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
         case 'sessions': {
           const known = this.knownViews.get(req.taskId) ?? this.knownSummaries.get(req.taskId)
           if (!known) throw new PreviewError('not_found')
@@ -2025,12 +2980,78 @@ export class TasksService {
           return result
         }
 
+        case 'readStepSession': {
+          const known = this.requireKnownView(req.taskId)
+          if (!known.rounds.some((r) => r.sessionId === req.sessionId)) {
+            throw new PreviewError('not_found')
+          }
+          const snapshot = await this.ctx.port.request('sessions.snapshot', {
+            sessionId: req.sessionId,
+          })
+          const projected = projectStepSessionSnapshot(
+            'readStepSession',
+            this.nextRevision(),
+            req.taskId,
+            req.sessionId,
+            snapshot,
+          )
+          if (projected.archived) this.archivedStepSessions.add(req.sessionId)
+          else this.archivedStepSessions.delete(req.sessionId)
+          return projected
+        }
+
+        case 'promptStepSession': {
+          const known = this.requireKnownView(req.taskId)
+          if (!known.rounds.some((r) => r.sessionId === req.sessionId)) {
+            throw new PreviewError('not_found')
+          }
+          if (this.archivedStepSessions.has(req.sessionId)) {
+            throw new PreviewError('conflict')
+          }
+          await this.ctx.port.request('sessions.prompt', {
+            sessionId: req.sessionId,
+            content: [{ type: 'text', text: req.text }],
+          })
+          const snapshot = await this.ctx.port.request('sessions.snapshot', {
+            sessionId: req.sessionId,
+          })
+          const projected = projectStepSessionSnapshot(
+            'promptStepSession',
+            this.nextRevision(),
+            req.taskId,
+            req.sessionId,
+            snapshot,
+          )
+          if (projected.archived) this.archivedStepSessions.add(req.sessionId)
+          return projected
+        }
+
+        case 'cancelStepSession': {
+          const known = this.requireKnownView(req.taskId)
+          if (!known.rounds.some((r) => r.sessionId === req.sessionId)) {
+            throw new PreviewError('not_found')
+          }
+          if (this.archivedStepSessions.has(req.sessionId)) {
+            throw new PreviewError('conflict')
+          }
+          await this.ctx.port.request('sessions.cancel', { sessionId: req.sessionId })
+          const result: WireCancelStepSessionResult = {
+            action: 'cancelStepSession',
+            revision: this.nextRevision(),
+            taskId: req.taskId,
+            sessionId: req.sessionId,
+          }
+          return result
+        }
+
         case 'saveWorkflow': {
           const known = this.requireKnownView(req.taskId)
+          const expectedHash = req.expectedWorkflowHash ?? known.workflowHash
           if (
             known.status !== 'done' ||
             !known.saveEligible ||
-            known.workflowHash !== req.expectedWorkflowHash ||
+            !expectedHash ||
+            known.workflowHash !== expectedHash ||
             known.savedWorkflow !== undefined
           ) {
             throw new PreviewError('conflict')
@@ -2043,15 +3064,15 @@ export class TasksService {
             latestTask.status !== 'done' ||
             !latestTask.saveWorkflow.eligible ||
             latestTask.workflowSteps.length === 0 ||
-            latestTask.saveWorkflow.workflowHash !== req.expectedWorkflowHash
+            latestTask.saveWorkflow.workflowHash !== expectedHash
           ) {
             throw new PreviewError('conflict')
           }
 
           const beforeLibrary = await this.ctx.port.request('workflows.list', undefined)
-          const duplicate = this.findSavedInLibrary(beforeLibrary, req.expectedWorkflowHash)
+          const duplicate = this.findSavedInLibrary(beforeLibrary, expectedHash)
           if (duplicate) {
-            this.knownSavedWorkflows.set(req.expectedWorkflowHash, duplicate)
+            this.knownSavedWorkflows.set(expectedHash, duplicate)
             latestTask.saveWorkflow.saved = duplicate
             this.knownViews.set(latestTask.id, buildKnownTaskView(latestTask))
             throw new PreviewError('conflict')
@@ -2061,22 +3082,18 @@ export class TasksService {
             taskId: req.taskId,
           })
           const savedRef = projectSavedWorkflowRef(rawSaved)
-          if (!savedRef || savedRef.hash !== req.expectedWorkflowHash) {
+          if (!savedRef || savedRef.hash !== expectedHash) {
             throw new PreviewError('request_failed')
           }
 
           // Read back from host library to confirm the saved workflow persisted with exact hash.
           const afterLibrary = await this.ctx.port.request('workflows.list', undefined)
-          const verified = this.findSavedInLibrary(
-            afterLibrary,
-            req.expectedWorkflowHash,
-            savedRef.id,
-          )
+          const verified = this.findSavedInLibrary(afterLibrary, expectedHash, savedRef.id)
           if (!verified) {
             throw new PreviewError('request_failed')
           }
 
-          this.knownSavedWorkflows.set(req.expectedWorkflowHash, verified)
+          this.knownSavedWorkflows.set(expectedHash, verified)
           latestTask.saveWorkflow.saved = verified
           this.knownViews.set(latestTask.id, buildKnownTaskView(latestTask))
           const result: WireSaveWorkflowResult = {
@@ -2084,6 +3101,37 @@ export class TasksService {
             revision: this.nextRevision(),
             task: latestTask,
             workflow: verified,
+          }
+          return result
+        }
+
+        case 'publishWorkflow': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'done' || !known.saveEligible) {
+            throw new PreviewError('conflict')
+          }
+          await this.ctx.port.request('tasks.publishWorkflow', { taskId: req.taskId })
+          const result: WirePublishWorkflowResult = {
+            action: 'publishWorkflow',
+            revision: this.nextRevision(),
+            taskId: req.taskId,
+          }
+          return result
+        }
+
+        case 'checkRoles': {
+          const base =
+            req.workflowId !== undefined ? { workflowId: req.workflowId } : { text: req.text! }
+          const raw: RoleCheck = await this.ctx.port.request('tasks.checkRoles', {
+            ...base,
+            ...(req.pins !== undefined ? { pins: req.pins } : {}),
+            ...(req.stepOverrides !== undefined ? { stepOverrides: req.stepOverrides } : {}),
+            ...(req.stepRoles !== undefined ? { stepRoles: req.stepRoles } : {}),
+          })
+          const checked = projectRoleCheck(raw)
+          const result: WireRoleCheckResult = {
+            action: 'checkRoles',
+            ...checked,
           }
           return result
         }

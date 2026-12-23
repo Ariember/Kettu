@@ -5,7 +5,7 @@ import { PreviewError } from './protocol'
 import { parseCollections, type CollectionChoices } from './live-sync-domains'
 
 export const SYNC_EXTRAS = {
-  layout: ['appearance.appIcon', 'appearance.sidebarPins', 'appearance.sidebarOrder'],
+  layout: ['appearance.appIcon', 'appearance.sidebarArrangement', 'appearance.sidebarOrder'],
   usage: ['usage.tokenUnit', 'usage.indicators', 'usage.sidebar', 'usage.limits'],
   terminal: ['terminal.fontSize'],
   // These select a separate domain or resolve a reviewed conflict. They

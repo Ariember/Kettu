@@ -2,8 +2,9 @@
 mod badge;
 mod hook;
 
+use super::tray_state::TraySummary;
 use crate::{
-    Page, Workbench,
+    Workbench,
     settings::{AppIcon, TrayStyle},
 };
 use gpui::{Context, Task, Window};
@@ -157,6 +158,7 @@ pub(in crate::settings_live) struct Tray {
     drawing: Option<Task<()>>,
     visible: bool,
     login_hidden: bool,
+    last_tip: String,
     badge: badge::State,
 }
 
@@ -172,9 +174,18 @@ impl Tray {
         self.visible
     }
 
+    pub(super) fn mark_recreate(&mut self) {
+        self.drawing = None;
+        self.requested = None;
+        self.visible = false;
+        self.last_tip.clear();
+        self.badge.invalidate();
+    }
+
     fn remove(&mut self, hwnd: HWND) -> bool {
         self.drawing = None;
         self.requested = None;
+        self.last_tip.clear();
         if self.visible {
             let ok = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd)) != 0 };
             self.visible = false;
@@ -184,19 +195,25 @@ impl Tray {
         }
     }
 
-    fn install(&mut self, hwnd: HWND, rgba: &RgbaImage) -> Result<(), String> {
+    fn update_tooltip(&mut self, hwnd: HWND, tip_text: &str) {
+        if !self.visible || self.last_tip == tip_text {
+            return;
+        }
+        let mut data = icon_data(hwnd);
+        data.uFlags = NIF_TIP;
+        data.szTip = encode_tip(tip_text);
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 } {
+            self.last_tip = tip_text.to_owned();
+        }
+    }
+
+    fn install(&mut self, hwnd: HWND, rgba: &RgbaImage, tip_text: &str) -> Result<(), String> {
         let icon = windows_icon(rgba)?;
         let mut data = icon_data(hwnd);
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = hook::CALLBACK;
         data.hIcon = icon;
-        data.szTip = {
-            let mut tip = [0; 128];
-            for (slot, ch) in tip.iter_mut().zip("Kettu".encode_utf16()) {
-                *slot = ch;
-            }
-            tip
-        };
+        data.szTip = encode_tip(tip_text);
         let action = if self.visible { NIM_MODIFY } else { NIM_ADD };
         let ok = unsafe { Shell_NotifyIconW(action, &data) != 0 };
         unsafe { DestroyIcon(icon) };
@@ -205,8 +222,17 @@ impl Tray {
             return Err("tray_registration".into());
         }
         self.visible = true;
+        self.last_tip = tip_text.to_owned();
         Ok(())
     }
+}
+
+fn encode_tip(text: &str) -> [u16; 128] {
+    let mut tip = [0u16; 128];
+    for (slot, ch) in tip.iter_mut().take(127).zip(text.encode_utf16()) {
+        *slot = ch;
+    }
+    tip
 }
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -219,49 +245,6 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 impl Workbench {
-    fn handle_tray_action(
-        &mut self,
-        action: hook::Action,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use hook::Action;
-        match action {
-            Action::Recreate => {
-                let tray = &mut self.live_settings.desktop.tray;
-                tray.drawing = None;
-                tray.requested = None;
-                tray.visible = false;
-                tray.badge.invalidate();
-            }
-            Action::Sound => {
-                self.settings.notify_sound = !self.settings.notify_sound;
-                self.sync_live_settings(cx);
-            }
-            _ => {
-                show_native_window(window);
-                window.activate_window();
-                match action {
-                    Action::Quit => {
-                        if self.can_quit_window(window, cx) {
-                            window.remove_window();
-                        }
-                    }
-                    Action::NewSession => {
-                        self.new_session(self.new_session_shortcut_project(), window, cx)
-                    }
-                    Action::Settings => self.navigate(Page::Settings, window, cx),
-                    Action::Usage => self.navigate(Page::Usage, window, cx),
-                    Action::Routines => self.navigate(Page::Routines, window, cx),
-                    Action::Artifacts => self.navigate(Page::Artifacts, window, cx),
-                    Action::Marketplace => self.navigate(Page::Marketplace, window, cx),
-                    _ => {}
-                }
-            }
-        }
-        cx.notify();
-    }
-
     fn attach_tray_hook(&mut self, hwnd: HWND, window: &mut Window, cx: &mut Context<Self>) {
         let tray = &mut self.live_settings.desktop.tray;
         let Some((hook, receive)) = hook::Hook::attach(hwnd) else {
@@ -280,7 +263,7 @@ impl Workbench {
             while let Ok(action) = receive.recv().await {
                 if !matches!(
                     cx.update(|window, cx| this
-                        .update(cx, |this, cx| this.handle_tray_action(action, window, cx))),
+                        .update(cx, |this, cx| this.dispatch_tray_action(action, window, cx))),
                     Ok(Ok(()))
                 ) {
                     break;
@@ -299,6 +282,7 @@ impl Workbench {
             return;
         };
         let hide = self.background_on_close() && !window.is_window_active();
+        let tip = TraySummary::from_workbench(self).tooltip();
         let tray = &mut self.live_settings.desktop.tray;
         tray.drawing = None;
         if !self.settings.tray_icon_visible || tray.hook.is_none() {
@@ -306,7 +290,7 @@ impl Workbench {
         }
         let at_login = std::mem::take(&mut tray.login_hidden);
         if image
-            .and_then(|pixels| tray.install(hwnd, &pixels))
+            .and_then(|pixels| tray.install(hwnd, &pixels, &tip))
             .is_err()
         {
             if unsafe { IsWindowVisible(hwnd) == 0 } {
@@ -337,6 +321,8 @@ impl Workbench {
             self.attach_tray_hook(hwnd, window, cx);
         }
         self.sync_windows_badge(hwnd, cx);
+        let summary = TraySummary::from_workbench(self);
+        let tip = summary.tooltip();
         let matches = self
             .live_settings
             .desktop
@@ -346,7 +332,7 @@ impl Workbench {
             .is_some_and(|spec| spec.matches(self));
         let tray = &mut self.live_settings.desktop.tray;
         let Some(hook) = &tray.hook else { return };
-        hook.update(self.theme.zh, self.settings.notify_sound);
+        hook.update(&summary);
         if !self.settings.tray_icon_visible {
             tray.login_hidden = false;
             if tray.requested.is_some() || tray.visible {
@@ -366,6 +352,7 @@ impl Workbench {
             return;
         }
         if matches {
+            tray.update_tooltip(hwnd, &tip);
             return;
         }
         let spec = IconSpec {

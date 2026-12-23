@@ -16,8 +16,8 @@ use crate::{
 
 use super::{
     State,
-    genui_chart::{effective_chart_value, format_chart_answer},
-    genui_table::{effective_table_value, format_table_answer},
+    genui_chart::effective_chart_value,
+    genui_table::effective_table_value,
     view::{RenderOpts, note_editor},
 };
 
@@ -358,6 +358,10 @@ pub(crate) struct GenUiCard {
     #[serde(default)]
     pub can_save: bool,
     #[serde(default)]
+    pub can_promote: bool,
+    #[serde(default)]
+    pub has_artifact: bool,
+    #[serde(default)]
     pub blocked_reasons: Vec<String>,
 }
 
@@ -470,35 +474,32 @@ pub(super) fn interaction_hint(
 ) -> Option<&'static str> {
     match (card.mode, card.interaction) {
         (GenUiMode::Html, GenUiInteraction::Blocking) if html_window_supported => Some(t.tr(
-            "Opens in an isolated offline window — review and confirm here before anything is sent to the agent.",
-            "将在独立离线隔离窗口中打开 — 任何内容发送给智能体前都会在此完整展示并由你确认。",
+            "Opens in an isolated offline window — submit or dismiss directly from the card.",
+            "将在独立离线隔离窗口中打开 — 卡片内的提交或关闭将直接回传。",
         )),
         (GenUiMode::Html, GenUiInteraction::Passive | GenUiInteraction::Unknown)
             if html_window_supported =>
         {
             Some(t.tr(
-                "Opens in an isolated offline window — review and confirm here before saving or submitting.",
-                "将在独立离线隔离窗口中打开 — 保存或提交前都会在此完整展示并由你确认。",
+                "Opens in an isolated offline window — save or submit directly from the card.",
+                "将在独立离线隔离窗口中打开 — 卡片内的保存或提交将直接回传。",
             ))
         }
         (GenUiMode::Html, GenUiInteraction::Blocking) => Some(t.tr(
-            "HTML preview is disabled here — review the plain fallback above or dismiss to continue.",
-            "当前视图已禁用 HTML 执行 — 请阅读上方纯文本回退内容或关闭以继续。",
+            "This workspace cannot open an interactive HTML window. Review fallback text, save as artifact, or dismiss.",
+            "此工作区无法打开 HTML 交互窗口。请查看回退内容、转为产物或关闭以继续。",
         )),
         (GenUiMode::Html, GenUiInteraction::Passive | GenUiInteraction::Unknown) => Some(t.tr(
-            "HTML preview is disabled here — showing plain fallback text only.",
-            "当前视图已禁用 HTML 执行 — 仅展示纯文本回退摘要。",
+            "This workspace cannot open an interactive HTML window. Showing fallback text.",
+            "此工作区无法打开 HTML 交互窗口。当前仅展示纯文本回退摘要。",
         )),
         (GenUiMode::Spec, GenUiInteraction::Blocking) if card.blocked_reasons.is_empty() => {
-            Some(t.tr(
-                "Waiting for your answer — values will be shown for confirmation before sending.",
-                "正在等待你的应答 — 发送给智能体前将展示实际答案并再次确认。",
-            ))
+            Some(t.tr("Waiting for your response.", "正在等待你的应答。"))
         }
         (GenUiMode::Spec, GenUiInteraction::Passive) if card.blocked_reasons.is_empty() => {
             Some(t.tr(
-                "Interactive card — save draft locally or submit explicitly when ready.",
-                "可交互卡片 — 可随时保存草稿或在就绪时显式提交。",
+                "Interactive card — edit values, save draft, or submit when ready.",
+                "可交互卡片 — 可随时调整参数、保存草稿或直接提交。",
             ))
         }
         (GenUiMode::Spec, _) | (GenUiMode::Unknown, _) => None,
@@ -751,58 +752,6 @@ pub(crate) fn collect_preview_state_map(
         }
     }
     map
-}
-
-pub(crate) fn collect_answer_summary(
-    card: &GenUiCard,
-    draft: Option<&GenUiDraft>,
-    zh: bool,
-    cx: &App,
-) -> Result<Vec<(String, String)>, &'static str> {
-    let mut out = Vec::new();
-    for field in &card.fields {
-        let val = if let Some(input) = draft.and_then(|d| d.inputs.get(&field.key)) {
-            let state = input.read(cx);
-            if state.is_composing() {
-                return Err("composing");
-            }
-            let raw = state.value().to_string();
-            if let Some(max_len) = field.max_length
-                && raw.chars().count() > max_len
-            {
-                return Err("text_too_long");
-            }
-            GenUiValue::String(raw)
-        } else {
-            effective_value(field, draft)
-        };
-        out.push((field.label.clone(), format_field_answer(field, &val, zh)));
-    }
-    for table in &card.tables {
-        if table.selectable != GenUiTableSelectable::None && table.bind_selection.is_some() {
-            let label = table.title.clone().unwrap_or_else(|| {
-                if zh {
-                    "表格选择".to_owned()
-                } else {
-                    "Table selection".to_owned()
-                }
-            });
-            out.push((label, format_table_answer(table, draft, zh)));
-        }
-    }
-    for chart in &card.charts {
-        if chart.bind_selected.is_some() {
-            let label = chart.title.clone().unwrap_or_else(|| {
-                if zh {
-                    "图表选择".to_owned()
-                } else {
-                    "Chart selection".to_owned()
-                }
-            });
-            out.push((label, format_chart_answer(chart, draft, zh)));
-        }
-    }
-    Ok(out)
 }
 
 pub(super) fn render_info_rows(

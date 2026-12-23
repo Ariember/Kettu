@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import console from 'node:console'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -170,6 +170,10 @@ export async function verifyLiveRemoteCalls({
   answerUnboundRemoteCall,
   RemoteHub,
   SESSION_SCOPE_FEATURE,
+  OwnRelayCapabilities,
+  AccountService,
+  HostingService,
+  saveAccessKeys,
 }) {
   const root = await mkdtemp(path.join(tmpdir(), 'kettu-remote-calls-test-'))
   const cleanups = []
@@ -786,6 +790,742 @@ export async function verifyLiveRemoteCalls({
       })
       await calls.close()
     }
+
+    // 5. Unbound fallback & optional LivePluginRemote composition preserve existing behavior.
+    {
+      const pluginReplies = []
+      const hostWithPlugin = {
+        ...createMockHost().host,
+        pluginRemoteResult(callId, answer) {
+          pluginReplies.push({ callId, answer })
+        },
+        deliverPluginRemoteMessage() {},
+      }
+      assert.equal(
+        answerUnboundRemoteCall(hostWithPlugin, {
+          type: 'host:plugin-remote-call',
+          callId: 301,
+          pluginId: 'p00000000000a',
+          call: { kind: 'hosts.list' },
+        }),
+        true,
+      )
+      assert.equal(
+        answerUnboundRemoteCall(hostWithPlugin, {
+          type: 'host:plugin-state',
+          syncBackends: [],
+          permissions: {},
+        }),
+        true,
+      )
+      assert.equal(
+        answerUnboundRemoteCall(hostWithPlugin, {
+          type: 'host:plugin-tunnels-close',
+          pluginId: 'p00000000000a',
+        }),
+        true,
+      )
+      assert.deepEqual(pluginReplies, [
+        {
+          callId: 301,
+          answer: {
+            ok: false,
+            code: 'unavailable',
+            message: 'Plugin remote bridge is not available.',
+          },
+        },
+      ])
+
+      const delegated = []
+      let pluginBound = false
+      let pluginClosed = false
+      const fakeHub = {
+        list: () => [],
+        client: () => ({ list: () => [] }),
+        subscribe: () => () => {},
+      }
+      const calls = new LiveRemoteCalls(fakeHub, {
+        pluginRemote: {
+          bind() {
+            pluginBound = true
+          },
+          handle(_host, message) {
+            if (
+              message.type === 'host:plugin-state' ||
+              message.type === 'host:plugin-tunnels-close' ||
+              message.type === 'host:plugin-remote-call'
+            ) {
+              delegated.push(message.type)
+              return true
+            }
+            return false
+          },
+          async close() {
+            pluginClosed = true
+          },
+        },
+      })
+      calls.bind(hostWithPlugin)
+      assert.equal(pluginBound, true)
+      assert.equal(
+        calls.handle(hostWithPlugin, {
+          type: 'host:plugin-state',
+          syncBackends: [],
+          permissions: {},
+        }),
+        true,
+      )
+      assert.equal(
+        calls.handle(hostWithPlugin, {
+          type: 'host:plugin-tunnels-close',
+          pluginId: 'p00000000000a',
+        }),
+        true,
+      )
+      assert.deepEqual(delegated, ['host:plugin-state', 'host:plugin-tunnels-close'])
+      await calls.close()
+      assert.equal(pluginClosed, true)
+    }
+
+    // 6. Bot `account_context` + `resolveBotWebhookRoute`: cloud off, signed out, signed in,
+    //    self-hosted relays (single, multi, legacy, timeout, upgrade required), strict credential
+    //    isolation, real AccountService + HostingService.syncRelaySecrets integration, and close/unbind fencing.
+    {
+      const OAUTH_FIXTURE = 'oauth-token-fixture-value-112233'
+      const OWN_KEY_A = 'krk_own_relay_a_secret_key_1234567890'
+      const OWN_KEY_B = 'krk_own_relay_b_secret_key_0987654321'
+      const OWN_PIN_A = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+      const OWN_URL_A = 'https://relay-a.example.test'
+      const OWN_URL_B = 'https://relay-b.example.test'
+      const CONNECTORS_URL = 'https://connectors.kettu.sh'
+
+      const fakeHub = {
+        list: () => [],
+        client: () => ({ list: () => [] }),
+        subscribe: () => () => {},
+      }
+      const makeSettingsSnapshot = (overrides = {}) => ({
+        cloud: { enabled: false, ...(overrides.cloud ?? {}) },
+        remote: {
+          name: null,
+          relay: true,
+          officialRelay: true,
+          communityRelay: true,
+          ownRelayEnabled: false,
+          ownRelay: null,
+          ownRelays: [],
+          relayOrder: ['official', 'community'],
+          webhookRelayId: null,
+          ...(overrides.remote ?? {}),
+        },
+      })
+
+      // 6a. Matrix over cloud / sign-in / own-relay / multi-relay / webhookRelayId / timeout / isolation.
+      let currentSettings = makeSettingsSnapshot()
+      let currentAccountState = { signedIn: false, accessToken: null }
+      let currentOwnKeys = {}
+      let accountResolverCalls = 0
+      let ownKeyReaderCalls = 0
+      const probeCalls = []
+      let probeResponses = new Map()
+      const caps = new OwnRelayCapabilities(async (url, pin) => {
+        probeCalls.push({ url, pin: pin ?? null })
+        const entry = probeResponses.get(url)
+        if (typeof entry === 'function') return entry(url, pin)
+        return entry ?? null
+      })
+
+      const calls = new LiveRemoteCalls(fakeHub, {
+        hostName: () => 'host-fallback',
+        settings: { snapshot: () => currentSettings },
+        ownRelayCapabilities: caps,
+        ownRelayProbeWaitMs: 60,
+        officialConnectorsUrl: () => CONNECTORS_URL,
+      })
+      cleanups.push(() => calls.close())
+      const mock = createMockHost()
+
+      const askContext = async (callId) => {
+        calls.handle(mock.host, {
+          type: 'host:bot-remote-call',
+          callId,
+          call: { kind: 'account_context' },
+        })
+        return mock.waitBot(callId)
+      }
+
+      // Before bindAccountContext: returns hostId (preferring remote.name) with zero credentials.
+      currentSettings = makeSettingsSnapshot({ remote: { name: 'Studio Mac' } })
+      assert.deepEqual(await askContext(400), {
+        ok: true,
+        data: {
+          hostId: 'Studio Mac',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: null,
+        },
+      })
+
+      const unbind = calls.bindAccountContext({
+        account: () => {
+          accountResolverCalls += 1
+          return {
+            cloudEnabled: () => currentSettings.cloud.enabled === true,
+            isClosed: () => false,
+            botAccountToken: async () => currentAccountState,
+          }
+        },
+        ownRelayKeys: async (assertAlive) => {
+          ownKeyReaderCalls += 1
+          assertAlive()
+          return currentOwnKeys
+        },
+      })
+
+      // Cloud OFF + no own relay: zero account calls, zero hosting key reads, zero probes.
+      currentSettings = makeSettingsSnapshot({ cloud: { enabled: false } })
+      currentAccountState = { signedIn: true, accessToken: CANARY_TOKEN }
+      assert.deepEqual(await askContext(401), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: null,
+        },
+      })
+      assert.equal(accountResolverCalls, 0)
+      assert.equal(ownKeyReaderCalls, 0)
+      assert.equal(probeCalls.length, 0)
+
+      // Cloud OFF + own relay WITH webhooks: Local Mode routes strictly with own-relay key, zero account calls.
+      currentSettings = makeSettingsSnapshot({
+        cloud: { enabled: false },
+        remote: {
+          relay: false,
+          ownRelayEnabled: true,
+          ownRelay: { url: OWN_URL_A, pin: OWN_PIN_A },
+          ownRelays: [{ id: 'r1', name: 'Office', url: OWN_URL_A, pin: OWN_PIN_A, enabled: true }],
+          relayOrder: ['own:r1'],
+        },
+      })
+      currentOwnKeys = { r1: OWN_KEY_A }
+      probeResponses = new Map([
+        [
+          `${OWN_URL_A}/v1`,
+          { relay: 'kettu', protocol: 1, version: '0.2.0', features: ['access-key', 'webhooks'] },
+        ],
+      ])
+      assert.deepEqual(await askContext(402), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: {
+            kind: 'own-relay',
+            url: OWN_URL_A,
+            token: OWN_KEY_A,
+            pin: OWN_PIN_A,
+          },
+          webhookUnavailable: null,
+        },
+      })
+      assert.equal(accountResolverCalls, 0)
+      assert.equal(ownKeyReaderCalls, 1)
+      assert.equal(probeCalls.length, 1)
+
+      // Cloud OFF + own relay WITHOUT webhooks: reports own_relay_upgrade_required.
+      caps.clear()
+      probeResponses = new Map([
+        [
+          `${OWN_URL_A}/v1`,
+          { relay: 'kettu', protocol: 1, version: '0.1.0', features: ['access-key'] },
+        ],
+      ])
+      assert.deepEqual(await askContext(403), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: 'own_relay_upgrade_required',
+        },
+      })
+
+      // Cloud OFF + unreachable own relay probe times out within bounded probeWaitMs without hanging.
+      caps.clear()
+      const slowProbe = Promise.withResolvers()
+      probeResponses = new Map([[`${OWN_URL_A}/v1`, () => slowProbe.promise]])
+      const keepAlive = globalThis.setTimeout(() => {}, 1_000)
+      let timedOutCtx
+      try {
+        timedOutCtx = await askContext(404)
+      } finally {
+        globalThis.clearTimeout(keepAlive)
+        slowProbe.resolve(null)
+      }
+      assert.deepEqual(timedOutCtx, {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: null,
+        },
+      })
+
+      // Cloud OFF + own relay enabled but no access key stored: skips capability probe completely.
+      caps.clear()
+      probeCalls.length = 0
+      currentOwnKeys = {}
+      assert.deepEqual(await askContext(405), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: null,
+        },
+      })
+      assert.equal(probeCalls.length, 0)
+
+      // Cloud ON + signed OUT + no own relay -> unauthenticated.
+      currentSettings = makeSettingsSnapshot({ cloud: { enabled: true } })
+      currentAccountState = { signedIn: false, accessToken: null }
+      const ownKeysBeforeSignedOut = ownKeyReaderCalls
+      assert.deepEqual(await askContext(406), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: null,
+        },
+      })
+      assert.equal(ownKeyReaderCalls, ownKeysBeforeSignedOut)
+
+      // Cloud ON + signed IN + no own relay -> official connectors with OAuth token, zero hosting reads.
+      currentAccountState = { signedIn: true, accessToken: OAUTH_FIXTURE }
+      const summaries = []
+      const readsBeforeSummary = accountResolverCalls
+      await calls.refreshWebhookRoute(true, (info) => summaries.push(info))
+      assert.deepEqual(summaries, [
+        { mode: 'official', baseUrl: CONNECTORS_URL + '/hooks/', unavailable: null },
+      ])
+      assert.equal(accountResolverCalls, readsBeforeSummary)
+      assert.deepEqual(await askContext(407), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: OAUTH_FIXTURE,
+          webhookRoute: {
+            kind: 'official',
+            url: CONNECTORS_URL,
+            token: OAUTH_FIXTURE,
+            pin: null,
+          },
+          webhookUnavailable: null,
+        },
+      })
+      assert.equal(ownKeyReaderCalls, ownKeysBeforeSignedOut)
+
+      // Cloud ON + signed IN + own relay WITH webhooks -> strict credential isolation:
+      // webhookRoute.token is ONLY own-relay key, accessToken is ONLY OAuth token.
+      caps.clear()
+      currentSettings = makeSettingsSnapshot({
+        cloud: { enabled: true },
+        remote: {
+          relay: true,
+          ownRelayEnabled: true,
+          ownRelay: { url: OWN_URL_A, pin: OWN_PIN_A },
+          ownRelays: [{ id: 'r1', name: 'Office', url: OWN_URL_A, pin: OWN_PIN_A, enabled: true }],
+          relayOrder: ['own:r1', 'official'],
+        },
+      })
+      currentOwnKeys = { r1: OWN_KEY_A }
+      probeResponses = new Map([
+        [
+          `${OWN_URL_A}/v1`,
+          { relay: 'kettu', protocol: 1, version: '0.2.0', features: ['access-key', 'webhooks'] },
+        ],
+      ])
+      const isolatedCtx = await askContext(408)
+      assert.deepEqual(isolatedCtx, {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: OAUTH_FIXTURE,
+          webhookRoute: {
+            kind: 'own-relay',
+            url: OWN_URL_A,
+            token: OWN_KEY_A,
+            pin: OWN_PIN_A,
+          },
+          webhookUnavailable: null,
+        },
+      })
+      assert.notEqual(isolatedCtx.data.webhookRoute.token, isolatedCtx.data.accessToken)
+
+      // Cloud ON + signed IN + own relay WITHOUT webhooks:
+      // falls back to official when remote.relay is true, reports upgrade_required when false.
+      caps.clear()
+      probeResponses = new Map([
+        [
+          `${OWN_URL_A}/v1`,
+          { relay: 'kettu', protocol: 1, version: '0.1.0', features: ['access-key'] },
+        ],
+      ])
+      assert.deepEqual(await askContext(409), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: OAUTH_FIXTURE,
+          webhookRoute: {
+            kind: 'official',
+            url: CONNECTORS_URL,
+            token: OAUTH_FIXTURE,
+            pin: null,
+          },
+          webhookUnavailable: null,
+        },
+      })
+
+      currentSettings = makeSettingsSnapshot({
+        cloud: { enabled: true },
+        remote: {
+          relay: false,
+          officialRelay: false,
+          communityRelay: false,
+          ownRelayEnabled: true,
+          ownRelay: { url: OWN_URL_A, pin: OWN_PIN_A },
+          ownRelays: [{ id: 'r1', name: 'Office', url: OWN_URL_A, pin: OWN_PIN_A, enabled: true }],
+          relayOrder: ['own:r1'],
+        },
+      })
+      assert.deepEqual(await askContext(410), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: OAUTH_FIXTURE,
+          webhookRoute: null,
+          webhookUnavailable: 'own_relay_upgrade_required',
+        },
+      })
+
+      // Multi own-relay priority + explicit webhookRelayId selection.
+      caps.clear()
+      currentSettings = makeSettingsSnapshot({
+        cloud: { enabled: false },
+        remote: {
+          relay: false,
+          ownRelayEnabled: true,
+          ownRelay: { url: OWN_URL_A, pin: OWN_PIN_A },
+          ownRelays: [
+            { id: 'r1', name: 'Old', url: OWN_URL_A, pin: OWN_PIN_A, enabled: true },
+            { id: 'r2', name: 'New', url: OWN_URL_B, pin: null, enabled: true },
+          ],
+          relayOrder: ['own:r1', 'own:r2'],
+          webhookRelayId: null,
+        },
+      })
+      currentOwnKeys = { r1: OWN_KEY_A, r2: OWN_KEY_B }
+      probeResponses = new Map([
+        [
+          `${OWN_URL_A}/v1`,
+          { relay: 'kettu', protocol: 1, version: '0.1.0', features: ['access-key'] },
+        ],
+        [
+          `${OWN_URL_B}/v1`,
+          { relay: 'kettu', protocol: 1, version: '0.2.0', features: ['access-key', 'webhooks'] },
+        ],
+      ])
+      assert.deepEqual(await askContext(411), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: {
+            kind: 'own-relay',
+            url: OWN_URL_B,
+            token: OWN_KEY_B,
+            pin: null,
+          },
+          webhookUnavailable: null,
+        },
+      })
+
+      // Explicit webhookRelayId pinned to r1 scopes strictly to r1 (upgrade required).
+      currentSettings.remote.webhookRelayId = 'r1'
+      assert.deepEqual(await askContext(412), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: 'own_relay_upgrade_required',
+        },
+      })
+
+      // Legacy single ownRelay (ownRelays: []) resolves via 'default' key.
+      caps.clear()
+      currentSettings = makeSettingsSnapshot({
+        cloud: { enabled: false },
+        remote: {
+          relay: false,
+          ownRelayEnabled: true,
+          ownRelay: { url: OWN_URL_B, pin: null },
+          ownRelays: [],
+          relayOrder: [],
+          webhookRelayId: null,
+        },
+      })
+      currentOwnKeys = { default: OWN_KEY_B }
+      assert.deepEqual(await askContext(413), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: {
+            kind: 'own-relay',
+            url: OWN_URL_B,
+            token: OWN_KEY_B,
+            pin: null,
+          },
+          webhookUnavailable: null,
+        },
+      })
+
+      // Unbinding clears account context safely and idempotently.
+      unbind()
+      unbind()
+      currentSettings = makeSettingsSnapshot({ cloud: { enabled: true } })
+      currentAccountState = { signedIn: true, accessToken: CANARY_TOKEN }
+      assert.deepEqual(await askContext(414), {
+        ok: true,
+        data: {
+          hostId: 'host-fallback',
+          accessToken: null,
+          webhookRoute: null,
+          webhookUnavailable: null,
+        },
+      })
+
+      // 6b. Real AccountService + real HostingService.syncRelaySecrets end-to-end integration
+      //     (isolated temp profile, encrypted keys, mock HTTP, zero real network).
+      if (AccountService && HostingService && saveAccessKeys) {
+        const realProfile = path.join(root, 'real-bot-context')
+        await mkdir(path.join(realProfile, 'remote'), { recursive: true })
+        await writeFile(
+          path.join(realProfile, 'remote', 'account.json'),
+          JSON.stringify({
+            version: 1,
+            profile: { id: 'acct-bot-1', email: 'bot@example.test', name: 'Bot', avatarUrl: null },
+            subscription: 'active',
+            token: 'refresh-fixture-token',
+            encrypted: false,
+            plainText: true,
+          }),
+          'utf8',
+        )
+        const testCipher = makeTestCipher()
+        await saveAccessKeys(realProfile, testCipher, { r1: OWN_KEY_A }, { encryptedOnly: true })
+
+        let realCloud = true
+        let realSettings = makeSettingsSnapshot({
+          cloud: { enabled: true },
+          remote: {
+            name: 'Desktop Host',
+            relay: true,
+            ownRelayEnabled: true,
+            ownRelay: { url: OWN_URL_A, pin: OWN_PIN_A },
+            ownRelays: [
+              { id: 'r1', name: 'Office', url: OWN_URL_A, pin: OWN_PIN_A, enabled: true },
+            ],
+            relayOrder: ['own:r1', 'official'],
+          },
+        })
+        let oauthGate
+        class RealBotAccount extends AccountService {
+          async request(url) {
+            const parsed = new globalThis.URL(url)
+            if (parsed.pathname === '/api/oauth/token') {
+              if (oauthGate) {
+                const g = oauthGate
+                oauthGate = undefined
+                g.entered.resolve()
+                await g.resume.promise
+              }
+              return globalThis.Response.json({
+                access_token: OAUTH_FIXTURE,
+                refresh_token: 'refresh-fixture-token',
+                expires_in: 3600,
+              })
+            }
+            throw new Error(`Unexpected account request: ${parsed.pathname}`)
+          }
+        }
+        const realAccount = new RealBotAccount({
+          profile: realProfile,
+          locale: () => 'en',
+          cloud: () => realCloud,
+          emit: () => {},
+          port: { request: async () => [] },
+        })
+        cleanups.push(() => realAccount.close())
+
+        const realHosting = new HostingService(
+          {
+            profile: realProfile,
+            locale: () => 'en',
+            cloud: () => realCloud,
+            emit: () => {},
+            port: { request: async () => [] },
+          },
+          { connect: () => {} },
+          {
+            cipher: testCipher,
+            settings: {
+              snapshot: () => realSettings,
+              mutate: async (fn) => {
+                realSettings = fn(realSettings)
+                return realSettings
+              },
+              onCloudChange: () => () => {},
+            },
+          },
+        )
+        cleanups.push(() => realHosting.close())
+
+        const realCaps = new OwnRelayCapabilities(async (url) => {
+          if (url === `${OWN_URL_A}/v1`) {
+            return {
+              relay: 'kettu',
+              protocol: 1,
+              version: '0.2.0',
+              features: ['access-key', 'webhooks'],
+            }
+          }
+          return null
+        })
+        const realCalls = new LiveRemoteCalls(fakeHub, {
+          settings: { snapshot: () => realSettings },
+          ownRelayCapabilities: realCaps,
+          officialConnectorsUrl: () => CONNECTORS_URL,
+        })
+        cleanups.push(() => realCalls.close())
+        const realUnbind = realCalls.bindAccountContext({
+          account: () => realAccount,
+          ownRelayKeys: (assertAlive) => realHosting.syncRelaySecrets(assertAlive),
+        })
+
+        // Both real AccountService OAuth token & real HostingService encrypted own-relay key resolve cleanly.
+        realCalls.handle(mock.host, {
+          type: 'host:bot-remote-call',
+          callId: 420,
+          call: { kind: 'account_context' },
+        })
+        assert.deepEqual(await mock.waitBot(420), {
+          ok: true,
+          data: {
+            hostId: 'Desktop Host',
+            accessToken: OAUTH_FIXTURE,
+            webhookRoute: {
+              kind: 'own-relay',
+              url: OWN_URL_A,
+              token: OWN_KEY_A,
+              pin: OWN_PIN_A,
+            },
+            webhookUnavailable: null,
+          },
+        })
+
+        // Disabling cloud mid-flight discards official OAuth token while still serving own-relay key.
+        await realAccount.close()
+        const realAccount2 = new RealBotAccount({
+          profile: realProfile,
+          locale: () => 'en',
+          cloud: () => realCloud,
+          emit: () => {},
+          port: { request: async () => [] },
+        })
+        cleanups.push(() => realAccount2.close())
+        realUnbind()
+        const realUnbind2 = realCalls.bindAccountContext({
+          account: () => realAccount2,
+          ownRelayKeys: (assertAlive) => realHosting.syncRelaySecrets(assertAlive),
+        })
+        const inflightOAuthGate = {
+          entered: Promise.withResolvers(),
+          resume: Promise.withResolvers(),
+        }
+        oauthGate = inflightOAuthGate
+        realCalls.handle(mock.host, {
+          type: 'host:bot-remote-call',
+          callId: 421,
+          call: { kind: 'account_context' },
+        })
+        await inflightOAuthGate.entered.promise
+        realCloud = false
+        realSettings = { ...realSettings, cloud: { enabled: false } }
+        inflightOAuthGate.resume.resolve()
+        assert.deepEqual(await mock.waitBot(421), {
+          ok: true,
+          data: {
+            hostId: 'Desktop Host',
+            accessToken: null,
+            webhookRoute: {
+              kind: 'own-relay',
+              url: OWN_URL_A,
+              token: OWN_KEY_A,
+              pin: OWN_PIN_A,
+            },
+            webhookUnavailable: null,
+          },
+        })
+
+        // Seeding own-relay capabilities immediately updates webhook routing without waiting for TTL,
+        // and invalidating clears the cache so the next call re-probes live capabilities.
+        realCalls.seedOwnRelayCapabilities(OWN_URL_A, OWN_PIN_A, ['access-key'])
+        realCalls.handle(mock.host, {
+          type: 'host:bot-remote-call',
+          callId: 422,
+          call: { kind: 'account_context' },
+        })
+        assert.deepEqual(await mock.waitBot(422), {
+          ok: true,
+          data: {
+            hostId: 'Desktop Host',
+            accessToken: null,
+            webhookRoute: null,
+            webhookUnavailable: 'own_relay_upgrade_required',
+          },
+        })
+        realCalls.invalidateOwnRelayCapabilities()
+        realCalls.handle(mock.host, {
+          type: 'host:bot-remote-call',
+          callId: 423,
+          call: { kind: 'account_context' },
+        })
+        assert.deepEqual(await mock.waitBot(423), {
+          ok: true,
+          data: {
+            hostId: 'Desktop Host',
+            accessToken: null,
+            webhookRoute: {
+              kind: 'own-relay',
+              url: OWN_URL_A,
+              token: OWN_KEY_A,
+              pin: OWN_PIN_A,
+            },
+            webhookUnavailable: null,
+          },
+        })
+
+        // Unbinding during close() clears bindings cleanly.
+        realUnbind2()
+        await realCalls.close()
+      }
+    }
   } finally {
     for (const cleanup of cleanups.reverse()) {
       await cleanup().catch(() => {})
@@ -795,19 +1535,31 @@ export async function verifyLiveRemoteCalls({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const alias = { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') }
-  const opts = { resolve: { alias }, logLevel: 'silent' }
-  const [{ module: callsMod }, { module: hubMod }, { module: protoMod }] = await Promise.all([
-    runnerImport(path.join(import.meta.dirname, 'live-remote-calls.ts'), opts),
-    runnerImport(path.join(import.meta.dirname, 'live-remote-hub.ts'), opts),
-    runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/remote/protocol.ts'), opts),
-  ])
-  await verifyLiveRemoteCalls({
-    LiveRemoteCalls: callsMod.LiveRemoteCalls,
-    answerUnboundRemoteCall: callsMod.answerUnboundRemoteCall,
-    RemoteHub: hubMod.RemoteHub,
-    SESSION_SCOPE_FEATURE: protoMod.SESSION_SCOPE_FEATURE,
-  })
-  console.log('Live remote calls checks passed.')
+  const { runnerImport } = await import('./host-import.mjs')
+  const entryDir = await mkdtemp(path.join(tmpdir(), 'kettu-remote-calls-entry-'))
+  try {
+    const entry = path.join(entryDir, 'entry.ts')
+    await writeFile(
+      entry,
+      [
+        `export { LiveRemoteCalls, answerUnboundRemoteCall } from ${JSON.stringify(path.join(import.meta.dirname, 'live-remote-calls.ts'))}`,
+        `export { RemoteHub } from ${JSON.stringify(path.join(import.meta.dirname, 'live-remote-hub.ts'))}`,
+        `export { AccountService } from ${JSON.stringify(path.join(import.meta.dirname, 'live-account.ts'))}`,
+        `export { HostingService } from ${JSON.stringify(path.join(import.meta.dirname, 'live-hosting.ts'))}`,
+        `export { saveAccessKeys } from ${JSON.stringify(path.join(import.meta.dirname, '../../../src/host-services/remote-identity.ts'))}`,
+        `export { OwnRelayCapabilities } from ${JSON.stringify(path.join(import.meta.dirname, '../../../src/host-services/webhook-route.ts'))}`,
+        `export { SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'`,
+      ].join('\n') + '\n',
+    )
+    const { module } = await runnerImport(entry, {
+      configFile: false,
+      envDir: false,
+      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+      logLevel: 'silent',
+    })
+    await verifyLiveRemoteCalls(module)
+    console.log('Live remote calls checks passed.')
+  } finally {
+    await rm(entryDir, { recursive: true, force: true })
+  }
 }

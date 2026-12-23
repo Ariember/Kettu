@@ -120,6 +120,8 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           return {
             plugins: [
               {
+                id: 'p_routine',
+                source: { kind: 'github' },
                 enabled: true,
                 updateError: pluginCheckError ? canary : null,
                 contents: { title: 'Update', titles: {}, settings: [] },
@@ -127,6 +129,8 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
                 availableUpdate: { version: '2', private: canary },
               },
               {
+                id: 'p_held',
+                source: { kind: 'kettu' },
                 enabled: true,
                 contents: {
                   title: malformedDisplayTitle ? 'token=' + canary : 'Review',
@@ -191,7 +195,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         case 'agents.setApiKey':
         case 'agents.clearApiKey': {
           const status = mockAgents.find((agent) => agent.id === params.agentId)
-          assert.equal(status?.harnessId, 'glm')
+          assert(['glm', 'claude-code'].includes(status?.harnessId))
           if (method === 'agents.setApiKey') assert.equal(params.key, canary)
           status.apiKey.set = method === 'agents.setApiKey'
           return
@@ -511,6 +515,15 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   async function invoke(data, extra) {
     send(data, extra)
     await client.drain()
+    if (
+      data.action === 'patch' &&
+      data.patch.updates?.channel &&
+      frames.at(-1)?.error === undefined
+    ) {
+      const updateStatus = frames.shift()
+      assert.equal(updateStatus.token, 0)
+      assert.deepEqual(updateStatus.data, { event: 'desktopUpdate' })
+    }
     assert.equal(frames.length, 1)
     return frames.shift()
   }
@@ -671,6 +684,35 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     }
 
     {
+      const dir = join(profile, 'custom-program')
+      await mkdir(dir)
+      const saved = new LiveSettings(dir, 'en')
+      await saved.load()
+      await saved.bind(async () => {})
+      await saved.mutate(
+        (current) => ({
+          ...current,
+          agents: { ...current.agents, codex: { enabled: true, binaryPath: execPath } },
+        }),
+        true,
+      )
+      const reload = new LiveSettings(dir, 'en')
+      await reload.load()
+      await reload.bind(async () => {})
+      const custom = (await reload.readTrustedSnapshot()).agents.codex
+      assert.equal(custom.enabled, true)
+      assert.equal(custom.binaryPath, execPath)
+      await reload.mutate(
+        (current) => ({ ...current, agents: { ...current.agents, codex: { enabled: true } } }),
+        true,
+      )
+      const reset = new LiveSettings(dir, 'en')
+      await reset.load()
+      await reset.bind(async () => {})
+      assert.equal((await reset.readTrustedSnapshot()).agents.codex.binaryPath, undefined)
+    }
+
+    {
       const dir = join(profile, 'automatic-daemons')
       await mkdir(dir)
       const saved = new LiveSettings(dir, 'en')
@@ -725,6 +767,20 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     await resume.bind(async (next) => updates.push(next), ['antigravity'])
     assert.equal(updates.length, 2)
     assert.equal(resume.defaultAgent(), 'antigravity')
+    await resume.rememberAgent('codex')
+    assert.equal(resume.defaultAgent(), 'codex')
+    const used = new LiveSettings(profile, 'en')
+    await used.load()
+    assert.equal(used.defaultAgent(), 'codex')
+    await resume.handle(0, 1, {
+      action: 'patch',
+      patch: { general: { defaultAgent: null, defaultAgentUnset: 'ask' } },
+    })
+    await resume.rememberAgent('antigravity')
+    assert.equal(resume.defaultAgent(), null)
+    await resume.handle(0, 2, { action: 'patch', patch: { general: { defaultAgent: 'codex' } } })
+    await resume.rememberAgent('antigravity')
+    assert.equal(resume.defaultAgent(), 'codex')
     await rm(file)
     // Workspace metadata writes must reject before load() or after a failed load().
     const preDock = { placement: 'bottom', height: 240 }
@@ -908,7 +964,9 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(bindUpdate.data.settings.lastProject, knownProject)
     assert.equal(bindUpdate.data.settings.lastSession, 'local-session')
     assert.deepEqual(bindUpdate.data.settings.lastSplit, preSplit)
-    assert.equal(bindUpdate.data.settings.general.defaultAgent, 'codex')
+    assert.equal(bindUpdate.data.settings.general.defaultAgent, null)
+    assert.equal(bindUpdate.data.settings.general.defaultAgentUnset, 'last')
+    assert.equal(bindUpdate.data.settings.general.lastUsedAgent, 'codex')
     registration.resolve()
     await client.drain()
     assert.equal(frames.shift().data.general.language, 'en')
@@ -922,7 +980,9 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(reloaded.lastSession, 'local-session')
     assert.deepEqual(reloaded.lastSplit, preSplit)
     assert.equal(reloaded.general.language, 'en')
-    assert.equal(reloaded.general.defaultAgent, 'codex')
+    assert.equal(reloaded.general.defaultAgent, null)
+    assert.equal(reloaded.general.defaultAgentUnset, 'last')
+    assert.equal(reloaded.general.lastUsedAgent, 'codex')
     assert.equal(reloaded.shortcuts.toggleWindow, '')
     {
       const register = (toggleWindow) =>
@@ -1112,9 +1172,10 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     gate = undefined
     assert.deepEqual(
       frames.map((f) => f.token),
-      [other, update, read],
+      [other, 0, update, read],
     )
-    assert.equal(frames[2].data.general.language, 'zh-CN')
+    assert.deepEqual(frames[1].data, { event: 'desktopUpdate' })
+    assert.equal(frames[3].data.general.language, 'zh-CN')
     frames.length = 0
     assert.equal(settings.locale(), 'zh-CN')
     assert.equal(settings.cloud(), false)
@@ -1210,6 +1271,30 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       const check = { action: 'checkExtensionUpdates' }
       const expected = {
         available: 1,
+        updates: [
+          {
+            key: 'plugin:p_routine',
+            id: 'p_routine',
+            kind: 'plugin',
+            title: 'Update',
+            currentVersion: null,
+            nextVersion: '2',
+            needsReview: false,
+            deferred: false,
+            batchEligible: true,
+          },
+          {
+            key: 'plugin:p_held',
+            id: 'p_held',
+            kind: 'plugin',
+            title: 'Review',
+            currentVersion: null,
+            nextVersion: '3',
+            needsReview: true,
+            deferred: false,
+            batchEligible: false,
+          },
+        ],
         review: 1,
         deferred: 0,
         names: 'Review, Update',
@@ -1242,7 +1327,12 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       pluginCheckError = false
       malformedDisplayTitle = true
       failWorkflows = true
-      assert.deepEqual((await invoke(check)).data, { ...expected, names: 'Update', failed: true })
+      assert.deepEqual((await invoke(check)).data, {
+        ...expected,
+        names: 'Update',
+        updates: [expected.updates[0], { ...expected.updates[1], title: 'p_held' }],
+        failed: true,
+      })
       malformedDisplayTitle = false
       failWorkflows = false
       assert.equal((await invoke(passive)).data.failed, true)
@@ -1424,7 +1514,16 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     await permission('pauseOnUse', true)
     await permission('documentProjectFiles', false)
     await permission('stopShortcut', '')
-    assert.equal((await scratch(null)).data.scratchRoot, null)
+    assert.equal(
+      (await invoke({ action: 'patch', patch: { general: { scratchSessionSubdirs: false } } }))
+        .error,
+      undefined,
+    )
+    assert.equal((await invoke({ action: 'desktopFolders' })).data.scratchSessionSubdirs, false)
+    const clearedScratch = (await scratch(null)).data
+    assert.equal(clearedScratch.scratchRoot, null)
+    assert.equal(clearedScratch.scratchSessionSubdirs, true)
+    assert.equal(applied.at(-1).scratchSessionSubdirs, true)
     const review = () => invoke({ action: 'reviewRemoveSessions' })
     const firstReview = (await review()).data
     assert.equal(firstReview.count, 1)
@@ -1491,6 +1590,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(reloadDeveloper.host().terminalShellPath, execPath)
     assert.equal(reloadDeveloper.host().autoUpdateSafeExtensions, true)
     assert.deepEqual(reloadDeveloper.snapshot().updates, {
+      checkAgents: true,
       autoUpdateSafeExtensions: true,
       automatic: 'notify',
       channel: 'beta',
@@ -1531,7 +1631,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       alwaysOnTop: true,
       sidebarAutoFollow: false,
       sidebarOrder: ['usage', 'artifacts', 'routines', 'marketplace', 'overview', 'remoteDesktop'],
-      sidebarPins: 'global',
+      sidebarArrangement: 'flat',
       sidebarHidden: ['usage'],
       toolbarLeft: ['pin', 'activity'],
       toolbarRight: ['new-session', 'search', 'overview', 'all-history', 'terminal', 'settings'],
@@ -1542,7 +1642,13 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       appearance,
       terminal: { fontSize: 14, ctrlCopyPaste: true },
     }
+    const appearances = []
+    const unsubscribeAppearance = settings.onAppearanceChange(() => {
+      appearances.push(settings.snapshot().appearance.sidebarHidden)
+    })
     assert.equal((await invoke({ action: 'patch', patch })).data.terminal.fontSize, 14)
+    assert.deepEqual(appearances, [['usage']])
+    unsubscribeAppearance()
     const written = await readFile(file, 'utf8')
     assert(!written.includes(canary))
     const restored = new LiveSettings(profile, 'en')
@@ -1643,7 +1749,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           lightModel: { mode: 'session' },
           thinkingTranslationModel: { mode: 'follow' },
         },
-        idleSessions: { release: 'custom', outOfView: 15, inView: 60, limit: 3 },
+        idleSessions: { release: 'custom', outOfView: 15, inView: 60, limit: 3, compact: true },
         startedSessions: { working: 4, reports: 12, unarchived: null },
       },
     })
@@ -1655,6 +1761,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.deepEqual(patchedAgentsPrefs.data.idleSessions, {
       release: 'custom',
       outOfView: 15,
+      compact: true,
       inView: 60,
       limit: 3,
     })
@@ -1671,7 +1778,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(overview.environment.npmAvailable, true)
     assert.equal('shell' in overview.environment, false)
     assert.equal('npmPath' in overview.environment, false)
-    assert.equal(overview.maxPinnedModels, 4)
+    assert.equal(overview.maxPinnedModels, 8)
     assert.deepEqual((await invoke({ action: 'agentCommands' })).data, {
       commands: [{ name: 'review', description: 'Review' }],
     })
@@ -1902,9 +2009,14 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     mockAgents.push(vendor)
     const changeKey = { action: 'agentApiKey', agentId: 'glm', op: 'set', confirmed: true }
     assert.equal(
-      (await invoke({ ...changeKey, key: canary, agentId: 'claude-code' })).error,
+      (await invoke({ ...changeKey, key: canary, agentId: 'codex' })).error,
       'agent_unavailable',
     )
+    const claude = await invoke({ ...changeKey, key: canary, agentId: 'claude-code' })
+    assert.equal(claude.data.agents.find((a) => a.id === 'claude-code').apiKeySet, true)
+    assert(!JSON.stringify(claude).includes(canary))
+    const claudeClear = await invoke({ ...changeKey, op: 'clear', agentId: 'claude-code' })
+    assert.equal(claudeClear.data.agents.find((a) => a.id === 'claude-code').apiKeySet, false)
     const keyResponse = await invoke({ ...changeKey, key: canary })
     assert.equal(keyResponse.data.agents.find((a) => a.id === 'glm').apiKeySet, true)
     assert(!JSON.stringify(keyResponse).includes(canary))
@@ -2082,6 +2194,13 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     checkUpdatesError = null
 
     // Pinned models: persist + readback, limit enforcement, readback failure, and unsupported host.
+    const maxPinned = Array.from({ length: 8 }, (_, i) => 'm' + (i + 1))
+    const filled = await invoke({
+      action: 'agentSetPinnedModels',
+      agentId: 'claude-code',
+      models: maxPinned,
+    })
+    assert.deepEqual(filled.data.agents[0].pinnedModels, maxPinned)
     const pinnedRes = await invoke({
       action: 'agentSetPinnedModels',
       agentId: 'claude-code',
@@ -2097,7 +2216,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         await invoke({
           action: 'agentSetPinnedModels',
           agentId: 'claude-code',
-          models: ['m1', 'm2', 'm3', 'm4', 'm5'],
+          models: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8', 'm9'],
         })
       ).error,
       'conflict',
@@ -2933,7 +3052,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       { name: 'PreviewError', code: 'unexpected_field' },
     )
     // mutateLocked pre-persist partition guard rejects conflicts, builtin takeover, secret args,
-    // dangerous env vars, and unsupported sources before touching host or disk.
+    // malformed environment inputs, and unsupported sources before touching host or disk.
     const appliedCountBeforeReject = applied.length
     const diskBeforeReject = await readFile(file, 'utf8')
     await assert.rejects(
@@ -2969,12 +3088,12 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           {
             ...manualHttpServer,
             id: 'manual:99999999-2222-4333-8444-555555555555',
-            name: 'bad-secret-arg',
-            title: 'bad-secret-arg',
+            name: 'bad-arg',
+            title: 'bad-arg',
             spec: {
               type: 'stdio',
               command: 'npx',
-              args: ['-y', '@scope/pkg', `--token=${canary}`],
+              args: ['-y', '@scope/pkg', 'bad\0argument'],
               env: [],
             },
           },
@@ -2992,7 +3111,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
             title: 'bad-env',
             spec: {
               ...manualStdioServer.spec,
-              env: [{ name: 'NODE_OPTIONS', input: true, secret: true, required: true }],
+              env: [{ name: 'MY BAD=ENV', input: true, secret: true, required: true }],
             },
           },
         ]),
@@ -3005,16 +3124,66 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           {
             ...manualHttpServer,
             id: 'io.github.example/srv',
-            source: 'registry',
+            source: 'invalid-source',
             name: 'reg-srv',
             title: 'reg-srv',
           },
         ]),
-      { name: 'PreviewError', code: 'unexpected_field' },
+      { name: 'PreviewError', code: 'invalid_request' },
     )
     assert.equal(applied.length, appliedCountBeforeReject)
     assert.equal(await readFile(file, 'utf8'), diskBeforeReject)
 
+    // Registry, community and scoped manual entries keep their order alongside plugin-owned servers.
+    const originalServers = settings.snapshot().marketplace.mcp
+    const registry = {
+      ...manualHttpServer,
+      id: 'io.github.example/srv',
+      name: 'reg-srv',
+      title: 'Registry',
+      source: 'registry',
+    }
+    const community = {
+      ...manualHttpServer,
+      id: 'kettu:abcdef2345',
+      name: 'community-srv',
+      title: 'Community',
+      source: 'kettu',
+      version: '1.0.0',
+    }
+    const scoped = {
+      ...manualHttpServer,
+      id: 'manual:77777777-2222-4333-8444-555555555555',
+      name: 'scoped-srv',
+      agents: ['codex'],
+    }
+    const imported = {
+      ...manualStdioServer,
+      id: 'manual:88888888-2222-4333-8444-555555555555',
+      name: 'imported-env',
+      title: 'Imported',
+      spec: {
+        ...manualStdioServer.spec,
+        args: ['-y', '@scope/pkg', '--token=' + canary],
+        env: [{ name: 'NODE_OPTIONS', input: true, secret: true, required: true }],
+      },
+    }
+    const combined = [
+      community,
+      originalServers[0],
+      registry,
+      scoped,
+      imported,
+      ...originalServers.slice(1),
+    ]
+    await mutateManualMcp(combined)
+    assert.equal(JSON.stringify(await invoke({ action: 'get' })).includes(canary), false)
+    if (process.platform === 'win32')
+      assert.equal((await readFile(file, 'utf8')).includes(canary), false)
+    const restoredServers = new LiveSettings(profile, 'en')
+    await restoredServers.load()
+    assert.deepEqual(restoredServers.snapshot().marketplace.mcp, combined)
+    await mutateManualMcp(originalServers)
     // Toggle and restart recovery preserve both pluginMarketplace and manualMcp together.
     await mutateManualMcp((mcp) =>
       mcp.map((s) => (s.id === manualHttpServer.id ? { ...s, on: false } : s)),
@@ -3274,7 +3443,12 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     ]) {
       assert.equal((await invoke({ action: 'patch', patch: bad })).error, 'invalid_request')
     }
-    const browserPrefs = { defaultEngine: 'extension', isolateTabs: false, idleDetach: '5m' }
+    const browserPrefs = {
+      defaultEngine: 'extension',
+      isolateTabs: false,
+      idleDetach: '5m',
+      autoTakeOverOnInteract: true,
+    }
     const rememberedSites = { 'z.example': 'browser', 'a.example': 'session' }
     const appliedBeforeBotWork = applied.length
     const sharedPatchReply = (
@@ -4149,6 +4323,46 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       )
     } finally {
       await rm(failProfile, { recursive: true, force: true, maxRetries: 3 })
+    }
+
+    // Account sync & privacy listeners: local changes notify sync without looping on
+    // sync-originated patches, and privacy.hideAccount emits real-time updates.
+    const syncNotifyProfile = await mkdtemp(join(tmpdir(), 'kettu-live-settings-sync-'))
+    try {
+      const syncSettings = new LiveSettings(syncNotifyProfile, 'en')
+      await syncSettings.load()
+      await syncSettings.bind(async () => {})
+      let localSyncHits = 0
+      const privacyEvents = []
+      const offSync = syncSettings.onLocalSyncChange(() => {
+        localSyncHits += 1
+      })
+      const offPrivacy = syncSettings.onPrivacyChange((hidden) => {
+        privacyEvents.push(hidden)
+      })
+      await syncSettings.handle(0, 1, { action: 'patch', patch: { appearance: { zoom: 1.1 } } })
+      assert.equal(localSyncHits, 1)
+      assert.deepEqual(privacyEvents, [])
+
+      // Sync-applied external patch must NOT re-trigger onLocalSyncChange (no feedback loop).
+      await syncSettings.applyExternalPatch({ appearance: { zoom: 1.25 } }, { fromSync: true })
+      assert.equal(localSyncHits, 1)
+      assert.equal(syncSettings.snapshot().appearance.zoom, 1.25)
+
+      // Host-initiated non-sync external patch DOES notify local sync.
+      await syncSettings.applyExternalPatch({ appearance: { zoom: 1.5 } })
+      assert.equal(localSyncHits, 2)
+
+      // Toggling privacy.hideAccount fires onPrivacyChange immediately.
+      await syncSettings.mutate((cur) => ({ ...cur, privacy: { hideAccount: true } }))
+      await syncSettings.mutate((cur) => ({ ...cur, privacy: { hideAccount: false } }))
+      assert.deepEqual(privacyEvents, [true, false])
+      offSync()
+      offPrivacy()
+      await syncSettings.mutate((cur) => ({ ...cur, privacy: { hideAccount: true } }))
+      assert.deepEqual(privacyEvents, [true, false])
+    } finally {
+      await rm(syncNotifyProfile, { recursive: true, force: true, maxRetries: 3 })
     }
   } finally {
     registration.resolve()

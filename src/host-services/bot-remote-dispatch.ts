@@ -50,6 +50,7 @@ import {
   SESSION_SCOPE_FEATURE,
 } from '@shared/remote/protocol'
 import type { SessionSnapshot } from '@shared/thread'
+import { messageNeedsUpdate } from './outdated-host'
 
 export type BotDispatchRemoteCall = Extract<BotRemoteCall, { kind: 'dispatch_session' }>
 export type BotCheckFolderRemoteCall = Extract<BotRemoteCall, { kind: 'check_folder' }>
@@ -282,18 +283,14 @@ export async function dispatchRemoteBotSession(params: {
   const { call, host, callHost } = params
   const hostLabel = host ? hostDisplayName(host) : call.hostId
 
-  const modeLevel =
-    call.bot.sourceKind === 'main' || call.bot.sourceKind === 'handoff'
-      ? requestedModeGrantLevel(call.agentId, call.mode)
-      : null
+  const isTrustedBotSource = call.bot.sourceKind === 'main' || call.bot.sourceKind === 'handoff'
+  const modeLevel = isTrustedBotSource ? requestedModeGrantLevel(call.agentId, call.mode) : null
   const explicitReadOnly = modeLevel === 'read'
   const rawOwnerTier = explicitReadOnly
     ? null
-    : call.bot.sourceKind === 'main'
+    : isTrustedBotSource
       ? (call.permissionMode ?? null)
-      : call.bot.sourceKind === 'handoff' && call.permissionMode === 'full-access'
-        ? 'full-access'
-        : null
+      : null
   const ownerTier =
     rawOwnerTier !== null && modeLevel !== null
       ? workflowPermissionOfGrantLevel(
@@ -344,7 +341,7 @@ export async function dispatchRemoteBotSession(params: {
   const options: Record<string, string | boolean> = {}
   if (call.model) options.model = call.model
   if (call.effort) options.thought_level = call.effort
-  if (call.bot.sourceKind === 'main' && call.mode) options.mode = call.mode
+  if (isTrustedBotSource && call.mode) options.mode = call.mode
   if (call.serviceTier) options.service_tier = call.serviceTier
   const effectiveLevel = explicitReadOnly
     ? 'read'
@@ -375,6 +372,7 @@ export async function dispatchRemoteBotSession(params: {
     ...(call.from ? { from: call.from } : {}),
     // Hosts before it ignore it, and their work just has no delivery card.
     ...(useWorktree && call.context ? { botContext: call.context } : {}),
+    ...(useWorktree && call.currentBranch ? { currentBranch: true } : {}),
     ...(call.extraFolder ? { registerProject: false } : {}),
     ...(authorizedRoots !== undefined ? { authorizedRoots } : {}),
     ...(Object.keys(options).length > 0 ? { options } : {}),
@@ -399,6 +397,8 @@ export async function dispatchRemoteBotSession(params: {
   } catch (error) {
     if (
       call.from &&
+      // Someone else's text must not start work that no longer says so.
+      !call.from.outside &&
       isPortError(error) &&
       error.code === 'invalid_params' &&
       /from|session origin/i.test(error.message)
@@ -639,12 +639,16 @@ export async function remoteBotWorkDelivery(params: {
   return { ok: true, data: await callHost(call.hostId, 'sessions.botWorkDelivery', payload) }
 }
 
-/** Sends a follow-up message from a Bot to its remote work session, falling back on older hosts. */
+/**
+ * Sends a follow-up message from a Bot to its remote work session. A host that cannot take who it
+ * comes from and its level gets nothing: its plain queue would run the text as the user's own.
+ */
 export async function sendRemoteBotSession(params: {
   call: BotSendRemoteCall
+  hosts: readonly HostStatus[]
   callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
 }): Promise<BotRemoteAnswer> {
-  const { call, callHost } = params
+  const { call, hosts, callHost } = params
   try {
     const delivery = await callHost(call.hostId, 'sessions.toolSend', {
       sessionId: call.sessionId,
@@ -655,11 +659,7 @@ export async function sendRemoteBotSession(params: {
     return { ok: true, data: delivery ?? null }
   } catch (error) {
     if (!isUnknownRemoteMethod(error)) throw error
-    await callHost(call.hostId, 'sessions.queue', {
-      sessionId: call.sessionId,
-      content: [{ type: 'text', text: call.text }],
-    })
-    return { ok: true, data: null }
+    return { ok: false, code: 'outdated', message: messageNeedsUpdate(hosts, call.hostId) }
   }
 }
 
@@ -787,6 +787,10 @@ function remoteSessionState(summary: SessionSummary): BotWorkSessionState {
     lastTurnEndedAt: summary.lastTurn?.endedAt ?? null,
     lastTurnReason: summary.lastTurn?.reason ?? null,
     workPending: summary.workPending === true,
+    agentId: summary.agentId,
+    ...(summary.botOutsideOnly ? { outsideOnly: true as const } : {}),
+    ...(summary.botOutsideTurns ? { outsideTurns: true as const } : {}),
+    ...(summary.botDroppedCalls ? { droppedCalls: summary.botDroppedCalls } : {}),
     ...(summary.archivedAt !== null ? { archivedAt: summary.archivedAt } : {}),
     ...(summary.interrupted ? { interrupted: summary.interrupted } : {}),
   }
@@ -1048,6 +1052,8 @@ export function botRemoteSessionUpdateEvent(
     lastTurnReason: summary.lastTurn?.reason ?? null,
     ...(summary.interrupted ? { interrupted: summary.interrupted } : {}),
     ...(summary.botDeliveryAt !== undefined ? { deliveryAt: summary.botDeliveryAt } : {}),
+    ...(summary.botResumedAt !== undefined ? { resumedAt: summary.botResumedAt } : {}),
+    ...(summary.botDroppedCalls ? { droppedCalls: summary.botDroppedCalls } : {}),
     ...(summary.bot?.role === 'work' && summary.bot.requestId
       ? { botId: summary.bot.botId, botRequestId: summary.bot.requestId }
       : {}),
@@ -1098,7 +1104,7 @@ export async function handleBotRemoteCall(params: {
         return await checkRemoteBotFolder({ call, host: targetHost, callHost })
       }
       case 'send_session':
-        return await sendRemoteBotSession({ call, callHost })
+        return await sendRemoteBotSession({ call, hosts, callHost })
       case 'stop_session':
         return await stopRemoteBotSession({ call, callHost })
       case 'move_bot':

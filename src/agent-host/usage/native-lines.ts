@@ -23,7 +23,7 @@ export interface LineScannerHandle {
 }
 
 export interface NativeUsageKernel {
-  NativeLineScanner: new (start: number, contains?: string) => LineScannerHandle
+  NativeLineScanner: new (start: number, contains?: string | string[]) => LineScannerHandle
 }
 
 function validateStartOffset(start: number): number {
@@ -35,7 +35,7 @@ function validateStartOffset(start: number): number {
 
 export function createLineScanner(
   start: number,
-  contains?: string,
+  contains?: string | readonly string[],
   kernel?: NativeUsageKernel,
 ): LineScannerHandle {
   const initialOffset = validateStartOffset(start)
@@ -43,8 +43,15 @@ export function createLineScanner(
   if (typeof resolved.NativeLineScanner !== 'function') {
     throw new Error('The native host kernel does not expose usage line scanning')
   }
-  const needle = contains && contains.length > 0 ? contains : undefined
-  return needle === undefined
-    ? new resolved.NativeLineScanner(initialOffset)
-    : new resolved.NativeLineScanner(initialOffset, needle)
+  if (typeof contains === 'string') {
+    return contains.length > 0
+      ? new resolved.NativeLineScanner(initialOffset, contains)
+      : new resolved.NativeLineScanner(initialOffset)
+  }
+  if (Array.isArray(contains)) {
+    const needles = contains.filter((value) => value.length > 0)
+    if (needles.length === 1) return new resolved.NativeLineScanner(initialOffset, needles[0]!)
+    if (needles.length > 1) return new resolved.NativeLineScanner(initialOffset, needles)
+  }
+  return new resolved.NativeLineScanner(initialOffset)
 }

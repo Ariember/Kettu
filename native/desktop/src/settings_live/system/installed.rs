@@ -13,13 +13,15 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    Context, Div, FontWeight, PromptButton, PromptLevel, SharedString, Window, div, prelude::*, px,
+    Context, Div, FontWeight, MouseButton, PromptButton, PromptLevel, SharedString, Window, div,
+    prelude::*, px,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Debug, Deserialize)]
 struct Skill {
+    id: String,
     key: String,
     title: String,
     source: String,
@@ -56,13 +58,23 @@ pub(super) struct Inventory {
     themes: Vec<ThemeUpdate>,
 }
 
+fn valid_skill_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
 impl Inventory {
     pub(super) fn valid(&self) -> bool {
         self.skills.len() <= 500
             && self.skills.iter().all(|s| {
-                s.key.strip_prefix("skill_").is_some_and(|key| {
-                    key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit())
-                }) && !s.title.contains(char::is_control)
+                valid_skill_id(&s.id)
+                    && s.key.strip_prefix("skill_").is_some_and(|key| {
+                        key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
+                    && !s.title.contains(char::is_control)
             })
             && self.workflows.iter().all(|w| {
                 !w.id.is_empty()
@@ -114,6 +126,27 @@ impl Workbench {
             self.live_settings.system.extensions.inventory()
         }
     }
+    pub(crate) fn market_library_matches(&self, query: &str) -> (usize, usize) {
+        self.installed_inventory().map_or((0, 0), |i| {
+            (
+                i.skills
+                    .iter()
+                    .filter(|s| {
+                        s.title.to_lowercase().contains(query)
+                            || s.id.to_lowercase().contains(query)
+                    })
+                    .count(),
+                i.workflows
+                    .iter()
+                    .filter(|w| {
+                        w.title.to_lowercase().contains(query)
+                            || w.id.to_lowercase().contains(query)
+                    })
+                    .count(),
+            )
+        })
+    }
+
     pub(crate) fn installed_skill_count(&self) -> usize {
         self.installed_inventory().map_or(0, |i| i.skills.len())
     }
@@ -131,7 +164,6 @@ impl Workbench {
     fn can_edit_installed(&self) -> bool {
         self.live.is_some()
             && self.services_ready()
-            && !self.is_remote_workspace()
             && self.page == Page::Marketplace
             && self.overlay.is_none()
             && self.live_settings.system.installed.pending.is_none()
@@ -141,8 +173,18 @@ impl Workbench {
         if !self.can_edit_installed() {
             return;
         }
-        payload["action"] = json!("installedItem");
-        let token = self.send_service("settings", self.active, payload, cx);
+        let builtin = matches!(
+            payload["operation"].as_str(),
+            Some("preset" | "builtin" | "group" | "tool")
+        );
+        let service = if builtin {
+            payload["action"] = json!("editBuiltin");
+            "market"
+        } else {
+            payload["action"] = json!("installedItem");
+            "settings"
+        };
+        let token = self.send_service(service, self.active, payload, cx);
         self.live_settings.system.installed.pending = token;
         if token.is_none() {
             self.notice(market_error_label("request_failed", self.theme), cx);
@@ -162,11 +204,7 @@ impl Workbench {
             return;
         }
         let t = self.theme;
-        let action = if payload["operation"] == "preset" {
-            t.tr("Apply", "应用")
-        } else {
-            t.tr("Update", "更新")
-        };
+        let action = t.tr("Update", "更新");
         let prompt = window.prompt(
             PromptLevel::Info,
             title,
@@ -192,7 +230,7 @@ impl Workbench {
         .detach();
     }
 
-    pub(super) fn receive_installed_edit(
+    pub(crate) fn receive_installed_edit(
         &mut self,
         token: u32,
         result: &Result<Value, String>,
@@ -204,7 +242,7 @@ impl Workbench {
         }
         state.pending = None;
         self.refresh_installed_items(cx);
-        if self.page != Page::Marketplace || self.is_remote_workspace() {
+        if self.page != Page::Marketplace {
             return true;
         }
         let t = self.theme;
@@ -241,16 +279,14 @@ impl Workbench {
     pub(crate) fn refresh_installed_items(&mut self, cx: &mut Context<Self>) {
         self.live_settings.system.extensions.invalidate();
         self.live_settings.preferences.invalidate_permissions();
-        if !self.is_remote_workspace() {
-            self.live_market.invalidate_installed();
-            if self.page == Page::Marketplace && self.overlay.is_none() {
-                self.ensure_live_market_loaded(cx);
-                if let Some(
-                    target @ (LiveDetailTarget::BuiltinKettu | LiveDetailTarget::BuiltinSkill(_)),
-                ) = self.live_market.active_detail.clone()
-                {
-                    self.request_live_market_detail(target, cx);
-                }
+        self.live_market.invalidate_installed();
+        if self.page == Page::Marketplace && self.overlay.is_none() {
+            self.ensure_live_market_loaded(cx);
+            if let Some(
+                target @ (LiveDetailTarget::BuiltinKettu | LiveDetailTarget::BuiltinSkill(_)),
+            ) = self.live_market.active_detail.clone()
+            {
+                self.request_live_market_detail(target, cx);
             }
         }
         cx.notify();
@@ -272,6 +308,7 @@ impl Workbench {
             .when(!allowed, |el| {
                 el.opacity(0.5).cursor_default().tab_stop(false)
             })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 if allowed {
@@ -285,9 +322,6 @@ impl Workbench {
         skill: &LiveBuiltinSkill,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if self.is_remote_workspace() {
-            return None;
-        }
         let t = self.theme;
         let mut controls = row().gap(px(8.)).flex_none();
         if skill.disabled_by_group
@@ -329,8 +363,7 @@ impl Workbench {
         tools: &[&LiveBuiltinMcpTool],
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if group == "plugins" || self.is_remote_workspace() || tools.iter().all(|tool| tool.locked)
-        {
+        if group == "plugins" || tools.iter().all(|tool| tool.locked) {
             return None;
         }
         let on = tools.iter().any(|tool| !tool.locked && !tool.off);
@@ -349,7 +382,7 @@ impl Workbench {
         tool: &LiveBuiltinMcpTool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
-        if tool.locked || tool.group == "plugins" || self.is_remote_workspace() {
+        if tool.locked || tool.group == "plugins" {
             return None;
         }
         Some(self.installed_switch(
@@ -373,9 +406,22 @@ impl Workbench {
             ("coding", t.tr("Lean coding", "精简编码")),
             ("minimal", t.tr("Minimal", "极简上下文")),
         ] {
-            controls=controls.child(button_base(SharedString::from(format!("builtin-preset-{id}")),name,None,BtnVariant::Secondary,BtnSize::Xs,t)
-                .when(!self.can_edit_installed(),|el|el.opacity(0.5).cursor_default())
-                .on_click(cx.listener(move|this,_,window,cx|this.confirm_installed_edit(name,t.tr("Replace the selection of built-in tools and their linked skills on this computer?","替换本机内置工具及关联技能的启用设置？"),json!({"operation":"preset","preset":id}),window,cx))));
+            controls = controls.child(
+                button_base(
+                    SharedString::from(format!("builtin-preset-{id}")),
+                    name,
+                    None,
+                    BtnVariant::Secondary,
+                    BtnSize::Xs,
+                    t,
+                )
+                .when(!self.can_edit_installed(), |el| {
+                    el.opacity(0.5).cursor_default()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.send_installed_edit(json!({"operation":"preset","preset":id}), cx)
+                })),
+            );
         }
         controls
     }
@@ -385,7 +431,9 @@ impl Workbench {
             .installed_inventory()?
             .skills
             .iter()
-            .filter(|item| query.is_empty() || item.title.to_lowercase().contains(query))
+            .filter(|item| {
+                item.title.to_lowercase().contains(query) || item.id.to_lowercase().contains(query)
+            })
             .collect::<Vec<_>>();
         if rows.is_empty() {
             return None;
@@ -400,7 +448,12 @@ impl Workbench {
                 "catalog" => t.tr("Skill catalog", "技能目录"),
                 _ => t.tr("Local", "本机"),
             };
-            let mut buttons = row().gap(px(8.)).flex_wrap();
+            let skill_id_row = item.id.clone();
+            let skill_id_btn = item.id.clone();
+            let mut buttons = row()
+                .gap(px(8.))
+                .flex_wrap()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             if let Some(update) = &item.update {
                 let key = item.key.clone();
                 let title = item.title.clone();
@@ -418,6 +471,7 @@ impl Workbench {
                         el.opacity(0.5).cursor_default()
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.confirm_installed_edit(
                             &title,
                             &versions,
@@ -439,6 +493,7 @@ impl Workbench {
                         t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.open_live_market_detail(
                             LiveDetailTarget::InstalledPlugin(plugin.clone()),
                             cx,
@@ -446,6 +501,21 @@ impl Workbench {
                     })),
                 );
             }
+            buttons = buttons.child(
+                button_base(
+                    ("installed-skill-manage", index),
+                    t.tr("Manage", "管理"),
+                    None,
+                    BtnVariant::Secondary,
+                    BtnSize::Xs,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.show_market_skills(window, cx);
+                    this.open_market_skill_installed(skill_id_btn.clone(), window, cx);
+                })),
+            );
             let desc = item
                 .version
                 .as_ref()
@@ -460,6 +530,17 @@ impl Workbench {
             );
             group = group.child(
                 item_row(t, index)
+                    .id(("installed-skill", index))
+                    .role(gpui::Role::Button)
+                    .aria_label(item.title.clone())
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .hover(|style| style.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_market_skills(window, cx);
+                        this.open_market_skill_installed(skill_id_row.clone(), window, cx);
+                    }))
                     .child(item_tile(TileBrand::ReviewViolet, false, t))
                     .child(
                         col()
@@ -476,7 +557,8 @@ impl Workbench {
                             ),
                     )
                     .child(buttons)
-                    .child(toggle),
+                    .child(toggle)
+                    .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
             );
         }
         Some(
@@ -550,7 +632,9 @@ impl Workbench {
             .installed_inventory()?
             .workflows
             .iter()
-            .filter(|w| query.is_empty() || w.title.to_lowercase().contains(query))
+            .filter(|w| {
+                w.title.to_lowercase().contains(query) || w.id.to_lowercase().contains(query)
+            })
             .collect::<Vec<_>>();
         if items.is_empty() {
             return None;
@@ -598,5 +682,56 @@ impl Workbench {
             list = list.child(line.child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))));
         }
         Some(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_skill(id: &str, key: &str) -> Value {
+        json!({
+            "id": id,
+            "key": key,
+            "title": "Sample Skill",
+            "source": "github",
+            "on": true,
+            "version": "12345678",
+            "update": null,
+            "plugin": null
+        })
+    }
+
+    #[test]
+    fn inventory_validates_installed_skill_ids_and_keys() {
+        let valid_key = format!("skill_{}", "a".repeat(32));
+        for id in [
+            "anthropics/skills:pdf",
+            "github:example/kit/tools/alpha",
+            "kettu:abcdefgh23",
+            "local:01234567-1234-1234-1234-123456789012",
+            "plugin:p0123456789ab:plugin-skill",
+        ] {
+            let inv: Inventory = serde_json::from_value(json!({
+                "skills": [sample_skill(id, &valid_key)],
+                "workflows": [],
+                "themes": []
+            }))
+            .expect("valid inventory payload");
+            assert!(inv.valid(), "expected skill id {id} to pass validation");
+        }
+
+        for bad_id in ["", "bad id", "bad\nid", &"x".repeat(201)] {
+            let inv: Inventory = serde_json::from_value(json!({
+                "skills": [sample_skill(bad_id, &valid_key)],
+                "workflows": [],
+                "themes": []
+            }))
+            .expect("deserializable inventory payload");
+            assert!(
+                !inv.valid(),
+                "expected invalid skill id {bad_id:?} to fail validation"
+            );
+        }
     }
 }

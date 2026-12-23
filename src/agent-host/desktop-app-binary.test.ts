@@ -416,21 +416,41 @@ describe('macOS bundled CLI vs desktop GUI app detection', () => {
       'codex',
       CODEX_CLI_BUNDLE_PLIST,
     )
-    const codexBinDir = path.dirname(codexCliBin)
+    const toDarwinPath = (file: string): string =>
+      process.platform === 'win32' ? file.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/') : file
+    const drivePrefix =
+      process.platform === 'win32' ? (codexCliBin.match(/^[A-Za-z]:/)?.[0] ?? '') : ''
+    const toHostPath = (file: string): string =>
+      process.platform === 'win32' && file.startsWith('/')
+        ? `${drivePrefix}${file.replaceAll('/', '\\')}`
+        : file
+    const darwinCodexCliBin = toDarwinPath(codexCliBin)
+    const darwinCodexBinDir = path.posix.dirname(darwinCodexCliBin)
+    const darwinHome = toDarwinPath(dir)
+    const darwinFiles =
+      process.platform === 'win32'
+        ? {
+            isFile: (file: string) => CLI_FILES.isFile(toHostPath(file)),
+            realpath: async (file: string) =>
+              toDarwinPath(await CLI_FILES.realpath(toHostPath(file))),
+            readText: (file: string, limit?: number) => CLI_FILES.readText(toHostPath(file), limit),
+          }
+        : CLI_FILES
 
     const probe = vi.fn(async () => ({ version: '0.176.0-alpha.10' }))
     const found = await findInstalledCli(CODEX_CLI, {
       platform: 'darwin',
-      env: { PATH: codexBinDir, HOME: dir },
-      isExecutable: async (file) => file === codexCliBin,
-      files: CLI_FILES,
+      env: { PATH: darwinCodexBinDir, HOME: darwinHome },
+      isExecutable: async (file) => file === darwinCodexCliBin,
+      isDesktopApp: (file) => isDesktopAppBinary(toHostPath(file), 'darwin'),
+      files: darwinFiles,
       probe,
     })
 
     expect(probe).toHaveBeenCalledTimes(1)
-    expect(probe).toHaveBeenCalledWith(codexCliBin, expect.any(Object))
+    expect(probe).toHaveBeenCalledWith(darwinCodexCliBin, expect.any(Object))
     expect(found?.installed).toMatchObject({
-      path: codexCliBin,
+      path: darwinCodexCliBin,
       version: '0.176.0-alpha.10',
       problem: null,
     })

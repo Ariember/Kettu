@@ -315,6 +315,65 @@ export async function verifyLiveSearch(SearchService) {
   assert.equal(partial.workflows.error, null)
   assert.equal(partial.workflows.items.length, 2)
 
+  // Remote/legacy host capability errors map cleanly without leaking messages.
+  tasksAnswer = () => {
+    throw Object.assign(new Error('Unknown method: tasks.list'), {
+      name: 'PortRequestError',
+      code: 'unknown_method',
+    })
+  }
+  workflowsAnswer = () => {
+    throw Object.assign(new Error('Forbidden on remote host'), {
+      name: 'PortRequestError',
+      code: 'forbidden',
+    })
+  }
+  const capabilityErrors = await resourceService.handle(0, 30, {
+    action: 'resources',
+    kinds: ['tasks', 'workflows'],
+  })
+  assert.deepEqual(capabilityErrors.tasks, {
+    items: [],
+    truncated: false,
+    error: 'unsupported_op',
+  })
+  assert.deepEqual(capabilityErrors.workflows, {
+    items: [],
+    truncated: false,
+    error: 'operation_restricted',
+  })
+
+  // Restore workflows answer for the following single-kind check.
+  workflowsAnswer = () => [
+    {
+      id: 'ship-release',
+      name: 'Fallback Name',
+      source: 'user',
+      approval: 'approved',
+      enabled: true,
+      problems: [],
+      addedAt: 1766005000000,
+      workflow: {
+        name: 'Ship Release',
+        description: 'Build and verify',
+        steps: [{ id: 's1' }, { id: 's2' }],
+      },
+    },
+    {
+      id: 'draft-flow',
+      name: 'Draft Flow',
+      source: 'agent',
+      approval: 'pending',
+      enabled: true,
+      problems: [],
+      workflow: {
+        name: 'Draft Flow',
+        description: '',
+        steps: [{ id: 'a' }],
+      },
+    },
+  ]
+
   // Single-kind request only calls that host RPC.
   resourceCalls.length = 0
   const onlyWf = await resourceService.handle(0, 4, {
@@ -324,6 +383,51 @@ export async function verifyLiveSearch(SearchService) {
   assert.deepEqual(resourceCalls, [['workflows.list', undefined]])
   assert.equal('tasks' in onlyWf, false)
   assert.equal(onlyWf.workflows.items.length, 2)
+
+  // Localized workflow titles & descriptions resolve via locales even when base description is omitted.
+  const zhService = new SearchService({
+    listed: () => true,
+    locale: () => 'zh-CN',
+    session: () => assert.fail('Resource projection must not require a watched replica'),
+    port: {
+      async request(method) {
+        if (method === 'workflows.list') {
+          return [
+            {
+              id: 'deploy-prod',
+              name: 'Deploy',
+              source: 'user',
+              approval: 'approved',
+              enabled: true,
+              problems: [],
+              addedAt: 1766005000000,
+              workflow: {
+                name: 'Deploy',
+                locales: {
+                  'zh-CN': { name: '发布生产', description: '构建并验证上线' },
+                },
+                steps: [{ id: 's1' }],
+              },
+            },
+          ]
+        }
+        assert.fail(`Unexpected host method: ${method}`)
+      },
+    },
+  })
+  const zhWf = await zhService.handle(0, 40, { action: 'resources', kinds: ['workflows'] })
+  assert.deepEqual(zhWf.workflows.items, [
+    {
+      id: 'deploy-prod',
+      name: '发布生产',
+      description: '构建并验证上线',
+      stepCount: 1,
+      approval: 'approved',
+      enabled: true,
+      usable: true,
+      addedAt: 1766005000000,
+    },
+  ])
 
   // Malformed non-array host responses surface safe errors instead of masking failures.
   tasksAnswer = () => ({ notAnArray: true })
@@ -625,6 +729,88 @@ export async function verifyLiveSearch(SearchService) {
   await assert.rejects(sessionService.handle(1, 20, { action: 'sessionOutline' }), {
     code: 'request_failed',
   })
+
+  // Remote host search service (no local archive callback): supports non-archived search,
+  // tasks/workflows resource projections, and maps unknown_method cleanly, while refusing
+  // includeArchived requests with operation_restricted.
+  const remoteCalls = []
+  let remoteSearchErr = null
+  const remoteService = new SearchService({
+    listed: (key) => key === 'remote-sess',
+    session: () => assert.fail('Global remote search must not require a watched replica'),
+    port: {
+      async request(method, params) {
+        remoteCalls.push([method, params])
+        if (method === 'sessions.search') {
+          if (remoteSearchErr) throw remoteSearchErr
+          return { hits: [hit('remote-sess', { snippet: 'Remote hit' })], indexing: null }
+        }
+        if (method === 'tasks.list') {
+          return [
+            {
+              id: 'rt-1',
+              projectPath: '/srv/repo',
+              title: 'Remote deploy',
+              workflowName: 'Deploy',
+              status: 'running',
+              running: true,
+              needsYou: false,
+              error: false,
+              branch: 'main',
+              agents: ['codex'],
+              pinnedAt: null,
+              archivedAt: null,
+              updatedAt: 1766010300000,
+            },
+          ]
+        }
+        if (method === 'workflows.list') {
+          return [
+            {
+              id: 'remote-deploy',
+              name: 'Deploy',
+              source: 'user',
+              approval: 'approved',
+              enabled: true,
+              problems: [],
+              addedAt: 1766005000000,
+              workflow: { name: 'Deploy', description: 'Remote pipeline', steps: [{ id: 's1' }] },
+            },
+          ]
+        }
+        assert.fail(`Unexpected remote host method: ${method}`)
+      },
+    },
+  })
+  const remoteHits = await remoteService.handle(0, 1, { action: 'search', query: 'remote' })
+  assert.equal(remoteHits.hits.length, 1)
+  assert.equal(remoteHits.hits[0].sessionId, 'remote-sess')
+  await assert.rejects(
+    remoteService.handle(0, 2, { action: 'search', query: 'remote', includeArchived: true }),
+    { code: 'operation_restricted' },
+  )
+  const remoteRes = await remoteService.handle(0, 3, {
+    action: 'resources',
+    kinds: ['tasks', 'workflows'],
+  })
+  assert.equal(remoteRes.tasks.error, null)
+  assert.equal(remoteRes.tasks.items[0].id, 'rt-1')
+  assert.equal(remoteRes.workflows.error, null)
+  assert.equal(remoteRes.workflows.items[0].id, 'remote-deploy')
+  remoteSearchErr = Object.assign(new Error('Unknown method: sessions.search'), {
+    name: 'PortRequestError',
+    code: 'unknown_method',
+  })
+  await assert.rejects(remoteService.handle(0, 4, { action: 'search', query: 'remote' }), {
+    code: 'unsupported_op',
+  })
+  assert.deepEqual(remoteCalls, [
+    ['sessions.search', { query: 'remote' }],
+    ['tasks.list', undefined],
+    ['workflows.list', undefined],
+    ['sessions.search', { query: 'remote' }],
+  ])
+  await remoteService.close()
 }
 
 if (import.meta.main) {

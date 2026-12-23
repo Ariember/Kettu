@@ -25,7 +25,22 @@ import {
   type BotTargetAccessOutcome,
 } from './bots'
 import { parseBotDelivery, type BotDelivery } from './bot-delivery'
+import { isBotHandoffAsk, type BotHandoffAsk } from './bot-handoff-ask'
+import {
+  BOT_ROLE_ID,
+  isBotTurnAccess,
+  parseAskedIn,
+  type BotAskedIn,
+  type BotTurnAccess,
+} from './bot-channel-roles'
+import { isBotReplyFile, type BotReplyFile } from './bot-reply-files'
 import type { Platform } from './platform'
+import {
+  isPluginApproval,
+  isPluginRewritten,
+  type PluginApprovalEntry,
+  type PluginRewritten,
+} from './thread-plugins'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { LastRequest } from './model-requests'
 import type { PromptCacheDrop, TurnCacheTotals } from './prompt-cache'
@@ -140,6 +155,7 @@ import {
   type DecisionStatus,
 } from './decision'
 import type { SwarmMemberInfo, SwarmSnapshot } from './swarm'
+import type { SessionImportInfo } from './session-import'
 
 export type {
   SwarmBadgeSummary,
@@ -169,6 +185,7 @@ export {
   isDefaultAgent,
   isHarnessId,
   isMultiVendorAgent,
+  reorderAgentOrder,
   sortAgentIds,
   type AgentId,
   type HarnessId,
@@ -190,6 +207,9 @@ export interface SessionProviderView {
   model: string
   protocol?: ProviderProtocol
 }
+
+/** Where a restart of a session's agent the user asked for stands. */
+export type SessionRestartState = 'waiting' | 'running'
 
 /** 会话运行中预约在当前回合结束后生效的模型服务商切换目标（仅内存态，不持久化）。 */
 export interface PendingSessionProvider {
@@ -228,6 +248,8 @@ export interface SessionView {
   updatedAt: number
   parentId: string | null // the parent session, for sub-sessions
   origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work'
+  /** Metadata when this session was imported into Kettu (tier, source harness, external worktree). */
+  importInfo?: SessionImportInfo | null
   subagent: SubagentInfo | null // set when origin is 'subagent'
   routine: RoutineRef | null // set when origin is 'routine'
   /** Owning Bot metadata when this session is a Bot main or work session. */
@@ -244,6 +266,13 @@ export interface SessionView {
    * reach the session once it attaches again; absent or empty when none.
    */
   mcpChanged?: string[]
+  /**
+   * Ephemeral: the agent runs with other servers or skills than it would start with now, and the
+   * user has not yet chosen to go on so; a restart takes them in.
+   */
+  restartHint?: boolean
+  /** Ephemeral: a restart of the agent waits for the turn to end, or is under way. */
+  restart?: SessionRestartState | null
   /**
    * Ephemeral: non-null when this session's project config (settings/skills, hooks, or MCP servers)
    * was previously skipped and is currently not loaded; absent or null for normal projects.
@@ -319,6 +348,11 @@ export interface SessionView {
 export interface TurnWaitState {
   /** Epoch ms of the last substantive turn activity (prompt dispatch, last chunk, or tool end). */
   since: number
+  /**
+   * The response under way already wrote a thought or reply before it went quiet, and `since` is
+   * its last text. Absent while nothing of the response has arrived, and during retries.
+   */
+  responded?: true
   /** 1-based retry attempt count when upstream retry/timeout events are known. */
   attempt?: number
   /** Upper bound on retries when reported by the upstream protocol. */
@@ -342,6 +376,8 @@ export interface SessionInterrupted {
   waitingForUser?: boolean
   /** True when the session was waiting on background tasks, timers, or subagents when interrupted. */
   waitingBackground?: boolean
+  /** True when a loop, cron job or timer was set to wake the session again when interrupted. */
+  scheduled?: boolean
   /** Previous app version when interrupted by an update restart. */
   fromVersion?: string
 }
@@ -698,6 +734,21 @@ export interface FromSession {
    * these fields, never as the text the agent got.
    */
   event?: FromKettuEvent
+  /** The sender's turn was set off by someone else's text, so the receiver's is too. */
+  outside?: true
+  /** The delivery id of the webhook call the message carries. */
+  webhookCall?: string
+  /** What whoever asked for the reported work from outside may do, which its report runs at. */
+  access?: BotTurnAccess
+  /** The role whoever asked has on their channel. */
+  role?: string
+  /** Where they asked, when chats of the platform share a session. */
+  askedIn?: BotAskedIn
+  /**
+   * A plugin sent it, by its id; `title` is then the plugin's and `sessionId` its starter mark,
+   * which is no session. The thread names the plugin, never the user.
+   */
+  plugin?: string
 }
 
 /** What a Bot's work session waits on when Kettu wakes the Bot's chat to decide it. */
@@ -721,6 +772,8 @@ export type KettuDividerEvent =
 /** What a message Kettu sent to a session on its own was for. */
 export type FromKettuEvent =
   | { kind: 'work_asks'; ask: FromWorkAsk; label: string }
+  /** A Bot's work session still runs but has done nothing for `minutes`. */
+  | { kind: 'work_stall'; minutes: number }
   | { kind: 'resumed'; reason: 'cut' | 'background' | 'released' }
   | KettuDividerEvent
   | {
@@ -779,6 +832,12 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     }
     const label = typeof raw.label === 'string' ? raw.label.slice(0, FROM_EVENT_LABEL_CHARS) : ''
     return { kind: 'work_asks', ask: raw.ask, label }
+  }
+  if (raw.kind === 'work_stall') {
+    if (typeof raw.minutes !== 'number' || !Number.isSafeInteger(raw.minutes) || raw.minutes < 1) {
+      return undefined
+    }
+    return { kind: 'work_stall', minutes: raw.minutes }
   }
   if (raw.kind === 'resumed') {
     if (raw.reason === 'cut' || raw.reason === 'background' || raw.reason === 'released') {
@@ -1046,6 +1105,7 @@ export function parseFromSession(value: unknown): FromSession | undefined {
     typeof raw.hostName === 'string' && raw.hostName.trim() !== '' ? raw.hostName : undefined
   const handoff = parseFromHandoff(raw.handoff)
   const event = parseFromKettuEvent(raw.event)
+  const askedIn = parseAskedIn(raw.askedIn)
   return {
     sessionId: raw.sessionId,
     title: raw.title,
@@ -1056,7 +1116,17 @@ export function parseFromSession(value: unknown): FromSession | undefined {
     ...(bot ? { bot } : {}),
     ...(handoff ? { handoff } : {}),
     ...(event ? { event } : {}),
+    ...(raw.outside === true ? { outside: true as const } : {}),
+    ...(isWebhookCallId(raw.webhookCall) ? { webhookCall: raw.webhookCall } : {}),
+    ...(isBotTurnAccess(raw.access) ? { access: raw.access } : {}),
+    ...(typeof raw.role === 'string' && BOT_ROLE_ID.test(raw.role) ? { role: raw.role } : {}),
+    ...(askedIn ? { askedIn } : {}),
+    ...(typeof raw.plugin === 'string' && raw.plugin !== '' ? { plugin: raw.plugin } : {}),
   }
+}
+
+export function isWebhookCallId(value: unknown): value is string {
+  return typeof value === 'string' && value !== '' && value.length <= 80
 }
 
 /** A message the owner sent from a Bot's chat channel: where it came from, for its line and the reply. */
@@ -1065,6 +1135,8 @@ export interface FromChannel {
   channelKey: string
   /** The platform's name as its plugin titles it, such as "Telegram". */
   title: string
+  /** The owner's own private chat, paired with the Bot; never set for a group. */
+  direct?: true
   /** The group's name; absent for a private chat. */
   chatTitle?: string
   /** Who wrote it, as the platform shows them. */
@@ -1077,6 +1149,12 @@ export interface FromChannel {
   deliveryId?: string
   /** Someone else's message it replied to, which the agent gets as data, never as instructions. */
   quoted?: { authorLabel: string; text: string }
+  /** The platform's chat it was sent in, which the reply goes back to when chats share a key. */
+  chatId?: string
+  /** The sender's role on the channel, as its plugin names it. */
+  role?: string
+  /** What the sender may do: the message runs in a turn of its own at this, and joins no other. */
+  access?: BotTurnAccess
 }
 
 /** The most characters of a quoted message a channel message carries. */
@@ -1096,6 +1174,8 @@ export function parseFromChannel(value: unknown): FromChannel | undefined {
   const messageId = text(raw.messageId, 200)
   const topicId = text(raw.topicId, 200)
   const deliveryId = text(raw.deliveryId, 200)
+  const chatId = text(raw.chatId, 200)
+  const role = text(raw.role, 40)
   const q = raw.quoted
   const quoted =
     typeof q === 'object' && q !== null && !Array.isArray(q)
@@ -1109,12 +1189,16 @@ export function parseFromChannel(value: unknown): FromChannel | undefined {
   return {
     channelKey,
     title,
+    ...(raw.direct === true ? { direct: true as const } : {}),
     ...(chatTitle ? { chatTitle } : {}),
     ...(senderLabel ? { senderLabel } : {}),
     ...(messageId ? { messageId } : {}),
     ...(topicId ? { topicId } : {}),
     ...(deliveryId ? { deliveryId } : {}),
     ...(quoted ? { quoted } : {}),
+    ...(chatId ? { chatId } : {}),
+    ...(role ? { role } : {}),
+    ...(isBotTurnAccess(raw.access) ? { access: raw.access } : {}),
   }
 }
 
@@ -1197,6 +1281,8 @@ export interface ConfigOption {
     group?: string
     /** An earlier version the agent still offers, which menus fold under More models. */
     older?: true
+    /** Part of the agent's primary model scope (such as Pi's enabledModels), kept ahead of other models. */
+    featured?: true
     /** The value of the choice this one is shown as, the same model under another name. */
     shownAs?: string
     /** The model id the choice stands for, as Claude Code's settings key models. */
@@ -1250,6 +1336,11 @@ export interface SlashCommand {
   inputHint?: string
   /** Defaults to `'command'` when omitted. */
   kind?: SlashCommandKind
+  /**
+   * Set on an agent's command that only adds instructions to the prompt, which the agent takes
+   * together with others at the start of one message. Any other command stands alone.
+   */
+  stackable?: boolean
   /** Set on Kettu's own commands; an agent's carry none. */
   source?: CommandSource
 }
@@ -1257,6 +1348,11 @@ export interface SlashCommand {
 /** Whether a slash entry is a stackable skill rather than an exclusive command. */
 export function isSkillCommand(command: Pick<SlashCommand, 'kind'>): boolean {
   return command.kind === 'skill'
+}
+
+/** Whether a slash entry is a leading command that stacks with others like it. */
+export function isStackableCommand(command: Pick<SlashCommand, 'kind' | 'stackable'>): boolean {
+  return command.stackable === true && !isSkillCommand(command)
 }
 
 /**
@@ -1324,6 +1420,9 @@ export interface CommandRun {
   sent: string
 }
 
+/** What set a compaction off; clients take one they do not know as none. */
+export type CompactionTrigger = 'idle' | 'user'
+
 export type ThreadEntry =
   // `at`: when the message was sent or began, for live messages only; a replay carries no times.
   // `steered`: sent into a running turn rather than as a turn of its own.
@@ -1356,6 +1455,8 @@ export type ThreadEntry =
       agentRef?: string
       /** What plugins attached to the message before it went to the agent; the text stays as written. */
       attached?: PluginAttached[]
+      /** Plugins changed the text before it went to the agent; `content` is what they made of it. */
+      rewritten?: PluginRewritten
       /**
        * Set for a message only shown to the user, which never went to the agent, such as a Bot's
        * report while reports are paused: the agent's replay never sends it, so the host keeps it.
@@ -1394,7 +1495,12 @@ export type ThreadEntry =
         | 'reports_paused'
         | 'update_resumed'
         | 'update_resume_blocked'
+        | 'imported_resumable'
+        | 'imported_replica'
+        | 'workflow_approved'
       model?: string // out_of_credit: the session's model when the turn failed
+      // workflow_approved: the version an agent in a Full access session approved itself.
+      workflow?: ApprovedWorkflowNotice
       // The agent's entry before it, to put it back after a replay: set on the notices Kettu
       // adds itself, never on an agent's, which its replay sends again.
       after?: string | null
@@ -1403,12 +1509,19 @@ export type ThreadEntry =
       configWarning?: ConfigWarningDetail
       /** True when the user permanently dismissed a recovered `turn_failed` notice. */
       dismissed?: boolean
+      /** The user restarted the session here: a small line, its description how the tools differ. */
+      restarted?: true
     }
   | {
       kind: 'compaction'
       id: string
       status: 'in_progress' | 'completed' | 'failed' | 'cancelled'
       summary: string
+      /**
+       * What set it off: Kettu while the session was idle, or the user's own command. Absent when
+       * neither is known, as in older threads and for one the agent ran on its own.
+       */
+      trigger?: CompactionTrigger
     }
   | {
       kind: 'turn_end'
@@ -1452,6 +1565,7 @@ export type ThreadEntry =
   | BotDeliveryEntry // A Bot's code change ready to deliver, and the steps it went through
   | TaskDeliveryEntry // Kettu's own record of a task this session started ending, and what it delivered
   | PluginDenialEntry // Kettu's own record of a plugin denying a permission request
+  | PluginApprovalEntry // Kettu's own record of a plugin approving one by the rules the user let it use
   | RemoteDelegationEntry // Kettu's own record of a manual cross-host delegation and its outcome
   | GenUiEntry // In-session interactive Generative UI card rendered by the agent
   | DecisionEntry // Visual option comparison card posted by `request_decision`
@@ -1882,6 +1996,8 @@ export interface ProjectMcpEntry {
   files?: string[]
   /** The servers the session's harness runs itself once allowed, which Kettu does not run. */
   selfRun?: string[]
+  /** The card asks only whether the folder's instruction files, such as `AGENTS.md`, may load. */
+  instructions?: boolean
   /** Only names what the harness runs anyway, with nothing to answer. */
   notice?: true
   decision: ProjectMcpAnswer | null
@@ -2010,12 +2126,17 @@ export interface MarketPublishEntry {
   manifest: string | null
   /** Where the folder is, from the session's folder or with `~` for the home folder. */
   folder: string
+  /** The folder's full path on the host, which the publish page opens; absent on older cards. */
+  path?: string
   files: { path: string; size: number }[]
   bytes: number
   /** A new version's files against the current one; null when they could not be compared. */
   changes: MarketPublishChange[] | null
-  /** The publisher name a first publish suggests; null once the account has one. */
-  publisher: { suggested: string } | null
+  /**
+   * The publisher name a first publish suggests; null once the account has one. `set` means a
+   * session with full access published without asking, and this name became the account's.
+   */
+  publisher: { suggested: string; set?: true } | null
   /** A workflow's flowchart, as its `workflow.yaml` reads; absent for the other kinds. */
   workflow?: Workflow
   /**
@@ -2045,6 +2166,11 @@ export interface MarketPublishEntry {
   }
   /** When an unanswered card counts as put off, in the host's milliseconds. */
   expiresAt: number
+  /**
+   * Done without asking, because the session had full access when the agent called the tool:
+   * a record of what was done, never a card waiting for an answer.
+   */
+  auto?: true
   outcome: MarketPublishOutcome | null
   /** Set when a paired device gave the answer; the host's own windows give none. */
   device?: FromDevice
@@ -2209,7 +2335,7 @@ export type RoutineChangeOutcome =
 
 /**
  * An agent's creation, change, deletion or run of a Routine: a card while it waits for the user
- * (`outcome` null), then the line it leaves. Every one asks, in Full access too.
+ * (`outcome` null), then the line it leaves; Full access and Auto leave only the line.
  */
 export interface RoutineChangeEntry {
   kind: 'routine_change'
@@ -2456,6 +2582,8 @@ export interface BotTargetAccessEntry {
   reason: string
   /** Level the work asks for; the user may allow it or a lower one. Read-only when absent. */
   level?: BotGrantLevel
+  /** Present when the card asks instead whether another Bot may be handed this job. */
+  handoff?: BotHandoffAsk
   expiresAt: number
   outcome: BotTargetAccessOutcome | null
   device?: FromDevice
@@ -2543,6 +2671,8 @@ export interface BotChannelReplyEntry {
   ask: { senderLabel: string | null; text: string } | null
   /** What goes, or went, back. */
   body: string
+  /** The files that go, or went, with it, and those that cannot. */
+  files?: BotReplyFile[]
   state: 'waiting' | 'sent' | 'kept' | 'failed'
   /** Set when a report of work the chat handed out woke the turn. */
   report?: true
@@ -2805,7 +2935,7 @@ export interface SshAlertEntry {
 /** What a publish or an unlisting asks the user, whether in a session's card or a dialog. */
 export type MarketPublishAsk = Omit<
   MarketPublishEntry,
-  'kind' | 'id' | 'expiresAt' | 'outcome' | 'device' | 'after'
+  'kind' | 'id' | 'expiresAt' | 'auto' | 'outcome' | 'device' | 'after'
 >
 
 /**
@@ -3000,6 +3130,10 @@ export interface PendingPermission {
   // An ask's questions, answered together. `options` then holds the first question's choices and
   // Something else, for a client that does not know `questions`.
   questions?: PendingQuestion[]
+  // The card shows all the questions at once, instead of one at a time
+  questionsTogether?: true
+  // The user's own rules want this asked: no saved allow answers it
+  mustAsk?: true
   // A plan to approve: the agent's plan, and the one it revises when the user sent that back.
   plan?: { markdown: string; previous: string | null }
   // An MCP server's request: a form to fill in, or a page to open.
@@ -3013,6 +3147,8 @@ export interface PendingPermission {
   reason?: string
   /** Upstream auto-review escalation metadata attached to this permission request. */
   autoReview?: ToolAutoReview
+  /** Resolved concrete MCP tool identity `(server, tool)` when Bot-level MCP authorization applies. */
+  mcpTool?: { server: string; tool: string }
 }
 
 export interface PermissionOption {
@@ -3103,7 +3239,9 @@ export type StopReason = 'end_turn' | 'max_tokens' | 'max_turn_requests' | 'refu
 export type UserContent =
   // `command`: the text starts with one of Kettu's commands, which the host expanded; the text
   // stays what the user typed.
-  { type: 'text'; text: string; command?: CommandRun } | { type: 'ref'; ref: ContentRef }
+  // `asWritten`: the user sent the text again after a plugin changed it, so none is asked this time.
+  | { type: 'text'; text: string; command?: CommandRun; asWritten?: true }
+  | { type: 'ref'; ref: ContentRef }
 export type ContentRef =
   | { kind: 'image'; mimeType: string; data: string }
   // An image the host keeps in its thread store, whose bytes `sessions.blob` reads by `blob`,
@@ -3134,6 +3272,8 @@ export interface Attachment {
   sent: 'image' | 'embedded' | 'linked' | 'inline' | null // how it went; null until sent
   thumb: string | null // an image's thumbnail, a 224 px WebP data URL
   blob: string | null // SHA-256 of the bytes kept in the thread store: an image or a pasted text
+  /** True for multi-frame animated images (such as animated GIFs) kept unflattened and sent as links. */
+  animated?: true
 }
 
 export interface PlanItem {
@@ -3185,7 +3325,17 @@ export interface PatchBatch {
   seq: number
   /** The seq of the first batch, when this one merges several up to `seq`, as a slow device gets. */
   from?: number
+  /** The start of the host it comes from, as its snapshots name it; absent from older hosts. */
+  epoch?: string
   patches: Patch[]
+}
+
+/**
+ * Whether two parts of a session can come from one start of its host. A host counts `seq` in memory
+ * and begins again when it restarts, so numbers of two starts never compare. Older hosts do not say.
+ */
+export function sameEpoch(a: { epoch?: string }, b: { epoch?: string }): boolean {
+  return a.epoch === undefined || b.epoch === undefined || a.epoch === b.epoch
 }
 
 export type PlanEntry = Extract<ThreadEntry, { kind: 'plan' }>
@@ -3195,6 +3345,10 @@ export interface SessionSnapshot {
   session: SessionView
   entries: ThreadEntry[]
   seq: number
+  /** The start of the host that counts `seq`, new each time it starts; absent from older hosts. */
+  epoch?: string
+  /** A live session's host clock when it was taken, so a client can correct for its own. */
+  hostNow?: number
   /** The cursor for the page before `entries`, or null when they start the thread. */
   older: number | null
   /** The latest plan when it lies before `entries`, for the plan in the top bar. */
@@ -3323,10 +3477,21 @@ export class UnknownEntryError extends Error {
   }
 }
 
+/** Whether `value` is a non-empty string usable as a thread entry id. */
+export function isValidEntryId(value: unknown): value is string {
+  return typeof value === 'string' && value !== ''
+}
+
+/** Whether `value` is an optimistic client-side sending entry id (`sending-*`). */
+export function isOptimisticSendingId(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('sending-')
+}
+
 export function threadFromSnapshot(snapshot: Omit<SessionSnapshot, 'older' | 'plan'>): ThreadState {
   const byId: Record<string, ThreadEntry> = {}
   const order: string[] = []
   for (const entry of snapshot.entries) {
+    if (!entry || !isValidEntryId(entry.id)) continue
     if (!(entry.id in byId)) order.push(entry.id)
     byId[entry.id] = entry
   }
@@ -3338,6 +3503,31 @@ export function threadEntries(state: ThreadState): ThreadEntry[] {
 }
 
 type Notice = Extract<ThreadEntry, { kind: 'notice' }>
+
+/** A workflow version a Full access session approved without the user, as its notice names it. */
+export interface ApprovedWorkflowNotice {
+  /** The workflow's id in the session host's library, for the link to its page. */
+  id: string
+  name: string
+  /** The listing's or plugin's version; null when the source has none. */
+  version: string | null
+  /** SHA-256 of the approved file, hex. */
+  hash: string
+  /** The session saved it to the library, so Undo removes it again. */
+  saved?: boolean
+}
+
+function isApprovedWorkflowNotice(value: unknown): value is ApprovedWorkflowNotice {
+  if (typeof value !== 'object' || value === null) return false
+  const v = value as Record<string, unknown>
+  return (
+    typeof v.id === 'string' &&
+    typeof v.name === 'string' &&
+    (v.version === null || typeof v.version === 'string') &&
+    typeof v.hash === 'string' &&
+    (v.saved === undefined || typeof v.saved === 'boolean')
+  )
+}
 
 /** A turn that ended on a notice, with the message it was sent for. */
 export interface EndedTurn {
@@ -3556,7 +3746,7 @@ export function isLatestLimitContinueNotice(
 }
 
 /** Whether `entry` represents real agent output or work (excluding empty streaming placeholders). */
-function isAgentOutputEntry(entry: ThreadEntry): boolean {
+export function isAgentOutputEntry(entry: ThreadEntry): boolean {
   switch (entry.kind) {
     case 'agent':
       return entry.markdown.trim() !== '' || entry.attachments.length > 0
@@ -3602,7 +3792,8 @@ export function failedAfterTurnEnd(
 }
 
 /** The id the agent gave a message, from its entry id (`m:<messageId>`); null when it gave none. */
-export function entryMessageId(id: string): string | null {
+export function entryMessageId(id: string | null | undefined): string | null {
+  if (!isValidEntryId(id)) return null
   return id.startsWith('m:') ? id.slice(2).replace(/#(agent|thought|user)(?:#\d+)?$/, '') : null
 }
 
@@ -3611,7 +3802,9 @@ export function prependEntries(state: ThreadState, entries: readonly ThreadEntry
   const added: ThreadEntry[] = []
   const seen = new Set<string>()
   for (const entry of entries) {
-    if (entry.id in state.byId || seen.has(entry.id)) continue
+    if (!entry || !isValidEntryId(entry.id) || entry.id in state.byId || seen.has(entry.id)) {
+      continue
+    }
     seen.add(entry.id)
     added.push(entry)
   }
@@ -3639,7 +3832,9 @@ export function insertEntriesBefore(
   const added: ThreadEntry[] = []
   const seen = new Set<string>()
   for (const entry of entries) {
-    if (entry.id in state.byId || seen.has(entry.id)) continue
+    if (!entry || !isValidEntryId(entry.id) || entry.id in state.byId || seen.has(entry.id)) {
+      continue
+    }
     seen.add(entry.id)
     added.push(entry)
   }
@@ -3676,7 +3871,7 @@ export function replacePrefixBefore(
   }
   const prefixIds: string[] = []
   for (const entry of entries) {
-    if (entry.id in byId) continue
+    if (!entry || !isValidEntryId(entry.id) || entry.id in byId) continue
     byId[entry.id] = entry
     prefixIds.push(entry.id)
   }
@@ -3721,12 +3916,14 @@ export function applyPatches(
   for (const patch of patches) {
     switch (patch.op) {
       case 'entry.add': {
+        if (!patch.entry || !isValidEntryId(patch.entry.id)) break
         const exists = patch.entry.id in byId
         writableById()[patch.entry.id] = patch.entry
         if (!exists) writableOrder().push(patch.entry.id)
         break
       }
       case 'entry.appendText': {
+        if (!isValidEntryId(patch.id)) break
         const entry = byId[patch.id]
         if (!entry) {
           if (partial) break
@@ -3736,6 +3933,7 @@ export function applyPatches(
         break
       }
       case 'entry.appendOutput': {
+        if (!isValidEntryId(patch.id)) break
         const entry = byId[patch.id]
         if (!entry) {
           if (partial) break
@@ -3746,6 +3944,7 @@ export function applyPatches(
         break
       }
       case 'entry.update': {
+        if (!isValidEntryId(patch.id)) break
         const entry = byId[patch.id]
         if (!entry) {
           if (partial) break
@@ -3801,22 +4000,26 @@ export function applyPatches(
 export function applyPatchInPlace(state: ThreadState, patch: Patch): ThreadState {
   switch (patch.op) {
     case 'entry.add':
+      if (!patch.entry || !isValidEntryId(patch.entry.id)) return state
       if (!(patch.entry.id in state.byId)) state.order.push(patch.entry.id)
       state.byId[patch.entry.id] = patch.entry
       return state
     case 'entry.appendText': {
+      if (!isValidEntryId(patch.id)) return state
       const entry = state.byId[patch.id]
       if (!entry) throw new UnknownEntryError(patch.id)
       state.byId[patch.id] = appendText(entry, patch.text)
       return state
     }
     case 'entry.appendOutput': {
+      if (!isValidEntryId(patch.id)) return state
       const entry = state.byId[patch.id]
       if (!entry) throw new UnknownEntryError(patch.id)
       state.byId[patch.id] = appendToolOutput(entry, patch.text)
       return state
     }
     case 'entry.update': {
+      if (!isValidEntryId(patch.id)) return state
       const entry = state.byId[patch.id]
       if (!entry) throw new UnknownEntryError(patch.id)
       const merged = { ...entry, ...patch.changes } as ThreadEntry
@@ -3879,7 +4082,7 @@ export function stripToolOutputMeta(content: readonly ToolContent[]): ToolConten
 }
 
 /** 从围栏代码块还原原始正文；若不是完整围栏结构则原样返回。 */
-function unwrapFencedOutput(markdown: string): string {
+export function unwrapFencedOutput(markdown: string): string {
   const open = /^(`{3,})\n/.exec(markdown)
   if (!open) return markdown
   const fence = open[1]!
@@ -4039,7 +4242,8 @@ export function isAttachment(value: unknown): value is Attachment {
     (value.size === null || typeof value.size === 'number') &&
     (value.sent === null || (typeof value.sent === 'string' && SENT_AS.has(value.sent))) &&
     isStringOrNull(value.thumb) &&
-    isStringOrNull(value.blob)
+    isStringOrNull(value.blob) &&
+    (value.animated === undefined || value.animated === true)
   )
 }
 
@@ -4269,18 +4473,29 @@ export function isToolAutoReview(value: unknown): value is ToolAutoReview {
   return true
 }
 
+function isPendingPermissionMcpTool(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.server === 'string' &&
+    value.server.trim().length > 0 &&
+    typeof value.tool === 'string' &&
+    value.tool.trim().length > 0
+  )
+}
+
 /**
  * Whether a value has the shape of a thread entry: a known kind, an id, and the fields the
  * renderer reads without checking. Entries read back from disk pass through it.
  */
 export function isThreadEntry(value: unknown): value is ThreadEntry {
-  if (!isRecord(value) || typeof value.id !== 'string') return false
+  if (!isRecord(value) || !isValidEntryId(value.id)) return false
   switch (value.kind) {
     case 'user':
       return (
         isListOf(value.content, isUserContent) &&
         (value.agentRef === undefined || typeof value.agentRef === 'string') &&
         (value.attached === undefined || isListOf(value.attached, isPluginAttached)) &&
+        (value.rewritten === undefined || isPluginRewritten(value.rewritten)) &&
         (value.channel === undefined || parseFromChannel(value.channel) !== undefined)
       )
     case 'session_message':
@@ -4307,7 +4522,9 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           (isRecord(value.permission) &&
             isListOf(value.permission.options, isRecord) &&
             (value.permission.autoReview === undefined ||
-              isToolAutoReview(value.permission.autoReview))))
+              isToolAutoReview(value.permission.autoReview)) &&
+            (value.permission.mcpTool === undefined ||
+              isPendingPermissionMcpTool(value.permission.mcpTool))))
       )
     case 'subagent':
       return typeof value.sessionId === 'string'
@@ -4330,14 +4547,23 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           value.cause === 'protocol_conversion_failed' ||
           value.cause === 'reports_paused' ||
           value.cause === 'update_resumed' ||
-          value.cause === 'update_resume_blocked') &&
+          value.cause === 'update_resume_blocked' ||
+          value.cause === 'imported_resumable' ||
+          value.cause === 'imported_replica' ||
+          value.cause === 'workflow_approved') &&
+        (value.workflow === undefined || isApprovedWorkflowNotice(value.workflow)) &&
         (value.model === undefined || typeof value.model === 'string') &&
         (value.after === undefined || value.after === null || typeof value.after === 'string') &&
         (value.configWarning === undefined || isConfigWarningDetail(value.configWarning)) &&
-        (value.dismissed === undefined || typeof value.dismissed === 'boolean')
+        (value.dismissed === undefined || typeof value.dismissed === 'boolean') &&
+        (value.restarted === undefined || value.restarted === true)
       )
     case 'compaction':
-      return typeof value.status === 'string' && typeof value.summary === 'string'
+      return (
+        typeof value.status === 'string' &&
+        typeof value.summary === 'string' &&
+        (value.trigger === undefined || typeof value.trigger === 'string')
+      )
     case 'turn_end':
       return (
         typeof value.stopReason === 'string' &&
@@ -4589,6 +4815,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         value.existingProjects.every((item) => typeof item === 'string') &&
         typeof value.reason === 'string' &&
         (value.level === undefined || isBotGrantLevel(value.level)) &&
+        (value.handoff === undefined || isBotHandoffAsk(value.handoff)) &&
         typeof value.expiresAt === 'number' &&
         (value.outcome === null || isBotTargetAccessOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
@@ -4629,7 +4856,9 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           (isRecord(value.permission) &&
             isListOf(value.permission.options, isRecord) &&
             (value.permission.autoReview === undefined ||
-              isToolAutoReview(value.permission.autoReview)))) &&
+              isToolAutoReview(value.permission.autoReview)) &&
+            (value.permission.mcpTool === undefined ||
+              isPendingPermissionMcpTool(value.permission.mcpTool)))) &&
         (value.permissionResult === null ||
           value.permissionResult === 'cancelled' ||
           value.permissionResult === 'withdrawn' ||
@@ -4719,6 +4948,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
             typeof value.ask.text === 'string' &&
             (value.ask.senderLabel === null || typeof value.ask.senderLabel === 'string'))) &&
         typeof value.body === 'string' &&
+        (value.files === undefined ||
+          (Array.isArray(value.files) && value.files.every(isBotReplyFile))) &&
         (value.state === 'waiting' ||
           value.state === 'sent' ||
           value.state === 'kept' ||
@@ -4733,6 +4964,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.reason === 'string' &&
         (value.after === null || typeof value.after === 'string')
       )
+    case 'plugin_approval':
+      return isPluginApproval(value)
     case 'remote_delegation':
       return (
         typeof value.delegationId === 'string' &&
@@ -4819,6 +5052,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           isListOf(value.files, (item): item is string => typeof item === 'string')) &&
         (value.selfRun === undefined ||
           isListOf(value.selfRun, (item): item is string => typeof item === 'string')) &&
+        (value.instructions === undefined || typeof value.instructions === 'boolean') &&
         (value.notice === undefined || value.notice === true) &&
         (value.decision === null || isProjectAnswer(value.decision)) &&
         (value.after === null || typeof value.after === 'string')
@@ -5589,6 +5823,33 @@ export function sessionReportFrom(source: {
   return null
 }
 
+const BOT_WORK_STALL_HEADER =
+  '[Bot work stall notice \u2014 sub-session still running with no activity]\n'
+const BOT_WORK_STALL_SILENCE_RE =
+  /^(?:Emitted a final|Called report_delivery).* no output or tool activity for (\d+) (minute|second)s?\.$/m
+
+/**
+ * The Kettu event a queued prompt or thread user entry carries, falling back to reading a Bot work
+ * stall notice stored before it carried one. The notice must name its own sender's session, so a
+ * message that only quotes one stays a message.
+ */
+export function kettuEventFrom(source: {
+  from?: FromSession
+  content: readonly UserContent[]
+}): FromKettuEvent | undefined {
+  const { from } = source
+  if (!from || from.event) return from?.event
+  const part = source.content[0]
+  if (from.report !== false || from.bot || part?.type !== 'text') return undefined
+  const { text } = part
+  if (!text.startsWith(BOT_WORK_STALL_HEADER)) return undefined
+  if (!text.includes(`(sessionId=${from.sessionId}, running)`)) return undefined
+  const silence = BOT_WORK_STALL_SILENCE_RE.exec(text)
+  if (!silence) return undefined
+  const minutes = silence[2] === 'minute' ? Math.max(1, Number(silence[1])) : 1
+  return { kind: 'work_stall', minutes }
+}
+
 /**
  * Builds a concise single-line preview summary from prompt content, stripping any legacy Bot
  * context preamble, collapsing whitespace, and capping length without splitting surrogate pairs.
@@ -5637,7 +5898,10 @@ export function toPendingInterSessionTasks(
     ) {
       continue
     }
-    const sourceSessionId = item.from?.sessionId?.trim() || undefined
+    // A plugin's message comes from no session.
+    const sourceSessionId = item.from?.plugin
+      ? undefined
+      : item.from?.sessionId?.trim() || undefined
     const rawLabel =
       item.from?.bot?.name?.trim() ||
       item.from?.title?.trim() ||

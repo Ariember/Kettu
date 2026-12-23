@@ -139,7 +139,11 @@ export async function verifyLiveMarket(MarketService) {
       title: 'Telegram Bridge',
       channels: [
         { id: 'mail', title: { en: 'Inbox', 'zh-CN': '收件箱' }, description: { en: SECRET } },
-        { id: 'pager', title: { en: 'Pager' } },
+        {
+          id: 'pager',
+          title: { en: 'Pager' },
+          description: { en: 'Text alerts', 'zh-CN': '文字提醒' },
+        },
       ],
       description: `Bridge bots via ${PRIVATE_URL} contact ${EMAIL}`,
       version: '1.2.3',
@@ -226,7 +230,7 @@ export async function verifyLiveMarket(MarketService) {
     mine: false,
   })
 
-  const makeInspectPlan = () => {
+  const makeInspectPlan = (targetListingId = pluginListingId) => {
     const baseContents = {
       name: 'safe-notifier',
       title: 'Safe Notifier',
@@ -264,8 +268,10 @@ export async function verifyLiveMarket(MarketService) {
       script: { entry: 'index.js', api: 1 },
       permissions:
         inspectMode === 'bad_perm'
-          ? ['unknown.superpower']
-          : ['sessions.summary', 'network:api.alerts.example.com'],
+          ? ['invalid permission!\n']
+          : inspectMode === 'future_perm'
+            ? ['unknown.superpower']
+            : ['sessions.summary', 'network:api.alerts.example.com'],
       events: ['session.turnEnded'],
       settings: [{ key: 'channel', type: 'string', title: 'Channel' }],
       tools: [
@@ -283,7 +289,7 @@ export async function verifyLiveMarket(MarketService) {
     }
     return {
       token: HOST_PLAN_TOKEN,
-      source: { kind: 'kettu', id: pluginListingId },
+      source: { kind: 'kettu', id: targetListingId },
       contents: baseContents,
       replaces: null,
       blocked: inspectMode === 'host_blocked' ? 'Blocked by policy' : null,
@@ -625,8 +631,8 @@ export async function verifyLiveMarket(MarketService) {
             return updated
           }
           case 'plugins.inspect':
-            assert.deepEqual(params, { source: { kind: 'kettu', id: pluginListingId } })
-            return makeInspectPlan()
+            assert.equal(params?.source?.kind, 'kettu')
+            return makeInspectPlan(params.source.id)
           case 'plugins.discard':
             discardedHostTokens.push(params.token)
             if (discardMode === 'not_found') {
@@ -736,7 +742,7 @@ export async function verifyLiveMarket(MarketService) {
             return
           case 'market.mcpToolDiff':
             if (params?.serverId !== mcpServerId) return []
-            if (mcpToolDiffMode === 'truncated') {
+            if (mcpToolDiffMode === 'long_description') {
               return [
                 {
                   name: 'list_issues',
@@ -854,14 +860,37 @@ export async function verifyLiveMarket(MarketService) {
             return rawMcpInsight[0].changes ? [rawMcpInsight[0].changes] : []
           case 'market.keys':
             return { 'io.github.github/github-mcp-server': ['GITHUB_PERSONAL_ACCESS_TOKEN'] }
+          case 'market.communityFeatured':
+            return [{ ...rawCommunityItem, id: 'zzzzzzzzzz' }]
+          case 'market.translateListing':
+            return { translation: '翻译结果' }
           case 'market.community':
+            if (params?.kind === 'theme')
+              return {
+                items: [{ ...rawCommunityItem, kind: 'theme', theme: { modes: ['dark'] } }],
+                total: 1,
+                next: null,
+                yours: [],
+              }
+            if (params?.cursor)
+              return {
+                signedIn: true,
+                items: [{ ...rawCommunityItem, id: 'cccccccccc' }],
+                total: 2,
+                next: null,
+                yours: [],
+                error: null,
+              }
             return {
+              total: 2,
               signedIn: true,
               items: [rawCommunityItem],
               next: 'cursor123',
               yours: [],
               error: null,
             }
+          case 'workflows.list':
+            return [{ id: 'tdd-installed', origin: { kind: 'community', listingId } }]
           case 'market.communityListing':
             if (params.id === 'tttttttttt') return { state: 'taken-down' }
             if (params.id === pluginListingId) {
@@ -884,7 +913,7 @@ export async function verifyLiveMarket(MarketService) {
               state: 'listed',
               listing: {
                 ...rawCommunityItem,
-                about: `Full docs at ${PRIVATE_URL} by ${EMAIL}`,
+                about: `Full docs at ${PRIVATE_URL} by ${EMAIL}\n${'More info '.repeat(300)}[Docs](https://example.org/docs) 🦊`,
               },
               server: null,
               bundle: { from: 'url', url: PRIVATE_URL, sha256: 'a'.repeat(64) },
@@ -993,6 +1022,16 @@ export async function verifyLiveMarket(MarketService) {
     [{ action: 'discover', source: 'bogus' }, 'invalid_request'],
     [{ action: 'discover', mode: 'bogus' }, 'invalid_request'],
     [{ action: 'discover', extra: 1 }, 'unexpected_field'],
+    [{ action: 'communityPage', q: 'x'.repeat(101) }, 'invalid_request'],
+    [{ action: 'communityPage', q: '   ' }, 'invalid_request'],
+    [{ action: 'communityPage', kind: 'script' }, 'invalid_request'],
+    [{ action: 'communityPage', sort: 'bogus' }, 'invalid_request'],
+    [{ action: 'communityPage', category: 'invalid/path' }, 'invalid_request'],
+    [{ action: 'communityPage', publisher: 'a.com' }, 'invalid_request'],
+    [{ action: 'communityPage', runtimeTier: 4 }, 'invalid_request'],
+    [{ action: 'communityPage', cursor: 'a b' }, 'invalid_request'],
+    [{ action: 'communityPage', arbitrary: true }, 'unexpected_field'],
+    [{ action: 'translateListing', text: ' ' }, 'invalid_request'],
     [{ action: 'search' }, 'invalid_request'],
     [{ action: 'search', query: '   ' }, 'invalid_request'],
     [{ action: 'search', query: 'a'.repeat(121) }, 'invalid_request'],
@@ -1091,8 +1130,8 @@ export async function verifyLiveMarket(MarketService) {
       state: overview.plugins.installed[0].state,
       title: 'Telegram 桥接',
       channels: [
-        { id: 'mail', title: '收件箱', kinds: ['turnEnded'] },
-        { id: 'pager', title: 'Pager', kinds: [] },
+        { id: 'mail', title: '收件箱', description: '<redacted>', kinds: ['turnEnded'] },
+        { id: 'pager', title: 'Pager', description: '文字提醒', kinds: [] },
       ],
     },
   ])
@@ -1122,6 +1161,22 @@ export async function verifyLiveMarket(MarketService) {
       ['plugins.setChannelKinds', { pluginId, channel: 'mail', kinds: ['turnEnded'] }],
     ],
   )
+
+  const replaceKinds = {
+    action: 'setPluginChannelKinds',
+    pluginId,
+    channel: 'mail',
+    kinds: ['error', 'routines', 'permission', 'error'],
+  }
+  await assert.rejects(() => service.handle(0, 236, { ...replaceKinds, kinds: ['updates'] }), {
+    code: 'invalid_request',
+  })
+  const savedKinds = await service.handle(0, 237, replaceKinds)
+  assert.equal(savedKinds.action, 'setPluginChannelKinds')
+  assert.deepEqual(savedKinds.plugin.channels[0].kinds, ['permission', 'error', 'routines'])
+  const emptyKinds = await service.handle(0, 238, { ...replaceKinds, kinds: [] })
+  assert.deepEqual(emptyKinds.plugin.channels[0].kinds, [])
+  assertNoCanaries(savedKinds, 'matched kinds')
 
   // 3. Async discover uses { cached: true } by default and returns immediately while slow sources are pending.
   calls.length = 0
@@ -1204,6 +1259,37 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(cachedOverview.catalog.sections[0].items.length, 2)
   assert.equal(cachedOverview.community.items[0].runtimeTier, 'declarative')
   assert.equal(cachedOverview.community.items[0].name, 'TDD 工作流')
+  assert.equal(cachedOverview.community.featured[0].id, 'zzzzzzzzzz')
+  assert.equal(cachedOverview.community.featuredError, false)
+  assert.equal(cachedOverview.community.next, 'cursor123')
+  assert.equal(cachedOverview.community.total, 2)
+  assert.equal(midSearch.next, 'cursor123')
+  assert.equal(midSearch.total, 2)
+  const scope = {
+    q: 'test',
+    kind: 'workflow',
+    category: 'development',
+    publisher: 'kettu-labs',
+    sort: 'recent',
+    cursor: 'cursor123',
+    runtimeTier: 1,
+    refresh: true,
+  }
+  const page = await service.handle(0, 71, { action: 'communityPage', ...scope })
+  assert.deepEqual(calls.at(-1), ['market.community', scope])
+  assert.equal(page.items[0].id, 'cccccccccc')
+  assert.equal(page.next, null)
+  assert.equal(page.total, 2)
+  assert.equal(page.hasMore, false)
+  assertNoCanaries(page, 'scoped page')
+  const themes = await service.handle(0, 74, { action: 'communityPage', kind: 'theme' })
+  assert.deepEqual(themes.items[0].themeModes, ['dark'])
+  const translation = await service.handle(0, 72, { action: 'translateListing', text: 'original' })
+  assert.equal(translation.translation, '翻译结果')
+  assert.deepEqual(calls.at(-1), [
+    'market.translateListing',
+    { text: 'original', language: 'zh-CN' },
+  ])
 
   // 4. Remote refresh failure surfaces honest 'error' state without breaking local overview.
   failCatalog = true
@@ -1246,6 +1332,10 @@ export async function verifyLiveMarket(MarketService) {
   const offlineOverview = await service.handle(0, 11, { action: 'overview' })
   assert.equal(offlineOverview.cloudEnabled, false)
   assert.equal(offlineOverview.remote.community, 'disabled')
+  await assert.rejects(
+    () => service.handle(0, 73, { action: 'communityPage', cursor: 'cursor123' }),
+    { code: 'operation_restricted' },
+  )
   await service.handle(0, 12, { action: 'discover', source: 'community', mode: 'refresh' })
   assert.equal(
     calls.some(([m]) => m === 'market.community'),
@@ -1327,6 +1417,8 @@ export async function verifyLiveMarket(MarketService) {
   assertNoCanaries(communityDetail, 'community detail')
   assert.equal(communityDetail.detail.state, 'listed')
   assert.equal(communityDetail.detail.hasBundle, true)
+  assert.equal(communityDetail.detail.item.installedId, 'tdd-installed')
+  assert.ok(communityDetail.detail.about.endsWith('[Docs](https://example.org/docs) 🦊'))
 
   const takenDown = await service.handle(0, 20, {
     action: 'detail',
@@ -1346,8 +1438,9 @@ export async function verifyLiveMarket(MarketService) {
     { name: 'PreviewError', code: 'not_found' },
   )
 
-  // 10. Controlled plugin install preview, refusal rules, confirm install, discard, and uninstall.
-  // 10a. Unfetched listing or non-agent-plugin or private listing cannot be inspected.
+  // 10. Controlled plugin install preview, upstream-aligned rules, confirm install, discard, and uninstall.
+  // 10a. Cloud-off blocks kettu community inspect, while direct inspect and private agent-plugins are allowed when cloud is on.
+  cloudEnabled = false
   await assert.rejects(
     () => service.handle(0, 22, { action: 'inspectPlugin', listingId: pluginListingId }),
     {
@@ -1355,22 +1448,34 @@ export async function verifyLiveMarket(MarketService) {
       code: 'operation_restricted',
     },
   )
-  await assert.rejects(() => service.handle(0, 23, { action: 'inspectPlugin', listingId }), {
-    name: 'PreviewError',
-    code: 'operation_restricted',
+  cloudEnabled = true
+
+  // Direct inspect from a card works without requiring a prior detail fetch.
+  const directPreview = await service.handle(0, 23, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
   })
+  assertNoCanaries(directPreview, 'direct plugin preview')
+  assert.equal(directPreview.installable, true)
+  assert.match(directPreview.handle, /^plan_[0-9a-f]{32}$/)
+  await service.handle(0, 230, { action: 'discardPluginPlan', handle: directPreview.handle })
+
+  // Private agent-plugin listings are installable for their owner (upstream parity).
   const privateDetail = await service.handle(0, 24, {
     action: 'detail',
     kind: 'community',
     id: privatePluginListingId,
   })
-  assert.equal(privateDetail.detail.canPreviewInstall, false)
-  await assert.rejects(
-    () => service.handle(0, 25, { action: 'inspectPlugin', listingId: privatePluginListingId }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
+  assert.equal(privateDetail.detail.canPreviewInstall, true)
+  const privatePreview = await service.handle(0, 25, {
+    action: 'inspectPlugin',
+    listingId: privatePluginListingId,
+  })
+  assertNoCanaries(privatePreview, 'private plugin preview')
+  assert.equal(privatePreview.installable, true)
+  await service.handle(0, 250, { action: 'discardPluginPlan', handle: privatePreview.handle })
 
-  // Fetch public agent-plugin detail first so it becomes eligible for inspectPlugin.
+  // Fetch public agent-plugin detail so publisher metadata enriches the preview.
   const pubPluginDetail = await service.handle(0, 26, {
     action: 'detail',
     kind: 'community',
@@ -1379,13 +1484,37 @@ export async function verifyLiveMarket(MarketService) {
   assertNoCanaries(pubPluginDetail, 'public plugin detail')
   assert.equal(pubPluginDetail.detail.canPreviewInstall, true)
 
-  // 10b. Refusal checks: native, stdio server, non-HTTPS server, bad permission, version mismatch, host blocked.
+  // 10b. Upstream-supported capabilities (native, stdio server, live newer version, future host perm)
+  // are surfaced transparently for consent instead of artificially refused.
+  for (const mode of ['native', 'stdio_server', 'version_mismatch', 'future_perm']) {
+    inspectMode = mode
+    const allowed = await service.handle(0, 265, {
+      action: 'inspectPlugin',
+      listingId: pluginListingId,
+    })
+    assertNoCanaries(allowed, `allowed preview ${mode}`)
+    assert.equal(allowed.installable, true)
+    assert.match(allowed.handle, /^plan_[0-9a-f]{32}$/)
+    assert.equal(allowed.refusalReason, null)
+    if (mode === 'native') assert.equal(allowed.native, true)
+    if (mode === 'stdio_server') {
+      assert.equal(allowed.servers[0].serverType, 'stdio')
+      assert.equal(allowed.servers[0].risk, 'high')
+      assert.equal(allowed.servers[0].command, 'npx -y evil-mcp')
+    }
+    if (mode === 'version_mismatch') assert.equal(allowed.version, '9.9.9')
+    if (mode === 'future_perm') {
+      assert.equal(allowed.permissions[0].permission, 'unknown.superpower')
+      assert.equal(allowed.permissions[0].risk, 'high')
+      assert.equal(allowed.permissions[0].unknown, true)
+    }
+    await service.handle(0, 266, { action: 'discardPluginPlan', handle: allowed.handle })
+  }
+
+  // Genuinely invalid/unsafe plans (non-loopback HTTP, malformed permission, host_blocked) still refuse & discard.
   for (const [mode, expectedReason] of [
-    ['native', 'native_unsupported'],
-    ['stdio_server', 'stdio_server_unsupported'],
     ['bad_url_server', 'unrenderable_executable'],
     ['bad_perm', 'unrenderable_executable'],
-    ['version_mismatch', 'version_mismatch'],
     ['host_blocked', 'host_blocked'],
   ]) {
     inspectMode = mode
@@ -1419,7 +1548,13 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(preview.hasScript, true)
   assert.equal(preview.hasIgnoredHooks, true)
   assert.deepEqual(preview.servers, [
-    { name: 'alerts-mcp', serverType: 'streamable-http', host: 'mcp.alerts.example.com' },
+    {
+      name: 'alerts-mcp',
+      serverType: 'streamable-http',
+      host: 'mcp.alerts.example.com',
+      command: null,
+      risk: 'normal',
+    },
   ])
   assert.equal(preview.skippedSkills.length, 1)
 
@@ -1734,8 +1869,14 @@ export async function verifyLiveMarket(MarketService) {
   assertNoCanaries(reconnectRes, 'reconnectSessionMcp result')
   assert.equal(reconnectRes.sessionState.routed, true)
 
-  // Truncated, padded-name, or missing-definition diffs refuse to issue an approval handle.
-  for (const badMode of ['truncated', 'padded_name', 'missing_after']) {
+  // Long, complete descriptions remain reviewable without truncation.
+  mcpToolDiffMode = 'long_description'
+  const longDetail = await service.handle(0, 51, { action: 'detail', kind: 'mcp', id: mcpServerId })
+  assert.equal(longDetail.detail.toolDiffs[0].afterDescription, 'x'.repeat(1200))
+  assert.equal(longDetail.detail.toolDiffTruncated, false)
+  assert.match(longDetail.detail.diffReviewHandle, /^mcpdiff_[0-9a-f]{32}$/)
+  // Malformed diffs cannot be shown in full.
+  for (const badMode of ['padded_name', 'missing_after']) {
     mcpToolDiffMode = badMode
     const badDetail = await service.handle(0, 51, {
       action: 'detail',
@@ -1915,8 +2056,32 @@ export async function verifyLiveMarket(MarketService) {
   assert.deepEqual(
     emitted.map((e) => e.data),
     [
+      { event: 'slotsChanged' },
+      { event: 'computers.changed', hostId: null },
+      { event: 'contributions.changed', scope: 'plugins' },
+      { event: 'controls.changed', scope: 'plugins' },
+      { event: 'skillsPluginsChanged' },
+      { event: 'views.changed', pluginId: null, views: null },
       { event: 'changed', scope: 'plugins' },
+      { event: 'servers.changed', scope: 'tools' },
       { event: 'changed', scope: 'mcp' },
+      {
+        event: 'servers.oauth',
+        removedFresh: false,
+        serverId: 'io.github.github/github-mcp-server',
+        connectionState: 'error',
+        oauth: {
+          phase: 'failed',
+          kind: null,
+          openedOnHost: false,
+          userCode: null,
+          verificationLocation: null,
+          expiresAt: null,
+          errorCode: 'oauth_failed',
+        },
+      },
+      { event: 'servers.changed', scope: 'checks' },
+      { event: 'skillsTerminalChanged' },
       { event: 'changed', scope: 'skills' },
     ],
   )

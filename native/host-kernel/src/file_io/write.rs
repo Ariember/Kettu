@@ -19,8 +19,8 @@ use super::read::{
 };
 use super::{
     FileIoError, FileIoResult, NativeWriteTextResult, PlatformKind, canonicalize_strip,
-    editable_relative, folder_of, lock_key, make_folders, name_of, real_folder, resolve_confined,
-    within_paths,
+    editable_relative, folder_of, lock_key, make_folders_with_tracking, name_of, real_folder,
+    remove_empty_folders, resolve_confined, within_paths,
 };
 use crate::host_paths::join_path;
 
@@ -337,13 +337,10 @@ pub(crate) fn write_in_place(
 
 fn create_sibling_temp_replace(real: &str, open_mode: u32) -> io::Result<(PathBuf, File)> {
     let path = Path::new(real);
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     for _ in 0..8 {
-        let name = format!(".{base}.{}.kettu-tmp", unique_hex_token(4));
-        let candidate = path.with_file_name(name);
+        let name = format!(".kettu-{}.kettu-tmp", unique_hex_token(8));
+        let candidate = parent.join(name);
         match open_exclusive_file(&candidate, open_mode) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if is_taken_io(&err) => continue,
@@ -520,15 +517,19 @@ pub(super) fn create_entry_sync(
     platform: PlatformKind,
 ) -> FileIoResult<()> {
     let relative = editable_relative(relative_path, platform)?;
-    let parent = make_folders(root, folder_of(&relative), platform)?;
+    let (parent, created) = make_folders_with_tracking(root, folder_of(&relative), platform)?;
     let target = join_path(&parent, name_of(&relative), platform.is_windows());
     let target_path = Path::new(&target);
     let res = match kind {
         "folder" => fs::create_dir(target_path),
         "file" => open_exclusive_file(target_path, 0o666).map(|_| ()),
-        _ => return Err(FileIoError::internal("invalid create kind")),
+        _ => {
+            remove_empty_folders(&created);
+            return Err(FileIoError::internal("invalid create kind"));
+        }
     };
     res.map_err(|err| {
+        remove_empty_folders(&created);
         if is_taken_io(&err) {
             FileIoError::domain("already_exists", &relative)
         } else {
@@ -561,7 +562,7 @@ fn copy_new_file(from: &Path, at: &Path) -> io::Result<()> {
 fn unique_put_temp_path(parent: &str, is_windows: bool) -> String {
     join_path(
         parent,
-        &format!(".kettu-{}.tmp", unique_hex_token(6)),
+        &format!(".kettu-{}.kettu-tmp", unique_hex_token(8)),
         is_windows,
     )
 }
@@ -663,9 +664,9 @@ pub(super) fn save_bytes_sync(
     expected_stamp: Option<(f64, f64)>,
 ) -> FileIoResult<()> {
     let relative = editable_relative(relative_path, platform)?;
-    let parent = make_folders(root, folder_of(&relative), platform)?;
+    let (parent, created) = make_folders_with_tracking(root, folder_of(&relative), platform)?;
     let expected = expected_stamp.map(|(mtime, size)| (root, mtime, size));
-    put_file_with(
+    let res = put_file_with(
         &parent,
         name_of(&relative),
         &relative,
@@ -673,7 +674,11 @@ pub(super) fn save_bytes_sync(
         platform,
         |at| write_new_bytes(at, bytes),
         expected,
-    )
+    );
+    if res.is_err() {
+        remove_empty_folders(&created);
+    }
+    res
 }
 
 pub(super) fn upload_bytes_sync(

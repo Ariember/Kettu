@@ -12,7 +12,15 @@ import {
 } from './native-process'
 import { readTtyModes } from './password'
 import { detectUnixBusyTerminals, formatUnixBusyTerminals } from './unix-busy'
-import { findBusyWindowsShells } from './windows-busy'
+import {
+  commandProcesses,
+  findBusyWindowsShells,
+  hasRunningChildProcess,
+  isConsoleHelper,
+  isRemoteClient,
+  listWindowsProcesses,
+  type WindowsProcess,
+} from './windows-busy'
 import { killWindowsProcessTree } from './windows-kill'
 
 function stubKernel(
@@ -41,6 +49,7 @@ function stubKernel(
     findCommandRoots: vi.fn(() => []),
     findUniqueDirectChild: vi.fn(() => null),
     findBusyWindowsShells: vi.fn(async () => []),
+    listWindowsProcesses: vi.fn(async () => []),
     collectUnixBusyTerminals: vi.fn(async () => []),
     listProcessTreeRows: vi.fn(async () => []),
     killWindowsProcessTree: vi.fn(async () => ({
@@ -82,6 +91,54 @@ describe('terminal-host native process kernel bridges', () => {
     await expect(findBusyWindowsShells([100], 500, brokenKernel)).rejects.toThrow(
       'ToolHelp snapshot failed',
     )
+  })
+
+  it('lists Windows processes via the native kernel, classifies helpers/remote clients, and filters background PIDs', async () => {
+    const sample: WindowsProcess[] = [
+      { pid: 1000, parentPid: 500, name: 'pwsh.exe' },
+      { pid: 1001, parentPid: 1000, name: 'C:\\Windows\\System32\\conhost.exe' },
+      { pid: 1002, parentPid: 1001, name: 'conpty_console_list_agent.exe' },
+      { pid: 1003, parentPid: 1001, name: 'server.exe' },
+      { pid: 1004, parentPid: 1003, name: 'worker.exe' },
+      { pid: 1005, parentPid: 1000, name: 'ssh.exe' },
+      // Cycle among helpers must terminate safely.
+      { pid: 1006, parentPid: 1007, name: 'OpenConsole.EXE' },
+      { pid: 1007, parentPid: 1006, name: 'winpty-agent.exe' },
+    ]
+    const okKernel = stubKernel({ listWindowsProcesses: vi.fn(async () => sample) })
+    expect(await listWindowsProcesses(500, okKernel)).toEqual(sample)
+
+    const emptyKernel = stubKernel({ listWindowsProcesses: vi.fn(async () => []) })
+    expect(await listWindowsProcesses(500, emptyKernel)).toBeNull()
+
+    const slowKernel = stubKernel({
+      listWindowsProcesses: vi.fn(() => new Promise<WindowsProcess[]>(() => undefined)),
+    })
+    expect(await listWindowsProcesses(20, slowKernel)).toBeNull()
+
+    const brokenKernel = stubKernel({
+      listWindowsProcesses: vi.fn(async () => {
+        throw new Error('ToolHelp snapshot failed')
+      }),
+    })
+    await expect(listWindowsProcesses(500, brokenKernel)).rejects.toThrow(
+      'ToolHelp snapshot failed',
+    )
+
+    expect(isConsoleHelper('conpty_console_list_agent.exe')).toBe(true)
+    expect(isConsoleHelper('C:\\Tools\\OpenConsole.EXE')).toBe(true)
+    expect(isConsoleHelper('node.exe')).toBe(false)
+
+    expect(isRemoteClient('C:\\Windows\\System32\\OpenSSH\\ssh.exe')).toBe(true)
+    expect(isRemoteClient('wsl.exe')).toBe(true)
+    expect(isRemoteClient('kubectl.exe')).toBe(true)
+    expect(isRemoteClient('node.exe')).toBe(false)
+
+    // Excludes console helpers, traverses through them and through background processes.
+    expect(commandProcesses(1000, sample).map((p) => p.pid)).toEqual([1005, 1003, 1004])
+    expect(commandProcesses(1000, sample, new Set([1003, 1005])).map((p) => p.pid)).toEqual([1004])
+    expect(hasRunningChildProcess(1000, sample, new Set([1003, 1004, 1005]))).toBe(false)
+    expect(hasRunningChildProcess(1000, sample, new Set([1003, 1005]))).toBe(true)
   })
 
   it('evaluates Unix busy terminals via the native kernel, formats titles in JS, guards PID overflow, and handles timeout/fallback', async () => {

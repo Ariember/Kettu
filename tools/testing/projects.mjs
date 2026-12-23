@@ -7,6 +7,21 @@
  * fast unit tests never pay cold fork startup or duplicate Vite transform overhead.
  */
 export const INTEGRATION_TESTS = [
+  'src/agent-host/bots/current-branch.test.ts',
+  'src/agent-host/bots/resumed-work.test.ts',
+  'src/agent-host/project-repositories.test.ts',
+  'src/agent-host/workflow/engine.test.ts',
+  'src/agent-host/worktrees/turns.test.ts',
+  'src/agent-host/plugin-runtime/computer-calls.test.ts',
+  'src/agent-host/plugin-runtime/domains/files.test.ts',
+  'src/agent-host/plugin-runtime/domains/git.test.ts',
+  'src/agent-host/plugin-runtime/domains/process.test.ts',
+  'src/agent-host/plugin-runtime/listener.test.ts',
+  'src/agent-host/plugin-runtime/native-programs.test.ts',
+  'src/agent-host/plugin-runtime/network-any.test.ts',
+  'src/agent-host/plugin-runtime/outbound-files.test.ts',
+  'src/agent-host/ssh/draft-probe.test.ts',
+  'src/agent-host/ssh/sign-in.test.ts',
   'src/agent-host/integration/**/*.test.ts',
   'src/agent-host/sessions.test.ts',
   'src/agent-host/git/nested-repo-rebind.test.ts',
@@ -49,6 +64,8 @@ export const INTEGRATION_TESTS = [
  * (`isolate: false`) without cross-file state leaks.
  */
 export const ISOLATED_UNIT_TESTS = [
+  'src/agent-host/migration/migration.test.ts',
+  'src/agent-host/sqlite.test.ts',
   'src/agent-host/bots/bot-chats.test.ts',
   'src/agent-host/bots/bots.test.ts',
   'src/agent-host/bots/webhooks.test.ts',
@@ -67,6 +84,8 @@ export const ISOLATED_UNIT_TESTS = [
   'src/host-services/account/refresh.test.ts',
   'src/host-services/browser/extension-updates.test.ts',
   'src/host-services/host-bridge.test.ts',
+  'src/host-services/island-host-protocol.test.ts',
+  'src/host-services/native-plugins/host.test.ts',
   'src/host-services/system-model.test.ts',
   'src/remote-host/client-relay-preference.test.ts',
   'src/remote-host/relay-regions-rules.test.ts',

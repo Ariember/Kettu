@@ -219,7 +219,14 @@ pub(crate) enum ReplyBlockUiState {
     },
     Ran {
         terminal: String,
+        terminal_name: String,
+        command: String,
         tab_exists: bool,
+        busy: bool,
+        waiting_password: bool,
+        exit_code: Option<i32>,
+        started_at: u64,
+        tail: Option<String>,
         notified: bool,
         requested_notify: bool,
         focused_flash: bool,
@@ -238,6 +245,7 @@ pub(crate) struct ReplyCommandContext {
     pub agent_label: SharedString,
     pub narrow: bool,
     pub any_pending: bool,
+    pub open_menu: Option<(usize, String)>,
     pub blocks: HashMap<usize, ReplyBlockUiState>,
 }
 
@@ -259,7 +267,28 @@ impl ReplyCommandContext {
     }
 }
 
-/// Render the Run action button in a runnable shell code block header.
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn format_reply_elapsed(started_at: u64) -> Option<String> {
+    let now = now_unix_ms();
+    if started_at == 0 || now < started_at {
+        return None;
+    }
+    let secs = (now - started_at) / 1000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        Some(format!("{mins}:{rem:02}"))
+    }
+}
+
+/// Render the upstream split Run button (`[▶ Run] [▾]`) in a runnable shell code block header.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_run_button(
     session_ix: usize,
@@ -297,19 +326,16 @@ pub(crate) fn render_run_button(
     } else {
         t.c("bg-surface")
     };
+    let uid = ((session_ix as u64) << 32) | ((msg_ix as u64) << 16) | (code_ix as u64);
+    let run_cmd = command.clone();
+    let menu_cmd = command;
 
     row()
-        .id((
-            "code-reply-run",
-            ((session_ix as u64) << 32) | ((msg_ix as u64) << 16) | (code_ix as u64),
-        ))
-        .role(Role::Button)
-        .aria_label(label)
+        .id(("code-reply-run-group", uid))
         .flex_none()
-        .gap(px(4.0))
         .h(px(24.0))
-        .px(px(8.0))
         .rounded(px(5.0))
+        .overflow_hidden()
         .bg(bg)
         .border_1()
         .border_color(if is_confirming {
@@ -317,32 +343,72 @@ pub(crate) fn render_run_button(
         } else {
             t.c("border-default")
         })
-        .text_size(px(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
         .when(disabled, |d| d.opacity(0.5))
-        .when(!disabled, |d| {
-            d.cursor_pointer().hover(|s| {
-                s.bg(if is_confirming {
-                    t.c("primary-hover-from")
-                } else {
-                    t.c("bg-hover")
+        .child(
+            row()
+                .id(("code-reply-run", uid))
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_none()
+                .gap(px(4.0))
+                .h_full()
+                .px(px(7.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .when(!disabled, |d| {
+                    d.cursor_pointer().hover(|s| {
+                        s.bg(if is_confirming {
+                            t.c("primary-hover-from")
+                        } else {
+                            t.c("bg-hover")
+                        })
+                    })
                 })
-            })
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            if disabled {
-                return;
-            }
-            this.open_reply_command_confirm(session_ix, msg_ix, code_ix, command.clone(), cx);
-        }))
-        .child(icon(icon_name, 12.5, fg))
-        .child(label)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if disabled {
+                        return;
+                    }
+                    this.run_reply_command(session_ix, msg_ix, code_ix, run_cmd.clone(), true, cx);
+                }))
+                .child(icon(icon_name, 12.0, fg))
+                .child(label),
+        )
+        .child(div().w(px(1.0)).h_full().bg(t.c("border-subtle")))
+        .child(
+            row()
+                .id(("code-reply-run-more", uid))
+                .role(Role::Button)
+                .aria_label(t.tr("More run options", "更多运行选项"))
+                .flex_none()
+                .w(px(20.0))
+                .h_full()
+                .justify_center()
+                .when(!disabled, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(t.c("bg-hover")))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if disabled {
+                        return;
+                    }
+                    this.toggle_reply_command_menu(
+                        session_ix,
+                        msg_ix,
+                        code_ix,
+                        menu_cmd.clone(),
+                        cx,
+                    );
+                }))
+                .child(icon("ArrowDown01Icon", 11.0, t.c("text-tertiary"))),
+        )
 }
 
-/// Render the confirmation drawer, pending banner, short focus feedback, or error strip
+/// Render the split-menu options (`Run` / `Run only` / `Put in terminal`), pending banner,
+/// upstream `RunArea` (live status, Stop, Open/Go type, Run again, tail preview), or error strip
 /// underneath a runnable reply shell block.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_reply_footer(
@@ -356,10 +422,186 @@ pub(crate) fn render_reply_footer(
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
     let key = rctx_cmd.block_key(code_ix);
+    let session_ix = rctx_cmd.row;
     let agent = rctx_cmd.agent_label.as_ref();
     let uid = ((rctx_cmd.row as u64) << 32) | ((msg_ix as u64) << 16) | (code_ix as u64);
 
-    match state {
+    let split_menu = rctx_cmd
+        .open_menu
+        .as_ref()
+        .filter(|(ix, _)| *ix == code_ix)
+        .map(|(_, menu_cmd)| {
+            let run_notify_cmd = menu_cmd.clone();
+            let run_only_cmd = menu_cmd.clone();
+            let put_cmd = menu_cmd.clone();
+            let run_note = if t.zh {
+                format!("在新终端运行，并通知 {agent} 跟踪输出")
+            } else {
+                format!("Run in a new terminal and notify {agent}")
+            };
+            let run_only_note = if t.zh {
+                format!("仅在新终端运行，不通知 {agent}")
+            } else {
+                format!("Run in a new terminal without telling {agent}")
+            };
+            let put_note = t.tr(
+                "Type into a new terminal without pressing Enter",
+                "填入新终端但不按回车执行",
+            );
+            col()
+                .w_full()
+                .min_w_0()
+                .gap(px(3.0))
+                .p(px(6.0))
+                .bg(t.c("bg-surface"))
+                .border_t_1()
+                .border_color(t.c("border-default"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    row()
+                        .id(("reply-menu-run", uid))
+                        .role(Role::Button)
+                        .w_full()
+                        .items_start()
+                        .gap(px(7.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.run_reply_command(
+                                session_ix,
+                                msg_ix,
+                                code_ix,
+                                run_notify_cmd.clone(),
+                                true,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .child(icon("PlayIcon", 12.5, t.c("success"))),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .child(t.tr("Run", "运行")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(run_note),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .id(("reply-menu-run-only", uid))
+                        .role(Role::Button)
+                        .w_full()
+                        .items_start()
+                        .gap(px(7.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.run_reply_command(
+                                session_ix,
+                                msg_ix,
+                                code_ix,
+                                run_only_cmd.clone(),
+                                false,
+                                cx,
+                            );
+                        }))
+                        .child(div().pt(px(2.0)).child(icon(
+                            "ComputerTerminal01Icon",
+                            12.5,
+                            t.c("text-secondary"),
+                        )))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .child(t.tr("Run only", "仅运行")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(run_only_note),
+                                ),
+                        ),
+                )
+                .child(div().w_full().h(px(1.0)).bg(t.c("border-subtle")))
+                .child(
+                    row()
+                        .id(("reply-menu-put", uid))
+                        .role(Role::Button)
+                        .w_full()
+                        .items_start()
+                        .gap(px(7.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.put_reply_command_in_terminal(
+                                session_ix,
+                                msg_ix,
+                                code_ix,
+                                put_cmd.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(div().pt(px(2.0)).child(icon(
+                            "KeyboardIcon",
+                            12.5,
+                            t.c("text-secondary"),
+                        )))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .child(t.tr("Put in terminal", "填入终端")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(put_note),
+                                ),
+                        ),
+                )
+        });
+
+    let body = match state {
         ReplyBlockUiState::Idle => None,
         ReplyBlockUiState::Confirming { command, notify } => {
             let line_count = command.lines().count().max(1);
@@ -612,20 +854,82 @@ pub(crate) fn render_reply_footer(
         }
         ReplyBlockUiState::Ran {
             terminal,
+            terminal_name,
+            command,
             tab_exists,
+            busy,
+            waiting_password,
+            exit_code,
+            started_at,
+            tail,
             notified,
             requested_notify,
             focused_flash,
         } => {
             let terminal_id = terminal.clone();
+            let stop_terminal_id = terminal.clone();
+            let again_cmd = command.clone();
+            let again_notify = *requested_notify;
+            let can_again = !rctx_cmd.any_pending && !command.is_empty();
             let dismiss_key = key;
-            let status_text = if *focused_flash {
-                t.tr("Running · Focused terminal", "已启动 · 已聚焦终端")
-            } else if *tab_exists {
-                t.tr("Started in local terminal", "已在本机终端启动")
+
+            let is_password = *tab_exists && *waiting_password && exit_code.is_none();
+            let is_running = *tab_exists && !is_password && *busy && exit_code.is_none();
+            let is_ended = *tab_exists && !is_password && !is_running;
+            let is_failed_exit = is_ended && exit_code.is_some_and(|c| c != 0);
+            let elapsed = is_running
+                .then(|| format_reply_elapsed(*started_at))
+                .flatten();
+
+            let (status_glyph, status_color, status_text) = if !*tab_exists {
+                (
+                    "ComputerTerminal01Icon",
+                    t.c("text-tertiary"),
+                    t.tr("Terminal closed", "对应终端已关闭").to_owned(),
+                )
+            } else if is_password {
+                (
+                    "LockPasswordIcon",
+                    t.c("warning"),
+                    t.tr("Waiting for password", "等待输入密码").to_owned(),
+                )
+            } else if is_running {
+                (
+                    if *focused_flash {
+                        "CheckmarkCircle02Icon"
+                    } else {
+                        "ComputerTerminal01Icon"
+                    },
+                    t.c("success"),
+                    if *focused_flash {
+                        t.tr("Running · Focused terminal", "运行中 · 已聚焦终端")
+                            .to_owned()
+                    } else {
+                        t.tr("Running", "运行中").to_owned()
+                    },
+                )
+            } else if let Some(code) = exit_code {
+                (
+                    "ComputerTerminal01Icon",
+                    if *code == 0 {
+                        t.c("text-secondary")
+                    } else {
+                        t.c("danger")
+                    },
+                    if t.zh {
+                        format!("终端已退出 ({code})")
+                    } else {
+                        format!("Shell exited ({code})")
+                    },
+                )
             } else {
-                t.tr("Terminal closed", "对应终端已关闭")
+                (
+                    "CheckmarkCircle02Icon",
+                    t.c("text-secondary"),
+                    t.tr("Ended", "已结束").to_owned(),
+                )
             };
+
             let warn_not_notified = (*requested_notify && !*notified).then(|| {
                 if t.zh {
                     format!("命令已在终端启动，但未能通知 {agent}。")
@@ -634,12 +938,20 @@ pub(crate) fn render_reply_footer(
                 }
             });
 
+            let show_tail = (is_running || is_password)
+                .then(|| tail.as_deref().filter(|s| !s.is_empty()))
+                .flatten();
+
             Some(
                 col()
                     .w_full()
                     .min_w_0()
                     .bg(if *focused_flash {
                         t.c("success-tint")
+                    } else if is_password {
+                        t.c("warning-tint")
+                    } else if is_failed_exit {
+                        t.c("danger-tint")
                     } else {
                         t.c("bg-surface")
                     })
@@ -656,42 +968,164 @@ pub(crate) fn render_reply_footer(
                             .gap(px(6.0))
                             .px(px(12.0))
                             .py(px(7.0))
-                            .child(icon(
-                                if *focused_flash {
-                                    "CheckmarkCircle02Icon"
-                                } else {
-                                    "ComputerTerminal01Icon"
-                                },
-                                13.0,
-                                if *focused_flash {
-                                    t.c("success")
-                                } else {
-                                    t.c("text-secondary")
-                                },
-                            ))
-                            .child(
+                            .child(if is_running && !*focused_flash {
                                 div()
+                                    .flex_none()
+                                    .size(px(7.0))
+                                    .rounded_full()
+                                    .bg(t.c("success"))
+                                    .into_any_element()
+                            } else {
+                                icon(status_glyph, 13.0, status_color).into_any_element()
+                            })
+                            .child(
+                                row()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.0))
-                                    .font_weight(if *focused_flash {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(status_color)
+                                            .child(status_text),
+                                    )
+                                    .when_some(elapsed, |r, dur| {
+                                        r.child(
+                                            div()
+                                                .flex_none()
+                                                .font_family(code_family.to_owned())
+                                                .text_size(px(11.0))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(dur),
+                                        )
                                     })
-                                    .text_color(if *focused_flash {
-                                        t.c("success")
-                                    } else {
-                                        t.c("text-secondary")
-                                    })
-                                    .child(status_text),
+                                    .when(*tab_exists && !terminal_name.is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(format!("· {terminal_name}")),
+                                        )
+                                    }),
                             )
                             .when(*tab_exists, |d| {
+                                let open_label = if is_password {
+                                    t.tr("Go type", "去输入")
+                                } else {
+                                    t.tr("Open terminal", "打开终端")
+                                };
+                                let open_icon = if is_password {
+                                    "KeyboardIcon"
+                                } else {
+                                    "LinkSquare02Icon"
+                                };
                                 d.child(
                                     row()
                                         .id(("reply-cmd-open-term", uid))
                                         .role(Role::Button)
-                                        .aria_label(t.tr("Open terminal", "打开终端"))
+                                        .aria_label(open_label)
+                                        .flex_none()
+                                        .gap(px(4.0))
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_password {
+                                            t.c("control-on")
+                                        } else {
+                                            t.c("bg-surface")
+                                        })
+                                        .border_1()
+                                        .border_color(if is_password {
+                                            t.c("control-on")
+                                        } else {
+                                            t.c("border-default")
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if is_password {
+                                                s.opacity(0.9)
+                                            } else {
+                                                s.bg(t.c("bg-hover"))
+                                            }
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_password {
+                                            t.c("on-fill")
+                                        } else {
+                                            t.c("text-primary")
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.focus_reply_command_terminal(
+                                                terminal_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon(
+                                            open_icon,
+                                            11.5,
+                                            if is_password {
+                                                t.c("on-fill")
+                                            } else {
+                                                t.c("text-secondary")
+                                            },
+                                        ))
+                                        .when(!rctx_cmd.narrow || is_password, |r| {
+                                            r.child(open_label)
+                                        }),
+                                )
+                            })
+                            .when(is_running || is_password, |d| {
+                                let stop_label = t.tr("Stop", "停止");
+                                d.child(
+                                    row()
+                                        .id(("reply-cmd-stop-term", uid))
+                                        .role(Role::Button)
+                                        .aria_label(stop_label)
+                                        .flex_none()
+                                        .gap(px(4.0))
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.c("danger-tint"))
+                                        .border_1()
+                                        .border_color(t.c("danger-border"))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("danger"))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.stop_reply_command_terminal(
+                                                stop_terminal_id.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon("StopCircleIcon", 11.5, t.c("danger")))
+                                        .child(stop_label),
+                                )
+                            })
+                            .when((is_ended || !*tab_exists) && can_again, |d| {
+                                let again_label = t.tr("Run again", "再次运行");
+                                d.child(
+                                    row()
+                                        .id(("reply-cmd-run-again", uid))
+                                        .role(Role::Button)
+                                        .aria_label(again_label)
                                         .flex_none()
                                         .gap(px(4.0))
                                         .h(px(22.0))
@@ -708,22 +1142,19 @@ pub(crate) fn render_reply_footer(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.focus_reply_command_terminal(
-                                                terminal_id.clone(),
-                                                window,
+                                            this.run_reply_command(
+                                                session_ix,
+                                                msg_ix,
+                                                code_ix,
+                                                again_cmd.clone(),
+                                                again_notify,
                                                 cx,
                                             );
                                         }))
-                                        .child(icon(
-                                            "LinkSquare02Icon",
-                                            11.5,
-                                            t.c("text-secondary"),
-                                        ))
-                                        .when(!rctx_cmd.narrow, |r| {
-                                            r.child(t.tr("Open terminal", "打开终端"))
-                                        }),
+                                        .child(icon("RepeatIcon", 11.5, t.c("text-secondary")))
+                                        .when(!rctx_cmd.narrow, |r| r.child(again_label)),
                                 )
                             })
                             .child(
@@ -747,6 +1178,24 @@ pub(crate) fn render_reply_footer(
                                     .child(icon("Cancel01Icon", 11.0, t.c("text-tertiary"))),
                             ),
                     )
+                    .when_some(show_tail, |d, tail_text| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .bg(t.c("bg-code-block"))
+                                .border_t_1()
+                                .border_color(t.c("border-subtle"))
+                                .font_family(code_family.to_owned())
+                                .text_size(px((code_px - 1.0).max(10.5)))
+                                .line_height(px(((code_px - 1.0).max(10.5) * 1.45).round()))
+                                .text_color(t.c("text-secondary"))
+                                .overflow_hidden()
+                                .child(tail_text.to_owned()),
+                        )
+                    })
                     .when_some(warn_not_notified, |d, note| {
                         d.child(
                             row()
@@ -814,5 +1263,11 @@ pub(crate) fn render_reply_footer(
                     ),
             )
         }
+    };
+    match (split_menu, body) {
+        (None, None) => None,
+        (Some(menu), None) => Some(menu),
+        (None, Some(area)) => Some(area),
+        (Some(menu), Some(area)) => Some(col().w_full().min_w_0().child(menu).child(area)),
     }
 }

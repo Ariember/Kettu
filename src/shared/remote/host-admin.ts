@@ -2,6 +2,7 @@
 // host-level actions of the Settings page. The remote host hands each call to its parent,
 // which runs it with the checks of the local page.
 
+import type { ThemeComponentSource } from '../theme-components/files'
 import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { DEFAULT_CLI_SETTINGS, resolveCliSettings, type CliSettings } from '../cli-agents'
 import { isComputerApp, isStopShortcut, type ComputerUseStatus } from '../computer-use'
@@ -83,13 +84,12 @@ import type {
   ConfigSyncTakeoverBotResult,
 } from '../config-sync'
 import type {
-  ArchivedBotWorkPruneOptions,
-  ArchivedBotWorkPruneResult,
   CleanableStorageCategoryId,
   StorageCleanResult,
   StorageScanResult,
 } from '../storage-cleanup'
 import type { HostInboxStatus } from './inbox'
+import { readListen } from './listen'
 import type {
   AddOwnRelayInput,
   OwnRelayCheck,
@@ -108,6 +108,8 @@ import type { DiscoveredLoopbackPort, UserForwardsStatus } from './user-forwards
 export const HOST_SETTING_KEYS = {
   general: [
     'defaultAgent',
+    'defaultAgentUnset',
+    'lastUsedAgent',
     'sessionTitles',
     'promptSuggestions',
     'continueAfterLimit',
@@ -115,6 +117,8 @@ export const HOST_SETTING_KEYS = {
     'autoSwitchAccountOnLimit',
     'autoArchiveFinishedSessions',
     'autoArchiveFinishedBotWork',
+    'archiveInactiveDays',
+    'archiveInactiveConfirmedDays',
     'agentPasswords',
     'strictPermissions',
     'documentProjectFiles',
@@ -123,10 +127,12 @@ export const HOST_SETTING_KEYS = {
     'sessionTitleConstraints',
     'thinkingTranslationModel',
     'scratchRoot',
+    'scratchSessionSubdirs',
   ],
   agents: 'all',
   addedAgents: 'all',
   disabledAgents: 'all',
+  agentOrder: 'all',
   proxy: 'all',
   agentProxies: 'all',
   terminal: ['shellPath'],
@@ -169,9 +175,32 @@ export const READ_ONLY_HOST_SETTING_KEYS = {
     'ownRelayEnabled',
     'ownRelay',
     'discoverable',
+    'webRemoteAdmin',
     'preventSleep',
   ],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
+
+/**
+ * Host remote-access keys that stay read-only by default, but an authenticated web client may
+ * update on a headless daemon when `webRemoteAdmin` is explicitly enabled on that host.
+ */
+export const WEB_REMOTE_ADMIN_SETTING_KEYS = {
+  remote: [
+    'relay',
+    'relayMode',
+    'officialRelay',
+    'communityRelay',
+    'relayOrder',
+    'webhookRelayId',
+    'ownRelayEnabled',
+    'discoverable',
+  ],
+} as const satisfies Partial<Record<keyof SettingsFile, readonly string[]>>
+
+/** Options controlling whether delegated web-admin remote settings are treated as writable. */
+export interface HostSettingPatchOptions {
+  webRemoteAdmin?: boolean
+}
 
 /** The host's part of the settings file. */
 export interface HostSettingsPart {
@@ -185,14 +214,20 @@ export interface HostSettingsPart {
     documentProjectFiles?: SettingsFile['general']['documentProjectFiles']
     /** Default agent for new sessions on this host; absent from older hosts, which ask each time. */
     defaultAgent?: SettingsFile['general']['defaultAgent']
+    /** What new sessions start with while no default agent is chosen; absent from older hosts, which ask. */
+    defaultAgentUnset?: SettingsFile['general']['defaultAgentUnset']
+    /** The agent the user last used on this host; absent from older hosts. */
+    lastUsedAgent?: SettingsFile['general']['lastUsedAgent']
     /** Whether to localize upstream English titles for non-English UI; absent from older hosts. */
     localizeUpstreamTitles?: SettingsFile['general']['localizeUpstreamTitles']
     /** Optional custom naming constraints appended to session title prompts; absent from older hosts. */
     sessionTitleConstraints?: SettingsFile['general']['sessionTitleConstraints']
     /** Dedicated model override for thinking translations; absent from older hosts, which follow lightModel. */
     thinkingTranslationModel?: SettingsFile['general']['thinkingTranslationModel']
-    /** 无项目（Scratch）会话默认根目录；旧版主机缺省时按默认目录处理。 */
+    /** Custom default root directory for no-project sessions; absent from older hosts (defaults to null). */
     scratchRoot?: SettingsFile['general']['scratchRoot']
+    /** Whether new no-project sessions create isolated `scratch-*` subfolders under a custom root; absent from older hosts (defaults to true). */
+    scratchSessionSubdirs?: SettingsFile['general']['scratchSessionSubdirs']
     /** Whether to auto-resume interrupted sessions after an update restart; absent from older hosts. */
     autoResumeAfterUpdate?: SettingsFile['general']['autoResumeAfterUpdate']
     /** 遇限额时自动切换至同 Harness 同模型就绪备用账号；旧版主机缺省时关闭。 */
@@ -201,10 +236,15 @@ export interface HostSettingsPart {
     autoArchiveFinishedSessions?: SettingsFile['general']['autoArchiveFinishedSessions']
     /** 允许自动归档已完成的 Bot 工作会话；旧版主机缺省时关闭。 */
     autoArchiveFinishedBotWork?: SettingsFile['general']['autoArchiveFinishedBotWork']
+    /** Days without activity after which sessions are archived; absent from older hosts, which never do. */
+    archiveInactiveDays?: SettingsFile['general']['archiveInactiveDays']
+    archiveInactiveConfirmedDays?: SettingsFile['general']['archiveInactiveConfirmedDays']
   }
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
   disabledAgents: SettingsFile['disabledAgents']
+  /** User-defined display order of agents on this host; absent from older hosts (defaults to []). */
+  agentOrder?: SettingsFile['agentOrder']
   proxy: SettingsFile['proxy']
   /** Per-agent proxy overrides; absent from older hosts, which follow global. */
   agentProxies?: SettingsFile['agentProxies']
@@ -253,6 +293,7 @@ export interface HostSettingsPart {
     | 'autoUpdateSshDaemons'
     | 'ownRelay'
     | 'ownRelayEnabled'
+    | 'webRemoteAdmin'
     | 'preventSleep'
     | 'allowUserForwards'
     | 'allowLanForwards'
@@ -269,6 +310,8 @@ export interface HostSettingsPart {
     ownRelayEnabled?: boolean
     relayChoice?: RelayChoice
     ownRelay?: SettingsFile['remote']['ownRelay']
+    /** Headless daemon explicit opt-in for web management of relays, discovery, and pairing. */
+    webRemoteAdmin?: boolean
     /** Idle sleep policy on the host; absent from older hosts, which default to off. */
     preventSleep?: SettingsFile['remote']['preventSleep']
     /** 是否开启受控端口转发；旧版主机缺省时按默认关闭处理。 */
@@ -301,6 +344,16 @@ type Keys = 'all' | readonly string[]
 
 function hostKeys(section: string): Keys | undefined {
   return (HOST_SETTING_KEYS as Record<string, Keys>)[section]
+}
+
+function writableHostKeys(section: string, webRemoteAdmin: boolean): Keys | undefined {
+  const base = hostKeys(section)
+  if (!webRemoteAdmin || base === 'all') return base
+  const extra = (WEB_REMOTE_ADMIN_SETTING_KEYS as Partial<Record<string, readonly string[]>>)[
+    section
+  ]
+  if (!extra) return base
+  return base ? [...base, ...extra] : extra
 }
 
 function pick(value: object, keys: readonly string[], kept: boolean): Record<string, unknown> {
@@ -365,6 +418,7 @@ function remoteOf(
     relayRegions,
     ownRelay,
     ownRelayEnabled,
+    webRemoteAdmin,
     preventSleep,
     allowUserForwards,
     allowLanForwards,
@@ -413,8 +467,16 @@ function remoteOf(
         ...new Set(relayRegions.filter((id): id is string => isRegionId(id) && id !== 'main')),
       ].slice(0, MAX_REGIONS - 1)
     : null
-  const { enabled, port, addresses } = part.direct ?? DEFAULT_SETTINGS.remote.direct
-  const direct = { enabled, port, addresses: structuredClone(addresses) }
+  const rawDirect = part.direct
+  const direct: SettingsFile['remote']['direct'] = rawDirect
+    ? {
+        enabled: rawDirect.enabled,
+        web: rawDirect.web === true,
+        port: rawDirect.port ?? null,
+        addresses: Array.isArray(rawDirect.addresses) ? structuredClone(rawDirect.addresses) : [],
+        ...(rawDirect.listen !== undefined ? { listen: readListen(rawDirect.listen) } : {}),
+      }
+    : structuredClone(DEFAULT_SETTINGS.remote.direct)
   const resolvedInbox: RemoteInboxSettings =
     inbox && typeof inbox === 'object' && !Array.isArray(inbox)
       ? {
@@ -449,6 +511,7 @@ function remoteOf(
     autoUpdateSshDaemons: localAutoUpdateSshDaemons,
     ownRelayEnabled: ownOn,
     ownRelay: ownRelay ?? null,
+    webRemoteAdmin: webRemoteAdmin === true,
     preventSleep: isRemotePreventSleep(preventSleep)
       ? preventSleep
       : DEFAULT_SETTINGS.remote.preventSleep,
@@ -644,6 +707,8 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         autoArchiveFinishedBotWork:
           hostGeneral.autoArchiveFinishedBotWork ??
           DEFAULT_SETTINGS.general.autoArchiveFinishedBotWork,
+        archiveInactiveDays: hostGeneral.archiveInactiveDays ?? null,
+        archiveInactiveConfirmedDays: hostGeneral.archiveInactiveConfirmedDays ?? null,
         localizeUpstreamTitles:
           hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
         sessionTitleConstraints:
@@ -655,6 +720,8 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
           hostGeneral.scratchRoot !== undefined
             ? hostGeneral.scratchRoot
             : DEFAULT_SETTINGS.general.scratchRoot,
+        scratchSessionSubdirs:
+          hostGeneral.scratchSessionSubdirs ?? DEFAULT_SETTINGS.general.scratchSessionSubdirs,
       }
       continue
     }
@@ -693,7 +760,11 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
 }
 
 /** Read-only host setting sections or keys touched by `patch`, which paired devices may not change. */
-export function readOnlyHostKeys(patch: Record<string, unknown>): string[] {
+export function readOnlyHostKeys(
+  patch: Record<string, unknown>,
+  options?: HostSettingPatchOptions,
+): string[] {
+  const allowWebAdmin = options?.webRemoteAdmin === true
   const touched: string[] = []
   for (const [section, keys] of Object.entries(READ_ONLY_HOST_SETTING_KEYS) as [string, Keys][]) {
     const value = patch[section]
@@ -705,12 +776,17 @@ export function readOnlyHostKeys(patch: Record<string, unknown>): string[] {
     const entries = Object.entries(value as Record<string, unknown>).filter(
       ([, v]) => v !== undefined,
     )
-    const writable = hostKeys(section)
+    const writable = writableHostKeys(section, allowWebAdmin)
     if (entries.length === 0) {
       if (!writable) touched.push(section)
       continue
     }
-    const matched = entries.filter(([key]) => keys.includes(key)).map(([key]) => key)
+    const delegated = allowWebAdmin
+      ? (WEB_REMOTE_ADMIN_SETTING_KEYS as Partial<Record<string, readonly string[]>>)[section]
+      : undefined
+    const matched = entries
+      .filter(([key]) => keys.includes(key) && !delegated?.includes(key))
+      .map(([key]) => key)
     if (matched.length === 0) continue
     if (writable) {
       for (const key of matched) touched.push(`${section}.${key}`)
@@ -722,15 +798,19 @@ export function readOnlyHostKeys(patch: Record<string, unknown>): string[] {
 }
 
 /** A patch split into what the host keeps and what the client keeps; null for an empty side. */
-export function splitSettingsPatch(patch: SettingsPatch): {
+export function splitSettingsPatch(
+  patch: SettingsPatch,
+  options?: HostSettingPatchOptions,
+): {
   host: SettingsPatch | null
   client: SettingsPatch | null
 } {
+  const allowWebAdmin = options?.webRemoteAdmin === true
   const host: Record<string, unknown> = {}
   const client: Record<string, unknown> = {}
   for (const [section, value] of Object.entries(patch) as [string, unknown][]) {
     if (value === undefined) continue
-    const keys = hostKeys(section)
+    const keys = writableHostKeys(section, allowWebAdmin)
     if (keys === 'all') host[section] = value
     else if (!keys) client[section] = value
     else if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -816,6 +896,11 @@ export interface HostInfo extends AppInfo {
    * so users can pair phones without running `kettu pair` over SSH; absent from older hosts.
    */
   remotePair?: boolean
+  /**
+   * Explicit headless daemon opt-in allowing authenticated web clients to manage this host's
+   * relays, discoverability, and device pairing; false on desktop hosts and absent from older hosts.
+   */
+  webRemoteAdmin?: boolean
   /** Resetting remote access to a new identity, which both hosts have; false from older daemons. */
   remoteReset: boolean
   /** Capturing artifact previews, which the desktop app does and the daemon cannot. */
@@ -838,8 +923,19 @@ export interface HostInfo extends AppInfo {
    * before it.
    */
   pinnedModels?: boolean
+  /** The most models an agent may have pinned; hosts before it take four. */
+  maxPinnedModels?: number
+  /**
+   * Session Import 2.0 host engine (`sessions.discoverImportable`, `sessions.previewImportable`,
+   * `sessions.importBatch`, `sessions.registerImportConfigDir`); absent from older hosts.
+   */
+  sessionImportV2?: boolean
+  /** External workbench migration engine (`migration.*`); absent from older hosts. */
+  migration?: boolean
   /** Listing a Windows host's drives, with `paths.drives`; absent from hosts before it. */
   drives?: boolean
+  /** Listing the home folder and data disks with `paths.places`; absent from hosts before it. */
+  places?: boolean
   /** Creating a folder on the host with `paths.mkdir`; absent from hosts before it. */
   mkdir?: boolean
   /**
@@ -1006,7 +1102,7 @@ export interface HostAdminContract {
     result: void
   }
   'remote.status': { params: undefined; result: RemoteStatus }
-  /** Allowed for paired desktop apps on daemons. */
+  /** Allowed for paired desktop apps on daemons, or authenticated web clients when `webRemoteAdmin` is on. */
   'remote.pair': { params: undefined; result: number | null }
   /** Closes an active pairing code owned by the calling device. */
   'remote.closePairing': { params: { codeId: number }; result: null }
@@ -1033,6 +1129,8 @@ export interface HostAdminContract {
   'remote.renameDevice': { params: { id: string; name: string }; result: 'not_renamed' | null }
   /** A paired device may only remove itself (`id === calling deviceId`); other ids are forbidden. */
   'remote.removeDevice': { params: { id: string }; result: 'not_removed' | null }
+  /** Host-only: forbidden for every paired device over host-admin RPC, itself included. */
+  'remote.disconnectDevice': { params: { id: string }; result: 'not_disconnected' | null }
   'remote.activity': { params: { id: string }; result: DeviceActivity[] }
   /** Host-only: forbidden for paired devices over host-admin RPC. */
   'remote.reset': { params: undefined; result: null }
@@ -1040,7 +1138,7 @@ export interface HostAdminContract {
   'remote.retryRelay': { params: undefined; result: null }
   /** Measures latency to every available official relay region on the host. */
   'remote.measureRelays': { params: undefined; result: null }
-  /** Host-only relay operations. Paired devices receive forbidden. */
+  /** Allowed only for authenticated web clients on headless daemons with `webRemoteAdmin` enabled. */
   'remote.useOwnRelay': { params: OwnRelayInput; result: OwnRelayCheck }
   'remote.addOwnRelay': { params: AddOwnRelayInput; result: OwnRelayCheck }
   'remote.updateOwnRelay': { params: UpdateOwnRelayInput; result: OwnRelayCheck }
@@ -1090,6 +1188,8 @@ export interface HostAdminContract {
     result: UpdateStatus
   }
   'updates.dismiss': { params: undefined; result: null }
+  /** Skips a version on this computer, or with null stops; `UpdateStatus.skipped` says it can. */
+  'updates.skip': { params: { version: string | null }; result: UpdateStatus }
   'updates.releaseNotes': {
     params: { version: string; revalidate?: boolean }
     result: ReleaseNotes
@@ -1138,6 +1238,7 @@ export interface HostAdminContract {
   }
   /** Validated `theme.css` text (base + tweak) for an installed or tweaked theme on the host. */
   'themes.css': { params: { id: string }; result: string | null }
+  'themes.components': { params: { id: string }; result: ThemeComponentSource[] }
   /** User's tweak `theme.css` text for `id` on the host, or empty string when absent. */
   'themes.readTweakCss': { params: { id: string }; result: string }
   /** Validated package or tweak asset bytes (base64) and MIME type for a theme on the host. */
@@ -1256,10 +1357,6 @@ export interface HostAdminContract {
     params: { categories: CleanableStorageCategoryId[] }
     result: StorageCleanResult
   }
-  'storage.pruneArchivedBotWork': {
-    params: ArchivedBotWorkPruneOptions | undefined
-    result: ArchivedBotWorkPruneResult
-  }
 }
 
 export type HostAdminMethod = keyof HostAdminContract
@@ -1293,6 +1390,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'remote.addReverseHost': true,
   'remote.renameDevice': true,
   'remote.removeDevice': true,
+  'remote.disconnectDevice': true,
   'remote.activity': true,
   'remote.reset': true,
   'remote.retryDirect': true,
@@ -1327,6 +1425,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'updates.restart': true,
   'updates.confirm': true,
   'updates.dismiss': true,
+  'updates.skip': true,
   'updates.releaseNotes': true,
   'updates.releaseNotesRange': true,
   'updates.releaseNotesHighlight': true,
@@ -1343,6 +1442,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'themes.path': true,
   'themes.installMarketplace': true,
   'themes.css': true,
+  'themes.components': true,
   'themes.readTweakCss': true,
   'themes.asset': true,
   'themes.setTweak': true,
@@ -1387,7 +1487,6 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sync.handoff': true,
   'storage.scan': true,
   'storage.clean': true,
-  'storage.pruneArchivedBotWork': true,
 }
 
 export function isHostAdminMethod(method: string): method is HostAdminMethod {
@@ -1458,6 +1557,18 @@ export interface PathCompletion {
    * `folder` was listed cleanly or on older hosts.
    */
   error?: 'denied' | 'missing' | 'unreadable'
+}
+
+/** A mounted data disk of a host, or a drive of a Windows host. */
+export interface PathVolume {
+  name: string
+  path: string
+}
+
+/** What `paths.places` lists. */
+export interface PathPlaces {
+  home: string
+  volumes: PathVolume[]
 }
 
 const VIAS: readonly string[] = ['code', 'account', 'ssh', 'reverse']

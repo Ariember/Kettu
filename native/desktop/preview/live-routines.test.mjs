@@ -267,6 +267,39 @@ export async function verifyLiveRoutines(RoutinesService, PortRequestError) {
             if (existing) existing.unseen = { failed: 0, ended: 0 }
             return
           }
+          case 'routines.answerChange': {
+            return
+          }
+          case 'sessions.snapshot': {
+            return {
+              session: {
+                id: params.sessionId,
+                title: 'Archived routine run',
+                status: 'ready',
+                archivedAt: 1_899_999_999_000,
+              },
+              entries: [
+                {
+                  kind: 'user',
+                  id: 'ru-1',
+                  kettu: true,
+                  content: [{ type: 'text', text: 'Run nightly checks' }],
+                  at: 1_899_999_000_000,
+                },
+                {
+                  kind: 'agent',
+                  id: 'ra-1',
+                  markdown: 'All 12 checks passed.',
+                  attachments: [],
+                  streaming: false,
+                  at: 1_899_999_005_000,
+                },
+              ],
+              seq: 2,
+              older: null,
+              plan: null,
+            }
+          }
           default:
             throw new Error(`Unexpected host method: ${method}`)
         }
@@ -321,18 +354,23 @@ export async function verifyLiveRoutines(RoutinesService, PortRequestError) {
     [{ action: 'delete', routineId: initialRoutine.id, confirmed: true }, 'not_found'],
     [{ action: 'cancelRun', routineId: initialRoutine.id, runId: 'run-01' }, 'not_found'],
     [{ action: 'markSeen', routineId: initialRoutine.id }, 'not_found'],
-    [{ action: 'runNow', routineId: initialRoutine.id }, 'invalid_request'],
+    [{ action: 'runNow', routineId: initialRoutine.id }, 'not_found'],
     [{ action: 'runNow', routineId: initialRoutine.id, confirmed: false }, 'invalid_request'],
     [{ action: 'delete', routineId: initialRoutine.id }, 'invalid_request'],
     [{ action: 'delete', routineId: initialRoutine.id, confirmed: false }, 'invalid_request'],
     [{ action: 'update', routineId: initialRoutine.id, changes: {} }, 'invalid_request'],
     [
-      { action: 'update', routineId: initialRoutine.id, changes: { botId: 'evil' } },
+      { action: 'update', routineId: initialRoutine.id, changes: { botId: 'bot-alpha' } },
+      'not_found',
+    ],
+    [{ action: 'update', routineId: initialRoutine.id, changes: { botId: 42 } }, 'invalid_request'],
+    [
+      { action: 'update', routineId: initialRoutine.id, changes: { unknownField: true } },
       'unexpected_field',
     ],
     [
-      { action: 'update', routineId: initialRoutine.id, changes: { readRoots: ['/etc'] } },
-      'unexpected_field',
+      { action: 'update', routineId: initialRoutine.id, changes: { readRoots: ['relative/dir'] } },
+      'invalid_request',
     ],
     [{ action: 'create', draft: { ...validDraft, prompt: '   ' } }, 'invalid_request'],
     [{ action: 'create', draft: { ...validDraft, agentId: 'fake-agent' } }, 'agent_unavailable'],
@@ -469,6 +507,18 @@ export async function verifyLiveRoutines(RoutinesService, PortRequestError) {
   assert.deepEqual(storedAfterUpdate.options, [{ id: 'model', value: 'gpt-5.4' }])
   assert.deepEqual(storedAfterUpdate.customHostField, { preserved: true, secret: SECRET })
 
+  for (const changes of [
+    { botId: 'bot-beta', inheritBotAgent: true },
+    { botId: null, inheritBotAgent: false },
+    { botId: 'bot-alpha', inheritBotAgent: true },
+  ]) {
+    calls.length = 0
+    await service.handle(2, 88, { action: 'update', routineId: initialRoutine.id, changes })
+    assert.deepEqual(calls.find(([m]) => m === 'routines.update')[1].changes, changes)
+    assert.equal(store.get(initialRoutine.id).botId, changes.botId)
+    assert.equal(store.get(initialRoutine.id).inheritBotAgent, changes.inheritBotAgent)
+  }
+
   // 6. Create with post-write refresh failure surfaces refreshed: false + refreshError explicitly.
   failList = true
   const createRes = await service.handle(2, 9, {
@@ -481,7 +531,7 @@ export async function verifyLiveRoutines(RoutinesService, PortRequestError) {
   assert.equal(createRes.refreshed, false)
   assert.equal(createRes.refreshError, 'request_failed')
 
-  // 7. Toggle, runNow (confirmed: true), and strict cancelRun ownership checks.
+  // 7. Toggle, direct runNow (no extra confirmation required), and strict cancelRun ownership checks.
   const toggleRes = await service.handle(2, 10, {
     action: 'toggle',
     routineId: initialRoutine.id,
@@ -493,10 +543,34 @@ export async function verifyLiveRoutines(RoutinesService, PortRequestError) {
   const runRes = await service.handle(2, 11, {
     action: 'runNow',
     routineId: initialRoutine.id,
-    confirmed: true,
   })
   assert.equal(runRes.run.id, 'run-live-1')
   assert.equal(runRes.refreshed, true)
+
+  // reportPolicy, permissionMode, readRoots & inheritBotAgent update + answerChange work cleanly.
+  const policyRes = await service.handle(2, 111, {
+    action: 'update',
+    routineId: initialRoutine.id,
+    changes: {
+      reportPolicy: 'on_error',
+      permissionMode: 'auto',
+      readRoots: [EXTRA_ROOT],
+      inheritBotAgent: false,
+    },
+  })
+  assert.equal(policyRes.routine.reportPolicy, 'on_error')
+  assert.equal(policyRes.routine.permissionMode, 'auto')
+  assert.deepEqual(policyRes.routine.readRoots, [EXTRA_ROOT])
+  assert.equal(policyRes.routine.inheritBotAgent, false)
+
+  const ansChangeRes = await service.handle(2, 112, {
+    action: 'answerChange',
+    sessionId: 'sess-01',
+    entryId: 'entry-01',
+    decision: 'confirm',
+  })
+  assert.equal(ansChangeRes.action, 'answerChange')
+  assert.equal(ansChangeRes.decision, 'confirm')
 
   // cancelRun MUST reject mismatched routineId/runId or arbitrary runId without calling host.
   const beforeCancelBad = calls.length
@@ -542,12 +616,59 @@ export async function verifyLiveRoutines(RoutinesService, PortRequestError) {
   )
   failRunNow = null
 
-  // 8. markSeen & delete (confirmed: true), plus post-delete rejection of removed routineId.
+  // 8. markSeen, markAllSeen, botId detach update & delete (confirmed: true), plus post-delete rejection.
   const seenRes = await service.handle(2, 16, {
     action: 'markSeen',
     routineId: initialRoutine.id,
   })
   assert.equal(seenRes.routines.find((r) => r.id === initialRoutine.id).unseen.failed, 0)
+
+  store.get(initialRoutine.id).unseen = { failed: 1, ended: 2 }
+  const seenAllRes = await service.handle(2, 161, {
+    action: 'markAllSeen',
+    routineIds: [initialRoutine.id, createRes.routine.id],
+  })
+  assert.equal(seenAllRes.action, 'markAllSeen')
+  assert.equal(seenAllRes.routines.find((r) => r.id === initialRoutine.id).unseen.failed, 0)
+  assert.equal(seenAllRes.routines.find((r) => r.id === initialRoutine.id).unseen.ended, 0)
+  await assert.rejects(() => service.handle(2, 162, { action: 'markAllSeen', routineIds: [] }), {
+    name: 'PreviewError',
+    code: 'invalid_request',
+  })
+
+  const detachBotRes = await service.handle(2, 163, {
+    action: 'update',
+    routineId: initialRoutine.id,
+    changes: { botId: null, inheritBotAgent: false },
+  })
+  assert.equal(detachBotRes.routine.botId, null)
+  assert.equal(detachBotRes.routine.inheritBotAgent, false)
+
+  // 8a. Read-only archived run session history enforces routine ownership and never unarchives.
+  const runsBeforeHist = await service.handle(2, 165, {
+    action: 'runs',
+    routineId: initialRoutine.id,
+  })
+  const firstRunSid = runsBeforeHist.runs[0].sessionId
+  assert.ok(firstRunSid)
+  await assert.rejects(
+    () =>
+      service.handle(2, 166, {
+        action: 'readRunSession',
+        routineId: initialRoutine.id,
+        sessionId: 'sess-unowned-999',
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  const histRes = await service.handle(2, 167, {
+    action: 'readRunSession',
+    routineId: initialRoutine.id,
+    sessionId: firstRunSid,
+  })
+  assert.equal(histRes.action, 'readRunSession')
+  assert.equal(histRes.archived, true)
+  assert.equal(histRes.entries.length, 2)
+  assert.equal(histRes.entries[1].role, 'assistant')
 
   const delRes = await service.handle(2, 17, {
     action: 'delete',

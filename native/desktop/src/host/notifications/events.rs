@@ -1,11 +1,19 @@
 //! Classify local AgentHost events without replaying display text or account identifiers.
 mod foreground;
 mod hosting;
+pub(crate) mod island;
 
 use super::*;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// How long a plan-limit notice with the same key and level is deduplicated
+/// across hosts/accounts (mirrors upstream `REPEAT_MS` in `src/main/notifications.ts`).
+const PLAN_LIMIT_REPEAT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -20,12 +28,19 @@ enum Attention {
     TaskEnded,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum Level {
     Near,
     Reached,
     Reset,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum UpdateStage {
+    Available,
+    Ready,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +63,15 @@ enum Event {
         task_id: Option<String>,
         related_session_id: Option<String>,
         level: Option<Level>,
+        #[serde(default)]
+        limit_key: Option<String>,
+    },
+    Update {
+        #[serde(default)]
+        stage: Option<UpdateStage>,
+    },
+    Plugin {
+        plugin: String,
     },
 }
 
@@ -93,6 +117,8 @@ enum Target {
     Routines,
     Usage,
     Overview,
+    Updates,
+    Marketplace,
     Pairing(u64),
     Joined { id: String, added_at: Option<i64> },
 }
@@ -101,11 +127,26 @@ enum Target {
 pub(super) struct Targets {
     foreground: foreground::Merged,
     posted: VecDeque<(String, Target)>,
+    plan_limits: HashMap<(String, Option<Level>), Instant>,
     last_discovery: Option<u64>,
     last_joined_revision: u64,
 }
 
 impl Targets {
+    fn is_repeated_plan_limit(&mut self, key: &str, level: Option<Level>, now: Instant) -> bool {
+        self.plan_limits
+            .retain(|_, seen| now.saturating_duration_since(*seen) < PLAN_LIMIT_REPEAT);
+        let dedupe_key = (key.to_owned(), level);
+        if self.plan_limits.contains_key(&dedupe_key) {
+            return true;
+        }
+        if self.plan_limits.len() >= 64 {
+            self.plan_limits.clear();
+        }
+        self.plan_limits.insert(dedupe_key, now);
+        false
+    }
+
     fn post(&mut self, target: Target) -> String {
         if let Some((tag, _)) = self.posted.iter().find(|(_, old)| *old == target) {
             return tag.clone();
@@ -131,7 +172,7 @@ impl Workbench {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn host_notification_badge(&self) -> u32 {
         if !self.settings.dock_badge || !self.system_notifications_available() {
             return 0;
@@ -148,6 +189,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_hosting_presence_if_needed(window, cx);
         if !self.system_notifications_available() || self.is_remote_workspace() {
             return;
         }
@@ -180,8 +222,21 @@ impl Workbench {
                 task_id,
                 related_session_id,
                 level,
+                limit_key,
             } => {
                 if !kind.allowed(&self.settings) {
+                    return;
+                }
+                if kind == Attention::PlanLimit
+                    && let Some(key) = limit_key.as_deref()
+                    && self.host.as_mut().is_some_and(|host| {
+                        host.notifications.other_targets.is_repeated_plan_limit(
+                            key,
+                            level,
+                            Instant::now(),
+                        )
+                    })
+                {
                     return;
                 }
                 let known = session_id.as_deref().and_then(|key| {
@@ -245,6 +300,64 @@ impl Workbench {
                 });
                 window.request_attention();
             }
+            Event::Update { stage } => {
+                if !self.settings.notify_updates {
+                    return;
+                }
+                if let Some(preset) = prefs.tone(Scenario::TurnEnded, focused) {
+                    self.play_notification_tone(Scenario::TurnEnded, preset, cx);
+                }
+                if focused {
+                    return;
+                }
+                let Some(host) = &mut self.host else { return };
+                let tag = host.notifications.other_targets.post(Target::Updates);
+                let body = match stage {
+                    Some(UpdateStage::Available) => self.theme.tr(
+                        "A new version of Kettu is available.",
+                        "Kettu 有新版本可用。",
+                    ),
+                    Some(UpdateStage::Ready) | None => self.theme.tr(
+                        "A new version of Kettu is ready to install.",
+                        "Kettu 新版本已就绪，可以安装。",
+                    ),
+                };
+                ensure_app_identity(cx);
+                cx.show_system_notification(SystemNotification {
+                    tag: SharedString::from(tag),
+                    title: SharedString::from(APP_IDENTITY_NAME),
+                    body: SharedString::from(body),
+                    actions: Vec::new(),
+                });
+                window.request_attention();
+            }
+            Event::Plugin { plugin } => {
+                if !self.settings.notify_plugins {
+                    return;
+                }
+                if let Some(preset) = prefs.tone(Scenario::TurnEnded, focused) {
+                    self.play_notification_tone(Scenario::TurnEnded, preset, cx);
+                }
+                let fallback = self.theme.tr("A plugin", "一个插件");
+                let name = hosting::display_label(&plugin, "", fallback);
+                let body = if self.theme.zh {
+                    format!("来自 {name} 的通知。")
+                } else {
+                    format!("Notification from {name}.")
+                };
+                let Some(host) = &mut self.host else { return };
+                let tag = host.notifications.other_targets.post(Target::Marketplace);
+                ensure_app_identity(cx);
+                cx.show_system_notification(SystemNotification {
+                    tag: SharedString::from(tag),
+                    title: SharedString::from(name.to_owned()),
+                    body: SharedString::from(body),
+                    actions: Vec::new(),
+                });
+                if !focused {
+                    window.request_attention();
+                }
+            }
         }
     }
 
@@ -274,6 +387,12 @@ impl Workbench {
             Target::Routines => self.navigate(Page::Routines, window, cx),
             Target::Usage => self.navigate(Page::Usage, window, cx),
             Target::Overview => self.navigate(Page::Overview, window, cx),
+            Target::Updates => {
+                self.settings
+                    .open_section(crate::settings::SectionId::Updates);
+                self.navigate(Page::Settings, window, cx);
+            }
+            Target::Marketplace => self.navigate(Page::Marketplace, window, cx),
             Target::Pairing(_) => {
                 // The account request already owns a Review prompt. Activation
                 // reveals that prompt, without approving the request.
@@ -387,5 +506,61 @@ mod tests {
         assert_eq!(replacement.take(&new_tag), Some(task.clone()));
         assert_eq!(targets.take(&tag), Some(task));
         assert_eq!(targets.take(&tag), None);
+    }
+
+    #[test]
+    fn plan_limit_notices_deduplicate_per_key_and_level_for_thirty_minutes() {
+        let mut targets = Targets::default();
+        let start = Instant::now();
+        assert!(!targets.is_repeated_plan_limit("claude:5h", Some(Level::Near), start));
+        // Same key & level within 30 minutes is suppressed.
+        assert!(targets.is_repeated_plan_limit(
+            "claude:5h",
+            Some(Level::Near),
+            start + Duration::from_secs(60),
+        ));
+        // Escalation to Reached or a different limit key is allowed immediately.
+        assert!(!targets.is_repeated_plan_limit(
+            "claude:5h",
+            Some(Level::Reached),
+            start + Duration::from_secs(60),
+        ));
+        assert!(!targets.is_repeated_plan_limit(
+            "codex:weekly",
+            Some(Level::Near),
+            start + Duration::from_secs(60),
+        ));
+        // After 30 minutes the original key & level can notify again.
+        assert!(!targets.is_repeated_plan_limit(
+            "claude:5h",
+            Some(Level::Near),
+            start + PLAN_LIMIT_REPEAT,
+        ));
+    }
+
+    #[test]
+    fn update_and_plugin_events_decode_cleanly() {
+        assert!(matches!(
+            serde_json::from_value::<Event>(json!({"event": "update"})).unwrap(),
+            Event::Update { stage: None }
+        ));
+        assert!(matches!(
+            serde_json::from_value::<Event>(json!({"event": "update", "stage": "available"}))
+                .unwrap(),
+            Event::Update {
+                stage: Some(UpdateStage::Available)
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_value::<Event>(json!({"event": "update", "stage": "ready"})).unwrap(),
+            Event::Update {
+                stage: Some(UpdateStage::Ready)
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_value::<Event>(json!({"event": "plugin", "plugin": "Slack"})).unwrap(),
+            Event::Plugin { plugin } if plugin == "Slack"
+        ));
+        assert!(Settings::default().notify_plugins);
     }
 }

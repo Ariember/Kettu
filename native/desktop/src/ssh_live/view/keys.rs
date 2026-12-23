@@ -1,17 +1,11 @@
 //! Display the observed key of one saved endpoint. The user compares the
 //! fingerprint before the local vault can record or replace it.
-use gpui::{
-    ClipboardItem, Context, Div, FontWeight, PromptButton, PromptLevel, Window, div, prelude::*, px,
-};
+use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px};
 use serde_json::{Value, json};
 
 use crate::{
     Workbench,
-    actions::Overlay,
-    settings::{
-        SectionId, SubPage,
-        controls::{ghost_btn, secondary_btn},
-    },
+    settings::controls::{ghost_btn, secondary_btn},
     ssh_live::{KeyReview, Snapshot, SshServer},
     ui::{Theme, col, row},
 };
@@ -21,11 +15,14 @@ fn reviewed_payload(snapshot: &Snapshot, server: &SshServer, revision: u64) -> O
     if snapshot.revision != revision || !snapshot.servers.iter().any(|s| s == server) {
         return None;
     }
-    Some(
-        json!({"action":"trustKey","serverId":server.id,"algorithm":review.algorithm,
-        "fingerprint":review.fingerprint,"expected":review.expected,
-        "expectedRevision":revision,"confirmed":true}),
-    )
+    Some(json!({
+        "action": "trustKey",
+        "serverId": server.id,
+        "algorithm": review.algorithm,
+        "fingerprint": review.fingerprint,
+        "expected": review.expected,
+        "expectedRevision": revision,
+    }))
 }
 
 fn pair(t: Theme, review: &KeyReview) -> String {
@@ -45,84 +42,22 @@ fn pair(t: Theme, review: &KeyReview) -> String {
 }
 
 impl Workbench {
-    fn confirm_ssh_key(
-        &mut self,
-        server: &SshServer,
-        revision: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn trust_ssh_host_key(&mut self, server: &SshServer, revision: u64, cx: &mut Context<Self>) {
         if self.live_ssh.busy() || !self.local_ssh_available() {
             return;
         }
-        let Some(review) = &server.key_review else {
-            return;
-        };
-        let t = self.theme;
-        let replacing = review.expected.is_some();
-        let heading = if replacing {
-            t.setting("sshServers.fix.changedTitle")
+        let payload = self
+            .live_ssh
+            .snapshot
+            .as_ref()
+            .and_then(|s| reviewed_payload(s, server, revision));
+        if let Some(payload) = payload {
+            self.live_ssh.reprobe_after_mutate = Some(vec![server.id.clone()]);
+            self.dispatch_ssh_mutation(payload, cx);
         } else {
-            t.setting("sshServers.fingerprint.title")
-        };
-        let message = if replacing {
-            t.setting("sshServers.fingerprint.mismatchHint")
-        } else {
-            t.setting("sshServers.fingerprint.description")
-        };
-        let user_action = if replacing {
-            t.setting("sshServers.fix.trustNewKey")
-        } else {
-            t.setting("sshServers.fix.trust")
-        };
-        let details = format!(
-            "{} · {}@{}:{}\n\n{}\n\n{message}",
-            server.alias,
-            server.username,
-            server.host,
-            server.port,
-            pair(t, review)
-        );
-        let prompt = window.prompt(
-            PromptLevel::Warning,
-            heading,
-            Some(&details),
-            &[
-                PromptButton::cancel(t.tr("Cancel", "取消")),
-                PromptButton::new(user_action),
-            ],
-            cx,
-        );
-        let server = server.clone();
-        let page = self.settings.scroll_epoch;
-        cx.spawn(async move |this, cx| {
-            if !matches!(prompt.await, Ok(1)) {
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                if this.overlay != Some(Overlay::Settings)
-                    || this.settings.section != SectionId::Devtools
-                    || this.settings.subpage != Some(SubPage::SshServers)
-                    || this.settings.scroll_epoch != page
-                    || this.live_ssh.busy()
-                    || !this.local_ssh_available()
-                {
-                    return;
-                }
-                let payload = this
-                    .live_ssh
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| reviewed_payload(s, &server, revision));
-                if let Some(payload) = payload {
-                    this.dispatch_ssh_mutation(payload, cx);
-                } else {
-                    this.live_ssh.notice = Some((false, "conflict".into()));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+            self.live_ssh.notice = Some((false, "conflict".into()));
+            cx.notify();
+        }
     }
 
     pub(super) fn ssh_key_review(
@@ -142,7 +77,7 @@ impl Workbench {
             t.setting("sshServers.fix.changedTitle").to_owned()
         } else {
             t.setting("sshServers.fix.newKeyDesc")
-                .replace("{{alias}}", &server.alias)
+                .replace("{{alias}}", server.display_name())
                 .replace("<code>", "")
                 .replace("</code>", "")
         };
@@ -160,7 +95,7 @@ impl Workbench {
             action,
             None,
             cx,
-            move |this, window, cx| this.confirm_ssh_key(&saved, revision, window, cx),
+            move |this, _, cx| this.trust_ssh_host_key(&saved, revision, cx),
         ));
         if replacing {
             let value = display.clone();

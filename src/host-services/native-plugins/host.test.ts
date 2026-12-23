@@ -13,6 +13,7 @@ import {
   REMOTE_DESKTOP_PLUGIN_ID,
   type NativePluginManifestEntry,
 } from '@shared/native-plugins'
+import type { PluginRecallList } from '@shared/plugin-recalls'
 import { IslandBridge, type HelperProcess } from '../island/bridge'
 import { ISLAND_PROTOCOL, type MainToIsland } from '../island/protocol'
 import { updateFileMessage } from '../update-sources'
@@ -2263,6 +2264,83 @@ describe('update failure and rollback keep installed state (#7589)', () => {
     }
   }
 
+  it('stops a recalled plugin at once, keeps it installed, and turns it on only with a yes', async () => {
+    const baseDir = await makeTempDir()
+    const { rawPubKey, makeChannel } = createSignedRemoteDesktopChannelFixture()
+    const bytes = Buffer.from('#!/bin/sh\necho rd-1.0.0\n', 'utf8')
+    let running = false
+    let list: PluginRecallList = { version: 1, updatedAt: 0, recalls: [] }
+    const create = () => {
+      const host = new ClientNativePluginHost({
+        baseDir,
+        appVersion: '0.1.85',
+        platform: 'darwin',
+        arch: 'arm64',
+        route: () => ({ downloadSource: 'github', cloudEnabled: true }),
+        keys: [rawPubKey],
+        recalls: async () => list,
+        fetcher: async (url) =>
+          url.endsWith('/manifest.json')
+            ? makeJsonResponse(makeChannel('1.0.0', bytes))
+            : makeBinaryResponse(bytes),
+      })
+      host.registerDriver({
+        id: REMOTE_DESKTOP_PLUGIN_ID,
+        getRunState: () => (running ? { state: 'running' } : { state: 'off' }),
+        sync: ({ installed, enabled }) => {
+          running = installed && enabled
+        },
+        restart: () => {},
+        stop: () => {
+          running = false
+        },
+      })
+      return host
+    }
+    const reason = { en: 'It was not from us.', 'zh-CN': '它不是我们发布的。' }
+    const named: PluginRecallList = {
+      ...list,
+      recalls: [{ id: 'r-1', fingerprints: [sha256Hex(bytes)], reason, recalledAt: 1 }],
+    }
+
+    const host = create()
+    await host.init()
+    await host.install(REMOTE_DESKTOP_PLUGIN_ID)
+    expect(running).toBe(true)
+    list = named
+    await host.applyRecalls(list)
+    expect(running).toBe(false)
+    expect(host.isEnabled(REMOTE_DESKTOP_PLUGIN_ID)).toBe(false)
+    expect(host.get(REMOTE_DESKTOP_PLUGIN_ID)).toMatchObject({
+      installState: 'installed',
+      recall: { id: 'r-1', reason, stopped: true },
+    })
+    await expect(host.setEnabled(REMOTE_DESKTOP_PLUGIN_ID, true)).rejects.toThrow(reason.en)
+    await expect(host.restart(REMOTE_DESKTOP_PLUGIN_ID)).rejects.toThrow(reason.en)
+    expect(running).toBe(false)
+
+    // Withdrawn after a restart of the app, it is on again.
+    const later = create()
+    await later.init()
+    expect(running).toBe(false)
+    list = { ...named, recalls: [] }
+    await later.applyRecalls(list)
+    expect(running).toBe(true)
+
+    list = named
+    await later.applyRecalls(list)
+    await later.setEnabled(REMOTE_DESKTOP_PLUGIN_ID, true, 'r-1')
+    await later.applyRecalls(list)
+    expect(running).toBe(true)
+    expect(later.get(REMOTE_DESKTOP_PLUGIN_ID)).toMatchObject({ recall: { stopped: false } })
+
+    await later.uninstall(REMOTE_DESKTOP_PLUGIN_ID)
+    await expect(later.install(REMOTE_DESKTOP_PLUGIN_ID)).rejects.toThrow(reason.en)
+    expect(running).toBe(false)
+    await later.install(REMOTE_DESKTOP_PLUGIN_ID, undefined, 'r-1')
+    expect(running).toBe(true)
+  })
+
   it('keeps installed state, records updateError, and preserves remote desktop availability and management actions after download or verification failure', async () => {
     const baseDir = await makeTempDir()
     const { rawPubKey, makeChannel } = createSignedRemoteDesktopChannelFixture()
@@ -2695,5 +2773,169 @@ describe('update failure and rollback keep installed state (#7589)', () => {
     expect(existsSync(pluginRootDir(baseDir, REMOTE_DESKTOP_PLUGIN_ID))).toBe(false)
 
     await host.dispose()
+  })
+})
+
+describe('real native executable lifecycle after GPUI enable on current OS', () => {
+  it('installs, enables, runs, restarts, stops, and uninstalls a real harmless native binary on this host', async () => {
+    const platform = process.platform as 'win32' | 'darwin' | 'linux'
+    const arch = process.arch as 'x64' | 'arm64'
+    const isWin = platform === 'win32'
+    const baseDir = await makeTempDir()
+    const pluginId = 'com.kettu.sample-native'
+    const binaryName = isWin ? 'sample-native.exe' : 'sample-native'
+
+    // Harmless real executable that stays alive reading stdin until stopped:
+    // Windows: System32\sort.exe (real signed Win32 PE); POSIX: simple sh loop.
+    const binaryBytes = isWin
+      ? await readFile(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'sort.exe'))
+      : Buffer.from('#!/bin/sh\nwhile read -r line; do :; done\n', 'utf8')
+    const sha256 = sha256Hex(binaryBytes)
+
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+    const rawPubKey = publicKey
+      .export({ type: 'spki', format: 'der' })
+      .subarray(-32)
+      .toString('base64')
+    const binUrl = `https://github.com/KettuAI/plugins/releases/download/sample-native-v1.0.0/${binaryName}`
+    const sampleEntry: NativePluginManifestEntry = {
+      id: pluginId,
+      name: 'Sample Native Helper',
+      version: '1.0.0',
+      publisher: 'Kettu',
+      official: false,
+      runtimeTier: 3,
+      category: 'desktop',
+      platforms: [platform],
+      binaryName,
+      sizeBytes: binaryBytes.length,
+      sha256,
+      urls: { github: binUrl },
+      minProtocolVersion: 1,
+      maxProtocolVersion: 1,
+      arches: [arch],
+    }
+    const unsignedChannel = {
+      schemaVersion: 2 as const,
+      pluginId,
+      releasedAt: '2026-12-23T00:00:00.000Z',
+      releases: [sampleEntry],
+    }
+    const signature = cryptoSign(
+      null,
+      channelManifestSigningBytes(unsignedChannel),
+      privateKey,
+    ).toString('base64')
+    const signedChannel = { ...unsignedChannel, signature }
+
+    const host = new ClientNativePluginHost({
+      baseDir,
+      appVersion: '0.3.0',
+      platform,
+      arch,
+      initialCatalog: [sampleEntry],
+      channelPluginIds: [pluginId],
+      keys: [rawPubKey],
+      route: () => ({ downloadSource: 'github', cloudEnabled: true }),
+      fetcher: async (url) => {
+        if (url.endsWith('/manifest.json')) {
+          return {
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(signedChannel)).buffer,
+            text: async () => JSON.stringify(signedChannel),
+            body: null,
+          }
+        }
+        return makeBinaryResponse(binaryBytes)
+      },
+    })
+
+    try {
+      await host.init()
+
+      // Runtime boundary rejects invalid IDs and non-boolean toggles before touching disk.
+      await expect(host.setEnabled('../bad', true)).rejects.toMatchObject({ code: 'invalid' })
+      await expect(host.setEnabled(pluginId, 'true' as unknown as boolean)).rejects.toMatchObject({
+        code: 'invalid',
+      })
+      expect(() => host.deferUpdate(pluginId, 'yes' as unknown as boolean)).toThrow(
+        expect.objectContaining({ code: 'invalid' }),
+      )
+
+      // 1. Install signed real binary (verified by Ed25519 + SHA-256).
+      const installed = await host.install(pluginId)
+      expect(installed.installState).toBe('installed')
+      const installedPath = host.getInstalledBinaryPath(pluginId)
+      expect(installedPath).toBeTruthy()
+      expect(existsSync(installedPath!)).toBe(true)
+
+      // 2. Toggle off, then turn back on via GPUI path (`setEnabled(id, true)`) -> real process runs.
+      const disabled = await host.setEnabled(pluginId, false)
+      expect(disabled.enabled).toBe(false)
+      expect(disabled.runState).toEqual({ state: 'off' })
+
+      const enabled = await host.setEnabled(pluginId, true)
+      expect(enabled.enabled).toBe(true)
+      expect(enabled.runState).toEqual({ state: 'running' })
+
+      // 3. Restart keeps the real native executable running.
+      const restarted = await host.restart(pluginId)
+      expect(restarted.enabled).toBe(true)
+      expect(restarted.runState).toEqual({ state: 'running' })
+
+      // 4. Uninstall cleanly terminates the real process and removes managed files.
+      const uninstalled = await host.uninstall(pluginId)
+      expect(uninstalled.installState).toBe('not-installed')
+      expect(uninstalled.runState).toEqual({ state: 'off' })
+      expect(existsSync(pluginRootDir(baseDir, pluginId))).toBe(false)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('exchanges real stdio JSON frames and stops cleanly with a harmless Node helper via NativeProcessGuard', async () => {
+    const script = [
+      'const rl = require("node:readline").createInterface({ input: process.stdin });',
+      'process.stdout.write(JSON.stringify({ type: "ready", hasSecret: Boolean(process.env.OPENAI_API_KEY) }) + "\\n");',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.type === "ping") process.stdout.write(JSON.stringify({ type: "pong", seq: msg.seq }) + "\\n");',
+      '  if (msg.type === "quit") { rl.close(); process.exit(0); }',
+      '});',
+    ].join(' ')
+
+    const messages: Record<string, unknown>[] = []
+    const guard = new NativeProcessGuard({
+      id: 'com.kettu.sample-stdio',
+      platform: process.platform,
+      allowedMessageTypes: new Set(['ready', 'pong']),
+      spawnProcess: (_binaryPath, env) =>
+        spawnManagedNativeProcess(process.execPath, env, ['-e', script]),
+      onMessage: (msg) => messages.push(msg),
+    })
+
+    const prevKey = process.env.OPENAI_API_KEY
+    process.env.OPENAI_API_KEY = 'sk-test-must-not-leak'
+    try {
+      await guard.start(process.execPath, { throwOnLaunchError: true })
+      expect(guard.getState()).toEqual({ state: 'running' })
+      await expect.poll(() => messages.some((m) => m.type === 'ready')).toBe(true)
+      expect(messages.find((m) => m.type === 'ready')).toMatchObject({
+        type: 'ready',
+        hasSecret: false,
+      })
+
+      expect(guard.send({ type: 'ping', seq: 7 })).toBe(true)
+      await expect.poll(() => messages.some((m) => m.type === 'pong')).toBe(true)
+      expect(messages.find((m) => m.type === 'pong')).toMatchObject({ type: 'pong', seq: 7 })
+
+      await guard.stop()
+      expect(guard.getState()).toEqual({ state: 'off' })
+    } finally {
+      await guard.stop()
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY
+      else process.env.OPENAI_API_KEY = prevKey
+    }
   })
 })

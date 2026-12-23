@@ -32,6 +32,8 @@ SetCompressor /SOLID lzma
 !define REPO_URL "https://github.com/Ariember/Kettu"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define APP_KEY "Software\${APP_NAME}"
+!define PROTOCOL_SCHEME "kettu"
+!define PROTOCOL_KEY "Software\Classes\${PROTOCOL_SCHEME}"
 
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
@@ -92,6 +94,12 @@ Section "${APP_NAME}" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 
+  ; Register kettu:// custom URL protocol handler (per-user, HKCU).
+  WriteRegStr HKCU "${PROTOCOL_KEY}" "" "URL:${APP_NAME} Protocol"
+  WriteRegStr HKCU "${PROTOCOL_KEY}" "URL Protocol" ""
+  WriteRegStr HKCU "${PROTOCOL_KEY}\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKCU "${PROTOCOL_KEY}\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
@@ -103,6 +111,7 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${APP_KEY}"
+  DeleteRegKey HKCU "${PROTOCOL_KEY}"
 
   RMDir /r "$INSTDIR\runtime"
   Delete "$INSTDIR\${APP_EXE}"

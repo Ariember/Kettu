@@ -143,6 +143,7 @@ impl Workbench {
 fn swatches(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let active = hex(&this.settings.tray_icon_color);
+    let code_font = gpui::font(this.settings.code_family());
     let controls = this.tray_inputs(window, cx);
     let mut chips = row().gap(px(9.)).flex_wrap();
     for (i, (name, color)) in SWATCHES.into_iter().enumerate() {
@@ -189,7 +190,10 @@ fn swatches(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbenc
             div()
                 .id("tray-hex")
                 .w(px(96.))
-                .font_family("JetBrains Mono")
+                .font(gpui::Font {
+                    features: gpui::FontFeatures::disable_ligatures(),
+                    ..code_font
+                })
                 .aria_label(t.setting("appearance.trayIcon.swatches.hex"))
                 .child(Input::new(&controls.field)),
         );

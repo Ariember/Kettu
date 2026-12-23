@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) const MAX_BRANCH_LENGTH: usize = 100;
 pub(crate) const MAX_BASE_REF_LENGTH: usize = 250;
 pub(crate) const MAX_SUFFIX: usize = 100;
+pub(crate) const RANDOM_SUFFIXES: usize = 5;
+pub(crate) const MAX_LOST_NAMES: usize = 20;
 pub(crate) const WORKTREE_DEFAULT_REPO_LIMIT: usize = 8;
 pub(crate) const TASK_FOLDER_CONCURRENCY: usize = 4;
 
@@ -103,6 +105,82 @@ pub(crate) fn base_ref_problem(name: &str) -> Option<&'static str> {
         }
         if component.ends_with(".lock") {
             return Some("componentLock");
+        }
+    }
+    None
+}
+
+/// Matches `nameWithSuffix` in `src/agent-host/worktrees/names.ts`:
+/// `name-suffix`, trimming the end of `name` when adding `-{suffix}` would exceed `MAX_BRANCH_LENGTH`.
+pub(crate) fn name_with_suffix(name: &str, suffix: &str) -> String {
+    let max_kept = MAX_BRANCH_LENGTH.saturating_sub(utf16_len(suffix) + 1);
+    let mut kept_end = 0usize;
+    let mut u16_count = 0usize;
+    for (idx, ch) in name.char_indices() {
+        let width = ch.len_utf16();
+        if u16_count + width > max_kept {
+            break;
+        }
+        u16_count += width;
+        kept_end = idx + ch.len_utf8();
+    }
+    let kept = name[..kept_end].trim_end_matches(['-', '.', '/']);
+    format!("{kept}-{suffix}")
+}
+
+/// Matches `BRANCH_MADE_MEANWHILE_RE` in `src/agent-host/worktrees/git.ts`:
+/// `/a branch named .* already exists|cannot lock ref .*(?:File exists|reference already exists)/i`.
+pub(crate) fn is_branch_made_meanwhile(stderr: &str) -> bool {
+    for raw_line in stderr.split('\n') {
+        let lower = raw_line
+            .strip_suffix('\r')
+            .unwrap_or(raw_line)
+            .to_ascii_lowercase();
+        if let Some(pos) = lower.find("a branch named ")
+            && lower[pos + "a branch named ".len()..].contains(" already exists")
+        {
+            return true;
+        }
+        if let Some(pos) = lower.find("cannot lock ref ") {
+            let tail = &lower[pos + "cannot lock ref ".len()..];
+            if tail.contains("file exists") || tail.contains("reference already exists") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Matches `UNREADABLE_RECORD_RE` in `src/agent-host/worktrees/git.ts`:
+/// `/failed to read '?(?:[^\r\n]*[\\/])?worktrees[\\/]([^\\/\r\n]+)[\\/]commondir/i`.
+pub(crate) fn extract_unreadable_worktree_id(stderr: &str) -> Option<String> {
+    for raw_line in stderr.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let lower = line.to_ascii_lowercase();
+        let Some(failed_pos) = lower.find("failed to read ") else {
+            continue;
+        };
+        let rest_offset = failed_pos + "failed to read ".len();
+        let rest_lower = &lower[rest_offset..];
+        let rest_orig = &line[rest_offset..];
+        let mut search_from = 0usize;
+        while let Some(rel) = rest_lower[search_from..].find("worktrees") {
+            let wt_pos = search_from + rel;
+            let after_wt = wt_pos + "worktrees".len();
+            let valid_before =
+                wt_pos == 0 || matches!(rest_lower.as_bytes()[wt_pos - 1], b'/' | b'\\' | b'\'');
+            if valid_before && matches!(rest_lower.as_bytes().get(after_wt), Some(b'/' | b'\\')) {
+                let id_start = after_wt + 1;
+                let tail_lower = &rest_lower[id_start..];
+                if let Some(sep_rel) = tail_lower.find(['/', '\\']) {
+                    let id = &rest_orig[id_start..id_start + sep_rel];
+                    let after_sep = &tail_lower[sep_rel + 1..];
+                    if !id.is_empty() && after_sep.starts_with("commondir") {
+                        return Some(id.to_owned());
+                    }
+                }
+            }
+            search_from = wt_pos + 1;
         }
     }
     None
@@ -1096,5 +1174,49 @@ mod tests {
         assert!(!stderr_mentions_broken_worktree(
             "fatal: not a git repository (or any of the parent directories): .git\n"
         ));
+    }
+
+    #[test]
+    fn formats_suffixed_branch_names_and_detects_concurrent_add_errors() {
+        let long = "b".repeat(100);
+        assert_eq!(
+            name_with_suffix(&long, "2"),
+            format!("{}-2", "b".repeat(98))
+        );
+        assert_eq!(
+            name_with_suffix("kettu/busy", "abcdef"),
+            "kettu/busy-abcdef"
+        );
+        assert_eq!(
+            name_with_suffix(&format!("{}-", "a".repeat(97)), "2"),
+            format!("{}-2", "a".repeat(97))
+        );
+
+        assert!(is_branch_made_meanwhile(
+            "fatal: a branch named 'kettu/demo' already exists\n"
+        ));
+        assert!(is_branch_made_meanwhile(
+            "fatal: cannot lock ref 'refs/heads/kettu/demo': File exists\n"
+        ));
+        assert!(!is_branch_made_meanwhile(
+            "fatal: could not create leading directories: No space left on device\n"
+        ));
+
+        assert_eq!(
+            extract_unreadable_worktree_id(
+                "fatal: failed to read '/repo/.git/worktrees/theirs/commondir'\n"
+            ),
+            Some("theirs".to_owned())
+        );
+        assert_eq!(
+            extract_unreadable_worktree_id(
+                "fatal: failed to read 'C:\\repo\\.git\\worktrees\\win-wt\\commondir': invalid\n"
+            ),
+            Some("win-wt".to_owned())
+        );
+        assert_eq!(
+            extract_unreadable_worktree_id("fatal: failed to read '/repo/.git/HEAD'\n"),
+            None
+        );
     }
 }

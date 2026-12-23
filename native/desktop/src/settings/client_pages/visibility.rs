@@ -45,7 +45,7 @@ impl Workbench {
                 !self.settings.browser_sites.is_empty()
             }
             SectionId::Notifications => match hit.row_id {
-                "notify-island" => cfg!(target_os = "macos"),
+                "notify-island" => true,
                 "notify-dock-badge" => !cfg!(target_os = "linux"),
                 "notify-plugin-channels" => self.notification_channels_visible(),
                 _ => true,

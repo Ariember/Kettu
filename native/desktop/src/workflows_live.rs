@@ -1,7 +1,12 @@
 //! Live workflows state, host service responses, validation, approval review, and actions for GPUI `--live`.
 mod view;
 
-use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use gpui::{
+    AppContext as _, ClipboardItem, Context, Entity, PathPromptOptions, Subscription, Window,
+};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -87,14 +92,14 @@ pub(super) struct WireWorkflowOutcome {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct WireWorkflowStep {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) mode: String,
-    pub(super) by: String,
-    pub(super) hand_in: String,
+pub(crate) struct WireWorkflowStep {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) mode: String,
+    pub(crate) by: String,
+    pub(crate) hand_in: String,
     #[serde(default)]
-    pub(super) you_review: bool,
+    pub(crate) you_review: bool,
     pub(super) role: Option<String>,
     pub(super) hint: Option<String>,
     #[serde(default)]
@@ -104,34 +109,426 @@ pub(super) struct WireWorkflowStep {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct WireWorkflowItem {
+pub(super) struct WireAstOutcome {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) to: Vec<String>,
+    #[serde(default)]
+    pub(super) end: Option<String>,
+    #[serde(default)]
+    pub(super) limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WireAstTools {
+    #[serde(default)]
+    pub(super) mcp: Vec<String>,
+    #[serde(default)]
+    pub(super) skills: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WireAstStep {
     pub(super) id: String,
     pub(super) name: String,
+    pub(super) mode: String,
+    pub(super) output: String,
+    #[serde(default)]
+    pub(super) prompt: String,
+    #[serde(default)]
+    pub(super) role: String,
+    #[serde(default)]
+    pub(super) host: String,
+    #[serde(default)]
+    pub(super) project: String,
+    #[serde(default)]
+    pub(super) hint: String,
+    #[serde(default)]
+    pub(super) you_review: bool,
+    #[serde(default)]
+    pub(super) tools: WireAstTools,
+    #[serde(default)]
+    pub(super) outcomes: Vec<WireAstOutcome>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WireAstMeta {
+    #[serde(default)]
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) short_name: String,
+    #[serde(default)]
+    pub(super) description: String,
+    #[serde(default)]
+    pub(super) when: String,
+    #[serde(default)]
+    pub(super) send_back_limit: u32,
+    #[serde(default)]
+    pub(super) max_rounds: Option<u32>,
+    #[serde(default)]
+    pub(super) max_duration_minutes: Option<u32>,
+    #[serde(default)]
+    pub(super) locales_count: usize,
+    #[serde(default)]
+    pub(super) has_comments: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum YamlDiffKind {
+    Context,
+    Removed,
+    Added,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct YamlDiffLine {
+    pub(super) kind: YamlDiffKind,
+    pub(super) old_line: Option<usize>,
+    pub(super) new_line: Option<usize>,
+    pub(super) text: String,
+}
+
+/// Computes a bounded LCS line diff between two YAML texts for approval/update review.
+pub(super) fn compute_yaml_diff_lines(before: &str, after: &str) -> Vec<YamlDiffLine> {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let n = a.len();
+    let m = b.len();
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+    // Keep DP table strictly bounded so very large files never block the UI thread.
+    if n.saturating_mul(m) > 200_000 {
+        let mut out = Vec::with_capacity(n + m);
+        for (i, line) in a.iter().enumerate() {
+            out.push(YamlDiffLine {
+                kind: YamlDiffKind::Removed,
+                old_line: Some(i + 1),
+                new_line: None,
+                text: (*line).to_owned(),
+            });
+        }
+        for (j, line) in b.iter().enumerate() {
+            out.push(YamlDiffLine {
+                kind: YamlDiffKind::Added,
+                old_line: None,
+                new_line: Some(j + 1),
+                text: (*line).to_owned(),
+            });
+        }
+        return out;
+    }
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * cols + j] = if a[i] == b[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let mut out = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(YamlDiffLine {
+                kind: YamlDiffKind::Context,
+                old_line: Some(i + 1),
+                new_line: Some(j + 1),
+                text: a[i].to_owned(),
+            });
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            out.push(YamlDiffLine {
+                kind: YamlDiffKind::Removed,
+                old_line: Some(i + 1),
+                new_line: None,
+                text: a[i].to_owned(),
+            });
+            i += 1;
+        } else {
+            out.push(YamlDiffLine {
+                kind: YamlDiffKind::Added,
+                old_line: None,
+                new_line: Some(j + 1),
+                text: b[j].to_owned(),
+            });
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(YamlDiffLine {
+            kind: YamlDiffKind::Removed,
+            old_line: Some(i + 1),
+            new_line: None,
+            text: a[i].to_owned(),
+        });
+        i += 1;
+    }
+    while j < m {
+        out.push(YamlDiffLine {
+            kind: YamlDiffKind::Added,
+            old_line: None,
+            new_line: Some(j + 1),
+            text: b[j].to_owned(),
+        });
+        j += 1;
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DagStage {
+    pub(super) step_indices: Vec<usize>,
+}
+
+/// Groups workflow AST steps into topological DAG layers (parallel fan-outs share a stage),
+/// ignoring back-edges (`target_idx <= src_idx`) so cycles stay acyclic for visual layout.
+pub(super) fn compute_workflow_dag_stages(steps: &[WireAstStep]) -> Vec<DagStage> {
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let index_by_id: HashMap<&str, usize> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let mut layer = vec![0usize; steps.len()];
+    for (src_idx, step) in steps.iter().enumerate() {
+        let mut forward_targets: Vec<usize> = Vec::new();
+        for outcome in &step.outcomes {
+            for target_id in &outcome.to {
+                if let Some(&dst_idx) = index_by_id.get(target_id.as_str())
+                    && dst_idx > src_idx
+                    && !forward_targets.contains(&dst_idx)
+                {
+                    forward_targets.push(dst_idx);
+                }
+            }
+        }
+        for dst_idx in forward_targets {
+            let candidate = layer[src_idx] + 1;
+            if candidate > layer[dst_idx] {
+                layer[dst_idx] = candidate;
+            }
+        }
+    }
+    let max_layer = layer.iter().copied().max().unwrap_or(0);
+    let mut stages: Vec<DagStage> = (0..=max_layer)
+        .map(|_| DagStage {
+            step_indices: Vec::new(),
+        })
+        .collect();
+    for (idx, l) in layer.into_iter().enumerate() {
+        stages[l].step_indices.push(idx);
+    }
+    stages.retain(|s| !s.step_indices.is_empty());
+    stages
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WirePendingVersionSummary {
+    pub(super) hash: String,
+    #[serde(default)]
+    pub(super) version: Option<String>,
+    #[serde(default)]
+    pub(super) edited: bool,
+    #[serde(default)]
+    pub(super) keepable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WirePendingVersionRead {
+    pub(super) hash: String,
+    #[serde(default)]
+    pub(super) version: Option<String>,
+    #[serde(default)]
+    pub(super) edited: bool,
+    #[serde(default)]
+    pub(super) keepable: bool,
+    #[serde(default)]
+    pub(super) text: Option<String>,
+    #[serde(default)]
+    pub(super) reviewable: bool,
+    #[serde(default)]
+    pub(super) review_blocked_reason: Option<String>,
+    #[serde(default)]
+    pub(super) problems: Vec<WireWorkflowProblem>,
+    #[serde(default)]
+    pub(super) step_count: usize,
+    #[serde(default)]
+    pub(super) diff_summary: Option<WireReviewSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WireCommunityWorkflowPreview {
+    pub(super) name: String,
+    #[serde(default)]
     pub(super) short_name: Option<String>,
     #[serde(default)]
     pub(super) description: String,
+    #[serde(default)]
     pub(super) when: Option<String>,
+    #[serde(default)]
+    pub(super) step_count: usize,
+    #[serde(default)]
+    pub(super) send_back_limit: Option<u64>,
+    #[serde(default)]
+    pub(super) max_rounds: Option<u64>,
+    #[serde(default)]
+    pub(super) max_duration_minutes: Option<u64>,
+    #[serde(default)]
+    pub(super) steps: Vec<WireWorkflowStep>,
+    #[serde(default)]
+    pub(super) mcp_tools: Vec<String>,
+    #[serde(default)]
+    pub(super) skills: Vec<String>,
+    #[serde(default)]
+    pub(super) remote_hosts: Vec<String>,
+    #[serde(default)]
+    pub(super) agent_step_count: usize,
+    #[serde(default)]
+    pub(super) human_gate_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CommunityWorkflowView {
+    pub(super) listing_id: String,
+    pub(super) loading: bool,
+    pub(super) error: Option<String>,
+    pub(super) version: Option<String>,
+    pub(super) problem: Option<String>,
+    pub(super) workflow: Option<WireCommunityWorkflowPreview>,
+    pub(super) installed_workflow_id: Option<String>,
+    pub(super) installed_version: Option<String>,
+    pub(super) taken_down: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireWorkflowItem {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) short_name: Option<String>,
+    #[serde(default)]
+    pub(crate) description: String,
+    pub(crate) when: Option<String>,
     pub(super) format: Option<i64>,
     pub(super) source: String,
     #[serde(default)]
-    pub(super) read_only: bool,
+    pub(super) origin_kind: Option<String>,
+    #[serde(default)]
+    pub(super) community_listing_id: Option<String>,
+    #[serde(default)]
+    pub(super) community_handle: Option<String>,
+    #[serde(default)]
+    pub(super) community_version: Option<String>,
+    #[serde(default)]
+    pub(super) github_url: Option<String>,
+    #[serde(default)]
+    pub(super) file_name: Option<String>,
+    #[serde(default)]
+    pub(crate) read_only: bool,
     #[serde(default)]
     pub(super) removable: bool,
     pub(super) plugin_name: Option<String>,
+    #[serde(default)]
+    pub(super) hash: Option<String>,
     pub(super) approval: String,
     #[serde(default = "default_true")]
     pub(super) enabled: bool,
     #[serde(default)]
-    pub(super) usable: bool,
+    pub(crate) usable: bool,
     #[serde(default)]
-    pub(super) step_count: usize,
+    pub(super) edited: bool,
+    #[serde(default)]
+    pub(super) kept: bool,
+    #[serde(default)]
+    pub(super) pending: Option<WirePendingVersionSummary>,
+    #[serde(default)]
+    pub(crate) step_count: usize,
     pub(super) send_back_limit: Option<u64>,
     pub(super) max_rounds: Option<u64>,
     pub(super) max_duration_minutes: Option<u64>,
     #[serde(default)]
     pub(super) problems: Vec<WireWorkflowProblem>,
     #[serde(default)]
-    pub(super) steps: Vec<WireWorkflowStep>,
+    pub(crate) steps: Vec<WireWorkflowStep>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireRoleCheckStep {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) host: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireMissingRole {
+    pub(crate) role: String,
+    #[serde(default)]
+    pub(crate) steps: Vec<WireRoleCheckStep>,
+    #[serde(default)]
+    pub(crate) same_name_agent: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireUncheckedRoles {
+    #[serde(default)]
+    pub(crate) host: Option<String>,
+    pub(crate) why: String,
+    #[serde(default)]
+    pub(crate) steps: Vec<WireRoleCheckStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoleCheckReport {
+    pub(crate) workflow_id: String,
+    pub(crate) missing: Vec<WireMissingRole>,
+    pub(crate) unchecked: Vec<WireUncheckedRoles>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UndoApproveNotice {
+    pub(super) workflow_id: String,
+    pub(super) copy_id: String,
+    pub(super) name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireWorkflowSuggestion {
+    pub(crate) id: String,
+    pub(crate) session_id: String,
+    pub(crate) purpose: String,
+    pub(crate) workflow_name: String,
+    #[serde(default)]
+    pub(crate) workflow_description: String,
+    #[serde(default)]
+    pub(crate) step_count: usize,
+    pub(crate) approves: bool,
+    #[serde(default)]
+    pub(crate) task: String,
+    pub(crate) agent_id: String,
+    pub(crate) answer_kind: String,
+    #[serde(default)]
+    pub(crate) started_task_id: Option<String>,
+    #[serde(default)]
+    pub(crate) saved_workflow_id: Option<String>,
+    #[serde(default)]
+    pub(crate) revoked_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -165,6 +562,10 @@ pub(super) struct WireReviewSummary {
     pub(super) tools_added_mcp: Vec<String>,
     #[serde(default)]
     pub(super) tools_added_skills: Vec<String>,
+    #[serde(default)]
+    pub(super) pins_kept: Vec<String>,
+    #[serde(default)]
+    pub(super) pins_dropped: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -206,6 +607,8 @@ impl WorkflowFilter {
 pub(super) enum WorkflowMode {
     #[default]
     Browse,
+    Add,
+    Community(String),
     Create,
     Edit(String),
     Start(String),
@@ -220,11 +623,27 @@ pub(super) struct UnsavedEditorDraft {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReviewSnapshot {
     pub(super) workflow_id: String,
+    pub(super) approved_text: Option<String>,
     pub(super) review_hash: Option<String>,
     pub(super) reviewable: bool,
     pub(super) blocked_reason: Option<String>,
+    pub(super) pending: Option<WirePendingVersionRead>,
     pub(super) summary: WireReviewSummary,
-    pub(super) confirm_open: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EditorViewMode {
+    #[default]
+    Split,
+    Visual,
+    Yaml,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EditorInspectorTab {
+    #[default]
+    Step,
+    Workflow,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -234,6 +653,131 @@ pub(super) struct ValidationReport {
     pub(super) syntax_error: Option<String>,
     pub(super) problems: Vec<WireWorkflowProblem>,
     pub(super) step_count: usize,
+    pub(super) format: Option<u8>,
+    pub(super) steps: Vec<WireWorkflowStep>,
+    pub(super) ast_meta: Option<WireAstMeta>,
+    pub(super) ast_steps: Vec<WireAstStep>,
+}
+
+pub(super) struct AstEditRequest {
+    pub(super) op: &'static str,
+    pub(super) step_id: Option<String>,
+    pub(super) mode: Option<&'static str>,
+    pub(super) direction: Option<i8>,
+    pub(super) name: Option<String>,
+    pub(super) target_node_id: Option<String>,
+    pub(super) step_patch: Option<Value>,
+    pub(super) meta_patch: Option<Value>,
+}
+
+impl AstEditRequest {
+    pub(super) fn add_step(
+        after_step_id: Option<String>,
+        mode: &'static str,
+        name: String,
+    ) -> Self {
+        Self {
+            op: "addStep",
+            step_id: after_step_id,
+            mode: Some(mode),
+            direction: None,
+            name: Some(name),
+            target_node_id: None,
+            step_patch: None,
+            meta_patch: None,
+        }
+    }
+
+    pub(super) fn add_parallel_split(step_id: String) -> Self {
+        Self {
+            op: "addParallelSplit",
+            step_id: Some(step_id),
+            mode: None,
+            direction: None,
+            name: None,
+            target_node_id: None,
+            step_patch: None,
+            meta_patch: None,
+        }
+    }
+
+    pub(super) fn move_step(step_id: String, direction: i8) -> Self {
+        Self {
+            op: "moveStep",
+            step_id: Some(step_id),
+            mode: None,
+            direction: Some(direction),
+            name: None,
+            target_node_id: None,
+            step_patch: None,
+            meta_patch: None,
+        }
+    }
+
+    pub(super) fn remove_step(step_id: String) -> Self {
+        Self {
+            op: "removeStep",
+            step_id: Some(step_id),
+            mode: None,
+            direction: None,
+            name: None,
+            target_node_id: None,
+            step_patch: None,
+            meta_patch: None,
+        }
+    }
+
+    pub(super) fn upgrade_to_v2() -> Self {
+        Self {
+            op: "upgradeToV2",
+            step_id: None,
+            mode: None,
+            direction: None,
+            name: None,
+            target_node_id: None,
+            step_patch: None,
+            meta_patch: None,
+        }
+    }
+
+    pub(super) fn patch_step(step_id: String, patch: Value) -> Self {
+        Self {
+            op: "patchStep",
+            step_id: Some(step_id),
+            mode: None,
+            direction: None,
+            name: None,
+            target_node_id: None,
+            step_patch: Some(patch),
+            meta_patch: None,
+        }
+    }
+
+    pub(super) fn patch_meta(patch: Value) -> Self {
+        Self {
+            op: "patchMeta",
+            step_id: None,
+            mode: None,
+            direction: None,
+            name: None,
+            target_node_id: None,
+            step_patch: None,
+            meta_patch: Some(patch),
+        }
+    }
+
+    pub(super) fn connect_steps(step_id: String, target_node_id: String) -> Self {
+        Self {
+            op: "connectSteps",
+            step_id: Some(step_id),
+            mode: None,
+            direction: None,
+            name: None,
+            target_node_id: Some(target_node_id),
+            step_patch: None,
+            meta_patch: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,7 +799,14 @@ pub(super) struct StartDraft {
     pub(super) agent_id: String,
     pub(super) title: String,
     pub(super) text: String,
-    pub(super) confirm_open: bool,
+    pub(super) permission_mode: Option<String>,
+    pub(super) step_model_auto: bool,
+    pub(super) max_rounds: Option<u32>,
+    pub(super) max_duration_minutes: Option<u32>,
+    pub(super) worktree_enabled: bool,
+    pub(super) ignore_plan_limits: bool,
+    pub(super) role_check: Option<RoleCheckReport>,
+    pub(super) roles_checked_for: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,14 +823,65 @@ struct ReadPending {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanPending {
+    id: usize,
+    token: u32,
+    plan_id: String,
+    from_composer: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RoleCheckPending {
+    id: usize,
+    token: u32,
+    workflow_id: String,
+    auto_start: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SuggestionsPending {
+    id: usize,
+    token: u32,
+    session_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SuggestionFilePending {
+    id: usize,
+    token: u32,
+    suggestion_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommunityPending {
+    id: usize,
+    token: u32,
+    listing_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComposerPendingStart {
+    workflow_id: String,
+    project_path: String,
+    agent_id: String,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MutationKind {
+    Add,
+    AddCommunity { listing_id: String, update: bool },
     Save,
+    Update(String),
     Approve(String),
+    KeepMine(String),
+    UndoApprove(String),
     Duplicate,
     Remove(String),
     SetEnabled,
     Pin,
     Start(String),
+    AnswerSuggestion(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +896,22 @@ pub(super) struct WorkflowInputs {
     pub(super) yaml: Entity<TextareaState>,
     pub(super) start_title: Entity<InputState>,
     pub(super) start_text: Entity<TextareaState>,
+    pub(super) add_url: Entity<InputState>,
+    pub(super) add_file_name: Entity<InputState>,
+    pub(super) add_file_yaml: Entity<TextareaState>,
+    pub(super) ai_plan_prompt: Entity<InputState>,
+    pub(super) step_name: Entity<InputState>,
+    pub(super) step_id: Entity<InputState>,
+    pub(super) step_prompt: Entity<TextareaState>,
+    pub(super) step_role: Entity<InputState>,
+    pub(super) step_host: Entity<InputState>,
+    pub(super) step_project: Entity<InputState>,
+    pub(super) step_hint: Entity<InputState>,
+    pub(super) step_tool_tag: Entity<InputState>,
+    pub(super) meta_name: Entity<InputState>,
+    pub(super) meta_short_name: Entity<InputState>,
+    pub(super) meta_description: Entity<InputState>,
+    pub(super) meta_when: Entity<InputState>,
     pub(super) last_zh: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
@@ -307,12 +925,23 @@ pub(crate) struct State {
     load_error: Option<String>,
     action_error: Option<String>,
     action_notice: Option<String>,
+    undo_approve: Option<UndoApproveNotice>,
+    /// Set when an external install (e.g. Marketplace `add.installWorkflow`) invalidated the list
+    /// while another list request was in flight or before the Workflows tab was opened.
+    pending_install_refresh: bool,
     list_pending: Option<PendingSlot>,
     options_pending: Option<PendingSlot>,
     read_pending: Option<ReadPending>,
     validate_pending: Option<PendingSlot>,
+    ast_edit_pending: Option<PendingSlot>,
+    plan_pending: Option<PlanPending>,
+    role_check_pending: Option<RoleCheckPending>,
+    suggestions_pending: Option<SuggestionsPending>,
+    suggestion_file_pending: Option<SuggestionFilePending>,
+    community_pending: Option<CommunityPending>,
     mutation_pending: Option<MutationPending>,
     detached_mutations: Vec<MutationPending>,
+    plan_seq: u64,
     workflows: Vec<WireWorkflowItem>,
     options_loaded: bool,
     options_error: Option<String>,
@@ -323,17 +952,33 @@ pub(crate) struct State {
     selected_id: Option<String>,
     narrow_detail_open: bool,
     mode: WorkflowMode,
+    add_tab_file: bool,
+    community: Option<CommunityWorkflowView>,
     loaded_yaml_for: Option<String>,
     loaded_yaml: Option<String>,
     read_error: Option<String>,
     review: Option<ReviewSnapshot>,
+    review_show_full_yaml: bool,
     confirm_remove_id: Option<String>,
     yaml_preview_open: bool,
     editor_yaml: String,
     editor_dirty: bool,
+    editor_view_mode: EditorViewMode,
+    editor_inspector_tab: EditorInspectorTab,
+    editor_selected_step_id: Option<String>,
+    yaml_undo_stack: Vec<String>,
+    yaml_redo_stack: Vec<String>,
+    pending_run_after_save: bool,
     stashed_draft: Option<UnsavedEditorDraft>,
     validation: ValidationReport,
+    last_plan_summary: Option<String>,
+    last_plan_yaml: Option<String>,
     start_draft: StartDraft,
+    composer_pending_start: Option<ComposerPendingStart>,
+    suggestions_by_session: HashMap<String, Vec<WireWorkflowSuggestion>>,
+    suggestions_loaded_sessions: HashSet<String>,
+    suggestion_permission_modes: HashMap<String, &'static str>,
+    suggestion_file_preview: Option<(String, String)>,
     inputs: Option<WorkflowInputs>,
     syncing_inputs: bool,
 }
@@ -359,13 +1004,79 @@ struct ReadPayload {
     workflow: WireWorkflowItem,
     text: Option<String>,
     #[serde(default)]
+    approved_text: Option<String>,
+    #[serde(default)]
     review_hash: Option<String>,
     #[serde(default)]
     reviewable: bool,
     #[serde(default)]
     review_blocked_reason: Option<String>,
     #[serde(default)]
+    pending: Option<WirePendingVersionRead>,
+    #[serde(default)]
     review_summary: WireReviewSummary,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanPayload {
+    yaml: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    problems: Vec<WireWorkflowProblem>,
+    #[serde(default)]
+    valid: bool,
+    #[serde(default)]
+    step_count: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoleCheckPayload {
+    #[serde(default)]
+    missing: Vec<WireMissingRole>,
+    #[serde(default)]
+    unchecked: Vec<WireUncheckedRoles>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SuggestionsPayload {
+    session_id: String,
+    #[serde(default)]
+    suggestions: Vec<WireWorkflowSuggestion>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SuggestionFilePayload {
+    id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerSuggestionPayload {
+    suggestion: WireWorkflowSuggestion,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommunityWorkflowPayload {
+    id: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    problem: Option<String>,
+    #[serde(default)]
+    workflow: Option<WireCommunityWorkflowPreview>,
+    #[serde(default)]
+    installed_workflow_id: Option<String>,
+    #[serde(default)]
+    installed_version: Option<String>,
+    #[serde(default)]
+    taken_down: bool,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +1088,38 @@ struct ValidatePayload {
     problems: Vec<WireWorkflowProblem>,
     #[serde(default)]
     step_count: usize,
+    #[serde(default)]
+    format: Option<u8>,
+    #[serde(default)]
+    steps: Vec<WireWorkflowStep>,
+    #[serde(default)]
+    ast_meta: Option<WireAstMeta>,
+    #[serde(default)]
+    ast_steps: Vec<WireAstStep>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EditAstPayload {
+    text: String,
+    #[serde(default)]
+    changed: bool,
+    #[serde(default)]
+    selected_step_id: Option<String>,
+    valid: bool,
+    syntax_error: Option<String>,
+    #[serde(default)]
+    problems: Vec<WireWorkflowProblem>,
+    #[serde(default)]
+    step_count: usize,
+    #[serde(default)]
+    format: Option<u8>,
+    #[serde(default)]
+    steps: Vec<WireWorkflowStep>,
+    #[serde(default)]
+    ast_meta: Option<WireAstMeta>,
+    #[serde(default)]
+    ast_steps: Vec<WireAstStep>,
 }
 
 #[derive(Deserialize)]
@@ -426,6 +1169,10 @@ struct RemovePayload {
 struct MutationRefreshPayload {
     workflow: WireWorkflowItem,
     #[serde(default)]
+    replaced_copy: Option<String>,
+    #[serde(default)]
+    changed: bool,
+    #[serde(default)]
     refreshed: bool,
     #[serde(default)]
     workflows: Option<Vec<WireWorkflowItem>>,
@@ -444,13 +1191,125 @@ struct ApplyEffects {
     changed: bool,
     reload_list: bool,
     sync_editor_yaml: bool,
+    sync_inspector_inputs: bool,
     sync_start_inputs: bool,
     open_task_id: Option<String>,
     open_read_for: Option<String>,
+    open_start_for: Option<String>,
+    validate_editor_yaml: bool,
+    proceed_start_after_roles: bool,
     notice: Option<&'static str>,
 }
 
 impl State {
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(crate) fn usable_workflows(&self) -> Vec<&WireWorkflowItem> {
+        self.workflows.iter().filter(|w| w.usable).collect()
+    }
+
+    pub(crate) fn is_planning(&self) -> bool {
+        self.plan_pending.is_some()
+    }
+
+    pub(super) fn is_ast_editing(&self) -> bool {
+        self.ast_edit_pending.is_some()
+    }
+
+    pub(super) fn push_editor_undo(&mut self) {
+        if self
+            .yaml_undo_stack
+            .last()
+            .is_some_and(|last| last == &self.editor_yaml)
+        {
+            return;
+        }
+        if self.yaml_undo_stack.len() >= 64 {
+            self.yaml_undo_stack.remove(0);
+        }
+        self.yaml_undo_stack.push(self.editor_yaml.clone());
+        self.yaml_redo_stack.clear();
+    }
+
+    pub(super) fn clear_editor_history(&mut self) {
+        self.yaml_undo_stack.clear();
+        self.yaml_redo_stack.clear();
+        self.editor_selected_step_id = None;
+    }
+
+    pub(crate) fn is_checking_roles(&self) -> bool {
+        self.role_check_pending.is_some()
+    }
+
+    pub(crate) fn composer_role_check(&self, workflow_id: &str) -> Option<&RoleCheckReport> {
+        self.start_draft
+            .role_check
+            .as_ref()
+            .filter(|r| r.workflow_id == workflow_id)
+    }
+
+    pub(crate) fn composer_roles_seen(&self, workflow_id: &str) -> bool {
+        self.start_draft.roles_checked_for.as_deref() == Some(workflow_id)
+    }
+
+    pub(crate) fn last_plan_summary(&self) -> Option<&str> {
+        self.last_plan_summary.as_deref()
+    }
+
+    pub(crate) fn last_plan_yaml(&self) -> Option<&str> {
+        self.last_plan_yaml.as_deref()
+    }
+
+    pub(crate) fn session_suggestions(&self, session_id: &str) -> &[WireWorkflowSuggestion] {
+        self.suggestions_by_session
+            .get(session_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn other_session_suggestions(
+        &self,
+        exclude_session_id: Option<&str>,
+    ) -> Vec<&WireWorkflowSuggestion> {
+        let mut items: Vec<&WireWorkflowSuggestion> = self
+            .suggestions_by_session
+            .iter()
+            .filter(|(sid, _)| exclude_session_id != Some(sid.as_str()))
+            .flat_map(|(_, list)| list.iter())
+            .collect();
+        items.sort_by(|a, b| {
+            a.session_id
+                .cmp(&b.session_id)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
+    }
+
+    pub(super) fn is_suggestion_file_loading(&self, suggestion_id: &str) -> bool {
+        self.suggestion_file_pending
+            .as_ref()
+            .is_some_and(|p| p.suggestion_id == suggestion_id)
+    }
+
+    pub(super) fn suggestion_file_for(&self, suggestion_id: &str) -> Option<&str> {
+        self.suggestion_file_preview
+            .as_ref()
+            .filter(|(id, _)| id == suggestion_id)
+            .map(|(_, text)| text.as_str())
+    }
+
+    pub(super) fn is_answering_suggestion(&self, suggestion_id: &str) -> bool {
+        self.mutation_pending.as_ref().is_some_and(
+            |p| matches!(&p.kind, MutationKind::AnswerSuggestion(id) if id == suggestion_id),
+        )
+    }
+
+    pub(super) fn suggestion_permission_mode(&self, suggestion_id: &str) -> Option<&'static str> {
+        self.suggestion_permission_modes.get(suggestion_id).copied()
+    }
+
     pub(super) fn is_list_loading(&self) -> bool {
         self.list_pending.is_some()
     }
@@ -471,7 +1330,7 @@ impl State {
         self.validate_pending.is_some()
     }
 
-    pub(super) fn is_mutating(&self) -> bool {
+    pub(crate) fn is_mutating(&self) -> bool {
         self.mutation_pending.is_some()
     }
 
@@ -480,7 +1339,7 @@ impl State {
         self.workflows.iter().find(|w| w.id == id)
     }
 
-    pub(super) fn workflow_by_id(&self, id: &str) -> Option<&WireWorkflowItem> {
+    pub(crate) fn workflow_by_id(&self, id: &str) -> Option<&WireWorkflowItem> {
         self.workflows.iter().find(|w| w.id == id)
     }
 
@@ -498,7 +1357,7 @@ impl State {
             .unwrap_or(id)
     }
 
-    pub(super) fn default_selectable_agent_id(&self) -> String {
+    pub(crate) fn default_selectable_agent_id(&self) -> String {
         self.agents
             .iter()
             .find(|a| a.selectable())
@@ -558,10 +1417,6 @@ impl State {
                 self.start_draft.project_guard =
                     Some(StartProjectGuard::Unavailable { path: invalid_path });
             }
-            self.start_draft.confirm_open = false;
-        }
-        if self.start_draft.project_guard.is_some() {
-            self.start_draft.confirm_open = false;
         }
     }
 
@@ -586,7 +1441,6 @@ impl State {
                 incoming_path: project_path,
                 incoming_draft_text: safe_draft,
             });
-            self.start_draft.confirm_open = false;
             self.action_error = None;
             self.validate_start_project();
             return false;
@@ -594,7 +1448,6 @@ impl State {
 
         self.start_draft.project_path = project_path;
         self.start_draft.project_guard = None;
-        self.start_draft.confirm_open = false;
         self.action_error = None;
         self.validate_start_project();
         if let Some(draft) = safe_draft {
@@ -610,7 +1463,6 @@ impl State {
         }
         self.start_draft.project_path = project_path;
         self.start_draft.project_guard = None;
-        self.start_draft.confirm_open = false;
         self.action_error = None;
         true
     }
@@ -632,7 +1484,6 @@ impl State {
         }
         self.start_draft.project_path = incoming_path;
         self.start_draft.project_guard = None;
-        self.start_draft.confirm_open = false;
         self.action_error = None;
         self.start_draft.title.clear();
         self.start_draft.text = incoming_draft_text.unwrap_or_default();
@@ -685,7 +1536,6 @@ impl State {
             review.review_hash = None;
             review.reviewable = false;
             review.blocked_reason = Some("stale".into());
-            review.confirm_open = false;
         }
     }
 
@@ -733,7 +1583,9 @@ impl State {
         {
             self.default_yaml = yaml;
         }
-        if let Some(sel) = self.selected_id.as_deref()
+        let preserve_pending_selection = self.dirty && self.pending_install_refresh;
+        if !preserve_pending_selection
+            && let Some(sel) = self.selected_id.as_deref()
             && !self.workflows.iter().any(|w| w.id == sel)
         {
             self.selected_id = None;
@@ -752,6 +1604,24 @@ impl State {
             && let Some(first) = self.workflows.first()
         {
             self.selected_id = Some(first.id.clone());
+        }
+        // Only invalidate the cached review snapshot when the selected workflow's own hash or
+        // pending-version hash actually changed (never force re-review for unrelated library edits).
+        if let Some(review) = &self.review
+            && let Some(wf) = self
+                .workflows
+                .iter()
+                .find(|w| w.id == review.workflow_id)
+                .cloned()
+        {
+            let main_changed =
+                wf.hash.is_some() && review.review_hash.as_deref() != wf.hash.as_deref();
+            let pending_changed = wf.pending.as_ref().map(|p| p.hash.as_str())
+                != review.pending.as_ref().map(|p| p.hash.as_str());
+            if main_changed || pending_changed {
+                let id = wf.id;
+                self.mark_review_stale(Some(&id));
+            }
         }
     }
 
@@ -773,7 +1643,18 @@ impl State {
                 .any(|a| a.selectable() && a.id == self.start_draft.agent_id)
         {
             self.start_draft.agent_id = self.default_selectable_agent_id();
-            self.start_draft.confirm_open = false;
+        }
+    }
+
+    fn upsert_suggestion(&mut self, item: WireWorkflowSuggestion) {
+        let list = self
+            .suggestions_by_session
+            .entry(item.session_id.clone())
+            .or_default();
+        if let Some(existing) = list.iter_mut().find(|s| s.id == item.id) {
+            *existing = item;
+        } else {
+            list.push(item);
         }
     }
 
@@ -794,6 +1675,8 @@ impl State {
         self.options_pending = None;
         self.read_pending = None;
         self.validate_pending = None;
+        self.suggestions_pending = None;
+        self.suggestion_file_pending = None;
         // Preserve in-flight global writes so late completions still report feedback and refresh
         // the library without blocking the newly active row or clearing its newer pending slot.
         if let Some(pending) = self.mutation_pending.take() {
@@ -809,11 +1692,7 @@ impl State {
         self.load_error = None;
         self.action_error = None;
         self.read_error = None;
-        self.start_draft.confirm_open = false;
         self.confirm_remove_id = None;
-        if let Some(review) = &mut self.review {
-            review.confirm_open = false;
-        }
     }
 
     fn apply_mutation_result(
@@ -838,8 +1717,13 @@ impl State {
                                     syntax_error: saved.syntax_error,
                                     problems: saved.problems,
                                     step_count: 0,
+                                    format: None,
+                                    steps: Vec::new(),
+                                    ast_meta: None,
+                                    ast_steps: Vec::new(),
                                 };
                                 self.action_error = Some("yaml_invalid".into());
+                                self.pending_run_after_save = false;
                             }
                             if !on_active_row {
                                 fx.notice = Some("save_failed");
@@ -868,12 +1752,27 @@ impl State {
                                 }
                                 self.mark_review_stale(Some(&wf_id));
                             } else {
+                                let wf_steps = self
+                                    .workflow_by_id(&wf_id)
+                                    .map(|w| w.steps.clone())
+                                    .unwrap_or_default();
+                                let wf_format = self
+                                    .workflow_by_id(&wf_id)
+                                    .and_then(|w| w.format)
+                                    .and_then(|v| u8::try_from(v).ok());
+                                let wf_usable =
+                                    self.workflow_by_id(&wf_id).is_some_and(|w| w.usable);
+                                let run_after = std::mem::take(&mut self.pending_run_after_save);
                                 self.validation = ValidationReport {
                                     checked: true,
                                     valid: !has_problems,
                                     syntax_error: None,
                                     problems: saved.problems,
                                     step_count,
+                                    format: wf_format,
+                                    steps: wf_steps,
+                                    ast_meta: None,
+                                    ast_steps: Vec::new(),
                                 };
                                 self.selected_id = Some(wf_id.clone());
                                 self.review = None;
@@ -891,8 +1790,12 @@ impl State {
                                     self.loaded_yaml_for = Some(wf_id.clone());
                                     self.loaded_yaml = saved.text;
                                     self.narrow_detail_open = true;
-                                    // Always re-read after save so approval review uses authoritative hash + diff.
-                                    fx.open_read_for = Some(wf_id);
+                                    if run_after && wf_usable {
+                                        fx.open_start_for = Some(wf_id);
+                                    } else {
+                                        // Always re-read after save so approval review uses authoritative hash + diff.
+                                        fx.open_read_for = Some(wf_id);
+                                    }
                                 } else {
                                     self.loaded_yaml_for = None;
                                     self.loaded_yaml = None;
@@ -925,17 +1828,165 @@ impl State {
                     // Preserve editor draft intact on host error.
                     if !detached {
                         self.action_error = Some(code);
+                        self.pending_run_after_save = false;
                     }
                     if !on_active_row {
                         fx.notice = Some("save_failed");
                     }
                 }
             },
+            MutationKind::Add => match result {
+                Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
+                    Ok(res) => {
+                        let new_id = res.workflow.id.clone();
+                        if res.refreshed
+                            && let Some(wfs) = res.workflows
+                        {
+                            self.apply_library_snapshot(wfs, res.default_yaml);
+                        } else {
+                            self.upsert_workflow(res.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if !detached {
+                            self.selected_id = Some(new_id.clone());
+                            self.review = None;
+                            self.action_error = None;
+                            self.mode = WorkflowMode::Browse;
+                            if on_active_row {
+                                self.narrow_detail_open = true;
+                                fx.open_read_for = Some(new_id);
+                            }
+                        }
+                        fx.notice = Some("added");
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("mutation_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some("mutation_failed");
+                    }
+                }
+            },
+            MutationKind::AddCommunity { listing_id, update } => match result {
+                Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
+                    Ok(res) => {
+                        let new_id = res.workflow.id.clone();
+                        let new_ver = res.workflow.community_version.clone();
+                        let approved_now = res.workflow.approval == "approved";
+                        if res.refreshed
+                            && let Some(wfs) = res.workflows
+                        {
+                            self.apply_library_snapshot(wfs, res.default_yaml);
+                        } else {
+                            self.upsert_workflow(res.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if let Some(comm) = &mut self.community
+                            && comm.listing_id == listing_id
+                        {
+                            comm.installed_workflow_id = Some(new_id.clone());
+                            comm.installed_version = new_ver;
+                        }
+                        if !detached {
+                            self.selected_id = Some(new_id.clone());
+                            self.review = None;
+                            self.action_error = None;
+                            self.mode = WorkflowMode::Browse;
+                            if on_active_row {
+                                self.narrow_detail_open = true;
+                                fx.open_read_for = Some(new_id);
+                            }
+                        }
+                        fx.notice = Some(if update {
+                            "community_updated"
+                        } else if approved_now {
+                            "community_installed_approved"
+                        } else {
+                            "community_installed"
+                        });
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("mutation_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some("mutation_failed");
+                    }
+                }
+            },
+            MutationKind::Update(wf_id) => match result {
+                Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
+                    Ok(res) => {
+                        let changed = res.changed;
+                        if res.refreshed
+                            && let Some(wfs) = res.workflows
+                        {
+                            self.apply_library_snapshot(wfs, res.default_yaml);
+                        } else {
+                            self.upsert_workflow(res.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if on_active_row {
+                            fx.open_read_for = Some(wf_id);
+                        }
+                        fx.notice = Some(if changed {
+                            "update_changed"
+                        } else {
+                            "update_same"
+                        });
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                }
+            },
             MutationKind::Approve(wf_id) => match result {
                 Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
                     Ok(res) => {
+                        let wf_name = res.workflow.name.clone();
+                        let replaced_copy = res.replaced_copy;
                         if !detached {
                             self.action_error = None;
+                            self.undo_approve = replaced_copy.map(|copy_id| UndoApproveNotice {
+                                workflow_id: wf_id.clone(),
+                                copy_id,
+                                name: wf_name,
+                            });
                         }
                         if self.review.as_ref().is_some_and(|r| r.workflow_id == wf_id) {
                             self.review = None;
@@ -984,6 +2035,122 @@ impl State {
                         } else {
                             "mutation_failed"
                         });
+                    }
+                }
+            },
+            MutationKind::KeepMine(wf_id) => match result {
+                Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
+                    Ok(res) => {
+                        if !detached {
+                            self.action_error = None;
+                        }
+                        if self.review.as_ref().is_some_and(|r| r.workflow_id == wf_id) {
+                            self.review = None;
+                        }
+                        if res.refreshed
+                            && let Some(wfs) = res.workflows
+                        {
+                            self.apply_library_snapshot(wfs, res.default_yaml);
+                        } else {
+                            self.upsert_workflow(res.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if on_active_row {
+                            fx.open_read_for = Some(wf_id);
+                        }
+                        fx.notice = Some("kept_mine");
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                }
+            },
+            MutationKind::UndoApprove(wf_id) => match result {
+                Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
+                    Ok(res) => {
+                        if !detached {
+                            self.action_error = None;
+                            self.undo_approve = None;
+                        }
+                        if self.review.as_ref().is_some_and(|r| r.workflow_id == wf_id) {
+                            self.review = None;
+                        }
+                        if res.refreshed
+                            && let Some(wfs) = res.workflows
+                        {
+                            self.apply_library_snapshot(wfs, res.default_yaml);
+                        } else {
+                            self.upsert_workflow(res.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if on_active_row {
+                            fx.open_read_for = Some(wf_id);
+                        }
+                        fx.notice = Some("undone_approve");
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                }
+            },
+            MutationKind::AnswerSuggestion(sugg_id) => match result {
+                Ok(val) => match serde_json::from_value::<AnswerSuggestionPayload>(val) {
+                    Ok(res) => {
+                        let s = res.suggestion;
+                        if s.answer_kind != "waiting" && s.answer_kind != "failed" {
+                            self.suggestion_permission_modes.remove(&sugg_id);
+                        }
+                        if let Some(task_id) = s.started_task_id.clone() {
+                            if on_active_row {
+                                fx.open_task_id = Some(task_id);
+                            } else {
+                                fx.notice = Some("started_in_background");
+                            }
+                        } else if s.saved_workflow_id.is_some() {
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                            fx.notice = Some("suggestion_saved");
+                        } else if s.answer_kind == "declined" {
+                            fx.notice = Some("suggestion_declined");
+                        } else if s.answer_kind == "revoked" {
+                            fx.notice = Some("suggestion_revoked");
+                        }
+                        self.upsert_suggestion(s);
+                        if !detached {
+                            self.action_error = None;
+                        }
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
                     }
                 }
             },
@@ -1146,7 +2313,6 @@ impl State {
                     Ok(started) if !started.task_id.trim().is_empty() => {
                         if !detached {
                             self.action_error = None;
-                            self.start_draft.confirm_open = false;
                             if self.start_draft.project_path == started_project
                                 && self.start_draft.project_guard.is_none()
                             {
@@ -1164,7 +2330,6 @@ impl State {
                     }
                     _ => {
                         if !detached {
-                            self.start_draft.confirm_open = false;
                             self.action_error = Some("request_failed".into());
                         }
                         if !on_active_row {
@@ -1174,7 +2339,6 @@ impl State {
                 },
                 Err(code) => {
                     if !detached {
-                        self.start_draft.confirm_open = false;
                         self.action_error = Some(code);
                     }
                     if !on_active_row {
@@ -1194,15 +2358,31 @@ impl State {
     ) -> ApplyEffects {
         let mut fx = ApplyEffects::default();
 
-        // Push event (`token == 0`): host library changed.
+        // Push events (`token == 0`): host library changed or suggestion updated.
         if token == 0 {
-            if let Ok(val) = result
-                && val.get("event").and_then(Value::as_str) == Some("changed")
-            {
-                self.dirty = true;
-                self.mark_review_stale(None);
-                fx.reload_list = true;
-                fx.changed = true;
+            if let Ok(val) = result {
+                match val.get("event").and_then(Value::as_str) {
+                    Some("changed") => {
+                        if self.review.as_ref().is_some_and(|review| {
+                            self.selected_id.as_ref() != Some(&review.workflow_id)
+                                || self.loaded_yaml_for.as_ref() != Some(&review.workflow_id)
+                        }) {
+                            self.mark_review_stale(None);
+                        }
+                        self.dirty = true;
+                        fx.reload_list = true;
+                        fx.changed = true;
+                    }
+                    Some("suggestion") => {
+                        if let Some(raw) = val.get("suggestion").cloned()
+                            && let Ok(s) = serde_json::from_value::<WireWorkflowSuggestion>(raw)
+                        {
+                            self.upsert_suggestion(s);
+                            fx.changed = true;
+                        }
+                    }
+                    _ => {}
+                }
             }
             return fx;
         }
@@ -1215,13 +2395,22 @@ impl State {
         {
             self.list_pending = None;
             fx.changed = true;
+            // If an install, mutation, or `workflows.changed` arrived while this list request was
+            // in flight, keep `dirty` set and re-trigger `list` so stale data never hides new items.
+            let stale_during_fetch = self.dirty;
             match result {
                 Ok(val) => match serde_json::from_value::<SnapshotPayload>(val) {
                     Ok(snap) => {
                         self.loaded = true;
-                        self.dirty = false;
+                        self.dirty = stale_during_fetch;
                         self.load_error = None;
+                        if !stale_during_fetch {
+                            self.pending_install_refresh = false;
+                        }
                         self.apply_library_snapshot(snap.workflows, snap.default_yaml);
+                        if stale_during_fetch {
+                            fx.reload_list = true;
+                        }
                         if self.mode == WorkflowMode::Create
                             && !self.editor_dirty
                             && !self.default_yaml.trim().is_empty()
@@ -1230,7 +2419,8 @@ impl State {
                             self.editor_yaml = self.default_yaml.clone();
                             fx.sync_editor_yaml = true;
                         }
-                        if on_active_row
+                        if !stale_during_fetch
+                            && on_active_row
                             && let Some(sel) = self.selected_id.clone()
                             && (self.loaded_yaml_for.as_deref() != Some(sel.as_str())
                                 || self
@@ -1264,12 +2454,10 @@ impl State {
                     }
                     Err(_) => {
                         self.options_error = Some("request_failed".into());
-                        self.start_draft.confirm_open = false;
                     }
                 },
                 Err(code) => {
                     self.options_error = Some(code);
-                    self.start_draft.confirm_open = false;
                 }
             }
             return fx;
@@ -1291,15 +2479,18 @@ impl State {
                         self.loaded_yaml = read.text.clone();
                         self.review = Some(ReviewSnapshot {
                             workflow_id: wf_id.clone(),
+                            approved_text: read.approved_text,
                             review_hash: read.review_hash,
                             reviewable: read.reviewable,
                             blocked_reason: read.review_blocked_reason,
+                            pending: read.pending,
                             summary: read.review_summary,
-                            confirm_open: false,
                         });
                         if self.mode == WorkflowMode::Edit(wf_id) && !self.editor_dirty {
                             self.editor_yaml = read.text.unwrap_or_default();
+                            self.clear_editor_history();
                             fx.sync_editor_yaml = true;
+                            fx.validate_editor_yaml = true;
                         }
                     }
                     _ => {
@@ -1325,13 +2516,26 @@ impl State {
                 Ok(val) => match serde_json::from_value::<ValidatePayload>(val) {
                     Ok(report) => {
                         self.action_error = None;
+                        if self
+                            .editor_selected_step_id
+                            .as_deref()
+                            .is_none_or(|sid| !report.steps.iter().any(|s| s.id == sid))
+                        {
+                            self.editor_selected_step_id =
+                                report.steps.first().map(|s| s.id.clone());
+                        }
                         self.validation = ValidationReport {
                             checked: true,
                             valid: report.valid,
                             syntax_error: report.syntax_error,
                             problems: report.problems,
                             step_count: report.step_count,
+                            format: report.format,
+                            steps: report.steps,
+                            ast_meta: report.ast_meta,
+                            ast_steps: report.ast_steps,
                         };
+                        fx.sync_inspector_inputs = true;
                     }
                     Err(_) => {
                         self.action_error = Some("request_failed".into());
@@ -1339,6 +2543,228 @@ impl State {
                 },
                 Err(code) => {
                     self.action_error = Some(code);
+                }
+            }
+            return fx;
+        }
+
+        if let Some(pending) = self.ast_edit_pending
+            && pending.id == id
+            && pending.token == token
+        {
+            self.ast_edit_pending = None;
+            fx.changed = true;
+            match result {
+                Ok(val) => match serde_json::from_value::<EditAstPayload>(val) {
+                    Ok(edited) => {
+                        self.action_error = None;
+                        if edited.changed
+                            && matches!(self.mode, WorkflowMode::Create | WorkflowMode::Edit(_))
+                        {
+                            self.push_editor_undo();
+                            self.editor_yaml = edited.text;
+                            self.editor_dirty = true;
+                            fx.sync_editor_yaml = true;
+                        }
+                        if let Some(sid) = edited.selected_step_id {
+                            self.editor_selected_step_id = Some(sid);
+                        } else if self
+                            .editor_selected_step_id
+                            .as_deref()
+                            .is_none_or(|sid| !edited.steps.iter().any(|s| s.id == sid))
+                        {
+                            self.editor_selected_step_id =
+                                edited.steps.first().map(|s| s.id.clone());
+                        }
+                        self.validation = ValidationReport {
+                            checked: true,
+                            valid: edited.valid,
+                            syntax_error: edited.syntax_error,
+                            problems: edited.problems,
+                            step_count: edited.step_count,
+                            format: edited.format,
+                            steps: edited.steps,
+                            ast_meta: edited.ast_meta,
+                            ast_steps: edited.ast_steps,
+                        };
+                        fx.sync_inspector_inputs = true;
+                    }
+                    Err(_) => {
+                        self.action_error = Some("request_failed".into());
+                    }
+                },
+                Err(code) => {
+                    self.action_error = Some(code);
+                }
+            }
+            return fx;
+        }
+
+        if let Some(pending) = self.plan_pending.clone()
+            && pending.id == id
+            && pending.token == token
+        {
+            self.plan_pending = None;
+            fx.changed = true;
+            match result {
+                Ok(val) => match serde_json::from_value::<PlanPayload>(val) {
+                    Ok(plan) => {
+                        self.action_error = None;
+                        self.last_plan_summary = (!plan.summary.is_empty()).then_some(plan.summary);
+                        self.last_plan_yaml = Some(plan.yaml.clone());
+                        if !pending.from_composer
+                            && matches!(self.mode, WorkflowMode::Create | WorkflowMode::Edit(_))
+                        {
+                            self.push_editor_undo();
+                            self.editor_yaml = plan.yaml;
+                            self.editor_dirty = true;
+                            self.validation = ValidationReport {
+                                checked: true,
+                                valid: plan.valid,
+                                syntax_error: None,
+                                problems: plan.problems,
+                                step_count: plan.step_count,
+                                format: None,
+                                steps: Vec::new(),
+                                ast_meta: None,
+                                ast_steps: Vec::new(),
+                            };
+                            fx.sync_editor_yaml = true;
+                            fx.validate_editor_yaml = true;
+                        }
+                        fx.notice = Some("planned");
+                    }
+                    Err(_) => {
+                        self.action_error = Some("request_failed".into());
+                    }
+                },
+                Err(code) => {
+                    self.action_error = Some(code);
+                }
+            }
+            return fx;
+        }
+
+        if let Some(pending) = self.role_check_pending.clone()
+            && pending.id == id
+            && pending.token == token
+        {
+            self.role_check_pending = None;
+            fx.changed = true;
+            match result {
+                Ok(val) => match serde_json::from_value::<RoleCheckPayload>(val) {
+                    Ok(checked) => {
+                        let has_missing = !checked.missing.is_empty();
+                        let has_unchecked = !checked.unchecked.is_empty();
+                        if has_missing || has_unchecked {
+                            self.start_draft.role_check = Some(RoleCheckReport {
+                                workflow_id: pending.workflow_id.clone(),
+                                missing: checked.missing,
+                                unchecked: checked.unchecked,
+                            });
+                            if !has_missing {
+                                self.start_draft.roles_checked_for = Some(pending.workflow_id);
+                            }
+                            fx.notice = Some(if has_missing {
+                                "roles_missing"
+                            } else {
+                                "roles_unchecked"
+                            });
+                        } else {
+                            self.start_draft.role_check = None;
+                            self.start_draft.roles_checked_for = Some(pending.workflow_id);
+                            if pending.auto_start && on_active_row {
+                                fx.proceed_start_after_roles = true;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.action_error = Some("request_failed".into());
+                    }
+                },
+                Err(code) => {
+                    // Older host without tasks.checkRoles: proceed with start directly.
+                    if code == "unsupported_op" && pending.auto_start && on_active_row {
+                        self.start_draft.roles_checked_for = Some(pending.workflow_id);
+                        fx.proceed_start_after_roles = true;
+                    } else {
+                        self.action_error = Some(code);
+                    }
+                }
+            }
+            return fx;
+        }
+
+        if let Some(pending) = self.suggestions_pending.clone()
+            && pending.id == id
+            && pending.token == token
+        {
+            self.suggestions_pending = None;
+            self.suggestions_loaded_sessions
+                .insert(pending.session_id.clone());
+            fx.changed = true;
+            if let Ok(val) = result
+                && let Ok(payload) = serde_json::from_value::<SuggestionsPayload>(val)
+                && payload.session_id == pending.session_id
+            {
+                self.suggestions_by_session
+                    .insert(payload.session_id, payload.suggestions);
+            }
+            return fx;
+        }
+
+        if let Some(pending) = self.suggestion_file_pending.clone()
+            && pending.id == id
+            && pending.token == token
+        {
+            self.suggestion_file_pending = None;
+            fx.changed = true;
+            if let Ok(val) = result
+                && let Ok(payload) = serde_json::from_value::<SuggestionFilePayload>(val)
+                && payload.id == pending.suggestion_id
+            {
+                self.suggestion_file_preview = Some((payload.id, payload.text));
+            }
+            return fx;
+        }
+
+        if let Some(pending) = self.community_pending.clone()
+            && pending.id == id
+            && pending.token == token
+        {
+            self.community_pending = None;
+            fx.changed = true;
+            match result {
+                Ok(val) => match serde_json::from_value::<CommunityWorkflowPayload>(val) {
+                    Ok(payload) if payload.id == pending.listing_id => {
+                        self.community = Some(CommunityWorkflowView {
+                            listing_id: payload.id,
+                            loading: false,
+                            error: None,
+                            version: payload.version,
+                            problem: payload.problem,
+                            workflow: payload.workflow,
+                            installed_workflow_id: payload.installed_workflow_id,
+                            installed_version: payload.installed_version,
+                            taken_down: payload.taken_down,
+                        });
+                    }
+                    _ => {
+                        self.community = Some(CommunityWorkflowView {
+                            listing_id: pending.listing_id,
+                            loading: false,
+                            error: Some("request_failed".into()),
+                            ..Default::default()
+                        });
+                    }
+                },
+                Err(code) => {
+                    self.community = Some(CommunityWorkflowView {
+                        listing_id: pending.listing_id,
+                        loading: false,
+                        error: Some(code),
+                        ..Default::default()
+                    });
                 }
             }
             return fx;
@@ -1473,7 +2899,7 @@ pub(super) fn source_label(source: &str, t: Theme) -> &'static str {
     }
 }
 
-pub(super) fn step_mode_label(mode: &str, by: &str, t: Theme) -> &'static str {
+pub(crate) fn step_mode_label(mode: &str, by: &str, t: Theme) -> &'static str {
     if by == "you" || mode == "input" {
         return t.tr("User input", "人工输入");
     }
@@ -1571,22 +2997,68 @@ impl Workbench {
         if fx.sync_editor_yaml {
             self.sync_live_workflows_editor_input(window, cx);
         }
+        if fx.sync_inspector_inputs {
+            self.sync_live_workflow_inspector_inputs(window, cx);
+        }
         if fx.sync_start_inputs {
             self.sync_live_workflows_start_inputs(window, cx);
         }
         if let Some(notice_key) = fx.notice {
             let msg = match notice_key {
                 "saved_pending_approval" => self.theme.tr(
-                    "Workflow saved. Review the full YAML below and confirm approval before starting tasks.",
-                    "工作流已保存。请在下方审阅完整 YAML 并明确确认批准后再启动任务。",
+                    "Workflow saved. Review the YAML below and approve when ready.",
+                    "工作流已保存，可在下方审阅 YAML 并批准。",
+                ),
+                "added" => self.theme.tr(
+                    "Workflow imported. Review its YAML below before approving.",
+                    "工作流已导入，请在下方审阅完整 YAML 后批准。",
+                ),
+                "community_installed_approved" => self.theme.tr(
+                    "Community workflow installed and approved.",
+                    "社区工作流已安装并批准，可立即运行。",
+                ),
+                "community_installed" => self.theme.tr(
+                    "Community workflow installed. Review its YAML below before approving.",
+                    "社区工作流已安装，请在下方审阅完整 YAML 后批准。",
+                ),
+                "community_updated" => self.theme.tr(
+                    "Community workflow update fetched. Compare and approve the new version below.",
+                    "社区工作流新版本已拉取，请在下方对比并批准新版本。",
+                ),
+                "planned" => self
+                    .theme
+                    .tr("AI workflow draft updated.", "AI 工作流草稿已生成并更新。"),
+                "update_changed" => self.theme.tr(
+                    "New workflow version fetched. Review it below before approving.",
+                    "已获取工作流新版本，请在下方对比并批准。",
+                ),
+                "update_same" => self.theme.tr(
+                    "Workflow is already up to date.",
+                    "当前工作流已是最新版本。",
                 ),
                 "approved" => self.theme.tr(
-                    "Workflow approved. You can now review parameters and start tasks.",
-                    "工作流已批准。现在可以配置参数并按需启动任务。",
+                    "Workflow approved and ready to run.",
+                    "工作流已批准，可随时启动任务。",
+                ),
+                "kept_mine" => self.theme.tr(
+                    "Kept your local workflow version.",
+                    "已保留你的本地工作流版本。",
+                ),
+                "undone_approve" => self.theme.tr(
+                    "Restored your previous workflow version.",
+                    "已撤销批准并恢复你之前的版本。",
+                ),
+                "roles_missing" => self.theme.tr(
+                    "Some workflow steps name roles that are missing on this computer.",
+                    "部分步骤引用的角色在本机缺失，请先检查提示。",
+                ),
+                "roles_unchecked" => self.theme.tr(
+                    "Could not verify roles on all computers. Click Start again to continue.",
+                    "未能检查全部计算机上的角色，确认后再次点击启动即可继续。",
                 ),
                 "duplicated" => self.theme.tr(
-                    "Workflow copied to your local library. Review and approve it before starting tasks.",
-                    "已复制工作流到本地库。请先编辑/审阅并批准后再启动任务。",
+                    "Workflow copied to your local library.",
+                    "已复制工作流到本地库。",
                 ),
                 "removed" => self.theme.tr("Workflow removed.", "工作流已移除。"),
                 "updated" => self.theme.tr("Workflow updated.", "工作流状态已更新。"),
@@ -1594,6 +3066,16 @@ impl Workbench {
                     "Workflow task started. Open Tasks to monitor progress.",
                     "工作流任务已启动，可在任务页查看执行进度。",
                 ),
+                "suggestion_saved" => self.theme.tr(
+                    "Suggested workflow saved to your library.",
+                    "建议的工作流已保存到工作流库。",
+                ),
+                "suggestion_declined" => self
+                    .theme
+                    .tr("Workflow suggestion dismissed.", "已忽略该工作流建议。"),
+                "suggestion_revoked" => self
+                    .theme
+                    .tr("Workflow suggestion revoked.", "已撤销该工作流建议。"),
                 "save_failed" => self.theme.tr(
                     "Failed to save workflow. Your draft was kept.",
                     "保存工作流失败，编辑草稿已保留。",
@@ -1602,20 +3084,24 @@ impl Workbench {
                     "Workflow changed before approval. Reload and review the full YAML again.",
                     "工作流在批准前已变更，请重新读取完整 YAML 后再次审阅。",
                 ),
-                "start_failed" => self.theme.tr(
-                    "Failed to start workflow task.",
-                    "启动工作流任务失败。",
-                ),
-                "mutation_failed" => self.theme.tr(
-                    "Workflow action failed.",
-                    "工作流操作未能完成。",
-                ),
+                "start_failed" => self
+                    .theme
+                    .tr("Failed to start workflow task.", "启动工作流任务失败。"),
+                "mutation_failed" => self
+                    .theme
+                    .tr("Workflow action failed.", "工作流操作未能完成。"),
                 _ => self.theme.tr("Workflow saved.", "工作流已保存。"),
             };
             if self.live_workflows.bound_row == Some(id) {
                 self.live_workflows.action_notice = Some(msg.to_string());
             }
             self.notice(msg, cx);
+        }
+        if let Some(wf_id) = fx.open_start_for
+            && self.active == id
+        {
+            self.open_live_workflow_start(wf_id, window, cx);
+            return;
         }
         if let Some(wf_id) = fx.open_read_for
             && self.active == id
@@ -1624,8 +3110,29 @@ impl Workbench {
         {
             self.request_live_workflow_read(wf_id, cx);
         }
-        if fx.reload_list && self.page == Page::Marketplace && self.live_workflows.visible {
+        if fx.validate_editor_yaml && self.active == id {
+            self.validate_live_workflow_draft(cx);
+        }
+        if fx.reload_list
+            && (self.live_workflows.pending_install_refresh
+                || (self.page == Page::Marketplace && self.live_workflows.visible))
+        {
             self.ensure_live_workflows_loaded(cx);
+        }
+        if fx.proceed_start_after_roles && self.active == id {
+            if let Some(pending) = self.live_workflows.composer_pending_start.take() {
+                self.start_workflow_from_composer(
+                    pending.workflow_id,
+                    pending.project_path,
+                    pending.agent_id,
+                    pending.text,
+                    true,
+                    cx,
+                );
+            } else {
+                self.send_live_workflow_start(true, cx);
+            }
+            return;
         }
         if let Some(task_id) = fx.open_task_id
             && self.active == id
@@ -1649,8 +3156,24 @@ impl Workbench {
             let yaml = cx.new(|cx| TextareaState::new(window, cx));
             let start_title = cx.new(|cx| InputState::new(window, cx));
             let start_text = cx.new(|cx| TextareaState::new(window, cx));
+            let add_url = cx.new(|cx| InputState::new(window, cx));
+            let add_file_name = cx.new(|cx| InputState::new(window, cx));
+            let add_file_yaml = cx.new(|cx| TextareaState::new(window, cx));
+            let ai_plan_prompt = cx.new(|cx| InputState::new(window, cx));
+            let step_name = cx.new(|cx| InputState::new(window, cx));
+            let step_id = cx.new(|cx| InputState::new(window, cx));
+            let step_prompt = cx.new(|cx| TextareaState::new(window, cx));
+            let step_role = cx.new(|cx| InputState::new(window, cx));
+            let step_host = cx.new(|cx| InputState::new(window, cx));
+            let step_project = cx.new(|cx| InputState::new(window, cx));
+            let step_hint = cx.new(|cx| InputState::new(window, cx));
+            let step_tool_tag = cx.new(|cx| InputState::new(window, cx));
+            let meta_name = cx.new(|cx| InputState::new(window, cx));
+            let meta_short_name = cx.new(|cx| InputState::new(window, cx));
+            let meta_description = cx.new(|cx| InputState::new(window, cx));
+            let meta_when = cx.new(|cx| InputState::new(window, cx));
 
-            let mut subs = Vec::with_capacity(4);
+            let mut subs = Vec::with_capacity(20);
             subs.push(cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -1668,7 +3191,6 @@ impl Workbench {
                 cx.subscribe(&start_title, |this, entity, ev: &InputEvent, cx| {
                     if matches!(ev, InputEvent::Change) && !this.live_workflows.syncing_inputs {
                         this.live_workflows.start_draft.title = entity.read(cx).value().to_string();
-                        this.live_workflows.start_draft.confirm_open = false;
                         this.live_workflows.action_error = None;
                         cx.notify();
                     }
@@ -1678,18 +3200,62 @@ impl Workbench {
                 cx.subscribe(&start_text, |this, entity, ev: &InputEvent, cx| {
                     if matches!(ev, InputEvent::Change) && !this.live_workflows.syncing_inputs {
                         this.live_workflows.start_draft.text = entity.read(cx).value().to_string();
-                        this.live_workflows.start_draft.confirm_open = false;
                         this.live_workflows.action_error = None;
                         cx.notify();
                     }
                 }),
             );
+            for ent in [
+                &add_url,
+                &add_file_name,
+                &ai_plan_prompt,
+                &step_name,
+                &step_id,
+                &step_role,
+                &step_host,
+                &step_project,
+                &step_hint,
+                &step_tool_tag,
+                &meta_name,
+                &meta_short_name,
+                &meta_description,
+                &meta_when,
+            ] {
+                subs.push(cx.subscribe(ent, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }));
+            }
+            for ent in [&add_file_yaml, &step_prompt] {
+                subs.push(cx.subscribe(ent, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }));
+            }
 
             self.live_workflows.inputs = Some(WorkflowInputs {
                 search,
                 yaml,
                 start_title,
                 start_text,
+                add_url,
+                add_file_name,
+                add_file_yaml,
+                ai_plan_prompt,
+                step_name,
+                step_id,
+                step_prompt,
+                step_role,
+                step_host,
+                step_project,
+                step_hint,
+                step_tool_tag,
+                meta_name,
+                meta_short_name,
+                meta_description,
+                meta_when,
                 last_zh: None,
                 _subscriptions: subs,
             });
@@ -1703,6 +3269,10 @@ impl Workbench {
             let yaml = inputs.yaml.clone();
             let start_title = inputs.start_title.clone();
             let start_text = inputs.start_text.clone();
+            let add_url = inputs.add_url.clone();
+            let add_file_name = inputs.add_file_name.clone();
+            let add_file_yaml = inputs.add_file_yaml.clone();
+            let ai_plan_prompt = inputs.ai_plan_prompt.clone();
             search.update(cx, |s, cx| {
                 s.set_placeholder(t.tr("Search workflows…", "搜索工作流…"), window, cx);
             });
@@ -1733,7 +3303,273 @@ impl Workbench {
                     cx,
                 );
             });
+            add_url.update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr(
+                        "https://github.com/owner/repo/blob/main/workflow.yaml",
+                        "输入 GitHub 或 YAML 工作流链接…",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            add_file_name.update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr("my-workflow.yaml", "文件名，例如 my-workflow.yaml"),
+                    window,
+                    cx,
+                );
+            });
+            add_file_yaml.update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr("Paste workflow YAML content…", "粘贴工作流 YAML 内容…"),
+                    window,
+                    cx,
+                );
+            });
+            ai_plan_prompt.update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr(
+                        "Ask AI to generate or refine this workflow…",
+                        "描述需求，让 AI 生成或修改当前工作流…",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            inputs.step_name.clone().update(cx, |s, cx| {
+                s.set_placeholder(t.tr("Step display name", "步骤名称"), window, cx);
+            });
+            inputs.step_id.clone().update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr(
+                        "step-id (lowercase, hyphens)",
+                        "步骤 ID（小写字母与连字符）",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            inputs.step_prompt.clone().update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr("Instructions for this step…", "填写该步骤的执行指令…"),
+                    window,
+                    cx,
+                );
+            });
+            inputs.step_role.clone().update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr("Optional role (e.g. reviewer)", "可选角色（如 reviewer）"),
+                    window,
+                    cx,
+                );
+            });
+            inputs.step_host.clone().update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr(
+                        "Optional host alias (blank = local)",
+                        "可选主机别名（留空为本机）",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            inputs.step_project.clone().update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr("Optional project override", "可选覆盖项目路径"),
+                    window,
+                    cx,
+                );
+            });
+            inputs.step_hint.clone().update(cx, |s, cx| {
+                s.set_placeholder(t.tr("Optional model hint", "可选模型偏好提示"), window, cx);
+            });
+            inputs.step_tool_tag.clone().update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr("MCP server or skill name…", "输入 MCP 或技能名称…"),
+                    window,
+                    cx,
+                );
+            });
+            inputs.meta_name.clone().update(cx, |s, cx| {
+                s.set_placeholder(t.tr("Workflow name", "工作流名称"), window, cx);
+            });
+            inputs.meta_short_name.clone().update(cx, |s, cx| {
+                s.set_placeholder(t.tr("Short label", "简称"), window, cx);
+            });
+            inputs.meta_description.clone().update(cx, |s, cx| {
+                s.set_placeholder(t.tr("Short description", "简要说明"), window, cx);
+            });
+            inputs.meta_when.clone().update(cx, |s, cx| {
+                s.set_placeholder(
+                    t.tr("When should agents use this workflow?", "适用场景（when）"),
+                    window,
+                    cx,
+                );
+            });
         }
+    }
+
+    pub(super) fn sync_live_workflow_inspector_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = &self.live_workflows.inputs else {
+            return;
+        };
+        let step_name_ent = inputs.step_name.clone();
+        let step_id_ent = inputs.step_id.clone();
+        let step_prompt_ent = inputs.step_prompt.clone();
+        let step_role_ent = inputs.step_role.clone();
+        let step_host_ent = inputs.step_host.clone();
+        let step_project_ent = inputs.step_project.clone();
+        let step_hint_ent = inputs.step_hint.clone();
+        let meta_name_ent = inputs.meta_name.clone();
+        let meta_short_ent = inputs.meta_short_name.clone();
+        let meta_desc_ent = inputs.meta_description.clone();
+        let meta_when_ent = inputs.meta_when.clone();
+
+        let selected_step = self
+            .live_workflows
+            .editor_selected_step_id
+            .as_deref()
+            .and_then(|sid| {
+                self.live_workflows
+                    .validation
+                    .ast_steps
+                    .iter()
+                    .find(|s| s.id == sid)
+            })
+            .or_else(|| self.live_workflows.validation.ast_steps.first())
+            .cloned();
+        let ast_meta = self.live_workflows.validation.ast_meta.clone();
+
+        self.live_workflows.syncing_inputs = true;
+        if let Some(step) = selected_step {
+            step_name_ent.update(cx, |s, cx| s.set_value(step.name, window, cx));
+            step_id_ent.update(cx, |s, cx| s.set_value(step.id, window, cx));
+            step_prompt_ent.update(cx, |s, cx| s.set_value(step.prompt, window, cx));
+            step_role_ent.update(cx, |s, cx| s.set_value(step.role, window, cx));
+            step_host_ent.update(cx, |s, cx| s.set_value(step.host, window, cx));
+            step_project_ent.update(cx, |s, cx| s.set_value(step.project, window, cx));
+            step_hint_ent.update(cx, |s, cx| s.set_value(step.hint, window, cx));
+        }
+        if let Some(meta) = ast_meta {
+            meta_name_ent.update(cx, |s, cx| s.set_value(meta.name, window, cx));
+            meta_short_ent.update(cx, |s, cx| s.set_value(meta.short_name, window, cx));
+            meta_desc_ent.update(cx, |s, cx| s.set_value(meta.description, window, cx));
+            meta_when_ent.update(cx, |s, cx| s.set_value(meta.when, window, cx));
+        }
+        self.live_workflows.syncing_inputs = false;
+    }
+
+    pub(super) fn select_live_workflow_editor_step(
+        &mut self,
+        step_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_workflows.editor_selected_step_id = Some(step_id);
+        self.sync_live_workflow_inspector_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_live_workflow_step_form(
+        &mut self,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = &self.live_workflows.inputs else {
+            return;
+        };
+        let next_name = inputs.step_name.read(cx).value().trim().to_owned();
+        let next_id = inputs.step_id.read(cx).value().trim().to_owned();
+        let next_prompt = inputs.step_prompt.read(cx).value().to_string();
+        let next_role = inputs.step_role.read(cx).value().trim().to_owned();
+        let next_host = inputs.step_host.read(cx).value().trim().to_owned();
+        let next_project = inputs.step_project.read(cx).value().trim().to_owned();
+        let next_hint = inputs.step_hint.read(cx).value().trim().to_owned();
+
+        let mut patch = Map::new();
+        if !next_name.is_empty() {
+            patch.insert("name".into(), json!(next_name));
+        }
+        if !next_id.is_empty() && next_id != step_id {
+            patch.insert("id".into(), json!(next_id));
+        }
+        patch.insert("prompt".into(), json!(next_prompt));
+        patch.insert("role".into(), json!(next_role));
+        patch.insert("host".into(), json!(next_host));
+        patch.insert("project".into(), json!(next_project));
+        patch.insert("hint".into(), json!(next_hint));
+
+        self.request_live_workflow_ast_edit(
+            AstEditRequest::patch_step(step_id, Value::Object(patch)),
+            cx,
+        );
+    }
+
+    pub(super) fn add_live_workflow_step_tool(
+        &mut self,
+        step_id: String,
+        kind: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = &self.live_workflows.inputs else {
+            return;
+        };
+        let raw = inputs.step_tool_tag.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        let Some(step) = self
+            .live_workflows
+            .validation
+            .ast_steps
+            .iter()
+            .find(|s| s.id == step_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut mcp = step.tools.mcp;
+        let mut skills = step.tools.skills;
+        if kind == "mcp" {
+            if !mcp.contains(&raw) {
+                mcp.push(raw);
+            }
+        } else if !skills.contains(&raw) {
+            skills.push(raw);
+        }
+        let tag_ent = inputs.step_tool_tag.clone();
+        tag_ent.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.request_live_workflow_ast_edit(
+            AstEditRequest::patch_step(
+                step_id,
+                json!({ "tools": { "mcp": mcp, "skills": skills } }),
+            ),
+            cx,
+        );
+    }
+
+    pub(super) fn apply_live_workflow_meta_form(&mut self, cx: &mut Context<Self>) {
+        let Some(inputs) = &self.live_workflows.inputs else {
+            return;
+        };
+        let name = inputs.meta_name.read(cx).value().trim().to_owned();
+        let short_name = inputs.meta_short_name.read(cx).value().trim().to_owned();
+        let description = inputs.meta_description.read(cx).value().trim().to_owned();
+        let when = inputs.meta_when.read(cx).value().trim().to_owned();
+        let mut patch = Map::new();
+        if !name.is_empty() {
+            patch.insert("name".into(), json!(name));
+        }
+        patch.insert("shortName".into(), json!(short_name));
+        patch.insert("description".into(), json!(description));
+        patch.insert("when".into(), json!(when));
+        self.request_live_workflow_ast_edit(AstEditRequest::patch_meta(Value::Object(patch)), cx);
     }
 
     fn sync_live_workflows_editor_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1761,7 +3597,41 @@ impl Workbench {
         self.live_workflows.syncing_inputs = false;
     }
 
-    pub(super) fn ensure_live_workflows_loaded(&mut self, cx: &mut Context<Self>) {
+    /// Invalidates cached workflow library state after an out-of-band install (such as Marketplace
+    /// `add.installWorkflow`) and forces a fresh `list` so opening the library immediately displays
+    /// and selects the newly installed workflow instead of serving a stale cached snapshot.
+    pub(crate) fn refresh_live_workflows_after_install(
+        &mut self,
+        installed_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let active = self.active;
+        self.live_workflows.switch_row(active);
+        self.live_workflows.dirty = true;
+        self.live_workflows.pending_install_refresh = true;
+        self.live_workflows.load_error = None;
+        if let Some(wf_id) = installed_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            self.live_workflows.selected_id = Some(wf_id);
+            self.live_workflows.mode = WorkflowMode::Browse;
+            self.live_workflows.narrow_detail_open = true;
+            self.live_workflows.loaded_yaml_for = None;
+            self.live_workflows.loaded_yaml = None;
+            self.live_workflows.read_error = None;
+            self.live_workflows.review = None;
+            self.live_workflows.review_show_full_yaml = false;
+        }
+        if self.live_workflows.list_pending.is_none() {
+            self.request_live_workflows_list(cx);
+        }
+    }
+
+    pub(crate) fn ensure_live_workflows_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;
         }
@@ -1800,11 +3670,12 @@ impl Workbench {
             self.live_workflows.list_pending = Some(PendingSlot { id, token });
             self.live_workflows.dirty = false;
             self.live_workflows.load_error = None;
+            self.live_workflows.suggestions_loaded_sessions.clear();
             cx.notify();
         }
     }
 
-    pub(super) fn ensure_live_workflows_options_loaded(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_live_workflows_options_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;
         }
@@ -1830,7 +3701,6 @@ impl Workbench {
         {
             self.live_workflows.options_pending = Some(PendingSlot { id, token });
             self.live_workflows.options_error = None;
-            self.live_workflows.start_draft.confirm_open = false;
             cx.notify();
         }
     }
@@ -1839,17 +3709,13 @@ impl Workbench {
         self.live_workflows.stash_active_draft_if_dirty();
         self.live_workflows.mode = WorkflowMode::Browse;
         self.live_workflows.action_error = None;
-        self.live_workflows.start_draft.confirm_open = false;
         self.live_workflows.confirm_remove_id = None;
-        if let Some(review) = &mut self.live_workflows.review {
-            review.confirm_open = false;
-        }
         cx.notify();
     }
 
     pub(crate) fn live_workflows_history_detail_id(&self) -> Option<&str> {
         match &self.live_workflows.mode {
-            WorkflowMode::Create => None,
+            WorkflowMode::Create | WorkflowMode::Add | WorkflowMode::Community(_) => None,
             WorkflowMode::Edit(id) | WorkflowMode::Start(id) => Some(id.as_str()),
             WorkflowMode::Browse => self.live_workflows.selected_id.as_deref(),
         }
@@ -1886,7 +3752,10 @@ impl Workbench {
         match &self.live_workflows.mode {
             WorkflowMode::Create => true,
             WorkflowMode::Edit(cur_id) => target_id != Some(cur_id.as_str()),
-            WorkflowMode::Browse | WorkflowMode::Start(_) => false,
+            WorkflowMode::Browse
+            | WorkflowMode::Add
+            | WorkflowMode::Community(_)
+            | WorkflowMode::Start(_) => false,
         }
     }
 
@@ -1946,10 +3815,9 @@ impl Workbench {
         self.live_workflows.narrow_detail_open = true;
         self.live_workflows.action_error = None;
         self.live_workflows.action_notice = None;
-        self.live_workflows.start_draft.confirm_open = false;
         self.live_workflows.confirm_remove_id = None;
-        if let Some(review) = &mut self.live_workflows.review {
-            review.confirm_open = false;
+        if !same {
+            self.live_workflows.review_show_full_yaml = false;
         }
         if !same
             || self.live_workflows.loaded_yaml_for.as_deref() != Some(workflow_id.as_str())
@@ -1999,7 +3867,9 @@ impl Workbench {
     ) {
         self.ensure_live_workflows_inputs(window, cx);
         let notice_key = self.live_workflows.open_or_restore_create_draft();
+        self.live_workflows.clear_editor_history();
         self.sync_live_workflows_editor_input(window, cx);
+        self.validate_live_workflow_draft(cx);
         if let Some(key) = notice_key {
             let msg = match key {
                 "draft_kept_active" => self.theme.tr(
@@ -2038,6 +3908,7 @@ impl Workbench {
             self.live_workflows.mode = WorkflowMode::Create;
             self.live_workflows.editor_yaml = template;
             self.sync_live_workflows_editor_input(window, cx);
+            self.validate_live_workflow_draft(cx);
         } else {
             self.live_workflows.editor_yaml.clear();
             self.live_workflows.mode = WorkflowMode::Browse;
@@ -2046,7 +3917,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn open_live_workflow_edit(
+    pub(crate) fn open_live_workflow_edit(
         &mut self,
         workflow_id: String,
         window: &mut Window,
@@ -2089,6 +3960,7 @@ impl Workbench {
             self.live_workflows.action_notice = Some(msg.to_string());
             self.notice(msg, cx);
             self.sync_live_workflows_editor_input(window, cx);
+            self.validate_live_workflow_draft(cx);
             cx.notify();
             return;
         }
@@ -2108,8 +3980,315 @@ impl Workbench {
         self.sync_live_workflows_editor_input(window, cx);
         if existing_yaml.is_none() {
             self.request_live_workflow_read(workflow_id, cx);
+        } else {
+            self.validate_live_workflow_draft(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn undo_live_workflow_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prev) = self.live_workflows.yaml_undo_stack.pop() else {
+            return;
+        };
+        if self.live_workflows.yaml_redo_stack.len() >= 64 {
+            self.live_workflows.yaml_redo_stack.remove(0);
+        }
+        self.live_workflows
+            .yaml_redo_stack
+            .push(self.live_workflows.editor_yaml.clone());
+        self.live_workflows.editor_yaml = prev;
+        self.live_workflows.editor_dirty = true;
+        self.sync_live_workflows_editor_input(window, cx);
+        self.validate_live_workflow_draft(cx);
+        cx.notify();
+    }
+
+    pub(super) fn redo_live_workflow_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.live_workflows.yaml_redo_stack.pop() else {
+            return;
+        };
+        if self.live_workflows.yaml_undo_stack.len() >= 64 {
+            self.live_workflows.yaml_undo_stack.remove(0);
+        }
+        self.live_workflows
+            .yaml_undo_stack
+            .push(self.live_workflows.editor_yaml.clone());
+        self.live_workflows.editor_yaml = next;
+        self.live_workflows.editor_dirty = true;
+        self.sync_live_workflows_editor_input(window, cx);
+        self.validate_live_workflow_draft(cx);
+        cx.notify();
+    }
+
+    pub(super) fn request_live_workflow_ast_edit(
+        &mut self,
+        req: AstEditRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_workflows.is_ast_editing()
+            || self.live_workflows.is_mutating()
+        {
+            return;
+        }
+        let text = self.live_workflows.editor_yaml.clone();
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut payload = Map::new();
+        payload.insert("action".into(), json!("editAst"));
+        payload.insert("text".into(), json!(text));
+        payload.insert("op".into(), json!(req.op));
+        if let Some(sid) = req.step_id {
+            payload.insert("stepId".into(), json!(sid));
+        }
+        if let Some(m) = req.mode {
+            payload.insert("mode".into(), json!(m));
+        }
+        if let Some(dir) = req.direction {
+            payload.insert("direction".into(), json!(dir));
+        }
+        if let Some(name) = req.name {
+            payload.insert("name".into(), json!(name));
+        }
+        if let Some(target) = req.target_node_id {
+            payload.insert("targetNodeId".into(), json!(target));
+        }
+        if let Some(patch) = req.step_patch {
+            payload.insert("stepPatch".into(), patch);
+        }
+        if let Some(patch) = req.meta_patch {
+            payload.insert("metaPatch".into(), patch);
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("workflows", id, Value::Object(payload), cx) {
+            self.live_workflows.ast_edit_pending = Some(PendingSlot { id, token });
+            self.live_workflows.action_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn copy_live_workflow_yaml(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let msg = self
+            .theme
+            .tr("Copied workflow YAML.", "已复制工作流 YAML。");
+        self.live_workflows.action_notice = Some(msg.to_owned());
+        self.notice(msg, cx);
+        cx.notify();
+    }
+
+    pub(super) fn export_live_workflow_yaml(
+        &mut self,
+        suggested_name: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let safe_stem: String = suggested_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let file_name = if safe_stem.trim_matches('-').is_empty() {
+            "workflow.yaml".to_owned()
+        } else {
+            format!("{}.yaml", safe_stem.trim_matches('-'))
+        };
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dialog = cx.prompt_for_new_path(&home, Some(&file_name));
+        cx.spawn(async move |this, cx| {
+            let result = match dialog.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move { std::fs::write(&path, text.as_bytes()) })
+                        .await
+                }
+                Ok(Ok(None)) => return,
+                _ => Err(std::io::Error::other("File dialog unavailable")),
+            };
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(()) => {
+                    let msg = app
+                        .theme
+                        .tr("Exported workflow YAML file.", "已导出工作流 YAML 文件。");
+                    app.live_workflows.action_notice = Some(msg.to_owned());
+                    app.notice(msg, cx);
+                    cx.notify();
+                }
+                Err(_) => {
+                    app.notice(
+                        app.theme.tr(
+                            "Could not export the workflow YAML file.",
+                            "导出工作流 YAML 文件失败。",
+                        ),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_live_workflow_import_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_live_workflows_inputs(window, cx);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let inputs_name = self
+            .live_workflows
+            .inputs
+            .as_ref()
+            .map(|i| i.add_file_name.clone());
+        let inputs_yaml = self
+            .live_workflows
+            .inputs
+            .as_ref()
+            .map(|i| i.add_file_yaml.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match rx.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                _ => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let read_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().trim().to_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "imported-workflow.yaml".to_owned());
+                    let bytes = std::fs::read(&path)?;
+                    if bytes.len() > MAX_YAML_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "too_large",
+                        ));
+                    }
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid_utf8")
+                    })?;
+                    Ok::<(String, String), std::io::Error>((name, text))
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| match read_res {
+                Ok((name, text)) => {
+                    app.live_workflows.add_tab_file = true;
+                    app.live_workflows.action_error = None;
+                    if let Some(ent) = inputs_name {
+                        ent.update(cx, |s, cx| s.set_value(name, window, cx));
+                    }
+                    if let Some(ent) = inputs_yaml {
+                        ent.update(cx, |s, cx| s.set_value(text, window, cx));
+                    }
+                    cx.notify();
+                }
+                Err(_) => {
+                    app.notice(
+                        app.theme.tr(
+                            "Could not read the selected YAML file (must be UTF-8 and <= 256 KB).",
+                            "无法读取所选 YAML 文件（需为 UTF-8 且不超过 256 KB）。",
+                        ),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn plan_live_workflow_preset(
+        &mut self,
+        instruction: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_planning() {
+            return;
+        }
+        let current_yaml = self.live_workflows.editor_yaml.trim().to_owned();
+        let current_yaml = (!current_yaml.is_empty()).then_some(current_yaml);
+        self.send_live_workflow_plan(instruction.to_owned(), current_yaml, None, false, cx);
+    }
+
+    pub(super) fn save_live_workflow_as_copy(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let text = self.live_workflows.editor_yaml.clone();
+        if text.trim().is_empty() {
+            self.live_workflows.action_error = Some("empty_text".into());
+            cx.notify();
+            return;
+        }
+        if text.len() > MAX_YAML_BYTES {
+            self.live_workflows.action_error = Some("text_too_long".into());
+            cx.notify();
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "save",
+                "text": text,
+                "approve": true,
+            }),
+            cx,
+        ) {
+            self.live_workflows.action_error = None;
+            self.live_workflows.action_notice = None;
+            self.live_workflows.pending_run_after_save = false;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::Save,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn run_live_workflow_from_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let WorkflowMode::Edit(id) = self.live_workflows.mode.clone()
+            && !self.live_workflows.editor_dirty
+            && self
+                .live_workflows
+                .workflow_by_id(&id)
+                .is_some_and(|w| w.usable)
+        {
+            self.open_live_workflow_start(id, window, cx);
+            return;
+        }
+        self.live_workflows.pending_run_after_save = true;
+        self.save_live_workflow_draft(true, cx);
     }
 
     pub(super) fn validate_live_workflow_draft(&mut self, cx: &mut Context<Self>) {
@@ -2140,7 +4319,162 @@ impl Workbench {
         }
     }
 
-    pub(super) fn save_live_workflow_draft(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_live_workflow_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_live_workflows_inputs(window, cx);
+        self.live_workflows.stash_active_draft_if_dirty();
+        self.live_workflows.mode = WorkflowMode::Add;
+        self.live_workflows.action_error = None;
+        self.live_workflows.action_notice = None;
+        cx.notify();
+    }
+
+    pub(super) fn submit_live_workflow_add(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let Some(inputs) = &self.live_workflows.inputs else {
+            return;
+        };
+        let payload = if self.live_workflows.add_tab_file {
+            let mut name = inputs.add_file_name.read(cx).value().trim().to_owned();
+            if name.is_empty() {
+                name = "imported-workflow.yaml".to_owned();
+            } else if !name.ends_with(".yaml") && !name.ends_with(".yml") {
+                name.push_str(".yaml");
+            }
+            let text = inputs.add_file_yaml.read(cx).value().to_string();
+            if text.trim().is_empty() {
+                self.live_workflows.action_error = Some("empty_text".into());
+                cx.notify();
+                return;
+            }
+            if text.len() > MAX_YAML_BYTES {
+                self.live_workflows.action_error = Some("text_too_long".into());
+                cx.notify();
+                return;
+            }
+            json!({
+                "action": "add",
+                "kind": "file",
+                "name": name,
+                "text": text,
+            })
+        } else {
+            let url = inputs.add_url.read(cx).value().trim().to_owned();
+            if url.is_empty() {
+                self.live_workflows.action_error = Some("invalid_request".into());
+                cx.notify();
+                return;
+            }
+            json!({
+                "action": "add",
+                "kind": "url",
+                "url": url,
+            })
+        };
+        let id = self.active;
+        if let Some(token) = self.send_service("workflows", id, payload, cx) {
+            self.live_workflows.action_error = None;
+            self.live_workflows.action_notice = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::Add,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn plan_live_workflow_in_editor(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_planning() {
+            return;
+        }
+        let prompt = self
+            .live_workflows
+            .inputs
+            .as_ref()
+            .map(|i| i.ai_plan_prompt.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        if prompt.is_empty() {
+            self.live_workflows.action_error = Some("empty_text".into());
+            cx.notify();
+            return;
+        }
+        let current_yaml = self.live_workflows.editor_yaml.trim().to_owned();
+        let current_yaml = (!current_yaml.is_empty()).then_some(current_yaml);
+        self.send_live_workflow_plan(prompt, current_yaml, None, false, cx);
+    }
+
+    pub(crate) fn plan_workflow_from_composer(
+        &mut self,
+        prompt: String,
+        project_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_planning() {
+            return;
+        }
+        let current_yaml = self.live_workflows.last_plan_yaml.clone();
+        self.send_live_workflow_plan(prompt, current_yaml, project_path, true, cx);
+    }
+
+    fn send_live_workflow_plan(
+        &mut self,
+        prompt: String,
+        current_yaml: Option<String>,
+        project_path: Option<String>,
+        from_composer: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_workflows.plan_seq += 1;
+        let plan_id = format!("wfplan-{}", self.live_workflows.plan_seq);
+        let mut payload = Map::new();
+        payload.insert("action".into(), json!("plan"));
+        payload.insert("planId".into(), json!(plan_id.clone()));
+        payload.insert("prompt".into(), json!(prompt));
+        if let Some(yaml) = current_yaml {
+            payload.insert("currentYaml".into(), json!(yaml));
+        }
+        if let Some(proj) = project_path.filter(|p| !p.trim().is_empty()) {
+            payload.insert("projectPath".into(), json!(proj));
+        }
+        let agent_id = self.live_workflows.default_selectable_agent_id();
+        if !agent_id.is_empty() {
+            payload.insert("agentId".into(), json!(agent_id));
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("workflows", id, Value::Object(payload), cx) {
+            self.live_workflows.action_error = None;
+            self.live_workflows.plan_pending = Some(PlanPending {
+                id,
+                token,
+                plan_id,
+                from_composer,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_live_workflow_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.live_workflows.plan_pending.take() else {
+            return;
+        };
+        if self.live.is_some() && self.services_ready() {
+            let id = self.active;
+            let _ = self.send_service(
+                "workflows",
+                id,
+                json!({
+                    "action": "cancelPlan",
+                    "planId": pending.plan_id,
+                }),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_live_workflow_draft(&mut self, approve: bool, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
             return;
         }
@@ -2166,6 +4500,9 @@ impl Workbench {
             payload.insert("workflowId".into(), json!(wf_id));
         }
         payload.insert("text".into(), json!(text));
+        if approve {
+            payload.insert("approve".into(), json!(true));
+        }
         let id = self.active;
         if let Some(token) = self.send_service("workflows", id, Value::Object(payload), cx) {
             self.live_workflows.action_error = None;
@@ -2179,63 +4516,26 @@ impl Workbench {
         }
     }
 
-    pub(super) fn request_live_workflow_approve_confirm(
+    /// Directly approves the currently shown workflow YAML or waiting pending version by exact SHA-256 hash
+    /// (matches upstream: no extra second confirmation dialog once the review card is displayed).
+    pub(super) fn approve_live_workflow(
         &mut self,
         workflow_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(wf) = self.live_workflows.workflow_by_id(&workflow_id) else {
-            self.live_workflows.action_error = Some("not_found".into());
-            cx.notify();
-            return;
-        };
-        if !wf.problems.is_empty() {
-            self.live_workflows.action_error = Some("yaml_invalid".into());
-            cx.notify();
-            return;
-        }
-        let has_full_yaml = self.live_workflows.loaded_yaml_for.as_deref()
-            == Some(workflow_id.as_str())
-            && self
-                .live_workflows
-                .loaded_yaml
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-        if !has_full_yaml {
-            self.live_workflows.action_error = Some("conflict".into());
-            self.request_live_workflow_read(workflow_id, cx);
-            cx.notify();
-            return;
-        }
-        if let Some(review) = &mut self.live_workflows.review
-            && review.workflow_id == workflow_id
-            && review.reviewable
-            && review.review_hash.is_some()
-        {
-            review.confirm_open = true;
-            self.live_workflows.action_error = None;
-            cx.notify();
-            return;
-        }
-        self.live_workflows.action_error = Some("conflict".into());
-        cx.notify();
-    }
-
-    pub(super) fn confirm_live_workflow_approve(
-        &mut self,
-        workflow_id: String,
+        target_hash: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
             return;
         }
-        let hash = self
-            .live_workflows
-            .review_for(&workflow_id)
-            .filter(|r| r.reviewable && r.confirm_open)
-            .and_then(|r| r.review_hash.clone());
+        let hash = target_hash.or_else(|| {
+            self.live_workflows
+                .review_for(&workflow_id)
+                .filter(|r| r.reviewable)
+                .and_then(|r| r.review_hash.clone())
+        });
         let Some(hash) = hash else {
             self.live_workflows.action_error = Some("conflict".into());
+            self.request_live_workflow_read(workflow_id, cx);
             cx.notify();
             return;
         };
@@ -2247,7 +4547,6 @@ impl Workbench {
                 "action": "approve",
                 "workflowId": workflow_id,
                 "hash": hash,
-                "confirmed": true,
             }),
             cx,
         ) {
@@ -2257,6 +4556,365 @@ impl Workbench {
                 id,
                 token,
                 kind: MutationKind::Approve(workflow_id),
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn keep_my_live_workflow(
+        &mut self,
+        workflow_id: String,
+        hash: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "keepMine",
+                "workflowId": workflow_id,
+                "hash": hash,
+            }),
+            cx,
+        ) {
+            self.live_workflows.action_error = None;
+            self.live_workflows.action_notice = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::KeepMine(workflow_id),
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn undo_live_workflow_approve(
+        &mut self,
+        workflow_id: String,
+        copy_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "undoApprove",
+                "workflowId": workflow_id,
+                "copyId": copy_id,
+            }),
+            cx,
+        ) {
+            self.live_workflows.action_error = None;
+            self.live_workflows.action_notice = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::UndoApprove(workflow_id),
+            });
+            cx.notify();
+        }
+    }
+
+    /// Opens a Kettu Marketplace community workflow detail view (`market.communityWorkflow`).
+    /// Main thread can wire Marketplace workflow listing clicks directly to this entry point.
+    pub(crate) fn open_live_community_workflow(
+        &mut self,
+        listing_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_live_workflows(window, cx);
+        if self.live.is_none() {
+            return;
+        }
+        self.live_workflows.stash_active_draft_if_dirty();
+        self.live_workflows.mode = WorkflowMode::Community(listing_id.clone());
+        self.live_workflows.narrow_detail_open = true;
+        self.live_workflows.action_error = None;
+        self.live_workflows.action_notice = None;
+        self.request_live_community_workflow(listing_id, cx);
+    }
+
+    pub(super) fn request_live_community_workflow(
+        &mut self,
+        listing_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let id = self.active;
+        self.live_workflows.bound_row = Some(id);
+        self.live_workflows.community = Some(CommunityWorkflowView {
+            listing_id: listing_id.clone(),
+            loading: true,
+            ..Default::default()
+        });
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "communityWorkflow",
+                "id": listing_id,
+            }),
+            cx,
+        ) {
+            self.live_workflows.community_pending = Some(CommunityPending {
+                id,
+                token,
+                listing_id,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Installs a community workflow listing (`market.addCommunityWorkflow`). When `approve` is
+    /// true, approves the first install in one step (matching upstream).
+    pub(crate) fn install_live_community_workflow(
+        &mut self,
+        listing_id: String,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "addCommunityWorkflow",
+                "id": listing_id,
+                "approve": approve,
+                "update": false,
+            }),
+            cx,
+        ) {
+            self.live_workflows.bound_row = Some(id);
+            self.live_workflows.action_error = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::AddCommunity {
+                    listing_id,
+                    update: false,
+                },
+            });
+            cx.notify();
+        }
+    }
+
+    /// Fetches a newer version of an installed community workflow (`market.addCommunityWorkflow`
+    /// without auto-approval) so the user can compare and approve it in `VersionApproval`.
+    pub(crate) fn upgrade_live_community_workflow(
+        &mut self,
+        listing_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "addCommunityWorkflow",
+                "id": listing_id,
+                "approve": false,
+                "update": true,
+            }),
+            cx,
+        ) {
+            self.live_workflows.bound_row = Some(id);
+            self.live_workflows.action_error = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::AddCommunity {
+                    listing_id,
+                    update: true,
+                },
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn check_live_workflow_update(
+        &mut self,
+        workflow_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "update",
+                "workflowId": workflow_id,
+            }),
+            cx,
+        ) {
+            self.live_workflows.action_error = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::Update(workflow_id),
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn live_session_id_for(&self, session_ix: usize) -> Option<String> {
+        let session = self.sessions.get(session_ix)?;
+        if !session.session_available() {
+            return None;
+        }
+        session.live.session_key().map(str::to_owned)
+    }
+
+    pub(super) fn ensure_workflow_suggestions_loaded(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self
+                .live_workflows
+                .suggestions_loaded_sessions
+                .contains(session_id)
+            || self
+                .live_workflows
+                .suggestions_pending
+                .as_ref()
+                .is_some_and(|p| p.session_id == session_id)
+        {
+            return;
+        }
+        self.request_workflow_suggestions(session_id.to_owned(), cx);
+    }
+
+    /// Loads workflow suggestion cards for a session (`workflows.suggestions`).
+    pub(crate) fn request_workflow_suggestions(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "suggestions",
+                "sessionId": session_id,
+            }),
+            cx,
+        ) {
+            self.live_workflows.suggestions_pending = Some(SuggestionsPending {
+                id,
+                token,
+                session_id,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Reads the YAML file drawn by a workflow suggestion card (`workflows.suggestionFile`).
+    pub(crate) fn request_workflow_suggestion_file(
+        &mut self,
+        suggestion_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service(
+            "workflows",
+            id,
+            json!({
+                "action": "suggestionFile",
+                "id": suggestion_id,
+            }),
+            cx,
+        ) {
+            self.live_workflows.suggestion_file_pending = Some(SuggestionFilePending {
+                id,
+                token,
+                suggestion_id,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_workflow_suggestion_file_preview(&mut self, cx: &mut Context<Self>) {
+        if self.live_workflows.suggestion_file_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_workflow_suggestion_permission_mode(
+        &mut self,
+        suggestion_id: String,
+        mode: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match mode {
+            Some(m) => {
+                self.live_workflows
+                    .suggestion_permission_modes
+                    .insert(suggestion_id, m);
+            }
+            None => {
+                self.live_workflows
+                    .suggestion_permission_modes
+                    .remove(&suggestion_id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Answers a workflow suggestion card (`workflows.answerSuggestion`).
+    pub(crate) fn answer_workflow_suggestion(
+        &mut self,
+        suggestion_id: String,
+        answer: &'static str,
+        permission_mode: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let mut payload = Map::new();
+        payload.insert("action".into(), json!("answerSuggestion"));
+        payload.insert("id".into(), json!(suggestion_id.clone()));
+        payload.insert("answer".into(), json!(answer));
+        if let Some(pm) = permission_mode {
+            payload.insert("permissionMode".into(), json!(pm));
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("workflows", id, Value::Object(payload), cx) {
+            self.live_workflows.action_error = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::AnswerSuggestion(suggestion_id),
             });
             cx.notify();
         }
@@ -2416,7 +5074,32 @@ impl Workbench {
         }
     }
 
-    pub(super) fn open_live_workflow_start(
+    pub(crate) fn open_live_workflow_plan_in_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(yaml) = self.live_workflows.last_plan_yaml.clone() else {
+            self.open_live_workflow_new(window, cx);
+            return;
+        };
+        self.open_live_workflows(window, cx);
+        if self.live.is_none() {
+            return;
+        }
+        self.ensure_live_workflows_inputs(window, cx);
+        self.live_workflows.stash_active_draft_if_dirty();
+        self.live_workflows.mode = WorkflowMode::Create;
+        self.live_workflows.narrow_detail_open = true;
+        self.live_workflows.editor_yaml = yaml;
+        self.live_workflows.editor_dirty = true;
+        self.live_workflows.validation = ValidationReport::default();
+        self.live_workflows.action_error = None;
+        self.sync_live_workflows_editor_input(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_live_workflow_start(
         &mut self,
         workflow_id: String,
         window: &mut Window,
@@ -2437,7 +5120,6 @@ impl Workbench {
             self.live_workflows.start_draft.agent_id =
                 self.live_workflows.default_selectable_agent_id();
         }
-        self.live_workflows.start_draft.confirm_open = false;
         self.live_workflows.confirm_remove_id = None;
         self.live_workflows.mode = WorkflowMode::Start(workflow_id);
         self.live_workflows.narrow_detail_open = true;
@@ -2469,14 +5151,23 @@ impl Workbench {
         }
     }
 
-    pub(super) fn request_live_workflow_start_confirm(&mut self, cx: &mut Context<Self>) {
-        let WorkflowMode::Start(ref wf_id) = self.live_workflows.mode else {
+    /// Directly starts the selected workflow task (matches upstream: runs `tasks.checkRoles` first
+    /// when any agent step names a role, and launches directly without an extra confirmation dialog).
+    pub(super) fn start_live_workflow_task(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_workflows.is_mutating()
+            || self.live_workflows.is_checking_roles()
+        {
+            return;
+        }
+        let WorkflowMode::Start(wf_id) = self.live_workflows.mode.clone() else {
             return;
         };
         if !self.live_workflows.start_options_ready() {
             return;
         }
-        let Some(wf) = self.live_workflows.workflow_by_id(wf_id) else {
+        let Some(wf) = self.live_workflows.workflow_by_id(&wf_id).cloned() else {
             self.live_workflows.action_error = Some("not_found".into());
             cx.notify();
             return;
@@ -2523,57 +5214,46 @@ impl Workbench {
             cx.notify();
             return;
         }
-        self.live_workflows.action_error = None;
-        self.live_workflows.start_draft.confirm_open = true;
-        cx.notify();
-    }
 
-    pub(super) fn confirm_live_workflow_start(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+        let has_roles = wf
+            .steps
+            .iter()
+            .any(|s| s.by == "agent" && s.role.as_deref().is_some_and(|r| !r.is_empty()));
+        let already_checked =
+            self.live_workflows.start_draft.roles_checked_for.as_deref() == Some(wf_id.as_str());
+        if has_roles && !already_checked {
+            let id = self.active;
+            if let Some(token) = self.send_service(
+                "workflows",
+                id,
+                json!({
+                    "action": "checkRoles",
+                    "workflowId": wf_id,
+                }),
+                cx,
+            ) {
+                self.live_workflows.action_error = None;
+                self.live_workflows.role_check_pending = Some(RoleCheckPending {
+                    id,
+                    token,
+                    workflow_id: wf_id,
+                    auto_start: true,
+                });
+                cx.notify();
+            }
             return;
         }
-        if !self.live_workflows.start_draft.confirm_open
-            || !self.live_workflows.start_options_ready()
-        {
+
+        self.send_live_workflow_start(already_checked, cx);
+    }
+
+    fn send_live_workflow_start(&mut self, roles_checked: bool, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
             return;
         }
         let WorkflowMode::Start(wf_id) = self.live_workflows.mode.clone() else {
             return;
         };
-        let Some(wf) = self.live_workflows.workflow_by_id(&wf_id) else {
-            self.live_workflows.action_error = Some("not_found".into());
-            self.live_workflows.start_draft.confirm_open = false;
-            cx.notify();
-            return;
-        };
-        if !wf.usable {
-            self.live_workflows.action_error = Some("operation_restricted".into());
-            self.live_workflows.start_draft.confirm_open = false;
-            cx.notify();
-            return;
-        }
-        if !self.live_workflows.selected_project_valid() {
-            self.live_workflows.action_error = Some(
-                if matches!(
-                    self.live_workflows.start_draft.project_guard,
-                    Some(StartProjectGuard::SwitchConflict { .. })
-                ) {
-                    "project_switch_conflict"
-                } else {
-                    "project_unavailable"
-                }
-                .into(),
-            );
-            self.live_workflows.start_draft.confirm_open = false;
-            cx.notify();
-            return;
-        }
-        if !self.live_workflows.selected_agent_valid() {
-            self.live_workflows.action_error = Some("agent_unavailable".into());
-            self.live_workflows.start_draft.confirm_open = false;
-            cx.notify();
-            return;
-        }
         let started_project = self.live_workflows.start_draft.project_path.clone();
         let mut payload = Map::new();
         payload.insert("action".into(), json!("start"));
@@ -2591,7 +5271,27 @@ impl Workbench {
         if !title.is_empty() {
             payload.insert("title".into(), json!(title));
         }
-        payload.insert("confirmed".into(), json!(true));
+        if let Some(pm) = self.live_workflows.start_draft.permission_mode.clone() {
+            payload.insert("permissionMode".into(), json!(pm));
+        }
+        if self.live_workflows.start_draft.step_model_auto {
+            payload.insert("stepModel".into(), json!({ "mode": "auto" }));
+        }
+        if let Some(max_r) = self.live_workflows.start_draft.max_rounds {
+            payload.insert("maxRounds".into(), json!(max_r));
+        }
+        if let Some(max_m) = self.live_workflows.start_draft.max_duration_minutes {
+            payload.insert("maxDurationMinutes".into(), json!(max_m));
+        }
+        if self.live_workflows.start_draft.worktree_enabled {
+            payload.insert("worktree".into(), json!({ "kind": "new" }));
+        }
+        if self.live_workflows.start_draft.ignore_plan_limits {
+            payload.insert("ignorePlanLimits".into(), json!(true));
+        }
+        if roles_checked {
+            payload.insert("rolesChecked".into(), json!(true));
+        }
 
         let id = self.active;
         if let Some(token) = self.send_service("workflows", id, Value::Object(payload), cx) {
@@ -2600,6 +5300,116 @@ impl Workbench {
                 id,
                 token,
                 kind: MutationKind::Start(started_project),
+            });
+            cx.notify();
+        }
+    }
+
+    /// Submits a live library workflow from the New Session composer, running `tasks.checkRoles`
+    /// first when any agent step names a role (matching upstream `workflow-role-check.ts`).
+    /// Returns `true` if the task launch was dispatched immediately (so the caller can clear the
+    /// draft), or `false` if blocked/waiting on role verification.
+    pub(crate) fn submit_workflow_from_composer(
+        &mut self,
+        workflow_id: String,
+        project_path: String,
+        agent_id: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_workflows.is_mutating()
+            || self.live_workflows.is_checking_roles()
+        {
+            return false;
+        }
+        let has_roles = self
+            .live_workflows
+            .workflow_by_id(&workflow_id)
+            .is_some_and(|wf| {
+                wf.steps
+                    .iter()
+                    .any(|s| s.by == "agent" && s.role.as_deref().is_some_and(|r| !r.is_empty()))
+            });
+        let already_seen = self.live_workflows.composer_roles_seen(&workflow_id);
+        let has_missing = self
+            .live_workflows
+            .composer_role_check(&workflow_id)
+            .is_some_and(|rc| !rc.missing.is_empty());
+
+        if has_roles && (!already_seen || has_missing) {
+            let id = self.active;
+            if let Some(token) = self.send_service(
+                "workflows",
+                id,
+                json!({
+                    "action": "checkRoles",
+                    "workflowId": workflow_id,
+                }),
+                cx,
+            ) {
+                self.live_workflows.bound_row = Some(id);
+                self.live_workflows.action_error = None;
+                self.live_workflows.composer_pending_start = Some(ComposerPendingStart {
+                    workflow_id: workflow_id.clone(),
+                    project_path,
+                    agent_id,
+                    text,
+                });
+                self.live_workflows.role_check_pending = Some(RoleCheckPending {
+                    id,
+                    token,
+                    workflow_id,
+                    auto_start: true,
+                });
+                cx.notify();
+            }
+            return false;
+        }
+
+        self.live_workflows.composer_pending_start = None;
+        self.start_workflow_from_composer(
+            workflow_id,
+            project_path,
+            agent_id,
+            text,
+            already_seen,
+            cx,
+        );
+        true
+    }
+
+    /// Launches a live library workflow directly from the New Session composer.
+    pub(crate) fn start_workflow_from_composer(
+        &mut self,
+        workflow_id: String,
+        project_path: String,
+        agent_id: String,
+        text: String,
+        roles_checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
+            return;
+        }
+        let id = self.active;
+        let mut payload = Map::new();
+        payload.insert("action".into(), json!("start"));
+        payload.insert("workflowId".into(), json!(workflow_id));
+        payload.insert("projectPath".into(), json!(project_path.clone()));
+        payload.insert("agentId".into(), json!(agent_id));
+        payload.insert("text".into(), json!(text));
+        if roles_checked {
+            payload.insert("rolesChecked".into(), json!(true));
+        }
+        if let Some(token) = self.send_service("workflows", id, Value::Object(payload), cx) {
+            self.live_workflows.bound_row = Some(id);
+            self.live_workflows.action_error = None;
+            self.live_workflows.mutation_pending = Some(MutationPending {
+                id,
+                token,
+                kind: MutationKind::Start(project_path),
             });
             cx.notify();
         }
@@ -2749,11 +5559,12 @@ mod tests {
             bound_row: Some(0),
             review: Some(ReviewSnapshot {
                 workflow_id: "ship-feature".into(),
+                approved_text: None,
                 review_hash: Some("a".repeat(64)),
                 reviewable: true,
                 blocked_reason: None,
+                pending: None,
                 summary: WireReviewSummary::default(),
-                confirm_open: true,
             }),
             mutation_pending: Some(MutationPending {
                 id: 0,
@@ -2773,7 +5584,6 @@ mod tests {
             .expect("review snapshot kept as stale");
         assert!(!rev.reviewable);
         assert!(rev.review_hash.is_none());
-        assert!(!rev.confirm_open);
         assert_eq!(rev.blocked_reason.as_deref(), Some("stale"));
     }
 
@@ -2841,7 +5651,7 @@ mod tests {
                 agent_id: "codex".into(),
                 title: "My Task".into(),
                 text: "Ship feature".into(),
-                confirm_open: true,
+                ..Default::default()
             },
             mutation_pending: Some(MutationPending {
                 id: 0,
@@ -2868,7 +5678,6 @@ mod tests {
         assert!(state.visible);
         assert_eq!(state.mode, WorkflowMode::Browse);
         assert!(state.start_draft.text.is_empty());
-        assert!(!state.start_draft.confirm_open);
     }
 
     #[test]
@@ -2877,11 +5686,12 @@ mod tests {
             loaded: true,
             review: Some(ReviewSnapshot {
                 workflow_id: "feature-flow".into(),
+                approved_text: None,
                 review_hash: Some("b".repeat(64)),
                 reviewable: true,
                 blocked_reason: None,
+                pending: None,
                 summary: WireReviewSummary::default(),
-                confirm_open: true,
             }),
             ..Default::default()
         };
@@ -2892,7 +5702,6 @@ mod tests {
         let rev = state.review.as_ref().expect("review kept as stale");
         assert!(!rev.reviewable);
         assert!(rev.review_hash.is_none());
-        assert!(!rev.confirm_open);
     }
 
     #[test]
@@ -3005,7 +5814,6 @@ mod tests {
             ..Default::default()
         };
         state.apply_session_launch_context("/repo/project-b".into(), "Ship parser fix".into());
-        state.start_draft.confirm_open = true;
 
         state.options_pending = Some(PendingSlot { id: 0, token: 15 });
         let _ = state.apply_response(
@@ -3022,7 +5830,6 @@ mod tests {
             })),
         );
         assert!(state.start_draft.project_path.is_empty());
-        assert!(!state.start_draft.confirm_open);
         assert_eq!(state.start_draft.text, "Ship parser fix");
         assert_eq!(
             state.start_draft.project_guard,
@@ -3068,7 +5875,7 @@ mod tests {
                 agent_id: "codex".into(),
                 title: "Release notes".into(),
                 text: "Draft changelog for A".into(),
-                confirm_open: true,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3080,7 +5887,6 @@ mod tests {
         assert_eq!(state.start_draft.project_path, "/repo/project-a");
         assert_eq!(state.start_draft.title, "Release notes");
         assert_eq!(state.start_draft.text, "Draft changelog for A");
-        assert!(!state.start_draft.confirm_open);
         assert!(!state.start_ready_to_confirm());
         assert_eq!(
             state.start_draft.project_guard,
@@ -3158,7 +5964,7 @@ mod tests {
                 agent_id: "codex".into(),
                 title: "Ship A".into(),
                 text: "Run A workflow".into(),
-                confirm_open: true,
+                ..Default::default()
             },
             mutation_pending: Some(MutationPending {
                 id: 0,
@@ -3292,5 +6098,712 @@ mod tests {
         );
         assert_eq!(state.start_draft.project_path, "/repo/project-b");
         assert_eq!(state.start_draft.text, "Work on Project B");
+    }
+
+    #[test]
+    fn plan_keep_mine_undo_approve_and_role_check_update_state() {
+        let mut state = State {
+            bound_row: Some(0),
+            mode: WorkflowMode::Create,
+            plan_pending: Some(PlanPending {
+                id: 0,
+                token: 60,
+                plan_id: "wfplan-1".into(),
+                from_composer: false,
+            }),
+            ..Default::default()
+        };
+        let fx_plan = state.apply_response(
+            0,
+            0,
+            60,
+            Ok(json!({
+                "action": "plan",
+                "yaml": "format: 2\nname: Planned Flow\nsteps:\n  - id: s1\n    name: Build\n    mode: auto\n    by: agent\n    handIn: code\n",
+                "summary": "Generated 1-step build workflow",
+                "valid": true,
+                "problems": [],
+                "stepCount": 1
+            })),
+        );
+        assert!(fx_plan.changed);
+        assert!(fx_plan.sync_editor_yaml);
+        assert_eq!(
+            state.last_plan_summary(),
+            Some("Generated 1-step build workflow")
+        );
+        assert!(state.editor_dirty);
+        assert!(state.validation.valid);
+
+        // Approve returning replacedCopy populates undo_approve banner.
+        state.mutation_pending = Some(MutationPending {
+            id: 0,
+            token: 61,
+            kind: MutationKind::Approve("feature-flow".into()),
+        });
+        let fx_approve = state.apply_response(
+            0,
+            0,
+            61,
+            Ok(json!({
+                "action": "approve",
+                "workflow": sample_snapshot()["workflows"][0],
+                "replacedCopy": "feature-flow-copy",
+                "refreshed": true,
+                "workflows": sample_snapshot()["workflows"],
+                "defaultYaml": "format: 2\nname: Demo\nsteps: []\n"
+            })),
+        );
+        assert!(fx_approve.changed);
+        assert_eq!(
+            state.undo_approve.as_ref().map(|u| u.copy_id.as_str()),
+            Some("feature-flow-copy")
+        );
+
+        // Undo approve clears undo banner.
+        state.mutation_pending = Some(MutationPending {
+            id: 0,
+            token: 62,
+            kind: MutationKind::UndoApprove("feature-flow".into()),
+        });
+        let fx_undo = state.apply_response(
+            0,
+            0,
+            62,
+            Ok(json!({
+                "action": "undoApprove",
+                "workflow": sample_snapshot()["workflows"][0],
+                "refreshed": true,
+                "workflows": sample_snapshot()["workflows"],
+                "defaultYaml": "format: 2\nname: Demo\nsteps: []\n"
+            })),
+        );
+        assert!(fx_undo.changed);
+        assert!(state.undo_approve.is_none());
+
+        // Role check with no missing/unchecked triggers auto-start.
+        state.role_check_pending = Some(RoleCheckPending {
+            id: 0,
+            token: 63,
+            workflow_id: "feature-flow".into(),
+            auto_start: true,
+        });
+        let fx_roles = state.apply_response(
+            0,
+            0,
+            63,
+            Ok(json!({
+                "action": "checkRoles",
+                "missing": [],
+                "unchecked": []
+            })),
+        );
+        assert!(fx_roles.changed);
+        assert!(fx_roles.proceed_start_after_roles);
+        assert_eq!(
+            state.start_draft.roles_checked_for.as_deref(),
+            Some("feature-flow")
+        );
+    }
+
+    #[test]
+    fn suggestions_push_and_list_update_session_cards() {
+        let mut state = State {
+            bound_row: Some(0),
+            suggestions_pending: Some(SuggestionsPending {
+                id: 0,
+                token: 70,
+                session_id: "sess-1".into(),
+            }),
+            ..Default::default()
+        };
+        let card = json!({
+            "id": "sug-1",
+            "sessionId": "sess-1",
+            "purpose": "run",
+            "workflowName": "Release Flow",
+            "workflowDescription": "Ship release",
+            "stepCount": 2,
+            "approves": false,
+            "task": "Prepare release",
+            "agentId": "codex",
+            "answerKind": "pending",
+            "startedTaskId": null,
+            "savedWorkflowId": null
+        });
+        let fx_list = state.apply_response(
+            0,
+            0,
+            70,
+            Ok(json!({
+                "action": "suggestions",
+                "sessionId": "sess-1",
+                "suggestions": [card]
+            })),
+        );
+        assert!(fx_list.changed);
+        assert!(state.suggestions_loaded_sessions.contains("sess-1"));
+        assert_eq!(state.session_suggestions("sess-1").len(), 1);
+        assert_eq!(state.session_suggestions("sess-1")[0].id, "sug-1");
+
+        // Reading the suggestion YAML file stores preview text by suggestion id.
+        state.suggestion_file_pending = Some(SuggestionFilePending {
+            id: 0,
+            token: 71,
+            suggestion_id: "sug-1".into(),
+        });
+        assert!(state.is_suggestion_file_loading("sug-1"));
+        let fx_file = state.apply_response(
+            0,
+            0,
+            71,
+            Ok(json!({
+                "action": "suggestionFile",
+                "id": "sug-1",
+                "text": "format: 2\nname: Release Flow\nsteps: []\n"
+            })),
+        );
+        assert!(fx_file.changed);
+        assert!(!state.is_suggestion_file_loading("sug-1"));
+        assert_eq!(
+            state.suggestion_file_for("sug-1"),
+            Some("format: 2\nname: Release Flow\nsteps: []\n")
+        );
+
+        // Answering start opens the started task and clears temporary permission mode selection.
+        state
+            .suggestion_permission_modes
+            .insert("sug-1".into(), "auto");
+        assert_eq!(state.suggestion_permission_mode("sug-1"), Some("auto"));
+        state.mutation_pending = Some(MutationPending {
+            id: 0,
+            token: 72,
+            kind: MutationKind::AnswerSuggestion("sug-1".into()),
+        });
+        assert!(state.is_answering_suggestion("sug-1"));
+        let fx_answer = state.apply_response(
+            0,
+            0,
+            72,
+            Ok(json!({
+                "action": "answerSuggestion",
+                "suggestion": {
+                    "id": "sug-1",
+                    "sessionId": "sess-1",
+                    "purpose": "start",
+                    "workflowName": "Release Flow",
+                    "workflowDescription": "Ship release",
+                    "stepCount": 2,
+                    "approves": false,
+                    "task": "Prepare release",
+                    "agentId": "codex",
+                    "answerKind": "started",
+                    "startedTaskId": "t-99",
+                    "savedWorkflowId": null
+                }
+            })),
+        );
+        assert!(fx_answer.changed);
+        assert_eq!(fx_answer.open_task_id.as_deref(), Some("t-99"));
+        assert_eq!(state.suggestion_permission_mode("sug-1"), None);
+        assert_eq!(
+            state.session_suggestions("sess-1")[0]
+                .started_task_id
+                .as_deref(),
+            Some("t-99")
+        );
+
+        // Push for another session shows up in other_session_suggestions; answering save reloads library.
+        let fx_push = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({
+                "event": "suggestion",
+                "suggestion": {
+                    "id": "sug-2",
+                    "sessionId": "sess-2",
+                    "purpose": "save",
+                    "workflowName": "Audit Flow",
+                    "workflowDescription": "Audit repo",
+                    "stepCount": 3,
+                    "approves": true,
+                    "task": "",
+                    "agentId": "codex",
+                    "answerKind": "waiting",
+                    "startedTaskId": null,
+                    "savedWorkflowId": null
+                }
+            })),
+        );
+        assert!(fx_push.changed);
+        let others = state.other_session_suggestions(Some("sess-1"));
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].id, "sug-2");
+
+        state.mutation_pending = Some(MutationPending {
+            id: 0,
+            token: 73,
+            kind: MutationKind::AnswerSuggestion("sug-2".into()),
+        });
+        let fx_save = state.apply_response(
+            0,
+            0,
+            73,
+            Ok(json!({
+                "action": "answerSuggestion",
+                "suggestion": {
+                    "id": "sug-2",
+                    "sessionId": "sess-2",
+                    "purpose": "save",
+                    "workflowName": "Audit Flow",
+                    "workflowDescription": "Audit repo",
+                    "stepCount": 3,
+                    "approves": true,
+                    "task": "",
+                    "agentId": "codex",
+                    "answerKind": "saved",
+                    "startedTaskId": null,
+                    "savedWorkflowId": "audit-flow"
+                }
+            })),
+        );
+        assert!(fx_save.changed);
+        assert!(fx_save.reload_list);
+        assert_eq!(fx_save.notice, Some("suggestion_saved"));
+    }
+
+    #[test]
+    fn community_workflow_preview_install_and_upgrade_update_state() {
+        let mut state = State {
+            bound_row: Some(0),
+            mode: WorkflowMode::Community("listing-1".into()),
+            community_pending: Some(CommunityPending {
+                id: 0,
+                token: 80,
+                listing_id: "listing-1".into(),
+            }),
+            ..Default::default()
+        };
+        let fx_prev = state.apply_response(
+            0,
+            0,
+            80,
+            Ok(json!({
+                "action": "communityWorkflow",
+                "id": "listing-1",
+                "version": "2.1.0",
+                "problem": null,
+                "workflow": {
+                    "name": "Community Ship",
+                    "description": "Community release flow",
+                    "stepCount": 1,
+                    "steps": [
+                        { "id": "plan", "name": "Plan", "mode": "review", "by": "agent", "handIn": "document", "youReview": true, "role": null, "hint": null, "outcomes": [], "pin": null }
+                    ],
+                    "mcpTools": ["github"],
+                    "skills": [],
+                    "remoteHosts": [],
+                    "agentStepCount": 1,
+                    "humanGateCount": 1
+                },
+                "installedWorkflowId": null,
+                "installedVersion": null,
+                "takenDown": false
+            })),
+        );
+        assert!(fx_prev.changed);
+        let comm = state.community.as_ref().expect("community view populated");
+        assert_eq!(comm.version.as_deref(), Some("2.1.0"));
+        assert_eq!(comm.workflow.as_ref().map(|w| w.step_count), Some(1));
+
+        // First install with approve: switches to Browse and selects installed workflow.
+        state.mutation_pending = Some(MutationPending {
+            id: 0,
+            token: 81,
+            kind: MutationKind::AddCommunity {
+                listing_id: "listing-1".into(),
+                update: false,
+            },
+        });
+        let fx_inst = state.apply_response(
+            0,
+            0,
+            81,
+            Ok(json!({
+                "action": "addCommunityWorkflow",
+                "id": "listing-1",
+                "update": false,
+                "workflow": sample_snapshot()["workflows"][0],
+                "refreshed": true,
+                "workflows": sample_snapshot()["workflows"],
+                "defaultYaml": "format: 2\nname: Demo\nsteps: []\n"
+            })),
+        );
+        assert!(fx_inst.changed);
+        assert_eq!(state.mode, WorkflowMode::Browse);
+        assert_eq!(fx_inst.notice, Some("community_installed_approved"));
+        assert_eq!(state.selected_id.as_deref(), Some("feature-flow"));
+    }
+
+    #[test]
+    fn ast_edit_populates_undo_stack_steps_and_selection() {
+        let mut state = State {
+            mode: WorkflowMode::Create,
+            editor_yaml: "format: 2\nname: Demo\nsteps: []\n".into(),
+            ast_edit_pending: Some(PendingSlot { id: 0, token: 91 }),
+            ..State::default()
+        };
+        let fx = state.apply_response(
+            0,
+            0,
+            91,
+            Ok(json!({
+                "action": "editAst",
+                "text": "format: 2\nname: Demo\nsteps:\n  - id: plan\n",
+                "changed": true,
+                "selectedStepId": "plan",
+                "valid": true,
+                "syntaxError": null,
+                "problems": [],
+                "stepCount": 1,
+                "format": 2,
+                "steps": [
+                    { "id": "plan", "name": "Plan", "mode": "auto", "by": "agent", "handIn": "note", "youReview": false, "role": null, "hint": null, "outcomes": [], "pin": null }
+                ]
+            })),
+        );
+        assert!(fx.changed);
+        assert!(fx.sync_editor_yaml);
+        assert!(state.editor_dirty);
+        assert_eq!(state.yaml_undo_stack.len(), 1);
+        assert_eq!(state.editor_selected_step_id.as_deref(), Some("plan"));
+        assert_eq!(state.validation.steps.len(), 1);
+        assert_eq!(state.validation.format, Some(2));
+
+        // YAML line diff & DAG topological stages (parallel split + back-edge).
+        let diff = compute_yaml_diff_lines(
+            "format: 2\nname: Old\n",
+            "format: 2\nname: New\nmode: auto\n",
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == YamlDiffKind::Context && l.text == "format: 2")
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == YamlDiffKind::Removed && l.text == "name: Old")
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == YamlDiffKind::Added && l.text == "name: New")
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == YamlDiffKind::Added && l.text == "mode: auto")
+        );
+
+        let ast_steps = vec![
+            WireAstStep {
+                id: "plan".into(),
+                name: "Plan".into(),
+                mode: "auto".into(),
+                output: "note".into(),
+                prompt: String::new(),
+                role: String::new(),
+                host: String::new(),
+                project: String::new(),
+                hint: String::new(),
+                you_review: false,
+                tools: WireAstTools::default(),
+                outcomes: vec![WireAstOutcome {
+                    name: "Done".into(),
+                    to: vec!["fe".into(), "be".into()],
+                    end: None,
+                    limit: None,
+                }],
+            },
+            WireAstStep {
+                id: "fe".into(),
+                name: "Frontend".into(),
+                mode: "auto".into(),
+                output: "note".into(),
+                prompt: String::new(),
+                role: String::new(),
+                host: String::new(),
+                project: String::new(),
+                hint: String::new(),
+                you_review: false,
+                tools: WireAstTools::default(),
+                outcomes: vec![WireAstOutcome {
+                    name: "Done".into(),
+                    to: vec!["merge".into()],
+                    end: None,
+                    limit: None,
+                }],
+            },
+            WireAstStep {
+                id: "be".into(),
+                name: "Backend".into(),
+                mode: "auto".into(),
+                output: "note".into(),
+                prompt: String::new(),
+                role: String::new(),
+                host: String::new(),
+                project: String::new(),
+                hint: String::new(),
+                you_review: false,
+                tools: WireAstTools::default(),
+                outcomes: vec![WireAstOutcome {
+                    name: "Done".into(),
+                    to: vec!["merge".into()],
+                    end: None,
+                    limit: None,
+                }],
+            },
+            WireAstStep {
+                id: "merge".into(),
+                name: "Verify".into(),
+                mode: "review".into(),
+                output: "document".into(),
+                prompt: String::new(),
+                role: String::new(),
+                host: String::new(),
+                project: String::new(),
+                hint: String::new(),
+                you_review: true,
+                tools: WireAstTools::default(),
+                outcomes: vec![
+                    WireAstOutcome {
+                        name: "Fix".into(),
+                        to: vec!["plan".into()],
+                        end: None,
+                        limit: Some(2),
+                    },
+                    WireAstOutcome {
+                        name: "Ship".into(),
+                        to: vec![],
+                        end: Some("done".into()),
+                        limit: None,
+                    },
+                ],
+            },
+        ];
+        let stages = compute_workflow_dag_stages(&ast_steps);
+        assert_eq!(stages.len(), 3);
+        assert_eq!(stages[0].step_indices, vec![0]);
+        assert_eq!(stages[1].step_indices, vec![1, 2]);
+        assert_eq!(stages[2].step_indices, vec![3]);
+    }
+
+    #[test]
+    fn install_refresh_requeues_stale_in_flight_list_and_keeps_new_selection() {
+        let mut state = State {
+            bound_row: Some(0),
+            loaded: true,
+            dirty: true,
+            pending_install_refresh: true,
+            selected_id: Some("market-new".into()),
+            list_pending: Some(PendingSlot { id: 0, token: 70 }),
+            ..Default::default()
+        };
+
+        // Pre-install list response arrives without `market-new`: must keep selected_id & reload.
+        let fx_stale = state.apply_response(
+            0,
+            0,
+            70,
+            Ok(json!({
+                "action": "list",
+                "workflows": [
+                    {
+                        "id": "existing-flow",
+                        "name": "Existing",
+                        "shortName": null,
+                        "description": "",
+                        "when": null,
+                        "format": 2,
+                        "source": "user",
+                        "readOnly": false,
+                        "removable": true,
+                        "pluginName": null,
+                        "hash": "a".repeat(64),
+                        "approval": "approved",
+                        "enabled": true,
+                        "usable": true,
+                        "stepCount": 1,
+                        "sendBackLimit": null,
+                        "maxRounds": null,
+                        "maxDurationMinutes": null,
+                        "problems": [],
+                        "steps": []
+                    }
+                ],
+                "defaultYaml": "format: 2\n"
+            })),
+        );
+        assert!(fx_stale.reload_list);
+        assert!(state.dirty);
+        assert!(state.pending_install_refresh);
+        assert_eq!(state.selected_id.as_deref(), Some("market-new"));
+        assert_eq!(fx_stale.open_read_for, None);
+
+        // Second fresh list arrives containing `market-new`: clears flags and triggers read.
+        state.dirty = false;
+        state.list_pending = Some(PendingSlot { id: 0, token: 71 });
+        let fx_fresh = state.apply_response(
+            0,
+            0,
+            71,
+            Ok(json!({
+                "action": "list",
+                "workflows": [
+                    {
+                        "id": "market-new",
+                        "name": "Market New",
+                        "shortName": null,
+                        "description": "",
+                        "when": null,
+                        "format": 2,
+                        "source": "github",
+                        "readOnly": false,
+                        "removable": true,
+                        "pluginName": null,
+                        "hash": "b".repeat(64),
+                        "approval": "pending",
+                        "enabled": true,
+                        "usable": false,
+                        "stepCount": 1,
+                        "sendBackLimit": null,
+                        "maxRounds": null,
+                        "maxDurationMinutes": null,
+                        "problems": [],
+                        "steps": []
+                    }
+                ],
+                "defaultYaml": "format: 2\n"
+            })),
+        );
+        assert!(!fx_fresh.reload_list);
+        assert!(!state.dirty);
+        assert!(!state.pending_install_refresh);
+        assert_eq!(state.selected_id.as_deref(), Some("market-new"));
+        assert_eq!(fx_fresh.open_read_for.as_deref(), Some("market-new"));
+    }
+
+    #[test]
+    fn changed_push_preserves_review_when_selected_hash_is_unchanged() {
+        let same_hash = "c".repeat(64);
+        let new_hash = "d".repeat(64);
+        let mut state = State {
+            bound_row: Some(0),
+            loaded: true,
+            selected_id: Some("ship-feature".into()),
+            loaded_yaml_for: Some("ship-feature".into()),
+            loaded_yaml: Some("format: 2\n".into()),
+            review: Some(ReviewSnapshot {
+                workflow_id: "ship-feature".into(),
+                approved_text: None,
+                review_hash: Some(same_hash.clone()),
+                reviewable: true,
+                blocked_reason: None,
+                pending: None,
+                summary: WireReviewSummary::default(),
+            }),
+            ..Default::default()
+        };
+
+        // Unrelated `workflows.changed` push marks list dirty without wiping review.
+        let fx_push = state.apply_response(0, 0, 0, Ok(json!({ "event": "changed" })));
+        assert!(fx_push.reload_list);
+        assert!(
+            state
+                .review_for("ship-feature")
+                .is_some_and(|r| r.reviewable)
+        );
+
+        // Refreshed list has the same hash -> review stays valid with no forced re-read.
+        state.dirty = false;
+        state.list_pending = Some(PendingSlot { id: 0, token: 80 });
+        let fx_same = state.apply_response(
+            0,
+            0,
+            80,
+            Ok(json!({
+                "action": "list",
+                "workflows": [
+                    {
+                        "id": "ship-feature",
+                        "name": "Ship Feature",
+                        "shortName": null,
+                        "description": "",
+                        "when": null,
+                        "format": 2,
+                        "source": "user",
+                        "readOnly": false,
+                        "removable": true,
+                        "pluginName": null,
+                        "hash": same_hash,
+                        "approval": "pending",
+                        "enabled": true,
+                        "usable": false,
+                        "stepCount": 1,
+                        "sendBackLimit": null,
+                        "maxRounds": null,
+                        "maxDurationMinutes": null,
+                        "problems": [],
+                        "steps": []
+                    }
+                ]
+            })),
+        );
+        assert!(
+            state
+                .review_for("ship-feature")
+                .is_some_and(|r| r.reviewable)
+        );
+        assert_eq!(fx_same.open_read_for, None);
+
+        // Refreshed list with a different hash marks review stale and triggers fresh read.
+        state.list_pending = Some(PendingSlot { id: 0, token: 81 });
+        let fx_diff = state.apply_response(
+            0,
+            0,
+            81,
+            Ok(json!({
+                "action": "list",
+                "workflows": [
+                    {
+                        "id": "ship-feature",
+                        "name": "Ship Feature",
+                        "shortName": null,
+                        "description": "",
+                        "when": null,
+                        "format": 2,
+                        "source": "user",
+                        "readOnly": false,
+                        "removable": true,
+                        "pluginName": null,
+                        "hash": new_hash,
+                        "approval": "pending",
+                        "enabled": true,
+                        "usable": false,
+                        "stepCount": 1,
+                        "sendBackLimit": null,
+                        "maxRounds": null,
+                        "maxDurationMinutes": null,
+                        "problems": [],
+                        "steps": []
+                    }
+                ]
+            })),
+        );
+        assert_eq!(
+            state
+                .review_for("ship-feature")
+                .and_then(|r| r.blocked_reason.as_deref()),
+            Some("stale")
+        );
+        assert_eq!(fx_diff.open_read_for.as_deref(), Some("ship-feature"));
     }
 }

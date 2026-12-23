@@ -30,7 +30,7 @@ function keyOf(value: unknown): string {
 }
 
 function takesKey(status: AgentStatus) {
-  return !!status.apiKey && ['deepseek', 'codebuddy', 'glm'].includes(status.harnessId)
+  return Boolean(status.apiKey)
 }
 
 function active(status: AgentStatus | undefined, id: AgentId): status is AgentStatus {

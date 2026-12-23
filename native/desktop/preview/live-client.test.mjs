@@ -169,6 +169,11 @@ export async function verifyLiveClient(LiveClient) {
     { ...create, worktree: { base: 'main', branch: 'bad..name' } },
     { ...create, worktree: { base: 'main', extra: true } },
     { ...create, project: '', worktree: { base: 'main' } },
+    { ...create, worktree: { path: '' } },
+    { ...create, worktree: { path: path.join('relative', 'wt') } },
+    { ...create, worktree: { path: project, base: 'main' } },
+    { ...create, worktree: { path: project, extra: true } },
+    { ...create, project: '', worktree: { path: project } },
     { op: 'open', session: 'saved', epoch: -1 },
     { op: 'choose', entry: 'edit', request: 'review', option: 'deny', allow: true },
     { op: 'sessions.prompt', params: hidden },
@@ -775,6 +780,127 @@ async function verifyProgressiveAndDraftSwitching(LiveClient, project) {
     branch: 'kettu/fix-tray',
   })
   frames.splice(0)
+
+  // Creating on an existing worktree forwards `{ path }` and maps host `conflict` safely.
+  const existingWtPath = path.join(project, '.kettu', 'worktrees', 'feat-existing')
+  const existingSecret = 'private-host-field'
+  const existingSummary = {
+    id: 'wt-session',
+    agentId: 'codex',
+    projectPath: project,
+    title: 'Existing WT',
+    createdAt: 1,
+    updatedAt: 2,
+    permissionCount: 0,
+    status: 'running',
+    origin: 'user',
+    worktree: {
+      branch: 'kettu/feat-existing',
+      path: existingWtPath,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  let existingCreateError = null
+  const existingCalls = []
+  const existingFrames = []
+  const existingClient = new LiveClient(
+    {
+      async request(method, params) {
+        existingCalls.push([method, params])
+        switch (method) {
+          case 'projects.list':
+            return [folder]
+          case 'sessions.list':
+            return []
+          case 'agents.list':
+            return [codex]
+          case 'agents.check':
+            return { ...codex, state: 'ready', configOptions: [] }
+          case 'agents.readOptions':
+            return {
+              agentId: 'codex',
+              projectPath: params.projectPath,
+              options: [],
+              updatedAt: 1,
+            }
+          case 'sessions.create':
+            if (existingCreateError) throw existingCreateError
+            return existingSummary
+          case 'sessions.show':
+            return {
+              sessions: {
+                'wt-session': {
+                  summary: existingSummary,
+                  entries: [],
+                  pendingPermissions: [],
+                  queued: [],
+                  status: 'running',
+                },
+              },
+            }
+          case 'sessions.unwatch':
+            return
+          default:
+            return []
+        }
+      },
+    },
+    (frame) => existingFrames.push(frame),
+  )
+  await existingClient.start()
+  await existingClient.loadAgents()
+  existingFrames.splice(0)
+  existingClient.processLine(
+    JSON.stringify({ v: 1, id: 2, op: 'checkagent', token: 40, project, agent: 'codex' }),
+  )
+  await existingClient.drain()
+  existingFrames.splice(0)
+  existingCreateError = Object.assign(new Error(existingSecret), {
+    name: 'PortRequestError',
+    code: 'conflict',
+  })
+  existingClient.processLine(
+    JSON.stringify({
+      v: 1,
+      id: 2,
+      op: 'create',
+      epoch: 1,
+      project,
+      agent: 'codex',
+      worktree: { path: existingWtPath },
+      text: 'try setup-failed worktree',
+    }),
+  )
+  await existingClient.drain()
+  assert.equal(existingFrames[0]?.op, 'failure')
+  assert.equal(existingFrames[0]?.action, 'create')
+  assert.equal(existingFrames[0]?.error, 'conflict')
+  assert(!JSON.stringify(existingFrames).includes(existingSecret))
+
+  existingCreateError = null
+  existingFrames.splice(0)
+  existingCalls.length = 0
+  existingClient.processLine(
+    JSON.stringify({
+      v: 1,
+      id: 2,
+      op: 'create',
+      epoch: 2,
+      project,
+      agent: 'codex',
+      worktree: { path: existingWtPath },
+      text: 'continue in existing worktree',
+    }),
+  )
+  await existingClient.drain()
+  assert.deepEqual(existingCalls.find(([method]) => method === 'sessions.create')?.[1]?.worktree, {
+    path: existingWtPath,
+  })
+  const wtCreated = existingFrames.find((f) => f.op === 'created' && f.id === 2)
+  assert.equal(wtCreated?.session?.worktree?.path, existingWtPath)
+  assert.equal(wtCreated?.session?.worktree?.branch, 'kettu/feat-existing')
+  await existingClient.close()
 
   // An old check result cannot re-register a CLI removed while the check was running.
   client.receive({ type: 'agent.status', status: { ...codex, signIn: 'required' } })
@@ -2272,6 +2398,571 @@ export async function verifySummaryCacheProjection(LiveClient) {
   await client.close()
 }
 
+export async function verifyAgentOrderAndRemoteClient(LiveClient, exportsObj = {}) {
+  // 1. Local LiveClient syncs initial agentOrder from runtime.settings and updates live on change.
+  let currentOrder = ['claude-code', 'codex']
+  const externalListeners = new Set()
+  const orderListeners = new Set()
+  const fakeSettings = {
+    onUpdatesPreferenceChange: () => () => {},
+    desktopUpdatesRuntimeSnapshot: () => null,
+    snapshot() {
+      return {
+        agentOrder: currentOrder,
+        updates: { channel: 'stable', automatic: 'notify', source: 'auto' },
+        workflow: { customModels: {} },
+      }
+    },
+    locale: () => 'en',
+    cloud: () => false,
+    onExternalChange(fn) {
+      externalListeners.add(fn)
+      return () => externalListeners.delete(fn)
+    },
+    onAgentOrderChange(fn) {
+      orderListeners.add(fn)
+      return () => orderListeners.delete(fn)
+    },
+  }
+  const frames = []
+  const port = {
+    async request(method) {
+      if (method === 'projects.list') return []
+      if (method === 'sessions.list') return []
+      if (method === 'agents.list') {
+        return [
+          { id: 'codex', name: 'Codex', state: 'ready' },
+          { id: 'claude-code', name: 'Claude Code', state: 'ready' },
+        ]
+      }
+      throw new Error(`Unexpected method ${method}`)
+    },
+  }
+  const localClient = new LiveClient(port, (frame) => frames.push(frame), {
+    profile: '/unused',
+    settings: fakeSettings,
+    agentsReady: async () => {},
+  })
+  await localClient.start()
+  frames.length = 0
+  await localClient.loadAgents()
+  const initialAgents = frames.find((f) => f.op === 'agents')
+  assert.deepEqual(
+    initialAgents?.agents.map((a) => a.id),
+    ['claude-code', 'codex'],
+    'initial compose agent catalog must follow settings.snapshot().agentOrder',
+  )
+
+  // Updating order via onExternalChange re-emits agents in the new order.
+  frames.length = 0
+  currentOrder = ['codex', 'claude-code']
+  for (const fn of externalListeners) fn({ revision: 2, settings: {} })
+  const reorderedExternal = frames.find((f) => f.op === 'agents')
+  assert.deepEqual(
+    reorderedExternal?.agents.map((a) => a.id),
+    ['codex', 'claude-code'],
+    'agentOrder change via onExternalChange must update agent catalog order',
+  )
+
+  // Updating order via onAgentOrderChange re-emits agents in the new order.
+  frames.length = 0
+  currentOrder = ['claude-code', 'codex']
+  for (const fn of orderListeners) fn(currentOrder)
+  const reorderedDirect = frames.find((f) => f.op === 'agents')
+  assert.deepEqual(
+    reorderedDirect?.agents.map((a) => a.id),
+    ['claude-code', 'codex'],
+    'agentOrder change via onAgentOrderChange must update agent catalog order',
+  )
+  // Updating order via settings service response (e.g., reorderAgents) re-emits agents in the new order,
+  // whereas an error frame from settings does not trigger a reorder emit.
+  frames.length = 0
+  currentOrder = ['codex', 'claude-code']
+  fakeSettings.handle = async () => ({ ok: true })
+  localClient.processLine(
+    JSON.stringify({
+      v: 1,
+      id: 0,
+      op: 'service',
+      service: 'settings',
+      token: 91,
+      data: { action: 'reorderAgents', order: ['codex', 'claude-code'] },
+    }),
+  )
+  await localClient.drain()
+  assert.equal(frames.find((f) => f.token === 91)?.error, undefined)
+  const reorderedByService = frames.find((f) => f.op === 'agents')
+  assert.deepEqual(
+    reorderedByService?.agents.map((a) => a.id),
+    ['codex', 'claude-code'],
+    'successful settings service reply must sync agentOrder and re-emit agents',
+  )
+
+  frames.length = 0
+  currentOrder = ['claude-code', 'codex']
+  fakeSettings.handle = async () => {
+    throw new Error('fail')
+  }
+  localClient.processLine(
+    JSON.stringify({
+      v: 1,
+      id: 0,
+      op: 'service',
+      service: 'settings',
+      token: 92,
+      data: { action: 'reorderAgents', order: ['claude-code', 'codex'] },
+    }),
+  )
+  await localClient.drain()
+  assert.equal(
+    frames.some((f) => f.op === 'agents'),
+    false,
+    'failed settings service reply must not trigger agentOrder sync',
+  )
+
+  assert.equal(localClient.remoteMarketAdmin, undefined)
+  await localClient.close()
+  assert.equal(externalListeners.size, 0, 'close must unsubscribe onExternalChange')
+  assert.equal(orderListeners.size, 0, 'close must unsubscribe onAgentOrderChange')
+
+  // 2. Remote LiveClient isolates local runtime, forwards remote addproject & remote attachments
+  //    via sendLiveMessage(..., { remote: true }), and exposes remoteMarketAdmin only on remote.
+  const remoteFrames = []
+  const remoteCalls = []
+  const remoteProject = '/srv/remote-repo'
+  const remoteSession = {
+    id: 'remote-sess-1',
+    agentId: 'codex',
+    projectPath: remoteProject,
+    title: 'Remote session',
+    createdAt: 100,
+    updatedAt: 200,
+    permissionCount: 0,
+    status: 'ready',
+    origin: 'user',
+    pinnedAt: null,
+    archivedAt: null,
+  }
+  let attSeq = 0
+  const remotePort = {
+    async request(method, params) {
+      remoteCalls.push([method, params])
+      switch (method) {
+        case 'projects.list':
+          return [
+            {
+              name: 'remote-repo',
+              path: remoteProject,
+              missing: false,
+              pinnedAt: null,
+              archivedAt: null,
+            },
+          ]
+        case 'sessions.list':
+          return [remoteSession]
+        case 'projects.add':
+          return {
+            name: 'added',
+            path: params.path,
+            missing: false,
+            pinnedAt: null,
+            archivedAt: null,
+          }
+        case 'sessions.open':
+          return {
+            session: {
+              ...remoteSession,
+              config: [],
+              queue: [],
+              queuePaused: false,
+              usage: null,
+            },
+            entries: [],
+            older: null,
+            plan: null,
+            seq: 1,
+          }
+        case 'sessions.watch':
+        case 'sessions.unwatch':
+        case 'sessions.show':
+        case 'sessions.prompt':
+          return
+        case 'sessions.queue':
+          return { itemId: 'q-remote-1' }
+        case 'attachments.add': {
+          const src = params.source
+          const name = 'path' in src ? path.posix.basename(src.path) : src.name
+          const size = 'bytes' in src ? src.bytes.byteLength : 12
+          return {
+            id: `att-${++attSeq}`,
+            name,
+            type: 'file',
+            size,
+            sent: null,
+          }
+        }
+        default:
+          throw new Error(`Unexpected remote method ${method}`)
+      }
+    },
+  }
+  const fakeRemoteAdmin = {
+    getSettings: async () => ({ marketplace: { mcp: [] } }),
+    updateSettings: async () => ({ marketplace: { mcp: [] } }),
+    setKeys: async () => ({ keys: {} }),
+  }
+  const remoteClient = new LiveClient(
+    remotePort,
+    (frame) => remoteFrames.push(frame),
+    {
+      profile: '/never-touch',
+      settings: fakeSettings,
+      agentsReady: async () => {},
+    },
+    'linux',
+    true,
+    undefined,
+    fakeRemoteAdmin,
+  )
+  assert.equal(remoteClient.remoteMarketAdmin, fakeRemoteAdmin)
+  assert.equal(
+    externalListeners.size,
+    0,
+    'remote LiveClient must never subscribe to local settings',
+  )
+
+  await remoteClient.start()
+  remoteClient.processLine(
+    JSON.stringify({ v: 1, id: 0, op: 'addproject', path: '/srv/new-remote-proj' }),
+  )
+  remoteClient.processLine(
+    JSON.stringify({ v: 1, id: 1, op: 'open', epoch: 1, session: remoteSession.id }),
+  )
+  await remoteClient.drain()
+  assert.ok(
+    remoteCalls.some(([m, p]) => m === 'projects.add' && p?.path === '/srv/new-remote-proj'),
+    'remote addproject must skip local disk stat and call projects.add',
+  )
+
+  // Prompt and queue with remote project file attachments must pass { remote: true } to sendLiveMessage.
+  remoteClient.processLine(
+    JSON.stringify({
+      v: 1,
+      id: 1,
+      op: 'prompt',
+      text: 'check file',
+      attachments: [{ kind: 'file', path: 'src/app.ts', size: 12, modified: 100 }],
+    }),
+  )
+  remoteClient.processLine(
+    JSON.stringify({
+      v: 1,
+      id: 1,
+      op: 'queue',
+      token: 7,
+      now: false,
+      text: 'queued note',
+      attachments: [{ kind: 'copy', name: 'note.txt', data: 'aGk=' }],
+    }),
+  )
+  await remoteClient.drain()
+  const attAdds = remoteCalls.filter(([m]) => m === 'attachments.add').map(([, p]) => p.source)
+  assert.ok(
+    attAdds.some((s) => s.projectPath === remoteProject && s.path === 'src/app.ts'),
+    'remote prompt file attachment must pass { projectPath, path } without local lstat',
+  )
+  assert.ok(
+    attAdds.some((s) => s.name === 'note.txt' && s.bytes instanceof ArrayBuffer),
+    'remote queue copy attachment must pass inline bytes',
+  )
+  if (exportsObj.ALLOWED_REMOTE_SERVICES && exportsObj.DESKTOP_LOCAL_SERVICES) {
+    assert.equal(exportsObj.ALLOWED_REMOTE_SERVICES.has('market'), true)
+    assert.equal(exportsObj.ALLOWED_REMOTE_SERVICES.has('admin'), true)
+    assert.equal(exportsObj.DESKTOP_LOCAL_SERVICES.has('settings'), true)
+    assert.equal(exportsObj.DESKTOP_LOCAL_SERVICES.has('hosting'), true)
+  }
+  await remoteClient.close()
+}
+
+async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
+  const pluginId = 'p112233445566'
+  const mention = {
+    pluginId,
+    source: 'issues',
+    item: 'ENG-42',
+    word: 'ENG-42',
+    name: 'Fix GPUI scroll anchor',
+  }
+  const expectedMentionRef = {
+    type: 'ref',
+    ref: {
+      kind: 'plugin',
+      pluginId,
+      source: 'issues',
+      item: 'ENG-42',
+      word: 'ENG-42',
+      name: 'Fix GPUI scroll anchor',
+    },
+  }
+
+  for (const remote of [false, true]) {
+    const project = remote ? '/srv/remote-repo' : path.resolve('.')
+    const createdSession = {
+      id: remote ? 'remote-mention-sess' : 'local-mention-sess',
+      agentId: 'codex',
+      origin: 'user',
+      projectPath: project,
+      title: 'Mentions',
+      createdAt: 1,
+      updatedAt: 1,
+      permissionCount: 0,
+      status: 'running',
+      lastError: null,
+      pinnedAt: null,
+      archivedAt: null,
+    }
+    const calls = []
+    const frames = []
+    let attSeq = 0
+    const port = {
+      async request(method, params) {
+        calls.push([method, params])
+        switch (method) {
+          case 'projects.list':
+            return [
+              {
+                name: 'repo',
+                path: project,
+                missing: false,
+                pinnedAt: null,
+                archivedAt: null,
+              },
+            ]
+          case 'agents.list':
+            return [{ id: 'codex', name: 'Codex', state: 'ready', account: null }]
+          case 'agents.check':
+            return [{ id: 'codex', name: 'Codex', state: 'ready', account: null }]
+          case 'agents.readOptions':
+            return
+          case 'agents.options':
+            return []
+          case 'sessions.list':
+            return []
+          case 'sessions.create':
+            client.receive({ type: 'session.summary', summary: createdSession })
+            return createdSession
+          case 'sessions.open':
+            return {
+              session: {
+                ...createdSession,
+                config: [],
+                queue: [],
+                queuePaused: false,
+                usage: null,
+              },
+              entries: [],
+              older: null,
+              plan: null,
+              seq: 1,
+            }
+          case 'sessions.watch':
+          case 'sessions.unwatch':
+          case 'sessions.show':
+          case 'sessions.prompt':
+            return
+          case 'sessions.queue':
+            return { itemId: 'q-mention-1' }
+          case 'attachments.add':
+            return {
+              id: `att-${++attSeq}`,
+              name: path.posix.basename(params.source.path),
+              type: 'file',
+              mimeType: 'text/plain',
+              uri: null,
+              size: 12,
+              sent: null,
+              thumb: null,
+              blob: null,
+            }
+          case 'plugins.refs':
+            return {
+              plugins: [
+                {
+                  pluginId,
+                  name: 'linear-helper',
+                  title: 'Linear Helper',
+                  revision: 'r1',
+                  mentions: [{ id: 'issues', title: { en: 'Issues' } }],
+                  links: [{ id: 'issue-link', patterns: ['https://linear.app/*/issue/{key}'] }],
+                  tools: [],
+                },
+              ],
+            }
+          case 'plugins.mentionSearch':
+            return {
+              ok: true,
+              items: [{ id: 'ENG-42', title: 'Fix GPUI scroll anchor', word: 'ENG-42' }],
+              truncated: false,
+            }
+          case 'plugins.linkCard':
+            return {
+              ok: true,
+              card: { template: 'summary', title: 'ENG-42: Fix GPUI scroll anchor' },
+            }
+          case 'plugins.resources':
+            return { items: [] }
+          case 'avatarPacks.list':
+            return { packs: [] }
+          case 'bots.list':
+            return { bots: [] }
+          case 'market.community':
+            return { items: [], yours: [], signedIn: false }
+          case 'avatarPacks.installFolder':
+            return {
+              ok: true,
+              pack: {
+                id: 'remote-doodles',
+                name: 'Remote Doodles',
+                description: 'Installed on remote host',
+                version: '1.0.0',
+                source: { kind: 'local', path: params.path },
+                states: ['idle'],
+                modes: ['tinted'],
+                installedAt: 1,
+                avatars: [],
+              },
+            }
+          default:
+            throw new Error(`Unexpected ${remote ? 'remote' : 'local'} method ${method}`)
+        }
+      },
+    }
+    const client = new LiveClient(
+      port,
+      (frame) => frames.push(frame),
+      undefined,
+      remote ? 'linux' : process.platform,
+      remote,
+    )
+    await client.start()
+    client.processLine(
+      JSON.stringify({ v: 1, id: 0, op: 'checkagent', project, agent: 'codex', token: 1 }),
+    )
+    await client.drain()
+    client.processLine(
+      JSON.stringify({
+        v: 1,
+        id: 0,
+        op: 'create',
+        project,
+        agent: 'codex',
+        epoch: 1,
+        text: 'Create with @ENG-42',
+        pluginMentions: [mention],
+      }),
+    )
+    await client.drain()
+    client.processLine(
+      JSON.stringify({
+        v: 1,
+        id: 0,
+        op: 'prompt',
+        text: 'Follow up @ENG-42',
+        pluginMentions: [mention],
+        ...(remote
+          ? { attachments: [{ kind: 'file', path: 'src/app.ts', size: 12, modified: 100 }] }
+          : {}),
+      }),
+    )
+    client.processLine(
+      JSON.stringify({
+        v: 1,
+        id: 0,
+        op: 'queue',
+        token: 9,
+        now: false,
+        text: 'Queued @ENG-42',
+        pluginMentions: [mention],
+      }),
+    )
+    await client.drain()
+
+    const createCall = calls.find(([m]) => m === 'sessions.create')
+    assert.deepEqual(createCall?.[1]?.prompt, [
+      { type: 'text', text: 'Create with @ENG-42' },
+      expectedMentionRef,
+    ])
+    const promptCall = calls.find(([m]) => m === 'sessions.prompt')
+    assert.ok(
+      promptCall,
+      `expected sessions.prompt (${remote ? 'remote' : 'local'}): ${JSON.stringify(frames)}`,
+    )
+    assert.deepEqual(promptCall?.[1]?.content?.slice(0, 2), [
+      { type: 'text', text: 'Follow up @ENG-42' },
+      expectedMentionRef,
+    ])
+    if (remote) {
+      assert.equal(promptCall?.[1]?.content?.[2]?.ref?.kind, 'attachment')
+    }
+    const queueCall = calls.find(([m]) => m === 'sessions.queue')
+    assert.deepEqual(queueCall?.[1]?.content, [
+      { type: 'text', text: 'Queued @ENG-42' },
+      expectedMentionRef,
+    ])
+
+    if (remote) {
+      frames.length = 0
+      for (const [token, data] of [
+        [20, { action: 'contributions.refs' }],
+        [21, { action: 'contributions.mentionSearch', pluginId, source: 'issues', query: 'ENG' }],
+        [
+          22,
+          {
+            action: 'contributions.linkCard',
+            pluginId,
+            link: 'issue-link',
+            url: 'https://linear.app/eng/issue/ENG-42',
+          },
+        ],
+        [23, { action: 'contributions.resources', kind: 'commands' }],
+        [24, { action: 'avatars.state' }],
+        [25, { action: 'avatars.installFolder', path: '/srv/remote-avatars/pack' }],
+      ]) {
+        client.processLine(
+          JSON.stringify({ v: 1, id: 0, op: 'service', service: 'market', token, data }),
+        )
+      }
+      await client.drain()
+      const byToken = new Map(
+        frames.filter((f) => f.op === 'service' && f.service === 'market').map((f) => [f.token, f]),
+      )
+      assert.equal(byToken.get(20)?.data?.supported, true)
+      assert.equal(byToken.get(20)?.data?.plugins?.[0]?.pluginId, pluginId)
+      assert.equal(byToken.get(21)?.data?.ok, true)
+      assert.equal(byToken.get(22)?.data?.ok, true)
+      assert.equal(byToken.get(23)?.data?.supported, true)
+      assert.equal(byToken.get(24)?.data?.action, 'avatars.state')
+      assert.equal(byToken.get(25)?.data?.ok, true)
+      assert.equal(byToken.get(25)?.data?.pack?.id, 'remote-doodles')
+
+      frames.length = 0
+      client.receive({ type: 'plugins.changed' })
+      assert.ok(
+        frames.some(
+          (f) =>
+            f.op === 'service' &&
+            f.service === 'market' &&
+            f.token === 0 &&
+            f.data?.event === 'contributions.changed',
+        ),
+        'remote LiveClient must forward plugins.changed into contributions.changed',
+      )
+    }
+
+    await client.close()
+  }
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const options = {
@@ -2295,5 +2986,7 @@ if (import.meta.main) {
   await verifyLinkpreviewProjection(module.LiveClient)
   await verifyTerminalRowAndReplyCommand(module.LiveClient)
   await verifySummaryCacheProjection(module.LiveClient)
+  await verifyAgentOrderAndRemoteClient(module.LiveClient, module)
+  await verifyPluginMentionsAndRemoteMarket(module.LiveClient)
   console.log('Live client checks passed.')
 }

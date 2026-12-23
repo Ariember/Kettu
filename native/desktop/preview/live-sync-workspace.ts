@@ -56,7 +56,12 @@ export interface WorkspaceSync {
   supported: readonly Collection[]
   readThemeAvailability?(): Promise<ThemeAvailability>
   keepBoth?(conflict: SyncConflictCopy, check: () => void): Promise<void>
-  create(choices: CollectionChoices, deviceId: string, assertAlive: () => void): LocalSyncAdapter
+  create(
+    choices: CollectionChoices,
+    deviceId: string,
+    assertAlive: () => void,
+    owner?: LocalBotOwnerIdentity,
+  ): LocalSyncAdapter
   describeHostChange?: NetworkSync['describeHostChange']
 }
 
@@ -261,7 +266,7 @@ export function createWorkspaceSync(
         if (result.warnings?.length) throw new PreviewError('request_failed')
       }
     },
-    create(choices, deviceId, check) {
+    create(choices, deviceId, check, botOwner) {
       if (collections.some((key) => choices[key] && !supported.includes(key))) unavailable()
       const networkAdapter =
         choices.hostsNetwork || choices.sshBookmarks
@@ -276,7 +281,7 @@ export function createWorkspaceSync(
         : undefined
       const requested = selectedScopes(choices)
       const settings = runtime.settings
-      const owner: LocalBotOwnerIdentity = { hostId: null, hostName: null, deviceId }
+      const owner: LocalBotOwnerIdentity = botOwner ?? { hostId: null, hostName: null, deviceId }
       const readHost = async () => {
         check()
         if (!requested.size) return
@@ -332,7 +337,10 @@ export function createWorkspaceSync(
           input.workflows = await readWorkflows(runtime.profile, host?.pluginWorkflowIds ?? [])
         if (choices.commandsRoles) input.commandsRoles = await readCommands(runtime.profile)
         if (choices.plugins) input.plugins = host?.plugins
-        if (choices.memory) input.memories = host?.memories
+        if (choices.memory) {
+          input.memories = host?.memories
+          if (host?.deletedMemories) input.deletedMemories = host.deletedMemories
+        }
         if (choices.tasksBoard) input.tasksBoard = host?.projectMetas
         if (choices.botPersonas || choices.routines || choices.modelProviders)
           input.optional = {

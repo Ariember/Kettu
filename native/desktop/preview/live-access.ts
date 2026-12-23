@@ -1,8 +1,8 @@
 // Live access & SSH/device management service for GPUI --live mode.
 // Connects only to `devices.allowed`, `devices.forget`, `devices.revokeAccess`,
 // `ssh.listLeases`, `ssh.listForwards`, `ssh.revokeLease`, and `ssh.stopForward`
-// with strict visible-session scoping, whitelist field projection, explicit target
-// confirmation, and rejection of any wildcard or implicit revoke-all requests.
+// with strict visible-session scoping, whitelist field projection, single-target
+// validation, and rejection of any wildcard or implicit revoke-all requests.
 import { isDeepStrictEqual } from 'node:util'
 import type { HostEvent } from '@shared/agent-host'
 import type {
@@ -15,10 +15,10 @@ import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
 const LIST_KEYS = new Set(['action'])
-const FORGET_DEVICE_KEYS = new Set(['action', 'deviceId', 'confirmed', 'expectedRevision'])
-const REVOKE_DEVICE_KEYS = new Set(['action', 'deviceId', 'confirmed', 'expectedRevision'])
-const REVOKE_LEASE_KEYS = new Set(['action', 'leaseId', 'confirmed', 'expectedRevision'])
-const STOP_FORWARD_KEYS = new Set(['action', 'forwardId', 'confirmed', 'expectedRevision'])
+const FORGET_DEVICE_KEYS = new Set(['action', 'deviceId', 'expectedRevision'])
+const REVOKE_DEVICE_KEYS = new Set(['action', 'deviceId', 'expectedRevision'])
+const REVOKE_LEASE_KEYS = new Set(['action', 'leaseId', 'expectedRevision'])
+const STOP_FORWARD_KEYS = new Set(['action', 'forwardId', 'expectedRevision'])
 
 const DEVICE_ID_RE = /^(ios-sim|ios|android|avd):[\w.:\-@]+$/
 const MAX_DEVICE_ID_CHARS = 256
@@ -118,12 +118,6 @@ function checkAllowedKeys(data: Record<string, unknown>, allowed: ReadonlySet<st
   }
 }
 
-function requireConfirmed(data: Record<string, unknown>): void {
-  if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
-    throw new PreviewError('invalid_request')
-  }
-}
-
 function parseOptionalRevision(data: Record<string, unknown>): number | undefined {
   if (!Object.hasOwn(data, 'expectedRevision') || data.expectedRevision === undefined) {
     return undefined
@@ -176,7 +170,6 @@ function parseRequest(data: unknown): ParsedRequest {
       return { action: data.action }
     case 'forgetDevice': {
       checkAllowedKeys(data, FORGET_DEVICE_KEYS)
-      requireConfirmed(data)
       const expectedRevision = parseOptionalRevision(data)
       return {
         action: 'forgetDevice',
@@ -186,7 +179,6 @@ function parseRequest(data: unknown): ParsedRequest {
     }
     case 'revokeDevice': {
       checkAllowedKeys(data, REVOKE_DEVICE_KEYS)
-      requireConfirmed(data)
       const expectedRevision = parseOptionalRevision(data)
       return {
         action: 'revokeDevice',
@@ -196,7 +188,6 @@ function parseRequest(data: unknown): ParsedRequest {
     }
     case 'revokeLease': {
       checkAllowedKeys(data, REVOKE_LEASE_KEYS)
-      requireConfirmed(data)
       const expectedRevision = parseOptionalRevision(data)
       return {
         action: 'revokeLease',
@@ -206,7 +197,6 @@ function parseRequest(data: unknown): ParsedRequest {
     }
     case 'stopForward': {
       checkAllowedKeys(data, STOP_FORWARD_KEYS)
-      requireConfirmed(data)
       const expectedRevision = parseOptionalRevision(data)
       return {
         action: 'stopForward',

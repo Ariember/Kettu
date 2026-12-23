@@ -9,8 +9,8 @@
 //   closure (never exposed to the child frame or `window`) and validates `event.source`,
 //   opaque `event.origin === 'null'`, `channel`, and a separate 64-lowercase-hex child token.
 // - Child `saveState` messages are cached only in memory; returning to GPUI requires an
-//   explicit native-bar action or child `submit`/`dismiss`, and GPUI always confirms natively
-//   before calling any AgentHost RPC.
+//   explicit native-bar action or child `submit`/`dismiss`, and every returned result is
+//   strictly validated against the one-time handle and card digest before calling AgentHost RPCs.
 
 import { randomBytes } from 'node:crypto'
 import {
@@ -21,6 +21,7 @@ import {
   GENUI_SANDBOX_CSP,
   validateGenUiHtml,
   validateGenUiState,
+  wrapDecisionSandboxedHtml,
   type GenUiHostTheme,
   type GenUiState,
   type GenUiValue,
@@ -47,6 +48,13 @@ export type GenUiWindowResult =
 export interface BuildGenUiWindowInput {
   html: string
   state: GenUiState
+  theme: GenUiWindowTheme
+  locale: GenUiWindowLocale
+  readOnly?: boolean
+}
+
+export interface BuildDecisionPreviewWindowInput {
+  html: string
   theme: GenUiWindowTheme
   locale: GenUiWindowLocale
 }
@@ -169,12 +177,16 @@ const THEME_VARS: Readonly<Record<GenUiWindowTheme, Readonly<Record<string, stri
 interface ShellCopy {
   lang: string
   windowTitle: string
+  previewWindowTitle: string
   frameTitle: string
   toolbarLabel: string
   hint: string
+  readOnlyHint: string
+  previewHint: string
   draftCached: string
   saveAndReturn: string
   cancel: string
+  close: string
   bridgeUnavailable: string
   invalidCardMessage: string
   sendFailed: string
@@ -184,12 +196,16 @@ const SHELL_COPY: Readonly<Record<GenUiWindowLocale, ShellCopy>> = {
   zh: {
     lang: 'zh-CN',
     windowTitle: 'Kettu · 交互卡片',
+    previewWindowTitle: 'Kettu · 方案预览',
     frameTitle: '隔离交互卡片',
     toolbarLabel: 'Kettu 卡片操作栏',
-    hint: '操作完成后将返回 Kettu，需在原生界面确认才会保存或发送给智能体。',
-    draftCached: '草稿已暂存，点击“保存并返回”后请在 Kettu 中确认。',
-    saveAndReturn: '保存并返回',
+    hint: '在卡片中提交或关闭将直接回传给 Kettu，也可点击“保存并关闭”保存草稿。',
+    readOnlyHint: '已结束卡片的只读离线视图。',
+    previewHint: '只读离线预览窗口。',
+    draftCached: '草稿已暂存，点击“保存并关闭”即可保存到会话。',
+    saveAndReturn: '保存并关闭',
     cancel: '取消',
+    close: '关闭',
     bridgeUnavailable: '未检测到 Kettu 原生桥接，此页面无法返回结果。',
     invalidCardMessage: '已拦截卡片发出的无效或超限数据。',
     sendFailed: '无法将结果返回 Kettu，请关闭窗口后重试。',
@@ -197,12 +213,16 @@ const SHELL_COPY: Readonly<Record<GenUiWindowLocale, ShellCopy>> = {
   en: {
     lang: 'en',
     windowTitle: 'Kettu · Interactive Card',
+    previewWindowTitle: 'Kettu · Option Preview',
     frameTitle: 'Isolated interactive card',
     toolbarLabel: 'Kettu card controls',
-    hint: 'Changes return to Kettu for confirmation before anything is saved or sent.',
-    draftCached: 'Draft cached. Click “Save & return” to confirm in Kettu.',
-    saveAndReturn: 'Save & return',
+    hint: 'Submitting or dismissing in the card returns directly to Kettu, or click “Save & close” to save a draft.',
+    readOnlyHint: 'Read-only offline view of this settled card.',
+    previewHint: 'Read-only offline preview window.',
+    draftCached: 'Draft cached. Click “Save & close” to save it to the session.',
+    saveAndReturn: 'Save & close',
     cancel: 'Cancel',
+    close: 'Close',
     bridgeUnavailable: 'Kettu native bridge is unavailable. This page cannot return results.',
     invalidCardMessage: 'Blocked invalid or oversized data from the interactive card.',
     sendFailed: 'Could not return the result to Kettu. Close this window and try again.',
@@ -313,9 +333,10 @@ function formatCssVars(vars: Readonly<Record<string, string>>): string {
 
 function buildParentScript(config: {
   bridgeToken: string
-  childToken: string
+  childToken: string | null
   srcDoc: string
   initialState: GenUiState
+  readOnly: boolean
   copy: Pick<
     ShellCopy,
     'hint' | 'draftCached' | 'bridgeUnavailable' | 'invalidCardMessage' | 'sendFailed'
@@ -510,7 +531,7 @@ function buildParentScript(config: {
     setStatus(CFG.copy.hint, 'neutral');
   }
 
-  if (saveBtn) {
+  if (saveBtn && !CFG.readOnly) {
     saveBtn.addEventListener('click', function () {
       var safeDraft = validateState(latestDraft);
       if (!safeDraft) {
@@ -528,7 +549,7 @@ function buildParentScript(config: {
   }
 
   window.addEventListener('message', function (event) {
-    if (settled) return;
+    if (settled || CFG.readOnly || !CFG.childToken) return;
     if (!frame || !frame.contentWindow || event.source !== frame.contentWindow) return;
     if (event.origin !== 'null') return;
     var msg = event.data;
@@ -605,78 +626,29 @@ function buildParentScript(config: {
 })();`
 }
 
-/**
- * Builds a self-contained offline parent shell document and independent 64-hex bridge token
- * for displaying a Tier-2 GenUI HTML/SVG/Canvas card in an isolated Windows WebView2 window.
- */
-export function buildGenUiWindow(input: BuildGenUiWindowInput): BuiltGenUiWindow {
-  if (!isPlainObject(input)) {
-    throw new PreviewError('invalid_request')
-  }
-  const { html, state, theme, locale } = input
-  if (theme !== 'dark' && theme !== 'light') {
-    throw new PreviewError('invalid_request')
-  }
-  if (locale !== 'zh' && locale !== 'en') {
-    throw new PreviewError('invalid_request')
-  }
-
-  const checkedHtml = validateGenUiHtml(html)
-  if (!checkedHtml.ok) {
-    throw new PreviewError('invalid_request')
-  }
-
-  const cleanState = parseStrictGenUiState(state)
-  if (!cleanState) {
-    throw new PreviewError('invalid_request')
-  }
-
-  const bridgeToken = randomHex64()
-  let childToken = randomHex64()
-  while (childToken === bridgeToken) {
-    childToken = randomHex64()
-  }
-
+function assembleShellDocument(params: {
+  theme: GenUiWindowTheme
+  copy: ShellCopy
+  windowTitle: string
+  hintText: string
+  readOnly: boolean
+  parentScript: string
+}): string {
+  const { theme, copy, windowTitle, hintText, readOnly, parentScript } = params
   const themeVars = THEME_VARS[theme]
-  const hostTheme: GenUiHostTheme = {
-    mode: theme,
-    vars: { ...themeVars },
-  }
+  const actionButtons = readOnly
+    ? `<button id="cancel-btn" class="btn btn-secondary" type="button">${copy.close}</button>`
+    : `<button id="cancel-btn" class="btn btn-secondary" type="button">${copy.cancel}</button>
+      <button id="save-btn" class="btn btn-primary" type="button">${copy.saveAndReturn}</button>`
 
-  const childSrcDoc = buildGenUiSandboxedSrcDoc(
-    checkedHtml.value,
-    childToken,
-    cleanState,
-    false,
-    hostTheme,
-  )
-  if (utf8Bytes(childSrcDoc) > GENUI_FRAME_MAX_HTML_BYTES) {
-    throw new PreviewError('invalid_request')
-  }
-
-  const copy = SHELL_COPY[locale]
-  const parentScript = buildParentScript({
-    bridgeToken,
-    childToken,
-    srcDoc: childSrcDoc,
-    initialState: cleanState,
-    copy: {
-      hint: copy.hint,
-      draftCached: copy.draftCached,
-      bridgeUnavailable: copy.bridgeUnavailable,
-      invalidCardMessage: copy.invalidCardMessage,
-      sendFailed: copy.sendFailed,
-    },
-  })
-
-  const document = `<!doctype html>
+  return `<!doctype html>
 <html lang="${copy.lang}" data-theme="${theme}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="referrer" content="no-referrer" />
 <meta http-equiv="Content-Security-Policy" content="${PARENT_WINDOW_CSP}" />
-<title>${copy.windowTitle}</title>
+<title>${windowTitle}</title>
 <style>
 :root {
   color-scheme: ${theme};
@@ -817,10 +789,9 @@ html, body {
     ></iframe>
   </main>
   <footer class="bar" role="region" aria-label="${copy.toolbarLabel}">
-    <p id="shell-status" class="status" role="status" aria-live="polite">${copy.hint}</p>
+    <p id="shell-status" class="status" role="status" aria-live="polite">${hintText}</p>
     <div class="actions">
-      <button id="cancel-btn" class="btn btn-secondary" type="button">${copy.cancel}</button>
-      <button id="save-btn" class="btn btn-primary" type="button">${copy.saveAndReturn}</button>
+      ${actionButtons}
     </div>
   </footer>
 </div>
@@ -829,13 +800,151 @@ ${parentScript}
 </script>
 </body>
 </html>`
+}
+
+/**
+ * Builds a self-contained offline parent shell document and independent 64-hex bridge token
+ * for displaying a Tier-2 GenUI HTML/SVG/Canvas card in an isolated Windows WebView2 window.
+ */
+export function buildGenUiWindow(input: BuildGenUiWindowInput): BuiltGenUiWindow {
+  if (!isPlainObject(input)) {
+    throw new PreviewError('invalid_request')
+  }
+  const { html, state, theme, locale, readOnly } = input
+  if (theme !== 'dark' && theme !== 'light') {
+    throw new PreviewError('invalid_request')
+  }
+  if (locale !== 'zh' && locale !== 'en') {
+    throw new PreviewError('invalid_request')
+  }
+  if (readOnly !== undefined && typeof readOnly !== 'boolean') {
+    throw new PreviewError('invalid_request')
+  }
+  const isReadOnly = readOnly === true
+
+  const checkedHtml = validateGenUiHtml(html)
+  if (!checkedHtml.ok) {
+    throw new PreviewError('invalid_request')
+  }
+
+  const cleanState = parseStrictGenUiState(state)
+  if (!cleanState) {
+    throw new PreviewError('invalid_request')
+  }
+
+  const bridgeToken = randomHex64()
+  let childToken = randomHex64()
+  while (childToken === bridgeToken) {
+    childToken = randomHex64()
+  }
+
+  const themeVars = THEME_VARS[theme]
+  const hostTheme: GenUiHostTheme = {
+    mode: theme,
+    vars: { ...themeVars },
+  }
+
+  const childSrcDoc = buildGenUiSandboxedSrcDoc(
+    checkedHtml.value,
+    childToken,
+    cleanState,
+    isReadOnly,
+    hostTheme,
+  )
+  if (utf8Bytes(childSrcDoc) > GENUI_FRAME_MAX_HTML_BYTES) {
+    throw new PreviewError('invalid_request')
+  }
+
+  const copy = SHELL_COPY[locale]
+  const hintText = isReadOnly ? copy.readOnlyHint : copy.hint
+  const parentScript = buildParentScript({
+    bridgeToken,
+    childToken: isReadOnly ? null : childToken,
+    srcDoc: childSrcDoc,
+    initialState: cleanState,
+    readOnly: isReadOnly,
+    copy: {
+      hint: hintText,
+      draftCached: copy.draftCached,
+      bridgeUnavailable: copy.bridgeUnavailable,
+      invalidCardMessage: copy.invalidCardMessage,
+      sendFailed: copy.sendFailed,
+    },
+  })
+
+  const document = assembleShellDocument({
+    theme,
+    copy,
+    windowTitle: copy.windowTitle,
+    hintText,
+    readOnly: isReadOnly,
+    parentScript,
+  })
+
+  return { document, bridgeToken }
+}
+
+/**
+ * Builds a pure read-only offline parent shell document for previewing a `request_decision`
+ * HTML option via `@shared/genui`'s `wrapDecisionSandboxedHtml`, with no interactive GenUI
+ * postback controls.
+ */
+export function buildDecisionPreviewWindow(
+  input: BuildDecisionPreviewWindowInput,
+): BuiltGenUiWindow {
+  if (!isPlainObject(input)) {
+    throw new PreviewError('invalid_request')
+  }
+  const { html, theme, locale } = input
+  if (theme !== 'dark' && theme !== 'light') {
+    throw new PreviewError('invalid_request')
+  }
+  if (locale !== 'zh' && locale !== 'en') {
+    throw new PreviewError('invalid_request')
+  }
+
+  const checkedHtml = validateGenUiHtml(html)
+  if (!checkedHtml.ok) {
+    throw new PreviewError('invalid_request')
+  }
+
+  const childSrcDoc = wrapDecisionSandboxedHtml(checkedHtml.value)
+  if (utf8Bytes(childSrcDoc) > GENUI_FRAME_MAX_HTML_BYTES) {
+    throw new PreviewError('invalid_request')
+  }
+
+  const bridgeToken = randomHex64()
+  const copy = SHELL_COPY[locale]
+  const parentScript = buildParentScript({
+    bridgeToken,
+    childToken: null,
+    srcDoc: childSrcDoc,
+    initialState: {},
+    readOnly: true,
+    copy: {
+      hint: copy.previewHint,
+      draftCached: copy.previewHint,
+      bridgeUnavailable: copy.bridgeUnavailable,
+      invalidCardMessage: copy.invalidCardMessage,
+      sendFailed: copy.sendFailed,
+    },
+  })
+
+  const document = assembleShellDocument({
+    theme,
+    copy,
+    windowTitle: copy.previewWindowTitle,
+    hintText: copy.previewHint,
+    readOnly: true,
+    parentScript,
+  })
 
   return { document, bridgeToken }
 }
 
 /**
  * Strictly validates and normalizes an untrusted result object returned by the isolated
- * GenUI WebView2 window before native confirmation or AgentHost dispatch.
+ * GenUI WebView2 window before AgentHost dispatch.
  * Never throws; returns `null` for any malformed, oversized, or dangerous payload.
  */
 export function parseGenUiWindowResult(raw: unknown): GenUiWindowResult | null {

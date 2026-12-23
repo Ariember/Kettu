@@ -107,6 +107,12 @@ export async function verifyLiveAttachments(LiveClient) {
         case 'attachments.remove':
           if (failCleanup) throw new Error(privateText)
           return store.remove(params.id)
+        case 'attachments.read':
+          return store.read(params.id)
+        case 'attachments.update':
+          return store.update(params.id, params.thumb, params.scaled)
+        case 'attachments.held':
+          return store.held(params.ids)
         default:
           throw new Error('Unexpected host method ' + method)
       }
@@ -330,6 +336,591 @@ export async function verifyLiveAttachments(LiveClient) {
     assert.equal((await invoke({ op: 'prompt', text }))[0].op, 'accepted')
     assert.deepEqual(paramsFor('sessions.prompt').at(-1).content, [{ type: 'text', text }])
     assert.equal(paramsFor('attachments.add').length, adds)
+
+    // Real attachments.read / attachments.update / attachments.held via AttachmentsService.
+    const { module: attachMod } = await runnerImport(
+      path.join(import.meta.dirname, 'live-attachments.ts'),
+      options,
+    )
+    const { AttachmentsService } = attachMod
+    const imgRecord = await store.add(
+      {
+        name: 'shot.png',
+        mimeType: 'image/png',
+        bytes: png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength),
+      },
+      null,
+    )
+    const secretText = 'hello ghp_123456789012345678901234567890123456'
+    const textBuf = Buffer.from(secretText, 'utf8')
+    const txtRecord = await store.add(
+      {
+        name: 'snippet.txt',
+        mimeType: 'text/plain',
+        bytes: textBuf.buffer.slice(textBuf.byteOffset, textBuf.byteOffset + textBuf.byteLength),
+      },
+      null,
+    )
+    const binBuf = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff])
+    const binRecord = await store.add(
+      {
+        name: 'blob.bin',
+        mimeType: 'application/octet-stream',
+        bytes: binBuf.buffer.slice(binBuf.byteOffset, binBuf.byteOffset + binBuf.byteLength),
+      },
+      null,
+    )
+    const servicePort = {
+      async request(method, params) {
+        switch (method) {
+          case 'attachments.read':
+            return await store.read(params.id)
+          case 'attachments.update':
+            return await store.update(params.id, params.thumb, params.scaled)
+          case 'attachments.held':
+            return store.held(params.ids)
+          default:
+            throw new Error(`Unexpected service method ${method}`)
+        }
+      },
+    }
+    const service = new AttachmentsService({ port: servicePort })
+    const readImg = await service.handle(0, 1, { action: 'read', id: imgRecord.id })
+    assert.equal(readImg.kind, 'image')
+    assert.equal(readImg.mimeType, 'image/png')
+    assert.equal(readImg.data, png.toString('base64'))
+
+    const readTxt = await service.handle(0, 2, { action: 'read', id: txtRecord.id })
+    assert.equal(readTxt.kind, 'text')
+    assert.equal(readTxt.redacted, true)
+    assert(!readTxt.text.includes('ghp_1234567890'))
+
+    const readBin = await service.handle(0, 3, { action: 'read', id: binRecord.id })
+    assert.equal(readBin.kind, 'binary')
+    assert.equal(readBin.size, 5)
+
+    const thumbUrl = `data:image/png;base64,${png.toString('base64')}`
+    const updated = await service.handle(0, 4, {
+      action: 'update',
+      id: imgRecord.id,
+      thumb: thumbUrl,
+      scaled: { mimeType: 'image/png', dataBase64: png.toString('base64') },
+    })
+    assert.equal(updated.id, imgRecord.id)
+    assert.equal(updated.thumb, thumbUrl)
+    assert.equal(updated.size, png.length)
+
+    // Reject invalid thumb scheme and mismatched scaled MIME.
+    await assert.rejects(
+      service.handle(0, 5, {
+        action: 'update',
+        id: imgRecord.id,
+        thumb: 'javascript:alert(1)',
+      }),
+      { code: 'invalid_request' },
+    )
+    await assert.rejects(
+      service.handle(0, 6, {
+        action: 'update',
+        id: imgRecord.id,
+        thumb: null,
+        scaled: { mimeType: 'image/jpeg', dataBase64: png.toString('base64') },
+      }),
+      { code: 'invalid_request' },
+    )
+
+    // held retains only live IDs and drops unknown/removed ones.
+    const heldBefore = await service.handle(0, 7, {
+      action: 'held',
+      ids: [imgRecord.id, txtRecord.id, 'missing-id', imgRecord.id],
+    })
+    assert.deepEqual(heldBefore, { ids: [imgRecord.id, txtRecord.id] })
+    await store.remove(txtRecord.id)
+    const heldAfter = await service.handle(0, 8, {
+      action: 'held',
+      ids: [imgRecord.id, txtRecord.id],
+    })
+    assert.deepEqual(heldAfter, { ids: [imgRecord.id] })
+    await assert.rejects(service.handle(0, 9, { action: 'held', ids: ['../bad'] }), {
+      code: 'invalid_request',
+    })
+    await service.close()
+
+    // Remote projectSource alignment: never touches local disk for remote POSIX/Windows paths,
+    // delegates containment/size validation to the remote host, and enforces batch limits on reply.
+    const { sendLiveMessage, parseAttachments } = attachMod
+    const remoteAdds = []
+    const remoteRemovals = []
+    let nextRemoteId = 1
+    let oversizedRemoteSize = false
+    const remotePort = {
+      async request(method, params) {
+        if (method === 'attachments.add') {
+          remoteAdds.push(params)
+          const { source } = params
+          assert('projectPath' in source && 'path' in source)
+          const name = path.posix.basename(source.path)
+          const id = `rem-att-${nextRemoteId++}`
+          if (source.path === 'docs') {
+            return {
+              id,
+              type: 'folder',
+              name,
+              mimeType: null,
+              size: null,
+              thumb: null,
+              sent: null,
+            }
+          }
+          if (source.path.endsWith('.png')) {
+            return {
+              id,
+              type: 'image',
+              name,
+              mimeType: 'image/png',
+              size: oversizedRemoteSize ? 4 * 1024 * 1024 : png.length,
+              thumb: null,
+              sent: null,
+            }
+          }
+          return {
+            id,
+            type: 'file',
+            name,
+            mimeType: 'text/plain',
+            size: oversizedRemoteSize ? 21 * 1024 * 1024 : 42,
+            thumb: null,
+            sent: null,
+          }
+        }
+        if (method === 'attachments.remove') {
+          remoteRemovals.push(params.id)
+          return
+        }
+        throw new Error(`Unexpected remote method ${method}`)
+      },
+    }
+    const remoteSelections = parseAttachments([
+      { kind: 'file', path: 'src/app.ts' },
+      { kind: 'image', path: 'assets/logo.png' },
+      { kind: 'folder', path: 'docs' },
+      { kind: 'file', path: 'assets/sniffed.png', size: 0, modified: 0 },
+    ])
+    const sentRemote = await sendLiveMessage(
+      remotePort,
+      { text: 'Check remote files', attachments: remoteSelections },
+      () => '/nonexistent/remote-linux-host/repo',
+      async (content) => content,
+      { remote: true },
+    )
+    assert.equal(remoteAdds.length, 4)
+    assert.deepEqual(remoteAdds[0].source, {
+      projectPath: '/nonexistent/remote-linux-host/repo',
+      path: 'src/app.ts',
+    })
+    assert.deepEqual(
+      sentRemote.slice(1).map((c) => c.ref.attachment.type),
+      ['file', 'image', 'folder', 'image'],
+    )
+    // Remote Windows root also passes without local disk access.
+    await sendLiveMessage(
+      remotePort,
+      { text: '', attachments: parseAttachments([{ kind: 'file', path: 'README.md' }]) },
+      () => 'Z:\\remote-win-host\\project',
+      async (content) => content,
+      { remote: true },
+    )
+    // Local mode (remote omitted/false) still rejects missing size/modified and non-existent roots.
+    await assert.rejects(
+      sendLiveMessage(
+        remotePort,
+        { text: '', attachments: parseAttachments([{ kind: 'file', path: 'README.md' }]) },
+        () => '/nonexistent/remote-linux-host/repo',
+        async (content) => content,
+      ),
+      { code: 'invalid_request' },
+    )
+    // Remote mode still blocks sensitive paths, traversal, and UNC project roots before RPC.
+    for (const [rootPath, rel] of [
+      ['/nonexistent/remote-linux-host/repo', '.env'],
+      ['/nonexistent/remote-linux-host/repo', '../secret.txt'],
+      ['\\\\server\\share\\repo', 'README.md'],
+    ]) {
+      const beforeAdds = remoteAdds.length
+      await assert.rejects(
+        sendLiveMessage(
+          remotePort,
+          { text: '', attachments: [{ kind: 'file', path: rel }] },
+          () => rootPath,
+          async (content) => content,
+          { remote: true },
+        ),
+        { code: 'operation_restricted' },
+      )
+      assert.equal(remoteAdds.length, beforeAdds)
+    }
+    // Authoritative remote size exceeding limits triggers text_too_long and rolls back via remove.
+    oversizedRemoteSize = true
+    const removalsBefore = remoteRemovals.length
+    await assert.rejects(
+      sendLiveMessage(
+        remotePort,
+        {
+          text: '',
+          attachments: parseAttachments([{ kind: 'image', path: 'assets/huge.png' }]),
+        },
+        () => '/nonexistent/remote-linux-host/repo',
+        async (content) => content,
+        { remote: true },
+      ),
+      { code: 'text_too_long' },
+    )
+    assert.equal(remoteRemovals.length, removalsBefore + 1)
+
+    // Optional validated thumb on picture / image passes through to attachments.add;
+    // invalid thumb URLs and client-supplied id fields are rejected.
+    {
+      const thumbAdds = []
+      const thumbPort = {
+        async request(method, params) {
+          if (method === 'attachments.add') {
+            thumbAdds.push(params)
+            if ('bytes' in params.source) return store.add(params.source, params.thumb)
+            return store.addPath(path.join(project, params.source.path), 'file', params.thumb)
+          }
+          if (method === 'attachments.remove') return store.remove(params.id)
+          throw new Error(`Unexpected thumb method ${method}`)
+        },
+      }
+      const validThumb = `data:image/png;base64,${png.toString('base64')}`
+      const sentWithThumb = await sendLiveMessage(
+        thumbPort,
+        {
+          text: 'Screenshot',
+          attachments: parseAttachments([
+            {
+              kind: 'picture',
+              name: 'screenshot.png',
+              data: png.toString('base64'),
+              thumb: validThumb,
+            },
+            { ...image, thumb: validThumb },
+          ]),
+        },
+        () => project,
+        async (content) => content,
+      )
+      assert.equal(thumbAdds.length, 2)
+      assert.equal(thumbAdds[0].thumb, validThumb)
+      assert.equal(thumbAdds[1].thumb, validThumb)
+      assert.equal(sentWithThumb[1].ref.attachment.thumb, validThumb)
+      assert.equal(sentWithThumb[2].ref.attachment.thumb, validThumb)
+
+      assert.throws(
+        () =>
+          parseAttachments([
+            {
+              kind: 'picture',
+              name: 'screenshot.png',
+              data: png.toString('base64'),
+              thumb: 'javascript:alert(1)',
+            },
+          ]),
+        { code: 'invalid_request' },
+      )
+      assert.throws(
+        () =>
+          parseAttachments([
+            {
+              kind: 'picture',
+              name: 'screenshot.png',
+              data: png.toString('base64'),
+              id: 'guessed-id',
+            },
+          ]),
+        { code: 'invalid_request' },
+      )
+    }
+
+    // AttachmentsService full stage -> read (including >4 MiB & animated GIF) -> update -> held -> remove.
+    {
+      // Minimal valid 2-frame animated GIF89a.
+      const animGif = Buffer.from([
+        0x47,
+        0x49,
+        0x46,
+        0x38,
+        0x39,
+        0x61, // GIF89a
+        0x01,
+        0x00,
+        0x01,
+        0x00, // 1x1
+        0x80,
+        0x00,
+        0x00, // GCT 2 colors
+        0x00,
+        0x00,
+        0x00,
+        0xff,
+        0xff,
+        0xff,
+        0x2c,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x02,
+        0x02,
+        0x44,
+        0x01,
+        0x00,
+        0x2c,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x02,
+        0x02,
+        0x44,
+        0x01,
+        0x00,
+        0x3b,
+      ])
+      // 4.2 MiB PNG-prefixed buffer to verify >4 MiB host images remain readable for client downscaling.
+      const largePng = Buffer.concat([png, Buffer.alloc(4_200_000)])
+      const largeRec = await store.add(
+        {
+          name: 'retina-5k.png',
+          mimeType: 'image/png',
+          bytes: largePng.buffer.slice(
+            largePng.byteOffset,
+            largePng.byteOffset + largePng.byteLength,
+          ),
+        },
+        null,
+      )
+      const gifRec = await store.add(
+        {
+          name: 'loop.gif',
+          mimeType: 'image/gif',
+          bytes: animGif.buffer.slice(animGif.byteOffset, animGif.byteOffset + animGif.byteLength),
+        },
+        null,
+      )
+      const fullPort = {
+        async request(method, params) {
+          switch (method) {
+            case 'attachments.add':
+              if ('bytes' in params.source) return store.add(params.source, params.thumb)
+              return store.addPath(
+                path.join(project, params.source.path),
+                (await stat(path.join(project, params.source.path))).isDirectory()
+                  ? 'folder'
+                  : 'file',
+                params.thumb,
+              )
+            case 'attachments.read':
+              return store.read(params.id)
+            case 'attachments.update':
+              return store.update(params.id, params.thumb, params.scaled)
+            case 'attachments.held':
+              return store.held(params.ids)
+            case 'attachments.remove':
+              return store.remove(params.id)
+            default:
+              throw new Error(`Unexpected full service method ${method}`)
+          }
+        },
+      }
+      const fullService = new AttachmentsService({
+        port: fullPort,
+        workspace: () => project,
+      })
+
+      // >4 MiB image reads as kind: 'image' so client can downscale and call update.
+      const readLarge = await fullService.handle(0, 10, { action: 'read', id: largeRec.id })
+      assert.equal(readLarge.kind, 'image')
+      assert.equal(readLarge.size, largePng.length)
+
+      // Animated GIF read preserves animated: true.
+      const readGif = await fullService.handle(0, 11, { action: 'read', id: gifRec.id })
+      assert.equal(readGif.kind, 'image')
+      assert.equal(readGif.mimeType, 'image/gif')
+      assert.equal(readGif.animated, true)
+
+      // Stage a picture with thumb -> verify held -> update -> remove -> verify gone.
+      const stagedPic = await fullService.handle(0, 12, {
+        action: 'stage',
+        selection: {
+          kind: 'picture',
+          name: 'capture.png',
+          data: png.toString('base64'),
+          thumb: thumbUrl,
+        },
+      })
+      assert.equal(stagedPic.type, 'image')
+      assert.equal(stagedPic.name, 'capture.png')
+      assert.equal(stagedPic.thumb, thumbUrl)
+      assert.deepEqual(
+        await fullService.handle(0, 13, { action: 'held', ids: [stagedPic.id, 'missing'] }),
+        { ids: [stagedPic.id] },
+      )
+      const removed = await fullService.handle(0, 14, { action: 'remove', id: stagedPic.id })
+      assert.deepEqual(removed, { id: stagedPic.id, removed: true })
+      assert.deepEqual(await fullService.handle(0, 15, { action: 'held', ids: [stagedPic.id] }), {
+        ids: [],
+      })
+
+      // Stage a project file and block sensitive files before RPC.
+      const stagedFile = await fullService.handle(0, 16, {
+        action: 'stage',
+        selection: file,
+        project,
+      })
+      assert.equal(stagedFile.type, 'file')
+      assert.equal(stagedFile.name, 'read me.txt')
+      await assert.rejects(
+        fullService.handle(0, 17, {
+          action: 'stage',
+          selection: await selected('.env'),
+          project,
+        }),
+        { code: 'operation_restricted' },
+      )
+      await fullService.handle(0, 18, { action: 'remove', id: stagedFile.id })
+      await fullService.close()
+    }
+
+    // Scratch / project-less session accesses `service: "attachments"` directly over LiveClient
+    // without requiring a workspace folder or `files` service proxy.
+    {
+      const scratchRec = await store.add(
+        {
+          name: 'scratch-shot.png',
+          mimeType: 'image/png',
+          bytes: png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength),
+        },
+        null,
+      )
+      const [heldFrame] = await invoke({
+        op: 'service',
+        service: 'attachments',
+        token: 41,
+        data: { action: 'held', ids: [scratchRec.id, 'expired-id'] },
+      })
+      assert.equal(heldFrame.op, 'service')
+      assert.equal(heldFrame.service, 'attachments')
+      assert.deepEqual(heldFrame.data, { ids: [scratchRec.id] })
+
+      const scratchThumb = 'data:image/png;base64,iVBORw0KGgo='
+      const [updFrame] = await invoke({
+        op: 'service',
+        service: 'attachments',
+        token: 42,
+        data: { action: 'update', id: scratchRec.id, thumb: scratchThumb, scaled: null },
+      })
+      assert.equal(updFrame.op, 'service')
+      assert.equal(updFrame.data.thumb, scratchThumb)
+
+      const [rmFrame] = await invoke({
+        op: 'service',
+        service: 'attachments',
+        token: 43,
+        data: { action: 'remove', id: scratchRec.id },
+      })
+      assert.deepEqual(rmFrame.data, { id: scratchRec.id, removed: true })
+    }
+
+    // Validated terminalRefs pass through parseLiveRequest (prompt/create/queue) and emit
+    // `{ type: 'ref', ref: { kind: 'terminal', terminalId, name } }` blocks via sendLiveMessage.
+    {
+      const { module: protoMod } = await runnerImport(
+        path.join(import.meta.dirname, 'live-protocol.ts'),
+        options,
+      )
+      const { module: attachMod } = await runnerImport(
+        path.join(import.meta.dirname, 'live-attachments.ts'),
+        options,
+      )
+      const termRef = { terminalId: 'term-9a8b7c6d-1234', name: 'pnpm dev' }
+      const promptReq = protoMod.parseLiveRequest(
+        JSON.stringify({
+          v: 1,
+          op: 'prompt',
+          id: 0,
+          text: 'Inspect @terminal:term9a8b',
+          terminalRefs: [termRef],
+        }),
+      )
+      assert.deepEqual(promptReq.terminalRefs, [termRef])
+      const createReq = protoMod.parseLiveRequest(
+        JSON.stringify({
+          v: 1,
+          op: 'create',
+          id: 0,
+          epoch: 1,
+          project,
+          agent: 'codex',
+          text: 'Check @terminal:term9a8b',
+          terminalRefs: [termRef],
+        }),
+      )
+      assert.deepEqual(createReq.terminalRefs, [termRef])
+      const queueReq = protoMod.parseLiveRequest(
+        JSON.stringify({
+          v: 1,
+          op: 'queue',
+          id: 0,
+          now: false,
+          token: 9,
+          text: 'Follow up @terminal:term9a8b',
+          terminalRefs: [termRef],
+        }),
+      )
+      assert.deepEqual(queueReq.terminalRefs, [termRef])
+
+      for (const bad of [
+        [],
+        [{ terminalId: '', name: 'zsh' }],
+        [{ terminalId: 't1', name: 'n'.repeat(257) }],
+        [{ terminalId: 't1', name: 'zsh', extra: true }],
+        [{ terminalId: 't1\n', name: 'zsh' }],
+      ]) {
+        assert.throws(() => attachMod.parseTerminalRefs(bad), { code: 'invalid_request' })
+      }
+
+      let delivered = null
+      await attachMod.sendLiveMessage(
+        {
+          async request() {
+            throw new Error('terminalRefs must not call attachments.add')
+          },
+        },
+        { text: 'Inspect @terminal:term9a8b', terminalRefs: [termRef] },
+        () => project,
+        async (content) => {
+          delivered = content
+        },
+      )
+      assert.deepEqual(delivered, [
+        { type: 'text', text: 'Inspect @terminal:term9a8b' },
+        {
+          type: 'ref',
+          ref: { kind: 'terminal', terminalId: termRef.terminalId, name: termRef.name },
+        },
+      ])
+    }
   } finally {
     await client.close()
     await store.flush()

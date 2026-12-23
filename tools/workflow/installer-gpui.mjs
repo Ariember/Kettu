@@ -81,6 +81,11 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     'session-router.cjs',
     'agy-worker.cjs',
     'cline-host.cjs',
+    'plugin-host.cjs',
+    'agents-cli.cjs',
+    'kettu-mcp-bridge' + suffix,
+    ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
+    'quickjs.wasm',
     'device-worker.cjs',
   ]) {
     const stat = statSync(join(runtime, file))
@@ -260,6 +265,19 @@ function buildMacInstaller() {
   <string>${safeVersion}</string>
   <key>CFBundleVersion</key>
   <string>${safeVersion}</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>sh.kettu.app</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>kettu</string>
+      </array>
+    </dict>
+  </array>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
@@ -329,6 +347,12 @@ function buildMacInstaller() {
     const mountedApp = join(mount, 'Kettu.app')
     assertNoElectron(mountedApp)
     assert(statSync(join(mountedApp, 'Contents/Info.plist')).isFile())
+    assert(
+      readFileSync(join(mountedApp, 'Contents/Info.plist'), 'utf8').includes(
+        '<string>kettu</string>',
+      ),
+      'Expected kettu URL scheme in Info.plist',
+    )
     assert(statSync(join(mountedApp, 'Contents/Resources/Kettu.icns')).isFile())
     assert.equal(readlinkSync(join(mount, 'Applications')), '/Applications')
     verifyInstalledLayout({
@@ -377,6 +401,7 @@ function buildLinuxInstaller() {
     cpSync(sourceDir, optDir, { recursive: true, verbatimSymlinks: true })
     chmodSync(join(optDir, 'Kettu'), 0o755)
     chmodSync(join(optDir, 'runtime', 'node'), 0o755)
+    chmodSync(join(optDir, 'runtime', 'kettu-web-surface'), 0o755)
     symlinkSync('/opt/Kettu/Kettu', join(binDir, 'kettu'))
 
     const desktopEntry = `[Desktop Entry]
@@ -387,6 +412,7 @@ Icon=kettu
 Terminal=false
 Type=Application
 Categories=Development;IDE;
+MimeType=x-scheme-handler/kettu;
 StartupWMClass=kettu
 `
     writeFileSync(join(appsDir, 'kettu.desktop'), desktopEntry, 'utf8')
@@ -407,7 +433,7 @@ Architecture: ${debArch}
 Maintainer: Ariember <https://github.com/Ariember/Kettu>
 Homepage: https://github.com/Ariember/Kettu
 Installed-Size: ${installedSizeKiB}
-Depends: libfontconfig1, libfreetype6, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0
+Depends: libfontconfig1, libfreetype6, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0, libwebkit2gtk-4.1-0
 Description: Kettu desktop workbench for terminal coding agents
  Native Rust + GPUI desktop workbench with bundled local agent host runtime.
 `
@@ -447,6 +473,12 @@ fi
     assertNoElectron(installedOpt)
     assert.equal(readlinkSync(join(extracted, 'usr/bin/kettu')), '/opt/Kettu/Kettu')
     assert(statSync(join(extracted, 'usr/share/applications/kettu.desktop')).isFile())
+    assert(
+      readFileSync(join(extracted, 'usr/share/applications/kettu.desktop'), 'utf8').includes(
+        'MimeType=x-scheme-handler/kettu;',
+      ),
+      'Expected kettu URL scheme handler in kettu.desktop',
+    )
     assert(statSync(join(extracted, 'usr/share/icons/hicolor/512x512/apps/kettu.png')).isFile())
     verifyInstalledLayout({
       executable: join(installedOpt, 'Kettu'),

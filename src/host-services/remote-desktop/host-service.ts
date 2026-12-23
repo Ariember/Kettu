@@ -61,6 +61,7 @@ import {
   type RemoteDesktopNoticeCode,
   type RemoteDesktopOpenParams,
   type RemoteDesktopOpenResult,
+  type RemoteDesktopPointerEvent,
   type RemoteDesktopQuality,
   type RemoteDesktopSettings,
   type RemoteDesktopTransportHint,
@@ -133,6 +134,8 @@ export interface RemoteDesktopHostServiceDeps {
   pauseComputerUse?: (sessionId: string) => void | Promise<void>
   /** Notified whenever the top-of-screen indicator pill should show, update, or hide. */
   onIndicatorChange?: (indicator: RemoteDesktopIndicatorState | null) => void
+  /** Notified right before a remote pointer event is injected into this computer. */
+  onPointerInput?: (event: RemoteDesktopPointerEvent, onPrimaryDisplay: boolean) => void
   /** Injectable OS screen lock callback used when `autoLockOnDisconnect` is enabled. */
   lockScreen?: ScreenLocker
   /** Injectable macOS display wake callback used when 0 active displays are reported. */
@@ -206,6 +209,8 @@ interface ViewerRecord {
   pendingStart: RemoteDesktopHostToPluginControl | null
   /** Key codes currently pressed down by this viewer (fallback release for plugins <= 1.1.0). */
   readonly pressedKeys: Set<string>
+  /** True from a `no_active_display` notice until a display is back. */
+  noActiveDisplayNotified?: boolean
   closing: boolean
 }
 
@@ -251,7 +256,7 @@ interface InFlightAgentOpen {
   readonly key: string
   readonly deviceId: string
   readonly sourceSessionId: string
-  aborted: 'stopped' | 'released' | 'disconnected' | null
+  aborted: 'stopped' | 'released' | 'disconnected' | 'disabled' | null
   promise: Promise<AgentOpenOutcome>
 }
 
@@ -259,6 +264,9 @@ const DEFAULT_AGENT_FRAME_TIMEOUT_MS = 8_000
 const DEFAULT_AGENT_IDLE_RELEASE_MS = 2 * 60_000
 const MAX_AGENT_SNAPSHOT_BYTES = 3_145_728
 const DEFAULT_MAC_WAKE_RETRY_DELAYS_MS: readonly number[] = [150, 250, 400, 500, 600, 700]
+// The Windows helper reports display changes every 3 s, so an empty list that outlives one report is
+// not just a display mode switch.
+const NO_ACTIVE_DISPLAY_CONFIRM_MS = 3_500
 const DISPLAY_ASLEEP_NOTICE_MESSAGE = 'Host display is asleep and could not be woken.'
 const NO_ACTIVE_DISPLAY_NOTICE_MESSAGE = 'No active display is available on the host computer.'
 
@@ -373,6 +381,7 @@ export class RemoteDesktopHostService {
   private hasProbedState: boolean
   private initialProbeInFlight: Promise<boolean> | null = null
   private displayWakeInFlight: Promise<MacDisplayWakeResult> | null = null
+  private noActiveDisplayTimer: ReturnType<typeof setTimeout> | null = null
   private displaySleepBlockerId: number | null = null
   private probeEpoch = 0
   private openingViewers = 0
@@ -419,6 +428,7 @@ export class RemoteDesktopHostService {
       if (state.version !== null) {
         this.hasProbedState = true
       }
+      this.syncNoActiveDisplayNotice()
       this.broadcastStatus()
     })
     this.unsubBridgeRunState = this.bridge.onRunStateChange((runState) => {
@@ -561,7 +571,10 @@ export class RemoteDesktopHostService {
 
   /** Notified by main when `settings.remoteDesktop` changes. */
   onSettingsChanged(next: RemoteDesktopSettings): void {
-    if (!next.enabled && this.viewers.size > 0) {
+    if (
+      !next.enabled &&
+      (this.viewers.size > 0 || this.agentOpenInFlight.size > 0 || this.agentSessions.size > 0)
+    ) {
       void this.disconnectAll('disabled')
     }
     for (const viewer of this.viewers.values()) {
@@ -592,20 +605,20 @@ export class RemoteDesktopHostService {
    * Notified by main when `settings.computerUse` changes: turning `enabled` off immediately ends
    * every active `caller.kind = 'agent'` vision session (local and cross-host); turning
    * `allowRemoteAgentAutomation` off immediately terminates cross-host agent vision sessions.
+   * Global setting toggles never write turn-scoped `stoppedAgentKeys`, so re-enabling allows the
+   * same session to resume without waiting for an explicit `release`.
    */
   onComputerUseSettingsChanged(next: ComputerUseSettings): void {
     if (next.enabled && next.allowRemoteAgentAutomation) return
     for (const entry of [...this.agentOpenInFlight.values()]) {
       if (next.enabled && entry.deviceId === 'local') continue
-      entry.aborted = 'stopped'
+      entry.aborted = 'disabled'
       this.agentOpenInFlight.delete(entry.key)
-      this.stoppedAgentKeys.add(entry.key)
-      this.agentControls.turnEnded(entry.key)
+      this.agentControls.forget(entry.key)
     }
     for (const session of [...this.agentSessions.values()]) {
       if (next.enabled && session.deviceId === 'local') continue
-      this.stoppedAgentKeys.add(session.key)
-      this.agentControls.turnEnded(session.key)
+      this.agentControls.forget(session.key)
       const viewer = this.viewers.get(session.viewerId)
       if (viewer) {
         void this.closeViewer(viewer, 'disabled', false)
@@ -769,6 +782,11 @@ export class RemoteDesktopHostService {
       session.lastAction = 'act'
       // Release active controller mutex so the user can interact with the remote screen immediately.
       await this.demoteAgentViewerToView(viewer)
+      const preAskDisallowed = this.checkAgentCallAllowed(key, isCrossHost, hostLabel)
+      if (preAskDisallowed) return preAskDisallowed
+      if (viewer.closing || this.viewers.get(viewer.viewerId) !== viewer) {
+        return agentFailure('unavailable', `Remote Desktop session on “${hostLabel}” ended.`)
+      }
       try {
         const outcome = await this.agentControls.ask(
           key,
@@ -788,6 +806,12 @@ export class RemoteDesktopHostService {
             'unavailable',
             `Remote Agent automation was turned off on “${hostLabel}”.`,
           )
+        }
+        if (!this.deps.getSettings().enabled) {
+          return agentFailure('unavailable', `Remote Desktop was turned off on “${hostLabel}”.`)
+        }
+        if (viewer.closing || this.viewers.get(viewer.viewerId) !== viewer) {
+          return agentFailure('unavailable', `Remote Desktop session on “${hostLabel}” ended.`)
         }
         await this.reacquireAgentControlIfFree(viewer)
         return {
@@ -817,7 +841,13 @@ export class RemoteDesktopHostService {
               hold: this.agentHoldSnapshot(session),
             }
           }
-          return agentStoppedFailure()
+          if (error.reason === 'stopped' || this.stoppedAgentKeys.has(key)) {
+            return agentStoppedFailure()
+          }
+          return (
+            this.checkAgentCallAllowed(key, isCrossHost, hostLabel) ??
+            agentFailure('unavailable', `Remote Desktop session on “${hostLabel}” ended.`)
+          )
         }
         return agentFailure('failed', error instanceof Error ? error.message : String(error))
       }
@@ -843,7 +873,13 @@ export class RemoteDesktopHostService {
             hold: this.agentHoldSnapshot(session),
           }
         }
-        return agentStoppedFailure()
+        if (error.reason === 'stopped' || this.stoppedAgentKeys.has(key)) {
+          return agentStoppedFailure()
+        }
+        return (
+          this.checkAgentCallAllowed(key, isCrossHost, hostLabel) ??
+          agentFailure('unavailable', `Remote Desktop session on “${hostLabel}” ended.`)
+        )
       }
       return agentFailure('failed', error instanceof Error ? error.message : String(error))
     }
@@ -922,6 +958,7 @@ export class RemoteDesktopHostService {
         y: parsed.actPoint?.y ?? null,
       }
       for (const event of parsed.events) {
+        this.announcePointerInput(viewer, event)
         await viewer.pluginStreams.sendControl({ type: 'input', event })
       }
 
@@ -952,6 +989,8 @@ export class RemoteDesktopHostService {
         hold: this.agentHoldSnapshot(session),
       }
     } catch (error) {
+      const disallowed = this.checkAgentCallAllowed(key, isCrossHost, hostLabel)
+      if (disallowed) return disallowed
       return agentFailure(
         'failed',
         `Remote Desktop screen action failed on “${hostLabel}”: ${
@@ -1255,22 +1294,27 @@ export class RemoteDesktopHostService {
     this.activeControllerId = null
     this.viewers.clear()
 
+    const isUserStop = reason === 'kicked_by_owner' || reason === 'host_disconnected'
+
     for (const entry of [...this.agentOpenInFlight.values()]) {
       this.agentOpenInFlight.delete(entry.key)
-      if (reason === 'kicked_by_owner' || reason === 'host_disconnected' || reason === 'disabled') {
+      if (isUserStop) {
         entry.aborted = 'stopped'
         this.stoppedAgentKeys.add(entry.key)
+        this.agentControls.turnEnded(entry.key)
       } else {
-        entry.aborted = 'disconnected'
+        entry.aborted = reason === 'disabled' ? 'disabled' : 'disconnected'
+        this.agentControls.forget(entry.key)
       }
-      this.agentControls.turnEnded(entry.key)
     }
 
     for (const session of [...this.agentSessions.values()]) {
-      if (reason === 'kicked_by_owner' || reason === 'host_disconnected' || reason === 'disabled') {
+      if (isUserStop) {
         this.stoppedAgentKeys.add(session.key)
+        this.agentControls.turnEnded(session.key)
+      } else {
+        this.agentControls.forget(session.key)
       }
-      this.agentControls.turnEnded(session.key)
       this.cleanupAgentSession(session, `Remote Desktop closed: ${reason}`)
     }
 
@@ -1305,6 +1349,7 @@ export class RemoteDesktopHostService {
     this.probeEpoch++
     this.initialProbeInFlight = null
     this.displayWakeInFlight = null
+    this.clearNoActiveDisplayTimer()
     await this.disconnectAll('plugin_stopped')
     this.syncDisplaySleepBlocker()
     this.unsubBridgeState?.()
@@ -1545,6 +1590,7 @@ export class RemoteDesktopHostService {
         this.assertDesktopControlPermission()
         this.trackViewerInput(viewer, sanitized)
         await this.pauseAgentComputerUseIfNeeded()
+        this.announcePointerInput(viewer, sanitized)
         await viewer.pluginStreams.sendControl({ type: 'input', event: sanitized })
         return { ok: true }
       }
@@ -1927,6 +1973,7 @@ export class RemoteDesktopHostService {
         if (viewer.mode !== 'control' || !this.hasDesktopControlPermission()) return
         this.trackViewerInput(viewer, parsed.event)
         await this.pauseAgentComputerUseIfNeeded()
+        this.announcePointerInput(viewer, parsed.event)
         await viewer.pluginStreams
           .sendControl({ type: 'input', event: parsed.event })
           .catch(() => {})
@@ -2275,6 +2322,7 @@ export class RemoteDesktopHostService {
       })
     }
 
+    this.syncNoActiveDisplayNotice()
     this.syncIndicator()
     this.broadcastStatus()
 
@@ -2459,6 +2507,8 @@ export class RemoteDesktopHostService {
             activeDisplayIndex: msg.activeDisplayIndex,
           })
           this.sendDataLaneControl(viewer, msg)
+          if (msg.displays.length > 0) viewer.noActiveDisplayNotified = false
+          this.syncNoActiveDisplayNotice()
           break
 
         case 'cursor.state':
@@ -3119,10 +3169,16 @@ export class RemoteDesktopHostService {
       if (inFlight.aborted === 'stopped' || this.stoppedAgentKeys.has(key)) {
         return agentStoppedFailure()
       }
-      if (inFlight.aborted === 'released' || inFlight.aborted === 'disconnected') {
+      const disallowed = this.checkAgentCallAllowed(key, isCrossHost, hostLabel)
+      if (disallowed) return disallowed
+      if (
+        inFlight.aborted === 'released' ||
+        inFlight.aborted === 'disconnected' ||
+        inFlight.aborted === 'disabled'
+      ) {
         return agentFailure('unavailable', `Remote Desktop session on “${hostLabel}” ended.`)
       }
-      return this.checkAgentCallAllowed(key, isCrossHost, hostLabel)
+      return null
     }
 
     const displays = this.pluginState.displays
@@ -3535,6 +3591,12 @@ export class RemoteDesktopHostService {
     }
   }
 
+  private announcePointerInput(viewer: ViewerRecord, event: RemoteDesktopInputEvent): void {
+    if (event.kind === 'key' || event.kind === 'text') return
+    const display = this.pluginState.displays.find((d) => d.index === viewer.displayIndex)
+    this.deps.onPointerInput?.(event, display?.primary ?? viewer.displayIndex === 0)
+  }
+
   private async releaseViewerInputs(viewer: ViewerRecord): Promise<void> {
     const tracked = [...viewer.pressedKeys].reverse()
     viewer.pressedKeys.clear()
@@ -3736,11 +3798,60 @@ export class RemoteDesktopHostService {
     this.rejectAgentFrameWaiters(viewer.viewerId, originalMessage)
   }
 
+  /**
+   * Tells viewers of a Windows host that it has no active display, and every notified viewer when
+   * one is back. Only the helper's display list counts: it still names the displays while capture
+   * fails for another reason, such as the lock screen or a permission prompt.
+   */
+  private syncNoActiveDisplayNotice(): void {
+    const { displays } = this.pluginState
+    if (displays.length > 0) {
+      this.clearNoActiveDisplayTimer()
+      for (const viewer of this.viewers.values()) {
+        if (!viewer.noActiveDisplayNotified || viewer.closing) continue
+        viewer.noActiveDisplayNotified = false
+        // The helper skips `displays.changed` when a probe was first to see the new display.
+        const active = displays.find((d) => d.index === viewer.displayIndex) ?? displays[0]!
+        viewer.displayIndex = active.index
+        const change = {
+          displays: structuredClone(displays),
+          activeDisplayIndex: active.index,
+        }
+        this.emitToViewer(viewer, {
+          type: 'remoteDesktop.displays',
+          viewerId: viewer.viewerId,
+          ...change,
+        })
+        this.sendDataLaneControl(viewer, { type: 'displays.changed', ...change })
+      }
+      return
+    }
+
+    if (this.platform !== 'win32' || this.disposed || this.noActiveDisplayTimer) return
+    if (![...this.viewers.values()].some((v) => !v.noActiveDisplayNotified)) return
+    this.noActiveDisplayTimer = setTimeout(() => {
+      this.noActiveDisplayTimer = null
+      if (this.disposed || this.pluginState.displays.length > 0) return
+      for (const viewer of this.viewers.values()) {
+        if (viewer.noActiveDisplayNotified || viewer.closing) continue
+        this.emitNoticeToViewer(viewer, 'no_active_display', NO_ACTIVE_DISPLAY_NOTICE_MESSAGE)
+      }
+    }, NO_ACTIVE_DISPLAY_CONFIRM_MS)
+    this.noActiveDisplayTimer.unref?.()
+  }
+
+  private clearNoActiveDisplayTimer(): void {
+    if (!this.noActiveDisplayTimer) return
+    clearTimeout(this.noActiveDisplayTimer)
+    this.noActiveDisplayTimer = null
+  }
+
   private emitNoticeToViewer(
     viewer: ViewerRecord,
     code: RemoteDesktopNoticeCode,
     message: string,
   ): void {
+    if (code === 'no_active_display') viewer.noActiveDisplayNotified = true
     this.emitToViewer(viewer, {
       type: 'remoteDesktop.notice',
       viewerId: viewer.viewerId,

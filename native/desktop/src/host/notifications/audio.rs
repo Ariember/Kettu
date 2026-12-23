@@ -219,10 +219,11 @@ impl Workbench {
             }
             // Other platforms wait for the child process. WinMM returns as
             // soon as playback starts, so retain the stop handle for the clip.
-            let minimum = HIGHLIGHT.saturating_sub(started.elapsed());
+            let preset_min = Duration::from_millis(preset.duration_ms()).max(HIGHLIGHT);
+            let minimum = preset_min.saturating_sub(started.elapsed());
             let remaining = match report {
                 Playback::Theme(duration) if cfg!(windows) => duration.max(minimum),
-                Playback::Preset | Playback::Fallback if cfg!(windows) => HIGHLIGHT,
+                Playback::Preset | Playback::Fallback if cfg!(windows) => preset_min,
                 _ => minimum,
             };
             cx.background_executor().timer(remaining).await;

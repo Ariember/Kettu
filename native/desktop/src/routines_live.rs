@@ -1,7 +1,7 @@
 //! Live routines state, host service responses, validation and diffing for GPUI `--live`.
 use std::collections::HashMap;
 
-use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui::{AppContext as _, Context, Entity, PathPromptOptions, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -18,6 +18,7 @@ pub(crate) const KEPT_SESSION_CHOICES: [u32; 5] = [10, 25, 50, 100, 200];
 pub(crate) const EVERY_MINUTE_CHOICES: [u32; 6] = [15, 30, 60, 180, 360, 720];
 const MAX_NAME_CHARS: usize = 120;
 const MAX_PROMPT_CHARS: usize = 100_000;
+const MAX_READ_ROOTS: usize = 20;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -193,10 +194,14 @@ pub(crate) struct WireRun {
     pub(crate) reason: Option<String>,
     pub(crate) session_id: Option<String>,
     pub(crate) session_title: Option<String>,
+    #[serde(default)]
+    pub(crate) session_archived: bool,
     pub(crate) started_at: Option<i64>,
     pub(crate) ended_at: Option<i64>,
     #[serde(default)]
     pub(crate) working_ms: u64,
+    #[serde(default)]
+    pub(crate) stop_reason: Option<String>,
     #[serde(default)]
     pub(crate) has_error: bool,
     pub(crate) summary: Option<String>,
@@ -210,6 +215,11 @@ impl WireRun {
             self.status.as_str(),
             "queued" | "starting" | "running" | "waiting"
         )
+    }
+
+    pub(crate) fn is_failed_without_session(&self) -> bool {
+        self.session_id.is_none()
+            && matches!(self.status.as_str(), "failed" | "timed_out" | "interrupted")
     }
 }
 
@@ -228,6 +238,8 @@ pub(crate) struct WireRoutine {
     pub(crate) scope: WireScope,
     #[serde(default)]
     pub(crate) allow_subsessions: bool,
+    #[serde(default)]
+    pub(crate) report_policy: Option<String>,
     pub(crate) time_limit_minutes: u32,
     pub(crate) kept_run_sessions: u32,
     pub(crate) next_run_at: Option<i64>,
@@ -245,6 +257,8 @@ pub(crate) struct WireRoutine {
     #[serde(default)]
     pub(crate) inherit_bot_agent: bool,
     #[serde(default)]
+    pub(crate) read_roots: Vec<String>,
+    #[serde(default)]
     pub(crate) read_roots_count: usize,
     #[serde(default)]
     pub(crate) permission_mode: Option<String>,
@@ -255,6 +269,7 @@ pub(crate) struct WireRoutine {
 impl WireRoutine {
     pub(crate) fn has_advanced_fields(&self) -> bool {
         self.bot_id.is_some()
+            || !self.read_roots.is_empty()
             || self.read_roots_count > 0
             || self.permission_mode.is_some()
             || self.options_count > 0
@@ -280,13 +295,6 @@ pub(crate) enum LiveView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConfirmAction {
-    RunNow {
-        routine_id: String,
-        name: String,
-        agent_id: String,
-        project_label: String,
-        scope_label: String,
-    },
     Delete {
         routine_id: String,
         name: String,
@@ -368,7 +376,12 @@ pub(crate) struct LiveDraft {
     pub(crate) preserved_time_zone: Option<String>,
     pub(crate) perm_level: PermLevel,
     pub(crate) web_access: bool,
+    pub(crate) permission_mode: Option<String>,
     pub(crate) allow_subsessions: bool,
+    pub(crate) report_policy: String,
+    pub(crate) read_roots: Vec<String>,
+    pub(crate) bot_id: Option<String>,
+    pub(crate) inherit_bot_agent: bool,
     pub(crate) time_limit_minutes: u32,
     pub(crate) kept_run_sessions: u32,
 }
@@ -392,7 +405,12 @@ impl Default for LiveDraft {
             preserved_time_zone: None,
             perm_level: PermLevel::ReadOnly,
             web_access: false,
+            permission_mode: None,
             allow_subsessions: false,
+            report_policy: "always".into(),
+            read_roots: Vec::new(),
+            bot_id: None,
+            inherit_bot_agent: false,
             time_limit_minutes: 60,
             kept_run_sessions: 100,
         }
@@ -409,7 +427,15 @@ impl LiveDraft {
             preserved_time_zone: r.schedule.time_zone().map(str::to_owned),
             perm_level: r.scope.perm_level(),
             web_access: r.scope.web,
+            permission_mode: r.permission_mode.clone(),
             allow_subsessions: r.allow_subsessions,
+            report_policy: r
+                .report_policy
+                .clone()
+                .unwrap_or_else(|| "always".to_owned()),
+            read_roots: r.read_roots.clone(),
+            bot_id: r.bot_id.clone(),
+            inherit_bot_agent: r.inherit_bot_agent,
             time_limit_minutes: r.time_limit_minutes,
             kept_run_sessions: r.kept_run_sessions,
             ..Self::default()
@@ -573,19 +599,40 @@ impl LiveDraft {
         }
         let schedule = self.build_schedule(now_ms_val)?;
         let scope = WireScope::from_perm(self.perm_level, self.web_access);
+        let mut draft_obj = Map::new();
+        draft_obj.insert("name".into(), json!(self.name.trim()));
+        draft_obj.insert("prompt".into(), json!(self.prompt));
+        draft_obj.insert("agentId".into(), json!(self.agent_id));
+        draft_obj.insert("projectPath".into(), json!(self.project_path));
+        if !self.read_roots.is_empty() {
+            draft_obj.insert("readRoots".into(), json!(self.read_roots));
+        }
+        draft_obj.insert(
+            "schedule".into(),
+            serde_json::to_value(&schedule).unwrap_or(Value::Null),
+        );
+        draft_obj.insert(
+            "scope".into(),
+            serde_json::to_value(&scope).unwrap_or(Value::Null),
+        );
+        if let Some(pm) = &self.permission_mode {
+            draft_obj.insert("permissionMode".into(), json!(pm));
+        }
+        if let Some(bot_id) = &self.bot_id {
+            draft_obj.insert("botId".into(), json!(bot_id));
+            if self.inherit_bot_agent {
+                draft_obj.insert("inheritBotAgent".into(), json!(true));
+            }
+        }
+        draft_obj.insert("allowSubsessions".into(), json!(self.allow_subsessions));
+        if self.report_policy != "always" {
+            draft_obj.insert("reportPolicy".into(), json!(self.report_policy));
+        }
+        draft_obj.insert("timeLimitMinutes".into(), json!(self.time_limit_minutes));
+        draft_obj.insert("keptRunSessions".into(), json!(self.kept_run_sessions));
         Ok(json!({
             "action": "create",
-            "draft": {
-                "name": self.name.trim(),
-                "prompt": self.prompt,
-                "agentId": self.agent_id,
-                "projectPath": self.project_path,
-                "schedule": schedule,
-                "scope": scope,
-                "allowSubsessions": self.allow_subsessions,
-                "timeLimitMinutes": self.time_limit_minutes,
-                "keptRunSessions": self.kept_run_sessions,
-            }
+            "draft": Value::Object(draft_obj)
         }))
     }
 
@@ -645,6 +692,25 @@ impl LiveDraft {
         if self.allow_subsessions != orig.allow_subsessions {
             changes.insert("allowSubsessions".into(), json!(self.allow_subsessions));
         }
+        if self.permission_mode != orig.permission_mode {
+            changes.insert("permissionMode".into(), json!(self.permission_mode));
+        }
+        let orig_policy = orig.report_policy.as_deref().unwrap_or("always");
+        if self.report_policy != orig_policy {
+            changes.insert("reportPolicy".into(), json!(self.report_policy));
+        }
+        if self.read_roots != orig.read_roots {
+            changes.insert("readRoots".into(), json!(self.read_roots));
+        }
+        if self.bot_id != orig.bot_id {
+            changes.insert("botId".into(), json!(self.bot_id));
+            let next_inherit = self.bot_id.is_some() && self.inherit_bot_agent;
+            if next_inherit != orig.inherit_bot_agent {
+                changes.insert("inheritBotAgent".into(), json!(next_inherit));
+            }
+        } else if orig.bot_id.is_some() && self.inherit_bot_agent != orig.inherit_bot_agent {
+            changes.insert("inheritBotAgent".into(), json!(self.inherit_bot_agent));
+        }
         if self.time_limit_minutes != orig.time_limit_minutes {
             changes.insert("timeLimitMinutes".into(), json!(self.time_limit_minutes));
         }
@@ -678,6 +744,63 @@ struct PendingList {
     token: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoutineRunLink<'a> {
+    pub(crate) routine_id: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) session_id: &'a str,
+    pub(crate) archived: bool,
+    pub(crate) mark_seen: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunSessionMessage {
+    pub(crate) id: String,
+    pub(crate) role: String,
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunSessionSnapshot {
+    pub(crate) routine_id: String,
+    pub(crate) run_id: String,
+    pub(crate) session_id: String,
+    pub(crate) title: String,
+    pub(crate) status: String,
+    pub(crate) archived: bool,
+    pub(crate) total_entries: usize,
+    pub(crate) entries: Vec<RunSessionMessage>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRunSession {
+    id: usize,
+    token: u32,
+    routine_id: String,
+    run_id: String,
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunSessionPayload {
+    routine_id: String,
+    session_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    total_entries: usize,
+    #[serde(default)]
+    entries: Vec<RunSessionMessage>,
+}
+
 #[derive(Clone, Debug)]
 struct PendingRuns {
     id: usize,
@@ -695,12 +818,13 @@ enum MutationKind {
     RunNow { routine_id: String },
     CancelRun { routine_id: String },
     MarkSeen { routine_id: String },
+    MarkAllSeen { routine_ids: Vec<String> },
 }
 
 impl MutationKind {
     fn target_id(&self) -> Option<&str> {
         match self {
-            Self::Create => None,
+            Self::Create | Self::MarkAllSeen { .. } => None,
             Self::Update { routine_id }
             | Self::Toggle { routine_id }
             | Self::Delete { routine_id }
@@ -797,14 +921,20 @@ pub(crate) struct State {
     pub(crate) validation_error: Option<DraftError>,
     pub(crate) view: LiveView,
     pub(crate) filter: Option<RoutineOwnerFilter>,
+    pub(crate) bot_filter: Option<String>,
     pub(crate) show_examples: bool,
     pub(crate) editing_prompt: bool,
     pub(crate) draft: LiveDraft,
     pub(crate) confirm: Option<ConfirmAction>,
+    pub(crate) expanded_failed_run_id: Option<String>,
+    pub(crate) expanded_history_run_id: Option<String>,
+    pub(crate) run_session_preview: Option<RunSessionSnapshot>,
+    pub(crate) run_session_error: Option<String>,
     pub(crate) inputs: Option<LiveInputs>,
     syncing_inputs: bool,
     list_pending: Option<PendingList>,
     runs_pending: Option<PendingRuns>,
+    run_session_pending: Option<PendingRunSession>,
     mutation_pending: Option<PendingMutation>,
 }
 
@@ -827,6 +957,12 @@ impl State {
 
     pub(crate) fn is_mutating(&self) -> bool {
         self.mutation_pending.is_some()
+    }
+
+    pub(crate) fn is_run_session_loading(&self, run_id: &str) -> bool {
+        self.run_session_pending
+            .as_ref()
+            .is_some_and(|p| p.run_id == run_id)
     }
 
     pub(crate) fn routine(&self, id: &str) -> Option<&WireRoutine> {
@@ -900,8 +1036,7 @@ impl State {
                 self.routines.retain(|r| r.id != routine_id);
                 self.runs_by_id.remove(&routine_id);
                 if self.confirm.as_ref().is_some_and(|c| match c {
-                    ConfirmAction::RunNow { routine_id: id, .. }
-                    | ConfirmAction::Delete { routine_id: id, .. }
+                    ConfirmAction::Delete { routine_id: id, .. }
                     | ConfirmAction::TrimKept { routine_id: id, .. } => id == &routine_id,
                 }) {
                     self.confirm = None;
@@ -1059,6 +1194,49 @@ impl State {
             };
         }
 
+        // 2b. Match read-only run session history snapshot by (id, token).
+        if let Some(pending) = self
+            .run_session_pending
+            .take_if(|p| p.token == token && p.id == id)
+        {
+            if pending.id != active_row {
+                return ReceiveEffects {
+                    changed: true,
+                    ..Default::default()
+                };
+            }
+            match result {
+                Ok(value) => match serde_json::from_value::<RunSessionPayload>(value) {
+                    Ok(snap)
+                        if snap.routine_id == pending.routine_id
+                            && snap.session_id == pending.session_id =>
+                    {
+                        self.run_session_error = None;
+                        self.run_session_preview = Some(RunSessionSnapshot {
+                            routine_id: snap.routine_id,
+                            run_id: pending.run_id,
+                            session_id: snap.session_id,
+                            title: snap.title,
+                            status: snap.status,
+                            archived: snap.archived,
+                            total_entries: snap.total_entries,
+                            entries: snap.entries,
+                        });
+                    }
+                    _ => {
+                        self.run_session_error = Some("request_failed".into());
+                    }
+                },
+                Err(code) => {
+                    self.run_session_error = Some(code);
+                }
+            }
+            return ReceiveEffects {
+                changed: true,
+                ..Default::default()
+            };
+        }
+
         // 3. Match mutation request by (id, token).
         let Some(pending) = self
             .mutation_pending
@@ -1129,6 +1307,13 @@ impl State {
                         {
                             r.unseen = WireUnseen::default();
                         }
+                        if let MutationKind::MarkAllSeen { routine_ids } = &pending.kind {
+                            for r in &mut self.routines {
+                                if routine_ids.iter().any(|id| id == &r.id) {
+                                    r.unseen = WireUnseen::default();
+                                }
+                            }
+                        }
                         if let Some(ref run) = payload.run
                             && let Some(r) =
                                 self.routines.iter_mut().find(|r| r.id == run.routine_id)
@@ -1171,7 +1356,9 @@ impl State {
                                 fx.sync_inputs = true;
                             }
                         }
-                        MutationKind::Toggle { .. } | MutationKind::MarkSeen { .. } => {}
+                        MutationKind::Toggle { .. }
+                        | MutationKind::MarkSeen { .. }
+                        | MutationKind::MarkAllSeen { .. } => {}
                         MutationKind::Delete { routine_id } => {
                             if self.view == LiveView::Detail(routine_id) {
                                 self.view = LiveView::List;
@@ -1215,7 +1402,7 @@ impl Workbench {
         if let Some(rid) = fx.refresh_runs_for {
             self.request_live_routine_runs(&rid, None, cx);
         }
-        if fx.reload_list && self.page == crate::Page::Routines {
+        if fx.reload_list && matches!(self.page, crate::Page::Routines | crate::Page::Bots) {
             self.ensure_live_routines_loaded(cx);
         }
         if fx.changed {
@@ -1361,6 +1548,12 @@ impl Workbench {
             self.live_routines.list_pending = None;
         }
         let row_changed = self.live_routines.bound_row != Some(active);
+        if row_changed {
+            self.live_routines.run_session_pending = None;
+            self.live_routines.run_session_preview = None;
+            self.live_routines.run_session_error = None;
+            self.live_routines.expanded_history_run_id = None;
+        }
         if !self.live_routines.dirty
             && (self.live_routines.load_error.is_some()
                 || (!row_changed && self.live_routines.loaded))
@@ -1575,6 +1768,10 @@ impl Workbench {
         self.live_routines.view = LiveView::Detail(routine.id.clone());
         self.live_routines.editing_prompt = false;
         self.live_routines.confirm = None;
+        self.live_routines.expanded_failed_run_id = None;
+        self.live_routines.expanded_history_run_id = None;
+        self.live_routines.run_session_preview = None;
+        self.live_routines.run_session_error = None;
         self.live_routines.action_error = None;
         self.live_routines.validation_error = None;
         self.ensure_live_routine_inputs(window, cx);
@@ -1605,10 +1802,26 @@ impl Workbench {
             copy.every_from = None;
             copy
         } else {
-            LiveDraft {
+            let mut draft = LiveDraft {
                 agent_id: self.live_routines.default_agent_id(),
                 ..LiveDraft::default()
+            };
+            if let Some(bot_id) = self.live_routines.bot_filter.clone() {
+                draft.bot_id = Some(bot_id.clone());
+                draft.inherit_bot_agent = true;
+                if let Some(bot) = self.live_bots.bots.iter().find(|b| b.id == bot_id) {
+                    if !bot.agent_id.trim().is_empty() {
+                        draft.agent_id = bot.agent_id.clone();
+                    }
+                    if let Some(limit) = bot.limits.time_limit_minutes {
+                        let capped = limit.min(60) as u32;
+                        if TIME_LIMIT_CHOICES.contains(&capped) {
+                            draft.time_limit_minutes = capped;
+                        }
+                    }
+                }
             }
+            draft
         };
         if draft.agent_id.is_empty() {
             draft.agent_id = self.live_routines.default_agent_id();
@@ -1722,35 +1935,12 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn prompt_live_run_now(&mut self, routine_id: &str, cx: &mut Context<Self>) {
-        let t = self.theme;
-        let Some(r) = self.live_routines.routine(routine_id).cloned() else {
+    /// Upstream runs a routine immediately without an extra confirmation dialog.
+    pub(crate) fn run_live_routine_now(&mut self, routine_id: &str, cx: &mut Context<Self>) {
+        if self.live_routines.routine(routine_id).is_none() {
             return;
-        };
-        let project_label = r
-            .project_name
-            .clone()
-            .unwrap_or_else(|| t.tr("No project", "无项目").to_owned());
-        let scope_label = if r.scope.web {
-            format!(
-                "{} · {}",
-                r.scope.perm_level().title(t),
-                t.tr("web", "联网")
-            )
-        } else {
-            r.scope.perm_level().title(t).to_owned()
-        };
-        self.live_routines.confirm = Some(ConfirmAction::RunNow {
-            routine_id: r.id,
-            name: r.name,
-            agent_id: r.agent_id,
-            project_label,
-            scope_label,
-        });
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_live_run_now(&mut self, routine_id: &str, cx: &mut Context<Self>) {
+        }
+        self.live_routines.confirm = None;
         self.send_live_routine_mutation(
             MutationKind::RunNow {
                 routine_id: routine_id.to_owned(),
@@ -1758,10 +1948,49 @@ impl Workbench {
             json!({
                 "action": "runNow",
                 "routineId": routine_id,
-                "confirmed": true,
             }),
             cx,
         );
+    }
+
+    /// Opens a native folder picker to add extra read-only folders (`readRoots`) to the draft.
+    pub(crate) fn prompt_add_live_routine_read_root(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    for path in paths {
+                        let s = path.to_string_lossy().trim().to_owned();
+                        if s.is_empty()
+                            || this.live_routines.draft.read_roots.len() >= MAX_READ_ROOTS
+                        {
+                            continue;
+                        }
+                        if !this.live_routines.draft.read_roots.contains(&s) {
+                            this.live_routines.draft.read_roots.push(s);
+                        }
+                    }
+                    cx.notify();
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    this.notice(
+                        this.theme.tr(
+                            "Could not open the folder picker.",
+                            "无法打开文件夹选择器。",
+                        ),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn prompt_live_delete_routine(&mut self, routine_id: &str, cx: &mut Context<Self>) {
@@ -1822,10 +2051,206 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn find_live_session_row(&self, session_id: &str) -> Option<usize> {
-        self.sessions
+    pub(crate) fn mark_all_live_routines_seen(&mut self, cx: &mut Context<Self>) {
+        let routine_ids: Vec<String> = self
+            .live_routines
+            .routines
             .iter()
-            .position(|s| !s.archived && s.live.session_key() == Some(session_id))
+            .filter(|r| r.unseen.total() > 0)
+            .map(|r| r.id.clone())
+            .collect();
+        if routine_ids.is_empty() {
+            return;
+        }
+        self.send_live_routine_mutation(
+            MutationKind::MarkAllSeen {
+                routine_ids: routine_ids.clone(),
+            },
+            json!({
+                "action": "markAllSeen",
+                "routineIds": routine_ids,
+            }),
+            cx,
+        );
+    }
+
+    /// Opens a routine run's session by ID without requiring it to be preloaded in the sidebar.
+    /// Archived sessions stay archived and open inline in read-only history mode (matching upstream).
+    pub(crate) fn open_live_routine_linked_session(
+        &mut self,
+        link: RoutineRunLink<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_archived = link.archived
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.archived && s.live.session_key() == Some(link.session_id));
+        if link.mark_seen
+            && self
+                .live_routines
+                .routine(link.routine_id)
+                .is_some_and(|r| r.unseen.total() > 0)
+        {
+            self.mark_live_routine_seen(link.routine_id, cx);
+        }
+        if is_archived {
+            if !matches!(&self.live_routines.view, LiveView::Detail(cur) if cur == link.routine_id)
+            {
+                self.open_live_routine_detail(link.routine_id, window, cx);
+            }
+            self.toggle_live_routine_run_history(
+                link.routine_id.to_owned(),
+                link.run_id.to_owned(),
+                link.session_id.to_owned(),
+                true,
+                cx,
+            );
+            return;
+        }
+        if !self.open_linked_session(link.session_id, window, cx) {
+            self.notice(
+                self.theme.tr(
+                    "Could not open this routine run session.",
+                    "无法打开该定时任务运行会话。",
+                ),
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn toggle_live_routine_run_history(
+        &mut self,
+        routine_id: String,
+        run_id: String,
+        session_id: String,
+        force_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force_open
+            && self.live_routines.expanded_history_run_id.as_deref() == Some(run_id.as_str())
+        {
+            self.live_routines.expanded_history_run_id = None;
+            cx.notify();
+            return;
+        }
+        self.live_routines.expanded_history_run_id = Some(run_id.clone());
+        let already_loaded = self
+            .live_routines
+            .run_session_preview
+            .as_ref()
+            .is_some_and(|s| s.run_id == run_id && s.session_id == session_id);
+        if already_loaded || self.live.is_none() || !self.services_ready() {
+            cx.notify();
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "readRunSession",
+            "routineId": routine_id,
+            "sessionId": session_id,
+        });
+        if let Some(token) = self.send_service("routines", id, payload, cx) {
+            self.live_routines.run_session_error = None;
+            self.live_routines.run_session_pending = Some(PendingRunSession {
+                id,
+                token,
+                routine_id,
+                run_id,
+                session_id,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn live_bot_display_name(&self, bot_id: &str) -> String {
+        if let Some(bot) = self.live_bots.bots.iter().find(|b| b.id == bot_id) {
+            let name = bot.name.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+            let handle = bot.handle.trim();
+            if !handle.is_empty() {
+                return format!("@{handle}");
+            }
+        }
+        bot_id.to_owned()
+    }
+
+    /// Opens the Routines catalog filtered to a specific Bot's routines.
+    pub(crate) fn open_live_routines_for_bot(
+        &mut self,
+        bot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = bot_id.trim().to_owned();
+        self.live_routines.view = LiveView::List;
+        self.live_routines.confirm = None;
+        self.live_routines.action_error = None;
+        self.live_routines.validation_error = None;
+        self.live_routines.expanded_failed_run_id = None;
+        if trimmed.is_empty() {
+            self.live_routines.filter = Some(RoutineOwnerFilter::All);
+            self.live_routines.bot_filter = None;
+        } else {
+            self.live_routines.filter = Some(RoutineOwnerFilter::Bot);
+            self.live_routines.bot_filter = Some(trimmed);
+        }
+        self.navigate(Page::Routines, window, cx);
+        self.ensure_live_routine_inputs(window, cx);
+        self.ensure_live_routines_loaded(cx);
+        self.ensure_live_bots_list(cx);
+        cx.notify();
+    }
+
+    /// Opens the Routines catalog directly in the new-routine editor prefilled for a Bot.
+    pub(crate) fn open_live_new_routine_for_bot(
+        &mut self,
+        bot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = bot_id.trim().to_owned();
+        self.navigate(Page::Routines, window, cx);
+        self.ensure_live_routine_inputs(window, cx);
+        self.ensure_live_routines_loaded(cx);
+        self.ensure_live_bots_list(cx);
+        let mut draft = LiveDraft {
+            agent_id: self.live_routines.default_agent_id(),
+            ..LiveDraft::default()
+        };
+        if !trimmed.is_empty() {
+            self.live_routines.filter = Some(RoutineOwnerFilter::Bot);
+            self.live_routines.bot_filter = Some(trimmed.clone());
+            draft.bot_id = Some(trimmed.clone());
+            draft.inherit_bot_agent = true;
+            if let Some(bot) = self.live_bots.bots.iter().find(|b| b.id == trimmed) {
+                if !bot.agent_id.trim().is_empty() {
+                    draft.agent_id = bot.agent_id.clone();
+                }
+                if let Some(limit) = bot.limits.time_limit_minutes {
+                    let capped = limit.min(60) as u32;
+                    if TIME_LIMIT_CHOICES.contains(&capped) {
+                        draft.time_limit_minutes = capped;
+                    }
+                }
+            }
+        }
+        if draft.agent_id.is_empty() {
+            draft.agent_id = self.live_routines.default_agent_id();
+        }
+        self.live_routines.draft = draft;
+        self.live_routines.view = LiveView::NewDraft;
+        self.live_routines.editing_prompt = true;
+        self.live_routines.confirm = None;
+        self.live_routines.action_error = None;
+        self.live_routines.validation_error = None;
+        self.live_routines.expanded_failed_run_id = None;
+        self.live_routines.expanded_history_run_id = None;
+        self.sync_live_routine_inputs(window, cx);
+        cx.notify();
     }
 }
 
@@ -1993,6 +2418,93 @@ fn looks_like_cron(expr: &str) -> bool {
     expr.split_whitespace().count() == 5
 }
 
+pub(crate) fn cron_field_tokens(expr: &str) -> Option<Vec<&str>> {
+    let trimmed = expr.trim();
+    if trimmed.starts_with('@') {
+        return None;
+    }
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(trimmed.split_whitespace().collect())
+}
+
+/// Computes up to 3 upcoming local run timestamps for schedule preview (matches upstream ScheduleField).
+pub(crate) fn preview_next_runs(draft: &LiveDraft, now_ms_val: i64) -> Vec<i64> {
+    let Ok(schedule) = draft.build_schedule(now_ms_val) else {
+        return Vec::new();
+    };
+    let local_now = local_datetime(now_ms_val);
+    let offset = local_now.offset();
+    match schedule {
+        WireSchedule::Once { at, .. } => {
+            let (d, t_str) = split_once_at(&at);
+            let (Ok(date), Ok((h, m))) = (parse_ymd(d), parse_clock(t_str)) else {
+                return Vec::new();
+            };
+            let Ok(time) = Time::from_hms(h, m, 0) else {
+                return Vec::new();
+            };
+            let ts = (PrimitiveDateTime::new(date, time)
+                .assume_offset(offset)
+                .unix_timestamp_nanos()
+                / 1_000_000) as i64;
+            if ts > now_ms_val {
+                vec![ts]
+            } else {
+                Vec::new()
+            }
+        }
+        WireSchedule::Every { minutes, from } => {
+            let step_ms = i64::from(minutes.max(5)) * 60_000;
+            let mut next = if from > now_ms_val {
+                from
+            } else {
+                let elapsed = now_ms_val - from;
+                let jumps = (elapsed / step_ms) + 1;
+                from + jumps * step_ms
+            };
+            let mut out = Vec::with_capacity(3);
+            for _ in 0..3 {
+                out.push(next);
+                next += step_ms;
+            }
+            out
+        }
+        WireSchedule::Weekly { days, time, .. } => {
+            let Ok((h, m)) = parse_clock(&time) else {
+                return Vec::new();
+            };
+            let Ok(clock) = Time::from_hms(h, m, 0) else {
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(3);
+            let mut cur_date = local_now.date();
+            for _ in 0..28 {
+                let wd = cur_date.weekday().number_days_from_sunday();
+                if days.contains(&wd) {
+                    let ts = (PrimitiveDateTime::new(cur_date, clock)
+                        .assume_offset(offset)
+                        .unix_timestamp_nanos()
+                        / 1_000_000) as i64;
+                    if ts > now_ms_val {
+                        out.push(ts);
+                        if out.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                let Some(next_date) = cur_date.next_day() else {
+                    break;
+                };
+                cur_date = next_date;
+            }
+            out
+        }
+        WireSchedule::Cron { .. } => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2017,6 +2529,7 @@ mod tests {
                 web: false,
             },
             allow_subsessions: false,
+            report_policy: None,
             time_limit_minutes: 60,
             kept_run_sessions: 100,
             next_run_at: Some(1_900_000_000_000),
@@ -2031,10 +2544,42 @@ mod tests {
             sessions: 3,
             bot_id: Some("bot-alpha".into()),
             inherit_bot_agent: true,
+            read_roots: vec!["/docs/shared".into(), "/docs/wiki".into()],
             read_roots_count: 2,
             permission_mode: Some("accept-edits".into()),
             options_count: 1,
         }
+    }
+
+    #[test]
+    fn advanced_fields_diff_accurately_and_create_payload_includes_them() {
+        let orig = sample_routine();
+        let mut draft = LiveDraft::from_routine(&orig);
+        assert_eq!(draft.build_diff_changes(&orig, 1_800_000_000_000), Ok(None));
+
+        draft.permission_mode = Some("auto".into());
+        draft.report_policy = "on_error".into();
+        draft.read_roots.push("/docs/specs".into());
+        draft.inherit_bot_agent = false;
+        let diff = draft
+            .build_diff_changes(&orig, 1_800_000_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff.get("permissionMode"), Some(&json!("auto")));
+        assert_eq!(diff.get("reportPolicy"), Some(&json!("on_error")));
+        assert_eq!(
+            diff.get("readRoots"),
+            Some(&json!(["/docs/shared", "/docs/wiki", "/docs/specs"]))
+        );
+        assert_eq!(diff.get("inheritBotAgent"), Some(&json!(false)));
+
+        let created = draft.validate_for_create(1_800_000_000_000).unwrap();
+        assert_eq!(created["draft"]["permissionMode"], json!("auto"));
+        assert_eq!(created["draft"]["reportPolicy"], json!("on_error"));
+        assert_eq!(
+            created["draft"]["readRoots"],
+            json!(["/docs/shared", "/docs/wiki", "/docs/specs"])
+        );
     }
 
     #[test]
@@ -2266,5 +2811,132 @@ mod tests {
         );
         assert!(!fx2.sync_inputs);
         assert_eq!(state.draft.name, "Second routine");
+    }
+
+    #[test]
+    fn mark_all_seen_bot_detach_cron_tokens_and_next_runs_preview_work() {
+        let mut state = State::default();
+        let first = sample_routine();
+        let mut second = sample_routine();
+        second.id = "r-fedcba987654".into();
+        second.unseen = WireUnseen {
+            failed: 2,
+            ended: 1,
+        };
+        state.routines = vec![first.clone(), second.clone()];
+        state.mutation_pending = Some(PendingMutation {
+            id: 0,
+            token: 33,
+            kind: MutationKind::MarkAllSeen {
+                routine_ids: vec![first.id.clone(), second.id.clone()],
+            },
+        });
+        let fx = state.apply_response(
+            0,
+            33,
+            0,
+            Ok(json!({
+                "action": "markAllSeen",
+                "routineIds": [first.id, second.id],
+                "refreshed": false,
+                "refreshError": "request_failed"
+            })),
+        );
+        assert!(fx.changed);
+        assert_eq!(state.routines[0].unseen.total(), 0);
+        assert_eq!(state.routines[1].unseen.total(), 0);
+
+        // Detaching bot clears both botId and inheritBotAgent.
+        let mut draft = LiveDraft::from_routine(&first);
+        draft.bot_id = None;
+        let diff = draft
+            .build_diff_changes(&first, 1_800_000_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff.get("botId"), Some(&json!(null)));
+        assert_eq!(diff.get("inheritBotAgent"), Some(&json!(false)));
+
+        // Cron field breakdown & upcoming runs preview.
+        assert_eq!(
+            cron_field_tokens("0 9 * * 1-5"),
+            Some(vec!["0", "9", "*", "*", "1-5"])
+        );
+        assert_eq!(cron_field_tokens("@daily"), None);
+        let upcoming = preview_next_runs(&draft, 1_800_000_000_000);
+        assert_eq!(upcoming.len(), 3);
+        assert!(upcoming.windows(2).all(|w| w[1] > w[0]));
+
+        let failed_run = WireRun {
+            id: "run-fail".into(),
+            routine_id: first.id.clone(),
+            trigger: "scheduled".into(),
+            scheduled_for: Some(1_800_000_000_000),
+            count: 1,
+            status: "failed".into(),
+            reason: None,
+            session_id: None,
+            session_title: None,
+            session_archived: false,
+            started_at: None,
+            ended_at: Some(1_800_000_001_000),
+            working_ms: 0,
+            stop_reason: Some("error".into()),
+            has_error: true,
+            summary: None,
+            changed_files_count: 0,
+        };
+        assert!(failed_run.is_failed_without_session());
+
+        // Creating a Bot routine includes botId and inheritBotAgent.
+        let mut bot_draft = LiveDraft::from_routine(&first);
+        bot_draft.bot_id = Some("bot-alpha".into());
+        bot_draft.inherit_bot_agent = true;
+        let create_payload = bot_draft.validate_for_create(1_800_000_000_000).unwrap();
+        assert_eq!(create_payload["draft"]["botId"], json!("bot-alpha"));
+        assert_eq!(create_payload["draft"]["inheritBotAgent"], json!(true));
+
+        // Attaching a Bot to a standalone routine sends both botId and inheritBotAgent.
+        let mut standalone = first.clone();
+        standalone.bot_id = None;
+        standalone.inherit_bot_agent = false;
+        let attach_diff = bot_draft
+            .build_diff_changes(&standalone, 1_800_000_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attach_diff.get("botId"), Some(&json!("bot-alpha")));
+        assert_eq!(attach_diff.get("inheritBotAgent"), Some(&json!(true)));
+
+        // Read-only archived run session snapshot applies cleanly without unarchiving.
+        state.run_session_pending = Some(PendingRunSession {
+            id: 0,
+            token: 44,
+            routine_id: first.id.clone(),
+            run_id: "run-arch-1".into(),
+            session_id: "sess-arch-1".into(),
+        });
+        let fx_hist = state.apply_response(
+            0,
+            44,
+            0,
+            Ok(json!({
+                "action": "readRunSession",
+                "routineId": first.id,
+                "sessionId": "sess-arch-1",
+                "title": "Archived run",
+                "status": "ready",
+                "archived": true,
+                "totalEntries": 1,
+                "entries": [
+                    { "id": "e1", "role": "assistant", "text": "Summary output", "at": 1_800_000_000_000i64 }
+                ]
+            })),
+        );
+        assert!(fx_hist.changed);
+        let preview = state
+            .run_session_preview
+            .as_ref()
+            .expect("archived run history stored");
+        assert!(preview.archived);
+        assert_eq!(preview.entries.len(), 1);
     }
 }

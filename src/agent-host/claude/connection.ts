@@ -3,7 +3,7 @@
 // the host so that it is recorded and stopped as the agent's own.
 
 import type { ChildProcess } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { open, readdir, readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -15,6 +15,7 @@ import { canonicalClaudeModel } from '@shared/agents'
 import { carriedEffort, carriedLevel } from '@shared/effort'
 import { mcpCallOf } from '@shared/mcp-call'
 import type { Platform } from '@shared/platform'
+import { isTransientOrProxyNetworkError } from '../proxy-health'
 import type { ConfigOption, PendingElicitation, TokenTotals, ToolEntry } from '@shared/thread'
 import {
   AgentRequestError,
@@ -71,6 +72,7 @@ import { GATEWAY_TOOL } from '../tool-gateway'
 import { nativeSidePrompt, sideOverridesDiffer } from '../side-chat'
 import { versionAtLeast } from '../versions'
 import {
+  autoCompactWindow,
   compactWindows,
   hasOneMillionContextSuffix,
   resolveContextWindow,
@@ -119,9 +121,10 @@ import {
   REJECTED,
 } from './permissions'
 import { findClaudeTranscript } from '../prompt-cache'
+import { lastRunningTotal } from './running-total'
 import { isOutsideStepAllowedPaths } from '../routines/scope'
 import { readSettings } from '../settings-file'
-import { applyEntrypoint } from './entrypoint'
+import { applyEntrypoint, usesCustomClaudeEndpoint } from './entrypoint'
 import { removeFlagSettings, writeFlagSettings, writeMcpConfig } from './flag-settings'
 import { buildOfficialClaudeIsolationEnv } from '../providers/adapters'
 import { folderHooks, heldEnv, heldHelpers } from './project-hooks'
@@ -164,6 +167,7 @@ import type {
   ModelUsage,
   PermissionMode,
   PermissionResult,
+  ModelRefusalFallbackMessage,
   PostModelSwitchHookInput,
   PreToolUseHookInput,
   PreToolUseHookOutput,
@@ -209,6 +213,16 @@ const TITLE_MINIMUM = 10
 const EXIT_WAIT_MS = 5_000
 /** 后台任务在回合间隙自然结束后，等待 Claude Code 推送唤醒回合的交接保护窗口时长（毫秒）。 */
 const WAKEUP_HANDOFF_MS = 1_500
+/**
+ * Maximum wait for `session_state_changed: idle` after a final `result` arrives before settling
+ * the turn anyway, preventing a permanent stall if the CLI suppresses or omits `idle`.
+ */
+const POST_RESULT_IDLE_MS = 2_000
+/**
+ * Maximum wait after a pre-steer result followed by an intermediate `idle` (or non-state CLI)
+ * for Claude Code to start the steered segment before falling back to settlement.
+ */
+const STEER_IDLE_GRACE_MS = 5_000
 /** The most of a task's output the board reads, which is the tail Claude Code itself answers. */
 const TASK_OUTPUT_LIMIT = 8 * 1024
 const AUTH_STATUS_MS = 10_000
@@ -333,6 +347,8 @@ export function isClaudeSignInError(
 ): boolean {
   if (hasQuotaOrRateLimitJsonError(text)) return false
   if (notice && notice !== text && hasQuotaOrRateLimitJsonError(notice)) return false
+  if (isTransientOrProxyNetworkError(text)) return false
+  if (notice && notice !== text && isTransientOrProxyNetworkError(notice)) return false
   return failure === 'authentication_failed' || SIGN_IN_TEXT.test(text)
 }
 
@@ -349,6 +365,10 @@ export interface TurnAssistantReply {
 }
 
 const NORMAL_RESULT_STOP_REASONS: ReadonlySet<string> = new Set(['end_turn', 'stop_sequence'])
+
+function isRecurringJob(job: unknown): boolean {
+  return typeof job === 'object' && job !== null && 'recurring' in job && job.recurring === true
+}
 
 function normalizeReplyText(text: string): string {
   return text.replace(/\r\n?/g, '\n').trim()
@@ -469,6 +489,22 @@ interface Turn {
   onActivity: (() => void) | null
   /** Claude Code started it between Kettu's turns, so its end goes to the host as an effect. */
   byAgent: boolean
+  /** Steered user message UUIDs injected into this turn and not yet finished by a non-aborted result. */
+  pendingSteers: Set<string>
+  /**
+   * True after a pre-steer abort or a completed result whose `user_message_uuid(s)` excluded a
+   * pending steer: prevents an intermediate `idle` or `!session.busy` from ending the turn early.
+   */
+  awaitingSteer: boolean
+  /**
+   * True once a final `result` for this turn has arrived and only `session_state_changed: idle`
+   * (or the post-result idle ceiling) remains before settlement.
+   */
+  resultSettling: boolean
+  /** Ceiling timer settling `resultSettling` when `session_state_changed: idle` never arrives. */
+  resultIdleTimer: ReturnType<typeof setTimeout> | null
+  /** Grace timer settling `awaitingSteer` after an intermediate `idle` if no steered turn starts. */
+  steerIdleTimer: ReturnType<typeof setTimeout> | null
 }
 
 interface Session {
@@ -491,16 +527,24 @@ interface Session {
   resumed: boolean
   /** The latest running totals by model; undefined until the query's first result. */
   totals: Record<string, ModelUsage> | undefined
+  /** The running totals the history it took up ended with; null while unknown. */
+  inherited: Record<string, ModelUsage> | null
+  /** What a result without a turn reported, which the next turn counts. */
+  unclaimed: Map<string, TokenTotals>
   /** The auto-compact windows and explicit max-context settings of this session. */
   compact: CompactWindows
   /** Raw model context windows reported by `getContextUsage().rawMaxTokens`, keyed by model id. */
   rawWindows: Map<string, number>
+  /** Tells its model provider apart from others that may serve a model of the same id. */
+  provider: string
   /** Whether Claude Code sends its state changes, which end a turn. */
   states: boolean
   /** Claude Code has not gone idle since it last ran, as while background agents hold it. */
   busy: boolean
   /** The jobs its Stop hook last said will wake it later, such as cron and /loop wakeups. */
   jobs: number
+  /** Those of them that repeat. */
+  recurringJobs: number
   /** The latest main-thread model. */
   model: string | null
   /** The main thread's message uuids, by API message id, for a fork point. */
@@ -604,7 +648,30 @@ function newTurn(
     onText: null,
     onActivity: null,
     byAgent: false,
+    pendingSteers: new Set(),
+    awaitingSteer: false,
+    resultSettling: false,
+    resultIdleTimer: null,
+    steerIdleTimer: null,
   }
+}
+
+/** Extracts client user-message UUIDs that a Claude Code `result` frame reports consuming. */
+function resultMessageUuids(result: ResultMessage): string[] {
+  const uuids: string[] = []
+  if (Array.isArray(result.user_message_uuids)) {
+    for (const id of result.user_message_uuids) {
+      if (typeof id === 'string' && id.length > 0 && !uuids.includes(id)) uuids.push(id)
+    }
+  }
+  if (
+    typeof result.user_message_uuid === 'string' &&
+    result.user_message_uuid.length > 0 &&
+    !uuids.includes(result.user_message_uuid)
+  ) {
+    uuids.push(result.user_message_uuid)
+  }
+  return uuids
 }
 
 function tokenTotals(usage: {
@@ -656,6 +723,29 @@ function spentSince(
     if (delta.total > 0) spent.set(model, delta)
   }
   return spent
+}
+
+/**
+ * What the first result after a resume adds. Its running totals go on from the history's, so what
+ * those ended with is taken off, sub-agents and permission checks included. Where the history's
+ * are unknown or do not fit, only the main thread's own usage is sure.
+ */
+function spentSinceResume(
+  totals: Record<string, ModelUsage>,
+  inherited: Record<string, ModelUsage> | null,
+  usage: ResultMessage['usage'] | undefined,
+  model: string | null,
+): Map<string, TokenTotals> {
+  const own = tokenTotals(usage ?? {})
+  if (inherited) {
+    const spent = spentSince(totals, inherited)
+    const follows = Object.entries(inherited).every(
+      ([name, was]) => totals[name] && modelTotals(totals[name]).total >= modelTotals(was).total,
+    )
+    const total = [...spent.values()].reduce((sum, tokens) => sum + tokens.total, 0)
+    if (follows && total >= own.total) return spent
+  }
+  return new Map([[model ?? 'claude', own]])
 }
 
 /** Servers as the SDK's `mcpServers` record, by name. */
@@ -937,6 +1027,10 @@ export const CLAUDE_PROMPT_SUGGESTIONS_MIN_VERSION = '2.1.280'
 export interface ClaudeConnectionOptions {
   /** 覆盖后台任务结束后的唤醒交接保护窗口时长（毫秒），供测试注入。 */
   wakeupHandoffMs?: number
+  /** Override the post-result wait ceiling for `session_state_changed: idle` (ms), for tests. */
+  postResultIdleMs?: number
+  /** Override the intermediate-`idle` grace window while awaiting a steered segment (ms), for tests. */
+  steerIdleGraceMs?: number
 }
 
 export class ClaudeConnection implements AgentConnection {
@@ -948,6 +1042,11 @@ export class ClaudeConnection implements AgentConnection {
   /** Detected or observed Claude Code CLI version used for capability gating. */
   private cliVersion: string | null = null
   private readonly sessions = new Map<string, Session>()
+  /**
+   * The window each model's latest unclamped result reported, by provider and lowercase id, for the
+   * sessions without a result yet whose context report is clamped to the auto-compact window.
+   */
+  private readonly modelWindows = new Map<string, number>()
   private readonly targets = new Map<string, SessionTarget>()
   private readonly pending = new Map<string, Pending>()
   /** Prompts awaiting `ready()` by session id so `cancel()` aborts dispatch even across reopens. */
@@ -964,6 +1063,8 @@ export class ClaudeConnection implements AgentConnection {
   private account: string | null = null
   private readonly terminalCommands: TerminalCommands
   private readonly wakeupHandoffMs: number
+  private readonly postResultIdleMs: number
+  private readonly steerIdleGraceMs: number
 
   constructor(
     private readonly context: HostedContext,
@@ -976,6 +1077,8 @@ export class ClaudeConnection implements AgentConnection {
       context.hooks.log(level, message),
     )
     this.wakeupHandoffMs = options?.wakeupHandoffMs ?? WAKEUP_HANDOFF_MS
+    this.postResultIdleMs = options?.postResultIdleMs ?? POST_RESULT_IDLE_MS
+    this.steerIdleGraceMs = options?.steerIdleGraceMs ?? STEER_IDLE_GRACE_MS
   }
 
   get isClosed(): boolean {
@@ -1020,7 +1123,10 @@ export class ClaudeConnection implements AgentConnection {
     for (const session of this.sessions.values()) {
       const turn = session.turn
       session.turn = null
-      turn?.reject(this.closedError())
+      if (turn) {
+        this.clearTurnTimers(turn)
+        turn.reject(this.closedError())
+      }
       void this.stop(session)
     }
     this.sessions.clear()
@@ -1376,12 +1482,12 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
-  async closeSession(sessionId: string): Promise<void> {
+  async closeSession(sessionId: string, options?: { waitExit?: boolean }): Promise<void> {
     this.dropReadying(sessionId)
     const session = this.sessions.get(sessionId)
     if (!session) return
     this.sessions.delete(sessionId)
-    await this.stop(session)
+    await this.stop(session, options?.waitExit === true)
   }
 
   async deleteSession(sessionId: string): Promise<void> {
@@ -1619,11 +1725,14 @@ export class ClaudeConnection implements AgentConnection {
       turn: null,
       resumed: how.resume,
       totals: undefined,
+      inherited: null,
+      unclaimed: new Map(),
       compact: compactWindows(settings.known ? settings.values : {}, this.env, cliPlatform),
       rawWindows: new Map(),
       states: false,
       busy: false,
       jobs: 0,
+      recurringJobs: 0,
       model: null,
       uuids: new Map(),
       commands: [],
@@ -1636,6 +1745,7 @@ export class ClaudeConnection implements AgentConnection {
       titleRev: 0,
       titleForRev: null,
       titling: null,
+      provider: '',
       titleConfig: {
         customGateway: false,
         smallFastModel: null,
@@ -1662,6 +1772,8 @@ export class ClaudeConnection implements AgentConnection {
       suggestionsEnabled: false,
       suggestionsPaused: false,
     }
+    // A fork that reads another session's history keeps no log of its own to go on from.
+    if (how.resume && !how.from) void this.inheritTotals(session, previous?.totals ?? null)
     const providerFlagEnv =
       options.providerLaunch?.claudeFlagEnv ??
       (options.officialProviderIsolation
@@ -1756,6 +1868,9 @@ export class ClaudeConnection implements AgentConnection {
       ...settings.values,
       env: { ...baseSettingsEnv, ...flagEnv },
     }
+    session.provider = providerKey((name) =>
+      effectiveClaudeEnv(env as Env, effectiveTitleSettings, name, cliPlatform),
+    )
     session.titleConfig = {
       customGateway:
         Boolean(options.providerLaunch) ||
@@ -1836,6 +1951,15 @@ export class ClaudeConnection implements AgentConnection {
         ],
       })
     }
+    // Every tool goes past the plugins that may stop one, whatever its permission says.
+    if (!bare) {
+      preToolUseHooks.push({
+        hooks: [
+          (hookInput, toolUseId, { signal }) =>
+            this.showToPlugins(session, hookInput, toolUseId, signal),
+        ],
+      })
+    }
     const plugins = bare
       ? []
       : (options.localPlugins ?? []).map((folder) => ({ type: 'local' as const, path: folder }))
@@ -1853,7 +1977,26 @@ export class ClaudeConnection implements AgentConnection {
       deleteEnv(env as Env, CLI_VARIABLE, cliPlatform)
       env[CLI_VARIABLE] = cli
     }
-    applyEntrypoint(env as Env, cliPlatform)
+    const effectiveEntrypointEnv: Record<string, unknown> = {}
+    for (const layer of [baseSettingsEnv, flagEnv, providerFlagEnv]) {
+      if (!layer) continue
+      for (const [key, value] of Object.entries(layer)) {
+        if (cliPlatform === 'win32') {
+          const upper = key.toUpperCase()
+          for (const existing of Object.keys(effectiveEntrypointEnv)) {
+            if (existing.toUpperCase() === upper) delete effectiveEntrypointEnv[existing]
+          }
+        }
+        effectiveEntrypointEnv[key] = value
+      }
+    }
+    applyEntrypoint(env as Env, cliPlatform, {
+      customEndpoint: usesCustomClaudeEndpoint(
+        env as Env,
+        { ...settings.values, env: effectiveEntrypointEnv },
+        cliPlatform,
+      ),
+    })
     // Written last, so nothing that could still fail leaves them behind.
     const launchFiles: string[] = []
     let settingsFile: string | null = null
@@ -1972,7 +2115,11 @@ export class ClaudeConnection implements AgentConnection {
             hooks: [
               async (stopped) => {
                 if (Array.isArray(stopped.session_crons)) {
-                  this.scheduled(session, stopped.session_crons.length)
+                  this.scheduled(
+                    session,
+                    stopped.session_crons.length,
+                    stopped.session_crons.filter(isRecurringJob).length,
+                  )
                 }
                 return {}
               },
@@ -2107,17 +2254,21 @@ export class ClaudeConnection implements AgentConnection {
   private rememberUuids(session: Session, history: readonly StoredMessage[]): void {
     for (const message of history) {
       if (message.type !== 'assistant' || message.parent_tool_use_id) continue
-      const id = (message.message as { id?: unknown } | undefined)?.id
-      if (typeof id === 'string') session.uuids.set(id, message.uuid)
+      if (typeof message.uuid !== 'string' || message.uuid === '') continue
+      const rawId = (message.message as { id?: unknown } | undefined)?.id
+      const id = typeof rawId === 'string' && rawId !== '' ? rawId : message.uuid
+      session.uuids.set(id, message.uuid)
     }
   }
 
   /**
    * Stops a session's query; its turn ends as the query's end ends it. Settles once its Claude
-   * Code has exited, which writes the session's last state to its history as it goes.
+   * Code has exited, which writes the session's last state to its history as it goes. One that
+   * takes too long is no longer waited for or, with `waitExit`, killed.
    */
-  private stop(session: Session): Promise<void> {
+  private stop(session: Session, waitExit = false): Promise<void> {
     this.clearWakeupHandoff(session)
+    if (session.turn) this.clearTurnTimers(session.turn)
     session.stoppedTasks.clear()
     session.pluginCheckedTools.clear()
     const { query, input, process: child } = session
@@ -2132,7 +2283,10 @@ export class ClaudeConnection implements AgentConnection {
     for (const [task, root] of this.children) if (root === session.id) this.children.delete(task)
     if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
     return new Promise((resolve) => {
-      const timer = setTimeout(resolve, EXIT_WAIT_MS)
+      const timer = setTimeout(() => {
+        if (waitExit) child.kill('SIGKILL')
+        else resolve()
+      }, EXIT_WAIT_MS)
       child.once('exit', () => {
         clearTimeout(timer)
         resolve()
@@ -2173,6 +2327,7 @@ export class ClaudeConnection implements AgentConnection {
     if (!turn) return
     if (!current && session.query) return
     session.turn = null
+    this.clearTurnTimers(turn)
     if (this.done) turn.reject(this.closedError())
     else if (turn.cancelled) turn.resolve(this.turnResult(turn, 'cancelled'))
     else if (turn.error) turn.reject(turn.error)
@@ -2217,7 +2372,9 @@ export class ClaudeConnection implements AgentConnection {
         this.publishCommands(session)
         // 后台任务 / Monitor 完成后 Claude Code 可能在不重发 session_state_changed: running 的情况下
         // 直接以 system/init 启动后续回合（即便上一轮结束前已发过 idle 使 session.busy 为 false）。
-        if (
+        if (turn && (turn.awaitingSteer || turn.resultSettling)) {
+          this.noteTurnResumedActivity(turn)
+        } else if (
           !turn &&
           !session.options.hidden &&
           (session.busy ||
@@ -2233,11 +2390,35 @@ export class ClaudeConnection implements AgentConnection {
       } else if (system.subtype === 'session_state_changed') {
         session.states = true
         session.busy = system.state !== 'idle'
-        if (system.state === 'running' && turn) turn.running = true
-        else if (system.state === 'running' && !session.options.hidden) {
-          turn = this.agentTurn(session)
+        if (system.state === 'running') {
+          if (turn) {
+            turn.running = true
+            if (turn.awaitingSteer || turn.resultSettling) {
+              this.noteTurnResumedActivity(turn)
+            }
+          } else if (!session.options.hidden) {
+            this.agentTurn(session)
+          }
+        } else if (system.state === 'requires_action') {
+          if (turn) {
+            turn.running = true
+            if (turn.awaitingSteer || turn.resultSettling) {
+              this.noteTurnResumedActivity(turn)
+            }
+          }
+        } else if (system.state === 'idle' && turn?.running) {
+          if (
+            !turn.cancelled &&
+            (turn.awaitingSteer || (!turn.resultSettling && turn.pendingSteers.size > 0))
+          ) {
+            // An intermediate `idle` right after a steer or pre-steer segment must not end the
+            // turn prematurely; wait briefly for Claude Code to start the steered turn.
+            turn.awaitingSteer = true
+            this.armSteerIdleTimer(session, turn)
+          } else {
+            this.settle(session)
+          }
         }
-        if (system.state === 'idle' && turn?.running) this.settle(session)
         return
       } else if (system.subtype === 'task_started' && typeof system.task_id === 'string') {
         if (system.task_type === 'local_agent' || typeof system.subagent_type === 'string') {
@@ -2245,6 +2426,11 @@ export class ClaudeConnection implements AgentConnection {
         }
       } else if (system.subtype === 'status' && typeof system.permissionMode === 'string') {
         this.setChoice(session, 'mode', system.permissionMode)
+      } else if (system.subtype === 'model_refusal_fallback') {
+        const { scope, direction, fallback_model: fallback } = system as ModelRefusalFallbackMessage
+        // Claude Code itself goes on with that model, unless only one answer came from it.
+        if (scope !== 'local' && direction !== 'revert' && typeof fallback === 'string' && fallback)
+          this.takeModel(session, fallback)
       } else if (system.subtype === 'elicitation_complete') {
         this.pageDone(message as ElicitationCompleteMessage)
       } else if (system.subtype === 'session_title_changed') {
@@ -2255,6 +2441,17 @@ export class ClaudeConnection implements AgentConnection {
       // 某些 CLI 路径在后台任务完成后可能跳过 init/running 直接回放 <task-notification> 唤醒新一轮。
       if (!turn && !session.options.hidden && isTaskNotificationUser(user)) {
         turn = this.agentTurn(session)
+      }
+      if (
+        turn &&
+        !user.parent_tool_use_id &&
+        !user.agent_id &&
+        user.isReplay &&
+        typeof user.uuid === 'string' &&
+        turn.pendingSteers.has(user.uuid) &&
+        (turn.awaitingSteer || turn.resultSettling)
+      ) {
+        this.noteTurnResumedActivity(turn)
       }
       if (
         turn &&
@@ -2272,20 +2469,38 @@ export class ClaudeConnection implements AgentConnection {
       if (!turn && top && !synthetic && !session.options.hidden) {
         turn = this.agentTurn(session)
       }
+      if (turn && top && !synthetic && (turn.awaitingSteer || turn.resultSettling)) {
+        this.noteTurnResumedActivity(turn)
+      }
       if (synthetic || assistant.error) {
-        const text = assistant.message.content
-          .flatMap((block) => (block.type === 'text' ? [(block as { text: string }).text] : []))
+        const blocks = Array.isArray(assistant.message.content) ? assistant.message.content : []
+        const text = blocks
+          .flatMap((block) =>
+            block.type === 'text' && typeof (block as { text?: unknown }).text === 'string'
+              ? [(block as { text: string }).text]
+              : [],
+          )
           .join('\n')
         if (turn && top) {
           turn.notice = text || assistant.error || null
           turn.failure = assistant.error ?? null
           turn.lastReply = null
         }
-        if (synthetic && assistant.error) return
+        if (synthetic && assistant.error) {
+          // The error is the turn's; of a refusal, which ends the turn without one, a notice says why.
+          if (top && !turn?.texts) {
+            for (const delivery of session.mapper.live(message) ?? []) this.deliver(delivery)
+          }
+          return
+        }
       }
       if (top && !synthetic) {
         if (assistant.message.model) session.model = assistant.message.model
-        session.uuids.set(assistant.message.id, assistant.uuid)
+        if (typeof assistant.uuid === 'string' && assistant.uuid !== '') {
+          const rawId = assistant.message.id
+          const rememberedId = typeof rawId === 'string' && rawId !== '' ? rawId : assistant.uuid
+          session.uuids.set(rememberedId, assistant.uuid)
+        }
         const contentBlocks = Array.isArray(assistant.message.content)
           ? assistant.message.content
           : []
@@ -2341,12 +2556,21 @@ export class ClaudeConnection implements AgentConnection {
         turn = this.agentTurn(session)
       }
       if (turn && top) {
+        if (
+          (turn.awaitingSteer || turn.resultSettling) &&
+          event.message?.model !== SYNTHETIC_MODEL &&
+          (event.type === 'message_start' ||
+            event.type === 'content_block_start' ||
+            event.type === 'content_block_delta')
+        ) {
+          this.noteTurnResumedActivity(turn)
+        }
         if (event.type === 'message_start') {
           if (event.message?.model === SYNTHETIC_MODEL) {
             turn.lastReply = null
-          } else if (event.message?.id) {
+          } else if (event.message) {
             turn.lastReply = {
-              messageId: event.message.id,
+              messageId: typeof event.message.id === 'string' ? event.message.id : '',
               blocks: [],
               lastFrameBlocks: [],
               streamedBlocks: [],
@@ -2581,15 +2805,39 @@ export class ClaudeConnection implements AgentConnection {
     })
   }
 
+  /** Finds the running totals a resumed session goes on from, for its first result. */
+  private async inheritTotals(
+    session: Session,
+    live: Record<string, ModelUsage> | null,
+  ): Promise<void> {
+    session.inherited = live
+    if (live) return
+    try {
+      const root = path.join(this.configFolder(), 'projects')
+      const file = await findClaudeTranscript(root, session.cwd, session.id)
+      if (file) session.inherited = await lastRunningTotal(file, session.id)
+    } catch (error) {
+      this.context.hooks.log(
+        'warn',
+        `Could not read the running totals of ${session.id}: ${errorText(error)}`,
+      )
+    }
+  }
+
   private result(session: Session, result: ResultMessage): void {
     const turn = session.turn
     const totals = result.modelUsage ?? {}
-    // The first result after a resume carries the history's totals, so only its own usage counts.
     const spent =
       session.totals === undefined && session.resumed
-        ? new Map([[session.model ?? 'claude', tokenTotals(result.usage ?? {})]])
+        ? spentSinceResume(totals, session.inherited, result.usage, session.model)
         : spentSince(totals, session.totals ?? {})
     session.totals = totals
+    for (const [model, usage] of Object.entries(totals)) {
+      const size = positiveContextWindow(usage.contextWindow)
+      // A window equal to the auto-compact one may be clamped to it, so it says nothing sure.
+      if (size === null || size === autoCompactWindow(session.compact, model)) continue
+      this.modelWindows.set(modelWindowKey(session, model), size)
+    }
     const mainModel = mainModelWithSuffix(session, session.model)
     const resolved = mainModel ? this.resolveWindow(session, mainModel, true) : null
     this.deliver({
@@ -2597,14 +2845,31 @@ export class ClaudeConnection implements AgentConnection {
       map: (ctx) => usageOutput(ctx, result.total_cost_usd, resolved),
     })
     for (const delivery of session.mapper.resized()) this.deliver(delivery)
-    if (!turn) return
-    turn.tokens = addTokenTotals(turn.tokens, tokenTotals(result.usage ?? {}))
+    const claimed = turn?.models ?? session.unclaimed
     for (const [model, tokens] of spent) {
+      claimed.set(model, addTokenTotals(claimed.get(model) ?? null, tokens))
+    }
+    if (!turn) return
+    for (const [model, tokens] of session.unclaimed) {
       turn.models.set(model, addTokenTotals(turn.models.get(model) ?? null, tokens))
     }
+    session.unclaimed.clear()
+    turn.tokens = addTokenTotals(turn.tokens, tokenTotals(result.usage ?? {}))
     // A steered turn runs on after the part the steering stopped, so its latest result says.
     const aborted =
       result.terminal_reason === 'aborted_streaming' || result.terminal_reason === 'aborted_tools'
+    const resultUuids = resultMessageUuids(result)
+    if (!aborted) {
+      if (resultUuids.length > 0) {
+        for (const uuid of resultUuids) turn.pendingSteers.delete(uuid)
+      } else {
+        // Older CLIs without `user_message_uuid(s)` cannot distinguish pre-steer from post-steer
+        // completed results, so a non-aborted result completes any pending steers.
+        turn.pendingSteers.clear()
+      }
+    }
+    const waitingForSteer =
+      !turn.cancelled && turn.pendingSteers.size > 0 && (aborted || resultUuids.length > 0)
     turn.error = null
     if (turn.cancelled || aborted) {
       turn.stopReason = 'cancelled'
@@ -2635,6 +2900,26 @@ export class ClaudeConnection implements AgentConnection {
       }
       turn.stopReason = 'end_turn'
     }
+    if (waitingForSteer) {
+      // Do not settle on an aborted pre-steer segment or on a completed result whose explicit
+      // `user_message_uuid(s)` proves it finished before an injected steer was consumed.
+      turn.lastReply = null
+      turn.resultSettling = false
+      turn.awaitingSteer = true
+      if (turn.resultIdleTimer) {
+        clearTimeout(turn.resultIdleTimer)
+        turn.resultIdleTimer = null
+      }
+      if (!session.states || !session.busy) {
+        this.armSteerIdleTimer(session, turn)
+      }
+      return
+    }
+    turn.awaitingSteer = false
+    if (turn.steerIdleTimer) {
+      clearTimeout(turn.steerIdleTimer)
+      turn.steerIdleTimer = null
+    }
     // 不发送状态事件的旧版 CLI、收到 result 时已处于 idle 的会话、主动中断的回合，
     // 以及仍有活跃后台任务/子代理（可能延后 idle）的回合，都在 result 到达时立即结算。
     if (
@@ -2644,7 +2929,84 @@ export class ClaudeConnection implements AgentConnection {
       (!aborted && session.mapper.holdsIdleBack())
     ) {
       this.settle(session)
+      return
     }
+    turn.resultSettling = true
+    this.armResultIdleTimer(session, turn)
+  }
+
+  private clearTurnTimers(turn: Turn): void {
+    if (turn.resultIdleTimer) {
+      clearTimeout(turn.resultIdleTimer)
+      turn.resultIdleTimer = null
+    }
+    if (turn.steerIdleTimer) {
+      clearTimeout(turn.steerIdleTimer)
+      turn.steerIdleTimer = null
+    }
+  }
+
+  private noteTurnResumedActivity(turn: Turn): void {
+    turn.awaitingSteer = false
+    turn.resultSettling = false
+    this.clearTurnTimers(turn)
+  }
+
+  private armResultIdleTimer(session: Session, turn: Turn): void {
+    if (turn.resultIdleTimer) {
+      clearTimeout(turn.resultIdleTimer)
+      turn.resultIdleTimer = null
+    }
+    if (this.done || this.postResultIdleMs <= 0) return
+    const timer = setTimeout(() => {
+      if (turn.resultIdleTimer !== timer) return
+      turn.resultIdleTimer = null
+      if (
+        this.done ||
+        this.sessions.get(session.id) !== session ||
+        session.turn !== turn ||
+        !turn.resultSettling ||
+        turn.awaitingSteer
+      ) {
+        return
+      }
+      this.context.hooks.log(
+        'warn',
+        `Claude Code session ${session.id} did not emit session_state_changed: idle within ${this.postResultIdleMs}ms after result; settling turn`,
+      )
+      this.settle(session)
+    }, this.postResultIdleMs)
+    timer.unref?.()
+    turn.resultIdleTimer = timer
+  }
+
+  private armSteerIdleTimer(session: Session, turn: Turn): void {
+    if (turn.steerIdleTimer) {
+      clearTimeout(turn.steerIdleTimer)
+      turn.steerIdleTimer = null
+    }
+    if (this.done || this.steerIdleGraceMs <= 0) return
+    const timer = setTimeout(() => {
+      if (turn.steerIdleTimer !== timer) return
+      turn.steerIdleTimer = null
+      if (
+        this.done ||
+        this.sessions.get(session.id) !== session ||
+        session.turn !== turn ||
+        !turn.awaitingSteer
+      ) {
+        return
+      }
+      turn.awaitingSteer = false
+      turn.pendingSteers.clear()
+      this.context.hooks.log(
+        'warn',
+        `Claude Code session ${session.id} stayed idle for ${this.steerIdleGraceMs}ms while awaiting steered follow-up; settling turn`,
+      )
+      this.settle(session)
+    }, this.steerIdleGraceMs)
+    timer.unref?.()
+    turn.steerIdleTimer = timer
   }
 
   private turnResult(turn: Turn, stopReason: PromptResult['stopReason']): PromptResult {
@@ -2656,6 +3018,10 @@ export class ClaudeConnection implements AgentConnection {
     const turn = session.turn
     if (!turn) return
     session.turn = null
+    this.clearTurnTimers(turn)
+    turn.resultSettling = false
+    turn.awaitingSteer = false
+    turn.pendingSteers.clear()
     for (const delivery of session.mapper.workSettled()) this.deliver(delivery)
     if (turn.error && !turn.cancelled) {
       // A turn that failed to sign in reopens its query, which reads the sign-in again.
@@ -2735,7 +3101,7 @@ export class ClaudeConnection implements AgentConnection {
     }
     if (session.titleText === null) return
     const value = title ? titleWithoutAhead(title).replace(/\s+/g, ' ').trim() : ''
-    if (!value || !this.keepTitle(session, value, asked)) {
+    if (!value || !this.keepTitle(session, value, asked, !generated)) {
       // The same text gets one answer. Text that arrived while asking, after a repeat, is asked.
       if (!value || session.titleRev === rev) session.titleForRev = session.titleRev
       if (generated && !value && session.titleConfig.customGateway) {
@@ -2757,8 +3123,11 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
-  /** Whether `value` says more than the message it came from, and so can replace the title. */
-  private keepTitle(session: Session, value: string, asked: string): boolean {
+  /**
+   * Whether `value` says more than the message it came from, and so can replace the title. A
+   * `stored` one is Claude Code's custom title, which a `/rename` gives.
+   */
+  private keepTitle(session: Session, value: string, asked: string, stored: boolean): boolean {
     if (repeatsFirstMessage(value, asked)) return false
     let accepted = false
     this.deliver({
@@ -2775,7 +3144,7 @@ export class ClaudeConnection implements AgentConnection {
         accepted = true
         return {
           patches: [{ op: 'session.update', changes: { title: value, updatedAt: ctx.now } }],
-          effects: [{ kind: 'title', title: value }],
+          effects: [{ kind: 'title', title: value, ...(stored ? { byUser: true as const } : {}) }],
         }
       },
     })
@@ -3022,16 +3391,23 @@ export class ClaudeConnection implements AgentConnection {
     return uuid
   }
 
-  private startTurn(session: Session, texts: string[] | null): Promise<PromptResult> {
+  private startTurn(
+    session: Session,
+    texts: string[] | null,
+  ): { promise: Promise<PromptResult>; joined: boolean; wasSettling: boolean } {
     const current = session.turn
     // A prompt that crossed a turn Claude Code started joins it, as Claude Code runs them as one.
     if (current?.byAgent && texts === null) {
+      const wasSettling = current.resultSettling
       current.byAgent = false
+      current.resultSettling = false
+      this.clearTurnTimers(current)
       this.tellTurn(session, { kind: 'agentTurn', phase: 'joined' })
-      return new Promise((resolve, reject) => {
+      const promise = new Promise<PromptResult>((resolve, reject) => {
         current.resolve = resolve
         current.reject = reject
       })
+      return { promise, joined: true, wasSettling }
     }
     if (current) {
       throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
@@ -3040,7 +3416,7 @@ export class ClaudeConnection implements AgentConnection {
       session.turn = newTurn(resolve, reject, texts)
     })
     this.flushWakeupHandoff(session)
-    return promise
+    return { promise, joined: false, wasSettling: false }
   }
 
   /**
@@ -3132,8 +3508,12 @@ export class ClaudeConnection implements AgentConnection {
     }
     // Hand off synchronously to `startTurn` with no await gap so `cancel()` always sees one.
     if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
-    const turn = this.startTurn(session, null)
+    const { promise: turn, joined, wasSettling } = this.startTurn(session, null)
     const uuid = this.send(session, prompt)
+    if (joined && session.turn) {
+      session.turn.pendingSteers.add(uuid)
+      if (wasSettling) session.turn.awaitingSteer = true
+    }
     sent?.(uuid)
     // Asked now, not after the turn: a long run would otherwise keep the raw message as its title.
     void this.title(session)
@@ -3172,7 +3552,7 @@ export class ClaudeConnection implements AgentConnection {
       }
       signal.throwIfAborted()
       const texts: string[] = []
-      const turn = this.startTurn(session, texts)
+      const turn = this.startTurn(session, texts).promise
       session.turn!.onText = onText
       signal.addEventListener('abort', cancel, { once: true })
       this.send(session, prompt)
@@ -3307,7 +3687,7 @@ export class ClaudeConnection implements AgentConnection {
     }
     if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
     const texts: string[] = []
-    const turn = this.startTurn(session, texts)
+    const turn = this.startTurn(session, texts).promise
     if (session.turn && options?.onActivity) session.turn.onActivity = options.onActivity
     this.send(session, typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt)
     const result = await turn
@@ -3328,8 +3708,24 @@ export class ClaudeConnection implements AgentConnection {
     prompt: readonly PromptBlock[],
   ): Promise<'injected' | 'promptRequired'> {
     const session = this.sessions.get(sessionId)
-    if (!session?.turn || !session.input) return 'promptRequired'
-    this.send(session, prompt, 'now')
+    if (
+      this.done ||
+      !session?.turn ||
+      !session.input ||
+      !session.query ||
+      session.stale ||
+      session.turn.cancelled ||
+      session.turn.texts !== null ||
+      session.turn.resultSettling ||
+      (session.process &&
+        (session.process.exitCode !== null ||
+          session.process.signalCode !== null ||
+          session.process.stdin?.writableEnded === true))
+    ) {
+      return 'promptRequired'
+    }
+    const uuid = this.send(session, prompt, 'now')
+    session.turn.pendingSteers.add(uuid)
     return 'injected'
   }
 
@@ -3345,9 +3741,21 @@ export class ClaudeConnection implements AgentConnection {
     }
     const session = this.sessions.get(sessionId)
     if (!session?.turn || !session.query) return
-    session.turn.cancelled = true
+    const turn = session.turn
+    const wasSettling = turn.resultSettling
+    turn.cancelled = true
+    turn.awaitingSteer = false
+    turn.pendingSteers.clear()
+    this.clearTurnTimers(turn)
+    if (wasSettling) {
+      this.settle(session)
+      return
+    }
     this.context.hooks.traffic('out', { method: 'interrupt', sessionId })
     await session.query.interrupt()
+    if (session.turn === turn && !session.busy) {
+      this.settle(session)
+    }
   }
 
   async stopTask(sessionId: string, taskId: string): Promise<void> {
@@ -3579,19 +3987,25 @@ export class ClaudeConnection implements AgentConnection {
   }
 
   /** Tells the session how many jobs will wake it later, when that changed. */
-  private scheduled(session: Session, jobs: number): void {
-    if (session.jobs === jobs) return
+  private scheduled(session: Session, jobs: number, recurring = 0): void {
+    if (session.jobs === jobs && session.recurringJobs === recurring) return
     session.jobs = jobs
+    session.recurringJobs = recurring
     this.deliver({
       sessionId: session.id,
-      map: () => ({ patches: [], effects: [{ kind: 'scheduled', jobs }] }),
+      map: () => ({ patches: [], effects: [{ kind: 'scheduled', jobs, recurring }] }),
     })
   }
 
   /** A model the user switched to in Claude Code, with `/model` or its picker, is their choice. */
   private modelSwitched(session: Session, switched: PostModelSwitchHookInput): void {
     if (switched.source !== 'command' && switched.source !== 'picker') return
-    const model = settingsModel(session.models, switched.requested_model)
+    this.takeModel(session, switched.requested_model)
+  }
+
+  /** Shows the model Claude Code now runs the session with as the session's choice. */
+  private takeModel(session: Session, value: string | null): void {
+    const model = settingsModel(session.models, value)
     if (session.choices.model === model) return
     session.choices.model = model
     session.config = buildConfig(
@@ -3773,6 +4187,70 @@ export class ClaudeConnection implements AgentConnection {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
         permissionDecisionReason: result.message || REJECTED,
+      },
+    }
+  }
+
+  /**
+   * Shows a tool to the plugins that may stop it before it runs. Claude Code takes the strictest
+   * answer of its hooks, so what another one allowed still stops here. A question and a plan are
+   * the user's to answer already.
+   */
+  private async showToPlugins(
+    session: Session,
+    hookInput: PreToolUseHookInput,
+    toolUseId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<PreToolUseHookOutput> {
+    const toolName = hookInput.tool_name
+    const own = hookInput.agent_id && this.children.get(hookInput.agent_id) === session.id
+    const targetId = own ? hookInput.agent_id! : session.id
+    const target = this.targets.get(targetId)
+    if (
+      !target?.beforeTool ||
+      !target.hasToolPlugins?.() ||
+      toolName === 'AskUserQuestion' ||
+      toolName === 'ExitPlanMode' ||
+      isClaudeRowlessCall(toolName)
+    ) {
+      return {}
+    }
+    const input = toolInputRecord(hookInput.tool_input)
+    const id = toolUseId ?? hookInput.tool_use_id
+    const ctx = target.context()
+    const mcp = mcpCallOf(toolName)
+    const answer = await target
+      .beforeTool(
+        {
+          toolCallId: id,
+          toolEntryId: toolEntryId(ctx, id),
+          output: session.mapper.permissionTool(
+            ctx,
+            { type: 'tool_use', id, name: toolName, input },
+            targetId,
+          ),
+          options: permissionOptions(toolName, {}, session.modes),
+          ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
+          ...(mcp?.direct
+            ? { mcpTool: { server: mcp.server, tool: mcp.tool, rawInput: input } }
+            : {}),
+        },
+        signal,
+      )
+      .catch(() => ({ stop: CANCELLED }))
+    // Plan mode keeps its own rules: the user's yes to a plugin does not let a tool past them.
+    if (!answer || ('approved' in answer && session.choices.mode === 'plan')) return {}
+    if ('approved' in answer) {
+      this.rememberStepApproved(session, id)
+      return {
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' },
+      }
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: answer.stop,
       },
     }
   }
@@ -4041,6 +4519,9 @@ export class ClaudeConnection implements AgentConnection {
     }
     if (answer === 'cancelled' || 'values' in answer)
       return permissionResult(null, input, permission)
+    if ('unsupported' in answer) {
+      return { behavior: 'deny', message: answer.unsupported, toolUseID }
+    }
     let answers: Record<string, string>
     if ('answers' in answer) {
       answers = questionAnswers(questions, answer.answers)
@@ -4130,8 +4611,9 @@ export class ClaudeConnection implements AgentConnection {
         },
         signal,
       )
-      if (answer === 'cancelled' || 'answers' in answer) result = { action: 'cancel' }
-      else if ('values' in answer) result = { action: 'accept', content: answer.values }
+      if (answer === 'cancelled' || 'answers' in answer || 'unsupported' in answer) {
+        result = { action: 'cancel' }
+      } else if ('values' in answer) result = { action: 'accept', content: answer.values }
       else result = { action: answer.optionId === 'accept' ? 'accept' : 'decline' }
     } catch {
       // Withdrawn: the SDK no longer waits for the answer.
@@ -4277,13 +4759,22 @@ export class ClaudeConnection implements AgentConnection {
     session: Session,
     model: string,
     main: boolean,
-    reportedOverride?: number | null,
+    contextReported: number | null = null,
   ): ResolvedContextWindow {
     const effective = main ? (mainModelWithSuffix(session, model) ?? model) : model
-    const reported =
-      reportedOverride !== undefined ? reportedOverride : ownWindow(session.totals, effective)
-    const rawWindow = session.rawWindows.get(effective.toLowerCase()) ?? null
-    return resolveContextWindow(session.compact, effective, reported, rawWindow)
+    const key = effective.toLowerCase()
+    // Claude Code clamps either `rawMaxTokens` or `modelUsage[model].contextWindow` to the
+    // auto-compact window, depending on its version, so the widest report is the model's own.
+    const known = Math.max(
+      ownWindow(session.totals, effective) ?? 0,
+      session.rawWindows.get(key) ?? 0,
+      contextReported ?? 0,
+    )
+    const clamped = known > 0 && known === autoCompactWindow(session.compact, effective)
+    const reported = clamped
+      ? Math.max(known, this.modelWindows.get(modelWindowKey(session, effective)) ?? 0)
+      : known
+    return resolveContextWindow(session.compact, effective, reported > 0 ? reported : null)
   }
 
   async readContext(
@@ -4386,6 +4877,16 @@ function mainModelWithSuffix(session: Session, observed: string | null): string 
     return choice
   }
   return observed
+}
+
+/** Hashed, since two providers can share an address and differ only in their credentials. */
+function providerKey(read: (name: string) => string | null): string {
+  const parts = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].map(read)
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
+
+function modelWindowKey(session: Session, model: string): string {
+  return `${session.provider}:${model.toLowerCase()}`
 }
 
 function positiveContextWindow(value: unknown): number | null {

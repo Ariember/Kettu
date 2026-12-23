@@ -26,6 +26,11 @@ pub(in crate::settings) fn advanced(
         this.ensure_diagnostics(cx);
         this.watch_recording_clock(cx);
     }
+    let draft_panel = if this.live.is_some() && !this.is_remote_workspace() {
+        this.render_live_draft_report_panel(window, cx)
+    } else {
+        None
+    };
     col()
         .child(page_header(
             t,
@@ -48,6 +53,7 @@ pub(in crate::settings) fn advanced(
             None,
         ))
         .child(diagnostics_card(this, cx))
+        .when_some(draft_panel, |el, panel| el.child(panel))
 }
 
 pub(crate) fn proxy_field(
@@ -404,7 +410,13 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let verbose = status.map_or(0, |s| s.verbose_until);
     let debug = status.and_then(|s| s.inspector_port);
     let mut result = card(t, false);
-    let actions = crate::ui::test_target(row(), "diagnostics-report")
+    let draft_busy = this
+        .live_settings
+        .agents_extra
+        .controls
+        .draft_report_token
+        .is_some();
+    let actions = row()
         .flex_wrap()
         .gap(px(6.))
         .when(failed, |el| {
@@ -418,16 +430,38 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 },
             ))
         })
-        .child(secondary_btn(
-            t,
-            "diagnostics-report",
-            t.setting("advanced.report.open"),
-            None,
-            cx,
-            |this, window, cx| {
-                this.show_problem_report(false, window, cx);
-            },
-        ));
+        .when(this.live.is_some() && !this.is_remote_workspace(), |el| {
+            el.child(
+                ghost_btn(
+                    t,
+                    "diagnostics-draft-report",
+                    if draft_busy {
+                        t.tr("Drafting…", "起草中…")
+                    } else {
+                        t.tr("Draft with agent", "智能体起草")
+                    },
+                    cx,
+                    move |this, window, cx| {
+                        if !draft_busy {
+                            this.open_live_draft_report(None, None, None, None, None, window, cx);
+                        }
+                    },
+                )
+                .when(draft_busy, |b| b.opacity(0.5)),
+            )
+        })
+        .child(
+            crate::ui::test_target(row(), "diagnostics-report").child(secondary_btn(
+                t,
+                "diagnostics-report",
+                t.setting("advanced.report.open"),
+                None,
+                cx,
+                |this, window, cx| {
+                    this.show_problem_report(false, window, cx);
+                },
+            )),
+        );
     result = result.child(setting_row(
         t,
         "advanced-report",

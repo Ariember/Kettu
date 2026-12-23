@@ -52,6 +52,13 @@ import {
 import { NativeSshDuplex, normalizeNativeSshSpawnError } from '../../remote-host/native-ssh'
 import { hostKernel, normalizeProcessEnv } from '../native-kernel'
 import { quotePosix } from '../quote'
+import { SshSignInError, type SshSignIn } from './sign-in'
+import {
+  PROBE_TIMEOUT_MS,
+  signInTarget,
+  SystemSignIns,
+  type SystemControlEntry,
+} from './system-sign-in-runs'
 import {
   runNativeBufferedCommand,
   skippedCommand,
@@ -63,11 +70,13 @@ import {
   classifyUnreachableCause,
   isGitOnlySshBanner,
   looksBinary,
+  signInFailedResult,
   parseRemoteOsOutput,
   REMOTE_OS_PROBE_COMMAND,
   SshExecAbortedError,
   SshHostKeyMismatchError,
   SshUnverifiedHostError,
+  type SshDisconnectOptions,
   type SshExecOutput,
   type SshExecRequest,
   type SshForwardClientLease,
@@ -80,27 +89,13 @@ import {
 
 const CONTROL_PERSIST_SEC = 120
 const IDLE_CLOSE_MS = CONTROL_PERSIST_SEC * 1000
-const PROBE_TIMEOUT_MS = 20_000
+/** For a connection the user signed in to, which would need them again. */
+const SIGNED_IN_IDLE_CLOSE_MS = 30 * 60_000
 const CONTROL_EXIT_TIMEOUT_MS = 3_000
 const MASTER_FD_GRACE_MS = 250
 const MAX_UNIX_CONTROL_PATH_BYTES = 84
 const READ_FILE_SIZE_PREFIX = '__KETTU_SIZE__='
 const READ_FILE_ERR_PREFIX = '__KETTU_ERR__:'
-
-interface SystemControlEntry {
-  key: string
-  sessionId: string
-  serverId: string
-  alias: string
-  controlPath: string | null
-  activeChildren: Set<ActiveCommandHandle>
-  inFlight: number
-  forwardHolds: number
-  execHolds: number
-  onTeardown: Set<() => void>
-  idleTimer: NodeJS.Timeout | null
-  tornDown: boolean
-}
 
 interface PendingControlEntry {
   key: string
@@ -181,6 +176,7 @@ export class SystemSshTransport implements SshTransport {
   private readonly pendingExits = new Set<Promise<void>>()
   private readonly teardownKilled = new WeakSet<ActiveCommandHandle>()
   private controlDirPromise: Promise<string> | null = null
+  private readonly signIns: SystemSignIns
 
   constructor(options: SystemSshTransportOptions = {}) {
     this.program = options.program ?? SYSTEM_SSH
@@ -194,6 +190,19 @@ export class SystemSshTransport implements SshTransport {
       (options.dataPath
         ? sshKnownHostsFile(options.dataPath)
         : path.join(this.home, '.kettu', 'ssh-known-hosts'))
+    this.signIns = new SystemSignIns({
+      program: this.program,
+      home: this.home,
+      platform: this.platform,
+      supportsControlMaster: this.supportsControlMaster,
+      configArgs: () => this.configArgs(),
+      ensureControlDir: () => this.ensureControlDir(),
+      controlSocketPath: (sessionId, serverId) => this.controlSocketPath(sessionId, serverId),
+      cleanupFallbackDir: (controlPath) => this.cleanupFallbackDir(controlPath),
+      isEntryActive: (entry) => this.isEntryActive(entry),
+      teardown: (entry) => this.teardownEntry(entry.key, entry),
+      run: (args, options) => this.spawnBuffered(args, options),
+    })
   }
 
   private get supportsControlMaster(): boolean {
@@ -356,6 +365,9 @@ export class SystemSshTransport implements SshTransport {
         inFlight: pending.busyHolds,
         forwardHolds: 0,
         execHolds: pending.execHolds,
+        master: null,
+        signingIn: null,
+        signInFailure: null,
         onTeardown: new Set(),
         idleTimer: null,
         tornDown: false,
@@ -535,13 +547,18 @@ export class SystemSshTransport implements SshTransport {
         fullCommand,
       ]
 
-      const run = await this.spawnBuffered(args, {
-        entry,
-        timeoutMs,
-        maxStdoutBytes: MAX_SSH_EXEC_OUTPUT_BYTES,
-        maxStderrBytes: MAX_SSH_EXEC_OUTPUT_BYTES,
-        signal: options.signal,
-      })
+      const run = await this.signIns.runSignedIn(
+        args,
+        options.signIn,
+        signInTarget(options.server, info, kh),
+        {
+          entry,
+          timeoutMs,
+          maxStdoutBytes: MAX_SSH_EXEC_OUTPUT_BYTES,
+          maxStderrBytes: MAX_SSH_EXEC_OUTPUT_BYTES,
+          signal: options.signal,
+        },
+      )
       const stdout = run.stdout.toString('utf8')
       const durationMs = Date.now() - startedAt
 
@@ -684,12 +701,17 @@ export class SystemSshTransport implements SshTransport {
         remoteCommand,
       ]
 
-      const run = await this.spawnBuffered(args, {
-        entry,
-        timeoutMs: DEFAULT_SSH_EXEC_TIMEOUT_SEC * 1000,
-        maxStdoutBytes: maxBytes + 256,
-        maxStderrBytes: 16 * 1024,
-      })
+      const run = await this.signIns.runSignedIn(
+        args,
+        options.signIn,
+        signInTarget(options.server, info, kh),
+        {
+          entry,
+          timeoutMs: DEFAULT_SSH_EXEC_TIMEOUT_SEC * 1000,
+          maxStdoutBytes: maxBytes + 256,
+          maxStderrBytes: 16 * 1024,
+        },
+      )
 
       if (run.spawnError?.code === 'ENOENT') {
         throw new Error('OpenSSH client (ssh) is not installed on this host.')
@@ -823,7 +845,8 @@ export class SystemSshTransport implements SshTransport {
         options.server.alias,
         'true',
       ]
-      const warmup = await this.spawnBuffered(warmupArgs, {
+      const signInTo = signInTarget(options.server, info, kh)
+      const warmup = await this.signIns.runSignedIn(warmupArgs, options.signIn, signInTo, {
         entry,
         timeoutMs: PROBE_TIMEOUT_MS,
         maxStdoutBytes: 4096,
@@ -966,7 +989,10 @@ export class SystemSshTransport implements SshTransport {
    *   (preserving ProxyJump/ProxyCommand, never using ssh-keyscan)
    * - on success, records remote OS and latency
    */
-  async probe(server: ManagedSshServer): Promise<SshTestResult> {
+  async probe(
+    server: ManagedSshServer,
+    options?: { signal?: AbortSignal; signIn?: SshSignIn },
+  ): Promise<SshTestResult> {
     const startedAt = Date.now()
     const info = await this.resolveAliasInfo(server)
     const resolved = info.resolved
@@ -1045,14 +1071,31 @@ export class SystemSshTransport implements SshTransport {
         server.alias,
         REMOTE_OS_PROBE_COMMAND,
       ]
-      const run = await this.spawnBuffered(args, {
+      const limits = {
         entry: null,
         timeoutMs: PROBE_TIMEOUT_MS,
         maxStdoutBytes: 32 * 1024,
         maxStderrBytes: 32 * 1024,
-      })
-
-      const latencyMs = Date.now() - startedAt
+      }
+      let run = await this.spawnBuffered(args, limits)
+      let latencyMs = Date.now() - startedAt
+      const signInTo = signInTarget(server, info, kh)
+      if (options?.signIn && (await this.signIns.needsUser(run, signInTo))) {
+        const signedIn = await this.signIns.probeSignedIn(
+          args,
+          limits,
+          signInTo,
+          options.signIn,
+          options.signal,
+        )
+        if (signedIn instanceof SshSignInError) {
+          return { ...base, ...signInFailedResult(signedIn), latencyMs }
+        }
+        if (signedIn) {
+          run = signedIn.run
+          latencyMs = signedIn.latencyMs
+        }
+      }
       if (run.spawnError?.code === 'ENOENT') {
         return {
           ...base,
@@ -1399,8 +1442,9 @@ export class SystemSshTransport implements SshTransport {
     throw new Error(detail || `SSH connection to "${server.alias}" failed.`)
   }
 
-  disconnectSession(sessionId: string, options?: { keepHeld?: boolean }): number {
+  disconnectSession(sessionId: string, options?: SshDisconnectOptions): number {
     const keepHeld = options?.keepHeld === true
+    const keepSignedIn = keepHeld && options?.closeSignedIn !== true
     this.revokePendingEntries(
       (pending) => pending.sessionId === sessionId && !(keepHeld && pending.execHolds > 0),
     )
@@ -1408,6 +1452,7 @@ export class SystemSshTransport implements SshTransport {
     for (const [key, entry] of [...this.entries.entries()]) {
       if (entry.sessionId !== sessionId) continue
       if (keepHeld && (entry.forwardHolds > 0 || entry.execHolds > 0)) continue
+      if (keepSignedIn && entry.master) continue
       this.teardownEntry(key, entry)
       closed++
     }
@@ -1476,17 +1521,20 @@ export class SystemSshTransport implements SshTransport {
       entry.execHolds === 0 &&
       this.entries.get(entry.key) === entry
     ) {
-      entry.idleTimer = setTimeout(() => {
-        if (
-          !entry.tornDown &&
-          entry.inFlight === 0 &&
-          entry.forwardHolds === 0 &&
-          entry.execHolds === 0 &&
-          this.entries.get(entry.key) === entry
-        ) {
-          this.teardownEntry(entry.key, entry)
-        }
-      }, IDLE_CLOSE_MS)
+      entry.idleTimer = setTimeout(
+        () => {
+          if (
+            !entry.tornDown &&
+            entry.inFlight === 0 &&
+            entry.forwardHolds === 0 &&
+            entry.execHolds === 0 &&
+            this.entries.get(entry.key) === entry
+          ) {
+            this.teardownEntry(entry.key, entry)
+          }
+        },
+        entry.master ? SIGNED_IN_IDLE_CLOSE_MS : IDLE_CLOSE_MS,
+      )
       entry.idleTimer.unref()
     }
   }
@@ -1534,6 +1582,7 @@ export class SystemSshTransport implements SshTransport {
       }
     }
     entry.activeChildren.clear()
+    entry.master?.close()
 
     if (entry.controlPath && this.supportsControlMaster) {
       const task = this.exitControlMaster(entry.controlPath, entry.alias)

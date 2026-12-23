@@ -10,6 +10,7 @@ import { copyDevices } from './preview/package-devices.mjs'
 import { copyCuaDriver } from './preview/package-cua-driver.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
 import { copyInstalledWeb } from './preview/package-web.mjs'
+import { buildWebSurface } from './web-surface/build.mjs'
 
 const desktop = import.meta.dirname
 const root = resolve(desktop, '../..')
@@ -79,6 +80,7 @@ async function assemble(dir) {
   }
   const runtime = join(dir, 'runtime')
   await mkdir(runtime)
+  buildWebSurface(runtime)
   await Promise.all([
     buildHostKernel(runtime),
     build({
@@ -112,16 +114,22 @@ async function assemble(dir) {
   await copyCuaDriver(runtime, { root })
   await copyInstalledWeb(runtime)
   run(process.execPath, [join(root, 'native/browser-host/build.mjs'), runtime])
+  run(process.execPath, [join(root, 'native/mcp-bridge/build.mjs'), runtime])
   for (const name of [
     'desktop.cjs',
     'kettu-host.node',
     'LICENSE-Pinara',
     'kettu-browser-host' + suffix,
+    ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
     'thread-worker.cjs',
     'usage-worker.cjs',
     'session-router.cjs',
     'agy-worker.cjs',
     'cline-host.cjs',
+    'plugin-host.cjs',
+    'agents-cli.cjs',
+    'kettu-mcp-bridge' + suffix,
+    'quickjs.wasm',
     'device-worker.cjs',
     'third-party-notices.txt',
   ]) {

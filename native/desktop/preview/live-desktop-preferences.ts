@@ -1,12 +1,25 @@
 // Privileged preferences bypass the ordinary SettingsTools patch surface.
 // Only the local workbench's trusted private pipe can invoke these actions.
+import { execFile } from 'node:child_process'
 import { access, lstat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import type { HostToMain } from '@shared/host-control'
+import { DEFAULT_EXTERNAL_MCP_SETTINGS } from '@shared/external-mcp'
+import type { FileAccessStatus } from '@shared/file-access'
 import type { SettingsFile } from '@shared/settings'
-import { isStopShortcut, type ComputerHold } from '@shared/computer-use'
-import type { AgentHost, ComputerHostOptions } from '../../../src/agent-host/host'
+import {
+  isStopShortcut,
+  type ComputerHold,
+  type ComputerPermission,
+  type ComputerPermissionKind,
+} from '@shared/computer-use'
+import { projectComputerHoldEvent, type LocalComputerControlAction } from './live-computer-control'
+import { ComputerDriver, probePermissions } from '../../../src/agent-host/computer/driver'
+import { probeFullDiskAccess } from '../../../src/agent-host/file-access/probe'
+import type { AgentHost } from '../../../src/agent-host/host'
+import type { ComputerHostOptions } from '../../../src/agent-host/host/options'
 import {
   assertSafeScratchRootOnDisk,
   mergeSettings,
@@ -18,6 +31,53 @@ import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
 import { verifyInstalledDriver } from './package-cua-driver.mjs'
 import { BrowserSites } from './live-browser-sites'
+import { BroughtSites } from './live-desktop-preferences-brought'
+
+import { createRedactor } from '@shared/log/redact'
+
+const redactComputerLog = createRedactor()
+function permissionDriver(path: string) {
+  return {
+    path,
+    log(level: 'info' | 'warn' | 'error', message: string) {
+      process.stderr.write('[computer ' + level + '] ' + redactComputerLog(message) + '\n')
+    },
+  }
+}
+
+const execFileAsync = promisify(execFile)
+
+const MAC_PRIVACY_PANES: Readonly<Record<ComputerPermissionKind, string>> = {
+  accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+  'screen-recording':
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+}
+
+export const DESKTOP_PREFERENCE_ACTIONS = new Set([
+  'desktopPermissions',
+  'setDesktopPermission',
+  'requestComputerPermission',
+  'browserSites',
+  'removeBrowserSite',
+  'broughtSites',
+  'removeBroughtSite',
+  'forgetComputerApp',
+  'desktopFolders',
+  'setScratchRoot',
+  'reviewRemoveSessions',
+  'confirmRemoveSessions',
+])
+
+export function isDesktopPreferenceAction(action: unknown): boolean {
+  return typeof action === 'string' && DESKTOP_PREFERENCE_ACTIONS.has(action)
+}
+
+export interface DesktopPreferencesOptions {
+  platform?: NodeJS.Platform
+  probeMacPermissions?: () => Promise<{ accessibility: boolean; screenRecording: boolean } | null>
+  probeFullDiskAccess?: () => Promise<FileAccessStatus>
+  requestMacPermission?: (kind: ComputerPermissionKind) => Promise<void>
+}
 
 function only(data: Record<string, unknown>, allowed: string[]): void {
   if (Object.keys(data).some((key) => !allowed.includes(key)))
@@ -26,10 +86,17 @@ function only(data: Record<string, unknown>, allowed: string[]): void {
 
 export function desktopDefaults(current: SettingsFile) {
   const { agentPasswords, documentProjectFiles, scratchRoot } = current.general
-  const { off, disabledGroups, disabledTools } = current.mcp.kettu
+  const { off, disabledGroups, disabledTools, external } = current.mcp.kettu
+  const customExternal =
+    external &&
+    (external.enabled !== DEFAULT_EXTERNAL_MCP_SETTINGS.enabled ||
+      external.httpEnabled !== DEFAULT_EXTERNAL_MCP_SETTINGS.httpEnabled ||
+      external.port !== DEFAULT_EXTERNAL_MCP_SETTINGS.port)
+      ? external
+      : undefined
   const builtin =
-    off.length || disabledGroups?.length || disabledTools?.length
-      ? { off, disabledGroups, disabledTools }
+    off.length || disabledGroups?.length || disabledTools?.length || customExternal
+      ? { off, disabledGroups, disabledTools, external: customExternal }
       : undefined
   return {
     agentPasswords,
@@ -48,7 +115,12 @@ export function restoreDesktopPreferences(current: SettingsFile, raw: unknown): 
     const { computerUse, builtin, ...general } = data
     if (builtin !== undefined) {
       if (!builtin || typeof builtin !== 'object' || Array.isArray(builtin)) throw new Error()
-      only(builtin as Record<string, unknown>, ['off', 'disabledGroups', 'disabledTools'])
+      only(builtin as Record<string, unknown>, [
+        'off',
+        'disabledGroups',
+        'disabledTools',
+        'external',
+      ])
     }
     return mergeSettings(
       current,
@@ -126,6 +198,10 @@ export class LocalComputer {
     return this.driverAvailable
   }
 
+  currentHold(): ComputerHold | null {
+    return this.hold
+  }
+
   driverStatus() {
     return { driver: this.driverAvailable, driverInvalid: this.invalid }
   }
@@ -152,7 +228,7 @@ export class LocalComputer {
 
   listen(listener: (event: Record<string, unknown>) => void): () => void {
     this.listener = listener
-    if (this.hold) listener({ event: 'computerHold', held: true })
+    if (this.hold) listener({ ...projectComputerHoldEvent(this.hold) })
     return () => {
       if (this.listener === listener) this.listener = undefined
     }
@@ -162,7 +238,7 @@ export class LocalComputer {
     if (this.closed) return false
     if (message.type === 'host:computer-hold') {
       this.hold = message.hold
-      this.listener?.({ event: 'computerHold', held: !!this.hold })
+      this.listener?.({ ...projectComputerHoldEvent(this.hold) })
       return true
     }
     if (message.type === 'host:computer-app-allow') {
@@ -205,6 +281,13 @@ export class LocalComputer {
     return this.generation(sessionId) === epoch
   }
 
+  control(sessionId: string, action: LocalComputerControlAction): void {
+    if (!this.host || this.closed || this.hold?.sessionId !== sessionId) {
+      throw new PreviewError('operation_restricted')
+    }
+    this.host.computerControl(sessionId, action)
+  }
+
   stop() {
     if (!this.host || this.closed) throw new PreviewError('operation_restricted')
     this.invalidate()
@@ -224,21 +307,101 @@ export class DesktopPreferences {
   private challenge?: { sequence: number; ids: string[]; expires: number }
   private sequence = 0
   private readonly browserSites: BrowserSites
+  private readonly broughtSites: BroughtSites
+  private readonly platform: NodeJS.Platform
+  private readonly probeMacPermissionsOverride?: DesktopPreferencesOptions['probeMacPermissions']
+  private readonly probeFullDiskAccessOverride?: DesktopPreferencesOptions['probeFullDiskAccess']
+  private readonly requestMacPermissionOverride?: DesktopPreferencesOptions['requestMacPermission']
+
   constructor(
     private readonly ctx: ServiceContext,
     private readonly settings: LiveSettings,
     private readonly computer?: LocalComputer,
+    options?: DesktopPreferencesOptions,
   ) {
     this.browserSites = new BrowserSites(ctx.profile)
+    this.broughtSites = new BroughtSites(ctx.profile)
+    this.platform = options?.platform ?? process.platform
+    this.probeMacPermissionsOverride = options?.probeMacPermissions
+    this.probeFullDiskAccessOverride = options?.probeFullDiskAccess
+    this.requestMacPermissionOverride = options?.requestMacPermission
+  }
+
+  private async macFullDiskAccess(): Promise<FileAccessStatus | null> {
+    if (this.platform !== 'darwin') {
+      return null
+    }
+    try {
+      const status = this.probeFullDiskAccessOverride
+        ? await this.probeFullDiskAccessOverride()
+        : await probeFullDiskAccess({ platform: this.platform })
+      return status === 'granted' || status === 'denied' ? status : 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  private async macPermissions(): Promise<{
+    accessibility: ComputerPermission | null
+    screenRecording: ComputerPermission | null
+  }> {
+    if (this.platform !== 'darwin') {
+      return { accessibility: null, screenRecording: null }
+    }
+    const probe = this.probeMacPermissionsOverride
+      ? this.probeMacPermissionsOverride
+      : async () => {
+          if (!this.computer?.driverStatus().driver) return null
+          return probePermissions(permissionDriver(this.computer.options.driverPath))
+        }
+    try {
+      const checked = await probe()
+      if (!checked) return { accessibility: 'unknown', screenRecording: 'unknown' }
+      return {
+        accessibility: checked.accessibility ? 'granted' : 'not-determined',
+        screenRecording: checked.screenRecording ? 'granted' : 'not-determined',
+      }
+    } catch {
+      return { accessibility: 'unknown', screenRecording: 'unknown' }
+    }
+  }
+
+  private async requestMacPermission(kind: ComputerPermissionKind): Promise<void> {
+    if (this.platform !== 'darwin') return
+    if (this.requestMacPermissionOverride) {
+      await this.requestMacPermissionOverride(kind)
+      return
+    }
+    if (this.computer?.driverStatus().driver) {
+      const driver = new ComputerDriver(permissionDriver(this.computer.options.driverPath))
+      try {
+        const result = await driver.call('check_permissions', { prompt: true })
+        const found = result.structuredContent as Record<string, unknown> | undefined
+        const granted =
+          kind === 'accessibility'
+            ? found?.accessibility === true
+            : found?.screen_recording === true
+        if (!result.isError && granted) return
+      } catch {
+        // Fall through to opening the exact macOS System Settings privacy pane.
+      } finally {
+        await driver.stop().catch(() => {})
+      }
+    }
+    await execFileAsync('/usr/bin/open', [MAC_PRIVACY_PANES[kind]])
   }
 
   private async snapshot() {
-    const current = await this.settings.readTrustedSnapshot()
+    const [current, mac, fullDiskAccess] = await Promise.all([
+      this.settings.readTrustedSnapshot(),
+      this.macPermissions(),
+      this.macFullDiskAccess(),
+    ])
     const { enabled, allowRemoteAgentAutomation, allowedApps, pauseOnUse, stopShortcut } =
       current.computerUse
     const driver = this.computer?.driverStatus() ?? { driver: false, driverInvalid: false }
     const sessionType =
-      process.platform === 'linux'
+      this.platform === 'linux'
         ? process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === 'wayland'
           ? 'wayland'
           : process.env.DISPLAY || process.env.XDG_SESSION_TYPE === 'x11'
@@ -247,6 +410,9 @@ export class DesktopPreferences {
         : null
     return {
       ...driver,
+      fullDiskAccess,
+      accessibility: mac.accessibility,
+      screenRecording: mac.screenRecording,
       sessionType,
       enabled,
       allowRemoteAgentAutomation,
@@ -261,7 +427,11 @@ export class DesktopPreferences {
 
   private async folders() {
     const current = await this.settings.readTrustedSnapshot()
-    return { profile: this.ctx.profile, scratchRoot: current.general.scratchRoot }
+    return {
+      profile: this.ctx.profile,
+      scratchRoot: current.general.scratchRoot,
+      scratchSessionSubdirs: current.general.scratchSessionSubdirs,
+    }
   }
 
   private async ids() {
@@ -274,9 +444,21 @@ export class DesktopPreferences {
       case 'browserSites':
       case 'removeBrowserSite':
         return this.browserSites.handle(data)
+      case 'broughtSites':
+      case 'removeBroughtSite':
+        return this.broughtSites.handle(data)
       case 'desktopPermissions':
         only(data, ['action'])
         return this.snapshot()
+      case 'requestComputerPermission': {
+        only(data, ['action', 'kind'])
+        const kind = data.kind
+        if (kind !== 'accessibility' && kind !== 'screen-recording') {
+          throw new PreviewError('invalid_request')
+        }
+        await this.requestMacPermission(kind)
+        return this.snapshot()
+      }
       case 'setDesktopPermission': {
         only(data, ['action', 'field', 'value', 'confirmed'])
         const { field, value } = data
@@ -334,15 +516,27 @@ export class DesktopPreferences {
         const path = data.path
         if (path !== null && (typeof path !== 'string' || path.length > 4096))
           throw new PreviewError('invalid_request')
-        try {
-          await assertSafeScratchRootOnDisk(path)
-          if (path && !(await lstat(path)).isDirectory()) throw new PreviewError('invalid_request')
-        } catch {
-          throw new PreviewError('invalid_request')
-        }
-        await this.settings.mutate((current) =>
-          mergeSettings(current, validateSettingsPatch({ general: { scratchRoot: path } })),
-        )
+        await this.settings.mutate(async (current) => {
+          try {
+            await assertSafeScratchRootOnDisk(path, {
+              directMode: !current.general.scratchSessionSubdirs,
+              userDataPath: this.ctx.profile,
+            })
+            if (path && !(await lstat(path)).isDirectory())
+              throw new PreviewError('invalid_request')
+            return mergeSettings(
+              current,
+              validateSettingsPatch({
+                general: {
+                  scratchRoot: path,
+                  ...(path === null ? { scratchSessionSubdirs: true } : {}),
+                },
+              }),
+            )
+          } catch {
+            throw new PreviewError('invalid_request')
+          }
+        })
         return this.folders()
       }
       case 'reviewRemoveSessions': {

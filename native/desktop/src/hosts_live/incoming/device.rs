@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    PairedDevice, PendingKind, Snapshot, State,
+    PairedDevice, PendingKind, Snapshot, State, session_via_label,
     view::{description, device_type, render_error_banner},
 };
 use crate::{
@@ -18,7 +18,8 @@ use crate::{
     settings::{
         SectionId, SubPage,
         controls::{
-            card, danger_btn, ghost_btn, group_head, secondary_btn, setting_row, switch_btn,
+            PillTone, card, danger_btn, ghost_btn, group_head, secondary_btn, setting_row,
+            status_pill, switch_btn,
         },
     },
     ui::{Theme, col, icon, row},
@@ -214,7 +215,7 @@ impl State {
 }
 
 impl Workbench {
-    pub(super) fn open_device_detail(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(in crate::hosts_live) fn open_device_detail(&mut self, id: String, cx: &mut Context<Self>) {
         self.settings.open_section(SectionId::Remote);
         self.settings.subpage = Some(SubPage::DeviceDetail(id));
         self.live_hosts.incoming.detail = None;
@@ -504,6 +505,13 @@ impl Workbench {
                             description(t, t.setting("remote.devices.online"))
                                 .text_color(t.c("success")),
                         )
+                    })
+                    .when(!device.online && device.other_account, |el| {
+                        el.child(status_pill(
+                            t,
+                            PillTone::Warning,
+                            t.setting("remote.devices.otherAccount"),
+                        ))
                     });
         }
         let last = device
@@ -519,6 +527,16 @@ impl Workbench {
             })
             .unwrap_or_else(|| t.setting("remote.device.never").into());
         let rows = self.settings.row_state();
+        let session = state
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.session(&device.id))
+            .cloned();
+        let can_disconnect = self.live.is_some()
+            && !state.is_busy()
+            && device.online
+            && state.snapshot.as_ref().is_some_and(|s| s.enabled);
+        let disconnect_id = device.id.clone();
         let remove_id = device.id.clone();
         let remove = danger_btn(
             t,
@@ -528,28 +546,80 @@ impl Workbench {
             cx,
             move |app, window, cx| app.stage_revoke_hosting_device(remove_id.clone(), window, cx),
         );
+        let mut details = card(t, true)
+            .child(setting_row(
+                t,
+                "device-joined",
+                rows,
+                true,
+                t.setting("remote.device.joined"),
+                None,
+                description(t, detail.joined(t)),
+            ))
+            .child(setting_row(
+                t,
+                "device-last",
+                rows,
+                false,
+                t.setting("remote.device.lastConnected"),
+                None,
+                description(t, last),
+            ));
+        if let Some(sess) = &session {
+            let mut path_parts = vec![session_via_label(t, &sess.via).to_owned()];
+            if let Some(rtt) = sess.rtt {
+                path_parts.push(
+                    t.setting("remote.topology.ms")
+                        .replace("{{ms}}", &rtt.to_string()),
+                );
+            }
+            if let Some(addr) = sess.address.as_deref().filter(|a| !a.is_empty()) {
+                path_parts.push(addr.to_owned());
+            } else if let Some(relay) = sess.relay.as_deref().filter(|r| !r.is_empty()) {
+                path_parts.push(relay.to_owned());
+            }
+            if let Some(standby) = &sess.standby {
+                path_parts.push(format!(
+                    "{}: {}",
+                    t.setting("remote.topology.standby"),
+                    session_via_label(t, &standby.via)
+                ));
+            }
+            details = details.child(setting_row(
+                t,
+                "device-connection-path",
+                rows,
+                false,
+                t.setting("remote.topology.inspector.how"),
+                None,
+                description(t, path_parts.join(" · ")),
+            ));
+        }
+        if can_disconnect {
+            details = details.child(setting_row(
+                t,
+                "device-disconnect-row",
+                rows,
+                false,
+                t.setting("remote.topology.disconnect.confirm"),
+                Some(t.setting("remote.topology.disconnect.deviceBody")),
+                secondary_btn(
+                    t,
+                    "device-disconnect",
+                    t.setting("remote.topology.disconnect.button"),
+                    None,
+                    cx,
+                    move |app, window, cx| {
+                        app.stage_disconnect_hosting_device(disconnect_id.clone(), window, cx)
+                    },
+                ),
+            ));
+        }
         page.child(identity)
-            .child(
-                card(t, true)
-                    .child(setting_row(
-                        t,
-                        "device-joined",
-                        rows,
-                        true,
-                        t.setting("remote.device.joined"),
-                        None,
-                        description(t, detail.joined(t)),
-                    ))
-                    .child(setting_row(
-                        t,
-                        "device-last",
-                        rows,
-                        false,
-                        t.setting("remote.device.lastConnected"),
-                        None,
-                        description(t, last),
-                    )),
-            )
+            .child(details)
+            .when(device.other_account, |el| {
+                el.child(description(t, t.setting("remote.device.otherAccount")).mt(px(8.)))
+            })
             .child(group_head(
                 t,
                 t.setting("remote.device.activity"),

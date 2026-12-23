@@ -569,4 +569,44 @@ describe('createExec on the native kernel path', () => {
       message: 'Invalid command execution limit',
     })
   })
+
+  it('preserves exact stdoutBytes when bytes is requested, including max-buffer samples', async () => {
+    const gbkBytes = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x0a])
+    const truncatedBytes = Buffer.from([0x80, 0x81, 0x82, 0x83])
+    const outcomes = [
+      makeOutput({ code: 0, stdout: gbkBytes }),
+      makeOutput({ code: null, stdout: truncatedBytes, maxBufferExceeded: true }),
+      makeOutput({ code: 0, stdout: gbkBytes }),
+      makeOutput({ code: null, stdout: truncatedBytes, timedOut: true }),
+    ]
+    const fake = makeFakeKernel(async () => outcomes.shift()!)
+    const runner = createExec(() => ({}), { platform: 'linux', kernel: fake.kernel })
+
+    const rawOk = await runner.exec('git', ['cat-file', 'blob', 'HEAD:file.txt'], {
+      timeoutMs: GIT_TIMEOUT_MS,
+      bytes: true,
+    })
+    expect(rawOk.code).toBe(0)
+    expect(rawOk.stdoutBytes).toEqual(gbkBytes)
+
+    const rawTruncated = await runner.exec('git', ['cat-file', 'blob', 'HEAD:big.txt'], {
+      timeoutMs: GIT_TIMEOUT_MS,
+      maxBuffer: 4,
+      bytes: true,
+    })
+    expect(rawTruncated.failure).toBe('max-buffer')
+    expect(rawTruncated.stdoutBytes).toEqual(truncatedBytes)
+
+    const textOnly = await runner.exec('git', ['cat-file', 'blob', 'HEAD:file.txt'], {
+      timeoutMs: GIT_TIMEOUT_MS,
+    })
+    expect(textOnly.stdoutBytes).toBeUndefined()
+
+    const timedOut = await runner.exec('git', ['cat-file', 'blob', 'HEAD:slow.txt'], {
+      timeoutMs: GIT_TIMEOUT_MS,
+      bytes: true,
+    })
+    expect(timedOut.failure).toBe('timeout')
+    expect(timedOut.stdoutBytes).toBeUndefined()
+  })
 })

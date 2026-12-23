@@ -152,7 +152,11 @@ function bootParentShell(doc, options = {}) {
   }
 }
 
-export function verifyReviewGenUiWindow(buildGenUiWindow, parseGenUiWindowResult) {
+export function verifyReviewGenUiWindow(
+  buildGenUiWindow,
+  parseGenUiWindowResult,
+  buildDecisionPreviewWindow,
+) {
   // 1. Structure, themes, locales, strict offline CSP, iframe lockdown, and independent tokens.
   const builtDarkZh = buildGenUiWindow({
     html: '<div id="app">Hello</div><script>window.kettuGenUi.setState({ count: 1 })</script>',
@@ -162,7 +166,7 @@ export function verifyReviewGenUiWindow(buildGenUiWindow, parseGenUiWindowResult
   })
   assert.match(builtDarkZh.bridgeToken, HEX_64_RE)
   assert.ok(builtDarkZh.document.includes('<html lang="zh-CN" data-theme="dark">'))
-  assert.ok(builtDarkZh.document.includes('保存并返回'))
+  assert.ok(builtDarkZh.document.includes('保存并关闭'))
   assert.ok(builtDarkZh.document.includes('取消'))
   assert.ok(builtDarkZh.document.includes('Kettu'))
   assert.ok(builtDarkZh.document.includes('--bg-app: #141416;'))
@@ -203,7 +207,7 @@ export function verifyReviewGenUiWindow(buildGenUiWindow, parseGenUiWindowResult
   assert.match(builtLightEn.bridgeToken, HEX_64_RE)
   assert.notEqual(builtLightEn.bridgeToken, builtDarkZh.bridgeToken)
   assert.ok(builtLightEn.document.includes('<html lang="en" data-theme="light">'))
-  assert.ok(builtLightEn.document.includes('Save & return'))
+  assert.ok(builtLightEn.document.includes('Save & close'))
   assert.ok(builtLightEn.document.includes('Cancel'))
   assert.ok(builtLightEn.document.includes('--bg-app: #ffffff;'))
   assert.ok(builtLightEn.document.includes('--primary-foreground: #0a59cc;'))
@@ -403,7 +407,7 @@ export function verifyReviewGenUiWindow(buildGenUiWindow, parseGenUiWindowResult
   assert.equal(cancelEnv.token, builtLightEn.bridgeToken)
   assert.deepEqual(parseGenUiWindowResult(cancelEnv.data), { kind: 'cancel' })
 
-  // Child submit path (returns pending data only; GPUI confirms natively before answerHtml).
+  // Child submit path posts directly to native bridge without extra secondary confirmation.
   const rtSubmit = bootParentShell(builtLightEn.document)
   rtSubmit.dispatchMessage({
     source: rtSubmit.childWindow,
@@ -636,6 +640,99 @@ export function verifyReviewGenUiWindow(buildGenUiWindow, parseGenUiWindowResult
       payload: { count: 2 },
     },
   )
+
+  // Shell copy reflects direct return without a redundant GPUI secondary confirmation step.
+  const zhDoc = buildGenUiWindow({
+    html: '<div>hi</div>',
+    state: {},
+    theme: 'dark',
+    locale: 'zh',
+  }).document
+  assert.ok(zhDoc.includes('直接回传'))
+  assert.ok(!zhDoc.includes('需在原生界面确认'))
+  const enDoc = buildGenUiWindow({
+    html: '<div>hi</div>',
+    state: {},
+    theme: 'light',
+    locale: 'en',
+  }).document
+  assert.ok(enDoc.includes('returns directly to Kettu'))
+  assert.ok(!enDoc.includes('return to Kettu for confirmation'))
+
+  // Settled read-only GenUI HTML window omits Save button, ignores child submit/dismiss/saveState,
+  // and emits cancel on Close.
+  const roBuilt = buildGenUiWindow({
+    html: '<div>Settled card</div>',
+    state: { count: 5 },
+    theme: 'dark',
+    locale: 'en',
+    readOnly: true,
+  })
+  assert.ok(!roBuilt.document.includes('id="save-btn"'))
+  assert.ok(roBuilt.document.includes('Read-only offline view'))
+  const roRt = bootParentShell(roBuilt.document)
+  assert.equal(roRt.cfg.readOnly, true)
+  assert.equal(roRt.cfg.childToken, null)
+  roRt.dispatchMessage({
+    source: roRt.childWindow,
+    origin: 'null',
+    dataJson: JSON.stringify({
+      channel: 'kettu-genui',
+      token: roBuilt.bridgeToken,
+      type: 'submit',
+      action: 'forged',
+      state: {},
+    }),
+  })
+  roRt.dispatchMessage({
+    source: roRt.childWindow,
+    origin: 'null',
+    dataJson: JSON.stringify({
+      channel: 'kettu-genui',
+      token: roBuilt.bridgeToken,
+      type: 'dismiss',
+    }),
+  })
+  assert.equal(roRt.posted.length, 0)
+  roRt.clickCancel()
+  assert.equal(roRt.posted.length, 1)
+  assert.deepEqual(parseGenUiWindowResult(JSON.parse(roRt.posted[0]).data), { kind: 'cancel' })
+
+  // Decision HTML preview window uses wrapDecisionSandboxedHtml, has no save-btn or kettuGenUi
+  // submit bridge, rejects invalid HTML, and ignores all child messages.
+  const decBuilt = buildDecisionPreviewWindow({
+    html: '<main><h1>Option B</h1></main>',
+    theme: 'light',
+    locale: 'zh',
+  })
+  assert.ok(!decBuilt.document.includes('id="save-btn"'))
+  assert.ok(decBuilt.document.includes('只读离线预览窗口'))
+  const decRt = bootParentShell(decBuilt.document)
+  assert.equal(decRt.cfg.readOnly, true)
+  assert.equal(decRt.cfg.childToken, null)
+  assert.ok(!decRt.cfg.srcDoc.includes('window.kettuGenUi'))
+  decRt.dispatchMessage({
+    source: decRt.childWindow,
+    origin: 'null',
+    dataJson: JSON.stringify({
+      channel: 'kettu-genui',
+      token: decBuilt.bridgeToken,
+      type: 'dismiss',
+    }),
+  })
+  assert.equal(decRt.posted.length, 0)
+  decRt.clickCancel()
+  assert.equal(decRt.posted.length, 1)
+  assert.deepEqual(parseGenUiWindowResult(JSON.parse(decRt.posted[0]).data), { kind: 'cancel' })
+  assert.throws(
+    () =>
+      buildDecisionPreviewWindow({
+        html: '<script src="https://evil.example/x.js"></script>',
+        theme: 'dark',
+        locale: 'en',
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
 }
 
 if (import.meta.main) {
@@ -648,6 +745,10 @@ if (import.meta.main) {
     path.join(import.meta.dirname, 'review-genui-window.ts'),
     opts,
   )
-  verifyReviewGenUiWindow(mod.buildGenUiWindow, mod.parseGenUiWindowResult)
+  verifyReviewGenUiWindow(
+    mod.buildGenUiWindow,
+    mod.parseGenUiWindowResult,
+    mod.buildDecisionPreviewWindow,
+  )
   console.log('Review GenUI window checks passed.')
 }

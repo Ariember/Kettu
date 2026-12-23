@@ -18,7 +18,6 @@ use crate::{
 
 const MAX_DRAWER_MESSAGES: usize = 12;
 const MAX_MESSAGE_CHARS: usize = 320;
-const MAX_DRAWER_STEPS: usize = 12;
 
 pub(super) fn step_state_visual(state: &str, t: Theme) -> (&'static str, Hsla, Hsla) {
     match state {
@@ -151,7 +150,7 @@ impl Workbench {
         {
             self.open_session(s_idx, window, cx);
             self.show_pane(Some(Pane::Artifacts), cx);
-        } else {
+        } else if !self.open_linked_session(&session_id, window, cx) {
             self.open_inbox_session(&session_id, window, cx);
         }
     }
@@ -223,7 +222,7 @@ impl Workbench {
             .find(|s| !s.archived && s.live.session_key() == Some(item.session_id.as_str()));
 
         if dtab == DrawerTab::Thread {
-            let sess_id_btn = item.session_id.clone();
+            let item_open = item.clone();
             let sess_title = linked_session
                 .map(|s| s.title.clone())
                 .filter(|s| !s.trim().is_empty())
@@ -256,7 +255,7 @@ impl Workbench {
                         .text_size(px(11.5))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.open_inbox_session(&sess_id_btn, window, cx);
+                                this.open_overview_inbox_item(&item_open, window, cx);
                             },
                         )),
                     ),
@@ -278,43 +277,84 @@ impl Workbench {
                         ),
                     );
                 } else {
-                    let start = s.messages.len().saturating_sub(MAX_DRAWER_MESSAGES);
-                    if start > 0 {
+                    let show_all = self.pages.overview.drawer_show_all_messages;
+                    let start = if show_all {
+                        0
+                    } else {
+                        s.messages.len().saturating_sub(MAX_DRAWER_MESSAGES)
+                    };
+                    if s.messages.len() > MAX_DRAWER_MESSAGES {
+                        let total = s.messages.len();
+                        let toggle_lbl = if show_all {
+                            t.tr("Show recent only", "仅显示最近消息").to_owned()
+                        } else if t.zh {
+                            format!("显示全部 {total} 条消息")
+                        } else {
+                            format!("Show all {total} messages")
+                        };
                         body = body.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(t.c("text-tertiary"))
-                                .child(if t.zh {
-                                    format!("仅显示最近 {} 条消息", s.messages.len() - start)
-                                } else {
-                                    format!("Showing latest {} messages", s.messages.len() - start)
-                                }),
+                            row()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(if show_all {
+                                            if t.zh {
+                                                format!("共 {total} 条消息")
+                                            } else {
+                                                format!("{total} messages")
+                                            }
+                                        } else if t.zh {
+                                            format!("最近 {} / {total} 条消息", total - start)
+                                        } else {
+                                            format!("Latest {} of {total} messages", total - start)
+                                        }),
+                                )
+                                .child(
+                                    action_btn(
+                                        "ov-drw-toggle-all-msgs",
+                                        None,
+                                        toggle_lbl,
+                                        false,
+                                        t,
+                                    )
+                                    .flex_none()
+                                    .h(px(22.0))
+                                    .text_size(px(11.0))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.pages.overview.drawer_show_all_messages =
+                                                !this.pages.overview.drawer_show_all_messages;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
                         );
                     }
                     for msg in &s.messages[start..] {
+                        let format_body = |raw: &str| {
+                            if show_all {
+                                raw.trim().to_owned()
+                            } else {
+                                truncate_preview(raw, MAX_MESSAGE_CHARS)
+                            }
+                        };
                         let (role, content) = match msg {
-                            Message::User(txt) => (
-                                t.tr("User", "用户"),
-                                truncate_preview(txt, MAX_MESSAGE_CHARS),
-                            ),
-                            Message::Assistant(txt) => (
-                                t.tr("Agent", "智能体"),
-                                truncate_preview(txt, MAX_MESSAGE_CHARS),
-                            ),
+                            Message::User(txt) => (t.tr("User", "用户"), format_body(txt)),
+                            Message::Assistant(txt) => (t.tr("Agent", "智能体"), format_body(txt)),
                             Message::Tool { title, body, .. } => {
                                 let combined = if body.trim().is_empty() {
                                     title.clone()
                                 } else {
                                     format!("{title}\n{body}")
                                 };
-                                (
-                                    t.tr("Tool", "工具"),
-                                    truncate_preview(&combined, MAX_MESSAGE_CHARS),
-                                )
+                                (t.tr("Tool", "工具"), format_body(&combined))
                             }
                             Message::Permission { title, detail, .. } => (
                                 t.tr("Approval", "审批"),
-                                truncate_preview(&format!("{title}: {detail}"), MAX_MESSAGE_CHARS),
+                                format_body(&format!("{title}: {detail}")),
                             ),
                             Message::Deck => (
                                 t.tr("Artifact", "产物"),
@@ -454,12 +494,7 @@ impl Workbench {
                                 .child(meta_parts.join(" · ")),
                         );
                     }
-                    for (name, state, rounds) in self
-                        .live_tasks
-                        .task_steps_summary(task_id)
-                        .into_iter()
-                        .take(MAX_DRAWER_STEPS)
-                    {
+                    for (name, state, rounds) in self.live_tasks.task_steps_summary(task_id) {
                         task_card = task_card.child(render_step_row(name, state, rounds, t));
                     }
                 } else {
@@ -642,7 +677,7 @@ impl Workbench {
             }
 
             if !has_detail {
-                let sess_id_btn = item.session_id.clone();
+                let item_open = item.clone();
                 body = body.child(
                     surface_card(t)
                         .p(px(12.0))
@@ -670,7 +705,7 @@ impl Workbench {
                             .text_size(px(11.5))
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.open_inbox_session(&sess_id_btn, window, cx);
+                                    this.open_overview_inbox_item(&item_open, window, cx);
                                 },
                             )),
                         ),
@@ -733,7 +768,7 @@ impl Workbench {
                     )),
             );
         } else {
-            for (name, state, rounds) in steps.into_iter().take(MAX_DRAWER_STEPS) {
+            for (name, state, rounds) in steps {
                 steps_card = steps_card.child(render_step_row(name, state, rounds, t));
             }
         }

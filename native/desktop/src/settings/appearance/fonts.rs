@@ -1,15 +1,30 @@
 use super::*;
 use gpui::{
-    Anchor, Entity, Font, FontFallbacks, KeyDownEvent, ScrollStrategy, Subscription,
+    Anchor, Entity, Font, FontFallbacks, FontFeatures, KeyDownEvent, ScrollStrategy, Subscription,
     UniformListScrollHandle, anchored, deferred, font, point, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 // Only the finite list reported by the local text system is interned. Arbitrary typed
 // names, including unavailable faces restored from another machine, stay in Settings.
 static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
 static MONO: OnceLock<Vec<String>> = OnceLock::new();
+
+static CODE_LIGATURES_ON: LazyLock<FontFeatures> = LazyLock::new(|| {
+    FontFeatures(Arc::new(vec![
+        ("calt".into(), 1),
+        ("liga".into(), 1),
+        ("clig".into(), 1),
+    ]))
+});
+static CODE_LIGATURES_OFF: LazyLock<FontFeatures> = LazyLock::new(|| {
+    FontFeatures(Arc::new(vec![
+        ("calt".into(), 0),
+        ("liga".into(), 0),
+        ("clig".into(), 0),
+    ]))
+});
 
 #[derive(Default)]
 pub(super) struct FontState {
@@ -71,7 +86,10 @@ impl Settings {
         FAMILIES
             .get()
             .and_then(|all| all.iter().find(|name| name.eq_ignore_ascii_case(value)))
-            .map_or(fallback, String::as_str)
+            .map_or_else(
+                || self.themed_font_family(key).unwrap_or(fallback),
+                String::as_str,
+            )
     }
 
     fn face(&self, family: &'static str, cjk_key: &str) -> Font {
@@ -86,8 +104,18 @@ impl Settings {
         self.face(self.ui_family(), "uiCjk")
     }
 
+    pub(crate) fn code_font_features(&self) -> FontFeatures {
+        if self.code_ligatures {
+            CODE_LIGATURES_ON.clone()
+        } else {
+            CODE_LIGATURES_OFF.clone()
+        }
+    }
+
     pub(crate) fn code_font(&self) -> Font {
-        self.face(self.code_family(), "codeCjk")
+        let mut face = self.face(self.code_family(), "codeCjk");
+        face.features = self.code_font_features();
+        face
     }
 
     pub(crate) fn prose_font(&self) -> Font {
@@ -737,5 +765,53 @@ mod tests {
         }
         assert!(!valid_family(&"a".repeat(101)));
         assert!(valid_family("Maple Mono NF CN"));
+    }
+
+    #[test]
+    fn code_font_applies_ligature_features_and_respects_cjk_and_theme_family() {
+        let mut settings = Settings::default();
+        assert!(!settings.code_ligatures);
+        let off = settings.code_font();
+        assert_eq!(off.family.as_ref(), "JetBrains Mono");
+        assert_eq!(off.features.is_calt_enabled(), Some(false));
+        assert!(
+            off.features
+                .tag_value_list()
+                .iter()
+                .any(|(tag, value)| tag == "liga" && *value == 0)
+        );
+        assert!(
+            off.features
+                .tag_value_list()
+                .iter()
+                .any(|(tag, value)| tag == "clig" && *value == 0)
+        );
+
+        settings.code_ligatures = true;
+        settings
+            .fonts
+            .insert("codeCjk".into(), "Noto Sans SC".into());
+        let on = settings.code_font();
+        assert_eq!(on.features.is_calt_enabled(), Some(true));
+        assert!(
+            on.features
+                .tag_value_list()
+                .iter()
+                .any(|(tag, value)| tag == "liga" && *value == 1)
+        );
+        assert!(on.fallbacks.is_some());
+        // UI and prose fonts keep default OpenType features unaffected by code_ligatures.
+        assert!(settings.ui_font().features.tag_value_list().is_empty());
+        assert!(settings.prose_font().features.tag_value_list().is_empty());
+
+        // An unavailable user font falls back to the active theme's font before the built-in face.
+        settings.set_test_theme_prose_font("source-serif-4");
+        assert_eq!(settings.prose_family(), "Source Serif 4");
+        settings
+            .fonts
+            .insert("prose".into(), "Missing Face From Other Host".into());
+        assert_eq!(settings.prose_family(), "Source Serif 4");
+        settings.fonts.insert("prose".into(), "Manrope".into());
+        assert_eq!(settings.prose_family(), "Manrope");
     }
 }

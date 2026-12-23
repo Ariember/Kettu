@@ -40,6 +40,16 @@ impl StepRoundKey {
     }
 }
 
+pub(super) const MAX_STEP_ATTACHMENTS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StepAttachmentDraft {
+    pub(super) kind: String,
+    pub(super) name: String,
+    pub(super) path: String,
+    pub(super) mime_type: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PersonDraft {
     pub(super) text: String,
@@ -118,6 +128,7 @@ pub(super) struct DraftStore {
     person_drafts: BTreeMap<RoundKey, PersonDraft>,
     retry_notes: BTreeMap<StepRoundKey, String>,
     step_actions: BTreeMap<StepRoundKey, String>,
+    step_attachments: BTreeMap<(String, String), Vec<StepAttachmentDraft>>,
     task_notes: BTreeMap<String, String>,
 }
 
@@ -258,11 +269,54 @@ impl DraftStore {
         self.task_notes.get(task_id).cloned().unwrap_or_default()
     }
 
+    pub(super) fn attachments(&self, task_id: &str, step_id: &str) -> &[StepAttachmentDraft] {
+        self.step_attachments
+            .get(&(task_id.to_owned(), step_id.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn add_attachments(
+        &mut self,
+        task_id: &str,
+        step_id: &str,
+        items: Vec<StepAttachmentDraft>,
+    ) {
+        if task_id.is_empty() || step_id.is_empty() || items.is_empty() {
+            return;
+        }
+        let entry = self
+            .step_attachments
+            .entry((task_id.to_owned(), step_id.to_owned()))
+            .or_default();
+        for item in items {
+            if entry.len() >= MAX_STEP_ATTACHMENTS {
+                break;
+            }
+            if !entry.iter().any(|existing| existing.path == item.path) {
+                entry.push(item);
+            }
+        }
+    }
+
+    pub(super) fn remove_attachment(&mut self, task_id: &str, step_id: &str, idx: usize) {
+        let key = (task_id.to_owned(), step_id.to_owned());
+        if let Some(list) = self.step_attachments.get_mut(&key) {
+            if idx < list.len() {
+                list.remove(idx);
+            }
+            if list.is_empty() {
+                self.step_attachments.remove(&key);
+            }
+        }
+    }
+
     pub(super) fn has_any_draft(&self) -> bool {
         self.review_notes.values().any(|s| !s.trim().is_empty())
             || self.person_drafts.values().any(|d| !d.is_empty())
             || self.retry_notes.values().any(|s| !s.trim().is_empty())
             || self.step_actions.values().any(|s| !s.trim().is_empty())
+            || self.step_attachments.values().any(|v| !v.is_empty())
             || self.task_notes.values().any(|s| !s.trim().is_empty())
     }
 
@@ -273,6 +327,7 @@ impl DraftStore {
         self.person_drafts.retain(|k, _| k.task_id != task_id);
         self.retry_notes.retain(|k, _| k.task_id != task_id);
         self.step_actions.retain(|k, _| k.task_id != task_id);
+        self.step_attachments.retain(|(tid, _), _| tid != task_id);
     }
 
     pub(super) fn prune_to_known_tasks(&mut self, valid_task_ids: &HashSet<&str>) {
@@ -288,6 +343,8 @@ impl DraftStore {
             .retain(|k, _| valid_task_ids.contains(k.task_id.as_str()));
         self.step_actions
             .retain(|k, _| valid_task_ids.contains(k.task_id.as_str()));
+        self.step_attachments
+            .retain(|(tid, _), _| valid_task_ids.contains(tid.as_str()));
     }
 
     pub(super) fn prune_for_view(&mut self, view: &TaskView) {
@@ -373,6 +430,8 @@ impl DraftStore {
             ActionKind::Answer | ActionKind::TriggerInput => {
                 if let (Some(sid), Some(rid)) = (step_id, round_id) {
                     self.person_drafts.remove(&RoundKey::new(task_id, sid, rid));
+                    self.step_attachments
+                        .remove(&(task_id.to_owned(), sid.to_owned()));
                 }
             }
             ActionKind::Retry => {
@@ -385,6 +444,8 @@ impl DraftStore {
                 if let Some(sid) = step_id {
                     self.step_actions
                         .remove(&StepRoundKey::new(task_id, sid, round_id));
+                    self.step_attachments
+                        .remove(&(task_id.to_owned(), sid.to_owned()));
                 }
             }
             ActionKind::ReopenRound => {
@@ -400,16 +461,25 @@ impl DraftStore {
             ActionKind::Note => {
                 self.task_notes.remove(task_id);
             }
-            ActionKind::Cancel => {
+            ActionKind::Cancel | ActionKind::Delete | ActionKind::Archive => {
                 self.task_notes.remove(task_id);
                 self.review_notes.retain(|k, _| k.task_id != task_id);
                 self.person_drafts.retain(|k, _| k.task_id != task_id);
                 self.retry_notes.retain(|k, _| k.task_id != task_id);
+                self.step_attachments.retain(|(tid, _), _| tid != task_id);
             }
             ActionKind::Pin
             | ActionKind::Update
+            | ActionKind::Restore
             | ActionKind::ClearAsking
-            | ActionKind::SaveWorkflow => {}
+            | ActionKind::RunLocal
+            | ActionKind::ExtendSendBackLimit
+            | ActionKind::ExtendCircuitBreaker
+            | ActionKind::IgnorePlanLimits
+            | ActionKind::SetAutoPool
+            | ActionKind::AllowSharedReview
+            | ActionKind::SaveWorkflow
+            | ActionKind::PublishWorkflow => {}
         }
     }
 }
@@ -922,6 +992,39 @@ mod tests {
                 ..Default::default()
             },
         );
+        assert!(!store.has_any_draft());
+    }
+
+    #[test]
+    fn step_attachments_dedupe_cap_and_clear_on_submit() {
+        let mut store = DraftStore::default();
+        let make = |n: usize| StepAttachmentDraft {
+            kind: "file".into(),
+            name: format!("doc-{n}.txt"),
+            path: format!("/tmp/doc-{n}.txt"),
+            mime_type: Some("text/plain".into()),
+        };
+        store.add_attachments("t1", "plan", vec![make(1), make(1), make(2)]);
+        assert_eq!(store.attachments("t1", "plan").len(), 2);
+        assert!(store.has_any_draft());
+
+        store.add_attachments("t1", "plan", (3..=12).map(make).collect());
+        assert_eq!(store.attachments("t1", "plan").len(), MAX_STEP_ATTACHMENTS);
+
+        store.remove_attachment("t1", "plan", 0);
+        assert_eq!(
+            store.attachments("t1", "plan").len(),
+            MAX_STEP_ATTACHMENTS - 1
+        );
+
+        store.clear_after_action(
+            "t1",
+            ActionKind::TriggerInput,
+            Some("plan"),
+            Some("r1"),
+            false,
+        );
+        assert!(store.attachments("t1", "plan").is_empty());
         assert!(!store.has_any_draft());
     }
 }

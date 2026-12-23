@@ -120,7 +120,7 @@ export interface ParsedRunReplyRequest {
 }
 
 export function parseRunReplyRequest(raw: Record<string, unknown>): ParsedRunReplyRequest {
-  if (raw.confirmed !== true) invalidTerminalRequest()
+  if (raw.confirmed !== undefined && raw.confirmed !== true) invalidTerminalRequest()
   if (typeof raw.notify !== 'boolean') invalidTerminalRequest()
   const { anchor } = raw
   if (
@@ -135,6 +135,61 @@ export function parseRunReplyRequest(raw: Record<string, unknown>): ParsedRunRep
   const command = normalizeReplyCommand(raw.command)
   if (command === null) invalidTerminalRequest()
   return { anchor, command, notify: raw.notify }
+}
+
+const MAX_RELATIVE_FOLDER_CHARS = 512
+
+/**
+ * Validates and normalizes an optional relative subfolder inside the session workspace for
+ * `create`. Backslashes are normalized to POSIX `/` separators so Windows clients targeting
+ * POSIX remote hosts and POSIX clients targeting Windows remote hosts both resolve reliably via
+ * `ProjectRegistry.folderIn` on the host. Returns `undefined` for the workspace root (`.`).
+ */
+export function parseCreateFolder(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  if (
+    typeof raw !== 'string' ||
+    raw.length > MAX_RELATIVE_FOLDER_CHARS ||
+    /[\p{Cc}\ud800-\udfff]/u.test(raw) ||
+    UNICODE_TAG.test(raw)
+  ) {
+    invalidTerminalRequest()
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/.test(trimmed)) {
+    invalidTerminalRequest()
+  }
+  const parts: string[] = []
+  for (const segment of trimmed.split(/[\\/]+/)) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') invalidTerminalRequest()
+    parts.push(segment)
+  }
+  return parts.length > 0 ? parts.join('/') : undefined
+}
+
+/**
+ * Validates an optional Put-in-terminal command (`run: false` only, never auto-executed)
+ * matching upstream `run-in-terminal` (`createTerminal(..., { text, run: false })`).
+ */
+export function parsePutCommand(raw: unknown): { text: string; run: false } | undefined {
+  if (raw === undefined) return undefined
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalidTerminalRequest()
+  const record = raw as Record<string, unknown>
+  if (Object.keys(record).some((key) => key !== 'text' && key !== 'run')) {
+    invalidTerminalRequest()
+  }
+  if (record.run !== false) invalidTerminalRequest()
+  const text = normalizeReplyCommand(record.text)
+  if (text === null) invalidTerminalRequest()
+  return { text, run: false }
+}
+
+export function parseRunProjectScriptRequest(raw: Record<string, unknown>): { scriptId: string } {
+  const { scriptId } = raw
+  if (!isNonEmptyId(scriptId)) invalidTerminalRequest()
+  return { scriptId }
 }
 
 export function agentFailure(code: TerminalCallErrorCode, message: string): TerminalCallAnswer {

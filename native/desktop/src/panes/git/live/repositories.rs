@@ -1,52 +1,12 @@
-use super::{
-    MONO_FONT, badge, empty, file_name, git_line_tab, hint, icon_tool_btn, line_bar, line_counts,
-    pane_btn, parent_folder, worktree_info_btn,
-};
+use super::{empty, hint, pane_btn, worktree_info_btn};
 use crate::{
     Workbench,
-    git_live::{
-        Diff, RepoEntry, RepoSource, Request, State, SubRepo, SubRepoPage, SubRepoSnapshot,
-        SubRepoState,
-    },
+    git_live::{RepoEntry, RepoSource, Request, State, SubRepoSnapshot, SubRepoState},
     ui::{Theme, col, icon, row},
+    worktrees_live::AddableWorktreeRepo,
 };
-use gpui::{
-    Context, Div, FontWeight, ListHorizontalSizingBehavior, div, list, prelude::*, px, uniform_list,
-};
+use gpui::{Context, Div, FontWeight, div, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
-use std::ops::Range;
-
-fn subrepo_branch_label(repo: &SubRepo, t: Theme) -> String {
-    if repo.detached {
-        let oid = repo
-            .oid
-            .as_deref()
-            .unwrap_or_default()
-            .chars()
-            .take(8)
-            .collect::<String>();
-        format!("{} {oid}", t.tr("Detached HEAD", "HEAD 已分离"))
-    } else {
-        repo.branch
-            .clone()
-            .unwrap_or_else(|| t.tr("No commits yet", "尚无提交").to_owned())
-    }
-}
-
-fn readonly_pill(t: Theme) -> Div {
-    div()
-        .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .text_size(px(10.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.c("text-secondary"))
-        .child(t.tr("Read-only", "只读"))
-}
 
 fn repo_meta_label(entry: &RepoEntry, width: f32, t: Theme) -> String {
     if entry.failed {
@@ -98,9 +58,9 @@ fn repo_entry_row(
     } else if let Some(location) = &entry.location {
         Some(location.clone())
     } else if entry.source == RepoSource::Added {
-        Some(t.tr("Added · Read-only", "已添加 · 只读").to_owned())
+        Some(t.tr("Added repository", "已添加仓库").to_owned())
     } else {
-        Some(t.tr("Read-only", "只读").to_owned())
+        None
     };
     let meta = repo_meta_label(entry, opts.width, t);
     let is_root = entry.is_root;
@@ -178,17 +138,157 @@ fn repo_entry_row(
         })
 }
 
+fn scan_controls(
+    id_prefix: &'static str,
+    state: &State,
+    can_manage_repos: bool,
+    t: Theme,
+    cx: &Context<Workbench>,
+) -> Div {
+    let locked = state.writing() || state.dialog.is_some();
+    let scanning = state.deep_scan.as_ref();
+
+    let mut actions = row().w_full().flex_wrap().gap(px(5.)).items_center();
+
+    if let Some(progress) = scanning {
+        let status = if t.zh {
+            format!(
+                "正在深度扫描… 已扫 {} / {} 目录 · 发现 {}",
+                progress.scanned_dirs, progress.max_dirs, progress.found_count
+            )
+        } else {
+            format!(
+                "Deep scanning… {}/{} dirs · {} found",
+                progress.scanned_dirs, progress.max_dirs, progress.found_count
+            )
+        };
+        actions = actions.child(hint(status, t).flex_1()).child(
+            pane_btn(
+                (id_prefix, 1usize),
+                Some("Cancel01Icon"),
+                t.tr("Cancel", "取消"),
+                false,
+                false,
+                t,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.live_git.cancel_deep_scan();
+                cx.notify();
+            })),
+        );
+        return actions;
+    }
+
+    if can_manage_repos {
+        actions = actions
+            .child(
+                pane_btn(
+                    (id_prefix, 2usize),
+                    Some("FolderOpenIcon"),
+                    t.tr("Add repository…", "添加仓库…"),
+                    false,
+                    locked,
+                    t,
+                )
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_git_repository(cx);
+                    }))
+                }),
+            )
+            .child(
+                pane_btn(
+                    (id_prefix, 3usize),
+                    Some("Search01Icon"),
+                    t.tr("Deep scan", "深度扫描"),
+                    false,
+                    locked,
+                    t,
+                )
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.live_git.deep_scan_repositories();
+                        cx.notify();
+                    }))
+                }),
+            )
+            .child(
+                pane_btn(
+                    (id_prefix, 4usize),
+                    Some("RefreshIcon"),
+                    t.tr("Rescan", "重新扫描"),
+                    false,
+                    locked,
+                    t,
+                )
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.live_git.rescan_repositories();
+                        cx.notify();
+                    }))
+                }),
+            );
+    } else {
+        actions = actions.child(
+            pane_btn(
+                (id_prefix, 5usize),
+                Some("RefreshIcon"),
+                t.tr("Refresh list", "刷新列表"),
+                false,
+                locked,
+                t,
+            )
+            .when(!locked, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.live_git.refresh_repositories();
+                    cx.notify();
+                }))
+            }),
+        );
+    }
+
+    actions
+}
+
+pub(super) fn empty_repo_actions(
+    state: &State,
+    can_manage_repos: bool,
+    t: Theme,
+    cx: &Context<Workbench>,
+) -> Option<Div> {
+    if !can_manage_repos && state.deep_scan.is_none() {
+        return None;
+    }
+    Some(
+        col()
+            .w_full()
+            .max_w(px(320.))
+            .gap(px(6.))
+            .items_center()
+            .child(scan_controls(
+                "git-empty-repo-scan",
+                state,
+                can_manage_repos,
+                t,
+                cx,
+            )),
+    )
+}
+
 pub(super) fn switcher_bar(
     state: &State,
+    can_manage_repos: bool,
+    addable_worktree_repos: &[AddableWorktreeRepo],
+    adding_worktree_repo: bool,
     width: f32,
     t: Theme,
     cx: &Context<Workbench>,
 ) -> Option<Div> {
     let list = state.repositories.as_ref()?;
-    if !list.show_switcher {
+    if !list.show_switcher && state.deep_scan.is_none() && addable_worktree_repos.is_empty() {
         return None;
     }
-    let locked = state.writing() || state.confirmation.is_some();
+    let locked = state.writing() || state.dialog.is_some();
     let active_sub = state.active_subrepo.as_ref();
     let current_name = if let Some(sub) = active_sub {
         sub.name.clone()
@@ -237,10 +337,7 @@ pub(super) fn switcher_bar(
                     "请先完成当前 Git 操作或确认后再切换仓库",
                 )
             } else {
-                t.tr(
-                    "Switch repository (nested repos are read-only)",
-                    "切换仓库（子仓库为只读）",
-                )
+                t.tr("Switch repository", "切换仓库")
             };
             Tooltip::new(text).build(window, cx)
         })
@@ -254,10 +351,9 @@ pub(super) fn switcher_bar(
                 .font_weight(FontWeight::MEDIUM)
                 .child(current_name),
         )
-        .when_some(current_location.filter(|_| width >= 380.), |d, loc| {
+        .when_some(current_location.filter(|_| width >= 360.), |d, loc| {
             d.child(hint(loc, t).text_size(px(11.)))
         })
-        .when(active_sub.is_some(), |d| d.child(readonly_pill(t)))
         .when_some(count_badge.filter(|_| width >= 300.), |d, badge_text| {
             d.child(hint(badge_text, t).text_size(px(11.)))
         })
@@ -299,6 +395,15 @@ pub(super) fn switcher_bar(
             });
 
     let mut container = col().w_full().flex_none().gap(px(5.)).child(bar);
+    if state.deep_scan.is_some() && !state.repo_menu_open {
+        container = container.child(scan_controls(
+            "git-repo-inline-scan",
+            state,
+            can_manage_repos,
+            t,
+            cx,
+        ));
+    }
     if state.repo_menu_open && !locked {
         let mut menu = col()
             .w_full()
@@ -357,43 +462,42 @@ pub(super) fn switcher_bar(
             ));
         }
 
+        if !addable_worktree_repos.is_empty() {
+            menu = menu.child(addable_worktree_section(
+                "git-repo-menu-add-wt",
+                addable_worktree_repos,
+                adding_worktree_repo || locked,
+                t,
+                cx,
+            ));
+        }
+
         menu = menu.child(
-            row()
+            col()
                 .w_full()
-                .pt(px(4.))
+                .pt(px(5.))
                 .px(px(4.))
-                .gap(px(6.))
+                .gap(px(4.))
                 .border_t_1()
                 .border_color(t.c("border-subtle"))
                 .when(list.omitted > 0, |d| {
                     let count = list.omitted;
-                    d.child(
-                        hint(
-                            if t.zh {
-                                format!("另有 {count} 个仓库未显示")
-                            } else {
-                                format!("{count} more repositories not shown")
-                            },
-                            t,
-                        )
-                        .flex_1(),
-                    )
-                })
-                .when(list.omitted == 0, |d| d.child(div().flex_1()))
-                .child(
-                    pane_btn(
-                        "git-repo-refresh-list",
-                        Some("RefreshIcon"),
-                        t.tr("Refresh list", "刷新列表"),
-                        false,
-                        false,
+                    d.child(hint(
+                        if t.zh {
+                            format!("另有 {count} 个仓库未显示")
+                        } else {
+                            format!("{count} more repositories not shown")
+                        },
                         t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_git.refresh_repositories();
-                        cx.notify();
-                    })),
-                ),
+                    ))
+                })
+                .child(scan_controls(
+                    "git-repo-menu-scan",
+                    state,
+                    can_manage_repos,
+                    t,
+                    cx,
+                )),
         );
         container = container.child(menu);
     }
@@ -401,18 +505,88 @@ pub(super) fn switcher_bar(
     Some(container)
 }
 
+fn addable_worktree_section(
+    id_prefix: &'static str,
+    repos: &[AddableWorktreeRepo],
+    disabled: bool,
+    t: Theme,
+    cx: &Context<Workbench>,
+) -> Div {
+    let mut section = col()
+        .w_full()
+        .pt(px(5.))
+        .gap(px(2.))
+        .border_t_1()
+        .border_color(t.c("border-subtle"))
+        .child(
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr("Other project repositories", "项目中的其他仓库")),
+        );
+    for (idx, repo) in repos.iter().enumerate() {
+        let handle = repo.handle.clone();
+        let location = repo.location.clone();
+        let name = repo.name.clone();
+        section = section.child(
+            row()
+                .id((id_prefix, idx))
+                .w_full()
+                .min_h(px(30.))
+                .px(px(7.))
+                .py(px(4.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_git.repo_menu_open = false;
+                            this.add_worktree_repository(handle.clone(), cx);
+                        }))
+                })
+                .when(disabled, |d| d.opacity(0.55))
+                .child(icon("Add01Icon", 13., t.c("text-tertiary")))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(name),
+                        )
+                        .when_some(location, |d, loc| d.child(hint(loc, t).text_size(px(10.5)))),
+                )
+                .child(hint(t.tr("Add", "添加"), t).text_size(px(10.5))),
+        );
+    }
+    section
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn container_root(
     state: &State,
     has_worktree: bool,
+    can_manage_repos: bool,
+    addable_worktree_repos: &[AddableWorktreeRepo],
+    adding_worktree_repo: bool,
     width: f32,
     t: Theme,
     cx: &Context<Workbench>,
 ) -> Option<Div> {
     let list = state.repositories.as_ref()?;
-    if !list.show_switcher {
+    if !list.show_switcher && addable_worktree_repos.is_empty() {
         return None;
     }
-    let locked = state.writing() || state.confirmation.is_some();
+    let locked = state.writing() || state.dialog.is_some();
     let mut rows = col().w_full().gap(px(3.));
     for (index, entry) in list.repositories.iter().enumerate() {
         rows = rows.child(repo_entry_row(
@@ -428,13 +602,33 @@ pub(super) fn container_root(
             cx,
         ));
     }
+    if !addable_worktree_repos.is_empty() {
+        rows = rows.child(addable_worktree_section(
+            "git-container-add-wt",
+            addable_worktree_repos,
+            adding_worktree_repo || locked,
+            t,
+            cx,
+        ));
+    }
     Some(
         col()
             .size_full()
             .min_h_0()
             .p(px(10.))
             .gap(px(8.))
-            .when_some(switcher_bar(state, width, t, cx), |d, bar| d.child(bar))
+            .when_some(
+                switcher_bar(
+                    state,
+                    can_manage_repos,
+                    addable_worktree_repos,
+                    adding_worktree_repo,
+                    width,
+                    t,
+                    cx,
+                ),
+                |d, bar| d.child(bar),
+            )
             .child(
                 col()
                     .w_full()
@@ -453,8 +647,8 @@ pub(super) fn container_root(
                     )
                     .child(hint(
                         t.tr(
-                            "Select a nested repository below to inspect status, diffs, and commits read-only.",
-                            "可选择下方子仓库以只读方式查看状态、差异与提交记录。",
+                            "Select a repository below to inspect diffs, switch branches, commit, sync, or manage PRs.",
+                            "选择下方子仓库即可查看差异、切换分支、提交、同步或管理拉取请求。",
                         ),
                         t,
                     )),
@@ -465,131 +659,34 @@ pub(super) fn container_root(
                     .flex_1()
                     .min_h_0()
                     .gap(px(4.))
-                    .child(hint(
-                        t.tr("Repositories (read-only)", "子仓库（只读）"),
-                        t,
-                    ))
+                    .child(hint(t.tr("Repositories", "仓库列表"), t))
                     .child(rows),
             )
-            .child(
-                row()
-                    .w_full()
-                    .flex_none()
-                    .gap(px(6.))
-                    .child(
-                        pane_btn(
-                            "git-container-refresh",
-                            Some("RefreshIcon"),
-                            t.tr("Refresh", "刷新"),
-                            false,
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_git.refresh();
-                            cx.notify();
-                        })),
-                    )
-                    .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
-            ),
+            .child(scan_controls(
+                "git-container-scan",
+                state,
+                can_manage_repos,
+                t,
+                cx,
+            ))
+            .when(has_worktree, |d| {
+                d.child(row().w_full().child(worktree_info_btn(t, cx)))
+            }),
     )
 }
 
-pub(super) fn subrepo_workspace(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn subrepo_unavailable(
     state: &State,
     sub: &SubRepoState,
-    has_worktree: bool,
+    can_manage_repos: bool,
+    addable_worktree_repos: &[AddableWorktreeRepo],
+    adding_worktree_repo: bool,
     width: f32,
-    height: f32,
     t: Theme,
     cx: &Context<Workbench>,
 ) -> Div {
-    let locked = state.writing() || state.confirmation.is_some();
-    let on_changes = sub.page == SubRepoPage::Changes;
-    let on_commits = matches!(sub.page, SubRepoPage::Commits | SubRepoPage::Commit { .. });
-    let change_count = sub.repo().map_or(0, |repo| repo.files.len() + repo.omitted);
-    let commit_count = sub.repo().map_or(0, |repo| repo.commits.len());
-
-    let tabs = row()
-        .w_full()
-        .flex_none()
-        .h(px(34.))
-        .gap(px(if width >= 340. { 12. } else { 8. }))
-        .px(px(10.))
-        .border_b_1()
-        .border_color(t.c("border-subtle"))
-        .child(git_line_tab(
-            "git-subrepo-tab-changes",
-            t.tr("Changes", "更改"),
-            (change_count > 0 && width >= 320.).then(|| change_count.to_string()),
-            on_changes,
-            t,
-            cx.listener(|this, _, _, cx| {
-                this.live_git.subrepo_navigate(SubRepoPage::Changes);
-                cx.notify();
-            }),
-        ))
-        .child(git_line_tab(
-            "git-subrepo-tab-commits",
-            t.tr("Commits", "提交"),
-            (commit_count > 0 && width >= 360.).then(|| commit_count.to_string()),
-            on_commits,
-            t,
-            cx.listener(|this, _, _, cx| {
-                this.live_git.subrepo_navigate(SubRepoPage::Commits);
-                cx.notify();
-            }),
-        ))
-        .child(div().flex_1())
-        .when(has_worktree, |d| {
-            d.child(
-                icon_tool_btn("git-subrepo-worktree-info", "GitForkIcon", false, false, t)
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(t.tr("Worktree info", "工作树信息")).build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_live_worktree_info(window, cx);
-                    })),
-            )
-        })
-        .child(
-            icon_tool_btn("git-subrepo-refresh", "RefreshIcon", false, locked, t)
-                .tooltip(move |window, cx| {
-                    Tooltip::new(t.tr("Refresh repository", "刷新子仓库")).build(window, cx)
-                })
-                .when(!locked, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| {
-                        this.live_git.refresh_subrepo();
-                        cx.notify();
-                    }))
-                }),
-        );
-
-    let readonly_notice = row()
-        .w_full()
-        .flex_none()
-        .gap(px(6.))
-        .px(px(8.))
-        .py(px(6.))
-        .rounded(px(8.))
-        .bg(t.c("bg-subtle"))
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .child(readonly_pill(t))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(11.))
-                .text_color(t.c("text-secondary"))
-                .child(t.tr(
-                    "Nested repo is read-only. Return to root to commit, switch, or sync.",
-                    "子仓库仅支持只读查看；提交、切换分支或同步请返回根项目。",
-                )),
-        );
-
-    let content = match &sub.status {
+    let body = match &sub.status {
         None if state.failure == Some(Request::SubrepoStatus) => subrepo_error(
             t.tr("Could not load repository status.", "无法读取子仓库状态。"),
             true,
@@ -621,21 +718,27 @@ pub(super) fn subrepo_workspace(
             t,
             cx,
         ),
-        Some(SubRepoSnapshot::Repo(repo)) => subrepo_body(state, sub, repo, width, height, t, cx),
+        Some(SubRepoSnapshot::Repo(_)) => div(),
     };
-
-    col().size_full().min_h_0().child(tabs).child(
-        col()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .px(px(10.))
-            .py(px(8.))
-            .gap(px(6.))
-            .when_some(switcher_bar(state, width, t, cx), |d, bar| d.child(bar))
-            .child(readonly_notice)
-            .child(content),
-    )
+    col()
+        .size_full()
+        .min_h_0()
+        .px(px(10.))
+        .py(px(8.))
+        .gap(px(6.))
+        .when_some(
+            switcher_bar(
+                state,
+                can_manage_repos,
+                addable_worktree_repos,
+                adding_worktree_repo,
+                width,
+                t,
+                cx,
+            ),
+            |d, bar| d.child(bar),
+        )
+        .child(body)
 }
 
 fn subrepo_error(message: &'static str, failed: bool, t: Theme, cx: &Context<Workbench>) -> Div {
@@ -694,532 +797,4 @@ fn subrepo_error(message: &'static str, failed: bool, t: Theme, cx: &Context<Wor
                     })),
                 ),
         )
-}
-
-fn subrepo_body(
-    state: &State,
-    sub: &SubRepoState,
-    repo: &SubRepo,
-    width: f32,
-    height: f32,
-    t: Theme,
-    cx: &Context<Workbench>,
-) -> Div {
-    let branch_header = row()
-        .w_full()
-        .flex_none()
-        .h(px(28.))
-        .gap(px(6.))
-        .child(
-            row()
-                .min_w_0()
-                .h(px(26.))
-                .gap(px(6.))
-                .px(px(8.))
-                .rounded(px(8.))
-                .bg(t.c("bg-subtle"))
-                .child(icon(
-                    if repo.detached {
-                        "GitCommitIcon"
-                    } else {
-                        "GitBranchIcon"
-                    },
-                    13.5,
-                    t.c("text-tertiary"),
-                ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(12.))
-                        .child(subrepo_branch_label(repo, t)),
-                ),
-        )
-        .when_some(
-            repo.location.as_ref().filter(|_| width >= 350.),
-            |d, location| d.child(hint(location.clone(), t)),
-        )
-        .child(div().flex_1())
-        .when_some(repo.upstream.as_ref(), |d, upstream| {
-            let name = if width >= 390. {
-                upstream.name.as_str()
-            } else {
-                ""
-            };
-            d.child(hint(
-                format!("{name}  ↑{}  ↓{}", upstream.ahead, upstream.behind),
-                t,
-            ))
-        });
-
-    let blocked = if repo.conflicts != 0 {
-        Some(format!(
-            "{} · {}",
-            t.tr("Conflicts", "冲突"),
-            repo.conflicts
-        ))
-    } else {
-        repo.operation
-            .as_ref()
-            .map(|op| format!("{} · {op}", t.tr("In progress", "操作进行中")))
-    };
-
-    let page = match &sub.page {
-        SubRepoPage::Commits => subrepo_commits(repo, t, cx),
-        SubRepoPage::Changes | SubRepoPage::Commit { .. } => {
-            subrepo_files(state, sub, repo, width, height, t, cx)
-        }
-    };
-
-    col()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .gap(px(6.))
-        .child(branch_header)
-        .when_some(blocked, |d, msg| {
-            d.child(hint(msg, t).text_color(t.c("danger")))
-        })
-        .child(page)
-}
-
-fn subrepo_commits(repo: &SubRepo, t: Theme, cx: &Context<Workbench>) -> Div {
-    if repo.commits.is_empty() {
-        return empty(
-            t.tr("No commits in repository yet", "仓库中尚无提交"),
-            false,
-            false,
-            t,
-            cx,
-        );
-    }
-    let rows = uniform_list(
-        "git-subrepo-commits",
-        repo.commits.len(),
-        cx.processor(move |this, range: Range<usize>, _, cx| {
-            let Some(repo) = this
-                .live_git
-                .active_subrepo
-                .as_ref()
-                .and_then(SubRepoState::repo)
-            else {
-                return Vec::new();
-            };
-            range
-                .filter_map(|index| {
-                    let commit = repo.commits.get(index)?;
-                    let oid = commit.oid.clone();
-                    let short: String = commit.oid.chars().take(7).collect();
-                    Some(
-                        row()
-                            .id(("git-subrepo-commit", index))
-                            .w_full()
-                            .h(px(34.))
-                            .px(px(6.))
-                            .gap(px(8.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.c("bg-hover")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.live_git
-                                    .subrepo_navigate(SubRepoPage::Commit { oid: oid.clone() });
-                                cx.notify();
-                            }))
-                            .child(icon("GitCommitIcon", 14., t.c("text-tertiary")))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .child(commit.subject.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.))
-                                    .text_color(t.c(if commit.pushed {
-                                        "text-tertiary"
-                                    } else {
-                                        "warning"
-                                    }))
-                                    .child(short),
-                            )
-                            .child(icon("ArrowRight01Icon", 12., t.c("text-tertiary"))),
-                    )
-                })
-                .collect::<Vec<_>>()
-        }),
-    );
-    col()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .gap(px(4.))
-        .child(hint(t.tr("Recent commits", "最近提交"), t))
-        .child(rows.flex_1().w_full())
-}
-
-fn subrepo_files(
-    state: &State,
-    sub: &SubRepoState,
-    repo: &SubRepo,
-    width: f32,
-    height: f32,
-    t: Theme,
-    cx: &Context<Workbench>,
-) -> Div {
-    let working = sub.page == SubRepoPage::Changes;
-    let mut body = col().flex_1().min_h_0().w_full().gap(px(6.));
-    if !working {
-        body = body.child(
-            row().w_full().flex_none().gap(px(6.)).child(
-                pane_btn(
-                    "git-subrepo-back-commits",
-                    Some("ArrowTurnBackwardIcon"),
-                    t.tr("Commits", "提交"),
-                    false,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.live_git.subrepo_navigate(SubRepoPage::Commits);
-                    cx.notify();
-                })),
-            ),
-        );
-        let Some(details) = &sub.details else {
-            return body.child(if state.failure == Some(Request::SubrepoDetails) {
-                col()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .child(hint(
-                        t.tr("Could not load commit details.", "无法加载提交详情。"),
-                        t,
-                    ))
-                    .child(
-                        pane_btn(
-                            "git-subrepo-retry-details",
-                            Some("RefreshIcon"),
-                            t.tr("Retry", "重试"),
-                            false,
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_git.retry_read();
-                            cx.notify();
-                        })),
-                    )
-            } else {
-                empty(
-                    t.tr("Loading commit details…", "正在加载提交详情…"),
-                    false,
-                    false,
-                    t,
-                    cx,
-                )
-            });
-        };
-        body = body.child(
-            col()
-                .w_full()
-                .flex_none()
-                .gap(px(3.))
-                .p(px(8.))
-                .rounded(px(8.))
-                .bg(t.c("bg-subtle"))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(details.subject.clone()),
-                )
-                .child(hint(details.author.clone(), t))
-                .when(!details.body.trim().is_empty(), |d| {
-                    d.child(
-                        div()
-                            .pt(px(4.))
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(details.body.clone()),
-                    )
-                }),
-        );
-    }
-
-    let files = sub.files();
-    let omitted = if working {
-        repo.omitted
-    } else {
-        sub.details.as_ref().map_or(0, |d| d.omitted)
-    };
-    if files.is_empty() && omitted == 0 {
-        return body.child(empty(
-            if working {
-                t.tr("Working tree is clean", "工作区干净，没有未提交更改")
-            } else {
-                t.tr("No file changes in this commit", "该提交没有文件更改")
-            },
-            false,
-            false,
-            t,
-            cx,
-        ));
-    }
-
-    if working {
-        body = body.child(
-            row()
-                .w_full()
-                .flex_none()
-                .h(px(24.))
-                .gap(px(7.))
-                .px(px(5.))
-                .child(hint(t.tr("Changed files", "更改的文件"), t))
-                .child(div().flex_1())
-                .child(line_counts(repo.insertions, repo.deletions, t))
-                .when(width > 300., |d| {
-                    d.child(line_bar(repo.insertions, repo.deletions, t))
-                }),
-        );
-    }
-    if omitted > 0 {
-        body = body.child(hint(
-            if t.zh {
-                format!("另有 {omitted} 个文件未显示")
-            } else {
-                format!("{omitted} more files not shown")
-            },
-            t,
-        ));
-    }
-    if let Some(scroll) = &sub.list {
-        let rows = list(
-            scroll.clone(),
-            cx.processor(move |this, index: usize, _, cx| {
-                subrepo_file_row(&this.live_git, index, width, height, t, cx).into_any_element()
-            }),
-        );
-        body = body.child(
-            div()
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(rows.size_full()),
-        );
-    }
-    body
-}
-
-fn subrepo_file_row(
-    state: &State,
-    index: usize,
-    width: f32,
-    height: f32,
-    t: Theme,
-    cx: &Context<Workbench>,
-) -> Div {
-    let Some(sub) = &state.active_subrepo else {
-        return div();
-    };
-    let Some(file) = sub.files().get(index) else {
-        return div();
-    };
-    let open = sub.expanded == Some(index);
-    let name = file_name(&file.path).to_owned();
-    let folder = parent_folder(&file.path).to_owned();
-    let tip = file
-        .old_path
-        .as_ref()
-        .map_or_else(|| file.path.clone(), |p| format!("{p} → {}", file.path));
-
-    let entry = row()
-        .id(("git-subrepo-file-diff", index))
-        .w_full()
-        .h(px(30.))
-        .gap(px(6.))
-        .px(px(5.))
-        .rounded(px(6.))
-        .cursor_pointer()
-        .when(open, |d| d.bg(t.c("bg-selected")))
-        .hover(|s| s.bg(t.c("bg-hover")))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.live_git.subrepo_toggle_diff(index);
-            cx.notify();
-        }))
-        .child(crate::ui::chevron(
-            ("live-git-subrepo-diff-chev", index),
-            open,
-            11.,
-            t.c("text-placeholder"),
-            t,
-        ))
-        .child(badge(file.status, t))
-        .child(
-            row()
-                .min_w_0()
-                .flex_1()
-                .gap(px(5.))
-                .child(div().min_w_0().truncate().text_size(px(12.5)).child(name))
-                .when(!folder.is_empty() && width > 300., |d| {
-                    d.child(hint(folder, t))
-                }),
-        )
-        .when_some(
-            file.insertions.zip(file.deletions),
-            |d, (added, deleted)| d.child(line_counts(added, deleted, t)),
-        );
-
-    col().w_full().child(entry).when(open, |d| {
-        d.child(subrepo_inline_diff(state, sub, height, t, cx))
-    })
-}
-
-fn subrepo_inline_diff(
-    state: &State,
-    sub: &SubRepoState,
-    height: f32,
-    t: Theme,
-    cx: &Context<Workbench>,
-) -> Div {
-    let frame = col()
-        .w_full()
-        .min_w_0()
-        .mb(px(6.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .bg(t.c("bg-code-block"))
-        .overflow_hidden();
-
-    let note = match &sub.diff {
-        None if state.failure == Some(Request::SubrepoDiff) => {
-            return frame.child(
-                row()
-                    .p(px(8.))
-                    .gap(px(6.))
-                    .child(
-                        hint(t.tr("Could not load diff.", "差异加载失败。"), t)
-                            .text_color(t.c("danger")),
-                    )
-                    .child(
-                        pane_btn(
-                            "git-subrepo-retry-diff",
-                            None,
-                            t.tr("Retry", "重试"),
-                            false,
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_git.retry_read();
-                            cx.notify();
-                        })),
-                    ),
-            );
-        }
-        None => t.tr("Loading diff…", "正在加载差异…"),
-        Some(Diff::Binary) => t.tr(
-            "Binary file, no inline preview.",
-            "二进制文件，无法行内预览。",
-        ),
-        Some(Diff::Large) => t.tr(
-            "Too large for an inline preview.",
-            "改动过大，无法行内预览。",
-        ),
-        Some(Diff::Renamed) => t.tr(
-            "Renamed with no content changes.",
-            "文件已重命名，内容无变化。",
-        ),
-        Some(Diff::EmptyAdded) => t.tr("Empty file added.", "已新增空文件。"),
-        Some(Diff::EmptyDeleted) => t.tr("Empty file deleted.", "已删除空文件。"),
-        Some(Diff::Same) => t.tr("No text difference to show.", "没有可显示的文本差异。"),
-        Some(Diff::Masked) => t.tr("Sensitive content hidden.", "已隐藏敏感内容。"),
-        Some(Diff::Text {
-            rows,
-            truncated,
-            masked,
-        }) => {
-            let widest = rows
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, r)| r.2.len())
-                .map(|(i, _)| i);
-            let viewport = (rows.len() as f32 * 21.).min((height * 0.45).clamp(84., 360.));
-            let lines = uniform_list(
-                ("git-subrepo-diff", sub.expanded.unwrap_or_default()),
-                rows.len(),
-                cx.processor(move |this, range: Range<usize>, _, _| {
-                    let Some(Diff::Text { rows, .. }) = this
-                        .live_git
-                        .active_subrepo
-                        .as_ref()
-                        .and_then(|s| s.diff.as_ref())
-                    else {
-                        return Vec::new();
-                    };
-                    range
-                        .filter_map(|i| rows.get(i))
-                        .map(|(a, b, line)| {
-                            let (sign, ink, tint) = match (a, b) {
-                                (None, Some(_)) => ("+", "code-success", "diff-add"),
-                                (Some(_), None) => ("−", "code-danger", "diff-del"),
-                                _ => (" ", "text-tertiary", "bg-code-block"),
-                            };
-                            let content = if a.is_none() && b.is_none() {
-                                t.tr("No newline at end of file", "文件末尾没有换行符")
-                                    .to_owned()
-                            } else {
-                                line.replace('\t', "    ")
-                            };
-                            let number = |n: Option<usize>| {
-                                div()
-                                    .flex_none()
-                                    .w(px(36.))
-                                    .text_right()
-                                    .text_color(t.c(ink))
-                                    .child(n.map_or_else(String::new, |n| n.to_string()))
-                            };
-                            row()
-                                .h(px(21.))
-                                .w_full()
-                                .gap(px(6.))
-                                .bg(t.c(tint))
-                                .child(number(*a))
-                                .child(number(*b))
-                                .child(div().flex_none().text_color(t.c(ink)).child(sign))
-                                .child(div().flex_none().pr(px(8.)).child(content))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .with_width_from_item(widest)
-            .h(px(viewport))
-            .w_full()
-            .min_w_0()
-            .font_family(MONO_FONT)
-            .text_size(px(11.5))
-            .line_height(px(21.))
-            .whitespace_nowrap();
-            return frame
-                .child(lines)
-                .when(*masked, |d| {
-                    d.child(
-                        hint(t.tr("Sensitive content hidden.", "已隐藏敏感内容。"), t).p(px(6.)),
-                    )
-                })
-                .when(*truncated, |d| {
-                    d.child(hint(t.tr("Diff preview truncated.", "仅显示部分差异。"), t).p(px(6.)))
-                });
-        }
-    };
-    frame.child(hint(note, t).p(px(8.)))
 }

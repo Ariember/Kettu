@@ -28,7 +28,19 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
     name: 'plugin-skill',
     origin: 'sample',
   }
+  const communityListing = 'abcdefgh23'
+  const communitySkill = {
+    id: `kettu:${communityListing}`,
+    name: 'community-helper',
+    description: marker,
+    source: 'kettu',
+    origin: '@alice/community-helper',
+    version: '1.0.0',
+    agents: ['codex'],
+    on: true,
+  }
   let installs = 0
+  let communityInstalls = 0
   let token = 0
   let client
   const frames = []
@@ -51,11 +63,29 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
               enabled: false,
             },
           ]
+        case 'market.communityInstalled':
+          return {
+            standings: {
+              [communityListing]: {
+                state: 'listed',
+                current: '2.0.0',
+                versions: ['1.0.0', '2.0.0'],
+              },
+            },
+          }
         case 'market.checkSkillUpdates':
           return {
             updates: { [source.id]: { id: source.id, current: first, latest, hasUpdate: true } },
           }
         case 'market.addSkill':
+          if (params.source?.kind === 'kettu') {
+            assert.deepEqual(params, {
+              source: { kind: 'kettu', id: communityListing },
+              reviewed: { id: communitySkill.id, current: '1.0.0', next: '2.0.0' },
+            })
+            communityInstalls++
+            return { ...communitySkill, version: '2.0.0', on: true, agents: 'all' }
+          }
           assert.deepEqual(params, {
             source: { kind: 'github', url: source.origin },
             reviewed: { id: source.id, current: first, next: latest },
@@ -95,11 +125,19 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
       JSON.stringify({ v: 1, op: 'service', service: 'settings', id: 2, token: ++token, data }),
     )
     await client.drain()
+    if (data.action === 'patch' && Object.hasOwn(data.patch, 'cloud')) {
+      const sourceChange = frames.shift()
+      assert.equal(sourceChange.token, 0)
+      assert.equal(sourceChange.service, 'settings')
+      assert.deepEqual(sourceChange.data, { event: 'desktopUpdate' })
+    }
     assert.equal(frames.length, 1)
     const result = frames.pop()
     assert(!JSON.stringify(result).includes(marker))
     assert(!JSON.stringify(result).includes(source.origin))
-    assert(!JSON.stringify(result).includes(source.id))
+    if (data.action !== 'checkExtensionUpdates') {
+      assert(!JSON.stringify(result).includes(source.id))
+    }
     return result
   }
   const edit = (operation, fields) => request({ action: 'installedItem', operation, ...fields })
@@ -213,11 +251,17 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
     assert.equal(check.data.available, 1)
     assert.equal(check.data.review, 1)
     const [row, fromPlugin] = check.data.inventory.skills
+    assert.equal(row.id, source.id)
+    assert.equal(fromPlugin.id, plugin.id)
     assert.equal(fromPlugin.plugin, 'p0123456789ab')
     assert.equal(row.update, latest.slice(0, 8))
     assert.equal(row.version, first.slice(0, 8))
     assert.equal(check.data.inventory.workflows[0].id, 'workflow-demo')
     assert.equal(check.data.inventory.workflows[0].review, true)
+    assert.equal(
+      (await edit('enable', { id: row.id, key: row.key, enabled: true })).error,
+      'unexpected_field',
+    )
     assert.equal(
       (await edit('update', { key: row.key, confirmed: true, source: marker })).error,
       'unexpected_field',
@@ -276,12 +320,85 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
       true,
     )
     assert.deepEqual((await reload()).mcp.kettu.disabledTools, ['list_artifacts'])
-    assert.equal((await edit('preset', { preset: 'full' })).error, 'operation_restricted')
-    assert.equal((await edit('preset', { preset: 'full', confirmed: true })).data.changed, true)
+    assert.equal((await edit('preset', { preset: 'invalid-preset' })).error, 'invalid_request')
+    assert.equal(
+      (await edit('preset', { preset: 'full', confirmed: true })).error,
+      'unexpected_field',
+    )
+    assert.equal((await edit('preset', { preset: 'full' })).data.changed, true)
     assert.equal((await reload()).mcp.kettu.disabledGroups, undefined)
     assert.equal((await edit('group', { group: 'artifacts', enabled: false })).data.changed, true)
     assert.equal((await request({ action: 'desktopPermissions' })).data.artifactsBuiltinMcp, false)
+
+    // Public Kettu Marketplace skill updates follow marketplaceCatalog independently of cloud.enabled.
+    await settings.applySyncedMarketplace(
+      await settings.readTrustedSnapshot(),
+      {
+        marketplace: {
+          skills: [
+            (await reload()).marketplace.skills.find((item) => item.id === source.id),
+            (await reload()).marketplace.skills.find((item) => item.id === plugin.id),
+            communitySkill,
+          ],
+        },
+      },
+      () => {},
+    )
+    assert.equal(frames.length, 1)
+    const catalogPush = frames.pop()
+    assert.equal(catalogPush.token, 0)
+    assert.equal(catalogPush.data.event, 'updated')
+    assert.equal(catalogPush.data.marketplaceChanged, true)
+    assert(catalogPush.data.revision > pushed.data.revision)
+    const commCheck = await request({ action: 'checkExtensionUpdates' })
+    const commRow = commCheck.data.inventory.skills.find((s) => s.id === communitySkill.id)
+    assert.equal(commRow.update, '2.0.0')
+    assert.equal(
+      (
+        await request({
+          action: 'patch',
+          patch: { cloud: { enabled: false, marketplaceCatalog: false } },
+        })
+      ).error,
+      undefined,
+    )
+    assert.equal(
+      (await edit('update', { key: commRow.key, confirmed: true })).error,
+      'operation_restricted',
+    )
+    assert.equal(communityInstalls, 0)
+    await request({
+      action: 'patch',
+      patch: { cloud: { enabled: true, marketplaceCatalog: false } },
+    })
+    const commCheck2 = await request({ action: 'checkExtensionUpdates' })
+    const commRow2 = commCheck2.data.inventory.skills.find((s) => s.id === communitySkill.id)
+    await request({
+      action: 'patch',
+      patch: { cloud: { enabled: false, marketplaceCatalog: true } },
+    })
+    assert.equal((await edit('update', { key: commRow2.key, confirmed: true })).data.changed, true)
+    assert.equal(communityInstalls, 1)
+    assert.equal(
+      (await reload()).marketplace.skills.find((item) => item.id === communitySkill.id).version,
+      '2.0.0',
+    )
     const saved = JSON.parse(await readFile(file, 'utf8'))
+    const local = {
+      ...source,
+      source: 'local',
+      id: 'local:01234567-1234-1234-1234-123456789012',
+      origin: join(profile, 'source', 'alpha'),
+      version: null,
+    }
+    await writeFile(
+      file,
+      JSON.stringify({ ...saved, managedSkills: { skills: [local], disabledBuiltinSkills: [] } }),
+    )
+    assert.deepEqual(
+      (await reload()).marketplace.skills.find((s) => s.id === local.id),
+      local,
+    )
     for (const changed of [
       { ...saved, managedSkills: { ...saved.managedSkills, order: [source.id, source.id] } },
       { ...saved, managedSkills: { ...saved.managedSkills, skills: [plugin] } },
@@ -289,7 +406,7 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
         ...saved,
         desktopPreferences: {
           ...saved.desktopPreferences,
-          builtin: { external: { enabled: true } },
+          builtin: { external: { enabled: 'invalid' } },
         },
       },
       {
@@ -300,7 +417,7 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
               ...source,
               source: 'local',
               id: 'local:01234567-1234-1234-1234-123456789012',
-              origin: tmpdir(),
+              origin: '../unscoped-skill',
               version: null,
             },
           ],

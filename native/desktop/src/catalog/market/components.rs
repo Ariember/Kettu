@@ -14,10 +14,11 @@ use gpui::{
 
 use crate::catalog::data::TileBrand;
 use crate::catalog::widgets::{
-    BtnSize, BtnVariant, button_base, catalog_card_shadow, float_shadow, item_tile_sized,
-    text_medium, tile_accent_color, tile_watermark_svg,
+    BtnSize, BtnVariant, button_base, catalog_card_shadow, float_shadow, text_medium,
+    tile_accent_color, tile_watermark_svg,
 };
 use crate::catalog::{MarketSort, McpCategory, SkillScenario};
+use crate::market_live::images::{ResolvedTileImage, render_market_tile_sized};
 use crate::ui::{Theme, col, icon, row};
 
 pub(crate) type WindowAction =
@@ -472,6 +473,7 @@ pub(crate) fn render_publisher_inline(publisher: &str, verified: bool, t: Theme)
 pub(crate) struct MarketEntryView {
     pub(crate) id: SharedString,
     pub(crate) tile: TileBrand,
+    pub(crate) image: Option<ResolvedTileImage>,
     pub(crate) title: SharedString,
     pub(crate) publisher: SharedString,
     pub(crate) verified: bool,
@@ -534,7 +536,12 @@ pub(crate) fn render_featured_card(
         .rounded(px(14.))
         .bg(card_bg)
         .p(px(3.))
-        .child(item_tile_sized(entry.tile, 48., t));
+        .child(render_market_tile_sized(
+            entry.image.as_ref(),
+            entry.tile,
+            48.,
+            t,
+        ));
 
     let action_btn = render_get_pill(
         SharedString::from(format!("{}-act", entry.id)),
@@ -673,7 +680,12 @@ pub(crate) fn render_discover_row(
                     .bg(t.c("border-subtle")),
             )
         })
-        .child(item_tile_sized(entry.tile, 52., t))
+        .child(render_market_tile_sized(
+            entry.image.as_ref(),
+            entry.tile,
+            52.,
+            t,
+        ))
         .child(
             col()
                 .flex_1()
@@ -969,6 +981,10 @@ pub(crate) fn render_sort_popover(
         .shadow(float_shadow(t))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(item(MarketSort::Popular))
+        .when(id_prefix == "live-mkt", |d| {
+            d.child(item(MarketSort::Recent))
+                .child(item(MarketSort::Official))
+        })
         .child(item(MarketSort::Az))
         .into_any_element()
 }
@@ -1415,6 +1431,7 @@ pub(crate) fn render_icon_refresh_button(
 pub(crate) struct InboxItemView {
     pub(crate) id: SharedString,
     pub(crate) tile: TileBrand,
+    pub(crate) image: Option<ResolvedTileImage>,
     pub(crate) title: SharedString,
     pub(crate) marker: SharedString,
     pub(crate) note: SharedString,
@@ -1486,7 +1503,12 @@ pub(crate) fn render_needs_inbox_drawer(
                     .cursor_pointer()
                     .hover(|s| s.bg(t.c("bg-hover")))
                     .on_click(cx.listener(move |this, _, _, cx| on_open(this, cx)))
-                    .child(item_tile_sized(item.tile, 30., t))
+                    .child(render_market_tile_sized(
+                        item.image.as_ref(),
+                        item.tile,
+                        30.,
+                        t,
+                    ))
                     .child(
                         col()
                             .flex_1()

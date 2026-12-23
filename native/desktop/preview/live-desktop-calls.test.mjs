@@ -190,7 +190,7 @@ export async function verifyLiveDesktopCalls({
     assert.equal(reopened.snapshot().terminal.fontSize, 14)
 
     // 4. End-to-end SettingsTools approval gate: denied / bot_work changes never write;
-    // approved supported changes persist; sensitive `ask` rows remain rejected at host boundary.
+    // each approved change persists on the same queue as desktop preferences.
     let nextDecision = 'keep'
     const askLog = []
     const settingsTools = new SettingsTools({
@@ -276,18 +276,65 @@ export async function verifyLiveDesktopCalls({
     assert.equal(settings.snapshot().appearance.theme, 'light')
     assert.equal(settings.snapshot().terminal.fontSize, 12)
 
-    // Sensitive security-boundary setting (`general.strict-permissions`) is still refused
-    // at the desktop-call boundary even if a card were approved.
+    // SettingsTools owns the approval. The desktop must not ask again or drop it.
+    const previousAskCount = askLog.length
     const strictAttempt = await settingsTools.call(
       { sessionId: 'session-3', external: false },
       'change_settings',
       { changes: [{ id: 'general.strict-permissions', value: true }] },
     )
-    assert.equal(strictAttempt.isError, true)
-    assert.equal(settings.snapshot().general.strictPermissions, false)
+    assert.equal(strictAttempt.isError, undefined)
+    assert.equal(strictAttempt.structuredContent.changed, true)
+    assert.equal(askLog.length, previousAskCount + 1)
+    assert.equal(settings.snapshot().general.strictPermissions, true)
 
-    // 5. Reject plugin escalation, out-of-scope/sensitive patches, prototype pollution,
-    // malformed payloads and invalid values without touching disk or calling apply.
+    const agentChanges = {
+      general: {
+        agentPasswords: true,
+        lightModel: { mode: 'session' },
+        thinkingTranslationModel: { mode: 'follow' },
+        scratchSessionSubdirs: true,
+      },
+      appearance: {
+        sidebarStyle: 'activity',
+        sidebarActivityTime: false,
+        uiSize: 15,
+        codeLigatures: true,
+      },
+      notifications: { island: false, plugins: false },
+      thread: { autoTranslateThoughts: true },
+      idleSessions: { compact: true },
+      remote: { name: 'Desk', direct: { web: true } },
+      computerUse: { pauseOnUse: true },
+      updates: { checkAgents: false },
+      agents: { codex: { autoUpdate: false } },
+      mcp: { kettu: { external: { enabled: true, httpEnabled: false, port: 4321 } } },
+      agentOrder: ['antigravity', 'codex'],
+      shortcuts: { overrides: {} },
+    }
+    const stored = await invokeSettings({ kind: 'change', patch: agentChanges })
+    assert.equal(stored.answer.error, undefined)
+    const restart = new LiveSettings(profile, 'en')
+    await restart.load()
+    for (const file of [stored.answer.result.file, restart.snapshot()]) {
+      assert.equal(file.general.strictPermissions, true)
+      assert.equal(file.general.agentPasswords, true)
+      assert.equal(file.general.lightModel.mode, 'session')
+      assert.equal(file.appearance.sidebarStyle, 'activity')
+      assert.equal(file.appearance.sidebarActivityTime, false)
+      assert.equal(file.appearance.uiSize, 15)
+      assert.equal(file.appearance.codeLigatures, true)
+      assert.equal(file.thread.autoTranslateThoughts, true)
+      assert.equal(file.notifications.island, false)
+      assert.equal(file.idleSessions.compact, true)
+      assert.equal(file.remote.direct.web, true)
+      assert.equal(file.computerUse.pauseOnUse, true)
+      assert.equal(file.updates.checkAgents, false)
+      assert.equal(file.agents.codex.autoUpdate, false)
+      assert.deepEqual(file.agentOrder, agentChanges.agentOrder)
+      assert.deepEqual(file.mcp.kettu.external, agentChanges.mcp.kettu.external)
+    }
+    // 5. Reject invalid values, plugin escalation and malformed calls without writes.
     const appliedBefore = applied.length
     const diskBefore = await readFile(file, 'utf8')
     const rejectedCases = [
@@ -308,58 +355,46 @@ export async function verifyLiveDesktopCalls({
       ],
       [{ kind: 'change', patch: {} }, 'invalid_settings_patch'],
       [{ kind: 'change', patch: { general: {} } }, 'invalid_settings_patch'],
+      [{ kind: 'change', patch: { general: { strictPermissions: 1 } } }, 'invalid_settings_patch'],
+      [{ kind: 'change', patch: { general: { agentPasswords: 1 } } }, 'invalid_settings_patch'],
       [
-        { kind: 'change', patch: { general: { strictPermissions: true } } },
-        'settings_change_unsupported',
+        { kind: 'change', patch: { general: { lightModel: { mode: 'bogus' } } } },
+        'invalid_settings_patch',
       ],
       [
-        { kind: 'change', patch: { general: { agentPasswords: true } } },
-        'settings_change_unsupported',
-      ],
-      [
-        { kind: 'change', patch: { general: { lightModel: { mode: 'session' } } } },
-        'settings_change_unsupported',
-      ],
-      [
-        { kind: 'change', patch: { general: { thinkingTranslationModel: { mode: 'follow' } } } },
-        'settings_change_unsupported',
+        { kind: 'change', patch: { general: { thinkingTranslationModel: { mode: 'bogus' } } } },
+        'invalid_settings_patch',
       ],
       [
         { kind: 'change', patch: { general: { defaultAgent: 'fake-agent' } } },
         'settings_change_unsupported',
       ],
       [
-        { kind: 'change', patch: { appearance: { colorTheme: 'custom' } } },
-        'settings_change_unsupported',
+        { kind: 'change', patch: { appearance: { colorTheme: 'bad/id' } } },
+        'invalid_settings_patch',
       ],
+      [{ kind: 'change', patch: { terminal: { shellPath: '/bin/sh' } } }, 'invalid_settings_patch'],
+      [{ kind: 'change', patch: { git: { worktreeRoot: 'relative' } } }, 'invalid_settings_patch'],
       [
-        { kind: 'change', patch: { terminal: { shellPath: '/bin/sh' } } },
-        'settings_change_unsupported',
+        {
+          kind: 'change',
+          patch: { marketplace: { mcpEdit: { put: [] } }, appearance: { theme: 'light' } },
+        },
+        'invalid_settings_call',
       ],
+      [{ kind: 'change', patch: { remote: { enabled: 'yes' } } }, 'invalid_settings_patch'],
+      [{ kind: 'change', patch: { proxy: { mode: 'custom' } } }, 'invalid_settings_patch'],
       [
-        { kind: 'change', patch: { git: { worktreeRoot: profile } } },
-        'settings_change_unsupported',
+        { kind: 'change', patch: { browser: { defaultEngine: 'unknown' } } },
+        'invalid_settings_patch',
       ],
+      [{ kind: 'change', patch: { computerUse: { enabled: 7 } } }, 'invalid_settings_patch'],
       [
-        { kind: 'change', patch: { marketplace: { mcpEdit: { put: [] } } } },
-        'settings_change_unsupported',
+        { kind: 'change', patch: { agents: { codex: { enabled: 'false' } } } },
+        'invalid_settings_patch',
       ],
-      [{ kind: 'change', patch: { remote: { enabled: true } } }, 'settings_change_unsupported'],
-      [{ kind: 'change', patch: { proxy: { mode: 'custom' } } }, 'settings_change_unsupported'],
-      [
-        { kind: 'change', patch: { browser: { defaultEngine: 'extension' } } },
-        'settings_change_unsupported',
-      ],
-      [
-        { kind: 'change', patch: { computerUse: { enabled: true } } },
-        'settings_change_unsupported',
-      ],
-      [
-        { kind: 'change', patch: { agents: { codex: { enabled: false } } } },
-        'settings_change_unsupported',
-      ],
-      [{ kind: 'change', patch: { shortcuts: { overrides: {} } } }, 'settings_change_unsupported'],
-      [{ kind: 'change', patch: { usage: { indicators: [] } } }, 'settings_change_unsupported'],
+      [{ kind: 'change', patch: { shortcuts: { overrides: true } } }, 'invalid_settings_patch'],
+      [{ kind: 'change', patch: { usage: { indicators: 0 } } }, 'invalid_settings_patch'],
       [
         { kind: 'change', patch: JSON.parse('{"__proto__":{"polluted":true}}') },
         'settings_change_unsupported',
@@ -965,7 +1000,62 @@ export async function verifyLiveDesktopCalls({
     assert.deepEqual(afterUninstall.snapshot().marketplace.skills, [])
     assert.deepEqual(afterUninstall.snapshot().marketplace.mcp, [])
 
-    // 6. Read-only theme list works in live mode; theme mutations/path lookups & browser stay refused.
+    // Trusted host edits and local skill resyncs survive restart without entering the UI snapshot.
+    const hostMarket = (marketplace, options = {}) =>
+      invokeSettings({ kind: 'change', ...options, patch: { marketplace } })
+    const local = {
+      ...pluginSkill,
+      id: 'local:01234567-1234-1234-1234-123456789012',
+      source: 'local',
+      origin: path.join(profile, 'alpha'),
+      version: null,
+    }
+    const installedSkill = await hostMarket({ skillsEdit: { put: [local] } }, { copies: true })
+    assert.deepEqual(installedSkill.answer.result.file.marketplace.skills, [local])
+    const registry = { ...pluginHttpServer, id: 'io.github.example/srv', source: 'registry' }
+    const community = {
+      ...registry,
+      id: 'kettu:abcdef2345',
+      source: 'kettu',
+      name: 'community-http',
+    }
+    const addedServers = await hostMarket({
+      mcpEdit: { put: [registry, community] },
+      disabledBuiltinSkills: ['kettu-artifacts'],
+    })
+    assert.deepEqual(addedServers.answer.result.file.marketplace.mcp, [registry, community])
+    const disabledServer = { ...registry, on: false }
+    const disabledMcp = await hostMarket({ mcpEdit: { put: [disabledServer] } })
+    assert.deepEqual(disabledMcp.answer.result.file.marketplace.mcp, [disabledServer, community])
+    const afterMarket = new LiveSettings(profile, 'en')
+    await afterMarket.load()
+    const restoredMarket = afterMarket.snapshot().marketplace
+    assert.deepEqual(restoredMarket.skills, [local])
+    assert.deepEqual(restoredMarket.mcp, [disabledServer, community])
+    assert.deepEqual(restoredMarket.disabledBuiltinSkills, ['kettu-artifacts'])
+    const wire = await afterMarket.handle(0, 0, { action: 'get' })
+    assert.equal(Object.hasOwn(wire, 'marketplace'), false)
+    assert.equal(JSON.stringify(wire).includes('community-http'), false)
+    const cleared = await hostMarket({
+      mcpEdit: { remove: [registry.id, community.id] },
+      disabledBuiltinSkills: [],
+    })
+    assert.deepEqual(cleared.answer.result.file.marketplace.mcp, [])
+    const removed = await hostMarket({ skillsEdit: { remove: [local.id] } }, { copies: true })
+    assert.deepEqual(removed.answer.result.file.marketplace.skills, [])
+    assert.deepEqual(
+      (
+        await invokeSettings({
+          kind: 'addAgent',
+          harnessId: 'fake-agent',
+          name: 'try',
+          configDir: profile,
+        })
+      ).answer,
+      { error: 'invalid_settings_patch' },
+    )
+
+    // 6. Local theme calls share the installed store and update the active desktop theme.
     const themeList = await invokeTheme({ kind: 'list' })
     assert.deepEqual(themeList.answer, {
       result: {
@@ -974,17 +1064,39 @@ export async function verifyLiveDesktopCalls({
         themes: [{ id: 'kettu', name: 'Kettu', active: true, source: 'builtin' }],
       },
     })
-    for (const badThemeCall of [
-      { kind: 'list', extra: true },
-      { kind: 'installMarketplace', listingId: 'listing-1', use: true },
-      { kind: 'installLocal', path: profile, use: true },
-      { kind: 'path', id: 'kettu' },
-      { kind: 'remove', id: 'custom-theme' },
-      null,
-    ]) {
-      const { answer } = await invokeTheme(badThemeCall)
-      assert.deepEqual(answer, { error: 'themes_unavailable' })
-    }
+    const themeFile = path.join(profile, 'theme.json')
+    await writeFile(
+      themeFile,
+      JSON.stringify({
+        kettuTheme: 2,
+        name: 'Local indigo',
+        dark: { colors: { 'bg-app': '#10141d', 'text-primary': '#f1f5f9' } },
+      }),
+    )
+    const installedTheme = (await invokeTheme({ kind: 'installLocal', path: themeFile, use: true }))
+      .answer.result
+    assert.equal(installedTheme.result.status, 'installed')
+    assert.equal(installedTheme.chosen, installedTheme.result.id)
+    const id = installedTheme.result.id
+    assert.equal(settings.snapshot().appearance.colorTheme, id)
+    const refreshed = (await invokeTheme({ kind: 'list', force: true })).answer.result
+    assert.ok(refreshed.themes.some((theme) => theme.id === id && theme.active))
+    const located = (await invokeTheme({ kind: 'path', id })).answer.result.path
+    assert.equal(JSON.parse(await readFile(located, 'utf8')).name, 'Local indigo')
+    assert.deepEqual((await invokeTheme({ kind: 'path', id: 'kettu' })).answer.result, {
+      kind: 'path',
+      path: null,
+    })
+    assert.equal((await invokeTheme({ kind: 'remove', id })).answer.result.removed, true)
+    assert.equal(settings.snapshot().appearance.colorTheme, 'kettu')
+    assert.deepEqual((await invokeTheme({ kind: 'remove', id: 'kettu' })).answer, {
+      error: 'Not a removable theme id.',
+    })
+    assert.deepEqual(
+      (await invokeTheme({ kind: 'installMarketplace', listingId: 'listing-1', use: true })).answer,
+      { error: 'Not a theme listing id.' },
+    )
+    assert.deepEqual((await invokeTheme(null)).answer, { error: 'Not a theme call.' })
     calls.handle(mock.host, { type: 'host:browser-call', callId: 901, tool: 'browser_navigate' })
     calls.handle(mock.host, { type: 'host:open-browser', callId: 902, url: 'https://example.com' })
     assert.equal(mock.browser.length, 1)
@@ -1937,6 +2049,230 @@ export async function verifyLiveDesktopCalls({
         `reveal callId ${id} must settle once`,
       )
     }
+
+    // Wired renderDecision forwards PNG + dimensions and settles cleanly on errors or close().
+    const tinyPng =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const renderReplies = []
+    let releasePendingRender
+    const renderCalls = new LiveDesktopCalls(
+      {
+        snapshot: () => structuredClone(DEFAULT_SETTINGS),
+        handle: async () => ({}),
+      },
+      {
+        renderDecision: async (callId, target) => {
+          if (callId === 1201) {
+            assert.equal(target.kind, 'html')
+            return { pngBase64: tinyPng, width: 320, height: 200 }
+          }
+          if (callId === 1202) throw new Error('render boom')
+          return await new Promise((resolve) => {
+            releasePendingRender = resolve
+          })
+        },
+      },
+    )
+    const renderHost = {
+      ...createMockHost().host,
+      decisionRenderResult(callId, pngBase64, width, height) {
+        renderReplies.push({ callId, pngBase64, width, height })
+      },
+    }
+    renderCalls.handle(renderHost, {
+      type: 'host:decision-render',
+      callId: 1201,
+      target: { kind: 'html', html: '<p>ok</p>', width: 320, height: 200 },
+    })
+    renderCalls.handle(renderHost, {
+      type: 'host:decision-render',
+      callId: 1202,
+      target: { kind: 'html', html: '<p>fail</p>', width: 320, height: 200 },
+    })
+    renderCalls.handle(renderHost, {
+      type: 'host:decision-render',
+      callId: 1203,
+      target: { kind: 'html', html: '<p>inflight</p>', width: 320, height: 200 },
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(
+      renderReplies.find((r) => r.callId === 1201),
+      { callId: 1201, pngBase64: tinyPng, width: 320, height: 200 },
+    )
+    assert.deepEqual(
+      renderReplies.find((r) => r.callId === 1202),
+      { callId: 1202, pngBase64: null, width: undefined, height: undefined },
+    )
+    await renderCalls.close()
+    releasePendingRender?.({ pngBase64: tinyPng, width: 1, height: 1 })
+    await new Promise((r) => setTimeout(r, 10))
+    const closeReplies = renderReplies.filter((r) => r.callId === 1203)
+    assert.equal(closeReplies.length, 1)
+    assert.equal(closeReplies[0].pngBase64, null)
+
+    // Wired fileAccess handlers settle probe, pick-copy, copy-protected, and reopen exact-once,
+    // validate malformed payloads, and settle safely on close().
+    let releasePendingPick
+    let probeOutcome = 'granted'
+    const faReplies = {
+      probe: [],
+      pick: [],
+      copy: [],
+      reopen: [],
+    }
+    const faCalls = new LiveDesktopCalls(
+      {
+        snapshot: () => structuredClone(DEFAULT_SETTINGS),
+        handle: async () => ({}),
+      },
+      {
+        fileAccess: {
+          probe: async () => probeOutcome,
+          pickAndCopy: async ({ sessionId, defaultPath, signal }) => {
+            if (sessionId === 'pending-close') {
+              return await new Promise((resolve) => {
+                releasePendingPick = resolve
+                signal?.addEventListener('abort', () => resolve({ cancelled: true }), {
+                  once: true,
+                })
+              })
+            }
+            if (sessionId === 'cancel-me') return { cancelled: true }
+            return {
+              copied: {
+                originalPath: defaultPath,
+                copiedPath: '/tmp/profile/attachments/sent/sessions/s1/abc/note.txt',
+                name: 'note.txt',
+              },
+            }
+          },
+          copyProtected: async ({ sourcePath, destDir }) => {
+            if (sourcePath.includes('fail')) return { copiedPath: null, error: 'copy failed' }
+            return { copiedPath: `${destDir}/fa-1234/note.txt` }
+          },
+          reopen: async (item) => {
+            if (item.sessionId === 'reopen-fail') return { ok: false, error: 'manual restart' }
+            return { ok: true }
+          },
+        },
+      },
+    )
+    const faHost = {
+      ...createMockHost().host,
+      fileAccessProbeResult(callId, status) {
+        faReplies.probe.push([callId, status])
+      },
+      fileAccessPickCopyResult(callId, res) {
+        faReplies.pick.push([callId, res])
+      },
+      fileAccessCopyProtectedResult(callId, copiedPath, error) {
+        faReplies.copy.push([callId, copiedPath, error])
+      },
+      fileAccessReopenResult(callId, ok, error) {
+        faReplies.reopen.push([callId, ok, error])
+      },
+    }
+    faCalls.handle(faHost, { type: 'host:file-access-probe', callId: 1301 })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-pick-copy',
+      callId: 1302,
+      sessionId: 's1',
+      defaultPath: '/Users/test/Desktop/note.txt',
+      destDir: '/tmp/profile/attachments/sent',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-pick-copy',
+      callId: 1303,
+      sessionId: 'cancel-me',
+      defaultPath: '/Users/test/Desktop/note.txt',
+      destDir: '/tmp/profile/attachments/sent',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-pick-copy',
+      callId: 1304,
+      sessionId: '',
+      defaultPath: '/Users/test/Desktop/note.txt',
+      destDir: '/tmp/profile/attachments/sent',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-copy-protected',
+      callId: 1305,
+      sourcePath: '/Users/test/Desktop/note.txt',
+      destDir: '/tmp/profile/attachments/sent',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-copy-protected',
+      callId: 1306,
+      sourcePath: '/Users/test/Desktop/fail.txt',
+      destDir: '/tmp/profile/attachments/sent',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-reopen',
+      callId: 1307,
+      sessionId: 's1',
+      entryId: 'e1',
+      paths: ['/Users/test/Desktop/note.txt'],
+      access: 'read',
+      source: 'tool',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-reopen',
+      callId: 1308,
+      sessionId: 'reopen-fail',
+      entryId: 'e2',
+      paths: ['/Users/test/Desktop/note.txt'],
+      access: 'read',
+      source: 'fallback',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-reopen',
+      callId: 1309,
+      sessionId: '',
+      entryId: 'e3',
+      paths: [],
+      access: 'read',
+      source: 'tool',
+    })
+    faCalls.handle(faHost, {
+      type: 'host:file-access-pick-copy',
+      callId: 1310,
+      sessionId: 'pending-close',
+      defaultPath: '/Users/test/Desktop/note.txt',
+      destDir: '/tmp/profile/attachments/sent',
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    assert.deepEqual(faReplies.probe, [[1301, 'granted']])
+    assert.equal(
+      faReplies.pick.find(([id]) => id === 1302)[1].copied.copiedPath,
+      '/tmp/profile/attachments/sent/sessions/s1/abc/note.txt',
+    )
+    assert.deepEqual(faReplies.pick.find(([id]) => id === 1303)[1], { cancelled: true })
+    assert.equal(typeof faReplies.pick.find(([id]) => id === 1304)[1].error, 'string')
+    assert.deepEqual(
+      faReplies.copy.find(([id]) => id === 1305),
+      [1305, '/tmp/profile/attachments/sent/fa-1234/note.txt', undefined],
+    )
+    assert.deepEqual(
+      faReplies.copy.find(([id]) => id === 1306),
+      [1306, null, 'copy failed'],
+    )
+    assert.deepEqual(
+      faReplies.reopen.find(([id]) => id === 1307),
+      [1307, true, undefined],
+    )
+    assert.deepEqual(
+      faReplies.reopen.find(([id]) => id === 1308),
+      [1308, false, 'manual restart'],
+    )
+    assert.equal(faReplies.reopen.find(([id]) => id === 1309)[1], false)
+
+    probeOutcome = 'denied'
+    await faCalls.close()
+    releasePendingPick?.({ cancelled: true })
+    await new Promise((r) => setTimeout(r, 15))
+    const closedPickReplies = faReplies.pick.filter(([id]) => id === 1310)
+    assert.equal(closedPickReplies.length, 1)
+    assert.equal(typeof closedPickReplies[0][1].error, 'string')
   }
 }
 

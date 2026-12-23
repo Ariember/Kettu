@@ -1,6 +1,8 @@
 //! Only the local desktop window owns OS shortcuts. The library invokes its
 //! process-wide handler on platform threads. Forward presses to the view that
 //! registered the key and drop queued presses when a binding is replaced.
+pub(crate) mod area_capture;
+
 use std::{
     collections::BTreeMap,
     rc::Rc,
@@ -74,10 +76,16 @@ enum Action {
     Stop,
     StopSharing,
     Window,
+    CaptureArea,
 }
 
 impl Action {
-    const ALL: [Self; 3] = [Self::Stop, Self::StopSharing, Self::Window];
+    const ALL: [Self; 4] = [
+        Self::Stop,
+        Self::StopSharing,
+        Self::Window,
+        Self::CaptureArea,
+    ];
 }
 
 struct Registration {
@@ -114,14 +122,19 @@ impl Binding {
 
 #[derive(Default)]
 pub(crate) struct State {
-    bindings: [Binding; 3],
+    bindings: [Binding; 4],
     manager: Option<Rc<GlobalHotKeyManager>>,
     was_active: bool,
+    pub(crate) capture: area_capture::AreaCaptureRunner,
 }
 
 impl State {
     pub(crate) fn window_status(&self) -> Status {
         self.bindings[Action::Window as usize].status
+    }
+
+    pub(crate) fn capture_area_status(&self) -> Status {
+        self.bindings[Action::CaptureArea as usize].status
     }
 
     fn register(
@@ -156,6 +169,7 @@ impl State {
                         match action {
                             Action::Window => this.toggle_main_window(window, cx),
                             Action::Stop | Action::StopSharing => this.stop_computer_use(cx),
+                            Action::CaptureArea => this.start_area_capture(true, window, cx),
                         }
                     })),
                     Ok(Ok(()))
@@ -176,12 +190,19 @@ fn desired<'a>(
     stop: Option<&'a str>,
     viewers: bool,
     toggle: Option<&'a str>,
-) -> [Option<&'a str>; 3] {
+    capture_area: Option<&'a str>,
+    capture_area_global: bool,
+    is_mac: bool,
+) -> [Option<&'a str>; 4] {
     // Keep the well-known remote desktop stop key available to the person
     // sharing the screen even if they chose a different local stop key.
     let fallback = "CmdOrCtrl+Alt+Shift+.";
     let secondary = (viewers && stop.and_then(key) != key(fallback)).then_some(fallback);
-    [stop, secondary, toggle]
+    // Upstream registers captureArea globally only on macOS when the background toggle is on.
+    let capture = (is_mac && capture_area_global)
+        .then_some(capture_area)
+        .flatten();
+    [stop, secondary, toggle, capture]
 }
 
 impl Workbench {
@@ -204,24 +225,37 @@ impl Workbench {
             .shortcuts
             .global_toggle()
             .filter(|_| !recording);
+        let capture_area = self
+            .settings
+            .shortcuts
+            .capture_area()
+            .filter(|_| !recording);
+        let capture_area_global = self.settings.shortcuts.capture_area_global();
         let wanted = desired(
             self.computer_stop_shortcut(),
             self.has_desktop_viewers(),
             toggle,
+            capture_area,
+            capture_area_global,
+            cfg!(target_os = "macos"),
         );
         let previous = &self.live_settings.hotkeys.bindings;
         let stop_changed =
             previous[0].changed(wanted[0], retry) || previous[1].changed(wanted[1], retry);
-        if !stop_changed && !previous[2].changed(wanted[2], retry) {
+        if !stop_changed
+            && !previous[2].changed(wanted[2], retry)
+            && !previous[3].changed(wanted[3], retry)
+        {
             return;
         }
         let wanted = wanted.map(|s| s.map(str::to_owned));
         let state = &mut self.live_settings.hotkeys;
         // Release previous bindings before registering replacements. A stop
-        // request always takes precedence over the show/hide preference.
+        // request always takes precedence over the show/hide and capture preferences.
         for (i, binding) in state.bindings.iter_mut().enumerate() {
             if binding.changed(wanted[i].as_deref(), retry)
-                || (stop_changed && i == Action::Window as usize)
+                || (stop_changed
+                    && (i == Action::Window as usize || i == Action::CaptureArea as usize))
             {
                 *binding = Binding {
                     desired: wanted[i].clone(),
@@ -259,6 +293,11 @@ impl Workbench {
 
     pub(crate) fn retry_window_shortcut(&mut self, cx: &mut Context<Self>) {
         self.live_settings.hotkeys.bindings[Action::Window as usize].retry = true;
+        cx.notify();
+    }
+
+    pub(crate) fn retry_capture_area_shortcut(&mut self, cx: &mut Context<Self>) {
+        self.live_settings.hotkeys.bindings[Action::CaptureArea as usize].retry = true;
         cx.notify();
     }
 
@@ -335,14 +374,44 @@ mod tests {
     #[test]
     fn remote_sharing_keeps_an_independent_default_emergency_key() {
         const ALT: &str = "Control+Shift+F9";
-        let shortcut = desired(Some(ALT), true, None);
+        let shortcut = desired(Some(ALT), true, None, None, false, false);
         assert_eq!(shortcut[0], Some(ALT));
         assert_eq!(shortcut[1].and_then(key), key("CmdOrCtrl+Alt+Shift+."));
-        assert_eq!(desired(Some("CmdOrCtrl+Alt+Shift+."), true, None)[1], None);
-        assert_eq!(desired(Some(ALT), false, None)[1], None);
         assert_eq!(
-            desired(None, false, Some("Mod+K")),
-            [None, None, Some("Mod+K")]
+            desired(
+                Some("CmdOrCtrl+Alt+Shift+."),
+                true,
+                None,
+                None,
+                false,
+                false
+            )[1],
+            None
+        );
+        assert_eq!(desired(Some(ALT), false, None, None, false, false)[1], None);
+        assert_eq!(
+            desired(None, false, Some("Mod+K"), None, false, false),
+            [None, None, Some("Mod+K"), None]
+        );
+    }
+
+    #[test]
+    fn capture_area_global_hotkey_is_macos_only_and_gated_by_background_switch() {
+        assert_eq!(
+            desired(None, false, None, Some("Mod+Alt+4"), true, true),
+            [None, None, None, Some("Mod+Alt+4")]
+        );
+        assert_eq!(
+            desired(None, false, None, Some("Mod+Alt+4"), false, true),
+            [None, None, None, None]
+        );
+        assert_eq!(
+            desired(None, false, None, Some("Mod+Alt+4"), true, false),
+            [None, None, None, None]
+        );
+        assert_eq!(
+            desired(None, false, Some("Mod+K"), None, true, true),
+            [None, None, Some("Mod+K"), None]
         );
     }
 }

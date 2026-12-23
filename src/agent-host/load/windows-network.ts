@@ -487,3 +487,13 @@ export class WindowsNetworkSampler {
     pending.resolve(result)
   }
 }
+
+export function resolveWindowsPowerShellPath(env: WindowsEnv = process.env): string {
+  return path.win32.join(
+    resolveWindowsSystemRoot(env),
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  )
+}

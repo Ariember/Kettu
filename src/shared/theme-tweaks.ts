@@ -9,13 +9,8 @@ import {
   type ParseError,
 } from 'jsonc-parser'
 import { NOTIFICATION_SOUND_SCENARIOS, type NotificationSoundScenario } from './notification-sounds'
-import {
-  collectThemeCssAssetRefs,
-  lineAtOffset,
-  normalizePackageAssetPath,
-  validateThemeCss,
-  type ThemeAssetKind,
-} from './theme-css'
+import { componentAssets } from './theme-components/files'
+import { collectThemeCssAssetRefs, validateThemeCss } from './theme-css'
 import {
   classifyThemeAsset,
   inspectSvgAsset,
@@ -23,6 +18,8 @@ import {
   type ThemePackageFile,
   type ThemePackageResult,
 } from './theme-package'
+// Not through theme-css.ts, whose CSS parser the window loads only for a theme with its own CSS.
+import { lineAtOffset, normalizePackageAssetPath, type ThemeAssetKind } from './theme-paths'
 import { isThemeTweakAssetPath, THEME_TWEAK_ASSET_PREFIX } from './theme-protocol'
 import { THEME_VALUE_TOKENS, type ThemeTokenSpec } from './theme-tokens'
 import {
@@ -322,6 +319,7 @@ const MAX_DESCRIPTION = 280
 const MAX_FONT_FACES = 16
 const MAX_ICON_MAP = 256
 const UTF8_ENCODER = new TextEncoder()
+const UTF8_DECODER = new TextDecoder()
 const CODE_THEME = /^[a-z0-9-]{1,64}$/
 const FONT_FAMILY = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/
 const ICON_KEY = /^[A-Za-z0-9._-]{1,64}$/
@@ -1847,6 +1845,8 @@ export interface BuildMergedThemePackageInput {
   baseTheme: Theme | null
   baseCss?: string | null
   baseAssets?: ReadonlyMap<string, Uint8Array>
+  /** The base theme's `components/` files, by path. */
+  baseComponents?: ReadonlyMap<string, Uint8Array>
   tweak?: ThemeTweak | null
   tweakCss?: string | null
   tweakAssets?: ReadonlyMap<string, Uint8Array>
@@ -1954,6 +1954,11 @@ export function buildMergedThemePackage(input: BuildMergedThemePackageInput): Th
       // Syntax issues will be reported precisely by validateThemePackage below.
     }
   }
+  for (const [path, data] of input.baseComponents ?? []) {
+    for (const asset of componentAssets(path, UTF8_DECODER.decode(data))) {
+      referencedAssets.add(asset)
+    }
+  }
 
   const availableAssetKinds = new Map<string, ThemeAssetKind>()
   for (const map of [input.baseAssets, input.tweakAssets]) {
@@ -1980,6 +1985,8 @@ export function buildMergedThemePackage(input: BuildMergedThemePackageInput): Th
   if (mergedCss !== null) {
     files.push({ path: 'theme.css', data: UTF8_ENCODER.encode(mergedCss) })
   }
+
+  for (const [path, data] of input.baseComponents ?? []) files.push({ path, data })
 
   for (const assetPath of [...referencedAssets].sort()) {
     const bytes = input.tweakAssets?.get(assetPath) ?? input.baseAssets?.get(assetPath)

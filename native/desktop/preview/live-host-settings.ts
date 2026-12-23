@@ -1,5 +1,7 @@
 // Only the Settings window in the main local client can ask for a projected
 // section. A remote workspace never gets a service to issue raw admin calls.
+import { isPort } from '@shared/remote/address'
+import { listenText } from '@shared/remote/listen'
 import {
   assertRemoteSettingsPatchAllowed,
   readOnlyHostKeys,
@@ -7,12 +9,34 @@ import {
   withHostSettings,
   type HostSettingsPart,
 } from '@shared/remote/host-admin'
+import { defaultAgentChoice, defaultAgentPatch } from '@shared/agent-availability'
 import type { AgentStatus } from '@shared/agent-host'
-import { isAgentId, type AgentId } from '@shared/agents'
+import {
+  isAgentId,
+  isHarnessId,
+  isRetiredHarness,
+  type AgentId,
+  type HarnessId,
+} from '@shared/agents'
+import { portErrorCode } from '@shared/port-rpc'
+import {
+  readPairedHarnessProgram,
+  resetPairedHarnessBinary,
+  setPairedHarnessBinary,
+  useFoundPairedHarnessBinary,
+} from './live-agent-controls'
+import { mapAgentHostError, type WireHarnessProgram } from './live-settings-agents'
 import { workflowSettings } from './live-workflow-settings'
 import { hostSettingFields as fields } from './host-setting-fields'
 import { readHostOptions, revokeHostApp } from './live-host-options'
-import { DEFAULT_SETTINGS, type SettingsPatch, type SettingsFile } from '@shared/settings'
+import {
+  DEFAULT_AGENT_UNSET,
+  DEFAULT_SETTINGS,
+  isValidInboxMinFreeBytes,
+  type DefaultAgentUnset,
+  type SettingsPatch,
+  type SettingsFile,
+} from '@shared/settings'
 import { CATALOG, type SettingId, type SettingScalar } from '@shared/settings-catalog'
 import { validateSettingsPatch } from '../../../src/host-services/settings-schema'
 import type { RemoteHub } from './live-remote-hub'
@@ -27,6 +51,10 @@ type Field = {
   choices?: Choice[]
   label?: string
   display?: string
+  customProgram?: boolean
+  canChooseProgram?: boolean
+  missingCustomProgram?: boolean
+  hasFoundProgram?: boolean
 }
 export interface HostSettingsView {
   hostId: string
@@ -34,10 +62,74 @@ export interface HostSettingsView {
   section: string
   fields: Field[]
   confirmDisable?: { item: AgentId; running: number }
+  program?: WireHarnessProgram
 }
 
 type TextProjection = (value: unknown, limit: number) => string | null
-function projectField(file: SettingsFile, key: SettingId, section: string): Field | null {
+
+const MIB = 1024 * 1024
+const GIB = 1024 * 1024 * 1024
+const INBOX_MIN_FREE_PRESETS: readonly Choice[] = [
+  { value: 256 * MIB, label: '256 MB' },
+  { value: 512 * MIB, label: '512 MB' },
+  { value: 1 * GIB, label: '1 GB' },
+  { value: 2 * GIB, label: '2 GB' },
+  { value: 5 * GIB, label: '5 GB' },
+]
+
+function formatStorageBytes(bytes: number): string {
+  if (bytes >= GIB && bytes % GIB === 0) return `${bytes / GIB} GB`
+  if (bytes >= GIB) return `${(bytes / GIB).toFixed(1)} GB`
+  if (bytes >= MIB && bytes % MIB === 0) return `${bytes / MIB} MB`
+  if (bytes >= MIB) return `${Math.round(bytes / MIB)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
+}
+
+function remoteFieldPatch(
+  key: SettingId,
+  value: SettingScalar,
+  file: SettingsFile,
+): SettingsPatch | null {
+  switch (key) {
+    case 'remote.user-forwards':
+      return { remote: { allowUserForwards: value === true } }
+    case 'remote.allow-lan-forwards':
+      return { remote: { allowLanForwards: value === true } }
+    case 'remote.inbox-confirm':
+      return { remote: { inbox: { requireConfirm: value === true } } }
+    case 'remote.inbox-min-free':
+      return { remote: { inbox: { minFreeBytes: Number(value) } } }
+    default:
+      return CATALOG[key].patch?.(value, file, null) ?? null
+  }
+}
+
+function isRemoteWritableField(
+  file: SettingsFile,
+  key: SettingId,
+  value: SettingScalar,
+  choices: readonly Choice[],
+): boolean {
+  const entry = CATALOG[key]
+  if (entry.part !== 'host' && entry.part !== 'desktop') return false
+  const sample =
+    entry.kind === 'switch'
+      ? !value
+      : (choices.find((option) => option.value !== value)?.value ?? value)
+  const rawPatch = remoteFieldPatch(key, sample, file)
+  if (!rawPatch) return false
+  const { host, client } = splitSettingsPatch(rawPatch)
+  if (!host || client || readOnlyHostKeys({ ...rawPatch }).length > 0) return false
+  try {
+    assertRemoteSettingsPatchAllowed(file, { ...host })
+  } catch {
+    return false
+  }
+  return true
+}
+
+function projectField(file: SettingsFile, key: SettingId): Field | null {
   const entry = CATALOG[key]
   if (!entry.get || entry.item || !['switch', 'choice', 'number'].includes(entry.kind)) return null
   const value = entry.get(file, null)
@@ -60,7 +152,13 @@ function projectField(file: SettingsFile, key: SettingId, section: string): Fiel
   }
   if (entry.kind === 'choice' && !choices.some((option) => option.value === value))
     throw new PreviewError('request_failed')
-  if (
+  if (key === 'remote.inbox-min-free') {
+    if (!isValidInboxMinFreeBytes(value)) throw new PreviewError('request_failed')
+    choices.push(...INBOX_MIN_FREE_PRESETS)
+    if (!INBOX_MIN_FREE_PRESETS.some((option) => option.value === value)) {
+      choices.push({ value, label: formatStorageBytes(value) })
+    }
+  } else if (
     entry.kind === 'number' &&
     entry.min !== undefined &&
     entry.max !== undefined &&
@@ -70,20 +168,28 @@ function projectField(file: SettingsFile, key: SettingId, section: string): Fiel
     for (let i = entry.min; i <= entry.max; i++) choices.push({ value: i, label: String(i) })
   }
   // A switch can only send a boolean, and all other edits must be from the displayed choices.
+  // Editability strictly follows HOST_SETTING_KEYS and READ_ONLY_HOST_SETTING_KEYS.
   const editable =
-    !!entry.patch &&
-    entry.access === 'change' &&
-    entry.part === 'host' &&
-    section !== 'permissions' &&
-    section !== 'remote' &&
+    isRemoteWritableField(file, key, value, choices) &&
     (entry.kind === 'switch' || choices.length > 0)
   return { key, value, editable, ...(choices.length ? { choices } : {}) }
 }
 
-function supported(part: HostSettingsPart, key: SettingId) {
+function directActive(file: SettingsFile): boolean {
+  const directFree = (file.remote.relay && file.cloud.enabled) || file.remote.ownRelayEnabled
+  return !directFree || file.remote.direct.enabled
+}
+
+function supported(part: HostSettingsPart, file: SettingsFile, key: SettingId) {
   // Older hosts supply defaults for display. Never send a write for a field
   // they did not advertise, even if a newer client knows its schema.
   switch (key) {
+    case 'remote.host-name':
+      return Object.hasOwn(part.remote, 'name')
+    case 'remote.direct-web':
+    case 'remote.direct-port':
+    case 'remote.direct-listen':
+      return directActive(file)
     case 'remote.user-forwards':
       return Object.hasOwn(part.remote, 'allowUserForwards')
     case 'remote.allow-lan-forwards':
@@ -99,6 +205,17 @@ function supported(part: HostSettingsPart, key: SettingId) {
       return Object.hasOwn(part.general, 'localizeUpstreamTitles')
     case 'general.strict-permissions':
       return Object.hasOwn(part.general, 'strictPermissions')
+    case 'general.agent-passwords':
+      return Object.hasOwn(part.general, 'agentPasswords')
+    case 'computer-use.enabled':
+      return part.computerUse !== undefined && Object.hasOwn(part.computerUse, 'enabled')
+    case 'computer-use.pause-on-use':
+      return part.computerUse !== undefined && Object.hasOwn(part.computerUse, 'pauseOnUse')
+    case 'computer-use.allow-remote-agent-automation':
+      return (
+        part.computerUse !== undefined &&
+        Object.hasOwn(part.computerUse, 'allowRemoteAgentAutomation')
+      )
     case 'conversation.auto-switch-account-on-limit':
       return Object.hasOwn(part.general, 'autoSwitchAccountOnLimit')
     case 'conversation.auto-archive-finished-sessions':
@@ -152,14 +269,22 @@ function enabledAgents(agents: AgentStatus[], text: TextProjection) {
 }
 
 function defaultAgent(file: SettingsFile, agents: AgentStatus[], text: TextProjection): Field {
+  const unset = file.general.defaultAgentUnset
+  if (unset !== undefined && !DEFAULT_AGENT_UNSET.includes(unset))
+    throw new PreviewError('request_failed')
   const choices: Choice[] = [
+    ...(unset !== undefined
+      ? [{ value: 'last', label: 'general.defaultAgent.lastUsed', localized: true as const }]
+      : []),
     { value: null, label: 'general.defaultAgent.askEachTime', localized: true },
     ...enabledAgents(agents, text)
       .filter((a) => !file.disabledAgents.includes(a.id))
       .map(({ id, name }) => ({ value: id, label: name })),
   ]
-  const value = file.general.defaultAgent
-  if (value !== null && !isAgentId(value)) throw new PreviewError('request_failed')
+  const raw = file.general.defaultAgent
+  if (raw !== null && !isAgentId(raw)) throw new PreviewError('request_failed')
+  const choice = defaultAgentChoice(file.general)
+  const value = choice === 'ask' ? null : choice
   return { key: 'general.default-agent', value, choices, editable: true }
 }
 
@@ -210,11 +335,89 @@ function validateEdit(section: string, raw: unknown, generation: number) {
   return { key, before: edit.before, value: edit.value, item, confirmedRunning }
 }
 
-function makePatch(file: SettingsFile, section: string, change: ReturnType<typeof validateEdit>) {
+type HarnessProgramEdit =
+  | { generation: number; key: 'harnesses.program'; item: HarnessId; op: 'read' | 'reset' }
+  | {
+      generation: number
+      key: 'harnesses.program'
+      item: HarnessId
+      op: 'set' | 'useFound'
+      path: string
+    }
+
+function isHarnessProgramEdit(section: string, edit: unknown): boolean {
+  return (
+    section === 'harnesses' &&
+    typeof edit === 'object' &&
+    edit !== null &&
+    !Array.isArray(edit) &&
+    'key' in edit &&
+    edit.key === 'harnesses.program'
+  )
+}
+
+function validateHarnessProgramEdit(raw: unknown, generation: number): HarnessProgramEdit {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('invalid_request')
+  }
+  const edit = raw as Record<string, unknown>
+  const op = edit.op
+  if (op !== 'read' && op !== 'set' && op !== 'reset' && op !== 'useFound') {
+    throw new PreviewError('invalid_request')
+  }
+  const needsPath = op === 'set' || op === 'useFound'
+  const allowed = needsPath
+    ? ['generation', 'key', 'item', 'op', 'path']
+    : ['generation', 'key', 'item', 'op']
+  if (
+    Object.keys(edit).length !== allowed.length ||
+    !allowed.every((k) => Object.hasOwn(edit, k))
+  ) {
+    throw new PreviewError('unexpected_field')
+  }
+  if (edit.generation !== generation) throw new PreviewError('operation_restricted')
+  if (!isHarnessId(edit.item) || isRetiredHarness(edit.item) || edit.item === 'fake-agent') {
+    throw new PreviewError('invalid_request')
+  }
+  if (needsPath) {
+    const file = edit.path
+    if (
+      typeof file !== 'string' ||
+      file.trim().length === 0 ||
+      file.length > 32_767 ||
+      /[\p{Cc}\ud800-\udfff]/u.test(file)
+    ) {
+      throw new PreviewError('invalid_path')
+    }
+    return {
+      generation,
+      key: 'harnesses.program',
+      item: edit.item,
+      op,
+      path: file,
+    }
+  }
+  return {
+    generation,
+    key: 'harnesses.program',
+    item: edit.item,
+    op,
+  }
+}
+
+function mapPairedBinaryError(error: unknown, isPathOp: boolean): PreviewError {
+  if (error instanceof PreviewError) return error
+  if (isPathOp && portErrorCode(error) === 'invalid_params') {
+    return new PreviewError('invalid_path')
+  }
+  return mapAgentHostError(error, 'request_failed')
+}
+
+function makePatch(file: SettingsFile, change: ReturnType<typeof validateEdit>) {
   const { key, before, value } = change
-  const field = projectField(file, key, section)
+  const field = projectField(file, key)
   const entry = CATALOG[key]
-  if (!field?.editable || !entry.patch || field.value !== before || before === value)
+  if (!field?.editable || field.value !== before || before === value)
     throw new PreviewError('operation_restricted')
   if (
     entry.kind === 'switch'
@@ -222,7 +425,9 @@ function makePatch(file: SettingsFile, section: string, change: ReturnType<typeo
       : !field.choices?.some((c) => c.value === value)
   )
     throw new PreviewError('invalid_request')
-  return updatePatch(file, entry.patch(value as SettingScalar, file, null))
+  const rawPatch = remoteFieldPatch(key, value as SettingScalar, file)
+  if (!rawPatch) throw new PreviewError('operation_restricted')
+  return updatePatch(file, rawPatch)
 }
 
 // List rows are projected individually. Never send the settings file, provider
@@ -244,11 +449,39 @@ export async function readHostSettings(
     edit !== null &&
     'key' in edit &&
     edit.key === 'computer-use.allowed-apps'
-  const change = edit === undefined || revoke ? null : validateEdit(section, edit, generation)
+  const programOp = isHarnessProgramEdit(section, edit)
+    ? validateHarnessProgramEdit(edit, generation)
+    : null
+  const change =
+    edit === undefined || revoke || programOp ? null : validateEdit(section, edit, generation)
   const assertConnected = () => {
     if (hub.settingsPort(hostId).generation !== generation) throw new PreviewError('session_closed')
   }
   const port = hub.port(hostId)
+  let programView: WireHarnessProgram | undefined
+  if (programOp) {
+    try {
+      if (programOp.op === 'read') {
+        programView = await readPairedHarnessProgram(port, admin, programOp.item)
+      } else if (programOp.op === 'reset') {
+        programView = await resetPairedHarnessBinary(port, admin, programOp.item)
+      } else if ('path' in programOp) {
+        if (typeof admin.setAgentBinary !== 'function') {
+          throw new PreviewError('unsupported_op')
+        }
+        const binaryAdmin = { setAgentBinary: admin.setAgentBinary }
+        programView =
+          programOp.op === 'set'
+            ? await setPairedHarnessBinary(port, binaryAdmin, programOp.item, programOp.path)
+            : await useFoundPairedHarnessBinary(port, binaryAdmin, programOp.item, programOp.path)
+      } else {
+        throw new PreviewError('invalid_request')
+      }
+    } catch (error) {
+      throw mapPairedBinaryError(error, programOp.op === 'set' || programOp.op === 'useFound')
+    }
+    assertConnected()
+  }
   let part = revoke ? await revokeHostApp(hub, hostId, generation, edit) : await admin.get()
   let file = unpack(part)
   let confirmDisable: HostSettingsView['confirmDisable']
@@ -263,7 +496,7 @@ export async function readHostSettings(
   assertConnected()
   if (change) {
     const { key, before, value, item } = change
-    if (!supported(part, key)) throw new PreviewError('operation_restricted')
+    if (!supported(part, file, key)) throw new PreviewError('operation_restricted')
     if (key === 'memory.enabled' || key === 'memory.botEnabled') {
       if (!memory) throw new PreviewError('operation_restricted')
       const bot = key === 'memory.botEnabled'
@@ -296,8 +529,11 @@ export async function readHostSettings(
           !field.choices?.some((c) => c.value === value)
         )
           throw new PreviewError('operation_restricted')
-        if (value !== null && !isAgentId(value)) throw new PreviewError('invalid_request')
-        patch = updatePatch(file, { general: { defaultAgent: value } })
+        if (value !== null && value !== 'last' && !isAgentId(value))
+          throw new PreviewError('invalid_request')
+        patch = updatePatch(file, {
+          general: defaultAgentPatch((value ?? 'ask') as AgentId | DefaultAgentUnset, file.general),
+        })
       } else if (key === 'agents.agents') {
         const agent = enabledAgents(agents, text).find((a) => a.id === item)
         if (!item || typeof agent?.disabled !== 'boolean' || !Object.hasOwn(part, 'disabledAgents'))
@@ -322,17 +558,38 @@ export async function readHostSettings(
         }
         const remaining = file.disabledAgents.filter((id) => id !== item)
         patch = updatePatch(file, { disabledAgents: on ? remaining : [...remaining, item] })
+      } else if (key === 'remote.host-name') {
+        const current = text(file.remote.name, 64)
+        if (before !== current) throw new PreviewError('operation_restricted')
+        if (value !== null && typeof value !== 'string') throw new PreviewError('invalid_request')
+        if (typeof value === 'string' && /[\p{Cc}\ud800-\udfff]/u.test(value)) {
+          throw new PreviewError('invalid_request')
+        }
+        const trimmed = typeof value === 'string' ? value.trim() : ''
+        if (trimmed.length > 64) throw new PreviewError('invalid_request')
+        const nextName = trimmed.length === 0 ? null : trimmed
+        if (nextName === current) throw new PreviewError('operation_restricted')
+        patch = updatePatch(file, { remote: { name: nextName } })
       } else {
-        patch = makePatch(file, section, change)
+        patch = makePatch(file, change)
       }
       if (!confirmDisable) {
         part = await admin.update(patch)
         file = unpack(part)
+        const expected =
+          key === 'remote.host-name'
+            ? typeof value === 'string' && value.trim().length > 0
+              ? value.trim()
+              : null
+            : value
         const saved =
           key === 'agents.agents' && item
             ? !file.disabledAgents.includes(item)
-            : CATALOG[key].get?.(file, null)
-        if (!supported(part, key) || saved !== value) throw new PreviewError('request_failed')
+            : key === 'remote.host-name'
+              ? text(file.remote.name, 64)
+              : CATALOG[key].get?.(file, null)
+        if (!supported(part, file, key) || saved !== expected)
+          throw new PreviewError('request_failed')
       }
     }
     assertConnected()
@@ -345,8 +602,44 @@ export async function readHostSettings(
   }
   switch (section) {
     case 'remote': {
-      const name = text(file.remote.name, 64)
-      if (name) items.push({ key: 'remote.host-name', display: name })
+      if (supported(part, file, 'remote.host-name')) {
+        const name = text(file.remote.name, 64)
+        items.push({
+          key: 'remote.host-name',
+          value: name,
+          ...(name ? { display: name } : {}),
+          editable: true,
+        })
+      }
+      if (directActive(file)) {
+        const { port, listen } = file.remote.direct
+        if (port !== null) {
+          if (!isPort(port)) throw new PreviewError('request_failed')
+          items.push({
+            key: 'remote.direct-port',
+            value: String(port),
+            display: String(port),
+            editable: false,
+          })
+        } else {
+          items.push({ key: 'remote.direct-port', value: 'unset', editable: false })
+        }
+        const targets = listen ?? null
+        if (targets === null) {
+          items.push({ key: 'remote.direct-listen', value: 'all', editable: false })
+        } else if (targets.length === 0) {
+          items.push({ key: 'remote.direct-listen', value: 'none', editable: false })
+        } else {
+          const shown = text(targets.map(listenText).join(', '), 512)
+          if (!shown) throw new PreviewError('request_failed')
+          items.push({
+            key: 'remote.direct-listen',
+            value: 'picked',
+            display: shown,
+            editable: false,
+          })
+        }
+      }
       break
     }
     case 'agents': {
@@ -360,7 +653,8 @@ export async function readHostSettings(
           ...(editable ? { value: !file.disabledAgents.includes(agent.id), editable: true } : {}),
         })
       }
-      if (supported(part, 'general.default-agent')) items.push(defaultAgent(file, agents, text))
+      if (supported(part, file, 'general.default-agent'))
+        items.push(defaultAgent(file, agents, text))
       break
     }
     case 'workflows': {
@@ -382,10 +676,27 @@ export async function readHostSettings(
     }
     case 'harnesses': {
       const seen = new Set<string>()
+      const canSetBinary = typeof admin.setAgentBinary === 'function'
       for (const a of await port.request('agents.list', undefined)) {
         if (seen.has(a.harnessId) || a.uninstalled) continue
         seen.add(a.harnessId)
-        add('harnesses.installed', a.harnessName, text(a.version, 36))
+        if (typeof a.harnessName !== 'string') throw new PreviewError('request_failed')
+        const label = text(a.harnessName, 128)
+        if (!label) continue
+        const canChooseProgram = Boolean(a.program ?? a.binaryCommand)
+        const customProgram = Boolean(file.agents[a.harnessId]?.binaryPath ?? a.binaryOverride)
+        const missing = a.reason?.kind === 'cannot-run' ? (a.reason.missing ?? null) : null
+        items.push({
+          key: 'harnesses.installed',
+          item: a.harnessId,
+          label,
+          value: text(a.version, 36),
+          ...(canSetBinary && (canChooseProgram || customProgram) ? { editable: true } : {}),
+          ...(customProgram ? { customProgram: true } : {}),
+          ...(canChooseProgram ? { canChooseProgram: true } : {}),
+          ...(missing ? { missingCustomProgram: true } : {}),
+          ...(missing?.found ? { hasFoundProgram: true } : {}),
+        })
       }
       break
     }
@@ -423,6 +734,16 @@ export async function readHostSettings(
       items.push({ key: 'storage.archived', value: count(archived.topLevel) })
       break
     }
+    case 'permissions': {
+      if (supported(part, file, 'computer-use.allow-remote-agent-automation')) {
+        items.push({
+          key: 'computer-use.allow-remote-agent-automation',
+          value: flag(file.computerUse.allowRemoteAgentAutomation),
+          editable: false,
+        })
+      }
+      break
+    }
     case 'advanced':
       items.push({
         key: 'advanced.detailed-records',
@@ -432,11 +753,18 @@ export async function readHostSettings(
   }
   assertConnected()
   for (const key of fields[section]!) {
-    if (!supported(part, key) || items.some((item) => item.key === key)) continue
-    const field = projectField(file, key, section)
+    if (!supported(part, file, key) || items.some((item) => item.key === key)) continue
+    const field = projectField(file, key)
     if (field) items.push(field)
   }
   const order = fields[section]!
   items.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key))
-  return { hostId, generation, section, fields: items, ...(confirmDisable && { confirmDisable }) }
+  return {
+    hostId,
+    generation,
+    section,
+    fields: items,
+    ...(confirmDisable && { confirmDisable }),
+    ...(programView && { program: programView }),
+  }
 }

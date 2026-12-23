@@ -71,6 +71,28 @@ struct Search {
     input: Entity<InputState>,
     _subscription: Subscription,
 }
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ArchivedTask {
+    pub(super) id: String,
+    pub(super) title: String,
+    #[serde(default)]
+    pub(super) workflow_name: String,
+    pub(super) status: String,
+    #[serde(default)]
+    pub(super) project_name: String,
+    pub(super) archived_at: i64,
+    #[serde(default)]
+    pub(super) step_done: usize,
+    #[serde(default)]
+    pub(super) step_total: usize,
+}
+
+pub(super) enum TaskArchiveRequest {
+    List,
+    Restore(String),
+}
+
 #[derive(Default)]
 pub(super) struct Library {
     search: Option<Search>,
@@ -91,6 +113,10 @@ pub(super) struct Library {
     review: Option<Review>,
     removal: Option<ProjectReview>,
     failed: bool,
+    pub(super) archived_tasks: Vec<ArchivedTask>,
+    archived_tasks_revision: u64,
+    pub(super) archived_tasks_failed: bool,
+    pub(super) tasks_pending: Option<(usize, u32, TaskArchiveRequest)>,
 }
 #[derive(Deserialize)]
 struct Review {
@@ -307,8 +333,13 @@ impl Workbench {
                 Request::Restore | Request::Delete | Request::RemoveProject
             )
         });
+        let tasks_pending = lib
+            .tasks_pending
+            .take()
+            .filter(|(_, _, req)| matches!(req, TaskArchiveRequest::Restore(_)));
         *lib = Library {
             pending,
+            tasks_pending,
             ..Library::default()
         };
         if discard && self.live.is_some() {
@@ -383,6 +414,89 @@ impl Workbench {
             _subscription: subscription,
         });
         self.load_settings_archives(false, cx);
+        self.load_settings_archived_tasks(cx);
+    }
+
+    pub(crate) fn refresh_settings_archived_tasks_if_open(&mut self, cx: &mut Context<Self>) {
+        if self.archive_settings_open() {
+            self.load_settings_archived_tasks(cx);
+        }
+    }
+
+    pub(super) fn load_settings_archived_tasks(&mut self, cx: &mut Context<Self>) {
+        if !self.archive_settings_open() {
+            return;
+        }
+        if matches!(
+            &self.live_admin.library.tasks_pending,
+            Some((_, _, TaskArchiveRequest::Restore(_)))
+        ) {
+            return;
+        }
+        let id = self.active;
+        let token = self.send_service(
+            "sessions",
+            id,
+            json!({"action": "archives", "request": "listTasks"}),
+            cx,
+        );
+        self.live_admin.mark_bound(id);
+        let lib = &mut self.live_admin.library;
+        lib.archived_tasks_failed = token.is_none();
+        lib.tasks_pending = token.map(|t| (id, t, TaskArchiveRequest::List));
+        cx.notify();
+    }
+
+    pub(super) fn restore_settings_archived_task(
+        &mut self,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.archive_settings_open()
+            || self.live_admin.library.tasks_pending.is_some()
+            || !self
+                .live_admin
+                .library
+                .archived_tasks
+                .iter()
+                .any(|t| t.id == task_id)
+        {
+            return;
+        }
+        let id = self.active;
+        let token = self.send_service(
+            "sessions",
+            id,
+            json!({
+                "action": "archives",
+                "request": "restoreTask",
+                "taskId": task_id,
+                "confirmed": true,
+            }),
+            cx,
+        );
+        self.live_admin.mark_bound(id);
+        let lib = &mut self.live_admin.library;
+        if let Some(t) = token {
+            lib.archived_tasks_failed = false;
+            lib.tasks_pending = Some((id, t, TaskArchiveRequest::Restore(task_id)));
+        } else {
+            self.notice(crate::host::live::label("request_failed", self.theme), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_archived_task_from_settings(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings(window, cx);
+        if self.overlay == Some(Overlay::Settings) {
+            return;
+        }
+        self.open_live_tasks(Some(task_id), window, cx);
     }
 
     fn archive_request(&mut self, kind: Request, mut data: Value, cx: &mut Context<Self>) {
@@ -647,6 +761,79 @@ impl Workbench {
         result: &Result<Value, String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some((_, _, task_req)) = self
+            .live_admin
+            .library
+            .tasks_pending
+            .take_if(|(row, t, _)| *row == id && *t == token)
+        {
+            match task_req {
+                TaskArchiveRequest::List => {
+                    let applied = result.as_ref().ok().is_some_and(|data| {
+                        let rev = data["revision"].as_u64().unwrap_or(0);
+                        if data["action"] != "archives"
+                            || data["request"] != "listTasks"
+                            || rev <= self.live_admin.library.archived_tasks_revision
+                        {
+                            return false;
+                        }
+                        if let Ok(tasks) =
+                            serde_json::from_value::<Vec<ArchivedTask>>(data["tasks"].clone())
+                        {
+                            self.live_admin.library.archived_tasks_revision = rev;
+                            self.live_admin.library.archived_tasks = tasks;
+                            self.live_admin.library.archived_tasks_failed = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !applied {
+                        self.live_admin.library.archived_tasks_failed = true;
+                    }
+                    cx.notify();
+                    return true;
+                }
+                TaskArchiveRequest::Restore(expected_id) => {
+                    let restored_project = result.as_ref().ok().and_then(|data| {
+                        let rev = data["revision"].as_u64().unwrap_or(0);
+                        if data["action"] != "archives"
+                            || data["request"] != "restoreTask"
+                            || data["taskId"].as_str() != Some(expected_id.as_str())
+                            || rev <= self.live_admin.library.archived_tasks_revision
+                        {
+                            return None;
+                        }
+                        let tasks =
+                            serde_json::from_value::<Vec<ArchivedTask>>(data["tasks"].clone())
+                                .ok()?;
+                        self.live_admin.library.archived_tasks_revision = rev;
+                        self.live_admin.library.archived_tasks = tasks;
+                        self.live_admin.library.archived_tasks_failed = false;
+                        Some(data["projectName"].as_str().unwrap_or_default().to_owned())
+                    });
+                    if let Some(project) = restored_project {
+                        let label = view::project_name(self.theme, &project);
+                        let msg = self
+                            .theme
+                            .setting("archived.restored")
+                            .replace("{{project}}", label);
+                        self.notice(msg, cx);
+                        self.request_live_tasks_list(false, cx);
+                    } else {
+                        let code = result
+                            .as_ref()
+                            .err()
+                            .map(String::as_str)
+                            .unwrap_or("request_failed");
+                        self.notice(crate::host::live::label(code, self.theme), cx);
+                    }
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
+
         let Some((_, _, request)) = self
             .live_admin
             .library
@@ -884,5 +1071,23 @@ mod tests {
         assert!(library.apply_review(&[1], review(1)));
         library.toggle_selection(&[1]);
         assert!(library.selected.is_empty());
+    }
+
+    #[test]
+    fn archived_task_deserializes_with_step_counts() {
+        let task: ArchivedTask = serde_json::from_value(json!({
+            "id": "t-arch-1",
+            "title": "Ship release",
+            "workflowName": "Release Flow",
+            "status": "done",
+            "projectName": "Kettu",
+            "archivedAt": 1_700_000_000_000i64,
+            "stepDone": 3,
+            "stepTotal": 3
+        }))
+        .unwrap();
+        assert_eq!(task.id, "t-arch-1");
+        assert_eq!(task.step_done, 3);
+        assert_eq!(task.step_total, 3);
     }
 }

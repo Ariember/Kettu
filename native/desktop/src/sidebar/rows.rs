@@ -4,12 +4,20 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+use gpui::{Context, Div, Hsla, Role, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui_component::tooltip::Tooltip;
+
 use super::{
     FolderStats, SessionSortMode,
     projects::{LivePinnedSort, ProjectGroup, ProjectMeta},
     session_is_running,
 };
-use crate::{Session, host::live::Live, tasks_live::SidebarTask};
+use crate::{
+    Session, Workbench,
+    host::live::Live,
+    tasks_live::SidebarTask,
+    ui::{Theme, icon, row},
+};
 
 // src/shared/sidebar-reveal.ts::SIDEBAR_ROWS_SHOWN
 pub(super) const ROWS_SHOWN: usize = 5;
@@ -45,7 +53,7 @@ fn sort_sidebar_tasks(tasks: &mut [SidebarTask<'_>], mode: SessionSortMode) {
         SessionSortMode::Created => {
             tasks.sort_by_key(|task| (Reverse((task.created_at, task.updated_at)), task.id));
         }
-        SessionSortMode::Activity => {
+        SessionSortMode::Activity | SessionSortMode::Custom => {
             tasks.sort_by_key(|task| (Reverse((task.updated_at, task.created_at)), task.id));
         }
     }
@@ -264,7 +272,7 @@ pub(super) fn visible_rows(sessions: &[Session]) -> (Vec<usize>, FolderStats, us
     let mut stats = FolderStats::default();
     let mut approvals = 0;
     for (id, session) in sessions.iter().enumerate() {
-        if !session.session_available() || session.is_draft() {
+        if !session.session_available() || session.is_draft() || !session.live.source.listed() {
             continue;
         }
         ids.push(id);
@@ -310,16 +318,26 @@ pub(super) fn sort_rows(
     mode: SessionSortMode,
     demo: bool,
 ) {
+    sort_rows_with_order(ids, sessions, mode, &[], demo);
+}
+
+pub(super) fn sort_rows_with_order(
+    ids: &mut [usize],
+    sessions: &[Session],
+    mode: SessionSortMode,
+    custom_order: &[String],
+    demo: bool,
+) {
     match mode {
         SessionSortMode::Title => ids.sort_by_cached_key(|&id| sessions[id].title.to_lowercase()),
         SessionSortMode::Created if !demo => ids.sort_by_key(|&id| {
             let (updated, created) = timestamps(&sessions[id]);
             (Reverse((created, updated)), id)
         }),
-        SessionSortMode::Activity if !demo => {
+        SessionSortMode::Activity | SessionSortMode::Custom if !demo => {
             ids.sort_by_key(|&id| (Reverse(timestamps(&sessions[id])), id))
         }
-        SessionSortMode::Activity | SessionSortMode::Created => {}
+        SessionSortMode::Activity | SessionSortMode::Created | SessionSortMode::Custom => {}
     }
     if ids
         .iter()
@@ -332,16 +350,23 @@ pub(super) fn sort_rows(
             (at.is_none(), at, at.and(slot.session_key()))
         });
     }
+    if mode == SessionSortMode::Custom && !custom_order.is_empty() {
+        super::reorder::apply_custom_session_order(ids, sessions, custom_order, true, true);
+    }
 }
 
-pub(super) fn sort_pinned_rows(
+pub(super) fn sort_pinned_rows_with_order(
     ids: &mut [usize],
     sessions: &[Session],
     mode: LivePinnedSort,
+    custom_order: &[String],
     demo: bool,
 ) {
     match mode {
-        LivePinnedSort::Pin | LivePinnedSort::Custom => {}
+        LivePinnedSort::Pin => {}
+        LivePinnedSort::Custom => {
+            super::reorder::apply_custom_session_order(ids, sessions, custom_order, false, false);
+        }
         LivePinnedSort::Activity => sort_rows(ids, sessions, SessionSortMode::Activity, demo),
         LivePinnedSort::Created => sort_rows(ids, sessions, SessionSortMode::Created, demo),
         LivePinnedSort::Name => sort_rows(ids, sessions, SessionSortMode::Title, demo),
@@ -380,6 +405,293 @@ pub(super) fn limit_rows_keeping(
             || !session.draft.trim().is_empty()
             || keep(id)
     });
+}
+
+// Maximum PR entries listed inside a multi-PR badge tooltip, mirroring upstream `pr-badge.tsx`.
+const PR_BADGE_LISTED: usize = 8;
+const MAX_SESSION_PRS: usize = 32;
+
+/// Pull request lifecycle state shown on sidebar session rows, matching upstream `pr-badge.tsx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SessionPrState {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+/// Sanitized GitHub pull request attached to a sidebar session row (from `SessionSummary.prs`
+/// or legacy `SessionSummary.pr`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionPullRequest {
+    pub url: String,
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+    #[serde(default)]
+    pub state: Option<SessionPrState>,
+    #[serde(default)]
+    pub failing: bool,
+}
+
+/// Deduplicates and bounds incoming session PR records while preserving wire order.
+pub(crate) fn normalize_session_prs(prs: Vec<SessionPullRequest>) -> Vec<SessionPullRequest> {
+    let mut out = Vec::with_capacity(prs.len().min(MAX_SESSION_PRS));
+    let mut seen = HashSet::new();
+    for pr in prs {
+        if out.len() >= MAX_SESSION_PRS {
+            break;
+        }
+        if pr.number == 0
+            || pr.url.is_empty()
+            || pr.owner.is_empty()
+            || pr.repo.is_empty()
+            || !seen.insert(pr.url.clone())
+        {
+            continue;
+        }
+        out.push(pr);
+    }
+    out
+}
+
+/// Aggregate summary for rendering a session row's PR status badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrBadgeSummary {
+    /// Highest-priority state (`open > draft > merged > closed`), so purple means every PR merged.
+    pub top_state: Option<SessionPrState>,
+    pub count: usize,
+    pub failing_count: usize,
+    /// Set when every PR shares the same known state.
+    pub single_state: Option<SessionPrState>,
+}
+
+const PR_STATE_ORDER: [SessionPrState; 4] = [
+    SessionPrState::Open,
+    SessionPrState::Draft,
+    SessionPrState::Merged,
+    SessionPrState::Closed,
+];
+
+/// Computes the aggregate PR badge summary for a session's pull requests.
+pub(crate) fn summarize_session_prs(prs: &[SessionPullRequest]) -> Option<PrBadgeSummary> {
+    if prs.is_empty() {
+        return None;
+    }
+    let top_state = PR_STATE_ORDER
+        .iter()
+        .copied()
+        .find(|&state| prs.iter().any(|pr| pr.state == Some(state)));
+    let failing_count = prs.iter().filter(|pr| pr.failing).count();
+    let first_state = prs[0].state;
+    let single_state = first_state.filter(|&s| prs.iter().all(|pr| pr.state == Some(s)));
+    Some(PrBadgeSummary {
+        top_state,
+        count: prs.len(),
+        failing_count,
+        single_state,
+    })
+}
+
+/// Converts a legacy single `summary.pr` entry (`{ number, state, url }`) into a canonical
+/// `SessionPullRequest`, mirroring upstream `session-prs.ts`.
+pub(crate) fn parse_legacy_session_pr(
+    number: u64,
+    state: Option<SessionPrState>,
+    url: &str,
+) -> Option<SessionPullRequest> {
+    if number == 0 {
+        return None;
+    }
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    let segment = parts.next()?;
+    let num_str = parts.next()?;
+    if parts.next().is_some() || segment != "pull" {
+        return None;
+    }
+    let valid_slug = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_slug(owner) || !valid_slug(repo) || num_str.parse::<u64>().ok() != Some(number) {
+        return None;
+    }
+    Some(SessionPullRequest {
+        url: format!("https://github.com/{owner}/{repo}/pull/{number}"),
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        number,
+        state,
+        failing: false,
+    })
+}
+
+pub(crate) fn pr_state_label(state: SessionPrState, t: Theme) -> &'static str {
+    match state {
+        SessionPrState::Open => t.tr("Open", "开放中"),
+        SessionPrState::Draft => t.tr("Draft", "草稿"),
+        SessionPrState::Merged => t.tr("Merged", "已合并"),
+        SessionPrState::Closed => t.tr("Closed", "已关闭"),
+    }
+}
+
+pub(crate) fn pr_badge_color(state: Option<SessionPrState>, t: Theme) -> Hsla {
+    match state {
+        Some(SessionPrState::Open) => t.c("success"),
+        Some(SessionPrState::Draft) => t.c("shell-faint"),
+        Some(SessionPrState::Merged) => t.c("project-icon-purple"),
+        Some(SessionPrState::Closed) => t.c("danger"),
+        None => t.c("shell-faint"),
+    }
+}
+
+/// Accessible label for the sidebar PR status badge, matching upstream `useBadgeLabel`.
+pub(crate) fn pr_badge_aria_label(summary: &PrBadgeSummary, t: Theme) -> String {
+    let mut parts = Vec::new();
+    if t.zh {
+        parts.push(format!("{} 个 PR", summary.count));
+    } else if summary.count == 1 {
+        parts.push("1 PR".to_owned());
+    } else {
+        parts.push(format!("{} PRs", summary.count));
+    }
+    if let Some(state) = summary.single_state {
+        let label = pr_state_label(state, t);
+        if summary.count == 1 {
+            parts.push(label.to_owned());
+        } else if t.zh {
+            parts.push(format!("全部{label}"));
+        } else {
+            parts.push(format!("all {}", label.to_ascii_lowercase()));
+        }
+    }
+    if summary.failing_count > 0 {
+        if t.zh {
+            parts.push(format!("{} 个检查失败", summary.failing_count));
+        } else {
+            parts.push(format!("{} failing", summary.failing_count));
+        }
+    }
+    parts.join(if t.zh { "，" } else { ", " })
+}
+
+/// Concise tooltip listing the PR or up to `PR_BADGE_LISTED` PRs with status and failing flag.
+pub(crate) fn pr_badge_tooltip(
+    prs: &[SessionPullRequest],
+    summary: &PrBadgeSummary,
+    t: Theme,
+) -> String {
+    if prs.len() == 1 {
+        let pr = &prs[0];
+        let mut parts = vec![format!("#{}", pr.number)];
+        if let Some(state) = pr.state {
+            parts.push(pr_state_label(state, t).to_owned());
+        }
+        if pr.failing {
+            parts.push(t.tr("Checks failing", "检查失败").to_owned());
+        }
+        return parts.join(" · ");
+    }
+    let multi_repo = prs.first().is_some_and(|first| {
+        prs.iter().skip(1).any(|pr| {
+            !pr.owner.eq_ignore_ascii_case(&first.owner)
+                || !pr.repo.eq_ignore_ascii_case(&first.repo)
+        })
+    });
+    let mut lines = vec![pr_badge_aria_label(summary, t)];
+    for pr in prs.iter().take(PR_BADGE_LISTED) {
+        let mut line = if multi_repo {
+            format!("{}/{}#{}", pr.owner, pr.repo, pr.number)
+        } else {
+            format!("#{}", pr.number)
+        };
+        if let Some(state) = pr.state {
+            line.push_str(" · ");
+            line.push_str(pr_state_label(state, t));
+        }
+        if pr.failing {
+            line.push_str(" · ");
+            line.push_str(t.tr("Failing", "失败"));
+        }
+        lines.push(line);
+    }
+    if prs.len() > PR_BADGE_LISTED {
+        let rest = prs.len() - PR_BADGE_LISTED;
+        lines.push(if t.zh {
+            format!("另有 {rest} 个 PR，在面板查看")
+        } else {
+            format!("+{rest} more in Board")
+        });
+    }
+    lines.join("\n")
+}
+
+/// Renders the sidebar session row's GitHub PR status badge (status-colored PR icon,
+/// failing-check danger dot, multi-PR tabular count, tooltip, and click handler).
+pub(crate) fn render_session_pr_badge(
+    id: SharedString,
+    prs: &[SessionPullRequest],
+    t: Theme,
+    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+    cx: &mut Context<Workbench>,
+) -> Option<Stateful<Div>> {
+    let summary = summarize_session_prs(prs)?;
+    let color = pr_badge_color(summary.top_state, t);
+    let aria = SharedString::from(pr_badge_aria_label(&summary, t));
+    let tip = SharedString::from(pr_badge_tooltip(prs, &summary, t));
+    let chip = t.c("shell-chip");
+
+    Some(
+        row()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(aria)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .relative()
+            .h(px(20.))
+            .px(px(3.))
+            .gap(px(3.))
+            .rounded(px(5.))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+            .hover(move |s| s.bg(chip))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }))
+            .child(icon("GitPullRequestIcon", 13., color))
+            .when(summary.failing_count > 0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(11.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(t.c("danger"))
+                        .border_1()
+                        .border_color(t.c("bg-sidebar")),
+                )
+            })
+            .when(summary.count > 1, |el| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.c("shell-faint"))
+                        .child(summary.count.to_string()),
+                )
+            }),
+    )
 }
 
 #[cfg(test)]
@@ -643,9 +955,9 @@ mod tests {
         sort_rows(&mut ids, &sessions, SessionSortMode::Created, false);
         assert_eq!(ids, [3, 2, 1, 0]);
         let mut pinned = [0, 1, 2];
-        sort_pinned_rows(&mut pinned, &sessions, LivePinnedSort::Pin, false);
+        sort_pinned_rows_with_order(&mut pinned, &sessions, LivePinnedSort::Pin, &[], false);
         assert_eq!(pinned, [0, 1, 2]);
-        sort_pinned_rows(&mut pinned, &sessions, LivePinnedSort::Created, false);
+        sort_pinned_rows_with_order(&mut pinned, &sessions, LivePinnedSort::Created, &[], false);
         assert_eq!(pinned, [2, 1, 0]);
     }
 
@@ -721,5 +1033,138 @@ mod tests {
             buckets.completed.iter().map(|t| t.id).collect::<Vec<_>>(),
             vec!["t-unauth"]
         );
+    }
+
+    fn sample_pr(number: u64, state: Option<SessionPrState>, failing: bool) -> SessionPullRequest {
+        SessionPullRequest {
+            url: format!("https://github.com/octo/kettu/pull/{number}"),
+            owner: "octo".into(),
+            repo: "kettu".into(),
+            number,
+            state,
+            failing,
+        }
+    }
+
+    #[test]
+    fn session_pr_badge_follows_upstream_priority_failing_dot_and_legacy_fallback() {
+        assert!(summarize_session_prs(&[]).is_none());
+
+        // Priority order: open > draft > merged > closed.
+        let mixed = vec![
+            sample_pr(10, Some(SessionPrState::Closed), false),
+            sample_pr(11, Some(SessionPrState::Merged), false),
+            sample_pr(12, Some(SessionPrState::Draft), true),
+            sample_pr(13, Some(SessionPrState::Open), false),
+        ];
+        let summary = summarize_session_prs(&mixed).expect("summary");
+        assert_eq!(summary.top_state, Some(SessionPrState::Open));
+        assert_eq!(summary.count, 4);
+        assert_eq!(summary.failing_count, 1);
+        assert_eq!(summary.single_state, None);
+
+        // Purple merged only when every PR is merged.
+        let all_merged = vec![
+            sample_pr(20, Some(SessionPrState::Merged), false),
+            sample_pr(21, Some(SessionPrState::Merged), false),
+        ];
+        let merged_summary = summarize_session_prs(&all_merged).expect("merged");
+        assert_eq!(merged_summary.top_state, Some(SessionPrState::Merged));
+        assert_eq!(merged_summary.single_state, Some(SessionPrState::Merged));
+        assert_eq!(merged_summary.failing_count, 0);
+
+        // Legacy single summary.pr URL parser accepts canonical GitHub PR URLs and rejects others.
+        let legacy = parse_legacy_session_pr(
+            42,
+            Some(SessionPrState::Open),
+            "https://github.com/octo/kettu/pull/42",
+        )
+        .expect("legacy");
+        assert_eq!(legacy.owner, "octo");
+        assert_eq!(legacy.repo, "kettu");
+        assert_eq!(legacy.number, 42);
+        assert!(!legacy.failing);
+        assert!(
+            parse_legacy_session_pr(
+                42,
+                Some(SessionPrState::Open),
+                "https://evil.example/octo/kettu/pull/42"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_legacy_session_pr(
+                42,
+                Some(SessionPrState::Open),
+                "https://github.com/octo/kettu/pull/99"
+            )
+            .is_none()
+        );
+
+        // Localized labels and tooltips (EN & ZH-CN), including >8 overflow.
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        assert_eq!(
+            pr_badge_aria_label(&merged_summary, en),
+            "2 PRs, all merged"
+        );
+        assert_eq!(
+            pr_badge_aria_label(&merged_summary, zh),
+            "2 个 PR，全部已合并"
+        );
+
+        let single = [sample_pr(7, Some(SessionPrState::Open), true)];
+        let single_sum = summarize_session_prs(&single).unwrap();
+        assert_eq!(
+            pr_badge_tooltip(&single, &single_sum, en),
+            "#7 · Open · Checks failing"
+        );
+        assert_eq!(
+            pr_badge_tooltip(&single, &single_sum, zh),
+            "#7 · 开放中 · 检查失败"
+        );
+
+        let many: Vec<_> = (1..=10)
+            .map(|n| sample_pr(n, Some(SessionPrState::Open), false))
+            .collect();
+        let many_sum = summarize_session_prs(&many).unwrap();
+        let tip_en = pr_badge_tooltip(&many, &many_sum, en);
+        assert!(tip_en.contains("+2 more in Board"));
+        let tip_zh = pr_badge_tooltip(&many, &many_sum, zh);
+        assert!(tip_zh.contains("另有 2 个 PR"));
+
+        // Multi-repo PRs disambiguate owner/repo in tooltips, and normalize_session_prs dedupes.
+        let cross = normalize_session_prs(vec![
+            sample_pr(7, Some(SessionPrState::Open), false),
+            sample_pr(7, Some(SessionPrState::Draft), true),
+            SessionPullRequest {
+                url: "https://github.com/acme/docs/pull/3".into(),
+                owner: "acme".into(),
+                repo: "docs".into(),
+                number: 3,
+                state: Some(SessionPrState::Merged),
+                failing: false,
+            },
+            SessionPullRequest {
+                url: String::new(),
+                owner: "octo".into(),
+                repo: "kettu".into(),
+                number: 9,
+                state: None,
+                failing: false,
+            },
+        ]);
+        assert_eq!(cross.len(), 2);
+        let cross_sum = summarize_session_prs(&cross).unwrap();
+        let cross_tip = pr_badge_tooltip(&cross, &cross_sum, en);
+        assert!(cross_tip.contains("octo/kettu#7"));
+        assert!(cross_tip.contains("acme/docs#3"));
     }
 }

@@ -1,7 +1,9 @@
-// Bounded read-only Canvas overview, static Web summary, and version diff projection
-// for live-artifacts.ts. Never executes HTML/scripts or trusts unverified version state.
+// Bounded Canvas projection, static HTML/Web inspection, and version diff projection
+// for live-artifacts.ts. Never executes untrusted HTML/scripts.
 import type { ArtifactContent } from '@shared/artifacts'
+import { isHtmlPath } from '@shared/artifact-files'
 import { CANVAS_FILE, NOTE_COLORS, NOTE_KINDS } from '@shared/canvas-doc'
+import { inspectHtmlSource, type WireHtmlElement, type WirePageParam } from './live-artifact-html'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -40,6 +42,7 @@ export interface WireCanvasNote {
   color: string
   text: string
   done: boolean
+  locked: boolean
   byAgent: boolean
   x: number
   y: number
@@ -51,6 +54,7 @@ export interface WireCanvasOverview {
   kind: 'canvas'
   source: 'live' | 'version'
   legacy: boolean
+  seq: number
   canvases: WireCanvasSheet[]
   pages: WireCanvasPage[]
   notes: WireCanvasNote[]
@@ -65,6 +69,11 @@ export interface WireWebOverview {
   entryPath: string
   pageTitle: string | null
   headings: string[]
+  textBlocks: string[]
+  params: WirePageParam[]
+  elements: WireHtmlElement[]
+  elementsTruncated: boolean
+  htmlFiles: string[]
   fileCount: number
   totalBytes: number
 }
@@ -122,22 +131,11 @@ function decodeUtf8(bytes: ArrayBuffer): string {
   return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes))
 }
 
-function decodeBasicEntities(text: string): string {
-  return text
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-}
-
-function stripTagsToPlainText(fragment: string, maxChars: number): string {
-  const withoutTags = fragment.replace(/<[^>]*>/g, ' ').replace(/[<>]/g, ' ')
-  return sanitizeLine(decodeBasicEntities(withoutTags).replace(/\s+/g, ' '), maxChars)
-}
-
-function projectCanvasDoc(doc: unknown, source: 'live' | 'version'): WireCanvasOverview | null {
+export function projectCanvasDoc(
+  doc: unknown,
+  source: 'live' | 'version',
+  seq = 0,
+): WireCanvasOverview | null {
   if (!isRecord(doc)) return null
   if (!Array.isArray(doc.canvases) || !Array.isArray(doc.pages)) return null
   if (doc.notes !== undefined && !Array.isArray(doc.notes)) return null
@@ -234,6 +232,7 @@ function projectCanvasDoc(doc: unknown, source: 'live' | 'version'): WireCanvasO
       color,
       text,
       done: item.done === true,
+      locked: item.locked === true,
       byAgent: typeof item.by === 'string' && item.by.trim().length > 0,
       x,
       y,
@@ -246,6 +245,7 @@ function projectCanvasDoc(doc: unknown, source: 'live' | 'version'): WireCanvasO
     kind: 'canvas',
     source,
     legacy: false,
+    seq: nonNegInt(seq),
     canvases,
     pages,
     notes,
@@ -270,6 +270,7 @@ function legacyCanvasOverview(source: 'live' | 'version'): WireCanvasOverview {
     kind: 'canvas',
     source,
     legacy: true,
+    seq: 0,
     canvases: [],
     pages: [],
     notes: [],
@@ -296,7 +297,7 @@ export async function readCanvasOverview(
         liveFailure = 'request_failed'
       } else if (typeof read.version === 'number' && state.version === read.version) {
         if (state.doc !== null && state.doc !== undefined) {
-          const projected = projectCanvasDoc(state.doc, 'live')
+          const projected = projectCanvasDoc(state.doc, 'live', nonNegInt(state.seq))
           if (projected) return projected
           liveFailure = 'request_failed'
         } else if (state.doc === null && state.legacy === true) {
@@ -358,40 +359,31 @@ export async function readCanvasOverview(
 export function extractWebOverview(read: ArtifactContent): WireWebOverview {
   const files = Array.isArray(read.files) ? read.files : []
   let totalBytes = 0
-  for (const f of files) totalBytes += nonNegInt(f.size)
+  const htmlFiles: string[] = []
+  for (const f of files) {
+    totalBytes += nonNegInt(f.size)
+    if (typeof f.path === 'string' && isHtmlPath(f.path) && htmlFiles.length < 32) {
+      const cleaned = sanitizeLine(f.path, 200)
+      if (cleaned) htmlFiles.push(cleaned)
+    }
+  }
   const entryPath =
     sanitizeLine(files.find((f) => f.path === 'index.html')?.path ?? files[0]?.path, 200) ||
     'index.html'
-
-  let pageTitle: string | null = null
-  const headings: string[] = []
-  if (
-    typeof read.html === 'string' &&
-    read.html.length > 0 &&
-    read.html.length <= MAX_WEB_HTML_SCAN_CHARS
-  ) {
-    // Strip executable/style/comment blocks completely before extracting plain text.
-    const safeHtml = read.html
-      .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(safeHtml)
-    if (titleMatch?.[1]) {
-      const cleaned = stripTagsToPlainText(titleMatch[1], 120)
-      if (cleaned) pageTitle = cleaned
-    }
-    const headingRegex = /<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]>/gi
-    let match: RegExpExecArray | null
-    while ((match = headingRegex.exec(safeHtml)) !== null && headings.length < MAX_WEB_HEADINGS) {
-      const cleaned = stripTagsToPlainText(match[1] ?? '', 120)
-      if (cleaned && !headings.includes(cleaned)) headings.push(cleaned)
-    }
-  }
+  const rawHtml =
+    typeof read.html === 'string' && read.html.length <= MAX_WEB_HTML_SCAN_CHARS ? read.html : ''
+  const inspected = inspectHtmlSource(entryPath, nonNegInt(read.version), rawHtml)
 
   return {
     kind: 'web',
     entryPath,
-    pageTitle,
-    headings,
+    pageTitle: inspected.pageTitle,
+    headings: inspected.headings.slice(0, MAX_WEB_HEADINGS),
+    textBlocks: inspected.textBlocks,
+    params: inspected.params,
+    elements: inspected.elements,
+    elementsTruncated: inspected.elementsTruncated,
+    htmlFiles,
     fileCount: files.length,
     totalBytes,
   }

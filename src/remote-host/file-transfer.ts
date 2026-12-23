@@ -6,18 +6,19 @@
 // - `push-file`: stream any file from a paired device directly into either the host's inbox or an
 //   explicit target directory on the host using `.part` atomic writes and optional resume offset.
 
-import { randomUUID } from 'node:crypto'
-import { mkdir, realpath } from 'node:fs/promises'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdir, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { isDirectoryReadError } from '@shared/files'
 import { PortRequestError, type PortError } from '@shared/port-rpc'
 import type { LaneTarget } from '@shared/remote/data-lane'
-import { sanitizeInboxFilename } from '@shared/remote/inbox'
+import { INBOX_SEND_TIMEOUT_MS, sanitizeInboxFilename } from '@shared/remote/inbox'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import { DEFAULT_INBOX_DIR_NAME, type RemoteInboxSettings } from '@shared/settings'
 import type { LogFn } from '../agent-host/storage'
 import type { DataLaneRouter, IncomingLaneRequest, OpenDataStreamOptions } from './data-lane'
+import { askToReceive, type RequestInboxConfirmation } from './inbox'
 import {
   isNativeTransferError,
   openTransferDownload,
@@ -114,6 +115,13 @@ export interface TransferErrorFrame {
 export interface HostFileTransferServiceOptions {
   getInboxConfig: () => RemoteInboxSettings
   defaultInboxDir?: () => string
+  /**
+   * Asks the user about an upload into the inbox while `requireConfirm` is on; without it such an
+   * upload is declined.
+   */
+  requestConfirmation?: RequestInboxConfirmation
+  /** How long the user has to answer; no answer in time declines the upload. */
+  confirmTimeoutMs?: number
   log?: LogFn
   openPartWriter?: typeof openTransferPartWriter
 }
@@ -124,25 +132,51 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
+/** Whether two existing folders are one, also through links, mounts and other spellings. */
+async function isSameFolder(a: string, b: string): Promise<boolean> {
+  try {
+    if ((await realpath(a)) === (await realpath(b))) return true
+    const [first, second] = await Promise.all([
+      stat(a, { bigint: true }),
+      stat(b, { bigint: true }),
+    ])
+    return first.ino !== 0n && first.ino === second.ino && first.dev === second.dev
+  } catch {
+    return false
+  }
+}
+
 function encodeNdjson(frame: unknown): Uint8Array<ArrayBuffer> {
   return textEncoder.encode(`${JSON.stringify(frame)}\n`)
 }
 
-export function resolveHostPath(targetPath: string, projectPath?: string): string | null {
-  const cleaned = targetPath.trim()
-  if (!cleaned || cleaned.includes('\0')) return null
+function expandAbsoluteOrHomeHostPath(targetPath: string): string | null {
+  if (!targetPath || targetPath.includes('\0')) return null
   const expanded =
-    cleaned === '~'
+    targetPath === '~'
       ? os.homedir()
-      : cleaned.startsWith('~/') || cleaned.startsWith('~\\')
-        ? path.join(os.homedir(), cleaned.slice(2))
-        : cleaned
-  if (path.isAbsolute(expanded)) {
-    return path.normalize(expanded)
-  }
-  if (projectPath && projectPath.trim() !== '') {
-    const root = path.resolve(projectPath.trim())
-    const resolved = path.resolve(root, expanded)
+      : targetPath.startsWith('~/') || targetPath.startsWith('~\\')
+        ? path.join(os.homedir(), targetPath.slice(2))
+        : targetPath
+  return path.isAbsolute(expanded) ? path.normalize(expanded) : null
+}
+
+function hasUsableProjectPath(projectPath?: string): projectPath is string {
+  return (
+    typeof projectPath === 'string' &&
+    projectPath.length > 0 &&
+    !projectPath.includes('\0') &&
+    projectPath.trim() !== ''
+  )
+}
+
+export function resolveHostPath(targetPath: string, projectPath?: string): string | null {
+  if (!targetPath || targetPath.includes('\0')) return null
+  const absolute = expandAbsoluteOrHomeHostPath(targetPath)
+  if (absolute !== null) return absolute
+  if (hasUsableProjectPath(projectPath)) {
+    const root = path.resolve(projectPath)
+    const resolved = path.resolve(root, targetPath)
     const rel = path.relative(root, resolved)
     if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       return null
@@ -161,20 +195,14 @@ export async function verifyProjectScopedRealPath(
   rawPath: string,
   projectPath?: string,
 ): Promise<{ ok: true; fsPath: string } | { ok: false; reason: 'not_found' | 'outside' }> {
-  if (!projectPath || projectPath.trim() === '') return { ok: true, fsPath: resolved }
-  const cleaned = rawPath.trim()
-  if (
-    cleaned === '~' ||
-    cleaned.startsWith('~/') ||
-    cleaned.startsWith('~\\') ||
-    path.isAbsolute(cleaned)
-  ) {
+  if (!hasUsableProjectPath(projectPath)) return { ok: true, fsPath: resolved }
+  if (expandAbsoluteOrHomeHostPath(rawPath) !== null) {
     return { ok: true, fsPath: resolved }
   }
   let canonicalRoot: string
   let canonicalTarget: string
   try {
-    canonicalRoot = await realpath(path.resolve(projectPath.trim()))
+    canonicalRoot = await realpath(path.resolve(projectPath))
     canonicalTarget = await realpath(resolved)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code
@@ -189,6 +217,14 @@ export async function verifyProjectScopedRealPath(
     return { ok: false, reason: 'outside' }
   }
   return { ok: true, fsPath: canonicalTarget }
+}
+
+/**
+ * Builds a short, fixed-length temporary `.part` path in the same directory as `destPath` so long
+ * target filenames (e.g. 205-255 chars) never exceed filesystem path component limits.
+ */
+export function downloadPartPathFor(destPath: string): string {
+  return path.join(path.dirname(destPath), `.kettu-dl-${randomBytes(8).toString('hex')}.part`)
 }
 
 export function defaultArchiveFilename(paths: readonly string[]): string {
@@ -255,12 +291,33 @@ export class HostFileTransferService {
         ? meta.length
         : undefined
 
+    // Guard leading/trailing whitespace paths before native download open so spaces around
+    // `/` or `~` never bypass project-root containment in the Rust kernel.
+    let downloadTarget = resolved
+    let passProjectToNative = Boolean(projectPath)
+    if (
+      hasUsableProjectPath(projectPath) &&
+      (rawPath !== rawPath.trim() || projectPath !== projectPath.trim())
+    ) {
+      const scoped = await verifyProjectScopedRealPath(resolved, rawPath, projectPath)
+      if (!scoped.ok) {
+        if (scoped.reason === 'outside') {
+          request.reject({ code: 'invalid_params', message: 'File path escapes project root' })
+        } else {
+          request.reject({ code: 'not_found', message: 'File not found' })
+        }
+        return
+      }
+      downloadTarget = scoped.fsPath
+      passProjectToNative = false
+    }
+
     let reader: NativeTransferReaderHandle
     try {
-      reader = await openTransferDownload(resolved, {
+      reader = await openTransferDownload(downloadTarget, {
         offset,
         ...(requestedLen === undefined ? {} : { length: requestedLen }),
-        ...(projectPath ? { projectPath, rawPath } : {}),
+        ...(passProjectToNative && projectPath ? { projectPath, rawPath } : {}),
       })
     } catch (error) {
       if (isNativeTransferError(error, 'outside')) {
@@ -459,20 +516,25 @@ export class HostFileTransferService {
         ? meta.sha256.toLowerCase()
         : null
     const overwrite = meta.overwrite === 'replace' ? 'replace' : 'rename'
+    const transferId =
+      typeof meta.transferId === 'string' && meta.transferId.trim() !== ''
+        ? meta.transferId
+        : randomUUID()
+    const inboxConfig = this.options.getInboxConfig()
+    const inboxRoot = inboxConfig.dir?.trim() || this.getDefaultInboxDir()
+    const projectPath = typeof meta.projectPath === 'string' ? meta.projectPath : undefined
     let targetRoot: string
-    if (typeof meta.targetDir === 'string' && meta.targetDir.trim() !== '') {
-      const projectPath = typeof meta.projectPath === 'string' ? meta.projectPath : undefined
+    if (typeof meta.targetDir === 'string' && meta.targetDir.length > 0) {
       const resolved = resolveHostPath(meta.targetDir, projectPath)
       if (!resolved) {
         request.reject({ code: 'invalid_params', message: 'Invalid targetDir' })
         return
       }
       targetRoot = resolved
-    } else if (typeof meta.projectPath === 'string' && meta.projectPath.trim() !== '') {
-      targetRoot = path.resolve(meta.projectPath.trim())
+    } else if (hasUsableProjectPath(projectPath)) {
+      targetRoot = path.resolve(projectPath)
     } else {
-      const configured = this.options.getInboxConfig().dir?.trim()
-      targetRoot = configured || this.getDefaultInboxDir()
+      targetRoot = inboxRoot
     }
 
     try {
@@ -486,7 +548,38 @@ export class HostFileTransferService {
     // Push always starts at offset zero. Each request owns a fresh staging
     // file, even if two peers happen to send the same transfer id.
     const partPath = path.join(targetRoot, `.kettu-upload-${randomUUID()}.part`)
+    const askFirst = inboxConfig.requireConfirm && (await isSameFolder(targetRoot, inboxRoot))
     const stream = request.accept()
+    if (askFirst) {
+      const { requestConfirmation, confirmTimeoutMs } = this.options
+      const answer = requestConfirmation
+        ? await askToReceive(
+            requestConfirmation,
+            { transferId, filename: rawName, sizeBytes, sha256: expectedSha256 ?? '' },
+            request.device,
+            stream,
+            confirmTimeoutMs ?? INBOX_SEND_TIMEOUT_MS,
+          )
+        : 'declined'
+      if (answer === 'cancelled') return
+      if (answer === 'declined') {
+        try {
+          await stream.write(
+            encodeNdjson({
+              ok: false,
+              error: 'declined',
+              message: requestConfirmation
+                ? 'Inbox transfer declined or timed out'
+                : 'Host requires confirmation for inbox transfers',
+            } satisfies TransferErrorFrame),
+          )
+          await stream.end()
+        } catch {
+          if (!stream.closed) void stream.cancel().catch(() => {})
+        }
+        return
+      }
+    }
     let writer: NativeTransferWriterHandle | null = null
     let writeError: Error | null = null
     let aborted = false
@@ -586,8 +679,22 @@ export class HostFileTransferService {
         return
       }
 
-      const final = await writer.commitToDir(targetRoot, rawName, overwrite === 'replace')
-      writer = null
+      let final: { savedName: string; savedPath: string }
+      try {
+        final = await writer.commitToDir(targetRoot, rawName, overwrite === 'replace')
+        writer = null
+      } catch (err) {
+        await abortWriter()
+        await stream.write(
+          encodeNdjson({
+            done: false,
+            error: 'io_error',
+            message: err instanceof Error ? err.message : 'Failed to finalize uploaded file',
+          }),
+        )
+        await stream.end()
+        return
+      }
       await stream.write(
         encodeNdjson({
           done: true,
@@ -844,7 +951,7 @@ async function pullRemoteToPath<T extends PullFileAck | PullArchiveAck>(
   try {
     throwIfAborted(signal)
     const part = await (options?.openPartWriter ?? openTransferPartWriter)({
-      partPath: path.join(path.dirname(destPath), `.kettu-dl-${randomUUID()}.part`),
+      partPath: downloadPartPathFor(destPath),
       computeSha256: meta.op === 'pull-file',
       mode: 0o644,
       createParentDir: true,

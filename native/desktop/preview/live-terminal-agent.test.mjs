@@ -16,6 +16,9 @@ export async function verifyLiveTerminalAgent(mod) {
     isCommandLanguage,
     isTranscriptLanguage,
     normalizeReplyCommand,
+    parseCreateFolder,
+    parsePutCommand,
+    parseRunProjectScriptRequest,
     parseRunReplyRequest,
     selectEvictionVictims,
     selectReusableAgentTab,
@@ -94,24 +97,60 @@ export async function verifyLiveTerminalAgent(mod) {
   // Transcript block with no `$ ` lines is empty -> rejected.
   assert.equal(extractReplyBlockCommand('plain output only\n', 'console', 'linux'), null)
 
-  // 3. parseRunReplyRequest requires confirmed:true, boolean notify, valid anchor & command.
+  // 3. parseRunReplyRequest allows direct run without extra confirmation (confirmed optional/true),
+  //    requires boolean notify, valid anchor & safe command.
   const parsed = parseRunReplyRequest({
     anchor: 'entry-1',
     command: 'echo 1\r\necho 2\r\n',
     notify: false,
-    confirmed: true,
   })
   assert.deepEqual(parsed, { anchor: 'entry-1', command: 'echo 1\necho 2', notify: false })
+  assert.deepEqual(
+    parseRunReplyRequest({
+      anchor: 'entry-1',
+      command: 'echo ok',
+      notify: true,
+      confirmed: true,
+    }),
+    { anchor: 'entry-1', command: 'echo ok', notify: true },
+  )
   for (const bad of [
     { anchor: 'a', command: 'echo 1', notify: true, confirmed: false },
-    { anchor: 'a', command: 'echo 1', notify: true },
-    { anchor: 'a', command: 'echo 1', notify: 'yes', confirmed: true },
-    { anchor: '   ', command: 'echo 1', notify: true, confirmed: true },
-    { anchor: 'a\nb', command: 'echo 1', notify: true, confirmed: true },
-    { anchor: 'a', command: 'echo\u202e1', notify: true, confirmed: true },
-    { anchor: 'a', command: 'echo\u{E0001}1', notify: true, confirmed: true },
+    { anchor: 'a', command: 'echo 1', notify: true, confirmed: 'yes' },
+    { anchor: 'a', command: 'echo 1', notify: 'yes' },
+    { anchor: '   ', command: 'echo 1', notify: true },
+    { anchor: 'a\nb', command: 'echo 1', notify: true },
+    { anchor: 'a', command: 'echo\u202e1', notify: true },
+    { anchor: 'a', command: 'echo\u{E0001}1', notify: true },
   ]) {
     assert.throws(() => parseRunReplyRequest(bad), { code: 'invalid_request' })
+  }
+
+  // 3b. parseCreateFolder, parsePutCommand (run: false only), parseRunProjectScriptRequest.
+  assert.equal(parseCreateFolder(undefined), undefined)
+  assert.equal(parseCreateFolder('packages/ui'), 'packages/ui')
+  for (const badFolder of ['/abs', '\\abs', 'C:\\repo', '../up', 'a/../b', 'a\x00b']) {
+    assert.throws(() => parseCreateFolder(badFolder), { code: 'invalid_request' })
+  }
+  assert.equal(parsePutCommand(undefined), undefined)
+  assert.deepEqual(parsePutCommand({ text: 'echo hi\r\n', run: false }), {
+    text: 'echo hi',
+    run: false,
+  })
+  for (const badCmd of [
+    'echo hi',
+    { text: 'echo hi', run: true },
+    { text: 'echo hi' },
+    { text: 'echo hi', run: false, extra: 1 },
+    { text: 'echo\u202ehi', run: false },
+  ]) {
+    assert.throws(() => parsePutCommand(badCmd), { code: 'invalid_request' })
+  }
+  assert.deepEqual(parseRunProjectScriptRequest({ scriptId: 'dev-script' }), {
+    scriptId: 'dev-script',
+  })
+  for (const badScript of [{}, { scriptId: '' }, { scriptId: 'a\nb' }]) {
+    assert.throws(() => parseRunProjectScriptRequest(badScript), { code: 'invalid_request' })
   }
 
   // 4. PendingReplyRegistry enforces exact scope + single-use consumption.
@@ -334,6 +373,33 @@ export async function verifyLiveTerminalAgent(mod) {
     victims.map((v) => v.info.id),
     ['other-sess', 'exited-cur', 'old-cur'],
   )
+
+  // 7. Cross-platform relative folder validation for terminal create.
+  assert.equal(mod.parseCreateFolder(undefined), undefined)
+  assert.equal(mod.parseCreateFolder(''), undefined)
+  assert.equal(mod.parseCreateFolder('   '), undefined)
+  assert.equal(mod.parseCreateFolder('.'), undefined)
+  assert.equal(mod.parseCreateFolder('./'), undefined)
+  assert.equal(mod.parseCreateFolder('.\\'), undefined)
+  assert.equal(mod.parseCreateFolder('packages/api'), 'packages/api')
+  assert.equal(mod.parseCreateFolder('packages\\api\\sub\\'), 'packages/api/sub')
+  assert.equal(mod.parseCreateFolder('./packages//./api/'), 'packages/api')
+  for (const bad of [
+    '/etc',
+    '\\Windows',
+    '\\\\server\\share',
+    'C:\\Repo\\sub',
+    'c:sub',
+    '../outside',
+    'packages/../../outside',
+    'packages\\..\\outside',
+    'packages/\u0000bad',
+    'packages/\u{E0001}tag',
+    'a'.repeat(513),
+    42,
+  ]) {
+    assert.throws(() => mod.parseCreateFolder(bad), { code: 'invalid_request' })
+  }
 }
 
 if (import.meta.main) {

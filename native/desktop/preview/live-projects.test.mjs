@@ -282,7 +282,7 @@ async function verifyProjectManagement(LiveClient, realDir) {
     pinnedAt: null,
     sessionSort: undefined,
     pinnedSessionSort: undefined,
-    sessionOrder: [secret],
+    secretField: [secret],
   }
   const calls = []
   const frames = []
@@ -367,12 +367,15 @@ async function verifyProjectManagement(LiveClient, realDir) {
         case 'projects.setSessionSort': {
           if (params.pinned) {
             noProject.pinnedSessionSort = params.sort === 'pin' ? undefined : params.sort
+            if (params.order !== undefined) noProject.pinnedSessionOrder = [...params.order]
           } else if (params.path === null) {
             noProject.sessionSort = params.sort === 'activity' ? undefined : params.sort
+            if (params.order !== undefined) noProject.sessionOrder = [...params.order]
           } else {
             const row = projects.find((p) => p.path === params.path)
             assert.ok(row)
             row.sessionSort = params.sort === 'activity' ? undefined : params.sort
+            if (params.order !== undefined) row.sessionOrder = [...params.order]
           }
           return
         }
@@ -416,7 +419,7 @@ async function verifyProjectManagement(LiveClient, realDir) {
   assert.equal(listed.data.projects.length, 2)
   assert.equal(listed.data.projects[0].path, realDir)
   assert.equal('scripts' in listed.data.projects[0], false)
-  assert.equal('sessionOrder' in listed.data.noProject, false)
+  assert.equal('secretField' in listed.data.noProject, false)
 
   // Reject raw paths, unknown handles, unknown fields, invalid names, and self-move.
   const callsBeforeReject = calls.length
@@ -437,6 +440,8 @@ async function verifyProjectManagement(LiveClient, realDir) {
     { action: 'setSessionSort', target: 'noProject', handle: alpha.handle, sort: 'name' },
     { action: 'setSessionSort', target: 'pinned', handle: alpha.handle, sort: 'name' },
     { action: 'setSessionSort', target: 'other', sort: 'name' },
+    { action: 'setSessionSort', target: 'pinned', sort: 'custom', order: ['bad id with space'] },
+    { action: 'setSessionSort', target: 'noProject', sort: 'custom', order: [''] },
   ]) {
     assert.ok((await invoke(bad)).error, `Expected rejection for ${JSON.stringify(bad)}`)
   }
@@ -515,6 +520,41 @@ async function verifyProjectManagement(LiveClient, realDir) {
   assert.equal(rereadAfterSort.data.projects.find((p) => p.path === realDir)?.sessionSort, 'name')
   assert.equal(rereadAfterSort.data.noProject.sessionSort, 'created')
   assert.equal(rereadAfterSort.data.noProject.pinnedSessionSort, 'created')
+
+  // Persist custom session order across project, noProject, and pinned scopes.
+  const customProj = await invoke({
+    action: 'setSessionSort',
+    target: 'project',
+    handle: alpha.handle,
+    sort: 'custom',
+    order: ['sess-2', 'sess-1', 'sess-2'],
+  })
+  assert.equal(customProj.data.projects.find((p) => p.path === realDir)?.sessionSort, 'custom')
+  assert.deepEqual(customProj.data.projects.find((p) => p.path === realDir)?.sessionOrder, [
+    'sess-2',
+    'sess-1',
+  ])
+  const customNoProj = await invoke({
+    action: 'setSessionSort',
+    target: 'noProject',
+    sort: 'custom',
+    order: ['scratch-b', 'scratch-a'],
+  })
+  assert.deepEqual(customNoProj.data.noProject.sessionOrder, ['scratch-b', 'scratch-a'])
+  const customPinned = await invoke({
+    action: 'setSessionSort',
+    target: 'pinned',
+    sort: 'custom',
+    order: ['pin-2', 'pin-1'],
+  })
+  assert.equal(customPinned.data.noProject.pinnedSessionSort, 'custom')
+  assert.deepEqual(customPinned.data.noProject.pinnedSessionOrder, ['pin-2', 'pin-1'])
+  const rereadCustom = await invoke({ action: 'list' })
+  assert.deepEqual(rereadCustom.data.projects.find((p) => p.path === realDir)?.sessionOrder, [
+    'sess-2',
+    'sess-1',
+  ])
+  assert.deepEqual(rereadCustom.data.noProject.pinnedSessionOrder, ['pin-2', 'pin-1'])
 
   // Dissolve group without removing projects.
   const deleted = await invoke({ action: 'deleteGroup', id: 'grp-1' })
@@ -809,16 +849,690 @@ async function verifyArchiveRescanAndPinnedOrder(LiveClient, realDir) {
     () => restricted.handle(0, 2, { action: 'unarchive', handle: 'h1' }),
     (err) => err?.code === 'operation_restricted',
   )
+
+  await verifyUpstreamProjectFeatures(LiveClient, realDir)
+}
+
+async function verifyUpstreamProjectFeatures(LiveClient, realDir) {
+  const secret = 'upstream-project-secret-7741'
+  const extraDir = path.resolve(realDir, 'packages', 'api')
+  const addedFolder = path.resolve('external', 'shared-lib')
+  const newProjectDir = path.resolve('workspace', 'new-app')
+  const projects = [
+    {
+      path: realDir,
+      name: 'Alpha',
+      missing: false,
+      archivedAt: null,
+      pinnedAt: null,
+      folders: [realDir],
+      repositories: [{ path: realDir, name: 'Alpha', source: 'root', git: true }],
+      suggestedFolders: [{ path: addedFolder, name: 'shared-lib' }],
+      scripts: [secret],
+    },
+  ]
+  const worktreeSettings = {
+    branchTemplate: 'kettu/{slug}',
+    copy: ['.env'],
+    setup: 'pnpm install',
+    waitForSetup: true,
+    defaultWorkspace: 'inherit',
+    botsOnCurrentBranch: false,
+  }
+  let useLegacyWorktreeSettings = false
+  let useLegacyPlaces = false
+  const calls = []
+  const frames = []
+  let token = 0
+  let client
+
+  const makeUnknownMethod = (method) => {
+    const err = new Error(`Unknown method: ${method}`)
+    err.name = 'PortRequestError'
+    err.code = 'unknown_method'
+    return err
+  }
+
+  const port = {
+    async request(method, params) {
+      calls.push([method, params])
+      switch (method) {
+        case 'projects.list':
+          return projects.map((p) => ({ ...p }))
+        case 'projects.groups':
+          return []
+        case 'projects.noProject':
+          return { pinnedAt: null }
+        case 'sessions.list':
+          return [
+            {
+              id: 'sess-active-1',
+              projectPath: realDir,
+              agentId: 'codex',
+              origin: 'user',
+              status: 'running',
+              parentId: null,
+              archivedAt: null,
+              pinnedAt: null,
+              createdAt: 1,
+              updatedAt: 2,
+              permissionCount: 0,
+              title: 'Running',
+            },
+          ]
+        case 'sessions.runningWork':
+          return { sessions: [{ sessionId: 'sess-active-1' }] }
+        case 'agents.list':
+          return []
+        case 'projects.detectIcons':
+          return [
+            {
+              relativePath: 'public/logo.png',
+              mimeType: 'image/png',
+              dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              width: 32,
+              height: 32,
+            },
+            {
+              relativePath: '../escape.png',
+              mimeType: 'image/png',
+              dataUrl: 'data:image/png;base64,AAAA',
+            },
+          ]
+        case 'projects.deepScan': {
+          client.receive({
+            type: 'projects.deepScanProgress',
+            progress: {
+              path: params.path,
+              scanId: params.scanId,
+              scannedDirs: 12,
+              maxDirs: 500,
+              foundCount: 1,
+              currentDepth: 2,
+              maxDepth: 6,
+            },
+          })
+          projects[0].repositories = [
+            ...projects[0].repositories,
+            { path: extraDir, name: 'api', source: 'discovered', git: true },
+          ]
+          return {
+            project: { ...projects[0] },
+            scannedDirs: 12,
+            maxDirs: 500,
+            maxDepth: 6,
+            added: [extraDir],
+            foundCount: 2,
+            truncated: false,
+            cancelled: false,
+          }
+        }
+        case 'projects.cancelDeepScan':
+          return { cancelled: true }
+        case 'projects.addRepository': {
+          const already = projects[0].repositories.some((r) => r.path === params.repositoryPath)
+          if (!already) {
+            projects[0].repositories = [
+              ...projects[0].repositories,
+              {
+                path: params.repositoryPath,
+                name: path.basename(params.repositoryPath),
+                source: 'added',
+                git: true,
+              },
+            ]
+          }
+          return {
+            project: { ...projects[0] },
+            repositoryPath: params.repositoryPath,
+            alreadyPresent: already,
+          }
+        }
+        case 'projects.touch':
+          return undefined
+        case 'projects.mcp':
+          return {
+            folder: params.path,
+            consentStatus: 'skipped',
+            declared: [
+              {
+                name: 'filesystem',
+                target: 'npx @mcp/fs',
+                files: ['.mcp.json'],
+                filePath: path.join(params.path, '.mcp.json'),
+                consent: 'skipped',
+              },
+            ],
+          }
+        case 'projects.worktreeSettings':
+          return { ...worktreeSettings }
+        case 'projects.updateWorktreeSettings':
+          if (useLegacyWorktreeSettings) throw makeUnknownMethod(method)
+          Object.assign(worktreeSettings, params.changes)
+          return { ...worktreeSettings }
+        case 'projects.setWorktreeSettings':
+          Object.assign(worktreeSettings, params.settings)
+          return undefined
+        case 'projects.update': {
+          const row = projects.find((p) => p.path === params.path)
+          assert.ok(row)
+          if (params.folders !== undefined) row.folders = params.folders
+          if (params.icon !== undefined) row.icon = params.icon ?? undefined
+          if (params.ignoreRepositories !== undefined) {
+            row.ignoreRepositories = params.ignoreRepositories
+          }
+          return { ...row }
+        }
+        case 'projects.archive': {
+          const row = projects.find((p) => p.path === params.path)
+          row.archivedAt = 1234
+          return { ...row }
+        }
+        case 'projects.remove': {
+          const idx = projects.findIndex((p) => p.path === params.path)
+          if (idx >= 0) projects.splice(idx, 1)
+          return undefined
+        }
+        case 'projects.add': {
+          const created = {
+            path: params.path,
+            name: path.basename(params.path),
+            missing: false,
+            archivedAt: null,
+            pinnedAt: null,
+          }
+          projects.push(created)
+          return { ...created }
+        }
+        case 'paths.places':
+          if (useLegacyPlaces) throw makeUnknownMethod(method)
+          return {
+            home: realDir,
+            volumes: [{ name: 'Workspace', path: path.dirname(realDir) }],
+          }
+        case 'paths.drives':
+          return process.platform === 'win32' ? ['C:\\', 'E:\\'] : []
+        case 'paths.complete':
+          return {
+            folder: params.path === '~' ? realDir : params.path,
+            entries: [
+              { name: 'packages', kind: 'folder', executable: false, repo: true },
+              { name: 'README.md', kind: 'file', executable: false },
+            ],
+            exact: { kind: 'folder', executable: false },
+          }
+        case 'paths.mkdir':
+          return { path: path.join(params.parent, params.name) }
+        default:
+          assert.fail(`Unexpected host request in upstream test: ${method}`)
+      }
+    },
+  }
+
+  async function invoke(data) {
+    client.processLine(
+      JSON.stringify({ v: 1, op: 'service', service: 'projects', id: 0, token: ++token, data }),
+    )
+    await client.drain()
+    const replyIdx = frames.findIndex((f) => f.token === token)
+    assert.ok(replyIdx >= 0, `Expected reply frame for token ${token}`)
+    const [frame] = frames.splice(replyIdx, 1)
+    assert(!JSON.stringify(frame).includes(secret), 'Secret leaked in upstream project reply')
+    return frame
+  }
+
+  client = new LiveClient(port, (frame) => frames.push(frame))
+  await client.start()
+  const catalog = frames.shift()
+  const [alpha] = catalog.projects
+
+  // 1. detectIcons filters unsafe traversal paths and returns safe candidates.
+  const icons = await invoke({ action: 'detectIcons', handle: alpha.handle })
+  assert.equal(icons.data.action, 'detectIcons')
+  assert.equal(icons.data.icons.length, 1)
+  assert.equal(icons.data.icons[0].relativePath, 'public/logo.png')
+
+  // 2. deepScan streams deepScanProgress push events and returns updated snapshot.
+  const scanned = await invoke({ action: 'deepScan', handle: alpha.handle, scanId: 'scan-1' })
+  assert.equal(scanned.data.action, 'deepScan')
+  assert.deepEqual(scanned.data.result.added, [extraDir])
+  assert.equal(scanned.data.result.foundCount, 2)
+  assert.ok(
+    frames.some(
+      (f) =>
+        f.token === 0 &&
+        f.data?.event === 'deepScanProgress' &&
+        f.data?.progress?.scanId === 'scan-1',
+    ),
+  )
+  frames.length = 0
+
+  // 3. cancelDeepScan forwards scanId and reports cancellation.
+  const cancelled = await invoke({
+    action: 'cancelDeepScan',
+    handle: alpha.handle,
+    scanId: 'scan-1',
+  })
+  assert.equal(cancelled.data.cancelled, true)
+
+  // 4. addRepository persists chosen repository path.
+  const addedRepo = await invoke({
+    action: 'addRepository',
+    handle: alpha.handle,
+    repositoryPath: addedFolder,
+  })
+  assert.equal(addedRepo.data.repositoryPath, addedFolder)
+  assert.equal(addedRepo.data.alreadyPresent, false)
+
+  // 5. touch updates lastOpenedAt on host.
+  const touched = await invoke({ action: 'touch', handle: alpha.handle })
+  assert.equal(touched.data.path, realDir)
+
+  // 6. mcp returns sanitized declared project MCP overview.
+  const mcp = await invoke({ action: 'mcp', handle: alpha.handle })
+  assert.equal(mcp.data.overview.consentStatus, 'skipped')
+  assert.equal(mcp.data.overview.declared.length, 1)
+  assert.equal(mcp.data.overview.declared[0].name, 'filesystem')
+
+  // 7. worktreeSettings + updateWorktreeSettings (upstream protocol + legacy fallback).
+  const wtSettings = await invoke({ action: 'worktreeSettings', handle: alpha.handle })
+  assert.equal(wtSettings.data.settings.branchTemplate, 'kettu/{slug}')
+  assert.equal(wtSettings.data.settings.botsOnCurrentBranch, false)
+
+  const updatedWt = await invoke({
+    action: 'updateWorktreeSettings',
+    handle: alpha.handle,
+    changes: { defaultWorkspace: 'worktree', botsOnCurrentBranch: true },
+  })
+  assert.equal(updatedWt.data.settings.defaultWorkspace, 'worktree')
+  assert.equal(updatedWt.data.settings.botsOnCurrentBranch, true)
+
+  useLegacyWorktreeSettings = true
+  const updatedLegacy = await invoke({
+    action: 'updateWorktreeSettings',
+    handle: alpha.handle,
+    changes: { setup: 'npm ci', waitForSetup: false },
+  })
+  assert.equal(updatedLegacy.data.settings.setup, 'npm ci')
+  assert.equal(updatedLegacy.data.settings.waitForSetup, false)
+  assert.ok(calls.some(([m]) => m === 'projects.setWorktreeSettings'))
+  useLegacyWorktreeSettings = false
+
+  // 8. update supports folders, built-in icon, custom image upload (value: '' + dataUrl), and ignoreRepositories.
+  const updatedProj = await invoke({
+    action: 'update',
+    handle: alpha.handle,
+    folders: [realDir, addedFolder],
+    icon: { kind: 'icon', value: 'rocket', color: 'blue' },
+    ignoreRepositories: ['packages/api'],
+  })
+  const alphaMeta = updatedProj.data.projects.find((p) => p.path === realDir)
+  assert.deepEqual(alphaMeta.icon, { kind: 'icon', value: 'rocket', color: 'blue' })
+  assert.deepEqual(alphaMeta.ignoreRepositories, ['packages/api'])
+  assert.deepEqual(alphaMeta.folders, [realDir, addedFolder])
+
+  const imageUpload = await invoke({
+    action: 'update',
+    handle: alpha.handle,
+    icon: {
+      kind: 'image',
+      value: '',
+      dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    },
+  })
+  const uploadedMeta = imageUpload.data.projects.find((p) => p.path === realDir)
+  assert.equal(uploadedMeta.icon.kind, 'image')
+  assert.equal(uploadedMeta.icon.dataUrl, 'data:image/png;base64,iVBORw0KGgo=')
+
+  // 9. paths.places, paths.drives, paths.complete, paths.mkdir, and addProject work locally too.
+  const places = await invoke({ action: 'pathPlaces' })
+  assert.equal(places.data.supported, true)
+  assert.equal(places.data.home, realDir)
+  assert.equal(places.data.volumes.length, 1)
+
+  useLegacyPlaces = true
+  const fallbackPlaces = await invoke({ action: 'pathPlaces' })
+  assert.equal(fallbackPlaces.data.supported, false)
+  assert.equal(fallbackPlaces.data.home, realDir)
+  useLegacyPlaces = false
+
+  const drives = await invoke({ action: 'pathDrives' })
+  assert.equal(drives.data.supported, true)
+
+  const completed = await invoke({ action: 'pathComplete', path: realDir })
+  assert.equal(completed.data.entries.length, 2)
+  assert.equal(completed.data.entries[0].repo, true)
+
+  const createdDir = await invoke({ action: 'pathMkdir', parent: realDir, name: 'new-sub' })
+  assert.equal(createdDir.data.path, path.join(realDir, 'new-sub'))
+  assert.equal(
+    (await invoke({ action: 'pathMkdir', parent: realDir, name: '../bad' })).error,
+    'invalid_request',
+  )
+
+  const addedProj = await invoke({ action: 'addProject', path: newProjectDir })
+  assert.equal(addedProj.data.project.path, newProjectDir)
+  assert.ok(addedProj.data.project.handle)
+
+  // 10. archiveCheck reports running work, and force archive succeeds after user confirms.
+  const check = await invoke({ action: 'archiveCheck', handle: alpha.handle })
+  assert.equal(check.data.needsConfirm, true)
+  assert.equal(check.data.runningSessions, 1)
+
+  // 11. remove unregisters the project and revokes its handle.
+  const removed = await invoke({ action: 'remove', handle: addedProj.data.project.handle })
+  assert.equal(removed.data.removedPath, newProjectDir)
+  assert.equal(
+    (await invoke({ action: 'touch', handle: addedProj.data.project.handle })).error,
+    'project_unavailable',
+  )
+
+  const forceArchived = await invoke({ action: 'archive', handle: alpha.handle, force: true })
+  assert.equal(forceArchived.data.archivedPath, realDir)
+
+  await client.close()
+}
+
+export async function verifyProjectsServiceDirect(
+  ProjectsService,
+  ProjectDirectory,
+  defaultSettings,
+) {
+  const realDir = await realpath(import.meta.dirname)
+  class DirectClient {
+    constructor(port, emitFrame) {
+      this.port = port
+      this.emitFrame = emitFrame
+      this.dir = new ProjectDirectory(process.platform, false)
+      this.queue = Promise.resolve()
+      this.service = new ProjectsService({
+        port,
+        projectDirectory: this.dir,
+        projectBusy: () => false,
+        projectForPin: (handle) => this.dir.forPin(handle),
+        emit: (id, data) =>
+          this.emitFrame({ v: 1, op: 'service', service: 'projects', id, token: 0, data }),
+      })
+    }
+    async start() {
+      const raw = await this.port.request('projects.list', undefined)
+      this.emitFrame({ v: 1, op: 'catalog', projects: this.dir.catalog(raw), sessions: [] })
+    }
+    receive(event) {
+      this.service.receive(event)
+    }
+    processLine(line) {
+      const req = JSON.parse(line)
+      this.queue = this.queue.then(async () => {
+        try {
+          const data = await this.service.handle(req.id, req.token, req.data)
+          this.emitFrame({
+            v: 1,
+            op: 'service',
+            service: 'projects',
+            id: req.id,
+            token: req.token,
+            data,
+          })
+        } catch (err) {
+          this.emitFrame({
+            v: 1,
+            op: 'service',
+            service: 'projects',
+            id: req.id,
+            token: req.token,
+            error: err?.code ?? 'request_failed',
+          })
+        }
+      })
+    }
+    async drain() {
+      await this.queue
+    }
+    async close() {
+      await this.queue
+      await this.service.close()
+    }
+  }
+  await verifyUpstreamProjectFeatures(DirectClient, realDir)
+  await verifyProjectMcpControls(ProjectsService, ProjectDirectory, realDir, defaultSettings)
+}
+
+async function verifyProjectMcpControls(
+  ProjectsService,
+  ProjectDirectory,
+  realDir,
+  defaultSettings,
+) {
+  const secretToken = 'sk-super-secret-mcp-token-8821'
+  const extraFolder = path.resolve(realDir, '..', 'extra-root')
+  const suggestedFolder = path.resolve(realDir, '..', 'suggested-workspace-folder')
+  let consentAllowed = false
+  const projectRow = {
+    path: realDir,
+    name: 'Alpha',
+    missing: false,
+    archivedAt: null,
+    pinnedAt: null,
+    folders: [realDir, extraFolder],
+    missingFolders: [extraFolder],
+    suggestedFolders: [{ path: suggestedFolder, name: 'suggested-workspace-folder' }],
+    repositories: [
+      { path: realDir, name: 'Alpha', source: 'root', git: true },
+      { path: extraFolder, name: 'extra-root', source: 'added', git: false, missing: true },
+    ],
+  }
+  const settingsState = {
+    ...(defaultSettings ? structuredClone(defaultSettings) : { appearance: {}, general: {} }),
+    marketplace: {
+      ...(defaultSettings?.marketplace ? structuredClone(defaultSettings.marketplace) : {}),
+      skills: [],
+      mcp: [
+        {
+          id: 'manual:11111111-1111-4111-8111-111111111111',
+          name: 'linear',
+          title: 'Linear',
+          source: 'manual',
+          version: null,
+          agents: 'all',
+          on: true,
+          spec: {
+            type: 'http',
+            transport: 'streamable-http',
+            url: 'https://mcp.linear.app/sse',
+            headers: [{ name: 'Authorization', value: `Bearer ${secretToken}` }],
+          },
+        },
+        {
+          id: 'manual:22222222-2222-4222-8222-222222222222',
+          name: 'disabled-srv',
+          title: 'Disabled',
+          source: 'manual',
+          version: null,
+          agents: 'all',
+          on: false,
+          spec: { type: 'stdio', command: 'npx', args: ['disabled-srv'], env: [] },
+        },
+        {
+          id: 'plugin:p0123456789ab:mcp',
+          name: 'plug-mcp',
+          title: 'Plugin MCP',
+          source: 'plugin',
+          version: '1.0.0',
+          agents: 'all',
+          on: true,
+          spec: { type: 'stdio', command: 'npx', args: ['plug-mcp'], env: [] },
+        },
+      ],
+    },
+  }
+  const dir = new ProjectDirectory(process.platform, false)
+  const portCalls = []
+  const port = {
+    async request(method, params) {
+      portCalls.push([method, params])
+      switch (method) {
+        case 'projects.list':
+          return [{ ...projectRow }]
+        case 'projects.groups':
+          return []
+        case 'projects.noProject':
+          return { pinnedAt: null }
+        case 'projects.mcp':
+          return {
+            folder: realDir,
+            consentStatus: consentAllowed ? 'allowed' : 'skipped',
+            declared: [
+              {
+                name: 'local-fs',
+                target: 'npx @mcp/fs',
+                files: ['.mcp.json'],
+                filePath: path.join(realDir, '.mcp.json'),
+                consent: consentAllowed ? 'allowed' : 'skipped',
+              },
+            ],
+          }
+        case 'projectConfig.allow':
+          assert.deepEqual(params, { folder: realDir })
+          consentAllowed = true
+          return undefined
+        case 'plugins.list':
+          return [{ id: 'p0123456789ab', enabled: false }]
+        case 'projects.update':
+          if (params.folders !== undefined) {
+            projectRow.folders = params.folders
+            projectRow.missingFolders = params.folders.includes(extraFolder) ? [extraFolder] : []
+          }
+          return { ...projectRow }
+        default:
+          assert.fail(`Unexpected host request in verifyProjectMcpControls: ${method}`)
+      }
+    },
+  }
+  const fakeSettings = {
+    snapshot: () => structuredClone(settingsState),
+    mutate: async (fn) => {
+      const next = fn(structuredClone(settingsState))
+      settingsState.marketplace = next.marketplace
+    },
+  }
+  const service = new ProjectsService(
+    {
+      port,
+      projectDirectory: dir,
+      projectBusy: () => false,
+      projectForPin: (handle) => dir.forPin(handle),
+      emit: () => {},
+    },
+    { settings: fakeSettings },
+  )
+  const [listed] = dir.catalog([{ ...projectRow }])
+
+  // 1. list preserves multi-root folders, missingFolders, suggestedFolders, and repositories.
+  const snap = await service.handle(0, 1, { action: 'list' })
+  assert.deepEqual(snap.projects[0].folders, [realDir, extraFolder])
+  assert.deepEqual(snap.projects[0].missingFolders, [extraFolder])
+  assert.deepEqual(snap.projects[0].suggestedFolders, [
+    { path: suggestedFolder, name: 'suggested-workspace-folder' },
+  ])
+
+  // 2. mcp returns both declared and managed servers without leaking header secrets.
+  const mcp = await service.handle(0, 2, { action: 'mcp', handle: listed.handle })
+  assert(!JSON.stringify(mcp).includes(secretToken), 'MCP header secret must never leak')
+  assert.equal(mcp.managedSupported, true)
+  assert.equal(mcp.overview.consentStatus, 'skipped')
+  const linear = mcp.managed.find((s) => s.id === 'manual:11111111-1111-4111-8111-111111111111')
+  assert.equal(linear.active, true)
+  assert.equal(linear.scope, 'global')
+  assert.equal(linear.canToggle, true)
+  const offSrv = mcp.managed.find((s) => s.id === 'manual:22222222-2222-4222-8222-222222222222')
+  assert.equal(offSrv.scope, 'disabled-global')
+  assert.equal(offSrv.canToggle, false)
+  const plugSrv = mcp.managed.find((s) => s.id === 'plugin:p0123456789ab:mcp')
+  assert.equal(plugSrv.pluginDisabled, true)
+  assert.equal(plugSrv.canToggle, false)
+
+  // 3. toggleMcp reverse-edits server projects scope rule cleanly; globally off servers reject.
+  const toggledOff = await service.handle(0, 3, {
+    action: 'toggleMcp',
+    handle: listed.handle,
+    serverId: 'manual:11111111-1111-4111-8111-111111111111',
+    enabled: false,
+  })
+  assert(!JSON.stringify(toggledOff).includes(secretToken))
+  const linearAfterOff = toggledOff.managed.find(
+    (s) => s.id === 'manual:11111111-1111-4111-8111-111111111111',
+  )
+  assert.equal(linearAfterOff.active, false)
+  assert.equal(linearAfterOff.scope, 'disabled-project')
+  assert.deepEqual(settingsState.marketplace.mcp[0].projects, {
+    mode: 'except',
+    paths: [realDir],
+  })
+
+  const toggledOn = await service.handle(0, 4, {
+    action: 'toggleMcp',
+    handle: listed.handle,
+    serverId: 'manual:11111111-1111-4111-8111-111111111111',
+    enabled: true,
+  })
+  assert.equal(
+    toggledOn.managed.find((s) => s.id === 'manual:11111111-1111-4111-8111-111111111111').active,
+    true,
+  )
+  assert.equal(settingsState.marketplace.mcp[0].projects, undefined)
+
+  await assert.rejects(
+    () =>
+      service.handle(0, 5, {
+        action: 'toggleMcp',
+        handle: listed.handle,
+        serverId: 'manual:22222222-2222-4222-8222-222222222222',
+        enabled: true,
+      }),
+    (err) => err?.code === 'operation_restricted',
+  )
+
+  // 4. allowMcpConfig authorizes canonical folder via projectConfig.allow and refreshes overview.
+  const allowed = await service.handle(0, 6, { action: 'allowMcpConfig', handle: listed.handle })
+  assert.equal(allowed.overview.consentStatus, 'allowed')
+  assert.equal(allowed.overview.declared[0].consent, 'allowed')
+  assert.ok(portCalls.some(([m]) => m === 'projectConfig.allow'))
+
+  // 5. Removing secondary folder via update clears missingFolders cleanly.
+  const removedExtra = await service.handle(0, 7, {
+    action: 'update',
+    handle: listed.handle,
+    folders: [realDir],
+  })
+  assert.deepEqual(removedExtra.projects[0].folders, [realDir])
+  assert.equal(removedExtra.projects[0].missingFolders, undefined)
+
+  await service.close()
 }
 
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-client.ts'), {
+  const opts = {
     configFile: false,
     envDir: false,
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
-  })
-  await verifyLiveProjects(module.LiveClient)
-  console.log('Live project checks passed.')
+  }
+  if (process.argv.includes('--direct')) {
+    const [{ module }, { module: settingsMod }] = await Promise.all([
+      runnerImport(path.join(import.meta.dirname, 'live-projects.ts'), opts),
+      runnerImport(path.join(import.meta.dirname, '../../../src/shared/settings.ts'), opts),
+    ])
+    await verifyProjectsServiceDirect(
+      module.ProjectsService,
+      module.ProjectDirectory,
+      settingsMod.DEFAULT_SETTINGS,
+    )
+    console.log('Direct live project checks passed.')
+  } else {
+    const { module } = await runnerImport(path.join(import.meta.dirname, 'live-client.ts'), opts)
+    await verifyLiveProjects(module.LiveClient)
+    console.log('Live project checks passed.')
+  }
 }

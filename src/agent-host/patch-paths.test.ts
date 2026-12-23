@@ -4,6 +4,7 @@ import {
   extractMutationInputPaths,
   extractPatchInputPaths,
   extractPatchTextPaths,
+  pathApiForCwd,
 } from './patch-paths'
 
 const CWD = path.resolve('/work/app')
@@ -223,5 +224,80 @@ describe('extractPatchInputPaths & extractMutationInputPaths', () => {
     expect(
       extractMutationInputPaths('move', { from: 'docs/guide.md', to: 'src/moved.ts' }, CWD),
     ).toEqual([path.resolve(CWD, 'docs/guide.md'), path.resolve(CWD, 'src/moved.ts')])
+  })
+
+  it('resolves POSIX and Windows cwds consistently across host platforms', () => {
+    expect(pathApiForCwd('/work/app')).toBe(path.posix)
+    expect(pathApiForCwd('/')).toBe(path.posix)
+    expect(pathApiForCwd('C:\\work\\app')).toBe(path.win32)
+    expect(pathApiForCwd('C:/work/app')).toBe(path.win32)
+    expect(pathApiForCwd('\\\\server\\share\\app')).toBe(path.win32)
+
+    const patch = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '*** Move to: /work/app/docs/guide.md',
+      '@@',
+      '-old',
+      '+new',
+      '*** Add File: ../outside/secret.txt',
+      '+x',
+      '*** Delete File: /etc/hosts',
+      '*** End Patch',
+    ].join('\n')
+
+    expect(extractPatchTextPaths(patch, '/work/app')).toEqual([
+      '/work/app/docs/guide.md',
+      '/work/outside/secret.txt',
+      '/etc/hosts',
+    ])
+
+    expect(
+      extractPatchInputPaths(
+        {
+          path: 'docs/guide.md',
+          patchText: [
+            '*** Begin Patch',
+            '*** Update File: /work/app/docs/guide.md',
+            '@@',
+            '-a',
+            '+b',
+            '*** Add File: src/next.ts',
+            '+export {}',
+            '*** End Patch',
+          ].join('\n'),
+        },
+        '/work/app',
+      ),
+    ).toEqual(['/work/app/docs/guide.md', '/work/app/src/next.ts'])
+
+    expect(
+      extractPatchInputPaths(
+        {
+          patchText: [
+            '*** Begin Patch',
+            '*** Update File: docs/guide.md',
+            '*** Move to: C:\\work\\app\\docs\\guide.md',
+            '@@',
+            '-a',
+            '+b',
+            '*** Add File: ..\\outside\\secret.txt',
+            '+x',
+            '*** Delete File: D:\\other\\file.ts',
+            '*** End Patch',
+          ].join('\n'),
+        },
+        'C:\\work\\app',
+      ),
+    ).toEqual([
+      'C:\\work\\app\\docs\\guide.md',
+      'C:\\work\\outside\\secret.txt',
+      'D:\\other\\file.ts',
+    ])
+
+    // Drive-relative paths stay unexpanded on Windows cwds so downstream scope checks fail closed.
+    expect(extractMutationInputPaths('edit', { path: '/etc/passwd' }, 'C:\\work\\app')).toEqual([
+      '/etc/passwd',
+    ])
   })
 })

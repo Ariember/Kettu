@@ -4,12 +4,13 @@
 // isolation, and never touches local PTYs, local disk, or non-whitelisted RPC methods.
 import { Buffer } from 'node:buffer'
 import type { Terminal } from './live-terminal-screen'
-import type { HostEvent } from '@shared/agent-host'
+import type { HostEvent, Project } from '@shared/agent-host'
 import type { SurfaceControl } from '@shared/control'
 import type { Platform } from '@shared/platform'
 import { portErrorCode } from '@shared/port-rpc'
 import {
   TERMINAL_FLOW,
+  terminalName,
   type TerminalEvent,
   type TerminalInfo,
   type TerminalMethod,
@@ -19,6 +20,8 @@ import {
 import { samePath } from '../../../src/agent-host/paths'
 import type { RemoteTerminalPort } from './live-remote-hub'
 import type { ServiceContext } from './live-services'
+import { parseCreateFolder } from './live-terminal-agent'
+import { parseFolderKey, resolveTerminalFolders } from './live-terminal-folders'
 import {
   activeWorkspaceOf,
   checkTerminalFields,
@@ -49,6 +52,7 @@ type AllowedRemoteTerminalMethod =
   | 'terminals.input'
   | 'terminals.resize'
   | 'terminals.ack'
+  | 'terminals.rename'
   | 'terminals.kill'
   | 'terminals.restart'
 
@@ -60,6 +64,7 @@ const ALLOWED_REMOTE_TERMINAL_METHODS: ReadonlySet<TerminalMethod> = new Set<Ter
   'terminals.input',
   'terminals.resize',
   'terminals.ack',
+  'terminals.rename',
   'terminals.kill',
   'terminals.restart',
 ])
@@ -77,12 +82,14 @@ interface Scope {
 }
 
 interface BoundRow extends Scope {
+  allowedRoots: string[]
   restrictedNotified: boolean
 }
 
 type TabPhase = 'attaching' | 'replaying' | 'live'
 
 interface RemoteTab extends Scope {
+  allowedRoots: string[]
   info: TerminalInfo
   screen: Terminal
   timer?: NodeJS.Timeout
@@ -212,12 +219,13 @@ function matchesScope(
   workspace: string,
   session: string | null,
   platform: Platform,
+  allowedRoots?: readonly string[],
 ): boolean {
-  return (
-    isUserOwnedTab(info) &&
-    info.sessionId === session &&
-    samePath(info.projectPath, workspace, platform)
-  )
+  if (!isUserOwnedTab(info) || info.sessionId !== session) return false
+  if (allowedRoots && allowedRoots.length > 0) {
+    return allowedRoots.some((root) => samePath(info.projectPath, root, platform))
+  }
+  return samePath(info.projectPath, workspace, platform)
 }
 
 function isValidAttachDimension(value: unknown, min: number, max: number): value is number {
@@ -230,6 +238,7 @@ export class RemoteTerminalService {
   private readonly bindings = new Map<number, BoundRow>()
   private readonly unsubEvents: () => void
   private readonly unsubAllowed: () => void
+  private latestProjects: readonly Project[] | null = null
   private epoch = 0
   private refused = false
   private closed = false
@@ -272,14 +281,48 @@ export class RemoteTerminalService {
     }
   }
 
-  private recordBinding(scope: Scope): void {
+  private recordBinding(scope: Scope, allowedRoots: readonly string[] = [scope.workspace]): void {
     this.bindings.set(scope.id, {
       id: scope.id,
       workspace: scope.workspace,
       baseProject: scope.baseProject,
       session: scope.session,
+      allowedRoots: [...allowedRoots],
       restrictedNotified: false,
     })
+  }
+
+  private cachedProjectsFor(scope: Scope): readonly Project[] {
+    const platform = pathPlatformOf(scope.workspace)
+    if (
+      this.latestProjects !== null &&
+      this.latestProjects.some(
+        (p) =>
+          p &&
+          typeof p.path === 'string' &&
+          (samePath(p.path, scope.baseProject, platform) ||
+            samePath(p.path, scope.workspace, platform)),
+      )
+    ) {
+      return this.latestProjects
+    }
+    const dir = this.ctx.projectDirectory
+    if (!dir) return []
+    const byBase = dir.get(scope.baseProject)
+    if (byBase) return [byBase]
+    const byWorkspace = scope.workspace !== scope.baseProject ? dir.get(scope.workspace) : undefined
+    return byWorkspace ? [byWorkspace] : []
+  }
+
+  private async fetchRemoteProjectsStrict(): Promise<Project[]> {
+    try {
+      const projects = await this.ctx.port.request('projects.list', undefined)
+      if (!Array.isArray(projects)) throw new PreviewError('request_failed')
+      this.latestProjects = projects
+      return projects
+    } catch (error) {
+      throw this.mapRemoteError(error, 'request_failed')
+    }
   }
 
   private onAllowedChange(allowed: boolean): void {
@@ -614,7 +657,13 @@ export class RemoteTerminalService {
         const info = normalizeRemoteInfo(rawInfo)
         if (
           !info ||
-          !matchesScope(info, tab.workspace, tab.session, pathPlatformOf(tab.workspace))
+          !matchesScope(
+            info,
+            tab.workspace,
+            tab.session,
+            pathPlatformOf(tab.workspace),
+            tab.allowedRoots,
+          )
         ) {
           this.tabs.delete(tab.info.id)
           this.disposeTabLocal(tab)
@@ -725,20 +774,46 @@ export class RemoteTerminalService {
     scope: Scope,
     dimensions: { cols: number; rows: number },
     startEpoch: number,
+    options: {
+      folder?: string
+      targetProjectPath?: string
+      allowedRoots: readonly string[]
+    },
   ): Promise<RemoteTab> {
-    const rawInfo = await this.rpc(
-      'terminals.create',
-      {
-        projectPath: scope.workspace,
-        cols: dimensions.cols,
-        rows: dimensions.rows,
-        ...(scope.session === null ? {} : { sessionId: scope.session }),
-      },
-      'create_failed',
-    )
+    const targetRoot = options.targetProjectPath ?? scope.workspace
+    const folder = options.folder
+    let rawInfo: TerminalResult<'terminals.create'>
+    try {
+      rawInfo = await this.rpc(
+        'terminals.create',
+        {
+          projectPath: targetRoot,
+          ...(folder !== undefined ? { folder } : {}),
+          cols: dimensions.cols,
+          rows: dimensions.rows,
+          ...(scope.session === null ? {} : { sessionId: scope.session }),
+        },
+        'create_failed',
+      )
+    } catch (error) {
+      // A host-side folder restriction (missing folder or symlink escaping the project) fails only
+      // this create request without revoking access to the remote terminal panel as a whole.
+      if (
+        (folder !== undefined || targetRoot !== scope.workspace) &&
+        error instanceof PreviewError &&
+        error.code === 'operation_restricted' &&
+        this.isAllowed()
+      ) {
+        throw new PreviewError('create_failed')
+      }
+      throw error
+    }
     const info = normalizeRemoteInfo(rawInfo)
     const platform = pathPlatformOf(scope.workspace)
-    if (!info || !matchesScope(info, scope.workspace, scope.session, platform)) {
+    if (
+      !info ||
+      !matchesScope(info, scope.workspace, scope.session, platform, options.allowedRoots)
+    ) {
       if (info) this.safeDetach(info.id)
       throw new PreviewError('create_failed')
     }
@@ -756,6 +831,7 @@ export class RemoteTerminalService {
     const screen = createTerminalScreen(dimensions.cols, dimensions.rows)
     const tab: RemoteTab = {
       ...scope,
+      allowedRoots: [...options.allowedRoots],
       info,
       screen,
       phase: 'attaching',
@@ -795,10 +871,14 @@ export class RemoteTerminalService {
     }
   }
 
-  private async listRemoteTabs(scope: Scope, startEpoch: number): Promise<RemoteTab[]> {
+  private async listRemoteTabs(
+    scope: Scope,
+    startEpoch: number,
+    allowedRoots: readonly string[],
+  ): Promise<RemoteTab[]> {
     const rawList = await this.rpc(
       'terminals.list',
-      { projectPath: scope.workspace },
+      allowedRoots.length > 1 ? {} : { projectPath: scope.workspace },
       'request_failed',
     )
     if (!this.scopeStillValid(scope, startEpoch)) {
@@ -815,7 +895,7 @@ export class RemoteTerminalService {
     for (const item of rawList) {
       const info = normalizeRemoteInfo(item)
       if (!info || seenIds.has(info.id)) continue
-      if (!matchesScope(info, scope.workspace, scope.session, platform)) continue
+      if (!matchesScope(info, scope.workspace, scope.session, platform, allowedRoots)) continue
       seenIds.add(info.id)
       eligible.push(info)
     }
@@ -856,6 +936,7 @@ export class RemoteTerminalService {
         ) {
           existing.info = info
           existing.baseProject = scope.baseProject
+          existing.allowedRoots = [...allowedRoots]
           this.schedule(existing)
           ordered.push(existing)
           continue
@@ -869,6 +950,7 @@ export class RemoteTerminalService {
           existing.workspace = scope.workspace
           existing.baseProject = scope.baseProject
           existing.session = scope.session
+          existing.allowedRoots = [...allowedRoots]
           existing.info = info
           this.schedule(existing)
           ordered.push(existing)
@@ -878,6 +960,7 @@ export class RemoteTerminalService {
       const screen = createTerminalScreen(DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS)
       const tab: RemoteTab = {
         ...scope,
+        allowedRoots: [...allowedRoots],
         info,
         screen,
         phase: 'attaching',
@@ -955,29 +1038,66 @@ export class RemoteTerminalService {
     try {
       const session = this.session(id)
       if (action === 'list' || action === 'create') {
-        fields(...(action === 'create' ? ['cols', 'rows'] : []))
+        fields(...(action === 'create' ? ['cols', 'rows', 'folder', 'folderKey'] : []))
         const workspace = this.ctx.workspace(id, raw.project)
         const header = { project: workspace, session, action }
         const dimensions = action === 'create' ? parseTerminalSize(raw.cols, raw.rows) : null
+        const createFolder = action === 'create' ? parseCreateFolder(raw.folder) : undefined
+        const folderKey = action === 'create' ? parseFolderKey(raw.folderKey) : undefined
+        if (folderKey === '') invalidTerminalRequest()
+        if (folderKey !== undefined && createFolder !== undefined) invalidTerminalRequest()
         const startEpoch = this.epoch
         const scope: Scope = { id, workspace, baseProject: workspace, session }
         this.opening.add(scope)
         try {
           await this.verifySessionScope(scope)
+          const platform = pathPlatformOf(workspace)
+          let resolved = resolveTerminalFolders(
+            workspace,
+            scope.baseProject,
+            this.cachedProjectsFor(scope),
+            platform,
+          )
+          if (
+            dimensions &&
+            folderKey !== undefined &&
+            !resolved.candidates.some((item) => item.key === folderKey)
+          ) {
+            const freshProjects = await this.fetchRemoteProjectsStrict()
+            resolved = resolveTerminalFolders(workspace, scope.baseProject, freshProjects, platform)
+          }
           if (!this.scopeStillValid(scope, startEpoch)) {
             throw this.isAllowed()
               ? new PreviewError('session_closed')
               : new PreviewError('operation_restricted')
           }
-          this.recordBinding(scope)
+          this.recordBinding(scope, resolved.allowedRoots)
           if (dimensions) {
-            const tab = await this.createRemoteTab(scope, dimensions, startEpoch)
+            let targetProjectPath: string | undefined
+            let resolvedFolder = createFolder
+            if (folderKey !== undefined) {
+              const chosen = resolved.candidates.find((item) => item.key === folderKey)
+              if (!chosen) throw new PreviewError('create_failed')
+              targetProjectPath = chosen.targetProjectPath
+              resolvedFolder = chosen.relativeFolder
+            }
+            const tab = await this.createRemoteTab(scope, dimensions, startEpoch, {
+              ...(targetProjectPath !== undefined ? { targetProjectPath } : {}),
+              ...(resolvedFolder !== undefined ? { folder: resolvedFolder } : {}),
+              allowedRoots: resolved.allowedRoots,
+            })
             return { ...header, tab: terminalSummary(tab.info, tab.screen) }
           }
-          const tabs = await this.listRemoteTabs(scope, startEpoch)
+          const tabs = await this.listRemoteTabs(scope, startEpoch, resolved.allowedRoots)
+          if (!this.scopeStillValid(scope, startEpoch)) {
+            throw this.isAllowed()
+              ? new PreviewError('session_closed')
+              : new PreviewError('operation_restricted')
+          }
           return {
             ...header,
             tabs: tabs.map((tab) => terminalSummary(tab.info, tab.screen)),
+            folderOptions: resolved.options,
             preservedDraftCount: 0,
             reclaimedCount: 0,
           }
@@ -989,12 +1109,11 @@ export class RemoteTerminalService {
       if (action === 'takeOver' || action === 'handBack') {
         throw new PreviewError('operation_restricted')
       }
-      if (action === 'rename') {
-        throw new PreviewError('unsupported_op')
-      }
       if (
         typeof action !== 'string' ||
-        !['input', 'resize', 'scroll', 'search', 'restart', 'kill'].includes(action)
+        !['input', 'resize', 'scroll', 'search', 'clear', 'rename', 'restart', 'kill'].includes(
+          action,
+        )
       ) {
         invalidTerminalRequest()
       }
@@ -1079,6 +1198,50 @@ export class RemoteTerminalService {
             ...result,
           }
         }
+        case 'clear': {
+          fields('terminal')
+          tab.screen.reset()
+          if (tab.search) tab.search.dirty = true
+          this.schedule(tab)
+          break
+        }
+        case 'rename': {
+          fields('terminal', 'name')
+          if (typeof raw.name !== 'string' || /[\p{Cc}\ud800-\udfff]/u.test(raw.name)) {
+            invalidTerminalRequest()
+          }
+          const parsed = terminalName(raw.name)
+          if ('problem' in parsed) invalidTerminalRequest()
+          const startEpoch = this.epoch
+          const rawRenamed = await this.rpc(
+            'terminals.rename',
+            { id: terminalId, name: parsed.name ?? '' },
+            'request_failed',
+          )
+          if (
+            this.closed ||
+            this.epoch !== startEpoch ||
+            !this.isAllowed() ||
+            this.tabs.get(terminalId) !== tab ||
+            this.session(id) !== session ||
+            !this.matchesWorkspace(id, workspace)
+          ) {
+            throw this.isAllowed()
+              ? new PreviewError('session_closed')
+              : new PreviewError('operation_restricted')
+          }
+          const renamed = normalizeRemoteInfo(rawRenamed)
+          const platform = pathPlatformOf(workspace)
+          if (
+            renamed &&
+            renamed.id === terminalId &&
+            matchesScope(renamed, workspace, session, platform, tab.allowedRoots)
+          ) {
+            tab.info = renamed
+            this.schedule(tab)
+          }
+          return { ...header, terminal: terminalId, tab: terminalSummary(tab.info, tab.screen) }
+        }
         case 'restart': {
           fields('terminal')
           if (tab.info.exitCode === null || tab.restarting) {
@@ -1111,7 +1274,7 @@ export class RemoteTerminalService {
             if (
               !restarted ||
               restarted.id !== terminalId ||
-              !matchesScope(restarted, workspace, session, platform)
+              !matchesScope(restarted, workspace, session, platform, tab.allowedRoots)
             ) {
               throw new PreviewError('create_failed')
             }
@@ -1176,6 +1339,9 @@ export class RemoteTerminalService {
     ) {
       return
     }
+    if (event.type === 'projects.changed') {
+      this.latestProjects = event.projects
+    }
     const ended = (scope: Scope): boolean => {
       const platform = pathPlatformOf(scope.workspace)
       if (event.type === 'session.removed') return scope.session === event.sessionId
@@ -1194,10 +1360,45 @@ export class RemoteTerminalService {
       if (ended(scope)) this.opening.delete(scope)
     }
     for (const [id, binding] of [...this.bindings.entries()]) {
-      if (ended(binding)) this.bindings.delete(id)
+      if (ended(binding)) {
+        this.bindings.delete(id)
+      } else if (
+        event.type === 'projects.changed' &&
+        this.isAllowed() &&
+        this.session(id) === binding.session &&
+        this.matchesWorkspace(id, binding.workspace)
+      ) {
+        const resolved = resolveTerminalFolders(
+          binding.workspace,
+          binding.baseProject,
+          event.projects,
+          pathPlatformOf(binding.workspace),
+        )
+        binding.allowedRoots = [...resolved.allowedRoots]
+        for (const tab of this.tabs.values()) {
+          if (
+            tab.id === id &&
+            tab.workspace === binding.workspace &&
+            tab.session === binding.session
+          ) {
+            tab.allowedRoots = [...resolved.allowedRoots]
+          }
+        }
+        this.ctx.emit(id, {
+          action: 'folders',
+          project: binding.workspace,
+          session: binding.session,
+          folderOptions: resolved.options,
+        })
+      }
     }
     for (const tab of [...this.tabs.values()]) {
-      if (ended(tab)) {
+      const removedByFolder =
+        event.type === 'projects.changed' &&
+        !tab.allowedRoots.some((root) =>
+          samePath(tab.info.projectPath, root, pathPlatformOf(tab.workspace)),
+        )
+      if (ended(tab) || removedByFolder) {
         this.tabs.delete(tab.info.id)
         this.disposeTabLocal(tab)
         this.safeDetach(tab.info.id)
@@ -1221,6 +1422,7 @@ export class RemoteTerminalService {
     const tabs = [...this.tabs.values()]
     this.tabs.clear()
     this.bindings.clear()
+    this.latestProjects = null
     const detachIds: string[] = []
     for (const tab of tabs) {
       detachIds.push(tab.info.id)

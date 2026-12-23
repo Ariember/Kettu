@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -9,7 +9,7 @@ import type { AgentId } from '@shared/thread'
 import { ArtifactService, type ArtifactServiceDeps } from '../agent-host/artifacts/service'
 import type { CliSessionEvent } from '../agent-host/cli-agents'
 import { writeConnectFile } from '../agent-host/marketplace/mcp-terminal'
-import type { ToolSession } from '../agent-host/session-tools'
+import type { ToolSession } from '../agent-host/session-tools/types'
 import {
   AGENTS_HELP,
   AGENTS_SUBCOMMAND_HELP,
@@ -192,20 +192,47 @@ describe('bridge connect-file validation and project resolution', () => {
     await writeFile(file, 'kettu-mcp-bridge 1\nurl=http://127.0.0.1:4567\nkey=secret-key\n', {
       mode: 0o644,
     })
-    await chmod(file, 0o644)
-    const wide = await readBridgeConnectFile(dir, 'darwin')
-    expect(wide.ok).toBe(false)
 
-    await chmod(file, 0o600)
-    const valid = await readBridgeConnectFile(dir, 'darwin')
-    expect(valid).toEqual({
-      ok: true,
-      target: { port: 4567, key: 'secret-key', dataDir: dir },
-    })
+    if (process.platform === 'win32') {
+      // Windows NTFS ignores POSIX 0o077 mode bits; verify real Windows acceptance and
+      // deterministic POSIX 0644/0600 mode enforcement via stat metadata.
+      const realInfo = await lstat(file)
+      const statWithMode = (mode: number) =>
+        (async () =>
+          Object.assign(Object.create(Object.getPrototypeOf(realInfo)), realInfo, {
+            mode,
+          })) as typeof lstat
+      const wide = await readBridgeConnectFile(dir, 'darwin', statWithMode(0o100644))
+      expect(wide.ok).toBe(false)
+      expect(wide.ok ? '' : wide.message).toContain('can be read by other users')
+
+      const validPosix = await readBridgeConnectFile(dir, 'darwin', statWithMode(0o100600))
+      expect(validPosix).toEqual({
+        ok: true,
+        target: { port: 4567, key: 'secret-key', dataDir: dir },
+      })
+
+      const validWin = await readBridgeConnectFile(dir, 'win32')
+      expect(validWin).toEqual({
+        ok: true,
+        target: { port: 4567, key: 'secret-key', dataDir: dir },
+      })
+    } else {
+      await chmod(file, 0o644)
+      const wide = await readBridgeConnectFile(dir, 'darwin')
+      expect(wide.ok).toBe(false)
+
+      await chmod(file, 0o600)
+      const valid = await readBridgeConnectFile(dir, 'darwin')
+      expect(valid).toEqual({
+        ok: true,
+        target: { port: 4567, key: 'secret-key', dataDir: dir },
+      })
+    }
 
     const linkDir = await makeTempDir()
     await symlink(file, path.join(linkDir, 'mcp-bridge.txt'))
-    const linked = await readBridgeConnectFile(linkDir, 'darwin')
+    const linked = await readBridgeConnectFile(linkDir, process.platform)
     expect(linked.ok).toBe(false)
   })
 

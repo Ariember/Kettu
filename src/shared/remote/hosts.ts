@@ -282,9 +282,9 @@ export type HostConnection =
    * `relay`, in the `region` its signed list names or, with `own`, the relay the host's owner runs;
    * `terminal` while its owner allows devices the terminal.
    */
-  | { state: 'online'; address: DirectAddress; terminal?: true; features?: string[] }
-  | { state: 'online'; peer: true; terminal?: true; features?: string[] }
-  | {
+  | ({ state: 'online'; address: DirectAddress; terminal?: true; features?: string[] } & PathTiming)
+  | ({ state: 'online'; peer: true; terminal?: true; features?: string[] } & PathTiming)
+  | ({
       state: 'online'
       relay: string
       region?: string
@@ -292,16 +292,38 @@ export type HostConnection =
       own?: true
       terminal?: true
       features?: string[]
-    }
+    } & PathTiming)
   /**
    * Not reached; tried again with backoff unless `wslPaused` names why a local WSL host is waiting
-   * for an explicit wake. `relay` says what the relay answered, if anything.
+   * for an explicit wake, or the user `disconnected` it, which lasts until they reconnect it or
+   * Kettu restarts. `relay` says what the relay answered, if anything.
    */
-  | { state: 'offline'; relay?: RelayProblem; wslPaused?: WslPauseReason }
+  | {
+      state: 'offline'
+      relay?: RelayProblem
+      wslPaused?: WslPauseReason
+      disconnected?: true
+    }
   | { state: 'stopped'; reason: HostStop }
+
+/** What this computer measured of the path to a host it is online with. */
+export interface PathTiming {
+  /** The median round trip of the session's pings on this path, end to end; absent before one. */
+  rtt?: number
+  /** The relay origin of the connection kept on standby beside the session, when it keeps one. */
+  standbyRelay?: string
+}
 
 export interface HostStatus extends KnownHost {
   connection: HostConnection
+}
+
+/** Whether the user disconnected the host, so nothing but the user connects it again. */
+export function isHostDisconnected(connection: HostConnection | null | undefined): boolean {
+  return (
+    connection?.state === 'offline' &&
+    (connection.disconnected === true || connection.wslPaused === 'disconnected')
+  )
 }
 
 /** 判断远端主机当前是否处于已连接在线状态（用于「在线电脑」动态筛选）。 */
@@ -987,6 +1009,9 @@ function parseConnection(value: unknown): HostConnection | null {
     terminal,
     features,
     wslPaused,
+    disconnected,
+    rtt,
+    standbyRelay,
   } = value as Record<string, unknown>
   if (state === 'connecting') return { state }
   if (state === 'offline') {
@@ -997,13 +1022,20 @@ function parseConnection(value: unknown): HostConnection | null {
       state,
       ...(RELAY_PROBLEMS.includes(relay as string) ? { relay: relay as RelayProblem } : {}),
       ...(paused ? { wslPaused: paused } : {}),
+      ...(disconnected === true ? { disconnected } : {}),
     }
   }
   if (state === 'online') {
     const parsedFeatures = parseConnectionFeatures(features)
+    const standbyOrigin =
+      typeof standbyRelay === 'string' && standbyRelay.length <= 300
+        ? relayOrigin(standbyRelay)
+        : null
     const extra = {
       ...(terminal === true ? { terminal: true as const } : {}),
       ...(parsedFeatures ? { features: parsedFeatures } : {}),
+      ...(isRtt(rtt) ? { rtt: Math.round(rtt) } : {}),
+      ...(standbyOrigin ? { standbyRelay: standbyOrigin } : {}),
     }
     if (peer === true) return { state, peer: true, ...extra }
     if (typeof relay === 'string') {

@@ -3,11 +3,75 @@ use gpui::{SharedString, Task, UniformListScrollHandle};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 
 pub(crate) const MAX_SEARCH_MATCHES: usize = 500;
+
+/// Classifies why a content search ended truncated, matching upstream `FileSearchTruncationNotice`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TruncationNotice {
+    /// Reached the 500-match display cap.
+    Limit,
+    /// Scan stopped early (buffer/byte/file cap) even with fewer than 500 or zero matches.
+    Incomplete,
+}
+
+#[allow(dead_code)]
+pub(crate) fn truncation_notice(match_count: usize, truncated: bool) -> Option<TruncationNotice> {
+    if !truncated {
+        return None;
+    }
+    Some(if match_count >= MAX_SEARCH_MATCHES {
+        TruncationNotice::Limit
+    } else {
+        TruncationNotice::Incomplete
+    })
+}
+
+/// Returns all non-overlapping case-insensitive match byte ranges in `text`, UTF-8 safe.
+#[allow(dead_code)]
+pub(crate) fn split_all_highlights<'a>(text: &'a str, query: &str) -> Vec<(&'a str, bool)> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return vec![(text, false)];
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some((before, hit, after)) = split_highlight(rest, needle) else {
+            out.push((rest, false));
+            break;
+        };
+        if !before.is_empty() {
+            out.push((before, false));
+        }
+        out.push((hit, true));
+        rest = after;
+    }
+    out
+}
+
+/// Projects `rows` omitting line rows under collapsed file groups while keeping headers clickable.
+#[allow(dead_code)]
+pub(crate) fn visible_search_rows(
+    rows: &[SearchRow],
+    collapsed_files: &BTreeSet<String>,
+) -> Vec<usize> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        match row {
+            SearchRow::File { .. } => out.push(idx),
+            SearchRow::Line { path, .. } if !collapsed_files.contains(path.as_ref()) => {
+                out.push(idx);
+            }
+            SearchRow::Line { .. } => {}
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SearchRow {
@@ -355,5 +419,48 @@ mod tests {
             Some(("let ", "FooBar", " = 1;"))
         );
         assert_eq!(split_highlight("plain text", "missing"), None);
+
+        assert_eq!(
+            split_all_highlights("foo + FOO = Foo", "foo"),
+            vec![
+                ("foo", true),
+                (" + ", false),
+                ("FOO", true),
+                (" = ", false),
+                ("Foo", true),
+            ]
+        );
+        assert_eq!(truncation_notice(0, false), None);
+        assert_eq!(
+            truncation_notice(0, true),
+            Some(TruncationNotice::Incomplete)
+        );
+        assert_eq!(
+            truncation_notice(MAX_SEARCH_MATCHES, true),
+            Some(TruncationNotice::Limit)
+        );
+        let rows = vec![
+            SearchRow::File {
+                path: "a.rs".into(),
+                count: 1,
+            },
+            SearchRow::Line {
+                path: "a.rs".into(),
+                line: 1,
+                text: "hit".into(),
+            },
+            SearchRow::File {
+                path: "b.rs".into(),
+                count: 1,
+            },
+            SearchRow::Line {
+                path: "b.rs".into(),
+                line: 2,
+                text: "hit".into(),
+            },
+        ];
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert("a.rs".to_owned());
+        assert_eq!(visible_search_rows(&rows, &collapsed), vec![0, 2, 3]);
     }
 }

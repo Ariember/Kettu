@@ -13,18 +13,55 @@ import {
   type NoProject,
   type PinnedSessionSortMode,
   type Project,
+  type ProjectDeepScanProgress,
   type ProjectGroup,
   type SessionSortMode,
 } from '@shared/agent-host'
+import { normalizeFolderName, validateFolderName } from '@shared/folder-name'
+import {
+  DEFAULT_BRANCH_TEMPLATE,
+  normalizeProjectNewSessionWorkspace,
+  type ProjectNewSessionWorkspace,
+  type ProjectWorktreeSettings,
+} from '@shared/git'
+import { specRuns, type MarketServer } from '@shared/marketplace'
+import { pluginItem } from '@shared/plugins'
+import { PortRequestError } from '@shared/port-rpc'
+import {
+  buildProjectMcpSummary,
+  toggleServerForProject,
+  type ProjectManagedMcpScope,
+} from '@shared/project-mcp-view'
+import type { PathPlaces, PathVolume } from '@shared/remote/host-admin'
+import { applyListEdit, type ListEdit } from '@shared/settings'
+import {
+  mergeSettings,
+  SettingsError,
+  validateSettingsPatch,
+} from '../../../src/host-services/settings-schema'
 import {
   isValidProjectGroupId,
   MAX_PROJECT_GROUPS,
   validateProjectGroupName,
 } from '@shared/project-groups'
+import {
+  extractSingleProjectEmoji,
+  PROJECT_ICON_COLORS,
+  PROJECT_ICON_IMAGE_DATA_URL_MAX_CHARS,
+  PROJECT_ICON_NAMES,
+  PROJECT_ICON_SOURCE_MIME_TYPES,
+  type DetectedProjectIcon,
+  type ProjectIcon,
+  type ProjectIconColor,
+  type ProjectIconName,
+  type ProjectIconSourceMimeType,
+} from '@shared/project-icon'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
+import type { RemoteMarketAdmin } from './live-market-servers'
 import { liveProject, projectPath } from './live-protocol'
 import type { ServiceContext } from './live-services'
-import { PreviewError } from './protocol'
+import type { LiveSettings } from './live-settings'
+import { PreviewError, toSafeErrorCode } from './protocol'
 
 type ListedProject = Project & { handle?: string }
 
@@ -34,6 +71,19 @@ const BIDI_OR_CONTROL = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu
 const MAX_BROWSE_ROOTS = 32
 const MAX_BROWSE_DIRS = 200
 const MAX_BROWSE_LABEL_CHARS = 128
+const MAX_PATH_CHARS = 4096
+const MAX_PROJECT_FOLDERS = 64
+const MAX_IGNORED_REPOS = 128
+const MAX_DETECTED_ICONS = 32
+const MAX_DECLARED_MCP = 64
+const MAX_WORKTREE_COPY = 128
+const MAX_WORKTREE_SETUP_CHARS = 8_000
+const MAX_BRANCH_TEMPLATE_CHARS = 200
+const MAX_SESSION_ORDER = 500
+const MAX_SESSION_ORDER_ID_CHARS = 200
+const MAX_SCAN_ID_CHARS = 128
+const MAX_DRIVES = 32
+const MAX_VOLUMES = 64
 const ALLOWED_ROOT_KINDS: ReadonlySet<string> = new Set([
   'home',
   'desktop',
@@ -42,12 +92,33 @@ const ALLOWED_ROOT_KINDS: ReadonlySet<string> = new Set([
   'drive',
   'root',
 ])
+const ICON_NAME_SET: ReadonlySet<string> = new Set(PROJECT_ICON_NAMES)
+const ICON_COLOR_SET: ReadonlySet<string> = new Set(PROJECT_ICON_COLORS)
+const ICON_SOURCE_MIME_SET: ReadonlySet<string> = new Set(PROJECT_ICON_SOURCE_MIME_TYPES)
+const SAFE_IMAGE_CACHE_FILE_RE = /^[a-f0-9]{8,64}\.(?:png|webp|svg)$/i
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|webp|svg\+xml|x-icon|vnd\.microsoft\.icon);base64,/i
+const UNKNOWN_METHOD_RE = /unknown method/i
+const NO_MCP_EDITS_RE = /unknown setting|mcpEdit|invalid/i
+const MAX_MCP_SERVER_ID_CHARS = 200
 const redactBrowseText = createRedactor()
 
 export interface SafeProjectGroup {
   id: string
   name: string
   order: number
+}
+
+export interface SafeProjectRepository {
+  path: string
+  name: string
+  source: 'root' | 'discovered' | 'added'
+  git: boolean
+  missing?: true
+}
+
+export interface SafeSuggestedFolder {
+  path: string
+  name: string
 }
 
 export interface SafeProjectMeta {
@@ -58,8 +129,18 @@ export interface SafeProjectMeta {
   pinnedAt?: number | null
   groupId?: string
   sessionSort?: SessionSortMode
+  sessionOrder?: string[]
   order?: number | null
   lastActivityAt?: number
+  icon?: ProjectIcon
+  folders?: string[]
+  missingFolders?: string[]
+  repositories?: SafeProjectRepository[]
+  ignoreRepositories?: string[]
+  suggestedFolders?: SafeSuggestedFolder[]
+  worktreeDefault?: 'local' | 'worktree'
+  worktreeRepositories?: 'all' | string[]
+  botsOnCurrentBranch?: true
 }
 
 export interface SafeArchivedProject {
@@ -73,8 +154,51 @@ export interface SafeArchivedProject {
 export interface SafeNoProjectMeta {
   pinnedAt: number | null
   sessionSort?: SessionSortMode
+  sessionOrder?: string[]
   pinnedSessionSort?: PinnedSessionSortMode
+  pinnedSessionOrder?: string[]
   pinnedProjectOrder?: string[]
+}
+
+export interface SafeWorktreeSettings {
+  branchTemplate: string
+  copy: string[]
+  setup: string | null
+  waitForSetup: boolean
+  repositories?: 'all' | string[]
+  defaultWorkspace: ProjectNewSessionWorkspace
+  botsOnCurrentBranch?: boolean
+}
+
+export interface SafeDeclaredMcpServer {
+  name: string
+  target: string
+  files: string[]
+  filePath: string
+  consent: 'allowed' | 'skipped' | 'pending'
+}
+
+export interface SafeProjectMcpOverview {
+  folder: string
+  declared: SafeDeclaredMcpServer[]
+  consentStatus: 'allowed' | 'skipped' | 'mixed' | null
+  unsupported?: true
+}
+
+export interface SafeProjectManagedMcpServer {
+  id: string
+  name: string
+  title?: string
+  endpoint?: string
+  active: boolean
+  scope: ProjectManagedMcpScope
+  canToggle: boolean
+  pluginDisabled: boolean
+}
+
+export interface ProjectsServiceOptions {
+  settings?: Pick<LiveSettings, 'snapshot' | 'mutate'>
+  remoteAdmin?: Pick<RemoteMarketAdmin, 'getSettings' | 'updateSettings'>
 }
 
 interface Snapshot {
@@ -116,6 +240,261 @@ function checkFields(raw: Record<string, unknown>, allowed: readonly string[]): 
   if (Object.keys(raw).some((key) => !allowed.includes(key))) {
     throw new PreviewError('unexpected_field')
   }
+}
+
+function errorCodeOf(error: unknown): string | null {
+  if (error instanceof PortRequestError) return error.code
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code
+    return typeof code === 'string' ? code : null
+  }
+  return null
+}
+
+function isUnknownMethodError(error: unknown): boolean {
+  const code = errorCodeOf(error)
+  if (code === 'unknown_method' || code === 'not_implemented') return true
+  return error instanceof Error && UNKNOWN_METHOD_RE.test(error.message)
+}
+
+function mapHostError(error: unknown): PreviewError {
+  if (error instanceof PreviewError) return error
+  const code = errorCodeOf(error)
+  if (code === 'conflict') return new PreviewError('conflict')
+  if (code === 'forbidden') return new PreviewError('operation_restricted')
+  return new PreviewError(toSafeErrorCode(error, 'request_failed'))
+}
+
+function isCompletablePath(value: string, targetPlatform: Platform): boolean {
+  if (!value || value.length > MAX_PATH_CHARS || value.includes('\0')) return false
+  if (
+    value === '~' ||
+    value.startsWith('~/') ||
+    (targetPlatform === 'win32' && value.startsWith('~\\'))
+  ) {
+    return true
+  }
+  return isAbsolutePath(value, targetPlatform)
+}
+
+function isSafeRelativeRepoPath(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 512 ||
+    trimmed.includes('\0') ||
+    CONTROL_OR_SURROGATE.test(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /^[A-Za-z]:/.test(trimmed)
+  ) {
+    return false
+  }
+  const segments = trimmed.replaceAll('\\', '/').split('/')
+  return !segments.some((seg) => seg === '' || seg === '.' || seg === '..')
+}
+
+function sanitizeIcon(raw: unknown): ProjectIcon | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  if (record.kind === 'icon') {
+    if (typeof record.value !== 'string' || !ICON_NAME_SET.has(record.value)) return undefined
+    const color =
+      typeof record.color === 'string' && ICON_COLOR_SET.has(record.color)
+        ? (record.color as ProjectIconColor)
+        : undefined
+    return {
+      kind: 'icon',
+      value: record.value as ProjectIconName,
+      ...(color !== undefined ? { color } : {}),
+    }
+  }
+  if (record.kind === 'emoji') {
+    if (typeof record.value !== 'string') return undefined
+    const emoji = extractSingleProjectEmoji(record.value)
+    if (!emoji) return undefined
+    return { kind: 'emoji', value: emoji }
+  }
+  if (record.kind === 'image') {
+    const dataUrl =
+      typeof record.dataUrl === 'string' &&
+      record.dataUrl.length <= PROJECT_ICON_IMAGE_DATA_URL_MAX_CHARS &&
+      SAFE_DATA_IMAGE_RE.test(record.dataUrl)
+        ? record.dataUrl
+        : undefined
+    const validFile =
+      typeof record.value === 'string' && SAFE_IMAGE_CACHE_FILE_RE.test(record.value)
+    const emptyForUpload = record.value === '' && dataUrl !== undefined
+    if (!validFile && !emptyForUpload) {
+      return undefined
+    }
+    return {
+      kind: 'image',
+      value: validFile ? (record.value as string) : '',
+      ...(dataUrl !== undefined ? { dataUrl } : {}),
+    }
+  }
+  return undefined
+}
+
+function validateIconInput(raw: unknown): ProjectIcon | null {
+  if (raw === null) return null
+  const sanitized = sanitizeIcon(raw)
+  if (!sanitized) throw new PreviewError('invalid_request')
+  return sanitized
+}
+
+function sanitizeWorktreeSettings(raw: unknown): SafeWorktreeSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('request_failed')
+  }
+  const record = raw as Record<string, unknown>
+  const branchTemplate =
+    typeof record.branchTemplate === 'string' &&
+    record.branchTemplate.trim().length > 0 &&
+    record.branchTemplate.length <= MAX_BRANCH_TEMPLATE_CHARS
+      ? record.branchTemplate.trim()
+      : DEFAULT_BRANCH_TEMPLATE
+  const copy = Array.isArray(record.copy)
+    ? record.copy
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .slice(0, MAX_WORKTREE_COPY)
+        .map((item) => item.trim())
+    : []
+  const setup =
+    typeof record.setup === 'string' && record.setup.trim().length > 0
+      ? record.setup.slice(0, MAX_WORKTREE_SETUP_CHARS)
+      : null
+  const waitForSetup = typeof record.waitForSetup === 'boolean' ? record.waitForSetup : true
+  const defaultWorkspace = normalizeProjectNewSessionWorkspace(record.defaultWorkspace)
+  let repositories: 'all' | string[] | undefined
+  if (record.repositories === 'all') {
+    repositories = 'all'
+  } else if (Array.isArray(record.repositories)) {
+    repositories = record.repositories.filter(
+      (item): item is string => typeof item === 'string' && item.length > 0,
+    )
+  }
+  const botsOnCurrentBranch =
+    typeof record.botsOnCurrentBranch === 'boolean' ? record.botsOnCurrentBranch : undefined
+  return {
+    branchTemplate,
+    copy,
+    setup,
+    waitForSetup,
+    ...(repositories !== undefined ? { repositories } : {}),
+    defaultWorkspace,
+    ...(botsOnCurrentBranch !== undefined ? { botsOnCurrentBranch } : {}),
+  }
+}
+
+function validateWorktreeSettingsChanges(
+  raw: unknown,
+  targetPlatform: Platform,
+): Partial<ProjectWorktreeSettings> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('invalid_request')
+  }
+  const obj = raw as Record<string, unknown>
+  checkFields(obj, [
+    'branchTemplate',
+    'copy',
+    'setup',
+    'waitForSetup',
+    'repositories',
+    'defaultWorkspace',
+    'botsOnCurrentBranch',
+  ])
+  const changes: Partial<ProjectWorktreeSettings> = {}
+  if (obj.branchTemplate !== undefined) {
+    if (
+      typeof obj.branchTemplate !== 'string' ||
+      obj.branchTemplate.includes('\0') ||
+      CONTROL_OR_SURROGATE.test(obj.branchTemplate) ||
+      obj.branchTemplate.trim().length === 0 ||
+      obj.branchTemplate.trim().length > MAX_BRANCH_TEMPLATE_CHARS
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    changes.branchTemplate = obj.branchTemplate.trim()
+  }
+  if (obj.copy !== undefined) {
+    if (!Array.isArray(obj.copy) || obj.copy.length > MAX_WORKTREE_COPY) {
+      throw new PreviewError('invalid_request')
+    }
+    const copy: string[] = []
+    const seen = new Set<string>()
+    for (const entry of obj.copy) {
+      if (
+        typeof entry !== 'string' ||
+        entry.includes('\0') ||
+        CONTROL_OR_SURROGATE.test(entry) ||
+        entry.trim().length === 0 ||
+        entry.trim().length > 512
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      const trimmed = entry.trim()
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed)
+        copy.push(trimmed)
+      }
+    }
+    changes.copy = copy
+  }
+  if (obj.setup !== undefined) {
+    if (obj.setup === null) {
+      changes.setup = null
+    } else if (
+      typeof obj.setup === 'string' &&
+      !obj.setup.includes('\0') &&
+      obj.setup.length <= MAX_WORKTREE_SETUP_CHARS
+    ) {
+      const trimmed = obj.setup.trim()
+      changes.setup = trimmed.length > 0 ? trimmed : null
+    } else {
+      throw new PreviewError('invalid_request')
+    }
+  }
+  if (obj.waitForSetup !== undefined) {
+    if (typeof obj.waitForSetup !== 'boolean') throw new PreviewError('invalid_request')
+    changes.waitForSetup = obj.waitForSetup
+  }
+  if (obj.defaultWorkspace !== undefined) {
+    if (
+      obj.defaultWorkspace !== 'inherit' &&
+      obj.defaultWorkspace !== 'local' &&
+      obj.defaultWorkspace !== 'worktree'
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    changes.defaultWorkspace = obj.defaultWorkspace
+  }
+  if (obj.repositories !== undefined) {
+    if (obj.repositories === 'all') {
+      changes.repositories = 'all'
+    } else if (Array.isArray(obj.repositories) && obj.repositories.length <= MAX_PROJECT_FOLDERS) {
+      const repos: string[] = []
+      for (const item of obj.repositories) {
+        if (typeof item !== 'string' || !isAbsolutePath(item, targetPlatform)) {
+          throw new PreviewError('invalid_request')
+        }
+        repos.push(item)
+      }
+      changes.repositories = repos
+    } else {
+      throw new PreviewError('invalid_request')
+    }
+  }
+  if (obj.botsOnCurrentBranch !== undefined) {
+    if (typeof obj.botsOnCurrentBranch !== 'boolean') throw new PreviewError('invalid_request')
+    changes.botsOnCurrentBranch = obj.botsOnCurrentBranch
+  }
+  if (Object.keys(changes).length === 0) {
+    throw new PreviewError('invalid_request')
+  }
+  return changes
 }
 
 function activeProject(
@@ -174,7 +553,11 @@ function projectGroups(raw: unknown): SafeProjectGroup[] {
   return out.map(({ group }, order) => ({ id: group.id, name: group.name, order }))
 }
 
-function projectMeta(raw: Project, validGroupIds: ReadonlySet<string>): SafeProjectMeta {
+function projectMeta(
+  raw: Project,
+  validGroupIds: ReadonlySet<string>,
+  targetPlatform: Platform = platform,
+): SafeProjectMeta {
   if (
     typeof raw.path !== 'string' ||
     !raw.path ||
@@ -191,6 +574,96 @@ function projectMeta(raw: Project, validGroupIds: ReadonlySet<string>): SafeProj
   const sessionSort = isSessionSortMode(raw.sessionSort) ? raw.sessionSort : undefined
   const order = raw.order === null || validNonNegInt(raw.order) ? raw.order : undefined
   const lastActivityAt = validNonNegInt(raw.lastActivityAt) ? raw.lastActivityAt : undefined
+  const icon = sanitizeIcon(raw.icon)
+
+  let folders: string[] | undefined
+  if (Array.isArray(raw.folders)) {
+    const clean = raw.folders.filter(
+      (f): f is string =>
+        typeof f === 'string' &&
+        !f.includes('\0') &&
+        !CONTROL_OR_SURROGATE.test(f) &&
+        isAbsolutePath(f, targetPlatform),
+    )
+    if (clean.length > 0) folders = clean.slice(0, MAX_PROJECT_FOLDERS)
+  }
+
+  let missingFolders: string[] | undefined
+  if (Array.isArray(raw.missingFolders)) {
+    const clean = raw.missingFolders.filter(
+      (f): f is string =>
+        typeof f === 'string' &&
+        !f.includes('\0') &&
+        !CONTROL_OR_SURROGATE.test(f) &&
+        isAbsolutePath(f, targetPlatform),
+    )
+    if (clean.length > 0) missingFolders = clean.slice(0, MAX_PROJECT_FOLDERS)
+  }
+
+  let repositories: SafeProjectRepository[] | undefined
+  if (Array.isArray(raw.repositories)) {
+    const out: SafeProjectRepository[] = []
+    for (const repo of raw.repositories) {
+      if (!repo || typeof repo !== 'object') continue
+      if (
+        typeof repo.path !== 'string' ||
+        !isAbsolutePath(repo.path, targetPlatform) ||
+        typeof repo.git !== 'boolean'
+      ) {
+        continue
+      }
+      const rawSource = (repo as { source?: unknown }).source
+      const source: SafeProjectRepository['source'] =
+        rawSource === 'discovered' || rawSource === 'added' ? rawSource : 'root'
+      const name = sanitizeBrowseLabel(repo.name, path.basename(repo.path) || repo.path)
+      out.push({
+        path: repo.path,
+        name,
+        source,
+        git: repo.git,
+        ...(repo.missing === true ? { missing: true as const } : {}),
+      })
+    }
+    if (out.length > 0) repositories = out
+  }
+
+  let ignoreRepositories: string[] | undefined
+  if (Array.isArray(raw.ignoreRepositories)) {
+    const clean = raw.ignoreRepositories.filter(isSafeRelativeRepoPath)
+    if (clean.length > 0) ignoreRepositories = clean.slice(0, MAX_IGNORED_REPOS)
+  }
+
+  let suggestedFolders: SafeSuggestedFolder[] | undefined
+  if (Array.isArray(raw.suggestedFolders)) {
+    const out: SafeSuggestedFolder[] = []
+    for (const item of raw.suggestedFolders) {
+      if (!item || typeof item !== 'object') continue
+      if (typeof item.path !== 'string' || !isAbsolutePath(item.path, targetPlatform)) continue
+      out.push({
+        path: item.path,
+        name: sanitizeBrowseLabel(item.name, path.basename(item.path) || item.path),
+      })
+    }
+    if (out.length > 0) suggestedFolders = out.slice(0, MAX_PROJECT_FOLDERS)
+  }
+
+  const worktreeDefault =
+    raw.worktreeDefault === 'local' || raw.worktreeDefault === 'worktree'
+      ? raw.worktreeDefault
+      : undefined
+  let worktreeRepositories: 'all' | string[] | undefined
+  if (raw.worktreeRepositories === 'all') {
+    worktreeRepositories = 'all'
+  } else if (Array.isArray(raw.worktreeRepositories)) {
+    const clean = raw.worktreeRepositories.filter(
+      (f): f is string => typeof f === 'string' && isAbsolutePath(f, targetPlatform),
+    )
+    if (clean.length > 0) worktreeRepositories = clean
+  }
+  const botsOnCurrentBranch = raw.botsOnCurrentBranch === true ? (true as const) : undefined
+
+  const sessionOrder = sanitizeSessionOrder(raw.sessionOrder)
+
   return {
     path: raw.path,
     name: raw.name,
@@ -199,8 +672,18 @@ function projectMeta(raw: Project, validGroupIds: ReadonlySet<string>): SafeProj
     ...(raw.pinnedAt !== undefined && { pinnedAt: raw.pinnedAt }),
     ...(groupId !== undefined && { groupId }),
     ...(sessionSort !== undefined && { sessionSort }),
+    ...(sessionOrder !== undefined && { sessionOrder }),
     ...(order !== undefined && { order }),
     ...(lastActivityAt !== undefined && { lastActivityAt }),
+    ...(icon !== undefined && { icon }),
+    ...(folders !== undefined && { folders }),
+    ...(missingFolders !== undefined && { missingFolders }),
+    ...(repositories !== undefined && { repositories }),
+    ...(ignoreRepositories !== undefined && { ignoreRepositories }),
+    ...(suggestedFolders !== undefined && { suggestedFolders }),
+    ...(worktreeDefault !== undefined && { worktreeDefault }),
+    ...(worktreeRepositories !== undefined && { worktreeRepositories }),
+    ...(botsOnCurrentBranch !== undefined && { botsOnCurrentBranch }),
   }
 }
 
@@ -243,12 +726,66 @@ function projectNoProject(
     }
     if (filtered.length > 0) pinnedProjectOrder = filtered
   }
+  const sessionOrder = sanitizeSessionOrder(record.sessionOrder)
+  const pinnedSessionOrder = sanitizeSessionOrder(record.pinnedSessionOrder)
   return {
     pinnedAt: record.pinnedAt,
     ...(sessionSort !== undefined && { sessionSort }),
+    ...(sessionOrder !== undefined && { sessionOrder }),
     ...(pinnedSessionSort !== undefined && { pinnedSessionSort }),
+    ...(pinnedSessionOrder !== undefined && { pinnedSessionOrder }),
     ...(pinnedProjectOrder !== undefined && { pinnedProjectOrder }),
   }
+}
+
+function sanitizeSessionOrder(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of raw) {
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > MAX_SESSION_ORDER_ID_CHARS ||
+      entry.trim() !== entry ||
+      /\s/.test(entry) ||
+      CONTROL_OR_SURROGATE.test(entry)
+    ) {
+      continue
+    }
+    if (!seen.has(entry)) {
+      seen.add(entry)
+      out.push(entry)
+      if (out.length >= MAX_SESSION_ORDER) break
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function parseSessionOrderInput(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.length > MAX_SESSION_ORDER) {
+    throw new PreviewError('invalid_request')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of raw) {
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > MAX_SESSION_ORDER_ID_CHARS ||
+      entry.trim() !== entry ||
+      /\s/.test(entry) ||
+      CONTROL_OR_SURROGATE.test(entry)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    if (!seen.has(entry)) {
+      seen.add(entry)
+      out.push(entry)
+    }
+  }
+  return out
 }
 
 function validateGroupNameInput(raw: unknown): string {
@@ -438,12 +975,32 @@ function validBrowseDirName(value: unknown): value is string {
   )
 }
 
+function projectDeepScanProgress(
+  raw: ProjectDeepScanProgress,
+): ProjectDeepScanProgress | undefined {
+  if (!raw || typeof raw !== 'object' || typeof raw.path !== 'string' || !raw.path) return undefined
+  if (typeof raw.scanId !== 'string' || !raw.scanId || raw.scanId.length > MAX_SCAN_ID_CHARS) {
+    return undefined
+  }
+  return {
+    path: raw.path,
+    scanId: raw.scanId,
+    scannedDirs: validNonNegInt(raw.scannedDirs) ? raw.scannedDirs : 0,
+    maxDirs: validNonNegInt(raw.maxDirs) ? raw.maxDirs : 500,
+    foundCount: validNonNegInt(raw.foundCount) ? raw.foundCount : 0,
+    currentDepth: validNonNegInt(raw.currentDepth) ? raw.currentDepth : 0,
+    maxDepth: validNonNegInt(raw.maxDepth) ? raw.maxDepth : 6,
+    ...(raw.done === true ? { done: true } : {}),
+  }
+}
+
 export class ProjectsService {
   // LiveServices serializes these requests. A newer host event may invalidate
   // an outstanding read, but can never confirm the write on its own.
   private reading?: { path: string; changed?: number | null; invalid?: boolean }
   private readonly browseRoots = new Map<string, BrowseTarget>()
   private readonly browseEntries = new Map<string, BrowseTarget>()
+  private readonly activeDeepScans = new Map<string, string>()
   private browseCurrent?: BrowseTarget & { handle: string }
   private browseParent?: BrowseTarget & { handle: string }
   private handling = false
@@ -451,11 +1008,15 @@ export class ProjectsService {
   private closed = false
   private eventSeq = 0
 
-  constructor(private readonly ctx: ServiceContext) {}
+  constructor(
+    private readonly ctx: ServiceContext,
+    private readonly options: ProjectsServiceOptions = {},
+  ) {}
 
   async close(): Promise<void> {
     this.closed = true
     this.subscribed = false
+    this.activeDeepScans.clear()
     this.clearBrowse()
     this.ctx.projectDirectory?.clearArchived()
   }
@@ -482,7 +1043,23 @@ export class ProjectsService {
   }
 
   receive(event: HostEvent): void {
-    if (this.closed || event.type !== 'projects.changed') return
+    if (this.closed) return
+    if (event.type === 'projects.deepScanProgress') {
+      const progress = projectDeepScanProgress(event.progress)
+      if (!progress) return
+      const key = isAbsolutePath(progress.path, this.hostPlatform)
+        ? projectKey(progress.path, this.hostPlatform)
+        : null
+      const trackedScan = key ? this.activeDeepScans.get(key) : undefined
+      const knownProject = this.ctx.projectDirectory?.get(progress.path)
+      if (!trackedScan && !knownProject) return
+      if (progress.done && key && trackedScan === progress.scanId) {
+        this.activeDeepScans.delete(key)
+      }
+      this.ctx.emit(0, { event: 'deepScanProgress', progress })
+      return
+    }
+    if (event.type !== 'projects.changed') return
     this.eventSeq += 1
     this.ctx.projectDirectory?.revokeArchived(event.projects)
     if (this.reading) {
@@ -574,7 +1151,7 @@ export class ProjectsService {
         seen.add(key)
         if (project.archivedAt != null) continue
         activeByKey.set(key, project.path)
-        projects.push(projectMeta(project, validGroupIds))
+        projects.push(projectMeta(project, validGroupIds, this.hostPlatform))
       }
       const archivedProjects = this.ctx.projectDirectory
         ? this.ctx.projectDirectory.syncArchived(rawProjects)
@@ -616,6 +1193,30 @@ export class ProjectsService {
           return await this.handleSetPinnedOrder(raw)
         case 'rescan':
           return await this.handleRescan(raw)
+        case 'detectIcons':
+          return await this.handleDetectIcons(raw)
+        case 'deepScan':
+          return await this.handleDeepScan(raw)
+        case 'cancelDeepScan':
+          return await this.handleCancelDeepScan(raw)
+        case 'addRepository':
+          return await this.handleAddRepository(raw)
+        case 'touch':
+          return await this.handleTouch(raw)
+        case 'mcp':
+          return await this.handleMcp(raw)
+        case 'toggleMcp':
+          return await this.handleToggleMcp(raw)
+        case 'allowMcpConfig':
+          return await this.handleAllowMcpConfig(raw)
+        case 'worktreeSettings':
+          return await this.handleWorktreeSettings(raw)
+        case 'updateWorktreeSettings':
+          return await this.handleUpdateWorktreeSettings(raw)
+        case 'remove':
+          return await this.handleRemove(raw)
+        case 'archiveCheck':
+          return await this.handleArchiveCheck(raw)
         case 'archive':
           return await this.handleArchive(raw)
         case 'unarchive':
@@ -624,8 +1225,20 @@ export class ProjectsService {
           return await this.handleBrowseRoots(raw)
         case 'browseDir':
           return await this.handleBrowseDir(raw)
+        case 'browsePath':
+          return await this.handleBrowsePath(raw)
         case 'chooseFolder':
           return await this.handleChooseFolder(raw)
+        case 'pathPlaces':
+          return await this.handlePathPlaces(raw)
+        case 'pathDrives':
+          return await this.handlePathDrives(raw)
+        case 'pathComplete':
+          return await this.handlePathComplete(raw)
+        case 'pathMkdir':
+          return await this.handlePathMkdir(raw)
+        case 'addProject':
+          return await this.handleAddProject(raw)
         default:
           throw new PreviewError('unsupported_op')
       }
@@ -827,8 +1440,22 @@ export class ProjectsService {
   }
 
   private async handleUpdate(raw: Record<string, unknown>): Promise<unknown> {
-    checkFields(raw, ['action', 'handle', 'name', 'groupId'])
-    if (raw.name === undefined && raw.groupId === undefined) {
+    checkFields(raw, [
+      'action',
+      'handle',
+      'name',
+      'groupId',
+      'folders',
+      'icon',
+      'ignoreRepositories',
+    ])
+    if (
+      raw.name === undefined &&
+      raw.groupId === undefined &&
+      raw.folders === undefined &&
+      raw.icon === undefined &&
+      raw.ignoreRepositories === undefined
+    ) {
       throw new PreviewError('invalid_request')
     }
     const target = this.authorize(raw.handle)
@@ -843,6 +1470,57 @@ export class ProjectsService {
         throw new PreviewError('invalid_request')
       }
     }
+    let folders: string[] | undefined
+    if (raw.folders !== undefined) {
+      if (
+        !Array.isArray(raw.folders) ||
+        raw.folders.length === 0 ||
+        raw.folders.length > MAX_PROJECT_FOLDERS
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      const seen = new Set<string>()
+      folders = []
+      for (const entry of raw.folders) {
+        if (
+          typeof entry !== 'string' ||
+          entry.includes('\0') ||
+          CONTROL_OR_SURROGATE.test(entry) ||
+          !isAbsolutePath(entry, this.hostPlatform)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        const canonical = projectPath(entry, this.hostPlatform)
+        const key = projectKey(canonical, this.hostPlatform)
+        if (!seen.has(key)) {
+          seen.add(key)
+          folders.push(canonical)
+        }
+      }
+      if (!folders.some((f) => sameProjectPath(f, target.path, this.hostPlatform))) {
+        folders.unshift(target.path)
+      }
+    }
+    const icon = raw.icon === undefined ? undefined : validateIconInput(raw.icon)
+    let ignoreRepositories: string[] | undefined
+    if (raw.ignoreRepositories !== undefined) {
+      if (
+        !Array.isArray(raw.ignoreRepositories) ||
+        raw.ignoreRepositories.length > MAX_IGNORED_REPOS
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      const seen = new Set<string>()
+      ignoreRepositories = []
+      for (const entry of raw.ignoreRepositories) {
+        if (!isSafeRelativeRepoPath(entry)) throw new PreviewError('invalid_request')
+        const normalized = entry.trim().replaceAll('\\', '/')
+        if (!seen.has(normalized)) {
+          seen.add(normalized)
+          ignoreRepositories.push(normalized)
+        }
+      }
+    }
     await this.verifyActive(target)
     if (typeof groupId === 'string') {
       const existing = await this.readGroups()
@@ -853,11 +1531,19 @@ export class ProjectsService {
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
     }
-    const updated = await this.ctx.port.request('projects.update', {
-      path: target.path,
-      ...(name !== undefined && { name }),
-      ...(groupId !== undefined && { groupId }),
-    })
+    let updated: Project
+    try {
+      updated = await this.ctx.port.request('projects.update', {
+        path: target.path,
+        ...(name !== undefined && { name }),
+        ...(groupId !== undefined && { groupId }),
+        ...(folders !== undefined && { folders }),
+        ...(icon !== undefined && { icon }),
+        ...(ignoreRepositories !== undefined && { ignoreRepositories }),
+      })
+    } catch (error) {
+      throw mapHostError(error)
+    }
     if (
       !updated ||
       typeof updated !== 'object' ||
@@ -881,13 +1567,22 @@ export class ProjectsService {
       throw new PreviewError('conflict')
     }
     target.row.name = confirmed.name
+    target.row.missing = confirmed.missing
+    target.row.customName = confirmed.customName
+    target.row.folders = updated.folders
+    target.row.missingFolders = updated.missingFolders
+    target.row.suggestedFolders = updated.suggestedFolders
+    if (updated.repositories !== undefined) target.row.repositories = updated.repositories
+    target.row.ignoreRepositories = updated.ignoreRepositories
+    target.row.icon = updated.icon
     return { action: 'update', project: liveProject(target.row), ...snapshot }
   }
 
   private async handleSetSessionSort(raw: Record<string, unknown>): Promise<unknown> {
-    checkFields(raw, ['action', 'target', 'handle', 'sort'])
+    checkFields(raw, ['action', 'target', 'handle', 'sort', 'order'])
     const scope = raw.target
     const sort = raw.sort
+    const order = parseSessionOrderInput(raw.order)
     if (scope === 'project') {
       if (!isSessionSortMode(sort)) throw new PreviewError('invalid_request')
       const target = this.authorize(raw.handle)
@@ -895,7 +1590,11 @@ export class ProjectsService {
       if (this.ctx.projectForPin(target.handle) !== target.row) {
         throw new PreviewError('conflict')
       }
-      await this.ctx.port.request('projects.setSessionSort', { path: target.path, sort })
+      await this.ctx.port.request('projects.setSessionSort', {
+        path: target.path,
+        sort,
+        ...(order !== undefined ? { order } : {}),
+      })
       const snapshot = await this.readSnapshot()
       if (this.ctx.projectForPin(target.handle) !== target.row) {
         throw new PreviewError('conflict')
@@ -912,7 +1611,11 @@ export class ProjectsService {
       if (raw.handle !== undefined || !isSessionSortMode(sort)) {
         throw new PreviewError('invalid_request')
       }
-      await this.ctx.port.request('projects.setSessionSort', { path: null, sort })
+      await this.ctx.port.request('projects.setSessionSort', {
+        path: null,
+        sort,
+        ...(order !== undefined ? { order } : {}),
+      })
       const snapshot = await this.readSnapshot()
       if ((snapshot.noProject.sessionSort ?? 'activity') !== sort) {
         throw new PreviewError('conflict')
@@ -923,7 +1626,11 @@ export class ProjectsService {
       if (raw.handle !== undefined || !isPinnedSessionSortMode(sort)) {
         throw new PreviewError('invalid_request')
       }
-      await this.ctx.port.request('projects.setSessionSort', { pinned: true, sort })
+      await this.ctx.port.request('projects.setSessionSort', {
+        pinned: true,
+        sort,
+        ...(order !== undefined ? { order } : {}),
+      })
       const snapshot = await this.readSnapshot()
       if ((snapshot.noProject.pinnedSessionSort ?? 'pin') !== sort) {
         throw new PreviewError('conflict')
@@ -990,7 +1697,12 @@ export class ProjectsService {
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
     }
-    const rescanned = await this.ctx.port.request('projects.rescan', { path: target.path })
+    let rescanned: Project
+    try {
+      rescanned = await this.ctx.port.request('projects.rescan', { path: target.path })
+    } catch (error) {
+      throw mapHostError(error)
+    }
     if (
       !rescanned ||
       typeof rescanned !== 'object' ||
@@ -1004,6 +1716,9 @@ export class ProjectsService {
       throw new PreviewError('conflict')
     }
     target.row.missing = rescanned.missing
+    if (rescanned.folders !== undefined) target.row.folders = rescanned.folders
+    target.row.missingFolders = rescanned.missingFolders
+    target.row.suggestedFolders = rescanned.suggestedFolders
     if (rescanned.repositories !== undefined) {
       target.row.repositories = rescanned.repositories
     }
@@ -1014,20 +1729,550 @@ export class ProjectsService {
     return { action: 'rescan', project: liveProject(target.row), ...snapshot }
   }
 
-  private async handleArchive(raw: Record<string, unknown>): Promise<unknown> {
+  private async handleDetectIcons(raw: Record<string, unknown>): Promise<unknown> {
     checkFields(raw, ['action', 'handle'])
-    const dir = this.ctx.projectDirectory
-    const isBusy = this.ctx.projectBusy
-    if (!dir || !isBusy) {
+    const target = this.authorize(raw.handle)
+    let rawIcons: DetectedProjectIcon[]
+    try {
+      rawIcons = await this.ctx.port.request('projects.detectIcons', { path: target.path })
+    } catch (error) {
+      throw mapHostError(error)
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const icons: DetectedProjectIcon[] = []
+    if (Array.isArray(rawIcons)) {
+      for (const item of rawIcons) {
+        if (icons.length >= MAX_DETECTED_ICONS) break
+        if (!item || typeof item !== 'object') continue
+        if (!isSafeRelativeRepoPath(item.relativePath)) continue
+        if (typeof item.mimeType !== 'string' || !ICON_SOURCE_MIME_SET.has(item.mimeType)) continue
+        if (
+          typeof item.dataUrl !== 'string' ||
+          item.dataUrl.length === 0 ||
+          item.dataUrl.length > PROJECT_ICON_IMAGE_DATA_URL_MAX_CHARS * 4 ||
+          !SAFE_DATA_IMAGE_RE.test(item.dataUrl)
+        ) {
+          continue
+        }
+        const width =
+          typeof item.width === 'number' && Number.isSafeInteger(item.width) && item.width > 0
+            ? item.width
+            : undefined
+        const height =
+          typeof item.height === 'number' && Number.isSafeInteger(item.height) && item.height > 0
+            ? item.height
+            : undefined
+        icons.push({
+          relativePath: item.relativePath.trim().replaceAll('\\', '/'),
+          mimeType: item.mimeType as ProjectIconSourceMimeType,
+          dataUrl: item.dataUrl,
+          ...(width !== undefined ? { width } : {}),
+          ...(height !== undefined ? { height } : {}),
+        })
+      }
+    }
+    return { action: 'detectIcons', path: target.path, icons }
+  }
+
+  private async handleDeepScan(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'scanId'])
+    const target = this.authorize(raw.handle)
+    let scanId: string
+    if (raw.scanId === undefined) {
+      scanId = `deep-${randomUUID()}`
+    } else if (
+      typeof raw.scanId === 'string' &&
+      raw.scanId.trim().length > 0 &&
+      raw.scanId.length <= MAX_SCAN_ID_CHARS &&
+      !CONTROL_OR_SURROGATE.test(raw.scanId)
+    ) {
+      scanId = raw.scanId.trim()
+    } else {
+      throw new PreviewError('invalid_request')
+    }
+    const key = projectKey(target.path, this.hostPlatform)
+    this.activeDeepScans.set(key, scanId)
+    try {
+      const scanned = await this.ctx.port.request('projects.deepScan', {
+        path: target.path,
+        scanId,
+      })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      if (
+        !scanned ||
+        typeof scanned !== 'object' ||
+        !scanned.project ||
+        !sameProjectPath(scanned.project.path, target.path, this.hostPlatform)
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      if (this.ctx.projectForPin(target.handle) === target.row) {
+        target.row.missing = Boolean(scanned.project.missing)
+        if (scanned.project.repositories !== undefined) {
+          target.row.repositories = scanned.project.repositories
+        }
+      }
+      const snapshot = await this.readSnapshot()
+      const added = Array.isArray(scanned.added)
+        ? scanned.added.filter(
+            (entry): entry is string =>
+              typeof entry === 'string' && isAbsolutePath(entry, this.hostPlatform),
+          )
+        : []
+      return {
+        action: 'deepScan',
+        path: target.path,
+        scanId,
+        result: {
+          scannedDirs: validNonNegInt(scanned.scannedDirs) ? scanned.scannedDirs : 0,
+          maxDirs: validNonNegInt(scanned.maxDirs) ? scanned.maxDirs : 500,
+          maxDepth: validNonNegInt(scanned.maxDepth) ? scanned.maxDepth : 6,
+          added,
+          foundCount: validNonNegInt(scanned.foundCount) ? scanned.foundCount : 0,
+          truncated: scanned.truncated === true,
+          cancelled: scanned.cancelled === true,
+        },
+        project: liveProject(target.row),
+        ...snapshot,
+      }
+    } catch (error) {
+      throw mapHostError(error)
+    } finally {
+      if (this.activeDeepScans.get(key) === scanId) {
+        this.activeDeepScans.delete(key)
+      }
+    }
+  }
+
+  private async handleCancelDeepScan(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'scanId'])
+    const target = this.authorize(raw.handle)
+    const key = projectKey(target.path, this.hostPlatform)
+    let scanId: string | undefined
+    if (raw.scanId !== undefined) {
+      if (
+        typeof raw.scanId !== 'string' ||
+        raw.scanId.trim().length === 0 ||
+        raw.scanId.length > MAX_SCAN_ID_CHARS ||
+        CONTROL_OR_SURROGATE.test(raw.scanId)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      scanId = raw.scanId.trim()
+    } else {
+      scanId = this.activeDeepScans.get(key)
+    }
+    try {
+      const res = await this.ctx.port.request(
+        'projects.cancelDeepScan',
+        scanId !== undefined ? { path: target.path, scanId } : { path: target.path },
+      )
+      if (this.closed) throw new PreviewError('operation_restricted')
+      return {
+        action: 'cancelDeepScan',
+        path: target.path,
+        cancelled: Boolean(res?.cancelled),
+      }
+    } catch (error) {
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleAddRepository(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'repositoryPath', 'browseHandle'])
+    const target = this.authorize(raw.handle)
+    const hasPath = raw.repositoryPath !== undefined
+    const hasBrowse = raw.browseHandle !== undefined
+    if (hasPath === hasBrowse) throw new PreviewError('invalid_request')
+    let repositoryPath: string
+    if (hasBrowse) {
+      if (!validHandle(raw.browseHandle)) throw new PreviewError('invalid_request')
+      const found = this.lookupBrowseHandle(raw.browseHandle)
+      if (!found) throw new PreviewError('project_unavailable')
+      repositoryPath = found.path
+    } else {
+      if (
+        typeof raw.repositoryPath !== 'string' ||
+        raw.repositoryPath.includes('\0') ||
+        CONTROL_OR_SURROGATE.test(raw.repositoryPath) ||
+        !isAbsolutePath(raw.repositoryPath, this.hostPlatform)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      repositoryPath = projectPath(raw.repositoryPath, this.hostPlatform)
+    }
+    try {
+      const added = await this.ctx.port.request('projects.addRepository', {
+        path: target.path,
+        repositoryPath,
+      })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      if (
+        !added ||
+        typeof added !== 'object' ||
+        !added.project ||
+        !sameProjectPath(added.project.path, target.path, this.hostPlatform) ||
+        typeof added.repositoryPath !== 'string'
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      if (this.ctx.projectForPin(target.handle) === target.row) {
+        target.row.missing = Boolean(added.project.missing)
+        if (added.project.repositories !== undefined) {
+          target.row.repositories = added.project.repositories
+        }
+      }
+      const snapshot = await this.readSnapshot()
+      return {
+        action: 'addRepository',
+        path: target.path,
+        repositoryPath: added.repositoryPath,
+        alreadyPresent: added.alreadyPresent === true,
+        project: liveProject(target.row),
+        ...snapshot,
+      }
+    } catch (error) {
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleTouch(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const target = this.authorize(raw.handle)
+    try {
+      await this.ctx.port.request('projects.touch', { path: target.path })
+    } catch (error) {
+      throw mapHostError(error)
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    return { action: 'touch', path: target.path }
+  }
+
+  private async readProjectMcpOverview(targetPath: string): Promise<SafeProjectMcpOverview> {
+    let rawOverview: unknown
+    try {
+      rawOverview = await this.ctx.port.request('projects.mcp', { path: targetPath })
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        return {
+          folder: targetPath,
+          declared: [],
+          consentStatus: null,
+          unsupported: true,
+        }
+      }
+      throw mapHostError(error)
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!rawOverview || typeof rawOverview !== 'object' || Array.isArray(rawOverview)) {
+      throw new PreviewError('request_failed')
+    }
+    const rec = rawOverview as Record<string, unknown>
+    const folder =
+      typeof rec.folder === 'string' && isAbsolutePath(rec.folder, this.hostPlatform)
+        ? rec.folder
+        : targetPath
+    const consentStatus =
+      rec.consentStatus === 'allowed' ||
+      rec.consentStatus === 'skipped' ||
+      rec.consentStatus === 'mixed'
+        ? rec.consentStatus
+        : null
+    const declared: SafeDeclaredMcpServer[] = []
+    if (Array.isArray(rec.declared)) {
+      for (const item of rec.declared) {
+        if (declared.length >= MAX_DECLARED_MCP) break
+        if (!item || typeof item !== 'object') continue
+        const entry = item as Record<string, unknown>
+        if (typeof entry.name !== 'string' || !entry.name.trim()) continue
+        const consent =
+          entry.consent === 'allowed' || entry.consent === 'skipped' || entry.consent === 'pending'
+            ? entry.consent
+            : 'pending'
+        const files = Array.isArray(entry.files)
+          ? entry.files
+              .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+              .slice(0, 8)
+              .map((f) => sanitizeBrowseLabel(f, f))
+          : []
+        const filePath =
+          typeof entry.filePath === 'string' && isAbsolutePath(entry.filePath, this.hostPlatform)
+            ? entry.filePath
+            : folder
+        declared.push({
+          name: sanitizeBrowseLabel(entry.name, 'server'),
+          target: sanitizeBrowseLabel(entry.target, ''),
+          files,
+          filePath,
+          consent,
+        })
+      }
+    }
+    return { folder, declared, consentStatus }
+  }
+
+  private async readManagedMcpServers(
+    targetPath: string,
+    declared: readonly SafeDeclaredMcpServer[],
+  ): Promise<{ managed: SafeProjectManagedMcpServer[]; managedSupported: boolean }> {
+    let servers: readonly MarketServer[] | null = null
+    if (this.options.settings) {
+      servers = structuredClone(this.options.settings.snapshot().marketplace.mcp)
+    } else if (this.options.remoteAdmin) {
+      try {
+        const part = await this.options.remoteAdmin.getSettings()
+        servers = structuredClone(part.marketplace?.mcp ?? [])
+      } catch (error) {
+        if (isUnknownMethodError(error)) {
+          return { managed: [], managedSupported: false }
+        }
+        throw mapHostError(error)
+      }
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!servers) return { managed: [], managedSupported: false }
+
+    const disabledPlugins = new Set<string>()
+    try {
+      const plugins = await this.ctx.port.request('plugins.list', undefined)
+      if (Array.isArray(plugins)) {
+        for (const plugin of plugins) {
+          if (
+            plugin &&
+            typeof plugin === 'object' &&
+            plugin.enabled === false &&
+            typeof plugin.id === 'string'
+          ) {
+            disabledPlugins.add(plugin.id)
+          }
+        }
+      }
+    } catch {
+      // Older hosts or restricted scopes may omit plugins.list; treat all plugins as enabled.
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+
+    const summary = buildProjectMcpSummary({
+      servers,
+      projectPath: targetPath,
+      declared,
+      isPluginDisabled: (serverId) => {
+        const ref = pluginItem(serverId)
+        return ref !== null && disabledPlugins.has(ref.pluginId)
+      },
+    })
+    const managed: SafeProjectManagedMcpServer[] = summary.managed
+      .slice(0, MAX_DECLARED_MCP)
+      .map((item) => {
+        const rawEndpoint = specRuns(item.server.spec)
+        const endpoint = rawEndpoint ? sanitizeBrowseLabel(rawEndpoint, '') : ''
+        const title = item.server.title ? sanitizeBrowseLabel(item.server.title, '') : ''
+        return {
+          id: item.server.id,
+          name: sanitizeBrowseLabel(item.server.name, item.server.id),
+          ...(title ? { title } : {}),
+          ...(endpoint ? { endpoint } : {}),
+          active: item.active,
+          scope: item.scope,
+          canToggle: item.canToggle,
+          pluginDisabled: item.pluginDisabled,
+        }
+      })
+    return { managed, managedSupported: true }
+  }
+
+  private async handleMcp(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const target = this.authorize(raw.handle)
+    const overview = await this.readProjectMcpOverview(target.path)
+    const { managed, managedSupported } = await this.readManagedMcpServers(
+      target.path,
+      overview.declared,
+    )
+    return { action: 'mcp', path: target.path, overview, managed, managedSupported }
+  }
+
+  private async handleToggleMcp(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'serverId', 'enabled'])
+    const target = this.authorize(raw.handle)
+    if (
+      typeof raw.serverId !== 'string' ||
+      raw.serverId.trim().length === 0 ||
+      raw.serverId.length > MAX_MCP_SERVER_ID_CHARS ||
+      CONTROL_OR_SURROGATE.test(raw.serverId) ||
+      typeof raw.enabled !== 'boolean'
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const serverId = raw.serverId.trim()
+    const enabled = raw.enabled
+    if (this.options.settings) {
+      await this.options.settings.mutate((current) => {
+        const existing = current.marketplace.mcp.find((s) => s.id === serverId)
+        if (!existing) throw new PreviewError('not_found')
+        if (!existing.on) throw new PreviewError('operation_restricted')
+        const next = toggleServerForProject(structuredClone(existing), target.path, enabled)
+        let patch: ReturnType<typeof validateSettingsPatch>
+        try {
+          patch = validateSettingsPatch({ marketplace: { mcpEdit: { put: [next] } } })
+        } catch {
+          throw new PreviewError('invalid_request')
+        }
+        try {
+          return mergeSettings(current, patch)
+        } catch (error) {
+          if (error instanceof SettingsError) throw new PreviewError('conflict')
+          throw error
+        }
+      })
+    } else if (this.options.remoteAdmin) {
+      const part = await this.options.remoteAdmin.getSettings()
+      const current = structuredClone(part.marketplace?.mcp ?? [])
+      const existing = current.find((s) => s.id === serverId)
+      if (!existing) throw new PreviewError('not_found')
+      if (!existing.on) throw new PreviewError('operation_restricted')
+      const next = toggleServerForProject(structuredClone(existing), target.path, enabled)
+      const edit: ListEdit<MarketServer> = { put: [next] }
+      try {
+        await this.options.remoteAdmin.updateSettings({ marketplace: { mcpEdit: edit } })
+      } catch (error) {
+        const message =
+          error instanceof Error
+            ? error.message
+            : error && typeof error === 'object' && 'message' in error
+              ? String((error as { message?: unknown }).message ?? '')
+              : ''
+        if (!NO_MCP_EDITS_RE.test(message)) {
+          throw mapHostError(error)
+        }
+        const replaced = applyListEdit([...current], edit)
+        try {
+          await this.options.remoteAdmin.updateSettings({ marketplace: { mcp: replaced } })
+        } catch (fallbackError) {
+          throw mapHostError(fallbackError)
+        }
+      }
+    } else {
       throw new PreviewError('operation_restricted')
     }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const overview = await this.readProjectMcpOverview(target.path)
+    const { managed, managedSupported } = await this.readManagedMcpServers(
+      target.path,
+      overview.declared,
+    )
+    return { action: 'toggleMcp', path: target.path, overview, managed, managedSupported }
+  }
+
+  private async handleAllowMcpConfig(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
     const target = this.authorize(raw.handle)
-    if (isBusy(target.path)) throw new PreviewError('session_busy')
-    const current = await this.verifyActive(target)
-    const folders = current.folders?.length ? current.folders : [current.path]
-    if (folders.some((folder) => isBusy(folder))) {
-      throw new PreviewError('session_busy')
+    const before = await this.readProjectMcpOverview(target.path)
+    if (before.unsupported) throw new PreviewError('unsupported_op')
+    try {
+      await this.ctx.port.request('projectConfig.allow', { folder: before.folder })
+    } catch (error) {
+      throw mapHostError(error)
     }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const overview = await this.readProjectMcpOverview(target.path)
+    const { managed, managedSupported } = await this.readManagedMcpServers(
+      target.path,
+      overview.declared,
+    )
+    return { action: 'allowMcpConfig', path: target.path, overview, managed, managedSupported }
+  }
+
+  private async handleWorktreeSettings(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const target = this.authorize(raw.handle)
+    try {
+      const settings = await this.ctx.port.request('projects.worktreeSettings', {
+        path: target.path,
+      })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      return {
+        action: 'worktreeSettings',
+        path: target.path,
+        unsupported: false,
+        settings: sanitizeWorktreeSettings(settings),
+      }
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        return { action: 'worktreeSettings', path: target.path, unsupported: true }
+      }
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleUpdateWorktreeSettings(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'changes'])
+    const target = this.authorize(raw.handle)
+    const changes = validateWorktreeSettingsChanges(raw.changes, this.hostPlatform)
+    let saved: ProjectWorktreeSettings
+    try {
+      saved = await this.ctx.port.request('projects.updateWorktreeSettings', {
+        path: target.path,
+        changes,
+      })
+    } catch (error) {
+      if (!isUnknownMethodError(error)) {
+        throw mapHostError(error)
+      }
+      // Match upstream sendChanges fallback for older hosts lacking projects.updateWorktreeSettings.
+      try {
+        const current = await this.ctx.port.request('projects.worktreeSettings', {
+          path: target.path,
+        })
+        const next: ProjectWorktreeSettings = { ...current, ...changes }
+        const settings: ProjectWorktreeSettings = { ...next }
+        if (changes.botsOnCurrentBranch === undefined) delete settings.botsOnCurrentBranch
+        await this.ctx.port.request('projects.setWorktreeSettings', {
+          path: target.path,
+          settings,
+        })
+        saved = next
+      } catch (fallbackError) {
+        throw mapHostError(fallbackError)
+      }
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    return {
+      action: 'updateWorktreeSettings',
+      path: target.path,
+      settings: sanitizeWorktreeSettings(saved),
+    }
+  }
+
+  private async handleRemove(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const dir = this.ctx.projectDirectory
+    if (!dir) throw new PreviewError('operation_restricted')
+    const target = this.authorize(raw.handle)
+    const current = await this.verifyActive(target)
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    try {
+      await this.ctx.port.request('projects.remove', { path: current.path })
+    } catch (error) {
+      throw mapHostError(error)
+    }
+    if (this.closed) throw new PreviewError('operation_restricted')
+    dir.revoke(current.path)
+    const snapshot = await this.readSnapshot()
+    if (snapshot.projects.some((p) => sameProjectPath(p.path, current.path, this.hostPlatform))) {
+      throw new PreviewError('conflict')
+    }
+    return { action: 'remove', removedPath: current.path, ...snapshot }
+  }
+
+  private async inspectProjectWork(current: Project): Promise<{
+    activeSessions: number
+    runningSessions: number
+    runningWorkCount: number
+  }> {
+    const folders = current.folders?.length ? current.folders : [current.path]
     const sessions = await this.ctx.port.request('sessions.list', { excludeArchived: true })
     if (this.closed) throw new PreviewError('operation_restricted')
     const ownSessions = sessions.filter(
@@ -1036,29 +2281,71 @@ export class ProjectsService {
         !s.scratch &&
         folders.some((folder) => sameProjectPath(s.projectPath, folder, this.hostPlatform)),
     )
-    if (
-      ownSessions.some(
-        (s) =>
-          s.status === 'starting' ||
-          s.status === 'running' ||
-          s.status === 'awaiting_permission' ||
-          s.permissionCount > 0 ||
-          hasActiveBackgroundWork(s) ||
-          s.workPending === true,
-      )
-    ) {
-      throw new PreviewError('session_busy')
-    }
+    const runningSessions = ownSessions.filter(
+      (s) =>
+        s.status === 'starting' ||
+        s.status === 'running' ||
+        s.status === 'awaiting_permission' ||
+        s.permissionCount > 0 ||
+        hasActiveBackgroundWork(s) ||
+        s.workPending === true,
+    ).length
+    let runningWorkCount = 0
     if (ownSessions.length > 0) {
       const work = await this.ctx.port.request('sessions.runningWork', {
         sessionIds: ownSessions.map((s) => s.id),
       })
       if (this.closed) throw new PreviewError('operation_restricted')
-      if (work.sessions.length > 0) throw new PreviewError('session_busy')
+      runningWorkCount = Array.isArray(work?.sessions) ? work.sessions.length : 0
+    }
+    return {
+      activeSessions: ownSessions.length,
+      runningSessions,
+      runningWorkCount,
+    }
+  }
+
+  private async handleArchiveCheck(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const target = this.authorize(raw.handle)
+    const current = await this.verifyActive(target)
+    const counts = await this.inspectProjectWork(current)
+    const needsConfirm = counts.runningSessions > 0 || counts.runningWorkCount > 0
+    return {
+      action: 'archiveCheck',
+      path: current.path,
+      ...counts,
+      needsConfirm,
+    }
+  }
+
+  private async handleArchive(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'force'])
+    if (raw.force !== undefined && typeof raw.force !== 'boolean') {
+      throw new PreviewError('invalid_request')
+    }
+    const force = raw.force === true
+    const dir = this.ctx.projectDirectory
+    const isBusy = this.ctx.projectBusy
+    if (!dir || !isBusy) {
+      throw new PreviewError('operation_restricted')
+    }
+    const target = this.authorize(raw.handle)
+    if (!force && isBusy(target.path)) throw new PreviewError('session_busy')
+    const current = await this.verifyActive(target)
+    const folders = current.folders?.length ? current.folders : [current.path]
+    if (!force) {
+      if (folders.some((folder) => isBusy(folder))) {
+        throw new PreviewError('session_busy')
+      }
+      const counts = await this.inspectProjectWork(current)
+      if (counts.runningSessions > 0 || counts.runningWorkCount > 0) {
+        throw new PreviewError('session_busy')
+      }
     }
     if (
       this.ctx.projectForPin(target.handle) !== target.row ||
-      folders.some((folder) => isBusy(folder))
+      (!force && folders.some((folder) => isBusy(folder)))
     ) {
       throw new PreviewError('conflict')
     }
@@ -1126,6 +2413,204 @@ export class ProjectsService {
     return { action: 'unarchive', project: liveProject(tracked), ...snapshot }
   }
 
+  private async handlePathPlaces(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action'])
+    try {
+      const places: PathPlaces = await this.ctx.port.request('paths.places', undefined)
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const home =
+        typeof places?.home === 'string' && isAbsolutePath(places.home, this.hostPlatform)
+          ? places.home
+          : ''
+      const volumes: PathVolume[] = []
+      if (Array.isArray(places?.volumes)) {
+        for (const vol of places.volumes) {
+          if (volumes.length >= MAX_VOLUMES) break
+          if (!vol || typeof vol !== 'object') continue
+          if (typeof vol.path !== 'string' || !isAbsolutePath(vol.path, this.hostPlatform)) continue
+          volumes.push({
+            name: sanitizeBrowseLabel(vol.name, vol.path),
+            path: vol.path,
+          })
+        }
+      }
+      return { action: 'pathPlaces', home, volumes, supported: true }
+    } catch (error) {
+      if (!isUnknownMethodError(error)) {
+        throw mapHostError(error)
+      }
+      // Fallback for older hosts lacking paths.places: compose from paths.complete('~') + paths.drives.
+      let home = ''
+      try {
+        const comp = await this.ctx.port.request('paths.complete', { path: '~' })
+        if (typeof comp?.folder === 'string' && isAbsolutePath(comp.folder, this.hostPlatform)) {
+          home = comp.folder
+        }
+      } catch {
+        home = ''
+      }
+      const volumes: PathVolume[] = []
+      try {
+        const drives = await this.ctx.port.request('paths.drives', undefined)
+        if (Array.isArray(drives)) {
+          for (const drive of drives.slice(0, MAX_DRIVES)) {
+            if (typeof drive === 'string' && isAbsolutePath(drive, this.hostPlatform)) {
+              volumes.push({ name: sanitizeBrowseLabel(drive, drive), path: drive })
+            }
+          }
+        }
+      } catch {
+        // Older hosts or non-Windows hosts may return empty or reject paths.drives.
+      }
+      if (this.closed) throw new PreviewError('operation_restricted')
+      return { action: 'pathPlaces', home, volumes, supported: false }
+    }
+  }
+
+  private async handlePathDrives(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action'])
+    try {
+      const rawDrives = await this.ctx.port.request('paths.drives', undefined)
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const drives = Array.isArray(rawDrives)
+        ? rawDrives
+            .filter(
+              (d): d is string =>
+                typeof d === 'string' && d.length > 0 && isAbsolutePath(d, this.hostPlatform),
+            )
+            .slice(0, MAX_DRIVES)
+        : []
+      return { action: 'pathDrives', drives, supported: true }
+    } catch (error) {
+      if (isUnknownMethodError(error)) {
+        return { action: 'pathDrives', drives: [], supported: false }
+      }
+      throw mapHostError(error)
+    }
+  }
+
+  private async handlePathComplete(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'path'])
+    if (typeof raw.path !== 'string' || !isCompletablePath(raw.path, this.hostPlatform)) {
+      throw new PreviewError('invalid_request')
+    }
+    try {
+      const completion = await this.ctx.port.request('paths.complete', { path: raw.path })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      if (!completion || typeof completion !== 'object' || typeof completion.folder !== 'string') {
+        throw new PreviewError('request_failed')
+      }
+      const entries = Array.isArray(completion.entries)
+        ? completion.entries
+            .filter(
+              (entry) =>
+                entry &&
+                typeof entry === 'object' &&
+                typeof entry.name === 'string' &&
+                validBrowseDirName(entry.name) &&
+                (entry.kind === 'folder' || entry.kind === 'file'),
+            )
+            .slice(0, MAX_BROWSE_DIRS)
+            .map((entry) => ({
+              name: entry.name,
+              kind: entry.kind,
+              executable: Boolean(entry.executable),
+              ...(entry.repo === true ? { repo: true as const } : {}),
+            }))
+        : []
+      const exact =
+        completion.exact &&
+        typeof completion.exact === 'object' &&
+        (completion.exact.kind === 'folder' || completion.exact.kind === 'file')
+          ? {
+              kind: completion.exact.kind,
+              executable: Boolean(completion.exact.executable),
+            }
+          : null
+      const error =
+        completion.error === 'denied' ||
+        completion.error === 'missing' ||
+        completion.error === 'unreadable'
+          ? completion.error
+          : undefined
+      return {
+        action: 'pathComplete',
+        folder: completion.folder,
+        entries,
+        exact,
+        ...(error !== undefined ? { error } : {}),
+      }
+    } catch (error) {
+      throw mapHostError(error)
+    }
+  }
+
+  private async handlePathMkdir(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'parent', 'name'])
+    if (
+      typeof raw.parent !== 'string' ||
+      !isCompletablePath(raw.parent, this.hostPlatform) ||
+      typeof raw.name !== 'string'
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const name = normalizeFolderName(raw.name)
+    if (validateFolderName(name, this.hostPlatform) !== null) {
+      throw new PreviewError('invalid_request')
+    }
+    try {
+      const created = await this.ctx.port.request('paths.mkdir', {
+        parent: raw.parent,
+        name,
+      })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      if (
+        !created ||
+        typeof created !== 'object' ||
+        typeof created.path !== 'string' ||
+        !isAbsolutePath(created.path, this.hostPlatform)
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      return { action: 'pathMkdir', path: created.path }
+    } catch (error) {
+      throw mapHostError(error)
+    }
+  }
+
+  private async handleAddProject(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'path'])
+    const dir = this.ctx.projectDirectory
+    if (!dir) throw new PreviewError('operation_restricted')
+    if (
+      typeof raw.path !== 'string' ||
+      raw.path.includes('\0') ||
+      CONTROL_OR_SURROGATE.test(raw.path) ||
+      !isAbsolutePath(raw.path, this.hostPlatform)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const targetPath = projectPath(raw.path, this.hostPlatform)
+    try {
+      const added = await this.ctx.port.request('projects.add', { path: targetPath })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      if (
+        !added ||
+        typeof added !== 'object' ||
+        added.archivedAt != null ||
+        typeof added.path !== 'string' ||
+        !isAbsolutePath(added.path, this.hostPlatform)
+      ) {
+        throw new PreviewError('conflict')
+      }
+      const tracked = dir.track(added)
+      const snapshot = await this.readSnapshot()
+      return { action: 'addProject', project: liveProject(tracked), ...snapshot }
+    } catch (error) {
+      throw mapHostError(error)
+    }
+  }
+
   private async handleBrowseRoots(raw: Record<string, unknown>): Promise<unknown> {
     if (!this.isRemote) throw new PreviewError('operation_restricted')
     checkFields(raw, ['action'])
@@ -1188,11 +2673,40 @@ export class ProjectsService {
     if (!validHandle(raw.handle)) throw new PreviewError('invalid_request')
     const target = this.lookupBrowseHandle(raw.handle)
     if (!target) throw new PreviewError('project_unavailable')
-    const response = await this.ctx.port.request('fs.listDir', {
-      path: target.path,
-      includeHidden: false,
-      limit: MAX_BROWSE_DIRS,
-    })
+    return await this.listRemoteDirectory(target.path, target.name)
+  }
+
+  private async handleBrowsePath(raw: Record<string, unknown>): Promise<unknown> {
+    if (!this.isRemote) throw new PreviewError('operation_restricted')
+    checkFields(raw, ['action', 'path'])
+    if (
+      typeof raw.path !== 'string' ||
+      raw.path.includes('\0') ||
+      CONTROL_OR_SURROGATE.test(raw.path) ||
+      !isAbsolutePath(raw.path, this.hostPlatform)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    let targetPath: string
+    try {
+      targetPath = projectPath(raw.path, this.hostPlatform)
+    } catch {
+      throw new PreviewError('invalid_request')
+    }
+    return await this.listRemoteDirectory(targetPath, targetPath)
+  }
+
+  private async listRemoteDirectory(targetPath: string, name: string): Promise<unknown> {
+    let response: Awaited<ReturnType<typeof this.ctx.port.request<'fs.listDir'>>>
+    try {
+      response = await this.ctx.port.request('fs.listDir', {
+        path: targetPath,
+        includeHidden: false,
+        limit: MAX_BROWSE_DIRS,
+      })
+    } catch (error) {
+      throw mapHostError(error)
+    }
     if (this.closed) throw new PreviewError('operation_restricted')
     if (!response || typeof response !== 'object' || !Array.isArray(response.entries)) {
       throw new PreviewError('request_failed')
@@ -1244,7 +2758,7 @@ export class ProjectsService {
     for (const [handle, entry] of nextEntries) {
       this.browseEntries.set(handle, entry)
     }
-    this.browseCurrent = { handle: currentHandle, path: currentPath, name: target.name }
+    this.browseCurrent = { handle: currentHandle, path: currentPath, name }
     this.browseParent = parent
       ? { handle: parent.handle, path: parent.path, name: parent.path }
       : undefined

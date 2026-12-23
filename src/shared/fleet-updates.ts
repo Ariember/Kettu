@@ -5,7 +5,10 @@ import type { Platform } from './platform'
 import type { HostInfo } from './remote/host-admin'
 import type { HostStatus, SshManageResult } from './remote/hosts'
 import {
+  canAnswerUpdateConfirmation,
+  isConfirmationOutcomeSatisfied,
   isPrereleaseVersion,
+  isUpdateSkipped,
   parseReleaseVersion,
   type UpdateBusyTerminalDetail,
   type UpdateChannel,
@@ -14,6 +17,8 @@ import {
   type UpdateHostConfirmation,
   type UpdateStatus,
 } from './updates'
+
+export { canAnswerUpdateConfirmation, isConfirmationOutcomeSatisfied }
 
 export interface FleetVersionByChannel {
   stable: string | null
@@ -147,6 +152,16 @@ export function canOfferSelfVersionToHost(input: {
   return compareFleetVersions(selfVersion, hostVersion) > 0
 }
 
+/**
+ * Whether a host's own updater failed to check for or download a release. A WSL distribution on
+ * this machine then updates through this computer, which downloads the package itself.
+ */
+export function failedToReachReleases(status: UpdateStatus | null | undefined): boolean {
+  if (status?.state.kind !== 'error') return false
+  const code = status.outcome?.code
+  return code === 'check_failed' || code === 'download_failed'
+}
+
 export type FleetUpdateStrategy = 'whenIdle' | 'now' | 'downloadOnly'
 
 export type FleetNodeChannel =
@@ -177,6 +192,7 @@ export type FleetSkipReason =
   | 'old_daemon'
   | 'foreground'
   | 'container'
+  | 'version_skipped' // the user skipped this version on that computer
 
 /** Whether a skip reason represents a daemon/container requiring manual CLI update guidance. */
 export function isManualDaemonSkipReason(
@@ -215,7 +231,9 @@ export interface FleetSshState {
 export interface FleetLegacySshWaiting {
   targetVersion: string
   sessions: number
+  /** Busy terminals, the background ones included. */
   terminals: number
+  backgroundTerminals: number
 }
 
 export interface FleetNodeInput {
@@ -229,6 +247,10 @@ export interface FleetNodeInput {
   hostInfo: HostInfo | null
   status: UpdateStatus | null
   sshUpdate: FleetSshState | null
+  /** A WSL distribution on this machine, which this computer can update itself. */
+  isLocalWsl?: boolean
+  /** True while this computer installs its version inside the WSL distribution. */
+  wslUpdating?: boolean
   /** Set while a legacy SSH daemon auto-update waits for active sessions/terminals to finish. */
   legacySshWaiting?: FleetLegacySshWaiting | null
   restartSession: FleetRestartSession | null
@@ -305,6 +327,8 @@ export interface FleetSummary {
   overallPhase: FleetOverallPhase
   progressPercent: number
   shouldHoldSelfRestart: boolean
+  /** Remote host display names currently holding back local restart during an active batch. */
+  selfRestartHoldHosts: string[]
   counts: {
     total: number
     triggerable: number
@@ -343,6 +367,12 @@ export const FLEET_UPDATE_NOT_STARTED_ERROR = 'update_not_started'
 
 /** Machine-readable error code when a beta desktop refuses to push over a stable legacy SSH host. */
 export const FLEET_CHANNEL_MISMATCH_ERROR = 'channel_mismatch'
+
+/** Machine-readable error code when another change, such as an update, already runs on the host. */
+export const FLEET_HOST_BUSY_ERROR = 'busy'
+
+/** Machine-readable error code when what runs on a host could not be read before its restart. */
+export const FLEET_WORK_CHECK_FAILED_ERROR = 'work_check_failed'
 
 export type RemoteUpdateTriggerOutcome =
   | { kind: 'started' }
@@ -391,57 +421,6 @@ export function evaluateRemoteUpdateResponse(
     }
   }
   return { kind: 'failed', error: FLEET_UPDATE_NOT_STARTED_ERROR }
-}
-
-/**
- * Whether this client device is allowed to answer a remote host's pending confirmation prompt.
- * When both `selfDeviceId` and `confirmation.initiator.deviceId` are known, they must match so
- * another paired device never renders action buttons that HostAdmin will reject as `forbidden`.
- */
-export function canAnswerUpdateConfirmation(
-  confirmation: UpdateConfirmationRequest | null | undefined,
-  selfDeviceId?: string | null,
-): boolean {
-  if (!confirmation || confirmation.initiator.kind !== 'remote') return false
-  if (selfDeviceId && confirmation.initiator.deviceId) {
-    return confirmation.initiator.deviceId === selfDeviceId
-  }
-  return true
-}
-
-/** Whether a remote host's live state satisfies the user's requested confirmation action. */
-export function isConfirmationOutcomeSatisfied(
-  action: UpdateConfirmationAction,
-  status: UpdateStatus | null | undefined,
-  hasActiveRestartOrCompleted: boolean,
-): boolean {
-  if (action === 'now') {
-    return (
-      hasActiveRestartOrCompleted ||
-      status?.phase === 'restarting' ||
-      status?.phase === 'awaiting_host_confirmation' ||
-      (status?.phase === 'accepted' && !status.confirmation)
-    )
-  }
-  if (action === 'whenIdle') {
-    return (
-      hasActiveRestartOrCompleted ||
-      status?.phase === 'waiting_for_idle' ||
-      (status?.restartWhenIdle ?? null) !== null ||
-      status?.phase === 'restarting' ||
-      status?.phase === 'awaiting_host_confirmation'
-    )
-  }
-  return (
-    !hasActiveRestartOrCompleted &&
-    status !== undefined &&
-    status !== null &&
-    !status.confirmation &&
-    status.phase !== 'waiting_for_idle' &&
-    status.restartWhenIdle === null &&
-    status.phase !== 'restarting' &&
-    status.phase !== 'awaiting_host_confirmation'
-  )
 }
 
 /**
@@ -744,6 +723,8 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
     hostInfo,
     status,
     sshUpdate,
+    isLocalWsl = false,
+    wslUpdating = false,
     legacySshWaiting = null,
     restartSession,
     completedFromVersion,
@@ -822,6 +803,20 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
     updatedFrom: completedFromVersion,
   }
 
+  // Still named with its version in Settings, where it can be updated to, but nothing reminds of it.
+  const versionSkipped = (
+    channel: FleetNodeChannel,
+    targetVersion: string | null,
+  ): FleetNodeSnapshot => ({
+    ...base,
+    channel,
+    phase: 'skipped',
+    targetVersion,
+    skipReason: 'version_skipped',
+    canTrigger: false,
+    inPrimaryList: false,
+  })
+
   // 1. Cross-disconnect restart tracking wins over transient offline state while the host reboots,
   //    but converges out of `restarting` once version advances, stalls online, or passes TTL.
   if (!isSelf && restartSession) {
@@ -870,6 +865,18 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         canTrigger: true,
         inPrimaryList: true,
       }
+    }
+  }
+
+  // The distribution goes offline while this computer updates it.
+  if (isLocalWsl && wslUpdating) {
+    return {
+      ...base,
+      channel: 'remote-admin',
+      phase: 'restarting',
+      targetVersion: selfVersion,
+      canTrigger: false,
+      inPrimaryList: true,
     }
   }
 
@@ -968,6 +975,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         progress: 100,
         busySessions: legacySshWaiting.sessions,
         busyTerminals: legacySshWaiting.terminals,
+        backgroundTerminals: legacySshWaiting.backgroundTerminals,
         canTrigger: false,
         inPrimaryList: true,
       }
@@ -1083,6 +1091,20 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
 
   const channel: FleetNodeChannel = isSelf ? 'local' : 'remote-admin'
 
+  if (isLocalWsl && legacySshWaiting) {
+    return {
+      ...base,
+      channel,
+      phase: 'waiting_idle',
+      targetVersion: legacySshWaiting.targetVersion,
+      busySessions: legacySshWaiting.sessions,
+      busyTerminals: legacySshWaiting.terminals,
+      backgroundTerminals: legacySshWaiting.backgroundTerminals,
+      canTrigger: false,
+      inPrimaryList: true,
+    }
+  }
+
   // 6. Status not yet loaded from host (or stale pre-upgrade snapshot dropped).
   if (!effectiveStatus) {
     if (effectiveLocalError) {
@@ -1140,6 +1162,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         ? rawVer
         : null
     const trails = Boolean(ver && compareFleetVersions(ver, effectiveCurrent) > 0)
+    if (trails && isUpdateSkipped(effectiveStatus, ver)) return versionSkipped('manual-link', ver)
     return {
       ...base,
       channel: 'manual-link',
@@ -1299,6 +1322,9 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
           inPrimaryList: true,
         }
       }
+      if (isUpdateSkipped(effectiveStatus, readyVersion)) {
+        return versionSkipped(channel, readyVersion)
+      }
       return {
         ...base,
         channel,
@@ -1357,6 +1383,9 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
           inPrimaryList: true,
         }
       }
+      if (isUpdateSkipped(effectiveStatus, advertisedVersion)) {
+        return versionSkipped(channel, advertisedVersion)
+      }
       return {
         ...base,
         channel,
@@ -1366,10 +1395,48 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
       }
     }
     case 'error': {
+      const viaSelf = isLocalWsl && failedToReachReleases(effectiveStatus)
+      const checkFailed = viaSelf && effectiveStatus.outcome?.code === 'check_failed'
+      if (
+        checkFailed &&
+        selfVersion &&
+        !isDevPlaceholderVersion(selfVersion) &&
+        compareFleetVersions(selfVersion, effectiveCurrent) === 0
+      ) {
+        return {
+          ...base,
+          channel,
+          phase: 'uptodate',
+          error: null,
+          skipReason: 'uptodate',
+          canTrigger: false,
+          inPrimaryList: false,
+        }
+      }
+      const selfTarget =
+        viaSelf &&
+        effectiveSelfVersion &&
+        compareFleetVersions(effectiveSelfVersion, effectiveCurrent) > 0
+          ? effectiveSelfVersion
+          : null
+      if (checkFailed && selfTarget && !effectiveLocalError && !batchSkipped) {
+        if (isUpdateSkipped(effectiveStatus, selfTarget)) {
+          return versionSkipped(channel, selfTarget)
+        }
+        return {
+          ...base,
+          channel,
+          phase: 'available',
+          targetVersion: selfTarget,
+          canTrigger: true,
+          inPrimaryList: true,
+        }
+      }
       const trailsFleet = Boolean(
         effectiveFleetLatest && compareFleetVersions(effectiveFleetLatest, effectiveCurrent) > 0,
       )
-      const fallbackTarget = base.targetVersion ?? (trailsFleet ? effectiveFleetLatest : null)
+      const fallbackTarget =
+        selfTarget ?? base.targetVersion ?? (trailsFleet ? effectiveFleetLatest : null)
       if (batchSkipped) {
         return {
           ...base,
@@ -1385,7 +1452,11 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         channel,
         phase: 'failed',
         targetVersion: fallbackTarget,
-        error: effectiveStatus.state.message || effectiveLocalError || 'Update failed',
+        error:
+          (selfTarget && effectiveLocalError) ||
+          effectiveStatus.state.message ||
+          effectiveLocalError ||
+          'Update failed',
         canTrigger: true,
         inPrimaryList: true,
       }
@@ -1437,12 +1508,48 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
 /** Aggregates all node snapshots into the fleet-wide summary shown in Settings and the Sidebar card. */
 export function deriveFleetSummary(
   rawNodes: readonly FleetNodeSnapshot[],
-  options: { checkingAll: boolean; batchActive: boolean; extraRemoteBlocking?: boolean },
+  options: {
+    checkingAll: boolean
+    batchActive: boolean
+    extraRemoteBlocking?: boolean
+    extraRemoteBlockingHosts?: readonly string[]
+  },
 ): FleetSummary {
-  const remoteBlocking =
+  const extraBlockingHosts = (options.extraRemoteBlockingHosts ?? []).filter(
+    (name) => name.trim().length > 0,
+  )
+  const remoteActivelyBlocking =
     options.extraRemoteBlocking === true ||
+    extraBlockingHosts.length > 0 ||
     rawNodes.some((node) => !node.isSelf && blocksLocalRestart(node.phase, node.restartTimedOut))
-  const shouldHoldSelfRestart = options.batchActive && remoteBlocking
+  const remotePendingRestartInBatch =
+    options.batchActive &&
+    rawNodes.some((node) => !node.isSelf && node.inBatch === true && node.phase === 'ready')
+  const shouldHoldSelfRestart =
+    options.batchActive && (remoteActivelyBlocking || remotePendingRestartInBatch)
+
+  const selfRestartHoldHosts: string[] = []
+  if (shouldHoldSelfRestart) {
+    const seen = new Set<string>()
+    const addHoldHost = (name: string): void => {
+      const trimmed = name.trim()
+      if (!trimmed || seen.has(trimmed)) return
+      seen.add(trimmed)
+      selfRestartHoldHosts.push(trimmed)
+    }
+    for (const node of rawNodes) {
+      if (node.isSelf) continue
+      if (
+        blocksLocalRestart(node.phase, node.restartTimedOut) ||
+        (node.inBatch === true && node.phase === 'ready')
+      ) {
+        addHoldHost(node.name)
+      }
+    }
+    for (const name of extraBlockingHosts) {
+      addHoldHost(name)
+    }
+  }
 
   // Promote self `ready` into `ready_self_hold` whenever a batch is active so self never restarts first.
   const nodes = rawNodes.map((node): FleetNodeSnapshot => {
@@ -1460,6 +1567,7 @@ export function deriveFleetSummary(
   for (const node of nodes) {
     if (
       node.targetVersion &&
+      node.skipReason !== 'version_skipped' &&
       (!highestTargetVersion || compareFleetVersions(node.targetVersion, highestTargetVersion) > 0)
     ) {
       highestTargetVersion = node.targetVersion
@@ -1504,10 +1612,12 @@ export function deriveFleetSummary(
     overallPhase = 'checking'
   } else if (needsAttention > 0 || failed > 0) {
     overallPhase = 'attention'
-  } else if (selfReadyHold && !remoteBlocking) {
+  } else if (selfReadyHold && !shouldHoldSelfRestart) {
     overallPhase = 'self_ready'
-  } else if (active > 0 || waitingIdle > 0 || (selfReadyHold && remoteBlocking)) {
+  } else if (active > 0 || waitingIdle > 0 || (selfReadyHold && remoteActivelyBlocking)) {
     overallPhase = 'running'
+  } else if (remotePendingRestartInBatch) {
+    overallPhase = 'attention'
   } else if (primaryNodes.length > 0 && updated === primaryNodes.length) {
     overallPhase = 'done'
   } else if (triggerable > 0) {
@@ -1522,6 +1632,7 @@ export function deriveFleetSummary(
     overallPhase,
     progressPercent,
     shouldHoldSelfRestart,
+    selfRestartHoldHosts,
     counts: {
       total: nodes.length,
       triggerable,
@@ -1535,5 +1646,86 @@ export function deriveFleetSummary(
       manual,
       uptodate,
     },
+  }
+}
+
+export interface FleetRestartTaskPlan {
+  /** Whether the local desktop restart task should be surfaced now. */
+  showSelfRestart: boolean
+  /** Remote host IDs whose pending restart tasks should be surfaced now. */
+  remoteRestartHostIds: string[]
+  /** Remote host display names currently holding back local restart during a batch update. */
+  selfHoldHosts: string[]
+  /** True when local restart is the final step of a batch whose remotes all settled cleanly. */
+  selfRestartBatchCompleted: boolean
+}
+
+/**
+ * Decides which pending Kettu restart tasks (local and remote) should be surfaced.
+ *
+ * - During a coordinated batch update (`batchActive === true`), local Kettu waits until all
+ *   blocking or batch-ready remote hosts settle, and exposes `selfHoldHosts` so the UI names
+ *   exactly which computers it is waiting for.
+ * - Outside a batch update (`batchActive === false`), local and remote ready restarts are shown
+ *   side-by-side so mutually paired computers never hide their own local restart behind each other.
+ */
+export function deriveFleetRestartTaskPlan(input: {
+  summary: FleetSummary
+  batchActive: boolean
+  hasActiveWork: boolean
+  hasPriorTasks: boolean
+  remainingAutoTriggerable: number
+  hasWaitingWork?: boolean
+  hasRemoteHarnessUpdated?: boolean
+}): FleetRestartTaskPlan {
+  const {
+    summary,
+    batchActive,
+    hasActiveWork,
+    hasPriorTasks,
+    remainingAutoTriggerable,
+    hasWaitingWork = false,
+    hasRemoteHarnessUpdated = false,
+  } = input
+
+  const surfaceReadyTasks =
+    !hasActiveWork && (batchActive || hasPriorTasks || remainingAutoTriggerable === 0)
+
+  const remoteRestartHostIds: string[] = []
+  if (surfaceReadyTasks) {
+    for (const node of summary.primaryNodes) {
+      if (node.isSelf || !node.id || node.phase !== 'ready') continue
+      remoteRestartHostIds.push(node.id)
+    }
+  }
+
+  const selfNode = summary.primaryNodes.find((n) => n.isSelf) ?? null
+  const selfIsReady = selfNode?.phase === 'ready' || selfNode?.phase === 'ready_self_hold'
+  const selfHeldInBatch = Boolean(
+    batchActive && selfNode?.phase === 'ready_self_hold' && summary.shouldHoldSelfRestart,
+  )
+  const selfHoldHosts = selfHeldInBatch ? [...summary.selfRestartHoldHosts] : []
+
+  const showSelfRestart = batchActive
+    ? Boolean(selfIsReady && !summary.shouldHoldSelfRestart)
+    : Boolean(selfIsReady && surfaceReadyTasks)
+
+  const hasRemoteUpdated =
+    hasRemoteHarnessUpdated || summary.primaryNodes.some((n) => !n.isSelf && n.phase === 'updated')
+  const selfRestartBatchCompleted = Boolean(
+    showSelfRestart &&
+    batchActive &&
+    !hasPriorTasks &&
+    !hasWaitingWork &&
+    remainingAutoTriggerable === 0 &&
+    remoteRestartHostIds.length === 0 &&
+    hasRemoteUpdated,
+  )
+
+  return {
+    showSelfRestart,
+    remoteRestartHostIds,
+    selfHoldHosts,
+    selfRestartBatchCompleted,
   }
 }

@@ -243,7 +243,71 @@ fn computer(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             } else {s.child(note(t, t.setting("computer.noDriver")))}
         })
         .child(note(t, t.setting("computer.blocked")));
-    if !cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
+        let mac_perm_control = |id: &'static str,
+                                kind: &'static str,
+                                value: Option<&str>,
+                                cx: &mut Context<Workbench>| {
+            if value == Some("granted") {
+                return badge(t, true, t.setting("computer.permission.granted")).into_any_element();
+            }
+            let label = if value == Some("denied") {
+                t.setting("computer.permission.open")
+            } else {
+                t.setting("computer.permission.ask")
+            };
+            let disabled = busy(this);
+            secondary_btn(t, (id, 1usize), label, None, cx, move |this, _, cx| {
+                if !busy(this) {
+                    this.request_computer_permission(kind, cx);
+                }
+            })
+            .when(disabled, |el| el.opacity(0.5).cursor_default())
+            .into_any_element()
+        };
+        let mac_card = card(t, false)
+            .child(setting_row(
+                t,
+                "perm-cua-accessibility",
+                state,
+                true,
+                t.setting("computer.accessibility.name"),
+                Some(t.setting("computer.accessibility.description")),
+                mac_perm_control(
+                    "perm-cua-accessibility",
+                    "accessibility",
+                    status.and_then(|s| s.accessibility.as_deref()),
+                    cx,
+                ),
+            ))
+            .child(setting_row(
+                t,
+                "perm-cua-screen-recording",
+                state,
+                false,
+                t.setting("computer.screenRecording.name"),
+                Some(t.setting("computer.screenRecording.description")),
+                mac_perm_control(
+                    "perm-cua-screen-recording",
+                    "screen-recording",
+                    status.and_then(|s| s.screen_recording.as_deref()),
+                    cx,
+                ),
+            ));
+        section = section
+            .child(group_head(
+                t,
+                t.setting("computer.groups.permissions"),
+                None,
+                None,
+                None,
+            ))
+            .child(mac_card)
+            .child(note(t, t.setting("computer.permission.note")));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         let platform = if cfg!(windows) {
             setting_row(
                 t,
@@ -403,20 +467,101 @@ fn computer(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
 
 #[cfg(target_os = "macos")]
 fn system(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    use crate::settings_live::preferences::{
+        SystemPermissionState, classify_system_permission_state,
+        kettu_app_bundle_for_current_process,
+    };
+
     let t = this.theme;
+    let status = this.live_settings.preferences.permissions.as_ref();
+    let loading = this.live.is_some()
+        && status.is_none()
+        && !this.live_settings.preferences.permission_failed;
+    let remote = this.is_remote_workspace();
+    let has_app_bundle = !remote && kettu_app_bundle_for_current_process().is_some();
     let mut permissions = card(t, false);
-    for (idx, (id, key, section)) in [
-        ("perm-sys-fda", "fullDiskAccess", "Privacy_AllFiles"),
-        ("perm-sys-ax", "accessibility", "Privacy_Accessibility"),
+    for (idx, (id, key, kind, value)) in [
+        (
+            "perm-sys-fda",
+            "fullDiskAccess",
+            "full-disk-access",
+            status.and_then(|s| s.full_disk_access.as_deref()),
+        ),
+        (
+            "perm-sys-ax",
+            "accessibility",
+            "accessibility",
+            status.and_then(|s| s.accessibility.as_deref()),
+        ),
         (
             "perm-sys-screen",
             "screenRecording",
-            "Privacy_ScreenCapture",
+            "screen-recording",
+            status.and_then(|s| s.screen_recording.as_deref()),
         ),
     ]
     .into_iter()
     .enumerate()
     {
+        let control = match classify_system_permission_state(value, loading) {
+            SystemPermissionState::Loading => div()
+                .px(px(6.))
+                .text_size(px(t.ui - 1.5))
+                .text_color(t.c("shell-muted"))
+                .child("…")
+                .into_any_element(),
+            SystemPermissionState::Granted => {
+                badge(t, true, t.setting("systemPermissions.on")).into_any_element()
+            }
+            SystemPermissionState::Off if remote => row()
+                .gap(px(8.))
+                .child(badge(t, false, t.setting("systemPermissions.off")))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("systemPermissions.finishOnMac")),
+                )
+                .into_any_element(),
+            SystemPermissionState::Off => {
+                let disabled = busy(this);
+                row()
+                    .gap(px(8.))
+                    .child(badge(t, false, t.setting("systemPermissions.off")))
+                    .when(kind == "full-disk-access" && has_app_bundle, |el| {
+                        el.child(
+                            ghost_btn(
+                                t,
+                                "perm-sys-fda-reveal-app",
+                                t.tr("Show Kettu.app", "显示 Kettu.app"),
+                                cx,
+                                |this, _, cx| {
+                                    if !busy(this) {
+                                        this.reveal_kettu_app_bundle(cx);
+                                    }
+                                },
+                            )
+                            .when(disabled, |b| b.opacity(0.5).cursor_default()),
+                        )
+                    })
+                    .child(
+                        secondary_btn(
+                            t,
+                            (id, 1usize),
+                            t.setting("systemPermissions.openSettings"),
+                            None,
+                            cx,
+                            move |this, _, cx| {
+                                if !busy(this) {
+                                    this.open_system_permission_settings(kind, cx);
+                                }
+                            },
+                        )
+                        .when(disabled, |el| el.opacity(0.5).cursor_default()),
+                    )
+                    .into_any_element()
+            }
+        };
         permissions = permissions.child(setting_row(
             t,
             id,
@@ -424,26 +569,31 @@ fn system(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             idx == 0,
             t.setting(&format!("systemPermissions.{key}.name")),
             Some(t.setting(&format!("systemPermissions.{key}.description"))),
-            secondary_btn(
-                t,
-                (id, 1usize),
-                t.setting("systemPermissions.openSettings"),
-                None,
-                cx,
-                move |_, _, cx| {
-                    cx.open_url(&format!(
-                        "x-apple.systempreferences:com.apple.preference.security?{section}"
-                    ));
-                },
-            ),
+            control,
         ));
     }
+    let refresh = (this.live.is_some() && !remote).then(|| {
+        let disabled = busy(this);
+        ghost_btn(
+            t,
+            "perm-sys-refresh",
+            t.tr("Refresh", "刷新"),
+            cx,
+            |this, _, cx| {
+                if !busy(this) {
+                    this.request_permission_change(json!({"action":"desktopPermissions"}), cx);
+                }
+            },
+        )
+        .when(disabled, |el| el.opacity(0.5).cursor_default())
+        .into_any_element()
+    });
     col()
         .child(group_head(
             t,
             t.setting("sections.system-permissions"),
             None,
-            None,
+            refresh,
             None,
         ))
         .child(permissions)

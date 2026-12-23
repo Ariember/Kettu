@@ -19,13 +19,83 @@ enum Pin {
     Unsupported,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectRepository {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub git: bool,
+    #[serde(default)]
+    pub missing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SuggestedFolder {
+    pub path: String,
+    pub name: String,
+}
+
+pub(crate) fn is_windows_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || value.starts_with(r"\\")
+        || value.contains('\\')
+}
+
+pub(crate) fn compare_path_key(value: &str) -> String {
+    let trimmed = value.trim();
+    let normalized = if trimmed == "/" {
+        trimmed
+    } else {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() <= 3
+            && bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
+        {
+            trimmed
+        } else {
+            trimmed.trim_end_matches(['/', '\\'])
+        }
+    };
+    if is_windows_path(normalized) {
+        normalized.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        normalized.to_owned()
+    }
+}
+
+pub(crate) fn same_project_path(a: &str, b: &str) -> bool {
+    if a.trim().is_empty() || b.trim().is_empty() {
+        return false;
+    }
+    compare_path_key(a) == compare_path_key(b)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Project {
     pub path: String,
     pub name: String,
+    #[serde(default, rename = "customName")]
+    pub custom_name: bool,
     pub missing: bool,
     #[serde(default)]
     pub git: bool,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(default, rename = "missingFolders")]
+    pub missing_folders: Vec<String>,
+    #[serde(default)]
+    pub repositories: Vec<ProjectRepository>,
+    #[serde(default, rename = "ignoreRepositories")]
+    pub ignore_repositories: Vec<String>,
+    #[serde(default, rename = "suggestedFolders")]
+    pub suggested_folders: Vec<SuggestedFolder>,
     handle: Option<String>,
     #[serde(default, rename = "pinnedAt")]
     pin: Pin,
@@ -47,6 +117,62 @@ impl Project {
         self.handle.as_deref()
     }
 
+    /// All source folders associated with this project, primary folder first, matching
+    /// upstream `projectFolders(project)`.
+    pub(crate) fn all_folders(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(self.folders.len().max(1));
+        if !self.path.is_empty() {
+            out.push(self.path.as_str());
+        }
+        for folder in &self.folders {
+            if !folder.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing| same_project_path(existing, folder))
+            {
+                out.push(folder.as_str());
+            }
+        }
+        out
+    }
+
+    /// Additional source folders (`addedFolders`) excluding the primary project path.
+    pub(crate) fn added_folders(&self) -> Vec<&str> {
+        self.all_folders()
+            .into_iter()
+            .filter(|folder| !same_project_path(folder, &self.path))
+            .collect()
+    }
+
+    /// Whether a specific source folder of this project is currently missing on disk.
+    pub(crate) fn is_folder_missing(&self, folder: &str) -> bool {
+        if same_project_path(folder, &self.path) {
+            return self.missing;
+        }
+        self.missing_folders
+            .iter()
+            .any(|missing| same_project_path(missing, folder))
+    }
+
+    pub(crate) fn missing_added_folder_count(&self) -> usize {
+        self.added_folders()
+            .into_iter()
+            .filter(|folder| self.is_folder_missing(folder))
+            .count()
+    }
+
+    /// Whether `folder` is the project's primary path or one of its added folders.
+    #[allow(dead_code)]
+    pub(crate) fn owns_folder(&self, folder: &str) -> bool {
+        self.all_folders()
+            .into_iter()
+            .any(|candidate| same_project_path(candidate, folder))
+    }
+
+    pub(crate) fn has_git_repository(&self) -> bool {
+        self.git || self.repositories.iter().any(|repo| repo.git)
+    }
+
     fn valid(&self) -> bool {
         !self.path.is_empty()
             && self
@@ -54,6 +180,16 @@ impl Project {
                 .as_ref()
                 .is_none_or(|handle| !handle.is_empty() && handle.len() <= 64)
             && self.pinned_at().is_none_or(|time| time < 1_u64 << 53)
+            && self.folders.len() <= 64
+            && self
+                .folders
+                .iter()
+                .all(|f| !f.is_empty() && !f.chars().any(char::is_control))
+            && self.missing_folders.len() <= 64
+            && self
+                .missing_folders
+                .iter()
+                .all(|f| !f.is_empty() && !f.chars().any(char::is_control))
     }
 }
 
@@ -124,19 +260,60 @@ impl Live {
         self.projects.insert(0, project);
     }
 
-    pub(super) fn add_project(&mut self, project: Project) -> Result<(), &'static str> {
+    pub(crate) fn add_project(&mut self, project: Project) -> Result<(), &'static str> {
         self.validate_add_project(&project, |_| false)?;
         self.insert_validated_project(project);
         Ok(())
     }
 
-    pub(super) fn remove_project(&mut self, path: &str) {
+    pub(crate) fn remove_project(&mut self, path: &str) {
         self.project_pins.retain(|_, target| target.path != path);
         self.projects.retain(|p| p.path != path);
     }
 
     pub(crate) fn project(&self, path: &str) -> Option<&Project> {
-        self.projects.iter().find(|p| p.path == path)
+        self.projects
+            .iter()
+            .find(|p| same_project_path(&p.path, path))
+    }
+
+    /// Finds the project that owns `folder` (primary path preferred, then added folders),
+    /// matching upstream `findProjectForPath`. Shared for sidebar, terminal, git, and composer.
+    #[allow(dead_code)]
+    pub(crate) fn project_for_folder(&self, folder: &str) -> Option<&Project> {
+        self.project(folder)
+            .or_else(|| self.projects.iter().find(|p| p.owns_folder(folder)))
+    }
+
+    /// All source folders for the project owning `path` (primary first).
+    #[allow(dead_code)]
+    pub(crate) fn project_folders(&self, path: &str) -> Vec<String> {
+        if let Some(project) = self.project_for_folder(path) {
+            return project
+                .all_folders()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        if path.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![path.to_owned()]
+        }
+    }
+
+    /// Additional source folders (`addedFolders`) for the project owning `path`.
+    #[allow(dead_code)]
+    pub(crate) fn project_added_folders(&self, path: &str) -> Vec<String> {
+        self.project_for_folder(path)
+            .map(|project| {
+                project
+                    .added_folders()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn project_handle(&self, path: &str) -> Option<&str> {
@@ -311,6 +488,15 @@ impl Workbench {
             }
             return;
         }
+        let is_deep_scan_progress = id == 0
+            && token == 0
+            && result
+                .as_ref()
+                .is_ok_and(|data| data["event"] == "deepScanProgress");
+        if is_deep_scan_progress || self.owns_worktree_project_token(id, token) {
+            self.receive_worktree_project_event(id, token, result, cx);
+            return;
+        }
         let is_pin = id == 0
             && token != 0
             && self
@@ -479,5 +665,65 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn multi_root_project_exposes_all_and_added_folders_missing_status_and_lookup() {
+        let mut live = Live::default();
+        live.update_project_catalog(catalog(vec![
+            json!({
+                "path": "/work/alpha",
+                "name": "Alpha",
+                "missing": false,
+                "git": false,
+                "folders": ["/work/alpha", "/work/shared", "/work/gone"],
+                "missingFolders": ["/work/gone"],
+                "repositories": [
+                    { "path": "/work/alpha", "name": "alpha", "source": "root", "git": false },
+                    { "path": "/work/shared", "name": "shared", "source": "added", "git": true }
+                ],
+                "ignoreRepositories": ["packages/legacy"],
+                "suggestedFolders": [{ "path": "/work/docs", "name": "docs" }],
+                "handle": "h-alpha",
+                "pinnedAt": null
+            }),
+            json!({
+                "path": r"E:\Code\WinApp",
+                "name": "WinApp",
+                "missing": false,
+                "folders": [r"E:\Code\WinApp", r"D:\SharedLib"],
+                "handle": "h-win",
+                "pinnedAt": null
+            }),
+        ]))
+        .unwrap();
+
+        let alpha = live.project("/work/alpha").expect("alpha");
+        assert_eq!(
+            alpha.all_folders(),
+            vec!["/work/alpha", "/work/shared", "/work/gone"]
+        );
+        assert_eq!(alpha.added_folders(), vec!["/work/shared", "/work/gone"]);
+        assert!(!alpha.is_folder_missing("/work/alpha"));
+        assert!(!alpha.is_folder_missing("/work/shared"));
+        assert!(alpha.is_folder_missing("/work/gone"));
+        assert_eq!(alpha.missing_added_folder_count(), 1);
+        assert!(alpha.has_git_repository());
+        assert!(alpha.owns_folder("/work/shared/"));
+
+        assert_eq!(
+            live.project_for_folder("/work/shared")
+                .map(|p| p.path.as_str()),
+            Some("/work/alpha")
+        );
+        assert_eq!(
+            live.project_added_folders("/work/shared"),
+            vec!["/work/shared".to_owned(), "/work/gone".to_owned()]
+        );
+        assert_eq!(
+            live.project_for_folder(r"d:/sharedlib/")
+                .map(|p| p.path.as_str()),
+            Some(r"E:\Code\WinApp")
+        );
     }
 }

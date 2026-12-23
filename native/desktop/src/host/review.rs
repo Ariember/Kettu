@@ -249,6 +249,19 @@ impl Review {
         matches.next().is_none().then_some(choice)
     }
 
+    pub(crate) fn direct_choice_allowed(&self, index: usize) -> bool {
+        !self.structured()
+            && !self.is_authorization()
+            && !self.requires_choice()
+            && self.question.is_none()
+            && self.options.get(index).is_some_and(|option| {
+                self.selectable(option)
+                    && !option.note
+                    && !(self.risk == Some(Risk::Destructive)
+                        && option.kind == Outcome::AllowAlways)
+            })
+    }
+
     pub(crate) fn outcome_label(&self, t: Theme) -> Option<String> {
         if self.submitted {
             return Some(t.tr("Form submitted", "已提交表单").to_owned());
@@ -590,15 +603,23 @@ impl Workbench {
             return;
         };
         if let Some(i) = choice {
+            let option = &painted.options[i];
+            let direct_submit = painted.direct_choice_allowed(i);
+            let allow = option.grants();
             state.selected = Some(i);
             state.expanded = false;
-            if painted.options[i].note {
+            if option.note {
                 let label = self.theme.tr("Optional note…", "可选备注…");
                 let input = state
                     .notes
                     .entry(i)
                     .or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder(label)));
                 input.update(cx, |s, cx| s.focus(window, cx));
+            } else if direct_submit {
+                self.answer_review(id, index, Some(painted), allow, Some(i), cx);
+                self.composer.focus(window, cx);
+                self.remeasure_thread_item(index);
+                return;
             }
         } else {
             state.expanded = !state.expanded;
@@ -653,7 +674,7 @@ impl Workbench {
         let Some(host) = self.host.as_ref() else {
             return;
         };
-        let result = if allow && (self.live.is_none() || self.is_remote_workspace()) {
+        let result = if allow && self.live.is_none() {
             Err("permission_unsupported")
         } else {
             host.authorization_response(id, index, painted, allow)
@@ -1370,5 +1391,75 @@ mod tests {
                 "Request confirmed, but the browser could not be opened. Ask the agent to send the request again."
             )
         );
+    }
+
+    #[test]
+    fn direct_choice_matches_upstream_one_click_and_blocks_destructive_always_allow() {
+        let binding = "a".repeat(64);
+        let parse_review = |value: serde_json::Value| -> Arc<Review> {
+            let WireMessage::Permission { review, .. } = serde_json::from_value(value).unwrap()
+            else {
+                panic!("wrong message type");
+            };
+            Arc::from(review)
+        };
+
+        let regular = parse_review(serde_json::json!({
+            "kind": "permission", "entry": "bash-1", "title": "Run command",
+            "detail": "git status", "approved": null, "request": "req-1",
+            "binding": binding, "quickActions": true, "risk": "risky",
+            "options": [
+                {"id": "yes", "kind": "allow_once", "name": "Allow once"},
+                {"id": "always", "kind": "allow_always", "name": "Always allow"},
+                {"id": "no", "kind": "reject_once", "name": "Deny"},
+                {"id": "feedback", "kind": "reject_once", "name": "With note", "note": true}
+            ]
+        }));
+        assert!(regular.direct_choice_allowed(0));
+        assert!(regular.direct_choice_allowed(1));
+        assert!(regular.direct_choice_allowed(2));
+        assert!(!regular.direct_choice_allowed(3));
+
+        // Destructive requests submit AllowOnce/RejectOnce directly (1 click),
+        // while never allowing 1-click AllowAlways or note options.
+        let destructive = parse_review(serde_json::json!({
+            "kind": "permission", "entry": "rm-1", "title": "Delete files",
+            "detail": "rm -rf tmp", "approved": null, "request": "req-2",
+            "binding": binding, "quickActions": true, "risk": "destructive",
+            "options": [
+                {"id": "permanent", "kind": "allow_always", "name": "Always allow"},
+                {"id": "yes", "kind": "allow_once", "name": "Allow once"},
+                {"id": "no", "kind": "reject_once", "name": "Deny"},
+                {"id": "feedback", "kind": "reject_once", "name": "With note", "note": true}
+            ]
+        }));
+        assert!(!destructive.direct_choice_allowed(0));
+        assert!(destructive.direct_choice_allowed(1));
+        assert!(destructive.direct_choice_allowed(2));
+        assert!(!destructive.direct_choice_allowed(3));
+
+        // Bound Plan / explicit-choice cards (`quickActions: false`) require explicit submit.
+        let plan = parse_review(serde_json::json!({
+            "kind": "permission", "entry": "plan-1", "title": "Plan",
+            "detail": "Review plan", "approved": null, "request": "req-3",
+            "binding": binding, "quickActions": false, "risk": "safe",
+            "options": [
+                {"id": "yes", "kind": "allow_once", "name": "Start building"},
+                {"id": "no", "kind": "reject_once", "name": "Keep planning"}
+            ]
+        }));
+        assert!(!plan.direct_choice_allowed(0));
+        assert!(!plan.direct_choice_allowed(1));
+
+        // OptionQuestion cards require explicit select + submit.
+        let question = parse_review(serde_json::json!({
+            "kind": "permission", "entry": "q-1", "title": "Question",
+            "detail": "Pick one", "approved": null, "request": "req-4",
+            "binding": binding, "quickActions": true, "question": "Pick one",
+            "options": [
+                {"id": "opt-a", "kind": "allow_once", "name": "Option A"}
+            ]
+        }));
+        assert!(!question.direct_choice_allowed(0));
     }
 }

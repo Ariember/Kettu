@@ -758,12 +758,15 @@ fn discover_codex_rollouts_sync(
 // Grok session discovery
 // ---------------------------------------------------------------------------
 
-#[napi(object, object_from_js = false)]
+#[napi(object, object_from_js = false, use_nullable = true)]
 #[derive(Debug, Clone)]
 pub struct NativeGrokDiscoveredSession {
+    pub kind: String,
     pub usage_file: String,
     pub meta_file: String,
+    pub updates_file: Option<String>,
     pub session_dir_name: String,
+    pub project: Option<String>,
     pub size: f64,
     pub mtime_ns: String,
     pub meta_mtime_ns: String,
@@ -775,6 +778,112 @@ pub struct NativeGrokDiscoveryResult {
     pub found_any: bool,
     pub sessions: Vec<NativeGrokDiscoveredSession>,
     pub warnings: Vec<String>,
+}
+
+fn decode_cwd_folder(name: &str) -> Option<String> {
+    if !name.contains('%') {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn stat_grok_usage_session(
+    session_dir: &Path,
+    session_dir_name: String,
+    project: Option<String>,
+    warnings: &mut Vec<String>,
+) -> Option<NativeGrokDiscoveredSession> {
+    let usage_path = session_dir.join("usage.json");
+    let usage_str = usage_path.to_string_lossy().into_owned();
+    let usage_meta = match fs::metadata(&usage_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return None,
+        Err(err) if is_missing_io(&err) => return None,
+        Err(err) => {
+            warnings.push(format!(
+                "Could not check {usage_str}: {}",
+                io_code_description(os_error_code(&err))
+            ));
+            return None;
+        }
+    };
+    let meta_path = session_dir.join("meta.json");
+    let meta_str = meta_path.to_string_lossy().into_owned();
+    let meta_mtime_ns = match fs::metadata(&meta_path) {
+        Ok(m) if m.is_file() => file_mtime_ns(&m),
+        Ok(_) => 0,
+        Err(err) if is_missing_io(&err) => 0,
+        Err(err) => {
+            warnings.push(format!(
+                "Could not check {meta_str}: {}",
+                io_code_description(os_error_code(&err))
+            ));
+            0
+        }
+    };
+    Some(NativeGrokDiscoveredSession {
+        kind: "usage".to_string(),
+        usage_file: usage_str,
+        meta_file: meta_str,
+        updates_file: None,
+        session_dir_name,
+        project,
+        size: usage_meta.len() as f64,
+        mtime_ns: file_mtime_ns(&usage_meta).to_string(),
+        meta_mtime_ns: meta_mtime_ns.to_string(),
+    })
+}
+
+fn stat_grok_updates_session(
+    session_dir: &Path,
+    session_dir_name: String,
+    project: Option<String>,
+    warnings: &mut Vec<String>,
+) -> Option<NativeGrokDiscoveredSession> {
+    let updates_path = session_dir.join("updates.jsonl");
+    let updates_str = updates_path.to_string_lossy().into_owned();
+    let updates_meta = match fs::metadata(&updates_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return None,
+        Err(err) if is_missing_io(&err) => return None,
+        Err(err) => {
+            warnings.push(format!(
+                "Could not check {updates_str}: {}",
+                io_code_description(os_error_code(&err))
+            ));
+            return None;
+        }
+    };
+    Some(NativeGrokDiscoveredSession {
+        kind: "updates".to_string(),
+        usage_file: String::new(),
+        meta_file: String::new(),
+        updates_file: Some(updates_str),
+        session_dir_name,
+        project,
+        size: updates_meta.len() as f64,
+        mtime_ns: file_mtime_ns(&updates_meta).to_string(),
+        meta_mtime_ns: "0".to_string(),
+    })
 }
 
 fn discover_grok_sessions_sync(roots: Vec<String>, platform: &str) -> NativeGrokDiscoveryResult {
@@ -810,46 +919,59 @@ fn discover_grok_sessions_sync(roots: Vec<String>, platform: &str) -> NativeGrok
                 continue;
             }
             let session_dir = entry.path();
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
             let session_dir_str = session_dir.to_string_lossy().into_owned();
-            if !visited_dirs.insert(canonical_dedupe_key(&session_dir_str, is_windows)) {
+
+            // Direct session folder: `usage.json` wins over `updates.jsonl` so older imports
+            // are not counted again under update keys.
+            if let Some(found) =
+                stat_grok_usage_session(&session_dir, entry_name.clone(), None, &mut warnings)
+            {
+                if visited_dirs.insert(canonical_dedupe_key(&session_dir_str, is_windows)) {
+                    sessions.push(found);
+                }
                 continue;
             }
-            let usage_path = session_dir.join("usage.json");
-            let usage_str = usage_path.to_string_lossy().into_owned();
-            let usage_meta = match fs::metadata(&usage_path) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => continue,
-                Err(err) if is_missing_io(&err) => continue,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Could not check {usage_str}: {}",
-                        io_code_description(os_error_code(&err))
-                    ));
+            if let Some(found) =
+                stat_grok_updates_session(&session_dir, entry_name.clone(), None, &mut warnings)
+            {
+                if visited_dirs.insert(canonical_dedupe_key(&session_dir_str, is_windows)) {
+                    sessions.push(found);
+                }
+                continue;
+            }
+
+            // Otherwise a percent-encoded working folder holding session subdirs: `updates.jsonl` wins.
+            let project = decode_cwd_folder(&entry_name);
+            let Ok(children) = fs::read_dir(&session_dir) else {
+                continue;
+            };
+            for child in children.filter_map(|e| e.ok()) {
+                let Ok(child_ft) = child.file_type() else {
+                    continue;
+                };
+                if !may_be_folder(&child_ft) {
                     continue;
                 }
-            };
-            let meta_path = session_dir.join("meta.json");
-            let meta_str = meta_path.to_string_lossy().into_owned();
-            let meta_mtime_ns = match fs::metadata(&meta_path) {
-                Ok(m) if m.is_file() => file_mtime_ns(&m),
-                Ok(_) => 0,
-                Err(err) if is_missing_io(&err) => 0,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Could not check {meta_str}: {}",
-                        io_code_description(os_error_code(&err))
-                    ));
-                    0
+                let child_dir = child.path();
+                let child_name = child.file_name().to_string_lossy().into_owned();
+                let child_dir_str = child_dir.to_string_lossy().into_owned();
+                if let Some(found) = stat_grok_updates_session(
+                    &child_dir,
+                    child_name.clone(),
+                    project.clone(),
+                    &mut warnings,
+                ) {
+                    if visited_dirs.insert(canonical_dedupe_key(&child_dir_str, is_windows)) {
+                        sessions.push(found);
+                    }
+                } else if let Some(found) =
+                    stat_grok_usage_session(&child_dir, child_name, project.clone(), &mut warnings)
+                    && visited_dirs.insert(canonical_dedupe_key(&child_dir_str, is_windows))
+                {
+                    sessions.push(found);
                 }
-            };
-            sessions.push(NativeGrokDiscoveredSession {
-                usage_file: usage_str,
-                meta_file: meta_str,
-                session_dir_name: entry.file_name().to_string_lossy().into_owned(),
-                size: usage_meta.len() as f64,
-                mtime_ns: file_mtime_ns(&usage_meta).to_string(),
-                meta_mtime_ns: meta_mtime_ns.to_string(),
-            });
+            }
         }
     }
 
@@ -1370,6 +1492,7 @@ pub fn usage_build_antigravity_step_rows(
             cache_write_hour: 0.0,
             turn: 0,
             cost: None,
+            copied: None,
         })
         .collect();
 

@@ -1,14 +1,18 @@
 // Live memory service for GPUI --live mode. Connects Settings > Memory (`memory.*`)
-// with authorized-project enforcement, bot-layer rejection, explicit mutation
-// confirmations, stale-write guards, and credential-free whitelist projection.
+// with authorized-project enforcement, bot-layer entry isolation, upstream-aligned
+// mutation confirmations, stale-write guards, undo & backendStatus RPCs, and
+// credential-free whitelist projection.
 import type { HostEvent } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
 import { longer } from '@shared/artifacts'
+import { redactLogText } from '@shared/log/process-log'
 import {
   isMemoryEntryId,
   MEMORY_BODY_CHARS,
   MEMORY_DESCRIPTION_CHARS,
   MEMORY_TITLE_CHARS,
+  type MemoryBackendId,
+  type MemoryBackendStatusResponse,
   type MemoryEntry,
   type MemoryLayerBackendState,
   type MemoryLayerBackendStatus,
@@ -42,6 +46,9 @@ const MAX_BACKEND_NAME_CHARS = 80
 const MAX_READ_TITLE_CHARS = 200
 const MAX_READ_DESCRIPTION_CHARS = 500
 const MAX_READ_BODY_CHARS = 16_000
+const MAX_SUMMARY_CHARS = 200
+const MAX_UNDO_BATCH = 32
+const UNDO_ID = /^[0-9a-z]{9}-[0-9a-f]{8}$/
 
 const OVERVIEW_KEYS = new Set(['action'])
 const QUERY_KEYS = new Set(['action', 'scope', 'query', 'offset', 'limit'])
@@ -61,6 +68,8 @@ const SET_PROVIDER_KEYS = new Set(['action', 'layer', 'backend', 'previous', 're
 const IMPORT_KEYS = new Set(['action', 'scan', 'global', 'confirmed'])
 const QUERY_PROJECTS_KEYS = new Set(['action', 'query', 'offset', 'limit'])
 const SET_ENABLED_KEYS = new Set(['action', 'enabled', 'confirmed'])
+const UNDO_KEYS = new Set(['action', 'undo', 'undos'])
+const BACKEND_STATUS_KEYS = new Set(['action', 'backendId'])
 
 const VALID_LAYER_STATES = new Set<MemoryLayerBackendState>([
   'ready',
@@ -103,6 +112,7 @@ export interface WireMemoryEntry {
   createdAt: number
   updatedAt: number
   sourceAgentId: string | null
+  sourceKind: 'user' | 'agent' | 'plugin'
   sourceSessionId?: string
   readOnly: boolean
   externalUrl?: string
@@ -121,6 +131,7 @@ export interface WireMemoryOverviewResult {
   layers: {
     global: WireMemoryLayerStatus
     project: WireMemoryLayerStatus
+    bot: WireMemoryLayerStatus
   }
 }
 
@@ -173,9 +184,39 @@ export interface WireMemorySetEnabledResult {
   enabled: boolean
 }
 
+export type WireMemoryUndoStatus = 'undone' | 'changed' | 'gone'
+
+export interface WireMemoryUndoResult {
+  action: 'undo'
+  revision: number
+  status: WireMemoryUndoStatus
+  undo?: string
+  results: Array<{ undo: string; status: WireMemoryUndoStatus }>
+}
+
+export interface WireMemoryBackendStatusResult {
+  action: 'backendStatus'
+  revision: number
+  backendId: MemoryBackendId
+  state: MemoryLayerBackendState
+  healthy: boolean
+  summary?: string
+  counts?: { global?: number; project?: number; bot?: number }
+  quota?: { used?: number; limit?: number }
+  hasError: boolean
+}
+
 export interface WireMemoryChangedEvent {
   event: 'changed'
   revision: number
+}
+
+export interface WireMemoryForgottenEvent {
+  event: 'forgotten'
+  revision: number
+  plugin: string
+  title: string
+  undo: string
 }
 
 type ParsedRequest =
@@ -216,6 +257,15 @@ type ParsedRequest =
   | {
       action: 'setEnabled' | 'setBotEnabled'
       enabled: boolean
+    }
+  | {
+      action: 'undo'
+      undos: string[]
+      single: boolean
+    }
+  | {
+      action: 'backendStatus'
+      backendId: MemoryBackendId
     }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -287,6 +337,17 @@ function parseEntryId(value: unknown): string {
 
 function parseConfirmed(value: unknown): void {
   if (value !== true) throw new PreviewError('invalid_request')
+}
+
+function parseOptionalConfirmed(value: unknown): void {
+  if (value !== undefined && value !== true) throw new PreviewError('invalid_request')
+}
+
+function parseUndoId(value: unknown): string {
+  if (typeof value !== 'string' || !UNDO_ID.test(value)) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
 }
 
 function parseDraftTitle(value: unknown): string {
@@ -377,6 +438,15 @@ function projectEntry(raw: MemoryEntry): WireMemoryEntry | null {
       sourceAgentId = raw.source.agentId
     }
   }
+  const sourceKind: WireMemoryEntry['sourceKind'] =
+    sourceAgentId !== null
+      ? 'agent'
+      : isRecord(raw.source) &&
+          raw.source.agentId === null &&
+          typeof raw.source.sessionId === 'string' &&
+          raw.source.sessionId.length > 0
+        ? 'plugin'
+        : 'user'
 
   const externalUrl = isValidExternalMemoryUrl(raw.externalUrl) ? raw.externalUrl : undefined
   return {
@@ -387,8 +457,60 @@ function projectEntry(raw: MemoryEntry): WireMemoryEntry | null {
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     sourceAgentId,
+    sourceKind,
     readOnly: raw.readOnly === true,
     ...(externalUrl !== undefined ? { externalUrl } : {}),
+  }
+}
+
+function projectBackendStatus(
+  backendId: MemoryBackendId,
+  raw: MemoryBackendStatusResponse,
+  revision: number,
+): WireMemoryBackendStatusResult {
+  if (!isRecord(raw) || typeof raw.healthy !== 'boolean') {
+    throw new PreviewError('request_failed')
+  }
+  const state: MemoryLayerBackendState =
+    typeof raw.state === 'string' && VALID_LAYER_STATES.has(raw.state as MemoryLayerBackendState)
+      ? (raw.state as MemoryLayerBackendState)
+      : raw.healthy
+        ? 'ready'
+        : 'error'
+  const rawSummary = sanitizeLine(raw.summary, MAX_SUMMARY_CHARS)
+  const summary = rawSummary && redactLogText(rawSummary) === rawSummary ? rawSummary : undefined
+
+  let counts: WireMemoryBackendStatusResult['counts']
+  if (isRecord(raw.counts)) {
+    const projected: NonNullable<WireMemoryBackendStatusResult['counts']> = {}
+    if (isNonNegativeInt(raw.counts.global)) projected.global = raw.counts.global
+    if (isNonNegativeInt(raw.counts.project)) projected.project = raw.counts.project
+    if (isNonNegativeInt(raw.counts.bot)) projected.bot = raw.counts.bot
+    if (Object.keys(projected).length > 0) counts = projected
+  }
+
+  let quota: WireMemoryBackendStatusResult['quota']
+  if (isRecord(raw.quota)) {
+    const projected: NonNullable<WireMemoryBackendStatusResult['quota']> = {}
+    if (isNonNegativeInt(raw.quota.used)) projected.used = raw.quota.used
+    if (isNonNegativeInt(raw.quota.limit)) projected.limit = raw.quota.limit
+    if (Object.keys(projected).length > 0) quota = projected
+  }
+
+  const hasError =
+    (typeof raw.error === 'string' && raw.error.trim().length > 0) ||
+    (!raw.healthy && state === 'error')
+
+  return {
+    action: 'backendStatus',
+    revision,
+    backendId,
+    state,
+    healthy: raw.healthy,
+    ...(summary !== undefined ? { summary } : {}),
+    ...(counts !== undefined ? { counts } : {}),
+    ...(quota !== undefined ? { quota } : {}),
+    hasError,
   }
 }
 
@@ -525,7 +647,7 @@ export class MemoryService {
       }
       case 'configureProvider': {
         checkAllowedKeys(data, SET_PROVIDER_KEYS)
-        parseConfirmed(data.confirmed)
+        parseOptionalConfirmed(data.confirmed)
         return { action: data.action, change: providerChange(data) }
       }
       case 'queryProjects':
@@ -612,7 +734,7 @@ export class MemoryService {
 
       case 'moveToGlobal': {
         checkAllowedKeys(data, MOVE_TO_GLOBAL_KEYS)
-        parseConfirmed(data.confirmed)
+        parseOptionalConfirmed(data.confirmed)
         const project = this.authorizeProject(data.project)
         const id = parseEntryId(data.id)
         const expectedUpdatedAt = parseOptionalTimestamp(data.expectedUpdatedAt)
@@ -627,9 +749,43 @@ export class MemoryService {
       case 'setBotEnabled':
       case 'setEnabled': {
         checkAllowedKeys(data, SET_ENABLED_KEYS)
-        parseConfirmed(data.confirmed)
+        parseOptionalConfirmed(data.confirmed)
         if (typeof data.enabled !== 'boolean') throw new PreviewError('invalid_request')
         return { action: data.action, enabled: data.enabled }
+      }
+
+      case 'undo': {
+        checkAllowedKeys(data, UNDO_KEYS)
+        const hasSingle = data.undo !== undefined
+        const hasBatch = data.undos !== undefined
+        if (hasSingle === hasBatch) throw new PreviewError('invalid_request')
+        if (hasSingle) {
+          return { action: 'undo', undos: [parseUndoId(data.undo)], single: true }
+        }
+        if (
+          !Array.isArray(data.undos) ||
+          data.undos.length === 0 ||
+          data.undos.length > MAX_UNDO_BATCH
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        const unique: string[] = []
+        const seen = new Set<string>()
+        for (const item of data.undos) {
+          const parsed = parseUndoId(item)
+          if (seen.has(parsed)) continue
+          seen.add(parsed)
+          unique.push(parsed)
+        }
+        return { action: 'undo', undos: unique, single: false }
+      }
+
+      case 'backendStatus': {
+        checkAllowedKeys(data, BACKEND_STATUS_KEYS)
+        if (!isValidMemoryBackendId(data.backendId)) {
+          throw new PreviewError('invalid_request')
+        }
+        return { action: 'backendStatus', backendId: data.backendId }
       }
 
       default:
@@ -705,6 +861,7 @@ export class MemoryService {
             layers: {
               global: projectLayerStatus(raw.layers?.global, raw.availableBackends),
               project: projectLayerStatus(raw.layers?.project, raw.availableBackends),
+              bot: projectLayerStatus(raw.layers?.bot, raw.availableBackends),
             },
           }
           return response
@@ -933,6 +1090,33 @@ export class MemoryService {
           }
           return response
         }
+
+        case 'undo': {
+          const results: Array<{ undo: string; status: WireMemoryUndoStatus }> = []
+          for (const undo of req.undos) {
+            const status = await this.ctx.port.request('memory.undo', { undo })
+            if (status !== 'undone' && status !== 'changed' && status !== 'gone') {
+              throw new PreviewError('request_failed')
+            }
+            results.push({ undo, status })
+          }
+          const summary = results.find((entry) => entry.status !== 'undone')?.status ?? 'undone'
+          const response: WireMemoryUndoResult = {
+            action: 'undo',
+            revision: this.nextRevision(),
+            status: summary,
+            ...(req.single ? { undo: req.undos[0] } : {}),
+            results,
+          }
+          return response
+        }
+
+        case 'backendStatus': {
+          const raw = await this.ctx.port.request('memory.backendStatus', {
+            backendId: req.backendId,
+          })
+          return projectBackendStatus(req.backendId, raw, this.nextRevision())
+        }
       }
     } catch (error) {
       throw new PreviewError(mapHostError(error, 'request_failed'))
@@ -940,12 +1124,36 @@ export class MemoryService {
   }
 
   receive(event: HostEvent): void {
-    if (this.closing || event.type !== 'memory.changed') return
-    const payload: WireMemoryChangedEvent = {
-      event: 'changed',
-      revision: this.nextRevision(),
+    if (this.closing) return
+    if (event.type === 'memory.changed') {
+      const payload: WireMemoryChangedEvent = {
+        event: 'changed',
+        revision: this.nextRevision(),
+      }
+      this.ctx.emit(0, payload)
+      return
     }
-    this.ctx.emit(0, payload)
+    if (event.type === 'memory.forgotten') {
+      if (typeof event.undo !== 'string' || !UNDO_ID.test(event.undo)) return
+      const plugin =
+        sanitizeLine(
+          typeof event.plugin === 'string' ? redactLogText(event.plugin) : '',
+          MAX_BACKEND_NAME_CHARS,
+        ) ?? 'Plugin'
+      const title =
+        sanitizeLine(
+          typeof event.title === 'string' ? redactLogText(event.title) : '',
+          MAX_READ_TITLE_CHARS,
+        ) ?? ''
+      const payload: WireMemoryForgottenEvent = {
+        event: 'forgotten',
+        revision: this.nextRevision(),
+        plugin,
+        title,
+        undo: event.undo,
+      }
+      this.ctx.emit(0, payload)
+    }
   }
 
   async close(): Promise<void> {

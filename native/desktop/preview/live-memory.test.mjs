@@ -296,6 +296,30 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
             enabled = params.enabled
             return undefined
           }
+          case 'memory.undo': {
+            if (params.undo === 'abc123456-deadbeef') return 'undone'
+            if (params.undo === 'abc123456-11111111') return 'changed'
+            return 'gone'
+          }
+          case 'memory.backendStatus': {
+            if (params.backendId === 'builtin') {
+              return {
+                backendId: 'builtin',
+                state: 'ready',
+                healthy: true,
+                summary: 'Local Markdown store ready',
+                counts: { global: globalStore.size, project: 1, bot: 0 },
+              }
+            }
+            return {
+              backendId: params.backendId,
+              state: 'error',
+              healthy: false,
+              summary: `Bearer ${SECRET}`,
+              quota: { used: 42, limit: 100 },
+              error: `Upstream auth failed: ${SECRET}`,
+            }
+          }
           default:
             throw new Error(`Unexpected method: ${method}`)
         }
@@ -406,9 +430,16 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
       { action: 'moveToGlobal', project: UNAUTHORIZED_PROJECT, id: 'build-steps', confirmed: true },
       'project_unavailable',
     ],
-    [{ action: 'setEnabled', enabled: false }, 'invalid_request'],
     [{ action: 'setEnabled', enabled: false, confirmed: false }, 'invalid_request'],
-    [{ action: 'setEnabled', enabled: 'no', confirmed: true }, 'invalid_request'],
+    [{ action: 'setEnabled', enabled: 'no' }, 'invalid_request'],
+    [{ action: 'undo' }, 'invalid_request'],
+    [{ action: 'undo', undo: '../../secret' }, 'invalid_request'],
+    [
+      { action: 'undo', undo: 'abc123456-deadbeef', undos: ['abc123456-deadbeef'] },
+      'invalid_request',
+    ],
+    [{ action: 'undo', undos: [] }, 'invalid_request'],
+    [{ action: 'backendStatus', backendId: 'invalid id!' }, 'invalid_request'],
   ]) {
     const before = calls.length
     await assert.rejects(() => service.handle(2, 1, bad), { name: 'PreviewError', code })
@@ -433,8 +464,10 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   assert.equal(ov.layers.project.external, true)
   assert.equal(ov.layers.project.backendName, 'External Cloud')
   assert.equal(ov.layers.project.state, 'needs_setup')
-  assert.equal('bot' in ov.layers, false, 'Bot layer must not be exposed')
+  assert.equal(ov.layers.bot.backendId, 'plugin:p0123456789ab:ext')
+  assert.equal(ov.layers.bot.state, 'error')
   assert.equal('error' in ov.layers.project, false, 'Raw plugin error must not be exposed')
+  assert.equal('error' in ov.layers.bot, false, 'Raw bot plugin error must not be exposed')
 
   // 3. Query supports search + pagination and projects only whitelisted entry fields.
   const page1 = await service.handle(0, 3, {
@@ -453,10 +486,12 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   assert.equal(page1.total, 3)
   assert.equal(page1.mode, 'keyword')
   assert.equal(page1.items[0].id, 'pref-zh')
+  assert.equal(page1.items[0].sourceKind, 'user')
   assert.equal(page1.items[0].externalUrl, undefined)
   assert.equal(page1.items[1].id, 'ro-entry')
   assert.equal(page1.items[1].readOnly, true)
   assert.equal(page1.items[1].sourceAgentId, null)
+  assert.equal(page1.items[1].sourceKind, 'user')
 
   const page2 = await service.handle(0, 4, {
     action: 'query',
@@ -494,7 +529,13 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     listed: (key) => key === 'known-session',
     sessionDirectory: { has: (key) => key === 'known-session' },
     port: {
-      async request() {
+      async request(_method, params) {
+        if (params?.id === 'plugin-fact') {
+          return makeEntry({
+            id: 'plugin-fact',
+            source: { agentId: null, sessionId: 'plugin:p0123456789ab' },
+          })
+        }
         return makeEntry({ source: { agentId: 'codex', sessionId: 'known-session' } })
       },
     },
@@ -505,6 +546,15 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     id: 'use-pnpm',
   })
   assert.equal(attribution.entry.sourceSessionId, 'known-session')
+  assert.equal(attribution.entry.sourceKind, 'agent')
+  const pluginWritten = await linked.handle(1, 61, {
+    action: 'get',
+    scope: { layer: 'global' },
+    id: 'plugin-fact',
+  })
+  assert.equal(pluginWritten.entry.sourceAgentId, null)
+  assert.equal(pluginWritten.entry.sourceSessionId, undefined)
+  assert.equal(pluginWritten.entry.sourceKind, 'plugin')
   await linked.close()
 
   const missing = await service.handle(1, 7, {
@@ -611,20 +661,18 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     scope: { layer: 'global' },
     id: updated.entry.id,
     confirmed: true,
-    expectedUpdatedAt: updated.entry.updatedAt,
   })
   assert.equal(removed.action, 'remove')
   assert.equal(removed.id, updated.entry.id)
   assert.equal(globalStore.has(updated.entry.id), false)
 
-  // 7. Move to global requires confirmation, rejects read-only, moves entry from authorized project.
+  // 7. Move to global works directly without extra confirmation dialog or timestamp lock, rejects read-only, moves entry from authorized project.
   await assert.rejects(
     () =>
       service.handle(0, 16, {
         action: 'moveToGlobal',
         project: AUTHORIZED_PROJECT,
         id: 'ro-proj',
-        confirmed: true,
       }),
     { name: 'PreviewError', code: 'operation_restricted' },
   )
@@ -632,8 +680,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     action: 'moveToGlobal',
     project: AUTHORIZED_PROJECT,
     id: 'build-steps',
-    confirmed: true,
-    expectedUpdatedAt: 1_700_000_060_000,
   })
   assert.equal(moved.action, 'moveToGlobal')
   assert.equal(moved.fromProject, AUTHORIZED_PROJECT)
@@ -641,17 +687,59 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   assert.equal(moved.entry.id, 'moved-build-steps')
   assert.ok(!JSON.stringify(moved).includes(SECRET))
 
-  // 8. setEnabled with explicit confirmation only calls memory.setEnabled (no provider overwrite).
+  // 8. setEnabled works directly (no extra confirmation fence) and only calls memory.setEnabled.
   const beforeToggle = calls.length
   const toggled = await service.handle(0, 18, {
     action: 'setEnabled',
     enabled: false,
-    confirmed: true,
   })
   assert.equal(toggled.action, 'setEnabled')
   assert.equal(toggled.enabled, false)
   assert.equal(enabled, false)
   assert.deepEqual(calls.slice(beforeToggle), [['memory.setEnabled', { enabled: false }]])
+
+  // 8b. memory.undo supports single and grouped plugin-forgotten undo tokens.
+  const undoOne = await service.handle(0, 181, {
+    action: 'undo',
+    undo: 'abc123456-deadbeef',
+  })
+  assert.equal(undoOne.action, 'undo')
+  assert.equal(undoOne.status, 'undone')
+  assert.equal(undoOne.undo, 'abc123456-deadbeef')
+  assert.deepEqual(undoOne.results, [{ undo: 'abc123456-deadbeef', status: 'undone' }])
+
+  const undoBatch = await service.handle(0, 182, {
+    action: 'undo',
+    undos: ['abc123456-deadbeef', 'abc123456-11111111', 'abc123456-deadbeef'],
+  })
+  assert.equal(undoBatch.status, 'changed')
+  assert.deepEqual(undoBatch.results, [
+    { undo: 'abc123456-deadbeef', status: 'undone' },
+    { undo: 'abc123456-11111111', status: 'changed' },
+  ])
+
+  // 8c. memory.backendStatus probes health, counts, and quota without leaking secrets.
+  const builtinStatus = await service.handle(0, 183, {
+    action: 'backendStatus',
+    backendId: 'builtin',
+  })
+  assert.equal(builtinStatus.action, 'backendStatus')
+  assert.equal(builtinStatus.healthy, true)
+  assert.equal(builtinStatus.state, 'ready')
+  assert.equal(builtinStatus.summary, 'Local Markdown store ready')
+  assert.equal(builtinStatus.counts.project, 1)
+  assert.equal(builtinStatus.hasError, false)
+
+  const extStatus = await service.handle(0, 184, {
+    action: 'backendStatus',
+    backendId: 'plugin:p0123456789ab:ext',
+  })
+  assert.ok(!JSON.stringify(extStatus).includes(SECRET), 'backendStatus must not leak secrets')
+  assert.equal(extStatus.healthy, false)
+  assert.equal(extStatus.state, 'error')
+  assert.equal(extStatus.summary, undefined, 'Summary containing secret is stripped')
+  assert.deepEqual(extStatus.quota, { used: 42, limit: 100 })
+  assert.equal(extStatus.hasError, true)
 
   // 9. Host error never leaks secrets.
   failOverview = true
@@ -748,10 +836,10 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   assert.equal(initial.botEnabled, true)
   assert.equal(initial.routing.backends.length, 2)
   assert.ok(!JSON.stringify(initial).includes(SECRET))
-  await assert.rejects(submit({ action: 'setBotEnabled', enabled: false }), {
+  await assert.rejects(submit({ action: 'setBotEnabled', enabled: false, confirmed: false }), {
     code: 'invalid_request',
   })
-  await submit({ action: 'setBotEnabled', enabled: false, confirmed: true })
+  await submit({ action: 'setBotEnabled', enabled: false })
   assert.equal(metadata.botEnabled, false)
   assert.equal(metadata.enabled, false)
   const all = await submit({ action: 'queryProjects' })
@@ -772,7 +860,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
       layer,
       backend,
       previous: metadata.providers,
-      confirmed: true,
       ...other,
     })
   await change('default', partial)
@@ -819,14 +906,31 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   await assert.rejects(apply(secondScan.scan, [0]), { code: 'conflict' })
   await settings.close()
 
-  // 10. Push event `memory.changed` emits revisioned changed notice and stops after close.
+  // 10. Push events `memory.changed` and `memory.forgotten` emit safely and stop after close.
   emitted.length = 0
   service.receive({ type: 'memory.changed' })
+  service.receive({
+    type: 'memory.forgotten',
+    plugin: 'Notes Plugin',
+    title: 'Old fact',
+    undo: 'abc123456-deadbeef',
+  })
+  service.receive({
+    type: 'memory.forgotten',
+    plugin: 'Bad',
+    title: 'Invalid undo',
+    undo: '../bad',
+  })
   service.receive({ type: 'projects.changed', projects: [] })
-  assert.equal(emitted.length, 1)
+  assert.equal(emitted.length, 2)
   assert.equal(emitted[0].id, 0)
   assert.equal(emitted[0].data.event, 'changed')
   assert.ok(emitted[0].data.revision > toggled.revision)
+  assert.equal(emitted[1].id, 0)
+  assert.equal(emitted[1].data.event, 'forgotten')
+  assert.equal(emitted[1].data.plugin, 'Notes Plugin')
+  assert.equal(emitted[1].data.title, 'Old fact')
+  assert.equal(emitted[1].data.undo, 'abc123456-deadbeef')
 
   await service.close()
   emitted.length = 0

@@ -3,8 +3,10 @@
 use crate::{
     Options, Page, Theme, Workbench,
     settings::{
-        ColorMode, EffortStyle, FontScale, IdleReleaseMode, LanguagePref, LightModelPref,
-        SHORTCUT_DEFS, Settings, ThinkingModelPref, TokenUnit,
+        CODE_SIZE_MAX, CODE_SIZE_MIN, ColorMode, DEFAULT_CODE_SIZE, DEFAULT_TEXT_SIZE,
+        DEFAULT_UI_SIZE, EffortStyle, IdleReleaseMode, LanguagePref, LightModelPref, SHORTCUT_DEFS,
+        Settings, TEXT_SIZE_MAX, TEXT_SIZE_MIN, ThinkingModelPref, TokenUnit, UI_SIZE_MAX,
+        UI_SIZE_MIN,
     },
 };
 use gpui::{Context, Window};
@@ -22,6 +24,8 @@ pub(crate) mod developer;
 mod google;
 pub(crate) mod hotkeys;
 mod onboarding;
+mod positions;
+pub(crate) use positions::Positions;
 pub(crate) mod preferences;
 pub(crate) mod publishing;
 mod split;
@@ -51,11 +55,11 @@ const PAGES: [&str; 6] = [
 ];
 const INDICATORS: [&str; 3] = ["context", "quota", "reset"];
 const SIDEBAR: [&str; 4] = ["today", "cost", "limit", "off"];
-const ZOOM: [u16; 6] = [80, 90, 100, 110, 125, 150];
+const ZOOM: [u16; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
 
 pub(crate) fn step_zoom(percent: u16, up: bool) -> u16 {
     if up {
-        ZOOM.into_iter().find(|v| *v > percent).unwrap_or(150)
+        ZOOM.into_iter().find(|v| *v > percent).unwrap_or(200)
     } else {
         ZOOM.into_iter().rev().find(|v| *v < percent).unwrap_or(80)
     }
@@ -90,6 +94,10 @@ pub(super) struct General {
     language: LanguagePref,
     #[serde(default)]
     default_agent: Option<String>,
+    #[serde(default)]
+    default_agent_unset: Option<String>,
+    #[serde(default)]
+    last_used_agent: Option<String>,
     send_key: String,
     running_send: String,
     pub(super) restore_last_session: bool,
@@ -119,12 +127,96 @@ pub(super) struct General {
     auto_archive_finished_sessions: bool,
     #[serde(default)]
     auto_archive_finished_bot_work: bool,
+    #[serde(default)]
+    pub(super) archive_inactive_days: Option<u16>,
+    #[serde(default)]
+    pub(super) archive_inactive_confirmed_days: Option<u16>,
     auto_resume_after_update: bool,
     strict_permissions: bool,
+    #[serde(default = "default_true")]
+    scratch_session_subdirs: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ui_size() -> u8 {
+    DEFAULT_UI_SIZE
+}
+
+fn default_text_size() -> u8 {
+    DEFAULT_TEXT_SIZE
+}
+
+fn default_code_size() -> u8 {
+    DEFAULT_CODE_SIZE
+}
+
+fn parse_int_in_range(value: &Value, min: u8, max: u8) -> Option<u8> {
+    if let Some(n) = value.as_u64() {
+        let n = u8::try_from(n).ok()?;
+        return (min..=max).contains(&n).then_some(n);
+    }
+    if let Some(f) = value.as_f64()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && f >= f64::from(min)
+        && f <= f64::from(max)
+    {
+        return Some(f as u8);
+    }
+    None
+}
+
+fn de_ui_size<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw
+        .as_ref()
+        .and_then(|v| parse_int_in_range(v, UI_SIZE_MIN, UI_SIZE_MAX))
+        .unwrap_or(DEFAULT_UI_SIZE))
+}
+
+fn de_text_size<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(match raw.as_ref() {
+        Some(Value::String(name)) => match name.as_str() {
+            "small" => 14,
+            "large" => 16,
+            _ => DEFAULT_TEXT_SIZE,
+        },
+        Some(v) => parse_int_in_range(v, TEXT_SIZE_MIN, TEXT_SIZE_MAX).unwrap_or(DEFAULT_TEXT_SIZE),
+        None => DEFAULT_TEXT_SIZE,
+    })
+}
+
+fn de_code_size<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(match raw.as_ref() {
+        Some(Value::String(name)) => match name.as_str() {
+            "small" => 11,
+            "large" => 13,
+            _ => DEFAULT_CODE_SIZE,
+        },
+        Some(v) => parse_int_in_range(v, CODE_SIZE_MIN, CODE_SIZE_MAX).unwrap_or_else(|| {
+            match v.as_i64() {
+                Some(-1) => 11,
+                Some(0) => 12,
+                Some(1) => 13,
+                _ => DEFAULT_CODE_SIZE,
+            }
+        }),
+        None => DEFAULT_CODE_SIZE,
+    })
 }
 
 fn default_new_session_list() -> String {
@@ -146,6 +238,8 @@ struct IdleSessions {
     in_view: u16,
     #[serde(default)]
     limit: Option<u8>,
+    #[serde(default)]
+    compact: bool,
 }
 
 fn default_out_of_view() -> u16 {
@@ -174,22 +268,38 @@ struct Appearance {
     color_theme: Option<String>,
     theme_mix: Option<Value>,
     #[serde(default)]
+    trust_in_kettu_look: bool,
+    #[serde(default)]
     this_computer_name: crate::settings::ComputerName,
     #[serde(default)]
     app_icon: crate::settings::AppIcon,
+    #[serde(default)]
+    mac_sync_app_bundle_icon: bool,
     tray_icon_style: Option<crate::settings::TrayStyle>,
     #[serde(default = "default_tray_color")]
     tray_icon_color: String,
     #[serde(default)]
     always_on_top: bool,
-    #[serde(default = "default_sidebar_order")]
-    sidebar_order: [crate::settings::SidebarPage; 6],
     #[serde(default)]
-    sidebar_pins: String,
+    project_sort: crate::sidebar::ProjectSortMode,
+    #[serde(default)]
+    tray_widgets: Vec<Value>,
+    #[serde(default)]
+    sidebar_style: String,
+    #[serde(default = "default_true")]
+    sidebar_activity_time: bool,
+    #[serde(default)]
+    sidebar_arrangement: String,
     #[serde(flatten)]
-    toolbar: crate::settings::Toolbar,
-    text_size: FontScale,
-    code_size: FontScale,
+    placement: positions::Placement,
+    #[serde(default = "default_ui_size", deserialize_with = "de_ui_size")]
+    ui_size: u8,
+    #[serde(default = "default_text_size", deserialize_with = "de_text_size")]
+    text_size: u8,
+    #[serde(default = "default_code_size", deserialize_with = "de_code_size")]
+    code_size: u8,
+    #[serde(default)]
+    code_ligatures: bool,
     conversation_width: String,
     code_block_wrap: bool,
     #[serde(default)]
@@ -203,14 +313,12 @@ struct Appearance {
     effort_glow: bool,
     effort_style: String,
     reduce_motion: String,
+    #[serde(default)]
+    background_motion: bool,
 }
 
 fn default_tray_color() -> String {
     crate::settings::TrayStyle::DEFAULT_COLOR.into()
-}
-
-fn default_sidebar_order() -> [crate::settings::SidebarPage; 6] {
-    crate::settings::SidebarPage::ALL
 }
 
 #[derive(Deserialize)]
@@ -236,6 +344,8 @@ struct Thread {
     #[serde(default)]
     always_open_in: crate::links::RememberedSites,
     thought_expand: String,
+    #[serde(default)]
+    auto_translate_thoughts: bool,
     #[serde(default = "default_true")]
     web_link_previews: bool,
 }
@@ -254,12 +364,16 @@ struct Notifications {
     updates: bool,
     #[serde(default = "default_true")]
     plan_limits: bool,
+    #[serde(default = "default_true")]
+    plugins: bool,
     sound: bool,
     #[serde(default)]
     sound_timing: String,
     #[serde(default)]
     sounds: crate::settings::sounds::Sounds,
     badge: bool,
+    #[serde(default = "default_true")]
+    island: bool,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +381,10 @@ struct Notifications {
 struct Shortcuts {
     #[serde(default)]
     toggle_window: String,
+    #[serde(default)]
+    capture_area: String,
+    #[serde(default)]
+    capture_area_global: bool,
     overrides: BTreeMap<String, String>,
 }
 
@@ -287,12 +405,25 @@ struct Terminal {
     ctrl_copy_paste: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExtensionUpdates {
     #[serde(flatten)]
     release: crate::settings::update_preferences::Release,
+    #[serde(default)]
     auto_update_safe_extensions: bool,
+    #[serde(default = "default_true")]
+    check_agents: bool,
+}
+
+impl Default for ExtensionUpdates {
+    fn default() -> Self {
+        Self {
+            release: Default::default(),
+            auto_update_safe_extensions: false,
+            check_agents: true,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -308,12 +439,18 @@ struct Usage {
 #[derive(Deserialize)]
 struct Cloud {
     enabled: bool,
+    #[serde(default, rename = "marketplaceCatalog")]
+    marketplace_catalog: bool,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(default, rename = "hostFilter")]
+    host_filter: Option<String>,
     #[serde(default, rename = "customHostName")]
     custom_host_name: Option<String>,
+    #[serde(default, rename = "piPermissionModes")]
+    pi_permission_modes: bool,
     #[serde(default, rename = "computerStopShortcut")]
     computer_stop_shortcut: Option<String>,
     #[serde(default, rename = "notificationBadge")]
@@ -363,6 +500,8 @@ impl Snapshot {
         let g = &self.general;
         s.language = g.language;
         s.default_agent_id = g.default_agent.clone();
+        s.use_last_agent = g.default_agent_unset.as_deref() == Some("last");
+        s.last_used_agent = g.last_used_agent.clone();
         s.send_with_enter = g.send_key == "enter";
         s.queue_while_running = g.running_send == "queue";
         s.restore_last_session = g.restore_last_session;
@@ -395,6 +534,7 @@ impl Snapshot {
             _ => ThinkingModelPref::Follow,
         };
         s.plan_limit_fallback = g.continue_after_limit;
+        s.pi_permission_modes = self.pi_permission_modes;
         s.auto_switch_account_on_limit = g.auto_switch_account_on_limit;
         s.auto_archive_finished_sessions = g.auto_archive_finished_sessions;
         s.bot_auto_archive = g.auto_archive_finished_bot_work;
@@ -402,6 +542,7 @@ impl Snapshot {
         s.workflow.clone_from(&self.workflow);
         s.auto_resume_after_update = g.auto_resume_after_update;
         s.strict_command_guard = g.strict_permissions;
+        s.scratch_session_subdirs = g.scratch_session_subdirs;
         s.idle_release = match self.idle_sessions.release.as_str() {
             "custom" => IdleReleaseMode::Custom,
             "never" => IdleReleaseMode::Never,
@@ -410,6 +551,7 @@ impl Snapshot {
         s.idle_out_of_view = self.idle_sessions.out_of_view;
         s.idle_in_view = self.idle_sessions.in_view;
         s.idle_limit = self.idle_sessions.limit;
+        s.idle_compact = self.idle_sessions.compact;
         s.started_working = self.started_sessions.working;
         s.started_reports = self.started_sessions.reports;
         s.started_unarchived = self.started_sessions.unarchived;
@@ -417,21 +559,28 @@ impl Snapshot {
         s.color_mode = a.theme;
         s.color_theme = a.color_theme.as_deref().unwrap_or("kettu").to_owned();
         s.theme_mix = a.theme_mix.clone().unwrap_or_else(|| json!({}));
+        s.trust_in_kettu_look = a.trust_in_kettu_look;
         s.this_computer_name = a.this_computer_name;
         s.custom_host_name.clone_from(&self.custom_host_name);
         s.app_icon_style = a.app_icon;
+        s.mac_sync_app_bundle_icon = a.mac_sync_app_bundle_icon;
         s.tray_icon_style = a.tray_icon_style;
         s.tray_icon_color.clone_from(&a.tray_icon_color);
         s.always_on_top = a.always_on_top;
-        s.toolbar.clone_from(&a.toolbar);
-        s.sidebar_order = a.sidebar_order;
-        s.sidebar_pins_global = a.sidebar_pins == "global";
-        s.text_scale = a.text_size;
-        s.code_scale = a.code_size;
+        s.project_sort = a.project_sort;
+        s.tray_widgets.clone_from(&a.tray_widgets);
+        a.placement.install(s, &a.sidebar_hidden);
+        s.activity_sidebar = a.sidebar_style == "activity";
+        s.sidebar_activity_time = a.sidebar_activity_time;
+        s.flat_sidebar = a.sidebar_arrangement == "flat";
+        s.ui_size = a.ui_size.clamp(UI_SIZE_MIN, UI_SIZE_MAX);
+        s.text_size = a.text_size.clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX);
+        s.code_size = a.code_size.clamp(CODE_SIZE_MIN, CODE_SIZE_MAX);
+        s.code_ligatures = a.code_ligatures;
         s.conversation_width = if a.conversation_width == "wide" { 2 } else { 1 };
         s.wrap_code_blocks = a.code_block_wrap;
         s.expand_long_code_blocks = a.code_block_expand;
-        s.zoom_pct = (a.zoom * 100.).round() as u16;
+        s.zoom_pct = ((a.zoom * 100.).round() as u16).clamp(50, 200);
         s.hover_open_sidebar = a.sidebar_hover;
         s.sidebar_auto_follow = a.sidebar_auto_follow;
         s.collapse_empty_panel = a.close_side_panel_with_last_tab;
@@ -441,6 +590,7 @@ impl Snapshot {
         s.fonts.clone_from(&a.fonts);
         s.effort_ambient_glow = a.effort_glow;
         s.always_reduce_motion = a.reduce_motion == "always";
+        s.background_motion = a.background_motion;
         s.effort_style = match a.effort_style.as_str() {
             "vernier" => EffortStyle::Vernier,
             "spectrum" => EffortStyle::Spectrum,
@@ -473,6 +623,7 @@ impl Snapshot {
         s.browser_open_links_in = th.open_links_in;
         s.browser_sites = th.always_open_in.clone();
         s.web_link_previews = th.web_link_previews;
+        s.auto_translate_thoughts = th.auto_translate_thoughts;
         s.thinking_mode = if th.thought_expand == "expanded" {
             1
         } else {
@@ -486,11 +637,16 @@ impl Snapshot {
         s.notify_bot_work = n.bot_work;
         s.notify_updates = n.updates;
         s.notify_plan_limits = n.plan_limits;
+        s.notify_plugins = n.plugins;
         s.notify_sound = n.sound;
         s.notify_sound_always = n.sound_timing == "always";
         s.notify_sounds = n.sounds;
         s.dock_badge = n.badge;
+        s.notification_island = n.island;
         s.shortcuts.set_global_toggle(&self.shortcuts.toggle_window);
+        s.shortcuts.set_capture_area(&self.shortcuts.capture_area);
+        s.shortcuts
+            .set_capture_area_global(self.shortcuts.capture_area_global);
         for (binding, def) in s.shortcuts.bindings.iter_mut().zip(SHORTCUT_DEFS) {
             *binding = self
                 .shortcuts
@@ -516,6 +672,7 @@ impl Snapshot {
         s.terminal_ctrl_c_copy = self.terminal.ctrl_copy_paste;
         s.release = self.updates.release;
         s.auto_update_extensions = self.updates.auto_update_safe_extensions;
+        s.check_agents = self.updates.check_agents;
         s.usage_local_scan = self.usage.from_computer;
         s.usage_sidebar_mode = SIDEBAR
             .iter()
@@ -531,26 +688,11 @@ impl Snapshot {
             s.usage_composer_pills[i] = self.usage.indicators.iter().any(|v| v == name);
         }
         s.use_kettu_cloud = self.cloud.enabled;
+        s.marketplace_catalog = self.cloud.marketplace_catalog;
     }
 }
 
-pub(crate) fn capture(s: &Settings) -> Value {
-    let hidden = PAGES
-        .into_iter()
-        .zip(s.sidebar_pages)
-        .filter_map(|(name, show)| (!show).then_some(name))
-        .collect::<Vec<_>>();
-    let indicators = INDICATORS
-        .into_iter()
-        .zip(s.usage_composer_pills)
-        .filter_map(|(name, show)| show.then_some(name))
-        .collect::<Vec<_>>();
-    let overrides = SHORTCUT_DEFS
-        .into_iter()
-        .zip(&s.shortcuts.bindings)
-        .filter(|(def, key)| def.default_combo != *key)
-        .map(|(def, key)| (def.row_id, key))
-        .collect::<BTreeMap<_, _>>();
+fn capture_general(s: &Settings) -> Value {
     let light_model = match &s.light_model {
         LightModelPref::Small => json!({"mode": "small"}),
         LightModelPref::Session => json!({"mode": "session"}),
@@ -565,145 +707,255 @@ pub(crate) fn capture(s: &Settings) -> Value {
         }
     };
     json!({
-        "general": {
-            "language": s.language,
-            "defaultAgent": s.default_agent_id,
-            "sendKey": if s.send_with_enter {"enter"} else {"mod-enter"},
-            "runningSend": if s.queue_while_running {"queue"} else {"steer"},
-            "restoreLastSession": s.restore_last_session,
-            "openAtLogin": s.launch_at_login,
-            "background": s.keep_in_tray,
-            "trayIcon": s.tray_icon_visible,
-            "newSessionList": match s.new_session_list {
-                1 => "artifacts",
-                2 => "off",
-                _ => "sessions",
-            },
-            "confirmQuitWhileRunning": s.confirm_quit,
-            "sessionTitles": s.auto_session_titles, "promptSuggestions": s.prompt_suggestions,
-            "lightModel": light_model,
-            "localizeUpstreamTitles": s.localize_upstream_titles,
-            "sessionTitleConstraints": s.session_title_constraints,
-            "thinkingTranslationModel": thinking_translation_model,
-            "continueAfterLimit": s.plan_limit_fallback,
-            "autoSwitchAccountOnLimit": s.auto_switch_account_on_limit,
-            "autoArchiveFinishedSessions": s.auto_archive_finished_sessions,
-            "autoArchiveFinishedBotWork": s.bot_auto_archive,
-            "autoResumeAfterUpdate": s.auto_resume_after_update,
-            "strictPermissions": s.strict_command_guard
+        "language": s.language,
+        "defaultAgent": s.default_agent_id,
+        "defaultAgentUnset": if s.use_last_agent { "last" } else { "ask" },
+        "sendKey": if s.send_with_enter { "enter" } else { "mod-enter" },
+        "runningSend": if s.queue_while_running { "queue" } else { "steer" },
+        "restoreLastSession": s.restore_last_session,
+        "openAtLogin": s.launch_at_login,
+        "background": s.keep_in_tray,
+        "trayIcon": s.tray_icon_visible,
+        "newSessionList": match s.new_session_list {
+            1 => "artifacts",
+            2 => "off",
+            _ => "sessions",
         },
-        "idleSessions": {
-            "release": match s.idle_release {
-                IdleReleaseMode::Auto => "auto",
-                IdleReleaseMode::Custom => "custom",
-                IdleReleaseMode::Never => "never",
-            },
-            "outOfView": s.idle_out_of_view,
-            "inView": s.idle_in_view,
-            "limit": s.idle_limit
-        },
-        "bots": s.bot_policy,
-        "workflow": s.workflow,
-        "startedSessions": {
-            "working": s.started_working,
-            "reports": s.started_reports,
-            "unarchived": s.started_unarchived
-        },
-        "appearance": {
-            "colorTheme": &s.color_theme, "themeMix": &s.theme_mix,
-            "theme": s.color_mode, "textSize": s.text_scale, "codeSize": s.code_scale,
-            "appIcon": s.app_icon_style,
-            "thisComputerName": s.this_computer_name,
-            "trayIconStyle": s.tray_icon_style,
-            "trayIconColor": s.tray_icon_color,
-            "alwaysOnTop": s.always_on_top,
-            "sidebarOrder": s.sidebar_order,
-            "sidebarPins": if s.sidebar_pins_global { "global" } else { "byHost" },
-            "toolbarLeft": s.toolbar.left,
-            "toolbarRight": s.toolbar.right,
-            "toolbarHidden": s.toolbar.hidden,
-            "conversationWidth": if s.conversation_width == 2 {"wide"} else {"standard"},
-            "codeBlockWrap": s.wrap_code_blocks,
-            "codeBlockExpand": s.expand_long_code_blocks,
-            "zoom": f64::from(s.zoom_pct) / 100.,
-            "reduceMotion": if s.always_reduce_motion {"always"} else {"system"},
-            "sidebarHover": s.hover_open_sidebar, "sidebarAutoFollow": s.sidebar_auto_follow,
-            "closeSidePanelWithLastTab": s.collapse_empty_panel, "sidebarHidden": hidden,
-            "fonts": s.fonts,
-            "effortGlow": s.effort_ambient_glow, "effortStyle": match s.effort_style {
-                EffortStyle::Dial => "morph",
-                EffortStyle::Vernier => "vernier",
-                EffortStyle::Spectrum => "spectrum",
-                EffortStyle::Wave => "harmonic",
-                EffortStyle::Classic => "classic",
-            },
-        },
-        "browser": s.browser,
-        "thread": {
-            "restorePromptOnCancel": s.restore_cancelled_prompt,
-            "restoreAttachmentsOnCancel": s.restore_cancelled_attachments,
-            "guidedQuestions": s.guided_questions,
-            "autoExpandTools": match s.auto_expand_tools_mode {
-                2 => "all",
-                1 => "failed",
-                _ => if s.auto_expand_tools { "all" } else { "none" },
-            },
-            "autoExpandDepth": match s.auto_expand_depth {
-                0 => "groups",
-                2 => "full",
-                _ => "details",
-            },
-            "autoCollapseAfterTurn": s.collapse_after_turn,
-            "outlineSummaries": s.outline_summaries,
-            "promptCacheExpiryNotice": s.prompt_cache_notices,
-            "promptCacheDropNotice": s.prompt_cache_drop_notice,
-            "autoHideFloatingBoard": s.auto_hide_floating_board,
-            "confirmLinks": s.browser_confirm_links,
-            "openLinksIn": s.browser_open_links_in,
-            "alwaysOpenIn": s.browser_sites,
-            "thoughtExpand": if s.thinking_mode == 1 {"expanded"} else {"collapsed"},
-            "webLinkPreviews": s.web_link_previews
-        },
-        "notifications": {
-            "permission": s.notify_permission, "turnEnded": s.notify_turn_done, "error": s.notify_failure,
-            "routines": s.notify_routines,
-            "botWork": s.notify_bot_work,
-            "updates": s.notify_updates,
-            "planLimits": s.notify_plan_limits,
-            "sound": s.notify_sound,
-            "soundTiming": if s.notify_sound_always {"always"} else {"background"},
-            "sounds": s.notify_sounds,
-            "badge": s.dock_badge
-        },
-        "shortcuts": {"overrides": overrides, "toggleWindow": s.shortcuts.global_toggle().unwrap_or_default()},
-        "git": {
-            "backgroundFetch": s.git_background_fetch,
-            "autoFixMaxFailures": s.autofix_max_failures,
-            "newSessionWorkspace": match s.new_session_workspace {
-                1 => "worktree",
-                2 => "remember",
-                _ => "local",
-            },
-        },
-        "terminal": {
-            "fontSize": s.terminal_font_size,
-            "fontFamily": s.terminal_font_family,
-            "ctrlCopyPaste": s.terminal_ctrl_c_copy,
-        },
-        "updates": {
-            "autoUpdateSafeExtensions": s.auto_update_extensions,
-            "automatic": s.release.automatic,
-            "source": s.release.source,
-            "channel": s.release.channel,
-        },
-        "usage": {
-            "fromComputer": s.usage_local_scan, "sidebar": SIDEBAR[s.usage_sidebar_mode],
-            "limits": if s.usage_show_left {"left"} else {"used"},
-            "tokenUnit": if s.usage_token_unit == TokenUnit::Kmb {"kmb"} else {"locale"},
-            "indicators": indicators
-        },
-        "cloud": {"enabled": s.use_kettu_cloud}
+        "confirmQuitWhileRunning": s.confirm_quit,
+        "sessionTitles": s.auto_session_titles,
+        "promptSuggestions": s.prompt_suggestions,
+        "lightModel": light_model,
+        "localizeUpstreamTitles": s.localize_upstream_titles,
+        "sessionTitleConstraints": s.session_title_constraints,
+        "thinkingTranslationModel": thinking_translation_model,
+        "continueAfterLimit": s.plan_limit_fallback,
+        "autoSwitchAccountOnLimit": s.auto_switch_account_on_limit,
+        "autoArchiveFinishedSessions": s.auto_archive_finished_sessions,
+        "autoArchiveFinishedBotWork": s.bot_auto_archive,
+        "autoResumeAfterUpdate": s.auto_resume_after_update,
+        "strictPermissions": s.strict_command_guard,
+        "scratchSessionSubdirs": s.scratch_session_subdirs,
     })
+}
+
+fn capture_appearance(s: &Settings) -> Value {
+    let hidden = PAGES
+        .into_iter()
+        .zip(s.sidebar_pages)
+        .filter_map(|(name, show)| (!show).then_some(name))
+        .collect::<Vec<_>>();
+    let effort_style = match s.effort_style {
+        EffortStyle::Dial => "morph",
+        EffortStyle::Vernier => "vernier",
+        EffortStyle::Spectrum => "spectrum",
+        EffortStyle::Wave => "harmonic",
+        EffortStyle::Classic => "classic",
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("colorTheme".into(), json!(&s.color_theme));
+    map.insert("themeMix".into(), s.theme_mix.clone());
+    map.insert("theme".into(), json!(s.color_mode));
+    map.insert("trustInKettuLook".into(), json!(s.trust_in_kettu_look));
+    map.insert(
+        "uiSize".into(),
+        json!(s.ui_size.clamp(UI_SIZE_MIN, UI_SIZE_MAX)),
+    );
+    map.insert(
+        "textSize".into(),
+        json!(s.text_size.clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX)),
+    );
+    map.insert(
+        "codeSize".into(),
+        json!(s.code_size.clamp(CODE_SIZE_MIN, CODE_SIZE_MAX)),
+    );
+    map.insert("codeLigatures".into(), json!(s.code_ligatures));
+    map.insert("appIcon".into(), json!(s.app_icon_style));
+    map.insert(
+        "macSyncAppBundleIcon".into(),
+        json!(s.mac_sync_app_bundle_icon),
+    );
+    map.insert("thisComputerName".into(), json!(s.this_computer_name));
+    map.insert("trayIconStyle".into(), json!(s.tray_icon_style));
+    map.insert("trayIconColor".into(), json!(s.tray_icon_color));
+    map.insert("alwaysOnTop".into(), json!(s.always_on_top));
+    s.plugin_positions.capture(s, &hidden, &mut map);
+    map.insert("projectSort".into(), json!(s.project_sort));
+    map.insert("trayWidgets".into(), json!(s.tray_widgets));
+    map.insert(
+        "sidebarStyle".into(),
+        json!(if s.activity_sidebar {
+            "activity"
+        } else {
+            "classic"
+        }),
+    );
+    map.insert("sidebarActivityTime".into(), json!(s.sidebar_activity_time));
+    map.insert(
+        "sidebarArrangement".into(),
+        json!(if s.flat_sidebar { "flat" } else { "byHost" }),
+    );
+    map.insert(
+        "conversationWidth".into(),
+        json!(if s.conversation_width == 2 {
+            "wide"
+        } else {
+            "standard"
+        }),
+    );
+    map.insert("codeBlockWrap".into(), json!(s.wrap_code_blocks));
+    map.insert("codeBlockExpand".into(), json!(s.expand_long_code_blocks));
+    map.insert("zoom".into(), json!(f64::from(s.zoom_pct) / 100.));
+    map.insert(
+        "reduceMotion".into(),
+        json!(if s.always_reduce_motion {
+            "always"
+        } else {
+            "system"
+        }),
+    );
+    map.insert("backgroundMotion".into(), json!(s.background_motion));
+    map.insert("sidebarHover".into(), json!(s.hover_open_sidebar));
+    map.insert("sidebarAutoFollow".into(), json!(s.sidebar_auto_follow));
+    map.insert(
+        "closeSidePanelWithLastTab".into(),
+        json!(s.collapse_empty_panel),
+    );
+    map.insert("fonts".into(), json!(s.fonts));
+    map.insert("effortGlow".into(), json!(s.effort_ambient_glow));
+    map.insert("effortStyle".into(), json!(effort_style));
+    Value::Object(map)
+}
+
+fn capture_thread(s: &Settings) -> Value {
+    json!({
+        "restorePromptOnCancel": s.restore_cancelled_prompt,
+        "restoreAttachmentsOnCancel": s.restore_cancelled_attachments,
+        "guidedQuestions": s.guided_questions,
+        "autoExpandTools": match s.auto_expand_tools_mode {
+            2 => "all",
+            1 => "failed",
+            _ => if s.auto_expand_tools { "all" } else { "none" },
+        },
+        "autoExpandDepth": match s.auto_expand_depth {
+            0 => "groups",
+            2 => "full",
+            _ => "details",
+        },
+        "autoCollapseAfterTurn": s.collapse_after_turn,
+        "outlineSummaries": s.outline_summaries,
+        "promptCacheExpiryNotice": s.prompt_cache_notices,
+        "promptCacheDropNotice": s.prompt_cache_drop_notice,
+        "autoHideFloatingBoard": s.auto_hide_floating_board,
+        "confirmLinks": s.browser_confirm_links,
+        "openLinksIn": s.browser_open_links_in,
+        "alwaysOpenIn": s.browser_sites,
+        "thoughtExpand": if s.thinking_mode == 1 { "expanded" } else { "collapsed" },
+        "autoTranslateThoughts": s.auto_translate_thoughts,
+        "webLinkPreviews": s.web_link_previews,
+    })
+}
+
+fn capture_notifications(s: &Settings) -> Value {
+    json!({
+        "permission": s.notify_permission,
+        "turnEnded": s.notify_turn_done,
+        "error": s.notify_failure,
+        "routines": s.notify_routines,
+        "botWork": s.notify_bot_work,
+        "updates": s.notify_updates,
+        "planLimits": s.notify_plan_limits,
+        "plugins": s.notify_plugins,
+        "sound": s.notify_sound,
+        "soundTiming": if s.notify_sound_always { "always" } else { "background" },
+        "sounds": s.notify_sounds,
+        "badge": s.dock_badge,
+        "island": s.notification_island,
+    })
+}
+
+pub(crate) fn capture(s: &Settings) -> Value {
+    let indicators = INDICATORS
+        .into_iter()
+        .zip(s.usage_composer_pills)
+        .filter_map(|(name, show)| show.then_some(name))
+        .collect::<Vec<_>>();
+    let overrides = SHORTCUT_DEFS
+        .into_iter()
+        .zip(&s.shortcuts.bindings)
+        .filter(|(def, key)| def.default_combo != *key)
+        .map(|(def, key)| (def.row_id, key))
+        .collect::<BTreeMap<_, _>>();
+    let idle_sessions = json!({
+        "release": match s.idle_release {
+            IdleReleaseMode::Auto => "auto",
+            IdleReleaseMode::Custom => "custom",
+            IdleReleaseMode::Never => "never",
+        },
+        "outOfView": s.idle_out_of_view,
+        "inView": s.idle_in_view,
+        "limit": s.idle_limit,
+        "compact": s.idle_compact,
+    });
+    let started_sessions = json!({
+        "working": s.started_working,
+        "reports": s.started_reports,
+        "unarchived": s.started_unarchived,
+    });
+    let shortcuts = json!({
+        "overrides": overrides,
+        "toggleWindow": s.shortcuts.global_toggle().unwrap_or_default(),
+        "captureArea": s.shortcuts.capture_area().unwrap_or_default(),
+        "captureAreaGlobal": s.shortcuts.capture_area_global(),
+    });
+    let git = json!({
+        "backgroundFetch": s.git_background_fetch,
+        "autoFixMaxFailures": s.autofix_max_failures,
+        "newSessionWorkspace": match s.new_session_workspace {
+            1 => "worktree",
+            2 => "remember",
+            _ => "local",
+        },
+    });
+    let terminal = json!({
+        "fontSize": s.terminal_font_size,
+        "fontFamily": s.terminal_font_family,
+        "ctrlCopyPaste": s.terminal_ctrl_c_copy,
+    });
+    let updates = json!({
+        "autoUpdateSafeExtensions": s.auto_update_extensions,
+        "checkAgents": s.check_agents,
+        "automatic": s.release.automatic,
+        "source": s.release.source,
+        "channel": s.release.channel,
+    });
+    let usage = json!({
+        "fromComputer": s.usage_local_scan,
+        "sidebar": SIDEBAR[s.usage_sidebar_mode],
+        "limits": if s.usage_show_left { "left" } else { "used" },
+        "tokenUnit": if s.usage_token_unit == TokenUnit::Kmb { "kmb" } else { "locale" },
+        "indicators": indicators,
+    });
+    let cloud = json!({
+        "enabled": s.use_kettu_cloud,
+        "marketplaceCatalog": s.marketplace_catalog,
+    });
+    let mut root = serde_json::Map::new();
+    root.insert("general".into(), capture_general(s));
+    root.insert("idleSessions".into(), idle_sessions);
+    root.insert("bots".into(), json!(s.bot_policy));
+    root.insert("workflow".into(), json!(s.workflow));
+    root.insert("startedSessions".into(), started_sessions);
+    root.insert("appearance".into(), capture_appearance(s));
+    root.insert("browser".into(), json!(s.browser));
+    root.insert("thread".into(), capture_thread(s));
+    root.insert("notifications".into(), capture_notifications(s));
+    root.insert("shortcuts".into(), shortcuts);
+    root.insert("git".into(), git);
+    root.insert("terminal".into(), terminal);
+    root.insert("updates".into(), updates);
+    root.insert("usage".into(), usage);
+    root.insert("cloud".into(), cloud);
+    Value::Object(root)
 }
 
 // Send only fields the user changed. In particular, command-line appearance
@@ -840,6 +1092,8 @@ pub(crate) struct LiveSettingsAgent {
     pub(crate) isolation_mode: Option<String>,
     pub(crate) isolation_shared_config: Option<bool>,
     pub(crate) takes_start_mode: bool,
+    #[serde(default)]
+    pub(crate) takes_optional_permission_modes: bool,
     pub(crate) start_mode: Option<String>,
     #[serde(default)]
     pub(crate) modes: Vec<LiveSettingsChoice>,
@@ -927,6 +1181,8 @@ pub(crate) struct LiveAgentsOverview {
     pub(crate) idle_release: Option<LiveIdleReleaseState>,
     #[serde(default)]
     pub(crate) environment: Option<LiveEnvironmentInfo>,
+    #[serde(default)]
+    pub(crate) pi_permission_modes: bool,
     #[serde(default = "default_max_pinned_models")]
     pub(crate) max_pinned_models: usize,
 }
@@ -1255,6 +1511,9 @@ impl Workbench {
         };
         // A reconnect or a slow first catalog must not displace the user's work.
         let first = std::mem::take(&mut self.live_settings.startup);
+        if first && !self.is_remote_workspace() {
+            self.sync_active_workspace_filter(saved.host_filter.clone(), cx);
+        }
         let active = &self.sessions[self.active];
         let launch = LaunchContext {
             first_startup: first,
@@ -1445,6 +1704,7 @@ impl Workbench {
     }
 
     fn sync_ui_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_project_sort_preference(self.settings.project_sort, cx);
         let s = &mut self.settings;
         let system = Theme::system(cx);
         self.theme.dark = match s.color_mode {
@@ -1535,6 +1795,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.receive_host_filter(token, &result, cx)
+            || self.receive_host_workspaces(token, &result, window, cx)
+        {
+            return;
+        }
         if self.pending_theme_response(token) {
             self.receive_native_theme(token, result, window, cx);
             return;
@@ -1577,7 +1842,7 @@ impl Workbench {
             {
                 if matches!(
                     data["event"].as_str(),
-                    Some("attention" | "badge" | "sound")
+                    Some("attention" | "badge" | "sound" | "update" | "plugin")
                 ) {
                     self.handle_host_notification(data, window, cx);
                 } else if data["event"] == "usage" {
@@ -1602,6 +1867,8 @@ impl Workbench {
                         self.live_settings.confirmed_revision,
                         &data,
                     );
+                    let ext_idle_archive =
+                        external_idle_archive_update(self.live_settings.confirmed_revision, &data);
                     let prev_cloud = self.settings.use_kettu_cloud;
                     let prev_guided = self.settings.guided_questions;
                     if updates::apply_external_update(
@@ -1611,6 +1878,10 @@ impl Workbench {
                     ) {
                         if data["marketplaceChanged"] == true {
                             self.refresh_installed_items(cx);
+                            self.refresh_native_themes(cx);
+                            if self.live_market.overview.is_some() {
+                                self.request_live_market_overview(cx);
+                            }
                         }
                         if prev_cloud != self.settings.use_kettu_cloud {
                             self.invalidate_live_sync(Some(window), cx);
@@ -1631,6 +1902,9 @@ impl Workbench {
                     }
                     if let Some(wire) = ext_onboarding {
                         self.handle_external_onboarding_update(wire, window, cx);
+                    }
+                    if let Some((days, confirmed)) = ext_idle_archive {
+                        self.sync_idle_archive_from_settings(days, confirmed);
                     }
                     self.refresh_custom_draft_models();
                     self.ensure_draft_options(cx);
@@ -1732,6 +2006,7 @@ impl Workbench {
                 .ok()
                 .and_then(|v| serde_json::from_value::<LiveAgentsOverview>(v).ok());
             if let Some(overview) = parsed {
+                self.settings.pi_permission_modes = overview.pi_permission_modes;
                 self.live_settings.agents_overview = Some(overview);
                 self.live_settings.agents_overview_failed = false;
             } else {
@@ -1842,6 +2117,7 @@ impl Workbench {
                                 self.live_settings.agents_extra.pinned_error.remove(id);
                             }
                         }
+                        self.settings.pi_permission_modes = overview.pi_permission_modes;
                         self.live_settings.agents_overview = Some(overview);
                         self.live_settings.agents_overview_failed = false;
                         if matches!(
@@ -1931,6 +2207,10 @@ impl Workbench {
                     self.live_settings.confirmed_revision = Some(rev);
                 }
                 self.install_preferences(&saved, window, cx);
+                self.sync_idle_archive_from_settings(
+                    saved.general.archive_inactive_days,
+                    saved.general.archive_inactive_confirmed_days,
+                );
                 self.load_site_visits(cx);
                 self.apply_initial_live_board_view(&saved, cx);
                 self.apply_initial_live_terminal_dock(&saved, cx);
@@ -1946,6 +2226,10 @@ impl Workbench {
                 self.live_settings.failed = false;
                 let prev_cloud = self.settings.use_kettu_cloud;
                 let prev_guided = self.settings.guided_questions;
+                let market_changed = pending
+                    .patch
+                    .as_ref()
+                    .is_some_and(|patch| patch.get("cloud").is_some());
                 if updates::apply_patch_ack(
                     &mut self.live_settings,
                     &mut self.settings,
@@ -1960,6 +2244,13 @@ impl Workbench {
                         self.refresh_question_steps();
                     }
                     self.sync_ui_from_settings(window, cx);
+                }
+                self.sync_idle_archive_from_settings(
+                    saved.general.archive_inactive_days,
+                    saved.general.archive_inactive_confirmed_days,
+                );
+                if market_changed && self.live_market.overview.is_some() {
+                    self.request_live_market_overview(cx);
                 }
                 // Edits made during the write form the next patch.
                 if let Some(site) = self
@@ -2003,6 +2294,30 @@ impl Workbench {
         self.resolve_custom_draft_model(window, cx);
         self.check_initial_agent(cx);
     }
+}
+
+fn external_idle_archive_update(
+    confirmed_revision: Option<u64>,
+    data: &Value,
+) -> Option<(Option<u16>, Option<u16>)> {
+    let incoming_rev = data
+        .get("revision")
+        .and_then(Value::as_u64)
+        .or_else(|| data["settings"]["revision"].as_u64());
+    if matches!((confirmed_revision, incoming_rev), (Some(cur), Some(rev)) if rev <= cur) {
+        return None;
+    }
+    let general = data.get("settings")?.get("general")?.as_object()?;
+    let parse_days = |key: &str| {
+        general
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+    };
+    Some((
+        parse_days("archiveInactiveDays"),
+        parse_days("archiveInactiveConfirmedDays"),
+    ))
 }
 
 #[cfg(test)]
@@ -2129,7 +2444,167 @@ mod tests {
         assert_eq!(step_zoom(110, true), 125);
         assert_eq!(step_zoom(150, false), 125);
         assert_eq!(step_zoom(80, false), 80);
-        assert_eq!(step_zoom(150, true), 150);
+        assert_eq!(step_zoom(150, true), 175);
+        assert_eq!(step_zoom(175, true), 200);
+        assert_eq!(step_zoom(200, true), 200);
+    }
+
+    #[test]
+    fn new_general_appearance_and_host_fields_round_trip_and_patch_minimally() {
+        let mut settings = Settings::default();
+        settings.scratch_session_subdirs = false;
+        settings.auto_translate_thoughts = true;
+        settings.activity_sidebar = true;
+        settings.sidebar_activity_time = false;
+        settings.background_motion = true;
+        settings.mac_sync_app_bundle_icon = true;
+        settings.ui_size = 15;
+        settings.text_size = 18;
+        settings.code_size = 14;
+        settings.code_ligatures = true;
+        settings.trust_in_kettu_look = true;
+        settings.notify_plugins = false;
+        settings.notification_island = false;
+        settings.idle_compact = true;
+        settings.check_agents = false;
+        let encoded = capture(&settings);
+        assert_eq!(encoded["general"]["scratchSessionSubdirs"], json!(false));
+        assert_eq!(encoded["thread"]["autoTranslateThoughts"], json!(true));
+        assert_eq!(encoded["appearance"]["sidebarStyle"], json!("activity"));
+        assert_eq!(encoded["appearance"]["sidebarActivityTime"], json!(false));
+        assert_eq!(encoded["appearance"]["backgroundMotion"], json!(true));
+        assert_eq!(encoded["appearance"]["macSyncAppBundleIcon"], json!(true));
+        assert_eq!(encoded["appearance"]["uiSize"], json!(15));
+        assert_eq!(encoded["appearance"]["textSize"], json!(18));
+        assert_eq!(encoded["appearance"]["codeSize"], json!(14));
+        assert_eq!(encoded["appearance"]["codeLigatures"], json!(true));
+        assert_eq!(encoded["appearance"]["trustInKettuLook"], json!(true));
+        assert_eq!(encoded["notifications"]["plugins"], json!(false));
+        assert_eq!(encoded["notifications"]["island"], json!(false));
+        assert_eq!(encoded["idleSessions"]["compact"], json!(true));
+        assert_eq!(encoded["updates"]["checkAgents"], json!(false));
+
+        let saved: Snapshot = serde_json::from_value(encoded.clone()).unwrap();
+        let mut restored = Settings::default();
+        saved.install(&mut restored);
+        assert!(!restored.scratch_session_subdirs);
+        assert!(restored.auto_translate_thoughts);
+        assert!(restored.activity_sidebar);
+        assert!(!restored.sidebar_activity_time);
+        assert!(restored.background_motion);
+        assert!(restored.mac_sync_app_bundle_icon);
+        assert_eq!(restored.ui_size, 15);
+        assert_eq!(restored.text_size, 18);
+        assert_eq!(restored.code_size, 14);
+        assert!(restored.code_ligatures);
+        assert!(restored.trust_in_kettu_look);
+        assert!(!restored.notify_plugins);
+        assert!(!restored.notification_island);
+        assert!(restored.idle_compact);
+        assert!(!restored.check_agents);
+        assert_eq!(delta(&encoded, &capture(&restored)), None);
+
+        settings.ui_size = 16;
+        settings.code_ligatures = false;
+        settings.activity_sidebar = false;
+        settings.check_agents = true;
+        assert_eq!(
+            delta(&encoded, &capture(&settings)),
+            Some(json!({
+                "appearance": {
+                    "uiSize": 16,
+                    "codeLigatures": false,
+                    "sidebarStyle": "classic",
+                },
+                "updates": {
+                    "checkAgents": true,
+                },
+            }))
+        );
+    }
+
+    #[test]
+    fn legacy_snapshot_omitting_new_fields_and_using_named_sizes_loads_defaults() {
+        let mut legacy = capture(&Settings::default());
+        legacy["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("scratchSessionSubdirs");
+        legacy["thread"]
+            .as_object_mut()
+            .unwrap()
+            .remove("autoTranslateThoughts");
+        let app = legacy["appearance"].as_object_mut().unwrap();
+        for key in [
+            "sidebarStyle",
+            "sidebarActivityTime",
+            "backgroundMotion",
+            "macSyncAppBundleIcon",
+            "uiSize",
+            "codeLigatures",
+            "trustInKettuLook",
+        ] {
+            app.remove(key);
+        }
+        app.insert("textSize".into(), json!("large"));
+        app.insert("codeSize".into(), json!("small"));
+        legacy["notifications"]
+            .as_object_mut()
+            .unwrap()
+            .remove("plugins");
+        legacy["notifications"]
+            .as_object_mut()
+            .unwrap()
+            .remove("island");
+        legacy["idleSessions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("compact");
+        legacy.as_object_mut().unwrap().remove("updates");
+
+        let saved: Snapshot = serde_json::from_value(legacy).unwrap();
+        let mut settings = Settings::default();
+        settings.scratch_session_subdirs = false;
+        settings.auto_translate_thoughts = true;
+        settings.activity_sidebar = true;
+        settings.sidebar_activity_time = false;
+        settings.background_motion = true;
+        settings.mac_sync_app_bundle_icon = true;
+        settings.ui_size = 16;
+        settings.text_size = 12;
+        settings.code_size = 20;
+        settings.code_ligatures = true;
+        settings.trust_in_kettu_look = true;
+        settings.notify_plugins = false;
+        settings.notification_island = false;
+        settings.idle_compact = true;
+        settings.check_agents = false;
+        saved.install(&mut settings);
+        assert!(settings.scratch_session_subdirs);
+        assert!(!settings.auto_translate_thoughts);
+        assert!(!settings.activity_sidebar);
+        assert!(settings.sidebar_activity_time);
+        assert!(!settings.background_motion);
+        assert!(!settings.mac_sync_app_bundle_icon);
+        assert_eq!(settings.ui_size, DEFAULT_UI_SIZE);
+        assert_eq!(settings.text_size, 16);
+        assert_eq!(settings.code_size, 11);
+        assert!(!settings.code_ligatures);
+        assert!(!settings.trust_in_kettu_look);
+        assert!(settings.notify_plugins);
+        assert!(settings.notification_island);
+        assert!(!settings.idle_compact);
+        assert!(settings.check_agents);
+
+        // Legacy numeric code offsets (-1/0/+1) and out-of-range uiSize fall back cleanly.
+        let mut offset_payload = capture(&Settings::default());
+        offset_payload["appearance"]["uiSize"] = json!(99);
+        offset_payload["appearance"]["codeSize"] = json!(-1);
+        let parsed: Snapshot = serde_json::from_value(offset_payload).unwrap();
+        let mut migrated = Settings::default();
+        parsed.install(&mut migrated);
+        assert_eq!(migrated.ui_size, DEFAULT_UI_SIZE);
+        assert_eq!(migrated.code_size, 11);
     }
 
     #[test]
@@ -2290,5 +2765,43 @@ mod tests {
         assert_eq!(session_key_if_eligible(false, false, Some("sess-1")), None);
         // Errored sessions must never bind.
         assert_eq!(session_key_if_eligible(true, true, Some("sess-1")), None);
+    }
+
+    #[test]
+    fn idle_archive_settings_parse_and_respect_revision_guard() {
+        let mut raw = capture(&Settings::default());
+        raw["general"]["archiveInactiveDays"] = json!(14);
+        raw["general"]["archiveInactiveConfirmedDays"] = json!(30);
+        let snap: Snapshot = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(snap.general.archive_inactive_days, Some(14));
+        assert_eq!(snap.general.archive_inactive_confirmed_days, Some(30));
+
+        // Stale external revision is ignored; newer revision extracts both fields.
+        let event = json!({
+            "event": "updated",
+            "revision": 5,
+            "settings": raw,
+        });
+        assert_eq!(external_idle_archive_update(Some(5), &event), None);
+        assert_eq!(external_idle_archive_update(Some(6), &event), None);
+        assert_eq!(
+            external_idle_archive_update(Some(4), &event),
+            Some((Some(14), Some(30)))
+        );
+
+        let cleared = json!({
+            "event": "updated",
+            "revision": 7,
+            "settings": {
+                "general": {
+                    "archiveInactiveDays": null,
+                    "archiveInactiveConfirmedDays": null
+                }
+            }
+        });
+        assert_eq!(
+            external_idle_archive_update(Some(6), &cleared),
+            Some((None, None))
+        );
     }
 }

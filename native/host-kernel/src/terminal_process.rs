@@ -11,7 +11,7 @@ use napi_derive::napi;
 mod busy;
 mod unix_group;
 
-pub use busy::{NativeUnixBusyTerminalInput, NativeUnixBusyTerminalResult};
+pub use busy::{NativeUnixBusyTerminalInput, NativeUnixBusyTerminalResult, NativeWindowsProcess};
 pub use unix_group::{
     NativeSignalFailure, NativeStopCommandResult, NativeUnixKillGroupRequest,
     NativeUnixKillGroupResult, UnixProcessGroupKillCancel, create_unix_process_group_kill,
@@ -108,6 +108,16 @@ pub fn find_busy_windows_shells<'env>(
     env.spawn_future(run_blocking(move || {
         find_busy_windows_shells_sync(parsed_pids)
     }))
+}
+
+/// Lists lightweight Windows process entries (`pid`, `parentPid`, `name`) from
+/// a single ToolHelp32 snapshot without spawning PowerShell or calling
+/// `OpenProcess` per entry.
+#[napi]
+pub fn list_windows_processes<'env>(
+    env: &'env Env,
+) -> Result<PromiseRaw<'env, Vec<NativeWindowsProcess>>> {
+    env.spawn_future(run_blocking(list_windows_processes_sync))
 }
 
 /// Evaluates live Unix terminals in Rust, excluding caller process groups and
@@ -676,7 +686,7 @@ mod platform_windows {
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForMultipleObjects,
     };
 
-    use super::busy::{WindowsBusyProcessEntry, find_busy_windows_shell_pids};
+    use super::busy::{NativeWindowsProcess, find_busy_windows_shell_pids};
     use super::{
         ExpectedProcessIdentity, MAX_PROCESS_ENTRIES, NativeKillTreeResult, NativeProcessRow,
         WindowsSnapshotEntry, build_protected_pids, collect_followup_windows_children,
@@ -743,7 +753,7 @@ mod platform_windows {
         String::from_utf16_lossy(&buf[..end]).trim().to_string()
     }
 
-    fn snapshot_toolhelp() -> Result<Vec<WindowsBusyProcessEntry>> {
+    fn snapshot_toolhelp() -> Result<Vec<NativeWindowsProcess>> {
         let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if raw_snap.is_null() || raw_snap == INVALID_HANDLE_VALUE {
             return Err(Error::from_reason("Failed to snapshot Windows processes"));
@@ -765,7 +775,7 @@ mod platform_windows {
         }
 
         loop {
-            rows.push(WindowsBusyProcessEntry {
+            rows.push(NativeWindowsProcess {
                 pid: entry.th32ProcessID,
                 parent_pid: entry.th32ParentProcessID,
                 name: decode_exe_name(&entry.szExeFile),
@@ -864,6 +874,11 @@ mod platform_windows {
         }
         let entries = snapshot_toolhelp()?;
         Ok(find_busy_windows_shell_pids(&shell_pids, &entries))
+    }
+
+    pub fn list_windows_processes() -> Result<Vec<NativeWindowsProcess>> {
+        let entries = snapshot_toolhelp()?;
+        Ok(entries.into_iter().filter(|entry| entry.pid > 0).collect())
     }
 
     pub fn list_process_tree_rows(include_command: bool) -> Result<Vec<NativeProcessRow>> {
@@ -1605,6 +1620,19 @@ fn find_busy_windows_shells_sync(shell_pids: Vec<u32>) -> Result<Vec<u32>> {
     }
 }
 
+fn list_windows_processes_sync() -> Result<Vec<NativeWindowsProcess>> {
+    #[cfg(windows)]
+    {
+        platform_windows::list_windows_processes()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::from_reason(
+            "Windows process listing is only supported on Windows",
+        ))
+    }
+}
+
 fn collect_unix_busy_terminals_sync(
     terminals: Vec<busy::ValidatedUnixTerminalInput>,
     exclude_pids: Vec<u32>,
@@ -1987,6 +2015,13 @@ mod tests {
                 .expect("empty shells")
                 .is_empty()
         );
+
+        let processes = list_windows_processes_sync().expect("list windows processes");
+        let self_process = processes
+            .iter()
+            .find(|proc| proc.pid == self_pid)
+            .expect("current process in windows process snapshot");
+        assert!(!self_process.name.is_empty());
 
         let rows = list_process_tree_rows_sync(true).expect("list process tree rows");
         let self_row = rows

@@ -16,7 +16,8 @@ pub(crate) mod visual;
 mod wire;
 pub(crate) use paint::radius as length;
 pub(crate) use paint::{
-    agent_icon, color, custom, file_icon, heading, protected, radius, secure_dialog, ui_icon,
+    agent_icon, always_protected, color, custom, file_icon, heading, protected, radius,
+    secure_dialog, ui_icon,
 };
 
 use super::*;
@@ -38,9 +39,18 @@ enum RequestKind {
     Reset,
     Darken,
     Preview,
+    ListingPreview,
+    Inspect,
     Bundle(package::Op),
     Export,
     Reveal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewTarget {
+    Active,
+    Local,
+    Listing,
 }
 
 impl RequestKind {
@@ -50,6 +60,8 @@ impl RequestKind {
             Some("themeCssSave") => Self::CssSave,
             Some("themeReset") => Self::Reset,
             Some("themePreview" | "themePreviewAssets") => Self::Preview,
+            Some("themeListingPreview" | "themeListingPreviewAssets") => Self::ListingPreview,
+            Some("themeInspectGithub" | "themeInspectLocal") => Self::Inspect,
             Some("themePackagePrepare") => Self::Bundle(package::Op::Prepare),
             Some("themePackagePage") => Self::Bundle(package::Op::Page),
             Some("themePackageReview") => Self::Bundle(package::Op::Review),
@@ -63,6 +75,15 @@ impl RequestKind {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PackageMutation {
+    #[default]
+    None,
+    Install,
+    Update,
+    Replace,
+}
+
 #[derive(Default)]
 pub(super) struct NativeThemes {
     active: Package,
@@ -70,6 +91,7 @@ pub(super) struct NativeThemes {
     visual_scroll: Option<gpui::ScrollHandle>,
     pending: Option<u32>,
     request: RequestKind,
+    mutation: PackageMutation,
     staging: Option<Package>,
     seen: Option<(String, Value, bool)>,
     reload: bool,
@@ -102,9 +124,13 @@ struct Replace {
 }
 
 impl Settings {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn theme_app(&self, dark: bool) -> Option<Arc<image::RgbaImage>> {
         self.appearance.themes.active.art.apps[usize::from(dark)].clone()
+    }
+
+    pub(super) fn has_theme_app(&self, dark: bool) -> bool {
+        self.appearance.themes.active.art.apps[usize::from(dark)].is_some()
     }
 
     #[cfg(windows)]
@@ -114,6 +140,11 @@ impl Settings {
 
     pub(crate) fn theme_sound(&self, scenario: Scenario) -> Option<Arc<[u8]>> {
         self.appearance.themes.active.sound(scenario)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_theme_prose_font(&mut self, font: &str) {
+        self.appearance.themes.active.manifest.fonts.prose = Some(font.to_owned());
     }
 
     pub(super) fn themed_font_family(&self, key: &str) -> Option<&'static str> {
@@ -146,8 +177,202 @@ impl Settings {
     }
 
     pub(crate) fn sync_theme_mode(&self, dark: bool) {
-        paint::mode(dark)
+        paint::mode(dark);
+        paint::trust_look(self.trust_in_kettu_look);
     }
+}
+
+fn theme_error_text(t: Theme, code: &str) -> &'static str {
+    match code {
+        "not-json" => t.tr(
+            "The theme file is not valid JSON.",
+            "主题文件不是有效的 JSON。",
+        ),
+        "not-theme" => t.tr(
+            "This file is not a valid Kettu theme.",
+            "此文件不是有效的 Kettu 主题。",
+        ),
+        "not-package" => t.tr(
+            "This folder or archive does not contain a valid Kettu theme package.",
+            "该文件夹或压缩包不包含有效的 Kettu 主题包。",
+        ),
+        "newer-format" => t.tr(
+            "This theme uses a newer format not supported by this version of Kettu.",
+            "此主题使用了更新的格式版本，当前 Kettu 不支持。",
+        ),
+        "newer-kettu" => t.tr(
+            "This theme requires a newer version of Kettu.",
+            "此主题需要更新版本的 Kettu。",
+        ),
+        "reserved-name" => t.tr(
+            "The theme name \"Kettu\" is reserved and cannot be used.",
+            "主题名称“Kettu”为保留名称，不能使用。",
+        ),
+        "missing-variant" => t.tr(
+            "This theme is missing a required light or dark mode definition.",
+            "此主题缺少必需的浅色或深色模式定义。",
+        ),
+        "invalid-field" => t.tr(
+            "This theme contains an invalid manifest field.",
+            "此主题包含无效的配置字段。",
+        ),
+        "invalid-color" => t.tr(
+            "This theme contains an invalid color value.",
+            "此主题包含无效的颜色值。",
+        ),
+        "too-large" | "file-too-large" => t.tr(
+            "This theme package or one of its files exceeds the size limit.",
+            "此主题包或其中单个文件超出了大小限制。",
+        ),
+        "unsafe-path" => t.tr(
+            "This theme contains an unsafe path or symlink and was rejected.",
+            "此主题包含不安全路径或符号链接，已被拒绝。",
+        ),
+        "disallowed-file" => t.tr(
+            "This theme package contains a disallowed file type.",
+            "此主题包包含不允许的文件类型。",
+        ),
+        "invalid-asset" => t.tr(
+            "One of the theme's image or audio assets is invalid.",
+            "主题中的图片或音频资源无效。",
+        ),
+        "invalid-font" => t.tr(
+            "One of the theme's font files is invalid or unsupported.",
+            "主题中的字体文件无效或不受支持。",
+        ),
+        "unsafe-svg" => t.tr(
+            "An SVG asset in this theme contains disallowed scripts or external references.",
+            "主题中的 SVG 资源包含不允许的脚本或外部引用。",
+        ),
+        "missing-asset" => t.tr(
+            "This theme references a missing asset file.",
+            "此主题引用了缺失的资源文件。",
+        ),
+        "css-import" => t.tr(
+            "Theme CSS cannot use @import rules.",
+            "主题 CSS 不允许使用 @import 规则。",
+        ),
+        "css-at-rule" => t.tr(
+            "Theme CSS uses a disallowed at-rule.",
+            "主题 CSS 使用了不允许的 @ 规则。",
+        ),
+        "css-url" => t.tr(
+            "Theme CSS cannot reference external URLs.",
+            "主题 CSS 不允许引用外部链接。",
+        ),
+        "css-syntax" | "css-content" | "invalid-css" => t.tr(
+            "Theme stylesheet CSS is invalid or uses disallowed syntax.",
+            "主题样式表 CSS 语法无效或包含受限内容。",
+        ),
+        "invalid_request" | "unreadable" => t.tr(
+            "This theme could not be read or validated.",
+            "无法读取或验证此主题。",
+        ),
+        "multiple-themes" => t.tr(
+            "This repository contains multiple themes. Point to one theme folder.",
+            "此仓库包含多个主题，请指定具体的主题子目录。",
+        ),
+        "export" => t.tr("Could not export this theme.", "无法导出此主题。"),
+        "reveal" => t.tr(
+            "Could not show this theme in the file manager.",
+            "无法在文件管理器中显示此主题。",
+        ),
+        "preference" => t.tr(
+            "The theme preference could not be saved.",
+            "无法保存主题偏好。",
+        ),
+        "cloud-off" => t.tr(
+            "Turn on Kettu Cloud to preview or install a Marketplace theme.",
+            "请开启 Kettu 云以预览或安装市场主题。",
+        ),
+        "signed-out" => t.tr(
+            "Sign in before accessing this theme.",
+            "请先登录再访问此主题。",
+        ),
+        "rate-limited" => t.tr(
+            "Too many requests. Try again in a moment.",
+            "请求过于频繁，请稍后重试。",
+        ),
+        "network" | "unreachable" => t.tr(
+            "Could not reach the Marketplace. Check your connection.",
+            "无法连接市场，请检查网络连接。",
+        ),
+        "taken-down" => t.tr(
+            "This theme listing has been taken down.",
+            "此主题条目已被下架。",
+        ),
+        "not-found" => t.tr(
+            "This theme listing is no longer available.",
+            "此主题已下架或不存在。",
+        ),
+        "mismatch" => t.tr(
+            "The theme package changed or failed verification. Reload and try again.",
+            "主题包已变化或校验失败，请刷新后重试。",
+        ),
+        "conflict" | "not_found" => t.tr(
+            "The installed theme changed. Reload the list and try again.",
+            "已安装的主题发生了变化，请刷新列表后重试。",
+        ),
+        _ => t.tr("Could not load the selected theme.", "无法载入所选主题。"),
+    }
+}
+
+pub(super) fn theme_error_detail(
+    t: Theme,
+    code: &str,
+    required_version: Option<&str>,
+    detail: Option<&str>,
+) -> String {
+    if code == "newer-kettu"
+        && let Some(ver) = required_version.filter(|v| !v.is_empty())
+    {
+        return if t.zh {
+            format!("此主题需要 Kettu {ver} 或更高版本。")
+        } else {
+            format!("This theme requires Kettu {ver} or newer.")
+        };
+    }
+    if let Some(info) = detail.filter(|v| !v.is_empty()) {
+        return match code {
+            "missing-asset" => {
+                if t.zh {
+                    format!("此主题引用了缺失的资源文件（{info}）。")
+                } else {
+                    format!("This theme references a missing asset ({info}).")
+                }
+            }
+            "css-at-rule" => {
+                if t.zh {
+                    format!("主题 CSS 使用了不允许的规则（{info}）。")
+                } else {
+                    format!("Theme CSS uses a disallowed at-rule ({info}).")
+                }
+            }
+            "invalid-field" => {
+                if t.zh {
+                    format!("主题字段无效（{info}）。")
+                } else {
+                    format!("Theme field is invalid ({info}).")
+                }
+            }
+            "invalid-color" => {
+                if t.zh {
+                    format!("主题颜色值无效（{info}）。")
+                } else {
+                    format!("Theme color value is invalid ({info}).")
+                }
+            }
+            "missing-variant" => {
+                if t.zh {
+                    format!("此主题缺少必需的配色模式定义（{info}）。")
+                } else {
+                    format!("This theme is missing a required color mode definition ({info}).")
+                }
+            }
+            _ => theme_error_text(t, code).to_owned(),
+        };
+    }
+    theme_error_text(t, code).to_owned()
 }
 
 impl Workbench {
@@ -165,6 +390,7 @@ impl Workbench {
         let state = &mut self.settings.appearance.themes;
         state.pending = None;
         state.request = RequestKind::default();
+        state.mutation = PackageMutation::None;
         state.staging = None;
         state.seen = None;
         state.recovery.leaving = false;
@@ -221,18 +447,27 @@ impl Workbench {
         }
         let continuation = matches!(
             data["action"].as_str(),
-            Some("themeAssets" | "themePreviewAssets")
+            Some("themeAssets" | "themePreviewAssets" | "themeListingPreviewAssets")
         );
         let kind = if data["action"] == "themeEdit" && data["field"] == "darken" {
             RequestKind::Darken
         } else {
             RequestKind::for_action(&data["action"])
         };
+        let mutation = match data["action"].as_str() {
+            Some("themeInstall") if data["update"] == true => PackageMutation::Update,
+            Some("themeInstall") => PackageMutation::Install,
+            Some("themeReplace") => PackageMutation::Replace,
+            Some("themeAssets") => self.settings.appearance.themes.mutation,
+            _ => PackageMutation::None,
+        };
         let token = self.send_service("settings", self.active, data, cx);
         let state = &mut self.settings.appearance.themes;
         state.pending = token;
         state.request = kind;
+        state.mutation = mutation;
         if token.is_none() {
+            state.mutation = PackageMutation::None;
             if matches!(kind, RequestKind::Bundle(_)) {
                 state.request = RequestKind::default();
                 self.package_failure("request_failed", cx);
@@ -248,56 +483,66 @@ impl Workbench {
     }
 
     fn theme_error(&mut self, code: &str, cx: &mut Context<Self>) {
-        if self.settings.appearance.themes.request == RequestKind::CssSave {
+        self.theme_error_detail(code, None, None, cx);
+    }
+
+    fn theme_error_detail(
+        &mut self,
+        code: &str,
+        required_version: Option<&str>,
+        detail: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self.settings.appearance.themes.request;
+        if request == RequestKind::CssSave {
             self.css_error(code, cx);
         }
         let state = &mut self.settings.appearance.themes;
         state.pending = None;
         state.request = RequestKind::default();
+        state.mutation = PackageMutation::None;
         state.staging = None;
         state.recovery.leaving = false;
+        if request == RequestKind::ListingPreview {
+            let message = theme_error_detail(self.theme, code, required_version, detail);
+            state.manager.fail_listing_preview(message);
+            if std::mem::take(&mut state.reload) {
+                self.refresh_native_themes(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if request == RequestKind::Inspect {
+            let message = theme_error_detail(self.theme, code, required_version, detail);
+            state.manager.fail_inspection(message);
+            if std::mem::take(&mut state.reload) {
+                self.refresh_native_themes(cx);
+            }
+            cx.notify();
+            return;
+        }
         if state.recovery.reason.is_some() {
             state.active.manifest.safe_mode = None;
         }
         if std::mem::take(&mut state.reload) {
             self.refresh_native_themes(cx);
         }
-        self.theme_notice(code, cx);
+        self.theme_notice_detail(code, required_version, detail, cx);
     }
 
     fn theme_notice(&mut self, code: &str, cx: &mut Context<Self>) {
-        let t = self.theme;
-        let message = match code {
-            "invalid_request" | "invalid-field" | "invalid-asset" | "unsafe-path"
-            | "invalid-font" | "too-large" | "disallowed-file" | "invalid-css" | "unreadable" => t
-                .tr(
-                    "This theme could not be read or validated.",
-                    "无法读取或验证此主题。",
-                ),
-            "export" => t.tr("Could not export this theme.", "无法导出此主题。"),
-            "reveal" => t.tr(
-                "Could not show this theme in the file manager.",
-                "无法在文件管理器中显示此主题。",
-            ),
-            "preference" => t.tr(
-                "The theme preference could not be saved.",
-                "无法保存主题偏好。",
-            ),
-            "cloud-off" => t.tr(
-                "Turn on Kettu Cloud to install a Marketplace theme.",
-                "请开启 Kettu 云以安装市场主题。",
-            ),
-            "signed-out" => t.tr(
-                "Sign in before installing this theme.",
-                "请先登录再安装此主题。",
-            ),
-            "conflict" | "not_found" => t.tr(
-                "The installed theme changed. Reload the list and try again.",
-                "已安装的主题发生了变化，请刷新列表后重试。",
-            ),
-            _ => t.tr("Could not load the selected theme.", "无法载入所选主题。"),
-        };
-        self.settings.appearance.themes.error = Some(message.to_owned());
+        self.theme_notice_detail(code, None, None, cx);
+    }
+
+    fn theme_notice_detail(
+        &mut self,
+        code: &str,
+        required_version: Option<&str>,
+        detail: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let message = theme_error_detail(self.theme, code, required_version, detail);
+        self.settings.appearance.themes.error = Some(message.clone());
         self.notice(message, cx);
         cx.notify()
     }
@@ -340,8 +585,28 @@ impl Workbench {
         // export request. A theme refresh or a preference sync cannot open it.
         let state = &mut self.settings.appearance.themes;
         let request = std::mem::take(&mut state.request);
-        let preview = request == RequestKind::Preview;
+        let target = match request {
+            RequestKind::Preview => PreviewTarget::Local,
+            RequestKind::ListingPreview => PreviewTarget::Listing,
+            _ => PreviewTarget::Active,
+        };
+        let preview = target != PreviewTarget::Active;
         match request {
+            RequestKind::Inspect => {
+                state.pending = None;
+                let reload = std::mem::take(&mut state.reload);
+                match serde_json::from_value::<wire::ThemeInspection>(data["inspection"].take()) {
+                    Ok(inspection) => state.manager.set_inspection(inspection),
+                    Err(_) => state
+                        .manager
+                        .fail_inspection(theme_error_text(self.theme, "request_failed").to_owned()),
+                }
+                if reload {
+                    self.refresh_native_themes(cx);
+                }
+                cx.notify();
+                return;
+            }
             RequestKind::Export => {
                 state.pending = None;
                 if std::mem::take(&mut state.reload) {
@@ -371,17 +636,39 @@ impl Workbench {
             _ => {}
         }
         if let Some(issue) = data.get("issue").and_then(Value::as_str) {
+            let required = data
+                .get("requiredVersion")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let detail = data
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if !data["manifest"].is_object() {
-                self.theme_error(issue, cx);
+                if request == RequestKind::ListingPreview || request == RequestKind::Inspect {
+                    self.settings.appearance.themes.request = request;
+                    self.theme_error_detail(issue, required.as_deref(), detail.as_deref(), cx);
+                } else {
+                    let state = &mut self.settings.appearance.themes;
+                    state.pending = None;
+                    state.request = RequestKind::default();
+                    state.mutation = PackageMutation::None;
+                    state.staging = None;
+                    if std::mem::take(&mut state.reload) {
+                        self.refresh_native_themes(cx);
+                    }
+                    self.theme_notice_detail(issue, required.as_deref(), detail.as_deref(), cx);
+                }
                 return;
             }
             // A failed preference save can accompany a successful package
             // install. Keep the request alive until all its assets arrive.
-            self.theme_notice(issue, cx);
+            self.theme_notice_detail(issue, required.as_deref(), detail.as_deref(), cx);
         }
         if !preview && data["replace"].is_object() {
             let state = &mut self.settings.appearance.themes;
             state.pending = None;
+            state.mutation = PackageMutation::None;
             if std::mem::take(&mut state.reload) {
                 self.refresh_native_themes(cx);
                 return;
@@ -395,15 +682,23 @@ impl Workbench {
         }
         // A preview has its own envelope and cannot redirect an active
         // installation. Validate its identity before allocating resources.
-        let key = if preview { "preview" } else { "manifest" };
+        let key = match target {
+            PreviewTarget::Local => "preview",
+            PreviewTarget::Listing => "listingPreview",
+            PreviewTarget::Active => "manifest",
+        };
         let package = if data[key].is_object() {
             Package::start(data[key].take())
         } else {
             self.settings.appearance.themes.staging.take()
         };
-        let package =
-            package.filter(|p| !preview || self.settings.appearance.themes.accepts_preview(p));
+        let package = package.filter(|p| match target {
+            PreviewTarget::Active => true,
+            PreviewTarget::Local => self.settings.appearance.themes.accepts_preview(p),
+            PreviewTarget::Listing => self.settings.appearance.themes.accepts_listing_preview(p),
+        });
         let Some(mut package) = package else {
+            self.settings.appearance.themes.request = request;
             self.theme_error("request_failed", cx);
             return;
         };
@@ -416,6 +711,7 @@ impl Workbench {
         }
         if data.get("resources").is_some() {
             let Ok(page) = serde_json::from_value::<ResourcePage>(data) else {
+                self.settings.appearance.themes.request = request;
                 self.theme_error("request_failed", cx);
                 return;
             };
@@ -436,25 +732,29 @@ impl Workbench {
                             return;
                         }
                         match loaded {
-                            Some(next) => this.advance_theme(next, preview, window, cx),
-                            None => this.theme_error("request_failed", cx),
+                            Some(next) => this.advance_theme(next, target, window, cx),
+                            None => {
+                                this.settings.appearance.themes.request = request;
+                                this.theme_error("request_failed", cx);
+                            }
                         }
                     });
                 });
             })
             .detach();
         } else {
-            self.advance_theme(package, preview, window, cx)
+            self.advance_theme(package, target, window, cx)
         }
     }
 
     fn advance_theme(
         &mut self,
         mut package: Package,
-        preview: bool,
+        target: PreviewTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let preview = target != PreviewTarget::Active;
         let prefs = self.theme_prefs();
         let state = &mut self.settings.appearance.themes;
         state.pending = None;
@@ -472,20 +772,33 @@ impl Workbench {
             return;
         }
         if package.bytes.len() < package.manifest.asset_count {
-            let data = if preview {
-                json!({"action":"themePreviewAssets","id":package.manifest.chosen,"offset":package.bytes.len()})
-            } else {
-                json!({"action":"themeAssets","generation":package.manifest.generation,"offset":package.bytes.len()})
+            let data = match target {
+                PreviewTarget::Local => {
+                    json!({"action":"themePreviewAssets","id":package.manifest.chosen,"offset":package.bytes.len()})
+                }
+                PreviewTarget::Listing => {
+                    json!({"action":"themeListingPreviewAssets","listingId":package.manifest.chosen,"offset":package.bytes.len()})
+                }
+                PreviewTarget::Active => {
+                    json!({"action":"themeAssets","generation":package.manifest.generation,"offset":package.bytes.len()})
+                }
             };
             state.staging = Some(package);
             self.send_theme_action(data, cx);
             return;
         }
-        if preview {
+        if target == PreviewTarget::Local {
             if self.page == Page::Marketplace && state.accepts_preview(&package) {
                 state.manager.install_preview(package, cx);
             }
             self.commit_theme_css(false, cx);
+            cx.notify();
+            return;
+        }
+        if target == PreviewTarget::Listing {
+            if self.page == Page::Marketplace && state.accepts_listing_preview(&package) {
+                state.manager.install_listing_preview(package, cx);
+            }
             cx.notify();
             return;
         }
@@ -520,11 +833,56 @@ impl Workbench {
             );
         }
         let state = &mut self.settings.appearance.themes;
+        let mutation = std::mem::take(&mut state.mutation);
+        let prev_chosen = state.active.manifest.chosen.clone();
         state.manager.reconcile(&package.manifest);
+        let next_chosen = package.manifest.chosen.clone();
+        let active_name = package.manifest.name.clone();
         state.active = package;
         self.apply_color_mode(window, cx);
         self.apply_window_appearance(window, cx);
         self.reload_theme_preview(cx);
+        if mutation != PackageMutation::None {
+            if self.page == Page::Marketplace
+                && self.live_market.space == Some(crate::catalog::MarketSpace::Updates)
+            {
+                self.ensure_extension_status(cx);
+            }
+            let switched = next_chosen != prev_chosen && !active_name.trim().is_empty();
+            let message = match mutation {
+                PackageMutation::Install if switched => {
+                    if self.theme.zh {
+                        format!("已应用主题：{active_name}")
+                    } else {
+                        format!("Theme applied: {active_name}")
+                    }
+                }
+                PackageMutation::Install => {
+                    self.theme.tr("Theme installed.", "已安装主题。").to_owned()
+                }
+                PackageMutation::Update => {
+                    if self.theme.zh {
+                        "已更新主题。".to_owned()
+                    } else {
+                        "Theme updated.".to_owned()
+                    }
+                }
+                PackageMutation::Replace if switched => {
+                    if self.theme.zh {
+                        format!("已替换并应用主题：{active_name}")
+                    } else {
+                        format!("Theme replaced and applied: {active_name}")
+                    }
+                }
+                PackageMutation::Replace => {
+                    self.theme.tr("Theme replaced.", "已替换主题。").to_owned()
+                }
+                PackageMutation::None => String::new(),
+            };
+            if !message.is_empty() {
+                self.notice(message, cx);
+            }
+        }
         cx.notify()
     }
 }
@@ -532,6 +890,45 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_error_detail_formats_compatibility_and_asset_reasons() {
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        assert!(theme_error_detail(en, "newer-kettu", Some("0.9.0"), None).contains("0.9.0"));
+        assert!(theme_error_detail(zh, "newer-kettu", Some("0.9.0"), None).contains("0.9.0"));
+        assert!(
+            theme_error_detail(en, "missing-asset", None, Some("assets/bg.png"))
+                .contains("assets/bg.png")
+        );
+        assert!(
+            theme_error_detail(zh, "css-at-rule", None, Some("@keyframes")).contains("@keyframes")
+        );
+        assert!(theme_error_detail(en, "css-import", None, None).contains("@import"));
+        assert!(theme_error_detail(en, "unsafe-svg", None, None).contains("SVG"));
+        assert!(theme_error_detail(en, "taken-down", None, None).contains("taken down"));
+    }
+
+    #[test]
+    fn listing_preview_action_routes_to_isolated_request_kind() {
+        assert!(
+            RequestKind::for_action(&json!("themeListingPreview")) == RequestKind::ListingPreview
+        );
+        assert!(
+            RequestKind::for_action(&json!("themeListingPreviewAssets"))
+                == RequestKind::ListingPreview
+        );
+        assert!(RequestKind::for_action(&json!("themePreview")) == RequestKind::Preview);
+        assert!(RequestKind::for_action(&json!("themeInspectGithub")) == RequestKind::Inspect);
+        assert!(RequestKind::for_action(&json!("themeInspectLocal")) == RequestKind::Inspect);
+    }
 
     #[test]
     fn theme_motion_is_per_variant_and_cannot_override_accessibility_preferences() {

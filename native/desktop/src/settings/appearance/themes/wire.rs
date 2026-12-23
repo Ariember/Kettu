@@ -26,6 +26,61 @@ pub(super) struct Manifest {
     pub light: Variant,
     pub dark: Variant,
     pub asset_count: usize,
+    pub listing: Option<ListingMeta>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct ListingMeta {
+    pub id: String,
+    pub version: String,
+    #[allow(dead_code)]
+    pub handle: Option<String>,
+    #[allow(dead_code)]
+    pub official: bool,
+    pub preview_source: String,
+    #[allow(dead_code)]
+    pub modes: Vec<String>,
+    pub parts: Vec<String>,
+    pub has_css: bool,
+    pub has_components: bool,
+    pub contrast_light: usize,
+    pub contrast_dark: usize,
+    pub compatibility_issue: Option<String>,
+    pub required_version: Option<String>,
+    pub compatibility_detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct ThemeInspection {
+    pub source: String,
+    pub url: Option<String>,
+    pub repo: Option<String>,
+    #[serde(rename = "ref")]
+    #[allow(dead_code)]
+    pub ref_name: Option<String>,
+    pub subpath: Option<String>,
+    pub label: Option<String>,
+    pub compatible: bool,
+    pub issue: Option<String>,
+    pub required_version: Option<String>,
+    pub detail: Option<String>,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub format: Option<u8>,
+    pub modes: Vec<String>,
+    pub parts: Vec<String>,
+    pub has_css: bool,
+    pub has_components: bool,
+    #[allow(dead_code)]
+    pub components_count: usize,
+    pub component_problems_count: usize,
+    pub contrast_light: usize,
+    pub contrast_dark: usize,
+    pub unsupported: Vec<String>,
+    pub conflict_with: Option<String>,
+    pub same_source: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -80,6 +135,13 @@ pub(super) struct Entry {
     pub icons: bool,
     pub tweaked: bool,
     pub has_css: bool,
+    #[allow(dead_code)]
+    pub package_css: bool,
+    pub has_components: bool,
+    #[allow(dead_code)]
+    pub components_count: usize,
+    #[allow(dead_code)]
+    pub component_problems_count: usize,
     pub editor: super::manager::Editor,
     pub options: Vec<OptionRow>,
 }
@@ -139,6 +201,7 @@ pub(super) struct Variant {
     pub contrast: Vec<Contrast>,
     pub contrast_count: usize,
     pub darken: Vec<String>,
+    pub cover: Option<u32>,
     pub colors: BTreeMap<String, u32>,
     pub values: BTreeMap<String, f32>,
     pub backgrounds: BTreeMap<String, Picture>,
@@ -337,5 +400,88 @@ mod tests {
         assert!(Arc::ptr_eq(&playing, &p.sound(Scenario::Approval).unwrap()));
         drop(p);
         assert_eq!(playing.as_ref(), b"fixture");
+    }
+
+    #[test]
+    fn listing_preview_manifest_parses_cover_and_metadata() {
+        let pkg = Package::start(json!({
+            "generation": 4,
+            "chosen": "themeaaa23",
+            "name": "Atelier",
+            "installed": [{"id": "kettu", "name": "Kettu", "source": "builtin"}],
+            "assetCount": 1,
+            "light": {"cover": 0, "colors": {"bg-app": 0xffffffffu32}},
+            "dark": {"colors": {"bg-app": 0x111827ffu32}},
+            "listing": {
+                "id": "themeaaa23",
+                "version": "1.2.0",
+                "handle": "kettu",
+                "official": true,
+                "previewSource": "package",
+                "modes": ["light", "dark"],
+                "parts": ["colors", "background", "css"],
+                "hasCss": true,
+                "hasComponents": true,
+                "contrastLight": 1,
+                "contrastDark": 0,
+                "compatibilityIssue": "newer-kettu",
+                "requiredVersion": "0.9.0",
+                "compatibilityDetail": "theme.json"
+            }
+        }))
+        .unwrap();
+        assert_eq!(pkg.manifest.light.cover, Some(0));
+        let meta = pkg.manifest.listing.as_ref().unwrap();
+        assert_eq!(meta.id, "themeaaa23");
+        assert_eq!(meta.preview_source, "package");
+        assert!(meta.has_css);
+        assert!(meta.has_components);
+        assert_eq!(meta.contrast_light, 1);
+        assert_eq!(meta.compatibility_issue.as_deref(), Some("newer-kettu"));
+        assert_eq!(meta.required_version.as_deref(), Some("0.9.0"));
+        assert_eq!(meta.compatibility_detail.as_deref(), Some("theme.json"));
+    }
+
+    #[test]
+    fn theme_inspection_parses_github_compatibility_and_newer_kettu_errors() {
+        let ok: ThemeInspection = serde_json::from_value(json!({
+            "source": "github",
+            "url": "https://github.com/acme/aurora",
+            "repo": "acme/aurora",
+            "compatible": true,
+            "name": "Aurora",
+            "version": "1.0.0",
+            "format": 2,
+            "modes": ["light", "dark"],
+            "parts": ["colors", "css"],
+            "hasCss": true,
+            "hasComponents": true,
+            "componentsCount": 2,
+            "componentProblemsCount": 0,
+            "contrastLight": 0,
+            "contrastDark": 1,
+            "unsupported": ["htmlComponents"],
+            "conflictWith": "Aurora",
+            "sameSource": false
+        }))
+        .unwrap();
+        assert!(ok.compatible);
+        assert_eq!(ok.repo.as_deref(), Some("acme/aurora"));
+        assert!(ok.has_components);
+        assert_eq!(ok.conflict_with.as_deref(), Some("Aurora"));
+
+        let newer: ThemeInspection = serde_json::from_value(json!({
+            "source": "local",
+            "label": "future.json",
+            "compatible": false,
+            "issue": "newer-kettu",
+            "requiredVersion": "0.9.0",
+            "detail": "assets/bg.png"
+        }))
+        .unwrap();
+        assert!(!newer.compatible);
+        assert_eq!(newer.detail.as_deref(), Some("assets/bg.png"));
+        assert_eq!(newer.issue.as_deref(), Some("newer-kettu"));
+        assert_eq!(newer.required_version.as_deref(), Some("0.9.0"));
     }
 }

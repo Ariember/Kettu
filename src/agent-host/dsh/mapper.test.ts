@@ -337,6 +337,39 @@ describe('dsh mapper', () => {
     expect(toolFacts('mcp__probe__ping', {}, CWD).title).toBe('probe: ping')
   })
 
+  it('resolves apply_patch targets for Windows cwds and deduplicates POSIX relative/absolute targets', () => {
+    const patch = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '@@',
+      '-old',
+      '+new',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { input: patch }, 'C:\\work\\app')).toMatchObject({
+      toolKind: 'edit',
+      title: "Edit file 'docs\\guide.md'",
+      locations: [{ path: 'C:\\work\\app\\docs\\guide.md' }],
+      content: [
+        { type: 'diff', path: 'C:\\work\\app\\docs\\guide.md', oldText: 'old', newText: 'new' },
+      ],
+    })
+
+    const dedupPatch = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '*** Update File: /work/app/docs/guide.md',
+      '@@',
+      '-old',
+      '+new',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { input: dedupPatch }, CWD)).toMatchObject({
+      title: "Edit file 'docs/guide.md'",
+      locations: [{ path: '/work/app/docs/guide.md' }],
+    })
+  })
+
   it('reports a step’s tokens and the context window as the session’s usage', () => {
     const { thread, effects } = run([
       [

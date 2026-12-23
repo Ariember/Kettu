@@ -201,7 +201,10 @@ impl Workbench {
                 }
             }
         };
-        if !route.available(self) || !kind.allowed(&self.settings) {
+        if !self.settings.notification_island
+            || !route.available(self)
+            || !kind.allowed(&self.settings)
+        {
             return;
         }
         self.toast = None;
@@ -265,63 +268,137 @@ impl Workbench {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let notices = &self.host.as_ref()?.notifications.other_targets.foreground;
-        let content =
-            notices.visible(Instant::now(), self.is_remote_workspace(), |route, kind| {
+        if !self.settings.notification_island || self.is_remote_workspace() {
+            return None;
+        }
+        let card_width = (width - 48.).clamp(160., 360.);
+        let plugin_lines = self.collect_island_plugin_lines();
+        let notice_entry = self.host.as_ref().and_then(|host| {
+            let notices = &host.notifications.other_targets.foreground;
+            let content = notices.visible(Instant::now(), false, |route, kind| {
                 route.available(self) && kind.allowed(&self.settings)
             })?;
-        let serial = notices.serial;
-        let target = content.latest.clone();
-        let kind = content.first;
+            Some((notices.serial, content))
+        });
+
+        if notice_entry.is_none() && plugin_lines.is_empty() {
+            return None;
+        }
+
         let t = self.theme;
-        let title = content.title(t.zh);
-        let body = kind.body(None, t.zh);
-        let open_label = t.tr("Open", "打开");
-        let open = crate::ui::test_target(row(), "foreground-notice-open")
-            .id("foreground-notice-open")
-            .role(Role::Button)
-            .aria_label(open_label)
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .flex_shrink_0()
-            .h(px(26.))
-            .px(px(9.))
-            .rounded(px(7.))
-            .justify_center()
-            .bg(t.c("bg-subtle"))
-            .hover(|s| s.bg(t.c("bg-selected")))
-            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-            .text_size(px(t.ui - 1.))
-            .text_color(t.c("text-primary"))
-            .font_weight(FontWeight::MEDIUM)
-            .child(open_label)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_foreground_notice(serial, &target, kind, window, cx);
-            }));
-        let dismiss = crate::ui::test_target(row(), "foreground-notice-close")
-            .id("foreground-notice-close")
-            .role(Role::Button)
-            .aria_label(t.tr("Close", "关闭"))
-            .absolute()
-            .right(px(-7.))
-            .top(px(-7.))
-            .size(px(18.))
-            .justify_center()
-            .rounded_full()
-            .border_1()
-            .border_color(t.c("border-default"))
-            .bg(t.c("bg-surface"))
-            .shadow_sm()
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .hover(|s| s.bg(t.c("bg-selected")))
-            .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-            .child(icon("Cancel01Icon", 12., t.c("text-tertiary")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.dismiss_foreground_notice(serial, cx);
-            }));
+        let mut motion_theme = t;
+        motion_theme.reduce_motion = !self.settings.allows_motion(cx.active_window().is_some());
+
+        let notice_card = notice_entry.map(|(serial, content)| {
+            let target = content.latest.clone();
+            let kind = content.first;
+            let title = content.title(t.zh);
+            let body = kind.body(None, t.zh);
+            let open_label = t.tr("Open", "打开");
+            let open = crate::ui::test_target(row(), "foreground-notice-open")
+                .id("foreground-notice-open")
+                .role(Role::Button)
+                .aria_label(open_label)
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .flex_shrink_0()
+                .h(px(26.))
+                .px(px(9.))
+                .rounded(px(7.))
+                .justify_center()
+                .bg(t.c("bg-subtle"))
+                .hover(|s| s.bg(t.c("bg-selected")))
+                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("text-primary"))
+                .font_weight(FontWeight::MEDIUM)
+                .child(open_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_foreground_notice(serial, &target, kind, window, cx);
+                }));
+            let dismiss = crate::ui::test_target(row(), "foreground-notice-close")
+                .id("foreground-notice-close")
+                .role(Role::Button)
+                .aria_label(t.tr("Close", "关闭"))
+                .absolute()
+                .right(px(-7.))
+                .top(px(-7.))
+                .size(px(18.))
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(t.c("border-default"))
+                .bg(t.c("bg-surface"))
+                .shadow_sm()
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .hover(|s| s.bg(t.c("bg-selected")))
+                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                .child(icon("Cancel01Icon", 12., t.c("text-tertiary")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss_foreground_notice(serial, cx);
+                }));
+
+            let card = row()
+                .id("foreground-notice")
+                .role(Role::Alert)
+                .aria_label(format!("{title}. {body}"))
+                .relative()
+                .occlude()
+                .w(px(card_width))
+                .pl(px(12.))
+                .pr(px(16.))
+                .py(px(11.))
+                .gap(px(10.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-surface"))
+                .shadow_md()
+                .when(content.warning, |el| {
+                    el.child(icon("AlertCircleIcon", 15., t.c("warning")))
+                })
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-primary"))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .line_height(px(17.))
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("text-secondary"))
+                                .child(body),
+                        ),
+                )
+                .child(open)
+                .child(dismiss);
+
+            crate::ui::motion::enter(
+                card,
+                ("foreground-notice-enter", serial as usize),
+                (0., 8.),
+                180,
+                motion_theme,
+            )
+        });
+
+        let mut stack = col().gap(px(6.)).items_center();
+        if let Some(card) = notice_card {
+            stack = stack.child(card);
+        }
+        if !plugin_lines.is_empty() {
+            stack = stack.child(self.render_island_plugin_lines(plugin_lines, card_width, cx));
+        }
 
         Some(
             row()
@@ -330,49 +407,7 @@ impl Workbench {
                 .right_0()
                 .bottom(px(32.))
                 .justify_center()
-                .child(
-                    row()
-                        .id("foreground-notice")
-                        .role(Role::Alert)
-                        .aria_label(format!("{title}. {body}"))
-                        .relative()
-                        .occlude()
-                        .w(px((width - 48.).clamp(160., 360.)))
-                        .pl(px(12.))
-                        .pr(px(16.))
-                        .py(px(11.))
-                        .gap(px(10.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .bg(t.c("bg-surface"))
-                        .shadow_md()
-                        .when(content.warning, |el| {
-                            el.child(icon("AlertCircleIcon", 15., t.c("warning")))
-                        })
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .line_height(px(18.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.c("text-primary"))
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .line_height(px(17.))
-                                        .text_size(px(t.ui - 1.))
-                                        .text_color(t.c("text-secondary"))
-                                        .child(body),
-                                ),
-                        )
-                        .child(open)
-                        .child(dismiss),
-                ),
+                .child(stack),
         )
     }
 }

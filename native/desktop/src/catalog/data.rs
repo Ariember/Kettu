@@ -864,15 +864,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             "npx chrome-devtools-mcp@latest",
         ),
         registry(
-            "com.vercel/vercel-mcp",
-            false,
-            TileBrand::Vercel,
-            "Vercel",
-            "vercel",
-            "An MCP server for Vercel",
-            "https://mcp.vercel.com",
-        ),
-        registry(
             "com.gitlab/mcp",
             false,
             TileBrand::GitLab,
@@ -880,6 +871,15 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             "gitlab-org",
             "Official GitLab MCP Server",
             "com.gitlab/mcp",
+        ),
+        registry(
+            "com.vercel/vercel-mcp",
+            false,
+            TileBrand::Vercel,
+            "Vercel",
+            "vercel",
+            "An MCP server for Vercel",
+            "https://mcp.vercel.com",
         ),
         // src/host-services/native-plugins/host.ts — createRemoteDesktopManifestEntry.
         MarketItem {

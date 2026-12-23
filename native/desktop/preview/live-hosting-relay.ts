@@ -3,6 +3,7 @@
 import {
   RELAY_URL,
   WEB_FEATURE,
+  WEBHOOKS_FEATURE,
   hostProfile,
   importRelayKey,
   parseRelayInfo,
@@ -15,6 +16,8 @@ import {
 } from '@shared/remote/relay'
 import { RelayHost, type RelayHostOptions, type RelayStatus } from '@shared/remote/relay-host'
 import { REGION_KEYS } from '@shared/remote/relay-regions'
+import { accessKeyEnd } from '@shared/remote/own-relay'
+import { relayReport, type OwnRelayReport, type RelayReport } from '@shared/remote/status'
 import { webSocketTransport } from '@shared/remote/websocket-transport'
 import { orderedEnabledOwnRelays, type OwnRelayConfig, type SettingsFile } from '@shared/settings'
 import {
@@ -66,6 +69,8 @@ export interface WireHostingPool {
   alias?: string
   pinned?: boolean
   name?: string
+  web?: boolean
+  webhooks?: boolean
   enabled: boolean
   state: RelayState
   connected: number
@@ -75,6 +80,7 @@ export interface WireHostingPool {
 export interface WireHostingRelay {
   mode: Remote['relayMode']
   pools: WireHostingPool[]
+  webhookRelayId?: string | null
   issue?: RelayIssue
   discoverable: boolean
   listed: boolean
@@ -86,6 +92,7 @@ export interface HostingRelayOptions {
   openSocket?: RelayHostOptions['openSocket']
   fetchInfo?: RelayHostOptions['fetchInfo']
   loadRegions?: (options: RemoteRegionsOptions) => Promise<RemoteRegions | null>
+  onOwnRelayFeatures?: (url: string, pin: string | null, features: string[]) => void
 }
 interface Options extends HostingRelayOptions {
   profile: string
@@ -125,6 +132,7 @@ function slotInfo(remote: Remote, slot: string) {
 export function idleRelay(remote: Remote): WireHostingRelay {
   return {
     mode: remote.relayMode,
+    webhookRelayId: remote.webhookRelayId ?? null,
     discoverable: remote.discoverable,
     listed: false,
     measuring: false,
@@ -158,6 +166,8 @@ export class HostingRelays {
   private measuring = false
   private readonly pools = new Map<string, RelaySwitch>()
   private readonly ownKeys = new Map<string, string>()
+  private readonly ownVersions = new WeakMap<RelayHost, string | null>()
+  private readonly ownFeatures = new WeakMap<RelayHost, string[]>()
   private readonly webServers = new WeakSet<RelayHost>()
   private sentRoute: string | undefined
   private lastAccount: string | null = null
@@ -178,6 +188,30 @@ export class HostingRelays {
   }
   get relayId(): string | null {
     return this.id
+  }
+  get relayKey(): RelayKey | null {
+    return this.key
+  }
+  get relayToken(): string | null {
+    return this.grant?.token ?? null
+  }
+  async ensureSigningKey(): Promise<{ key: RelayKey; id: string } | null> {
+    if (this.closed) return null
+    if (this.key && this.id) return { key: this.key, id: this.id }
+    try {
+      await this.options.checkFiles()
+      if (this.closed) return null
+      const identity = await loadRelayKey(this.options.profile, this.options.cipher)
+      const key = await importRelayKey(Buffer.from(identity.privateKey, 'base64'))
+      const id = await relayHostId(key.publicKey)
+      if (this.closed) return null
+      this.key = key
+      this.id = id
+      this.plainTextKey = identity.plainText
+      return { key, id }
+    } catch {
+      return null
+    }
   }
   get connected(): boolean {
     return [...this.pools.values()].some((pool) => (pool.current?.legs().length ?? 0) > 0)
@@ -340,8 +374,12 @@ export class HostingRelays {
           state = this.regions?.offered ? 'no_regions' : 'awaiting_regions'
         } else state = nodes.find((node) => node.state !== 'standby')?.state ?? 'standby'
       }
+      const ownHost = own ? this.pools.get(slot)?.current : undefined
+      const ownFeatures = ownHost ? this.ownFeatures.get(ownHost) : undefined
       return {
         ...info,
+        ...(ownHost && this.webServers.has(ownHost) ? { web: true } : {}),
+        ...(ownFeatures ? { webhooks: ownFeatures.includes(WEBHOOKS_FEATURE) } : {}),
         state,
         connected: connected.length,
         rtt: times.length ? Math.min(...times) : null,
@@ -351,6 +389,7 @@ export class HostingRelays {
     return {
       pools,
       mode: this.remote.relayMode,
+      webhookRelayId: this.remote.webhookRelayId ?? null,
       ...(this.issue ? { issue: this.issue } : {}),
       discoverable: this.remote.discoverable,
       listed:
@@ -358,6 +397,61 @@ export class HostingRelays {
         this.cloudStatus().some((entry) => entry.connection.state === 'connected'),
       measuring: this.measuring,
     }
+  }
+
+  relayReport(): RelayReport {
+    const cloud = this.options.cloud()
+    const signedIn = this.accountId !== null
+    const officialRelays = this.pools.get('official')?.current?.status ?? []
+    const communityRelays = this.pools.get('community')?.current?.status ?? []
+    const relays = this.cloudStatus()
+    const ownRelays: OwnRelayReport[] = this.remote.ownRelays.map((config) => {
+      const host = this.pools.get('own:' + config.id)?.current ?? null
+      const status = host?.status[0]
+      const features = host ? this.ownFeatures.get(host) : undefined
+      return {
+        id: config.id,
+        name: config.name,
+        url: config.url,
+        enabled: config.enabled,
+        pinned: config.pin !== null,
+        version: host ? (this.ownVersions.get(host) ?? null) : null,
+        rtt: host?.legs()[0]?.hostRtt ?? null,
+        web: !!host && this.webServers.has(host),
+        keyEnd: accessKeyEnd(this.ownKeys.get(config.id) ?? null),
+        ...(status?.connection ? { connection: status.connection } : {}),
+        ...(features ? { features } : {}),
+      }
+    })
+    const primaryOwn = ownRelays.find((entry) => entry.enabled !== false) ?? ownRelays[0] ?? null
+    const primaryConfig =
+      this.remote.ownRelays.find((entry) => entry.enabled) ?? this.remote.ownRelays[0] ?? null
+    return relayReport({
+      official: this.remote.relay,
+      officialEnabled: this.remote.officialRelay,
+      communityEnabled: this.remote.communityRelay,
+      mode: this.remote.relayMode,
+      order: this.remote.relayOrder,
+      ownEnabled: this.remote.ownRelayEnabled,
+      cloud,
+      signedIn,
+      relays,
+      officialRelays,
+      communityRelays,
+      ...(this.regions ? { available: this.regions.availableRegions(relays, this.legs()) } : {}),
+      own: primaryConfig ? { url: primaryConfig.url, pin: primaryConfig.pin } : null,
+      ownStatus: primaryOwn
+        ? {
+            version: primaryOwn.version,
+            rtt: primaryOwn.rtt,
+            web: primaryOwn.web,
+            ...(primaryOwn.connection ? { connection: primaryOwn.connection } : {}),
+            ...(primaryOwn.features ? { features: primaryOwn.features } : {}),
+          }
+        : null,
+      keyEnd: primaryOwn?.keyEnd ?? null,
+      ownRelays,
+    })
   }
 
   private changed(): void {
@@ -382,7 +476,13 @@ export class HostingRelays {
       fetchInfo: async (url, pin): Promise<unknown> => {
         const info = await (this.options.fetchInfo ?? readRelayInfo)(url, pin)
         if (own && !this.closed) {
-          if (parseRelayInfo(info)?.features.includes(WEB_FEATURE)) this.webServers.add(host)
+          const parsed = parseRelayInfo(info)
+          this.ownVersions.set(host, parsed?.version ?? null)
+          if (parsed) {
+            this.ownFeatures.set(host, parsed.features)
+            this.options.onOwnRelayFeatures?.(own.url, own.pin ?? null, parsed.features)
+          }
+          if (parsed?.features.includes(WEB_FEATURE)) this.webServers.add(host)
           else this.webServers.delete(host)
         }
         return info

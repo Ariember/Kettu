@@ -49,6 +49,7 @@ import {
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
 import { watchDirectory, type DirectoryWatch } from '../native-watch'
+import { pathKey, samePath } from '../paths'
 import {
   addTokenTotals,
   toolEntryId,
@@ -80,6 +81,8 @@ import {
   PERMISSION_GATE_VARIABLE,
   PERMISSION_MODES_VARIABLE,
   PERMISSION_NONCE_VARIABLE,
+  TOOL_CHECK_TITLE,
+  TOOL_CHECK_VARIABLE,
   PERMISSION_TITLE,
   PLAN_CHECK_TITLE,
   PROJECT_TRUST_VARIABLE,
@@ -136,6 +139,7 @@ import {
   parseModelValue,
   parseScope,
   PI_MODE_KEYS,
+  sameScope,
   type PiMode,
 } from './options'
 import type {
@@ -278,8 +282,9 @@ interface LiveSubagentTail {
   mapper: SessionMapper
   watcher: DirectoryWatch | null
   debounce: ReturnType<typeof setTimeout> | null
-  reading: boolean
+  reading: Promise<void> | null
   pendingRead: boolean
+  pendingEof: boolean
   lastInspectAt: number
   inspectPending: boolean
 }
@@ -395,6 +400,8 @@ interface Session {
   grants: PiSessionGrants
   /** Active permission gate requests awaiting user input, keyed by Pi request id. */
   pendingGates: Map<string, PendingGate>
+  /** Tool calls the user approved when a plugin had them asked, until the gate lets them pass. */
+  approvedTools: Set<string>
   model: PiModel | null
   level: string
   models: PiModel[]
@@ -834,6 +841,7 @@ export class PiConnection implements AgentConnection {
       prePlanMode,
       grants: new PiSessionGrants(this.platform),
       pendingGates: new Map(),
+      approvedTools: new Set(),
       model: null,
       level: 'off',
       models: [],
@@ -1296,7 +1304,7 @@ export class PiConnection implements AgentConnection {
     this.selectedLeaves.delete(copy.id)
     this.named(session, state)
     this.sessions.set(session.id, session)
-    if (copy.file && copy.file !== session.file) {
+    if (copy.file && (!session.file || !samePath(copy.file, session.file, this.platform))) {
       await removeSessionFile(copy.file).catch(() => {})
     }
   }
@@ -1435,7 +1443,12 @@ export class PiConnection implements AgentConnection {
   ): Promise<{ sessions: ListedSession[]; nextCursor: string | null }> {
     if (cwd === null) return { sessions: [], nextCursor: null }
     const real = await realpath(cwd).catch(() => cwd)
-    const all = await listSessionFiles(await this.piFolders(), real, this.dirOf(cwd, real))
+    const all = await listSessionFiles(
+      await this.piFolders(),
+      real,
+      this.dirOf(cwd, real),
+      this.platform,
+    )
     const offset = cursor ? Number.parseInt(cursor, 10) : 0
     const start = Number.isFinite(offset) && offset > 0 ? offset : 0
     return {
@@ -1455,14 +1468,18 @@ export class PiConnection implements AgentConnection {
     if (known && (await isFile(known))) return known
     const real = cwd === null ? null : await realpath(cwd).catch(() => cwd)
     const dir = cwd === null || real === null ? null : this.dirOf(cwd, real)
-    const file = await findSessionFile(await this.piFolders(), real, sessionId, dir)
+    const file = await findSessionFile(await this.piFolders(), real, sessionId, dir, this.platform)
     if (file) this.files.set(sessionId, file)
     return file
   }
 
   /** The folder pi named for the sessions of a working directory, under either of its paths. */
   private dirOf(cwd: string, real: string): string | null {
-    return this.sessionDirs.get(real) ?? this.sessionDirs.get(cwd) ?? null
+    return (
+      this.sessionDirs.get(pathKey(real, this.platform)) ??
+      this.sessionDirs.get(pathKey(cwd, this.platform)) ??
+      null
+    )
   }
 
   register(sessionId: string, target: SessionTarget): void {
@@ -1528,8 +1545,9 @@ export class PiConnection implements AgentConnection {
         }),
         watcher: null,
         debounce: null,
-        reading: false,
+        reading: null,
         pendingRead: false,
+        pendingEof: false,
         lastInspectAt: 0,
         inspectPending: false,
       }
@@ -1804,6 +1822,7 @@ export class PiConnection implements AgentConnection {
         extra[PERMISSION_ENFORCED_VARIABLE] = '1'
         if (session.mode !== null) extra[PERMISSION_MODES_VARIABLE] = '1'
         extra[PERMISSION_NONCE_VARIABLE] = nonce
+        if (this.context.toolPlugins?.()) extra[TOOL_CHECK_VARIABLE] = '1'
         extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
           piAutoAllowTools(session.options.mcpServers ?? []),
         )
@@ -1841,6 +1860,15 @@ export class PiConnection implements AgentConnection {
             extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
               piAutoAllowTools(session.options.mcpServers ?? []),
             )
+          }
+          if (
+            !session.hidden &&
+            this.since(EXTENSION_SINCE) &&
+            this.context.toolPlugins?.() === true
+          ) {
+            permissionNonce ??= randomBytes(32).toString('hex')
+            extra[PERMISSION_NONCE_VARIABLE] = permissionNonce
+            extra[TOOL_CHECK_VARIABLE] = '1'
           }
           if (session.options.projectTrusted === true) {
             extra[PROJECT_TRUST_VARIABLE] = 'yes'
@@ -1978,7 +2006,11 @@ export class PiConnection implements AgentConnection {
   private async handshake(session: Session, proc: Proc, start: Start): Promise<void> {
     const state = await proc.rpc.request<PiState>({ type: 'get_state' }, START_TIMEOUT_MS)
     if (proc.stopping) {
-      if (start.kind === 'fork' && state.sessionFile && state.sessionFile !== start.file) {
+      if (
+        start.kind === 'fork' &&
+        state.sessionFile &&
+        !samePath(state.sessionFile, start.file, this.platform)
+      ) {
         void removeSessionFile(state.sessionFile).catch(() => {})
       }
       throw new PiClosed()
@@ -1992,7 +2024,7 @@ export class PiConnection implements AgentConnection {
       )
     }
     if (start.kind === 'fork' && this.sessions.has(state.sessionId)) {
-      if (state.sessionFile && state.sessionFile !== start.file) {
+      if (state.sessionFile && !samePath(state.sessionFile, start.file, this.platform)) {
         void removeSessionFile(state.sessionFile).catch(() => {})
       }
       throw new AgentRequestError('agent_error', 'Pi fork reused an active session id')
@@ -2107,7 +2139,7 @@ export class PiConnection implements AgentConnection {
     session.file = state.sessionFile ?? null
     if (session.file && !session.hidden) {
       this.files.set(session.id, session.file)
-      this.sessionDirs.set(session.cwd, path.dirname(session.file))
+      this.sessionDirs.set(pathKey(session.cwd, this.platform), path.dirname(session.file))
     }
   }
 
@@ -2122,7 +2154,7 @@ export class PiConnection implements AgentConnection {
   }
 
   private setup(session: Session): SessionSetup {
-    const levels = modelLevels(session.models, session.scope)
+    const levels = modelLevels(session.models)
     return {
       config: this.config(session),
       ...this.harness(),
@@ -3133,7 +3165,7 @@ export class PiConnection implements AgentConnection {
       case 'setStatus':
         if (request.statusKey === SCOPE_STATUS) {
           const scope = parseScope(request.statusText)
-          const changed = scope !== null || session.scope !== null
+          const changed = !sameScope(session.scope, scope)
           session.scope = scope
           // The first one comes before the session is known, and its options carry the scope.
           if (changed && this.sessions.get(session.id) === session) this.pushConfig(session)
@@ -3187,6 +3219,10 @@ export class PiConnection implements AgentConnection {
         }
         if (request.method === 'input' && request.title === EXIT_PLAN_TITLE) {
           void this.handleExitPlan(session, proc, request)
+          return true
+        }
+        if (request.method === 'input' && request.title === TOOL_CHECK_TITLE) {
+          void this.showToPlugins(session, proc, request)
           return true
         }
         if (request.method === 'confirm' && request.title === PERMISSION_TITLE) {
@@ -3308,6 +3344,58 @@ export class PiConnection implements AgentConnection {
   }
 
   /**
+   * Shows a tool Pi is about to run to the plugins that may stop it, and answers with why it must
+   * not run, or with nothing. One the user was asked about and approved passes the permission gate
+   * where the mode would ask about it again.
+   */
+  private async showToPlugins(session: Session, proc: Proc, request: PiUiRequest): Promise<void> {
+    const payload = parsePermissionGatePayload(request.placeholder)
+    const target = this.targets.get(session.id)
+    const goesOn = (): void => proc.rpc.answer(request.id, { cancelled: true })
+    if (
+      proc.permissionNonce === null ||
+      session.hidden ||
+      session.collected !== null ||
+      session.proc !== proc ||
+      proc.stopping ||
+      !payload ||
+      !sameNonce(proc.permissionNonce, payload.nonce) ||
+      !target?.beforeTool ||
+      !target.hasToolPlugins?.()
+    ) {
+      goesOn()
+      return
+    }
+    const abort = new AbortController()
+    const dialog = { abort, proc, answered: false }
+    session.dialogs.set(request.id, dialog)
+    try {
+      const permission = await buildPiPermission(payload, session.cwd, {
+        homeDir: this.homeDir(),
+        platform: this.platform,
+      })
+      const answer = await target.beforeTool(
+        this.buildPiPermissionRequest(target, request.id, payload, permission, permission.options),
+        abort.signal,
+      )
+      if (dialog.answered) return
+      dialog.answered = true
+      if (answer && 'stop' in answer) proc.rpc.answer(request.id, { value: answer.stop })
+      else {
+        if (answer && payload.toolCallId) session.approvedTools.add(payload.toolCallId)
+        goesOn()
+      }
+    } catch {
+      if (dialog.answered) return
+      dialog.answered = true
+      // A plugin that fails lets the tool go on; this is a check that was cut off.
+      proc.rpc.answer(request.id, { value: 'Kettu could not finish checking this tool call' })
+    } finally {
+      session.dialogs.delete(request.id)
+    }
+  }
+
+  /**
    * Handles a tool permission gate request from Kettu's Pi extension (`tool_call` hook).
    * Validates the per-process nonce, evaluates Kettu's active permission mode (`default`,
    * `accept-edits`, `auto`, `full-access`), resolves canonical tool locations, and routes any
@@ -3365,6 +3453,12 @@ export class PiConnection implements AgentConnection {
           permission,
           this.policyContext(session, policyMode, homeDir),
         )
+        const approved = session.approvedTools.delete(payload.toolCallId)
+        if (decision.action === 'ask' && approved) {
+          dialogEntry.answered = true
+          proc.rpc.answer(request.id, { confirmed: true })
+          return
+        }
         if (decision.action === 'allow') {
           let confirmed = true
           if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
@@ -4120,51 +4214,73 @@ export class PiConnection implements AgentConnection {
   }
 
   private async syncWatchedSubagent(tail: LiveSubagentTail, eof: boolean): Promise<void> {
-    if (!tail.file || !this.subagentWatchers.has(tail.sessionId)) return
+    if (!tail.file || this.subagentWatchers.get(tail.sessionId) !== tail) return
+    // A foreground load must await the read queued behind a watcher. Preserve
+    // a final read request so a last line without a newline is not lost.
     if (tail.reading) {
       tail.pendingRead = true
-      return
+      tail.pendingEof ||= eof
+      return tail.reading
     }
-    tail.reading = true
+    tail.reading = this.drainSubagentReads(tail, tail.file, eof)
+    return tail.reading
+  }
+
+  private async drainSubagentReads(
+    tail: LiveSubagentTail,
+    file: string,
+    eof: boolean,
+  ): Promise<void> {
     try {
-      const result = await readPiSessionEntriesFrom(tail.file, tail.offset, eof)
-      tail.offset = result.nextOffset
-      if (result.entries.length === 0) return
-
-      let toEmit = result.entries
-      if (!tail.forkResolved) {
-        const parent = this.sessions.get(tail.parentSessionId)
-        const parentFile =
-          (await this.fileOf(tail.parentSessionId, tail.cwd || null)) ?? parent?.file ?? null
-        const parentIds = parentFile ? await this.readParentEntryIds(parentFile) : new Set<string>()
-        const filtered = filterForkedSubagentEntries(result.entries, parentIds, tail.isFork)
-        tail.skippedParentCount += filtered.skippedParentCount
-        toEmit = filtered.entries
-        if (
-          toEmit.length > 0 ||
-          result.entries.length > filtered.skippedParentCount ||
-          (!tail.isFork && filtered.skippedParentCount === 0)
-        ) {
-          tail.forkResolved = true
-        }
-      } else {
-        toEmit = result.entries.filter((entry) => entry.type !== 'session_info')
-      }
-
-      for (const entry of toEmit) {
-        if (entry.type === 'session_info') continue
-        this.deliver(tail.sessionId, (ctx) => tail.mapper.entry(entry, ctx))
-      }
-      const model = extractModelFromEntries(toEmit)
-      if (model) {
-        this.deliver(tail.sessionId, (ctx) => subagentModelPatch(ctx, model))
-      }
-    } finally {
-      tail.reading = false
-      if (tail.pendingRead && this.subagentWatchers.has(tail.sessionId)) {
+      do {
         tail.pendingRead = false
-        void this.syncWatchedSubagent(tail, eof)
+        eof ||= tail.pendingEof
+        tail.pendingEof = false
+        await this.readSubagentTail(tail, file, eof)
+      } while (tail.pendingRead && this.subagentWatchers.get(tail.sessionId) === tail)
+    } finally {
+      tail.reading = null
+    }
+  }
+
+  private async readSubagentTail(
+    tail: LiveSubagentTail,
+    file: string,
+    eof: boolean,
+  ): Promise<void> {
+    const result = await readPiSessionEntriesFrom(file, tail.offset, eof)
+    if (this.subagentWatchers.get(tail.sessionId) !== tail) return
+    tail.offset = result.nextOffset
+    if (result.entries.length === 0) return
+
+    let toEmit: typeof result.entries
+    if (!tail.forkResolved) {
+      const parent = this.sessions.get(tail.parentSessionId)
+      const parentFile =
+        (await this.fileOf(tail.parentSessionId, tail.cwd || null)) ?? parent?.file ?? null
+      const parentIds = parentFile ? await this.readParentEntryIds(parentFile) : new Set<string>()
+      const filtered = filterForkedSubagentEntries(result.entries, parentIds, tail.isFork)
+      tail.skippedParentCount += filtered.skippedParentCount
+      toEmit = filtered.entries
+      if (
+        toEmit.length > 0 ||
+        result.entries.length > filtered.skippedParentCount ||
+        (!tail.isFork && filtered.skippedParentCount === 0)
+      ) {
+        tail.forkResolved = true
       }
+    } else {
+      toEmit = result.entries.filter((entry) => entry.type !== 'session_info')
+    }
+
+    if (this.subagentWatchers.get(tail.sessionId) !== tail) return
+    for (const entry of toEmit) {
+      if (entry.type === 'session_info') continue
+      this.deliver(tail.sessionId, (ctx) => tail.mapper.entry(entry, ctx))
+    }
+    const model = extractModelFromEntries(toEmit)
+    if (model) {
+      this.deliver(tail.sessionId, (ctx) => subagentModelPatch(ctx, model))
     }
   }
 

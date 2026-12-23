@@ -242,4 +242,33 @@ describe('search message diff extraction', () => {
       'Cafe\u0301 target',
     )
   })
+
+  it('ignores entries with missing, null, or empty entry IDs', () => {
+    const emptyId: ThreadEntry = {
+      kind: 'agent',
+      id: '',
+      markdown: 'Valid text with empty id',
+      attachments: [],
+      streaming: false,
+    }
+    const nullId: ThreadEntry = {
+      kind: 'agent',
+      id: null as unknown as string,
+      markdown: 'Valid text with null id',
+      attachments: [],
+      streaming: false,
+    }
+    expect(indexedMessage(0, emptyId)).toBeNull()
+    expect(indexedMessage(1, nullId)).toBeNull()
+    expect(
+      messageChanges([
+        { pos: 0, entry: emptyId },
+        { pos: 1, entry: nullId },
+      ]),
+    ).toEqual({
+      upserts: [],
+      removed: [0, 1],
+      deferred: [],
+    })
+  })
 })

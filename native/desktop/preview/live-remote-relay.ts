@@ -8,7 +8,13 @@ import { clearTimeout, setTimeout } from 'node:timers'
 import { AccountServiceError } from '@shared/account-api'
 import { RegionTimes } from '@shared/remote/region-source'
 import { isRegionId } from '@shared/remote/relay-regions'
-import type { DiscoveredHost, DiscoveredHosts } from '@shared/remote/discovery'
+import {
+  MAX_GROUP_HOSTS,
+  MIN_GROUP_HOSTS,
+  newPairGroup,
+  type DiscoveredHost,
+  type DiscoveredHosts,
+} from '@shared/remote/discovery'
 import { PAIRING_URL } from '@shared/remote/pairing'
 import { isAccountId } from '@shared/remote/protocol'
 import {
@@ -499,6 +505,118 @@ export class LiveRemoteRelay {
       this.activePairIds.delete(pairId)
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }
+  }
+
+  pairGroup(
+    pairs: ReadonlyArray<{ pairId: number; candidateId: string }>,
+    model: string,
+  ): ReadonlyMap<number, string> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!Array.isArray(pairs) || pairs.length < MIN_GROUP_HOSTS || pairs.length > MAX_GROUP_HOSTS) {
+      throw new PreviewError('invalid_request')
+    }
+    if (
+      typeof model !== 'string' ||
+      model.length > MAX_MODEL_CHARS ||
+      hasControlOrSurrogate(model)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    if (!this.enabled || !this.grant) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (!this.safeCloudEnabled()) {
+      this.revokeAndFail('cloud_disabled', { notify: 'sync' })
+      throw new PreviewError('operation_restricted')
+    }
+    const currentAccount = this.safeRelayAccountId()
+    if (currentAccount === null) {
+      this.revokeAndFail('signed_out', { notify: 'sync' })
+      throw new PreviewError('auth_required')
+    }
+    if (currentAccount !== this.grant.account) {
+      this.revokeAndFail('signed_out', { notify: 'sync' })
+      throw new PreviewError('conflict')
+    }
+    if (this.now() >= this.grant.expiresAt) {
+      this.revokeAndFail('expired', { notify: 'sync' })
+      throw new PreviewError('auth_required')
+    }
+    const client = this.safeClient()
+    if (!client || typeof client.pairDiscovered !== 'function') {
+      throw new PreviewError('session_not_started')
+    }
+
+    const seenPairIds = new Set<number>()
+    const seenCandidates = new Set<string>()
+    const seenRelayIds = new Set<string>()
+    const resolved: Array<{ pairId: number; entry: StoredCandidate }> = []
+    for (const item of pairs) {
+      if (
+        !item ||
+        typeof item.pairId !== 'number' ||
+        !Number.isSafeInteger(item.pairId) ||
+        item.pairId < 1 ||
+        seenPairIds.has(item.pairId)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      if (
+        typeof item.candidateId !== 'string' ||
+        item.candidateId.length === 0 ||
+        item.candidateId.length > MAX_CANDIDATE_ID_CHARS ||
+        hasControlOrSurrogate(item.candidateId) ||
+        seenCandidates.has(item.candidateId)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      const entry = this.candidatesByOpaqueId.get(item.candidateId)
+      if (!entry) {
+        throw new PreviewError('not_found')
+      }
+      if (
+        !isRelayHostId(entry.relayId) ||
+        seenRelayIds.has(entry.relayId) ||
+        this.isAlreadyPaired(client, entry)
+      ) {
+        this.candidatesByOpaqueId.delete(item.candidateId)
+        this.wireCandidates = this.wireCandidates.filter((wire) => wire.id !== item.candidateId)
+        throw new PreviewError('conflict')
+      }
+      seenPairIds.add(item.pairId)
+      seenCandidates.add(item.candidateId)
+      seenRelayIds.add(entry.relayId)
+      resolved.push({ pairId: item.pairId, entry })
+    }
+
+    const group = newPairGroup(resolved.map((item) => item.entry.relayId))
+    this.pairDiscoveryUntil = Math.max(
+      this.pairDiscoveryUntil,
+      this.now() + this.infoTimeoutMs + this.hostsTimeoutMs,
+    )
+    const started: number[] = []
+    const relayIdByPair = new Map<number, string>()
+    try {
+      for (const { pairId, entry } of resolved) {
+        this.trackPairId(pairId)
+        client.pairDiscovered(pairId, entry.relayId, this.cachedOwnKey, model, group)
+        started.push(pairId)
+        relayIdByPair.set(pairId, entry.relayId)
+      }
+    } catch (error) {
+      for (const { pairId } of resolved) {
+        this.activePairIds.delete(pairId)
+      }
+      for (const pairId of started) {
+        try {
+          client.closePairing?.(pairId)
+        } catch {
+          // Best-effort rollback on partial batch start failure.
+        }
+      }
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    return relayIdByPair
   }
 
   close(): void {

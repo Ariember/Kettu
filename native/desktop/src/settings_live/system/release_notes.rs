@@ -9,19 +9,19 @@ use crate::{
     },
     ui::{Theme, col, icon, row},
 };
-use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, img, prelude::*, px};
+use gpui::{Context, Div, FocusHandle, FontWeight, Stateful, Window, div, img, prelude::*, px};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 const VERSION: &str = env!("KETTU_APP_VERSION");
 const REPO: &str = "https://github.com/Ariember/Kettu";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Highlight {
     title: Option<String>,
     line: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Change {
     category: String,
     area: Option<String>,
@@ -29,7 +29,7 @@ struct Change {
     body: String,
     prs: Vec<u32>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Notes {
     version: String,
     date: Option<String>,
@@ -45,18 +45,95 @@ struct Notes {
     lines: Vec<String>,
 }
 
-fn parse(result: &Result<Value, String>) -> Option<Notes> {
-    let notes: Notes = serde_json::from_value(result.as_ref().ok()?.clone()).ok()?;
-    let version = VERSION.trim_start_matches(['v', 'V']);
-    (notes.version == version
-        && notes.development == (version == "0.0.0")
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RangePayload {
+    version: String,
+    #[serde(default)]
+    from_version: Option<String>,
+    #[serde(default)]
+    to_version: Option<String>,
+    #[serde(default)]
+    development: bool,
+    #[serde(default)]
+    partial: bool,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    stale: bool,
+    releases: Vec<Notes>,
+}
+
+struct LoadedNotes {
+    from_version: Option<String>,
+    to_version: String,
+    development: bool,
+    partial: bool,
+    truncated: bool,
+    stale: bool,
+    releases: Vec<Notes>,
+}
+
+fn valid_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+}
+
+fn valid_notes_entry(notes: &Notes) -> bool {
+    valid_version(&notes.version)
         && notes.items.len() <= 4096
         && notes.lines.len() <= 8192
         && notes.items.iter().all(|item| {
             matches!(item.category.as_str(), "added" | "improved" | "fixed")
                 && !item.prs.contains(&0)
-        }))
-    .then_some(notes)
+        })
+}
+
+fn parse(result: &Result<Value, String>, expected_to: &str) -> Option<LoadedNotes> {
+    let raw = result.as_ref().ok()?;
+    let expected = expected_to.trim_start_matches(['v', 'V']);
+    if !valid_version(expected) {
+        return None;
+    }
+    if raw.get("releases").is_some() {
+        let range: RangePayload = serde_json::from_value(raw.clone()).ok()?;
+        let to_version = range.to_version.unwrap_or_else(|| range.version.clone());
+        let valid_from = range.from_version.as_deref().is_none_or(valid_version);
+        if to_version != expected
+            || !valid_from
+            || range.development != (expected == "0.0.0")
+            || range.releases.len() > 50
+            || !range.releases.iter().all(valid_notes_entry)
+        {
+            return None;
+        }
+        return Some(LoadedNotes {
+            from_version: range.from_version,
+            to_version,
+            development: range.development,
+            partial: range.partial,
+            truncated: range.truncated,
+            stale: range.stale || range.releases.iter().any(|r| r.stale),
+            releases: range.releases,
+        });
+    }
+    let notes: Notes = serde_json::from_value(raw.clone()).ok()?;
+    (notes.version == expected
+        && notes.development == (expected == "0.0.0")
+        && valid_notes_entry(&notes))
+    .then(|| LoadedNotes {
+        from_version: None,
+        to_version: notes.version.clone(),
+        development: notes.development,
+        partial: false,
+        truncated: false,
+        stale: notes.stale,
+        releases: vec![notes],
+    })
 }
 
 pub(super) struct Dialog {
@@ -64,21 +141,28 @@ pub(super) struct Dialog {
     previous: Option<FocusHandle>,
     epoch: usize,
     token: Option<u32>,
-    notes: Option<Notes>,
+    from_version: Option<String>,
+    to_version: String,
+    /// `None` renders all releases continuously; `Some(i)` selects `releases[i]`.
+    selected: Option<usize>,
+    loaded: Option<LoadedNotes>,
 }
 
 fn release_link(version: &str) -> String {
     let version = version.trim_start_matches(['v', 'V']);
-    if version == "0.0.0"
-        || version.is_empty()
-        || version.contains("..")
-        || !version
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
-    {
+    if version == "0.0.0" || !valid_version(version) {
         return format!("{REPO}/releases");
     }
     format!("{REPO}/releases/tag/v{version}")
+}
+
+fn compare_link(from_version: &str, to_version: &str) -> String {
+    let from = from_version.trim_start_matches(['v', 'V']);
+    let to = to_version.trim_start_matches(['v', 'V']);
+    if from == "0.0.0" || to == "0.0.0" || !valid_version(from) || !valid_version(to) {
+        return format!("{REPO}/releases");
+    }
+    format!("{REPO}/compare/v{from}...v{to}")
 }
 
 impl Workbench {
@@ -89,8 +173,53 @@ impl Workbench {
         let target = match pr {
             Some(id) if id > 0 => format!("{REPO}/issues/{id}"),
             Some(_) => return,
-            None => release_link(VERSION),
+            None => {
+                let active_version = self
+                    .live_settings
+                    .system
+                    .notes
+                    .as_ref()
+                    .map(|dialog| {
+                        dialog
+                            .loaded
+                            .as_ref()
+                            .and_then(|loaded| {
+                                dialog
+                                    .selected
+                                    .and_then(|idx| loaded.releases.get(idx))
+                                    .or_else(|| loaded.releases.first())
+                            })
+                            .map_or(dialog.to_version.as_str(), |n| n.version.as_str())
+                    })
+                    .unwrap_or(VERSION);
+                release_link(active_version)
+            }
         };
+        #[cfg(feature = "visual-tests")]
+        if let Some(intercepted) = &mut self.links.intercepted {
+            intercepted.push(target);
+            return;
+        }
+        cx.open_url(&target);
+    }
+
+    fn open_release_compare_link(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.live_settings.system.notes.as_ref() else {
+            return;
+        };
+        let from = dialog
+            .loaded
+            .as_ref()
+            .and_then(|l| l.from_version.as_deref())
+            .or(dialog.from_version.as_deref());
+        let to = dialog
+            .loaded
+            .as_ref()
+            .map_or(dialog.to_version.as_str(), |l| l.to_version.as_str());
+        let Some(from) = from else {
+            return;
+        };
+        let target = compare_link(from, to);
         #[cfg(feature = "visual-tests")]
         if let Some(intercepted) = &mut self.links.intercepted {
             intercepted.push(target);
@@ -109,9 +238,37 @@ impl Workbench {
     }
 
     pub(crate) fn open_installed_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let installed = VERSION.trim_start_matches(['v', 'V']).to_owned();
+        let updated_from = if installed != "0.0.0" {
+            self.live_settings
+                .system
+                .desktop_update
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.updated_from.clone())
+        } else {
+            None
+        };
+        self.open_release_notes_range(updated_from, installed, window, cx);
+    }
+
+    pub(crate) fn open_release_notes_range(
+        &mut self,
+        from_version: Option<String>,
+        to_version: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_show_notes() || self.live_settings.system.notes.is_some() {
             return;
         }
+        let clean_to = to_version.trim_start_matches(['v', 'V']).to_owned();
+        if !valid_version(&clean_to) {
+            return;
+        }
+        let clean_from = from_version
+            .map(|v| v.trim_start_matches(['v', 'V']).to_owned())
+            .filter(|v| valid_version(v) && v != &clean_to);
         let previous = window.focused(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -120,31 +277,48 @@ impl Workbench {
             previous,
             epoch: self.settings.scroll_epoch,
             token: None,
-            notes: None,
+            from_version: clean_from,
+            to_version: clean_to,
+            selected: Some(0),
+            loaded: None,
         });
         self.get_notes(false, cx);
     }
 
     fn get_notes(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        if !self.can_show_notes()
-            || self
-                .live_settings
-                .system
-                .notes
-                .as_ref()
-                .is_none_or(|d| d.token.is_some())
-        {
+        if !self.can_show_notes() {
             return;
         }
-        let token = self.send_service(
-            "settings",
-            self.active,
-            json!({"action":"releaseNotes","refresh":refresh}),
-            cx,
-        );
+        let Some((from_version, to_version)) = self
+            .live_settings
+            .system
+            .notes
+            .as_ref()
+            .filter(|d| d.token.is_none())
+            .map(|d| (d.from_version.clone(), d.to_version.clone()))
+        else {
+            return;
+        };
+        let installed = VERSION.trim_start_matches(['v', 'V']);
+        let payload = if from_version.is_none() && to_version == installed {
+            json!({"action":"releaseNotes","refresh":refresh})
+        } else {
+            let mut obj = json!({
+                "action": "releaseNotes",
+                "refresh": refresh,
+                "range": true,
+                "toVersion": to_version,
+            });
+            if let Some(from) = from_version {
+                obj["fromVersion"] = json!(from);
+            }
+            obj
+        };
+        let token = self.send_service("settings", self.active, payload, cx);
         if let Some(dialog) = &mut self.live_settings.system.notes {
             dialog.token = token;
-            dialog.notes = None;
+            dialog.loaded = None;
+            dialog.selected = Some(0);
         }
         cx.notify()
     }
@@ -165,7 +339,8 @@ impl Workbench {
             return false;
         };
         dialog.token = None;
-        dialog.notes = parse(result);
+        dialog.loaded = parse(result, &dialog.to_version);
+        dialog.selected = Some(0);
         cx.notify();
         true
     }
@@ -203,8 +378,8 @@ impl Workbench {
             .system
             .notes
             .as_ref()
-            .and_then(|dialog| dialog.notes.as_ref())
-            .is_some_and(|notes| !notes.items.is_empty())
+            .and_then(|dialog| dialog.loaded.as_ref())
+            .is_some_and(|loaded| loaded.releases.iter().any(|notes| !notes.items.is_empty()))
     }
 
     pub(crate) fn installed_notes_open(&self) -> bool {
@@ -240,21 +415,58 @@ impl Workbench {
     ) -> Option<Div> {
         let dialog = self.live_settings.system.notes.as_ref()?;
         let t = self.theme;
-        let version = VERSION.trim_start_matches(['v', 'V']);
-        let title = t
-            .setting("updates:releaseNotes.title")
-            .replace("{{version}}", version);
-        let eyebrow = dialog
-            .notes
+        let active_release = dialog.loaded.as_ref().and_then(|loaded| {
+            dialog
+                .selected
+                .and_then(|idx| loaded.releases.get(idx))
+                .or_else(|| loaded.releases.first())
+        });
+        let display_version = active_release
+            .map(|r| r.version.as_str())
+            .unwrap_or(dialog.to_version.as_str());
+        let from_version = dialog
+            .loaded
             .as_ref()
-            .and_then(|n| n.date.as_deref())
-            .map_or_else(
+            .and_then(|l| l.from_version.as_deref())
+            .or(dialog.from_version.as_deref());
+        let release_count = dialog.loaded.as_ref().map_or(0, |l| l.releases.len());
+        let title = if dialog.selected.is_none() && release_count > 1 {
+            if t.zh {
+                format!("跨版本更新说明 · 共 {release_count} 个版本")
+            } else {
+                format!("Release notes · {release_count} releases")
+            }
+        } else {
+            t.setting("updates:releaseNotes.title")
+                .replace("{{version}}", display_version)
+        };
+        let eyebrow = if let Some(from) = from_version
+            && release_count > 1
+        {
+            let base = if t.zh {
+                format!(
+                    "v{from} → v{} · 共 {release_count} 个版本",
+                    dialog.to_version
+                )
+            } else {
+                format!(
+                    "v{from} → v{} · {release_count} releases",
+                    dialog.to_version
+                )
+            };
+            match active_release.and_then(|n| n.date.as_deref()) {
+                Some(date) if dialog.selected.is_some() => format!("{base} · {date}"),
+                _ => base,
+            }
+        } else {
+            active_release.and_then(|n| n.date.as_deref()).map_or_else(
                 || t.setting("updates:releaseNotes.eyebrow.about").to_owned(),
                 |date| {
                     t.setting("updates:releaseNotes.eyebrow.aboutDated")
                         .replace("{{date}}", date)
                 },
-            );
+            )
+        };
         let close = t.setting("updates:close");
         let header = row()
             .flex_none()
@@ -298,6 +510,59 @@ impl Workbench {
                 .justify_center()
                 .child(icon("Cancel01Icon", 16., t.c("shell-muted"))),
             );
+
+        let version_tabs = dialog
+            .loaded
+            .as_ref()
+            .filter(|loaded| loaded.releases.len() > 1)
+            .map(|loaded| {
+                let mut tabs = row()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .px(px(28.))
+                    .pb(px(8.))
+                    .border_b(px(0.5))
+                    .border_color(t.c("border-subtle"));
+                let all_active = dialog.selected.is_none();
+                let all_label = if t.zh {
+                    format!("全部 ({})", loaded.releases.len())
+                } else {
+                    format!("All ({})", loaded.releases.len())
+                };
+                tabs = tabs.child(version_tab_btn(
+                    t,
+                    "release-notes-tab-all",
+                    &all_label,
+                    all_active,
+                    cx,
+                    |this, _, cx| {
+                        if let Some(d) = &mut this.live_settings.system.notes {
+                            d.selected = None;
+                            cx.notify();
+                        }
+                    },
+                ));
+                for (index, release) in loaded.releases.iter().enumerate() {
+                    let selected = dialog.selected == Some(index);
+                    let label = format!("v{}", release.version);
+                    tabs = tabs.child(version_tab_btn(
+                        t,
+                        gpui::SharedString::from(format!("release-notes-tab-{index}")),
+                        &label,
+                        selected,
+                        cx,
+                        move |this, _, cx| {
+                            if let Some(d) = &mut this.live_settings.system.notes {
+                                d.selected = Some(index);
+                                cx.notify();
+                            }
+                        },
+                    ));
+                }
+                tabs
+            });
+
         let mut main = col()
             .id("release-notes-scroll")
             .min_h_0()
@@ -311,25 +576,73 @@ impl Workbench {
             main = main.child(
                 div().min_h(px(138.)).text_color(t.c("shell-muted")).child(
                     t.setting("updates:releaseNotes.loadingMeta")
-                        .replace("{{version}}", version),
+                        .replace("{{version}}", &dialog.to_version),
                 ),
             );
-        } else if let Some(notes) = &dialog.notes {
-            if notes.stale {
+        } else if let Some(loaded) = &dialog.loaded {
+            if loaded.stale || loaded.partial || loaded.truncated {
+                let warn_msg = if loaded.partial {
+                    t.tr(
+                        "Some intermediate releases could not be fetched; showing available cached notes.",
+                        "部分中间版本的更新说明暂未拉取成功，当前显示已获取与缓存的说明。",
+                    )
+                } else if loaded.truncated {
+                    t.tr(
+                        "Showing the most recent releases in this range. Open GitHub for the full comparison.",
+                        "当前展示该区间内最新的部分版本，完整变更请前往 GitHub 查看。",
+                    )
+                } else {
+                    t.tr(
+                        "Showing saved notes. The latest check failed.",
+                        "检查失败，当前显示缓存的说明。",
+                    )
+                };
                 main = main.child(
                     row()
                         .gap(px(8.))
                         .flex_wrap()
                         .justify_between()
                         .text_color(t.c("settings-warn-ink"))
-                        .child(t.tr(
-                            "Showing saved notes. The latest check failed.",
-                            "检查失败，当前显示缓存的说明。",
-                        ))
+                        .child(warn_msg)
                         .child(retry(t, cx)),
                 );
             }
-            main = main.child(content(t, notes, cx));
+            if loaded.development || loaded.releases.is_empty() {
+                main = main.child(
+                    div().text_color(t.c("shell-muted")).child(
+                        t.setting("updates:releaseNotes.empty")
+                            .replace("{{version}}", &loaded.to_version),
+                    ),
+                );
+            } else if let Some(index) = dialog.selected {
+                if let Some(notes) = loaded.releases.get(index) {
+                    main = main.child(content(t, notes, index, cx));
+                }
+            } else {
+                for (index, notes) in loaded.releases.iter().enumerate() {
+                    let heading = match notes.date.as_deref() {
+                        Some(date) => format!("v{} · {date}", notes.version),
+                        None => format!("v{}", notes.version),
+                    };
+                    let mut block = col().gap(px(10.)).flex_none();
+                    if index > 0 {
+                        block = block
+                            .pt(px(14.))
+                            .border_t(px(0.5))
+                            .border_color(t.c("border-subtle"));
+                    }
+                    block = block
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("shell-ink"))
+                                .child(heading),
+                        )
+                        .child(content(t, notes, index, cx));
+                    main = main.child(block);
+                }
+            }
         } else {
             main = main.child(
                 col()
@@ -343,7 +656,7 @@ impl Workbench {
                             .text_color(t.c("danger"))
                             .child(
                                 t.setting("updates:releaseNotes.errorLoadTitle")
-                                    .replace("{{version}}", version),
+                                    .replace("{{version}}", &dialog.to_version),
                             ),
                     )
                     .child(t.tr(
@@ -353,6 +666,28 @@ impl Workbench {
                     .child(row().child(retry(t, cx))),
             );
         }
+        let mut left_links = row().gap(px(8.)).flex_wrap().child(
+            ghost_btn(
+                t,
+                "release-notes-github",
+                t.setting("updates:releaseNotes.fullNotesOnGitHub"),
+                cx,
+                |this, _, cx| this.open_release_link(None, cx),
+            )
+            .child(icon("ArrowUpRight01Icon", 13., t.c("shell-muted"))),
+        );
+        if from_version.is_some() {
+            left_links = left_links.child(
+                ghost_btn(
+                    t,
+                    "release-notes-compare",
+                    t.tr("Compare on GitHub", "在 GitHub 对比变更"),
+                    cx,
+                    |this, _, cx| this.open_release_compare_link(cx),
+                )
+                .child(icon("ArrowUpRight01Icon", 13., t.c("shell-muted"))),
+            );
+        }
         let footer = row()
             .flex_none()
             .flex_wrap()
@@ -360,16 +695,7 @@ impl Workbench {
             .gap(px(8.))
             .px(px(20.))
             .py(px(16.))
-            .child(
-                ghost_btn(
-                    t,
-                    "release-notes-github",
-                    t.setting("updates:releaseNotes.fullNotesOnGitHub"),
-                    cx,
-                    |this, _, cx| this.open_release_link(None, cx),
-                )
-                .child(icon("ArrowUpRight01Icon", 13., t.c("shell-muted"))),
-            )
+            .child(left_links)
             .child(secondary_btn(
                 t,
                 "release-notes-done",
@@ -393,6 +719,7 @@ impl Workbench {
             .text_color(t.c("shell-ink"))
             .shadow(crate::ui::dialog_shadow(t))
             .child(header)
+            .children(version_tabs)
             .child(main)
             .child(footer);
         Some(
@@ -439,7 +766,42 @@ fn retry(t: Theme, cx: &mut Context<Workbench>) -> gpui::Stateful<Div> {
     )
 }
 
-fn content(t: Theme, notes: &Notes, cx: &mut Context<Workbench>) -> Div {
+fn version_tab_btn(
+    t: Theme,
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    active: bool,
+    cx: &mut Context<Workbench>,
+    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(999.))
+        .text_size(px(t.ui - 1.5))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if active {
+            t.c("shell-accent-soft")
+        } else {
+            t.c("bg-subtle")
+        })
+        .text_color(if active {
+            t.c("control-on")
+        } else {
+            t.c("shell-muted")
+        })
+        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("shell-ink")))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(gpui::SharedString::from(label.to_owned()))
+}
+
+fn content(t: Theme, notes: &Notes, release_idx: usize, cx: &mut Context<Workbench>) -> Div {
     let mut body = col().gap(px(14.)).flex_none();
     if notes.items.is_empty() && notes.lines.is_empty() && notes.highlight.is_none() {
         return body.child(
@@ -534,7 +896,9 @@ fn content(t: Theme, notes: &Notes, cx: &mut Context<Workbench>) -> Div {
                 links = links.child(
                     ghost_btn(
                         t,
-                        gpui::SharedString::from(format!("release-pr-{index}-{order}")),
+                        gpui::SharedString::from(format!(
+                            "release-pr-{release_idx}-{index}-{order}"
+                        )),
                         &format!("#{pr}"),
                         cx,
                         move |this, _, cx| this.open_release_link(Some(pr), cx),
@@ -585,8 +949,58 @@ mod tests {
     fn release_body_must_match_installed_version() {
         let version = VERSION.trim_start_matches(['v', 'V']);
         let mut data = json!({"version":version,"development":version=="0.0.0"});
-        assert!(parse(&Ok(data.clone())).is_some());
+        assert!(parse(&Ok(data.clone()), version).is_some());
         data["version"] = json!("different");
-        assert!(parse(&Ok(data)).is_none());
+        assert!(parse(&Ok(data), version).is_none());
+    }
+
+    #[test]
+    fn parses_cross_version_release_range_and_sanitizes_compare_links() {
+        let range = json!({
+            "action": "releaseNotes",
+            "version": "0.1.3",
+            "fromVersion": "0.1.0",
+            "toVersion": "0.1.3",
+            "partial": false,
+            "truncated": false,
+            "stale": false,
+            "releases": [
+                {
+                    "version": "0.1.3",
+                    "date": "2026-04-03",
+                    "stale": false,
+                    "items": [{"category": "added", "area": "Updates", "lead": "Skip", "body": "Skip support", "prs": [103]}],
+                    "lines": []
+                },
+                {
+                    "version": "0.1.2",
+                    "date": "2026-04-02",
+                    "stale": false,
+                    "items": [{"category": "fixed", "area": "Updates", "lead": null, "body": "Idle restart", "prs": [102]}],
+                    "lines": []
+                }
+            ]
+        });
+        let loaded = parse(&Ok(range.clone()), "0.1.3").expect("valid range");
+        assert_eq!(loaded.from_version.as_deref(), Some("0.1.0"));
+        assert_eq!(loaded.to_version, "0.1.3");
+        assert_eq!(loaded.releases.len(), 2);
+        assert_eq!(loaded.releases[0].version, "0.1.3");
+        assert_eq!(loaded.releases[1].version, "0.1.2");
+
+        // Mismatched target version or invalid fromVersion must be rejected.
+        assert!(parse(&Ok(range.clone()), "0.1.4").is_none());
+        let mut bad_from = range;
+        bad_from["fromVersion"] = json!("../0.1.0");
+        assert!(parse(&Ok(bad_from), "0.1.3").is_none());
+
+        assert_eq!(
+            compare_link("0.1.0", "0.1.3"),
+            "https://github.com/Ariember/Kettu/compare/v0.1.0...v0.1.3"
+        );
+        assert_eq!(
+            compare_link("../bad", "0.1.3"),
+            "https://github.com/Ariember/Kettu/releases"
+        );
     }
 }

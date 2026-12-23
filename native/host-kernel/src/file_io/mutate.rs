@@ -14,25 +14,87 @@ use super::platform::{
 use super::{
     FileIoError, FileIoResult, NativeCopyResult, NativeMoveLockPlan, NativeMoveResult,
     NativeRenamePlan, PlatformKind, canonicalize_strip, editable_relative, folder_of, lock_key,
-    make_folders, name_of, normalize_folder, real_entry, real_folder, real_root, within_paths,
+    make_folders_with_tracking, name_of, normalize_folder, real_entry, real_folder, real_root,
+    remove_empty_folders, within_paths,
 };
 use crate::host_paths::{dirname_for_platform, join_path, path_key};
 
 /// Copies named after a taken name: `name copy.ext`, then `name copy 2.ext` and on.
 const COPY_NAMES: usize = 1_000;
 const MAX_COPY_DEPTH: usize = 256;
+const MAX_FILE_NAME_LENGTH: usize = 255;
 
-pub(super) fn copy_name(name: &str, n: usize, folder: bool) -> String {
+fn file_name_length(value: &str, utf16: bool) -> usize {
+    if utf16 {
+        value.encode_utf16().count()
+    } else {
+        value.len()
+    }
+}
+
+fn truncate_file_stem(stem: &str, max_units: usize, utf16: bool) -> &str {
+    if max_units == 0 {
+        return "";
+    }
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for ch in stem.chars() {
+        let cost = if utf16 { ch.len_utf16() } else { ch.len_utf8() };
+        if used + cost > max_units {
+            break;
+        }
+        used += cost;
+        end += ch.len_utf8();
+    }
+    &stem[..end]
+}
+
+pub(super) fn copy_name(
+    name: &str,
+    n: usize,
+    folder: bool,
+    platform: PlatformKind,
+) -> Option<String> {
     let dot = if folder { None } else { name.rfind('.') };
     // A leading dot starts a name such as `.env`, not an extension.
     let (stem, extension) = match dot {
         Some(idx) if idx > 0 => (&name[..idx], &name[idx..]),
         _ => (name, ""),
     };
-    if n > 1 {
-        format!("{stem} copy {n}{extension}")
+    let suffix = if n > 1 {
+        format!(" copy {n}")
     } else {
-        format!("{stem} copy{extension}")
+        " copy".to_string()
+    };
+    let utf16 = platform.is_windows();
+    let candidate = format!("{stem}{suffix}{extension}");
+    if file_name_length(&candidate, utf16) <= MAX_FILE_NAME_LENGTH {
+        return Some(candidate);
+    }
+    let fixed = file_name_length(&suffix, utf16) + file_name_length(extension, utf16);
+    let stem_budget = MAX_FILE_NAME_LENGTH.saturating_sub(fixed);
+    let truncated_stem = truncate_file_stem(stem, stem_budget, utf16);
+    if truncated_stem.is_empty() {
+        return None;
+    }
+    Some(format!("{truncated_stem}{suffix}{extension}"))
+}
+
+pub(super) fn is_directory_rename_into_itself(
+    source: &str,
+    target: &str,
+    platform: PlatformKind,
+) -> bool {
+    let parent = folder_of(target);
+    if parent.is_empty() {
+        return false;
+    }
+    if platform.is_windows() {
+        let parent_lower = parent.to_lowercase();
+        let source_lower = source.to_lowercase();
+        parent_lower == source_lower || parent_lower.starts_with(&format!("{source_lower}/"))
+    } else {
+        parent == source || parent.starts_with(&format!("{source}/"))
     }
 }
 
@@ -40,6 +102,7 @@ fn precheck_parent_folders(
     top: &str,
     relative: &str,
     forbidden_dir: Option<&str>,
+    forbidden_file_id: Option<(u64, u64)>,
     forbidden_source: &str,
     platform: PlatformKind,
 ) -> FileIoResult<()> {
@@ -63,8 +126,9 @@ fn precheck_parent_folders(
         if info.kind != EntryKind::Directory {
             return Err(FileIoError::domain("not_folder", relative));
         }
+        let same_inode = forbidden_file_id.is_some_and(|id| id.1 != 0 && info.file_id == Some(id));
         if let Some(forbidden) = forbidden_dir
-            && within_paths(forbidden, &resolved, platform)
+            && (within_paths(forbidden, &resolved, platform) || same_inode)
         {
             return Err(FileIoError::domain("move_into_itself", forbidden_source));
         }
@@ -90,8 +154,9 @@ pub(super) fn prepare_rename_sync(
         lstat_path(Path::new(&real)).map_err(|err| FileIoError::from_fs("lstat", &err, &source))?;
 
     let mut real_dir: Option<String> = None;
+    let mut real_dir_id: Option<(u64, u64)> = None;
     if info.kind == EntryKind::Directory {
-        if target.starts_with(&format!("{source}/")) {
+        if is_directory_rename_into_itself(&source, &target, platform) {
             return Err(FileIoError::domain("move_into_itself", &source));
         }
         let canonical = canonicalize_strip(&real, platform)
@@ -100,14 +165,23 @@ pub(super) fn prepare_rename_sync(
             return Err(FileIoError::domain("outside_project", &source));
         }
         real_dir = Some(canonical);
+        real_dir_id = info.file_id;
     }
 
     let target_folder = folder_of(&target);
-    precheck_parent_folders(&top, target_folder, real_dir.as_deref(), &source, platform)?;
-    let parent = make_folders(root, target_folder, platform)?;
+    precheck_parent_folders(
+        &top,
+        target_folder,
+        real_dir.as_deref(),
+        real_dir_id,
+        &source,
+        platform,
+    )?;
+    let (parent, created) = make_folders_with_tracking(root, target_folder, platform)?;
     if let Some(ref dir) = real_dir
         && within_paths(dir, &parent, platform)
     {
+        remove_empty_folders(&created);
         return Err(FileIoError::domain("move_into_itself", &source));
     }
     let destination = join_path(&parent, name_of(&target), platform.is_windows());
@@ -119,6 +193,7 @@ pub(super) fn prepare_rename_sync(
         file_id: info.file_id.map(|(dev, ino)| format!("{dev}:{ino}")),
         real_lock_key,
         dest_lock_key,
+        created_parents: (!created.is_empty()).then_some(created),
     }))
 }
 
@@ -127,47 +202,55 @@ pub(super) fn commit_rename_sync(
     plan: &NativeRenamePlan,
     platform: PlatformKind,
 ) -> FileIoResult<()> {
-    let source = editable_relative(&plan.source, platform)?;
-    let target = editable_relative(&plan.target, platform)?;
-    // Either parent may have been changed to a link while the host waited for its locks.
-    let real = real_entry(root, &source, platform)?;
-    let destination = real_entry(root, &target, platform)?;
-    if lock_key(&real, platform) != plan.real_lock_key
-        || lock_key(&destination, platform) != plan.dest_lock_key
+    let res = (|| -> FileIoResult<()> {
+        let source = editable_relative(&plan.source, platform)?;
+        let target = editable_relative(&plan.target, platform)?;
+        // Either parent may have been changed to a link while the host waited for its locks.
+        let real = real_entry(root, &source, platform)?;
+        let destination = real_entry(root, &target, platform)?;
+        if lock_key(&real, platform) != plan.real_lock_key
+            || lock_key(&destination, platform) != plan.dest_lock_key
+        {
+            return Err(FileIoError::domain("changed_since_read", &source));
+        }
+        let current_info = lstat_path(Path::new(&real))
+            .map_err(|err| FileIoError::from_fs("lstat", &err, &source))?;
+        if plan.file_id.is_some()
+            && current_info
+                .file_id
+                .map(|(dev, ino)| format!("{dev}:{ino}"))
+                != plan.file_id
+        {
+            return Err(FileIoError::domain("changed_since_read", &source));
+        }
+        let there = match lstat_path(Path::new(&destination)) {
+            Ok(meta) => Some(meta),
+            Err(err) if is_gone_io(&err) => None,
+            Err(err) => return Err(FileIoError::from_os("lstat", &err)),
+        };
+        // Only a change of case finds the entry itself there; another name of a hard link does not.
+        let itself = there.is_some_and(|meta| {
+            meta.file_id.is_some()
+                && meta.file_id == current_info.file_id
+                && Path::new(&real).parent() == Path::new(&destination).parent()
+                && name_of(&source).to_lowercase() == name_of(&target).to_lowercase()
+        });
+        if there.is_some() && !itself {
+            return Err(FileIoError::domain("already_exists", target));
+        }
+        if itself {
+            fs::rename(&real, &destination)
+        } else {
+            rename_new(Path::new(&real), Path::new(&destination))
+        }
+        .map_err(|err| rename_error(&err, &target))
+    })();
+    if res.is_err()
+        && let Some(ref created) = plan.created_parents
     {
-        return Err(FileIoError::domain("changed_since_read", &source));
+        remove_empty_folders(created);
     }
-    let current_info =
-        lstat_path(Path::new(&real)).map_err(|err| FileIoError::from_fs("lstat", &err, &source))?;
-    if plan.file_id.is_some()
-        && current_info
-            .file_id
-            .map(|(dev, ino)| format!("{dev}:{ino}"))
-            != plan.file_id
-    {
-        return Err(FileIoError::domain("changed_since_read", &source));
-    }
-    let there = match lstat_path(Path::new(&destination)) {
-        Ok(meta) => Some(meta),
-        Err(err) if is_gone_io(&err) => None,
-        Err(err) => return Err(FileIoError::from_os("lstat", &err)),
-    };
-    // Only a change of case finds the entry itself there; another name of a hard link does not.
-    let itself = there.is_some_and(|meta| {
-        meta.file_id.is_some()
-            && meta.file_id == current_info.file_id
-            && Path::new(&real).parent() == Path::new(&destination).parent()
-            && name_of(&source).to_lowercase() == name_of(&target).to_lowercase()
-    });
-    if there.is_some() && !itself {
-        return Err(FileIoError::domain("already_exists", target));
-    }
-    if itself {
-        fs::rename(&real, &destination)
-    } else {
-        rename_new(Path::new(&real), Path::new(&destination))
-    }
-    .map_err(|err| rename_error(&err, &target))
+    res
 }
 
 fn rename_error(err: &io::Error, target: &str) -> FileIoError {
@@ -272,7 +355,7 @@ pub(super) fn execute_move_sync(
             if !within_paths(&top, &canonical, platform) {
                 return Err(FileIoError::domain("outside_project", &source));
             }
-            if target.starts_with(&format!("{source}/"))
+            if is_directory_rename_into_itself(&source, &target, platform)
                 || within_paths(&canonical, &parent, platform)
             {
                 return Err(FileIoError::domain("move_into_itself", &source));
@@ -400,7 +483,8 @@ fn free_name(
         let candidate = if n == 0 {
             name.to_string()
         } else {
-            copy_name(name, n, is_folder)
+            copy_name(name, n, is_folder, platform)
+                .ok_or_else(|| FileIoError::domain("copy_name_too_long", name))?
         };
         let full = join_path(folder, &candidate, is_windows);
         let key = lock_key(&full, platform);

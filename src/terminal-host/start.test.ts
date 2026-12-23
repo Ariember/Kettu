@@ -105,7 +105,10 @@ function createFakePort(onCloseCallback?: () => void) {
   }
 }
 
-function initMessage(platform: Platform, projectPath: string): MainToTerminalHost {
+function initMessage(
+  platform: Platform,
+  projectPath: string,
+): Extract<MainToTerminalHost, { type: 'terminal-host:init' }> {
   return {
     type: 'terminal-host:init',
     platform,
@@ -348,6 +351,80 @@ describe('startTerminalHost shutdown (#7049)', () => {
 
     await vi.waitFor(() => expect(exitCodes).toEqual([0]))
     expect(control.sent.filter((m) => m.type === 'terminal-host:stopped')).toHaveLength(1)
+  })
+
+  it('notifies main with terminal-host:device-port-closed when a tracked device port closes or is rejected before init (#8317)', () => {
+    const control = createFakeControl()
+    const host = startTerminalHost(control.channel, { exit: () => {} })
+
+    // Pre-init rejection still releases the tracked devicePortId immediately.
+    const earlyPort = createFakePort()
+    host.connect(earlyPort.port, -1, { id: 'dev-early', name: 'Early Phone' }, 41)
+    expect(earlyPort.isClosed()).toBe(true)
+    expect(control.sent).toContainEqual({
+      type: 'terminal-host:device-port-closed',
+      devicePortId: 41,
+    })
+
+    control.deliver(initMessage('darwin', '/work/app'))
+    const devicePort = createFakePort()
+    host.connect(devicePort.port, -1, { id: 'dev-1', name: 'Phone' }, 42)
+    expect(control.sent.filter((m) => m.type === 'terminal-host:device-port-closed')).toHaveLength(
+      1,
+    )
+
+    devicePort.port.close()
+    expect(control.sent).toContainEqual({
+      type: 'terminal-host:device-port-closed',
+      devicePortId: 42,
+    })
+
+    // Window ports without devicePortId do not emit device-port-closed.
+    const windowPort = createFakePort()
+    host.connect(windowPort.port, 1)
+    windowPort.port.close()
+    expect(control.sent.filter((m) => m.type === 'terminal-host:device-port-closed')).toHaveLength(
+      2,
+    )
+  })
+
+  it('routes terminals.signIn through PortServer for registered auth commands only', async () => {
+    const control = createFakeControl()
+    const spawn: PtySpawn = vi.fn(async () => new FakePty(5500, 'bash'))
+    const host = startTerminalHost(control.channel, {
+      env: { SHELL: '/bin/bash' },
+      findOnPath: async () => null,
+      canonicalizeProject: async (p) => p,
+      loadPty: async () => spawn,
+      exit: () => undefined,
+    })
+
+    control.deliver({
+      ...initMessage('linux', '/work/app'),
+      projects: [],
+      authCommands: ['codex login'],
+    })
+    const client = createFakePort()
+    host.connect(client.port, 1)
+
+    const rejected = await client.request(1, 'terminals.signIn', {
+      command: 'echo nope',
+      cols: 80,
+      rows: 24,
+    })
+    expect(rejected).toMatchObject({ type: 'error', id: 1, error: { code: 'restricted' } })
+
+    const ok = await client.request(2, 'terminals.signIn', {
+      command: 'codex login',
+      cols: 80,
+      rows: 24,
+    })
+    expect(ok).toMatchObject({
+      type: 'response',
+      id: 2,
+      result: { signIn: true, sessionId: null, owner: null },
+    })
+    expect(spawn).toHaveBeenCalledTimes(1)
   })
 })
 

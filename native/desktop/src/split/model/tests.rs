@@ -1,4 +1,4 @@
-use super::{GAP, MAX_PANES, MIN_H, MIN_W, Model, Side::*};
+use super::{GAP, MAX_PANES, MIN_H, MIN_W, Model, PaneItem, Side::*, StepDirection, TreeNode};
 
 #[test]
 fn boundaries_choose_a_center_swap_when_the_side_does_not_fit() {
@@ -93,4 +93,126 @@ fn nine_slots_remain_disjoint_at_every_size() {
             (cells.iter().map(|c| c.w).sum::<f32>() + bars.len() as f32 * GAP - w).abs() < 0.01
         );
     }
+}
+
+#[test]
+fn standalone_new_chat_pane_splits_swaps_promotes_and_closes_cleanly() {
+    let mut tree = Model::new_item(PaneItem::Session(0));
+    assert_eq!(tree.new_chat_pane(), None);
+
+    // Split a standalone NewChat pane to the right without requiring another existing session.
+    assert_eq!(
+        tree.try_drop_item(PaneItem::NewChat(7), Some(0), Right, 1000., 620.),
+        Ok(())
+    );
+    assert_eq!(tree.active(), 7);
+    assert_eq!(tree.new_chat_pane(), Some(7));
+    assert_eq!(tree.item_for(7), Some(PaneItem::NewChat(7)));
+    assert_eq!(
+        tree.order_items(),
+        [PaneItem::Session(0), PaneItem::NewChat(7)]
+    );
+
+    // Swapping preserves each pane's kind (Session vs NewChat).
+    assert!(tree.swap(0, 7));
+    assert_eq!(
+        tree.order_items(),
+        [PaneItem::NewChat(7), PaneItem::Session(0)]
+    );
+    assert_eq!(tree.item_for(7), Some(PaneItem::NewChat(7)));
+
+    // Dropping an existing pane onto the center of another pane swaps them while keeping kinds.
+    assert_eq!(
+        tree.try_drop_item(PaneItem::Session(0), Some(7), Center, 1000., 620.),
+        Ok(())
+    );
+    assert_eq!(
+        tree.order_items(),
+        [PaneItem::Session(0), PaneItem::NewChat(7)]
+    );
+
+    // Typed export exposes NewChat so persistence can exclude it without touching geometry.
+    let (typed_tree, typed_active) = tree.export_typed_tree();
+    assert_eq!(typed_active, PaneItem::Session(0));
+    assert!(matches!(
+        typed_tree,
+        TreeNode::Split {
+            row: true,
+            ref children,
+            ..
+        } if matches!(children[1], TreeNode::Pane { item: PaneItem::NewChat(7), .. })
+    ));
+
+    // Sending a first prompt promotes the NewChat pane in place to a regular Session pane.
+    assert!(tree.promote_session(7));
+    assert!(!tree.promote_session(7));
+    assert_eq!(tree.new_chat_pane(), None);
+    assert_eq!(tree.item_for(7), Some(PaneItem::Session(7)));
+
+    // Closing returns focus to the remaining pane cleanly.
+    assert!(tree.close(7));
+    assert_eq!(tree.order(), [0]);
+    assert_eq!(tree.active(), 0);
+}
+
+#[test]
+fn step_pane_and_neighbor_pane_navigate_all_and_geometric_panes() {
+    let mut tree = Model::new_item(PaneItem::Session(0));
+    assert_eq!(tree.step_pane(1), None);
+
+    assert_eq!(
+        tree.try_drop_item(PaneItem::Session(1), Some(0), Right, 1200., 760.),
+        Ok(())
+    );
+    assert_eq!(
+        tree.try_drop_item(PaneItem::NewChat(2), Some(1), Bottom, 1200., 760.),
+        Ok(())
+    );
+    // Tree order: [Session(0), Session(1), NewChat(2)], active = 2.
+    assert_eq!(tree.step_pane(1), Some(PaneItem::Session(0)));
+    assert_eq!(tree.step_pane(-1), Some(PaneItem::Session(1)));
+
+    // Even when a narrow viewport folds pane 0 out, step_pane cycles through every pane.
+    let (narrow, _) = tree.layout(640., 600.);
+    assert_eq!(narrow.len(), 2);
+    assert_eq!(tree.step_pane(1), Some(PaneItem::Session(0)));
+
+    // Geometric directional navigation on a wide viewport.
+    assert!(tree.focus(2));
+    assert_eq!(
+        tree.neighbor_pane(StepDirection::Up, 1200., 760.),
+        Some(PaneItem::Session(1))
+    );
+    assert_eq!(
+        tree.neighbor_pane(StepDirection::Left, 1200., 760.),
+        Some(PaneItem::Session(0))
+    );
+    assert_eq!(tree.neighbor_pane(StepDirection::Right, 1200., 760.), None);
+
+    assert!(tree.focus(0));
+    assert!(matches!(
+        tree.neighbor_pane(StepDirection::Right, 1200., 760.),
+        Some(PaneItem::Session(1) | PaneItem::NewChat(2))
+    ));
+    assert_eq!(tree.neighbor_pane(StepDirection::Left, 1200., 760.), None);
+}
+
+#[test]
+fn reset_divider_restores_equal_split_and_respects_minimums() {
+    let mut tree = Model::new_item(PaneItem::Session(0));
+    assert_eq!(
+        tree.try_drop_item(PaneItem::Session(1), Some(0), Right, 1200., 750.),
+        Ok(())
+    );
+    let (_, bars) = tree.layout(1200., 750.);
+    assert!(tree.resize(&bars[0], 220.));
+    let (skewed, skewed_bars) = tree.layout(1200., 750.);
+    assert!((skewed[0].w - skewed[1].w).abs() > 400.);
+
+    // Double-clicking the divider resets both sides to equal width.
+    assert!(tree.reset_divider(&skewed_bars[0]));
+    let (equal, equal_bars) = tree.layout(1200., 750.);
+    assert!((equal[0].w - equal[1].w).abs() < 1.);
+    // Already balanced -> no-op.
+    assert!(!tree.reset_divider(&equal_bars[0]));
 }

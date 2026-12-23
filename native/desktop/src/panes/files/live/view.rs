@@ -1,10 +1,13 @@
 use super::*;
 use crate::files_live::{
-    MediaDoc, MediaKind, Note, PreviewReason, Row, SearchRow, SearchStatus, Visible,
-    split_highlight,
+    ChangeStatus, DiskKind, ImageSurface, ImageViewport, MediaDoc, MediaKind, Note,
+    OfficeArtifactFormat, PreviewReason, RailScope, Row, SearchRow, SearchStatus, TreeMoveDrag,
+    TruncationNotice, Visible, image_surface, is_html_path, is_large_html_preview, is_svg_path,
+    office_artifact_format, split_all_highlights, truncation_notice, visible_search_rows,
 };
 use gpui::{
-    ClipboardEntry, Div, KeyDownEvent, ObjectFit, Role, ScrollStrategy, Stateful, uniform_list,
+    ClipboardEntry, Div, ExternalPaths, KeyDownEvent, ObjectFit, Role, ScrollStrategy, Stateful,
+    uniform_list,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -117,7 +120,7 @@ impl Failure {
     }
 }
 
-fn show_in_file_manager_label(t: Theme) -> &'static str {
+pub(super) fn show_in_file_manager_label(t: Theme) -> &'static str {
     if cfg!(target_os = "macos") {
         t.tr("Show in Finder", "在访达中显示")
     } else if cfg!(target_os = "windows") {
@@ -229,11 +232,13 @@ fn reveal_doc_button(
 fn tool(
     id: &'static str,
     glyph: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     disabled: bool,
     t: Theme,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let tip = label.clone();
     icon_tool_btn(id, glyph, active, disabled, t)
         .role(Role::Button)
         .aria_label(label)
@@ -242,7 +247,7 @@ fn tool(
                 .tab_stop(true)
                 .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
         })
-        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
 fn hint(label: impl Into<SharedString>, t: Theme, error: bool) -> Div {
@@ -278,20 +283,6 @@ fn empty_with_icon(
         .text_color(t.c("text-tertiary"))
         .child(icon(glyph, 22., color))
         .child(label.into())
-}
-
-fn image_display_size(dimensions: (u32, u32), zoom_pct: Option<u16>) -> (f32, f32) {
-    let (iw, ih) = (dimensions.0 as f32, dimensions.1 as f32);
-    match zoom_pct {
-        Some(pct) => {
-            let scale = f32::from(pct) / 100.0;
-            ((iw * scale).round().max(16.), (ih * scale).round().max(16.))
-        }
-        None => {
-            let fit = (520.0 / iw).min(380.0 / ih).min(1.0);
-            ((iw * fit).round().max(16.), (ih * fit).round().max(16.))
-        }
-    }
 }
 
 fn media_summary(media: &MediaDoc, t: Theme) -> (&'static str, String) {
@@ -355,31 +346,63 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     let local_actions = supports_local_file_actions(this, index);
     let ui = &this.panes.files.per_project[index];
     let ws = &this.live_files.projects[&index];
+    let dock = review_view::review_dock(this, index, t, cx);
     let Some(active) = ui.active_tab.and_then(|i| ui.tabs.get(i)) else {
-        return empty(
+        let empty_stage = empty(
             t.tr(
                 "Select a file to inspect or edit",
                 "选择一个文件开始查看或编辑",
             ),
             t,
         )
-        .when(!ui.rail_open, |d| {
-            d.child(
-                pane_btn(
-                    "live-show-files",
-                    Some("FolderOpenIcon"),
-                    t.tr("Show file list", "展开文件列表"),
-                    false,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.panes.files.per_project[index].rail_open = true;
-                    cx.notify();
-                })),
-            )
-        });
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+            actions::enqueue_external_paths(this, index, String::new(), paths.paths().to_vec(), cx);
+        }))
+        .child(
+            row()
+                .gap(px(6.))
+                .when(!ui.rail_open, |d| {
+                    d.child(
+                        pane_btn(
+                            "live-show-files",
+                            Some("FolderOpenIcon"),
+                            t.tr("Show file list", "展开文件列表"),
+                            false,
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.panes.files.per_project[index].rail_open = true;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    pane_btn(
+                        "live-empty-import",
+                        Some("FileUploadIcon"),
+                        t.tr("Import files", "导入文件"),
+                        false,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        actions::prompt_import_files(this, index, String::new(), cx);
+                    })),
+                ),
+        );
+        return col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_hidden()
+            .child(empty_stage)
+            .when_some(dock, |d, dock| d.child(dock));
     };
+    if active.view_mode == DocViewMode::Diff {
+        return diff_view::diff_stage(this, index, &active.path, t, cx);
+    }
     let path = &active.path;
     let doc = ws.documents.get(path);
     let dirty = doc.is_some_and(Document::dirty);
@@ -394,28 +417,67 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     } else {
         None
     };
-    let markdown = is_markdown_path(path) && text.is_some_and(|doc| doc.size <= 64 * 1024);
+    let project_root = this
+        .panes
+        .projects
+        .get(index)
+        .map(|p| p.key.clone())
+        .unwrap_or_default();
+    let parsed_tab = crate::files_live::parse_root_file_tab_id(&project_root, path);
+    let is_secondary_tab = parsed_tab.is_external;
+    let rel_path_owned = parsed_tab.path.to_owned();
+    let display_path = crate::files_live::root_file_display_path(&project_root, path);
+    let is_agent_tab = ws.agent_tabs.contains(path);
+    let change_status = (!is_agent_tab && !is_secondary_tab)
+        .then(|| ws.changes.status_of(path))
+        .flatten();
+    let has_diff = !is_agent_tab && !is_secondary_tab && ws.changes.get(path).is_some();
+    let is_html = !is_agent_tab && !is_secondary_tab && is_html_path(&rel_path_owned);
+    let is_svg = is_svg_path(&rel_path_owned) && text.is_some();
+    let svg_source = ws.svg_source;
+    let markdown =
+        is_markdown_path(&rel_path_owned) && text.is_some_and(|doc| doc.size <= 64 * 1024);
     let preview = markdown && active.view_mode == DocViewMode::Preview;
-    let disabled = ws.busy()
+    let conflict_state = ws.conflicts.get(path);
+    let has_conflict = conflict_state.is_some_and(|c| c.changed_on_disk)
         || text
             .is_some_and(|doc| doc.error == Some(Failure::Conflict) || doc.disk_status.is_some());
-    let copied = ui.copied_path.as_ref() == Some(path);
+    let disabled = ws.busy_any() || has_conflict;
+    let copied = ui.copied_path.as_ref() == Some(&display_path);
     let revealing = ws.revealing();
-    let copy = path.clone();
+    let copy = display_path.clone();
     let reveal_path = path.clone();
     let reveal_mgr_path = path.clone();
-    let mention_path = path.clone();
+    let open_app_path = path.clone();
+    let attach_stage_path = path.clone();
+    let html_preview_path = path.clone();
+    let diff_path = path.clone();
+    let history_stage_path = path.clone();
+    let comment_stage_path = path.clone();
+    let mention_path = rel_path_owned.clone();
+    let history_open = ws.history.open && ws.history.tab_id == *path;
+    let comment_open = ws
+        .reviews
+        .composer
+        .as_ref()
+        .is_some_and(|c| c.tab_id == *path);
+    let review_count = ws.reviews.count_for_tab(path);
     let can_ref = can_reference_in_chat(this, index);
-    let valid_ref_path = relative_path("", path).as_deref() == Some(path.as_str())
-        && ws
-            .tree
-            .as_ref()
-            .is_none_or(|tree| !matches!(tree.kind(path), Some(Kind::Folder | Kind::External)));
+    let valid_ref_path = !is_agent_tab
+        && relative_path("", &rel_path_owned).as_deref() == Some(rel_path_owned.as_str())
+        && (is_secondary_tab
+            || ws.tree.as_ref().is_none_or(|tree| {
+                !matches!(
+                    tree.kind(&rel_path_owned),
+                    Some(Kind::Folder | Kind::External)
+                )
+            }));
+    let can_attach = valid_ref_path && can_ref.is_some();
     let has_line_ref = !preview
         && text
             .and_then(|doc| active_editor_line_range(&doc.editor, cx))
             .is_some();
-    let ref_enabled = can_ref.is_some() && valid_ref_path;
+    let ref_enabled = can_ref.is_some() && valid_ref_path && !is_secondary_tab;
     let ref_label = if has_line_ref {
         t.tr("Reference line in chat", "引用行到聊天")
     } else {
@@ -427,10 +489,43 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     let zoom_reset_path = path.clone();
     let zoom_in_path = path.clone();
     let copy_img_path = path.clone();
-    let zoom_label: SharedString = image
-        .and_then(|img| img.zoom_pct)
+    let current_zoom = ws
+        .image_viewports
+        .get(path)
+        .and_then(|vp| vp.zoom_pct)
+        .or_else(|| image.and_then(|img| img.zoom_pct));
+    let zoom_label: SharedString = current_zoom
         .map(|pct| SharedString::from(format!("{pct}%")))
         .unwrap_or_else(|| SharedString::from(t.tr("Fit", "适应")));
+    let more_open = ws.stage_menu_open;
+    let encoding_open = ws.encoding_menu_open;
+    let preview_menu_open = ws.preview_menu_open;
+    let current_enc = ws.operations.encodings.get(path);
+    let active_session_id = this
+        .sessions
+        .get(this.active)
+        .and_then(|s| s.live.session_key())
+        .map(str::to_owned);
+    let ext_key = crate::files_live::preview_extension_key(&rel_path_owned);
+    let preview_entries = crate::files_live::match_file_preview_entries(
+        this.plugin_slots("file.preview"),
+        &rel_path_owned,
+        is_agent_tab,
+        doc.is_some(),
+    );
+    let is_binary_doc = matches!(doc, Some(Document::Binary { .. }));
+    let chosen_preview_key = this
+        .live_files
+        .plugin_slots
+        .preview_choices
+        .get(&ext_key)
+        .map(String::as_str);
+    let shown_plugin_preview = crate::files_live::resolve_file_preview_choice(
+        &preview_entries,
+        chosen_preview_key,
+        is_binary_doc,
+    )
+    .cloned();
 
     let header = row()
         .flex_none()
@@ -456,7 +551,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 .cursor_pointer()
                 .hover(|s| s.bg(t.c("bg-hover")))
                 .tooltip({
-                    let label = path.clone();
+                    let label = display_path.clone();
                     move |window, cx| Tooltip::new(label.clone()).build(window, cx)
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -472,7 +567,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                         .font_family(MONO_FONT)
                         .text_size(px(11.5))
                         .text_color(t.c("text-secondary"))
-                        .child(path.clone()),
+                        .child(display_path.clone()),
                 )
                 .child(icon(
                     if copied { "Tick02Icon" } else { "Copy01Icon" },
@@ -480,6 +575,135 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     t.c("text-tertiary"),
                 )),
         )
+        .when_some(change_status, |d, status| {
+            d.child(diff_view::live_change_badge(status, t))
+        })
+        .when(has_diff, |d| {
+            d.child(
+                tool(
+                    "live-show-changes",
+                    "GitCompareIcon",
+                    t.tr("Show changes", "看改动"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    actions::open_diff_for_file(this, index, &diff_path, cx);
+                })),
+            )
+        })
+        .when(valid_ref_path, |d| {
+            d.child(
+                tool(
+                    "live-stage-history",
+                    "GitCommitIcon",
+                    t.tr("File Git history", "单文件 Git 历史"),
+                    history_open,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    actions::toggle_file_history(this, index, &history_stage_path, cx);
+                })),
+            )
+        })
+        .when(text.is_some() && valid_ref_path, |d| {
+            let comment_tip = if review_count > 0 {
+                if t.zh {
+                    format!("添加行批注（已有 {review_count} 条）")
+                } else {
+                    format!("Add line comment ({review_count} pending)")
+                }
+            } else {
+                t.tr("Add line comment", "添加行批注").to_owned()
+            };
+            d.child(
+                tool(
+                    "live-stage-comment",
+                    "Comment01Icon",
+                    comment_tip,
+                    comment_open || review_count > 0,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let range_and_text = this
+                        .live_files
+                        .projects
+                        .get(&index)
+                        .and_then(|ws| ws.documents.get(&comment_stage_path))
+                        .and_then(|doc| match doc {
+                            Document::Text(t_doc) => {
+                                let source = if t_doc.dirty {
+                                    t_doc.editor.read(cx).value().to_string()
+                                } else {
+                                    t_doc.baseline.to_string()
+                                };
+                                let (start, end) = active_editor_line_range(&t_doc.editor, cx)
+                                    .unwrap_or_else(|| {
+                                        let st = t_doc.editor.read(cx);
+                                        let rope = st.text();
+                                        let offset = st.selected_range().start.min(rope.len());
+                                        let line = rope.offset_to_position(offset).line + 1;
+                                        (line, line)
+                                    });
+                                crate::files_live::extract_lines_text(&source, start, end)
+                            }
+                            _ => None,
+                        });
+                    if let Some((start, end, excerpt)) = range_and_text {
+                        review_view::open_review_composer(
+                            this,
+                            index,
+                            review_view::ReviewTarget {
+                                tab_id: comment_stage_path.clone(),
+                                lines: start..=end,
+                                text: excerpt,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                })),
+            )
+        })
+        .when(is_html && valid_ref_path, |d| {
+            d.child(
+                tool(
+                    "live-html-preview",
+                    "Globe02Icon",
+                    t.tr("Preview HTML", "预览 HTML"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    actions::open_html_preview(this, index, html_preview_path.clone(), cx);
+                })),
+            )
+        })
+        .when(is_svg, |d| {
+            d.child(
+                tool(
+                    "live-svg-toggle",
+                    if svg_source { "ViewIcon" } else { "CodeIcon" },
+                    if svg_source {
+                        t.tr("Preview SVG", "预览 SVG")
+                    } else {
+                        t.tr("Edit SVG source", "编辑 SVG 源码")
+                    },
+                    !svg_source,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let ws = this.live_files.projects.entry(index).or_default();
+                    ws.svg_source = !ws.svg_source;
+                    cx.notify();
+                })),
+            )
+        })
         .child(
             tool(
                 "live-reveal-tree",
@@ -508,6 +732,39 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                         reveal_in_file_manager(this, index, reveal_mgr_path.clone(), cx);
                     }))
                 }),
+            )
+            .child(
+                tool(
+                    "live-stage-open-default",
+                    "LinkSquare02Icon",
+                    t.tr("Open with default app", "使用默认应用打开"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    actions::open_in_default_app(this, index, open_app_path.clone(), cx);
+                })),
+            )
+        })
+        .when(can_attach, |row_d| {
+            row_d.child(
+                tool(
+                    "live-stage-attach",
+                    "Attachment01Icon",
+                    t.tr("Attach to chat", "附加到聊天"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    actions::attach_project_file_to_chat(
+                        this,
+                        index,
+                        attach_stage_path.clone(),
+                        cx,
+                    );
+                })),
             )
         })
         .child(
@@ -560,10 +817,14 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     t,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(ws) = this.live_files.projects.get_mut(&index)
-                        && let Some(Document::Image(img)) = ws.documents.get_mut(&zoom_out_path)
-                    {
-                        img.step_zoom(false);
+                    if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                        if let Some(Document::Image(img)) = ws.documents.get_mut(&zoom_out_path) {
+                            img.step_zoom(false);
+                        }
+                        ws.image_viewports
+                            .entry(zoom_out_path.clone())
+                            .or_default()
+                            .step_zoom(false);
                         cx.notify();
                     }
                 })),
@@ -572,7 +833,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 div()
                     .id("live-img-zoom-reset")
                     .role(Role::Button)
-                    .aria_label(t.tr("Reset zoom", "重置缩放"))
+                    .aria_label(t.tr("Toggle fit / 100%", "切换适应 / 100%"))
                     .focusable()
                     .tab_stop(true)
                     .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
@@ -585,11 +846,18 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     .text_size(px(11.))
                     .text_color(t.c("text-secondary"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(ws) = this.live_files.projects.get_mut(&index)
-                            && let Some(Document::Image(img)) =
+                        if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                            let vp = ws
+                                .image_viewports
+                                .entry(zoom_reset_path.clone())
+                                .or_default();
+                            vp.toggle_actual_size();
+                            let next_zoom = vp.zoom_pct;
+                            if let Some(Document::Image(img)) =
                                 ws.documents.get_mut(&zoom_reset_path)
-                        {
-                            img.reset_zoom();
+                            {
+                                img.zoom_pct = next_zoom;
+                            }
                             cx.notify();
                         }
                     }))
@@ -605,10 +873,14 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     t,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(ws) = this.live_files.projects.get_mut(&index)
-                        && let Some(Document::Image(img)) = ws.documents.get_mut(&zoom_in_path)
-                    {
-                        img.step_zoom(true);
+                    if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                        if let Some(Document::Image(img)) = ws.documents.get_mut(&zoom_in_path) {
+                            img.step_zoom(true);
+                        }
+                        ws.image_viewports
+                            .entry(zoom_in_path.clone())
+                            .or_default()
+                            .step_zoom(true);
                         cx.notify();
                     }
                 })),
@@ -658,12 +930,49 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                             DocViewMode::Preview
                         };
                     }
+                    if preview
+                        && let Some(ws) = this.live_files.projects.get_mut(&index)
+                        && ws.markdown_find.open
+                    {
+                        ws.markdown_find.close_state();
+                    }
                     cx.notify();
                 })),
             )
         })
         .when(!preview && text.is_some(), |d| {
+            let find_path = path.clone();
+            let search_open = text.is_some_and(|doc| doc.editor.read(cx).search_session().open);
             d.child(
+                tool(
+                    "live-editor-find",
+                    "Search01Icon",
+                    t.tr("Find in file", "在文件中查找"),
+                    search_open,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(Document::Text(text)) = this
+                        .live_files
+                        .projects
+                        .get(&index)
+                        .and_then(|ws| ws.documents.get(&find_path))
+                    {
+                        let editor = text.editor.clone();
+                        editor.update(cx, |state, cx| {
+                            if state.search_session().open {
+                                state.close_search(cx);
+                                state.focus(window, cx);
+                            } else {
+                                state.open_search(false, cx);
+                            }
+                        });
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
                 tool(
                     "live-wrap",
                     "TextWrapIcon",
@@ -742,8 +1051,39 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     }))
                 }),
             )
-        });
+        })
+        .when(!preview_entries.is_empty(), |d| {
+            d.child(media_view::preview_choice_trigger(
+                index,
+                shown_plugin_preview.as_ref(),
+                preview_menu_open,
+                t,
+                cx,
+            ))
+        })
+        .child(
+            tool(
+                "live-stage-more",
+                "MoreHorizontalIcon",
+                t.tr("More actions & encoding", "更多操作与编码"),
+                more_open,
+                false,
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let ws = this.live_files.projects.entry(index).or_default();
+                ws.stage_menu_open = !ws.stage_menu_open;
+                if ws.stage_menu_open {
+                    ws.preview_menu_open = false;
+                }
+                if !ws.stage_menu_open {
+                    ws.encoding_menu_open = false;
+                }
+                cx.notify();
+            })),
+        );
     let key_path = path.clone();
+    let drop_folder = parent_folder(path).to_owned();
     let mut stage = col()
         .flex_1()
         .min_w_0()
@@ -752,34 +1092,106 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
         .overflow_hidden()
         .bg(t.c("bg-surface"))
         .child(header)
-        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-            if crate::keys::matches_binding(&event.keystroke, "Mod+S") {
-                cx.stop_propagation();
-                save(this, index, &key_path, cx);
-            }
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+            actions::enqueue_external_paths(
+                this,
+                index,
+                drop_folder.clone(),
+                paths.paths().to_vec(),
+                cx,
+            );
+        }))
+        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            handle_stage_keydown(this, index, &key_path, preview, event, window, cx);
         }));
-    if let Some(Confirm::Discard {
+    if is_agent_tab {
+        stage = stage.child(media_view::agent_file_banner(t));
+    }
+    if let Some(history_strip) = history_view::history_panel(this, index, path, t, cx) {
+        stage = stage.child(history_strip);
+    }
+    if let Some(review_pop) = review_view::review_composer_card(this, index, path, t, cx) {
+        stage = stage.child(review_pop);
+    }
+    if preview_menu_open && !preview_entries.is_empty() {
+        stage = stage.child(media_view::preview_choice_menu(
+            media_view::FilePreviewMenuCtx {
+                index,
+                ext_key: ext_key.clone(),
+                entries: preview_entries,
+                shown_key: shown_plugin_preview.as_ref().map(|e| e.key.clone()),
+            },
+            t,
+            cx,
+        ));
+    }
+    if more_open {
+        stage = stage.child(diff_view::stage_more_panel(
+            index,
+            path.clone(),
+            project_root.clone(),
+            local_actions && valid_ref_path,
+            dirty || saving,
+            current_enc,
+            encoding_open,
+            false,
+            t,
+            cx,
+        ));
+    }
+    if ws.operations.unsaved_close.current.as_deref() == Some(path.as_str()) {
+        stage = stage.child(diff_view::unsaved_close_banner(index, path.clone(), t, cx));
+    } else if let Some(Confirm::Discard {
         path: target,
         close,
     }) = &ws.confirm
         && target == path
     {
         stage = stage.child(discard(index, path.clone(), *close, t, cx));
-    } else if let Some(Confirm::Overwrite {
-        path: target,
-        disk_version,
-    }) = &ws.confirm
-        && target == path
+    }
+    if let Some(doc_text) = text
+        && is_large_html_preview(path, doc_text.size)
+        && !ws.html_large_dismissed.contains(path)
     {
-        stage = stage.child(overwrite_prompt(
+        stage = stage.child(diff_view::large_html_banner(
             index,
             path.clone(),
-            disk_version.clone(),
+            doc_text.size,
             t,
             cx,
         ));
     }
-    match doc {
+    if !is_agent_tab
+        && text.is_some()
+        && office_artifact_format(path) == Some(OfficeArtifactFormat::Csv)
+    {
+        stage = stage.child(media_view::office_open_bar(
+            index,
+            path.clone(),
+            OfficeArtifactFormat::Csv,
+            t,
+            cx,
+        ));
+    }
+    if let Some(plugin_entry) = shown_plugin_preview {
+        return stage
+            .child(media_view::plugin_file_preview_stage(
+                media_view::FilePreviewStageCtx {
+                    row: this.active,
+                    project_root,
+                    path: path.clone(),
+                    session_id: active_session_id,
+                    entry: plugin_entry,
+                    revision: crate::files_live::file_preview_revision(doc),
+                    size: crate::files_live::document_byte_size(doc),
+                    is_text: text.is_some(),
+                },
+                t,
+                cx,
+            ))
+            .when_some(dock, |d, dock| d.child(dock));
+    }
+    let stage = match doc {
         None => stage.child(empty(t.tr("Reading file…", "正在读取文件…"), t)),
         Some(Document::Failed(error)) => {
             let action_path = path.clone();
@@ -828,7 +1240,18 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             )
         }
         Some(Document::Image(img)) => {
-            let (disp_w, disp_h) = image_display_size(img.dimensions, img.zoom_pct);
+            let vp = ws
+                .image_viewports
+                .get(path)
+                .copied()
+                .unwrap_or(ImageViewport {
+                    zoom_pct: img.zoom_pct,
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                });
+            let (disp_w, disp_h) = vp.display_size(img.dimensions, (568.0, 428.0));
+            let surface = image_surface(path);
+            let toggle_img_path = path.clone();
             let meta = format!(
                 "{} · {} × {} · {}",
                 img.format_label(),
@@ -855,11 +1278,34 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                                 .justify_center()
                                 .child(
                                     div()
+                                        .id("live-image-surface")
                                         .p(px(8.))
                                         .rounded(px(8.))
-                                        .bg(t.c("bg-surface"))
+                                        .cursor_pointer()
+                                        .bg(t.c(match surface {
+                                            ImageSurface::Canvas => "bg-surface",
+                                            ImageSurface::Checkerboard => "bg-subtle",
+                                        }))
                                         .border_1()
                                         .border_color(t.c("border-subtle"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ws) =
+                                                this.live_files.projects.get_mut(&index)
+                                            {
+                                                let entry = ws
+                                                    .image_viewports
+                                                    .entry(toggle_img_path.clone())
+                                                    .or_default();
+                                                entry.toggle_actual_size();
+                                                let next_zoom = entry.zoom_pct;
+                                                if let Some(Document::Image(doc)) =
+                                                    ws.documents.get_mut(&toggle_img_path)
+                                                {
+                                                    doc.zoom_pct = next_zoom;
+                                                }
+                                                cx.notify();
+                                            }
+                                        }))
                                         .child(
                                             gpui::img(img.image.clone())
                                                 .w(px(disp_w))
@@ -884,12 +1330,50 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                         .child(zoom_label),
                 )
         }
+        Some(Document::Audio(audio)) => stage.child(media_view::audio_stage(
+            index,
+            path,
+            audio,
+            local_actions && valid_ref_path,
+            can_attach,
+            t,
+            cx,
+        )),
+        Some(Document::Video(video)) => stage.child(media_view::video_stage(
+            index,
+            path,
+            video,
+            local_actions && valid_ref_path,
+            can_attach,
+            t,
+            cx,
+        )),
+        Some(Document::Pdf(pdf)) => stage.child(media_view::pdf_stage(
+            index,
+            path,
+            pdf,
+            local_actions && valid_ref_path,
+            can_attach,
+            t,
+            cx,
+        )),
+        Some(Document::Office(office)) => stage.child(media_view::office_stage(
+            index,
+            path,
+            office,
+            local_actions && valid_ref_path,
+            can_attach,
+            t,
+            cx,
+        )),
         Some(Document::Media(media)) => {
             let (title, meta) = media_summary(media, t);
             let glyph = match media.media_kind {
                 MediaKind::Image => "Image01Icon",
                 MediaKind::Audio | MediaKind::Video | MediaKind::Document => "File01Icon",
             };
+            let open_media_path = path.clone();
+            let attach_media_path = path.clone();
             stage.child(
                 empty_with_icon(glyph, t.c("text-disabled"), title, t)
                     .child(
@@ -899,7 +1383,54 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                             .child(meta),
                     )
                     .when(local_actions && valid_ref_path, |d| {
-                        d.child(reveal_doc_button(index, path.clone(), revealing, t, cx))
+                        d.child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(reveal_doc_button(index, path.clone(), revealing, t, cx))
+                                .child(
+                                    pane_btn(
+                                        "live-doc-open-app",
+                                        Some("LinkSquare02Icon"),
+                                        t.tr("Open with default app", "使用默认应用打开"),
+                                        false,
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            actions::open_in_default_app(
+                                                this,
+                                                index,
+                                                open_media_path.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
+                    .when(can_attach, |d| {
+                        d.child(
+                            pane_btn(
+                                "live-doc-attach",
+                                Some("Attachment01Icon"),
+                                t.tr("Attach to chat", "附加到聊天"),
+                                false,
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    actions::attach_project_file_to_chat(
+                                        this,
+                                        index,
+                                        attach_media_path.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
                     }),
             )
         }
@@ -940,78 +1471,117 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             )
         }
         Some(Document::Text(text)) => {
-            if text.error == Some(Failure::Conflict) || text.disk_status.is_some() {
+            if has_conflict {
                 let copy_edits_path = path.clone();
+                let save_copy_path = path.clone();
                 let reload_conflict_path = path.clone();
                 let keep_path = path.clone();
                 let probe_path = path.clone();
-                let overwrite_target = text
-                    .disk_status
-                    .as_ref()
-                    .and_then(DiskStatus::overwrite_version)
-                    .filter(|_| {
-                        !saving
-                            && !ws.busy()
-                            && text.dirty
-                            && text.version.is_some()
-                            && !text.redacted
-                    })
-                    .map(str::to_owned);
+                let is_directory_conflict =
+                    conflict_state.is_some_and(|c| c.disk_kind == Some(DiskKind::Directory));
+                let saving_copy = conflict_state.is_some_and(|c| c.saving_copy);
+                let can_keep_mine = !saving
+                    && !ws.busy_any()
+                    && text.dirty
+                    && text.version.is_some()
+                    && !text.redacted
+                    && (conflict_state
+                        .is_some_and(crate::files_live::ConflictState::can_keep_mine)
+                        || text
+                            .disk_status
+                            .as_ref()
+                            .and_then(DiskStatus::overwrite_version)
+                            .is_some());
                 let show_retry_probe =
                     matches!(text.disk_status, None | Some(DiskStatus::ProbeFailed(_)))
+                        && !is_directory_conflict
                         && text.dirty
                         && !saving
                         && !ws.probing(path);
-                let banner_msg: SharedString = match &text.disk_status {
-                    Some(DiskStatus::Probing) => t
-                        .tr("Checking disk version…", "正在检查磁盘版本…")
-                        .into(),
-                    Some(DiskStatus::Changed { disk_version, size }) => {
-                        let short = short_version(disk_version);
-                        let sz = format_bytes(*size);
-                        if t.zh {
-                            format!(
-                                "磁盘文件已更改（版本 {short} · {sz}）。可重新加载，或确认保留你的修改。"
-                            )
-                            .into()
-                        } else {
-                            format!(
-                                "Changed on disk ({short} · {sz}). Reload or confirm to keep your edits."
-                            )
-                            .into()
+                let banner_msg: SharedString = if is_directory_conflict {
+                    t.tr(
+                        "This file was replaced by a folder on disk. Save a copy or discard your edits.",
+                        "此文件在磁盘上已被同名文件夹替换，请另存副本或放弃更改。",
+                    )
+                    .into()
+                } else {
+                    match &text.disk_status {
+                        Some(DiskStatus::Probing) => t
+                            .tr("Checking disk version…", "正在检查磁盘版本…")
+                            .into(),
+                        Some(DiskStatus::Changed { disk_version, size }) => {
+                            let short = short_version(disk_version);
+                            let sz = format_bytes(*size);
+                            if t.zh {
+                                format!(
+                                    "磁盘文件已更改（版本 {short} · {sz}）。可重新载入或保留我的修改。"
+                                )
+                                .into()
+                            } else {
+                                format!(
+                                    "Changed on disk ({short} · {sz}). Reload or keep your edits."
+                                )
+                                .into()
+                            }
                         }
+                        Some(DiskStatus::ReadOnly { redacted: true }) => t
+                            .tr(
+                                "Changed on disk and now contains hidden secrets (read-only). Save a copy or reload.",
+                                "磁盘文件已更改且含敏感内容（只读），无法直接覆盖，可另存副本或重新载入。",
+                            )
+                            .into(),
+                        Some(DiskStatus::ReadOnly { redacted: false }) => t
+                            .tr(
+                                "Changed on disk and is now read-only. Save a copy or reload.",
+                                "磁盘文件已变为只读，无法直接覆盖，可另存副本或重新载入。",
+                            )
+                            .into(),
+                        Some(DiskStatus::NonText) => match conflict_state.and_then(|c| c.disk_kind) {
+                            Some(DiskKind::Binary) if can_keep_mine => t
+                                .tr(
+                                    "Changed on disk to a binary file. Reload or keep your edits.",
+                                    "磁盘文件已变为二进制文件。可重新载入或保留我的修改。",
+                                )
+                                .into(),
+                            Some(DiskKind::TooLarge) if can_keep_mine => t
+                                .tr(
+                                    "Changed on disk to a file too large to edit. Reload or keep your edits.",
+                                    "磁盘文件已变得过大。可重新载入或保留我的修改。",
+                                )
+                                .into(),
+                            Some(DiskKind::Binary) => t
+                                .tr(
+                                    "Changed on disk to a binary file. Save a copy or reload.",
+                                    "磁盘文件已变为二进制文件，无法校验覆盖，可另存副本或重新载入。",
+                                )
+                                .into(),
+                            Some(DiskKind::TooLarge) => t
+                                .tr(
+                                    "Changed on disk to an oversized file. Save a copy or reload.",
+                                    "磁盘文件已变得过大，无法校验覆盖，可另存副本或重新载入。",
+                                )
+                                .into(),
+                            _ => t
+                                .tr(
+                                    "Changed on disk to a binary or oversized file. Save a copy or reload.",
+                                    "磁盘文件已变为二进制或超大文件。可另存副本或重新载入。",
+                                )
+                                .into(),
+                        },
+                        Some(DiskStatus::Missing) => t
+                            .tr(
+                                "File was removed on disk. Save a copy or copy your edits.",
+                                "磁盘文件已被移除，可另存副本或复制修改内容。",
+                            )
+                            .into(),
+                        Some(DiskStatus::ProbeFailed(_)) => t
+                            .tr(
+                                "Could not check disk version. Save a copy, copy edits, or retry check.",
+                                "无法检查磁盘版本，可另存副本、复制修改或重新检查。",
+                            )
+                            .into(),
+                        None => Failure::Conflict.message(t).into(),
                     }
-                    Some(DiskStatus::ReadOnly { redacted: true }) => t
-                        .tr(
-                            "Changed on disk and now contains hidden secrets (read-only). Copy your edits.",
-                            "磁盘文件已更改且含敏感内容（只读），禁止覆盖，请先复制你的修改。",
-                        )
-                        .into(),
-                    Some(DiskStatus::ReadOnly { redacted: false }) => t
-                        .tr(
-                            "Changed on disk and is now read-only. Copy your edits before reloading.",
-                            "磁盘文件已变为只读，无法覆盖，请先复制你的修改。",
-                        )
-                        .into(),
-                    Some(DiskStatus::NonText) => t
-                        .tr(
-                            "Changed on disk to a binary or oversized file. Copy your edits.",
-                            "磁盘文件已变为二进制或超大文件，无法覆盖，请先复制你的修改。",
-                        )
-                        .into(),
-                    Some(DiskStatus::Missing) => t
-                        .tr(
-                            "File was removed on disk. Copy your edits before closing.",
-                            "磁盘文件已被移除，无法覆盖，请先复制你的修改。",
-                        )
-                        .into(),
-                    Some(DiskStatus::ProbeFailed(_)) => t
-                        .tr(
-                            "Could not check disk version. Copy your edits or retry check.",
-                            "无法检查磁盘版本，请先复制修改或重新检查。",
-                        )
-                        .into(),
-                    None => Failure::Conflict.message(t).into(),
                 };
                 stage = stage.child(
                     col()
@@ -1041,35 +1611,51 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                             row()
                                 .flex_wrap()
                                 .gap(px(6.))
-                                .when_some(overwrite_target, |d, disk_version| {
+                                .when(can_keep_mine, |d| {
                                     d.child(
                                         pane_btn(
                                             "live-conflict-keep",
                                             Some("FloppyDiskIcon"),
-                                            t.tr("Keep my edits…", "保留我的修改…"),
+                                            t.tr("Keep mine", "保留我的"),
                                             true,
                                             false,
                                             t,
                                         )
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
-                                                if this.file_project_index() != Some(index) {
-                                                    return;
-                                                }
-                                                let ws = this
-                                                    .live_files
-                                                    .projects
-                                                    .entry(index)
-                                                    .or_default();
-                                                if ws.busy() {
-                                                    return;
-                                                }
-                                                ws.confirm = Some(Confirm::Overwrite {
-                                                    path: keep_path.clone(),
-                                                    disk_version: disk_version.clone(),
-                                                });
-                                                cx.notify();
+                                                actions::keep_mine_and_save(
+                                                    this, index, &keep_path, cx,
+                                                );
                                             }),
+                                        ),
+                                    )
+                                })
+                                .when(!text.redacted, |d| {
+                                    d.child(
+                                        pane_btn(
+                                            "live-conflict-save-copy",
+                                            Some("Copy01Icon"),
+                                            if saving_copy {
+                                                t.tr("Saving copy…", "正在另存副本…")
+                                            } else {
+                                                t.tr("Save as copy", "另存副本")
+                                            },
+                                            !can_keep_mine,
+                                            saving_copy || ws.busy_any(),
+                                            t,
+                                        )
+                                        .when(
+                                            !saving_copy && !ws.busy_any(),
+                                            |b| {
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    actions::save_edits_as_copy(
+                                                        this,
+                                                        index,
+                                                        &save_copy_path,
+                                                        cx,
+                                                    );
+                                                }))
+                                            },
                                         ),
                                     )
                                 })
@@ -1094,7 +1680,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                                     pane_btn(
                                         "live-copy-edits",
                                         Some("Copy01Icon"),
-                                        t.tr("Copy my edits", "复制我的修改"),
+                                        t.tr("Copy edits", "复制修改"),
                                         false,
                                         false,
                                         t,
@@ -1125,7 +1711,11 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                                     pane_btn(
                                         "live-conflict-reload",
                                         Some("RotateClockwiseIcon"),
-                                        t.tr("Reload from disk", "从磁盘重新加载"),
+                                        if is_directory_conflict {
+                                            t.tr("Discard edits", "放弃更改")
+                                        } else {
+                                            t.tr("Reload", "重新载入")
+                                        },
                                         false,
                                         false,
                                         t,
@@ -1138,10 +1728,8 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                                             }
                                             let ws =
                                                 this.live_files.projects.entry(index).or_default();
-                                            ws.confirm = Some(Confirm::Discard {
-                                                path: reload_conflict_path.clone(),
-                                                close: false,
-                                            });
+                                            ws.confirm = None;
+                                            ws.forget(&reload_conflict_path);
                                             cx.notify();
                                         },
                                     )),
@@ -1173,25 +1761,43 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     .as_deref()
                     .and_then(|root| root.join(path).parent().map(std::path::Path::to_path_buf));
                 let scope = preview_scope(index, path);
-                div()
-                    .id(("live-markdown", index))
+                let find_bar =
+                    markdown_find::render_markdown_find_bar(this, index, path, &content, t, cx);
+                let scroll_ctrl = ws.markdown_find.scroll_controller().clone();
+                let preview_el = crate::panes::markdown::render_file_preview_scrollable(
+                    &content,
+                    FilePreviewOptions {
+                        scope,
+                        body_font: this.settings.prose_family(),
+                        mono_font: this.settings.code_family(),
+                        image_directory: image_dir.as_deref(),
+                        image_root: image_root.as_deref(),
+                    },
+                    &scroll_ctrl,
+                    t,
+                    cx,
+                );
+                col()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .bg(t.c("bg-surface"))
-                    .overflow_y_scrollbar()
-                    .child(render_file_preview(
-                        &content,
-                        FilePreviewOptions {
-                            scope,
-                            body_font: this.settings.prose_family(),
-                            mono_font: this.settings.code_family(),
-                            image_directory: image_dir.as_deref(),
-                            image_root: image_root.as_deref(),
-                        },
-                        t,
-                        cx,
-                    ))
+                    .when_some(find_bar, |el, bar| el.child(bar))
+                    .child(
+                        div()
+                            .id(("live-markdown", index))
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(preview_el)
+                            .child(crate::ui::scrollbar(
+                                "live-markdown-sb",
+                                scroll_ctrl.scroll_handle(),
+                                t,
+                            )),
+                    )
                     .into_any_element()
             } else {
                 let gutter = GutterStyle::default()
@@ -1209,6 +1815,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     .min_h_0()
                     .w_full()
                     .bg(t.c("bg-code-block"))
+                    .when_some(ui.editor_focus.clone(), |d, handle| d.track_focus(&handle))
                     .child(
                         Editor::new(&text.editor)
                             .readonly(text.version.is_none() || (ws.busy() && !saving))
@@ -1227,6 +1834,10 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     )
                     .into_any_element()
             };
+            let enc_label = current_enc
+                .and_then(|e| e.used)
+                .map(|enc| enc.display_name())
+                .unwrap_or("UTF-8");
             let status = if text.version.is_none() {
                 t.tr("Read-only", "只读")
             } else if saving {
@@ -1234,7 +1845,7 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             } else if dirty {
                 t.tr("Unsaved changes", "有未保存的更改")
             } else {
-                "UTF-8"
+                enc_label
             };
             stage.child(body).child(
                 row()
@@ -1249,13 +1860,14 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     .text_color(t.c("text-tertiary"))
                     .child(div().min_w_0().flex_1().truncate().child(format!(
                         "{} · {}",
-                        infer_language(path),
+                        infer_language(&rel_path_owned),
                         format_bytes(text.size)
                     )))
                     .child(status),
             )
         }
-    }
+    };
+    stage.when_some(dock, |d, dock| d.child(dock))
 }
 
 fn discard(index: usize, path: String, close: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
@@ -1281,52 +1893,6 @@ fn discard(index: usize, path: String, close: bool, t: Theme, cx: &mut Context<W
                     }
                     cx.notify();
                 }))))
-}
-
-fn overwrite_prompt(
-    index: usize,
-    path: String,
-    disk_version: String,
-    t: Theme,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let short = short_version(&disk_version).to_owned();
-    let prompt_text = if t.zh {
-        format!("确认用你的修改覆盖磁盘版本 {short}？外部修改将被替换；若磁盘再次变化将拒绝写入。")
-    } else {
-        format!(
-            "Overwrite disk version {short} with your edits? External changes will be replaced; further disk changes will block the write."
-        )
-    };
-    col()
-        .w_full()
-        .flex_none()
-        .px(px(10.))
-        .py(px(7.))
-        .gap(px(6.))
-        .bg(t.c("bg-subtle"))
-        .border_b_1()
-        .border_color(t.c("border-subtle"))
-        .text_size(px(12.))
-        .text_color(t.c("text-primary"))
-        .child(prompt_text)
-        .child(
-            row().gap(px(6.)).child(cancel(index, t, cx)).child(
-                pane_btn(
-                    "live-overwrite-confirm",
-                    Some("FloppyDiskIcon"),
-                    t.tr("Overwrite file", "确认覆盖"),
-                    true,
-                    false,
-                    t,
-                )
-                .role(Role::Button)
-                .aria_label(t.tr("Overwrite file", "确认覆盖"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    overwrite_confirmed(this, index, &path, &disk_version, cx);
-                })),
-            ),
-        )
 }
 
 fn cancel(index: usize, t: Theme, cx: &mut Context<Workbench>) -> Stateful<Div> {
@@ -1483,6 +2049,7 @@ fn delete_prompt(index: usize, prompt: DeletePrompt, t: Theme, cx: &mut Context<
 enum Tool {
     File,
     Folder,
+    Import,
     Duplicate,
     Copy,
     Cut,
@@ -1495,6 +2062,55 @@ enum Tool {
     Ignored,
 }
 
+pub(super) fn start_new_entry(
+    this: &mut Workbench,
+    index: usize,
+    folder: String,
+    directory: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    let ui = &mut this.panes.files.per_project[index];
+    ui.tree_edit = Some(if directory {
+        TreeEditKind::NewFolder { folder }
+    } else {
+        TreeEditKind::NewFile { folder }
+    });
+    if let Some(input) = &ui.draft_input {
+        input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+        });
+    }
+    cx.notify();
+}
+
+pub(super) fn start_rename(
+    this: &mut Workbench,
+    index: usize,
+    path: String,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    let ui = &mut this.panes.files.per_project[index];
+    ui.selected_path = Some(path.clone());
+    ui.tree_edit = Some(TreeEditKind::Rename { path: path.clone() });
+    let name = file_name(&path).to_owned();
+    if let Some(input) = &ui.draft_input {
+        input.update(cx, |s, cx| {
+            s.set_value(name, window, cx);
+            s.focus(window, cx);
+        });
+    }
+    cx.notify();
+}
+
 fn activate(
     this: &mut Workbench,
     index: usize,
@@ -1505,15 +2121,15 @@ fn activate(
     if this.file_project_index() != Some(index) {
         return;
     }
-    let local_actions = supports_local_file_actions(this, index);
     let ui = &mut this.panes.files.per_project[index];
     let ws = this.live_files.projects.entry(index).or_default();
-    if ws.busy() {
+    if ws.busy_any() {
         return;
     }
     ws.error = None;
     ws.cancel_delete();
     ws.confirm = None;
+    ws.operations.direct_delete = None;
     ui.tree_edit = None;
     let selected = ui.selected_path.clone().unwrap_or_default();
     let kind = ws.tree.as_ref().and_then(|tree| tree.kind(&selected));
@@ -1523,17 +2139,37 @@ fn activate(
         _ => String::new(),
     };
     let valid_entry = kind.is_some() && kind != Some(Kind::External);
+    let selection_paths = actions::active_selection_paths(this, index);
+    let has_targets = !selection_paths.is_empty();
     match tool {
-        Tool::Refresh => ws.reset_tree(),
+        Tool::Refresh => {
+            let ws = this.live_files.projects.entry(index).or_default();
+            ws.reset_tree();
+            ws.changes_loaded = false;
+        }
+        Tool::Import => {
+            actions::prompt_import_files(this, index, parent, cx);
+            return;
+        }
         Tool::Collapse => {
+            let ui = &mut this.panes.files.per_project[index];
             ui.expanded_folders.clear();
             ui.selected_path = None;
+            this.live_files
+                .projects
+                .entry(index)
+                .or_default()
+                .operations
+                .selection
+                .clear();
         }
         Tool::Ignored => {
+            let ui = &mut this.panes.files.per_project[index];
             ui.show_ignored = !ui.show_ignored;
             ui.selected_path = None;
         }
         Tool::Duplicate if valid_entry => {
+            let ws = this.live_files.projects.entry(index).or_default();
             if ws.dirty_under(&selected) {
                 ws.error = Some(Failure::Dirty);
             } else {
@@ -1548,50 +2184,43 @@ fn activate(
                 );
             }
         }
-        Tool::Copy if valid_entry => {
-            set_clipboard(this, index, selected, false, cx);
+        Tool::Copy if has_targets => {
+            actions::set_batch_clipboard(this, index, selection_paths, false, cx);
             return;
         }
-        Tool::Cut if valid_entry => {
-            set_clipboard(this, index, selected, true, cx);
+        Tool::Cut if has_targets => {
+            actions::set_batch_clipboard(this, index, selection_paths, true, cx);
             return;
         }
         Tool::Paste => {
-            paste_clipboard(this, index, parent, cx);
+            actions::paste_batch_clipboard(this, index, parent, cx);
             return;
         }
-        Tool::CopyPath if valid_entry => {
-            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        Tool::CopyPath if has_targets => {
+            let text = selection_paths.join("\n");
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
             this.notice(this.theme.tr("Relative path copied", "已复制相对路径"), cx);
             return;
         }
-        Tool::Delete if valid_entry => {
-            request_delete_prepare(this, index, selected, !local_actions, cx);
+        Tool::Delete if has_targets => {
+            actions::prompt_direct_delete(this, index, selection_paths, cx);
             return;
         }
-        Tool::File | Tool::Folder | Tool::Rename => {
-            let name = if matches!(tool, Tool::Rename) {
-                if !valid_entry {
-                    return;
-                }
-                ui.tree_edit = Some(TreeEditKind::Rename {
-                    path: selected.clone(),
-                });
-                file_name(&selected).to_owned()
-            } else {
-                ui.tree_edit = Some(if matches!(tool, Tool::File) {
-                    TreeEditKind::NewFile { folder: parent }
-                } else {
-                    TreeEditKind::NewFolder { folder: parent }
-                });
-                String::new()
-            };
-            if let Some(input) = &ui.draft_input {
-                input.update(cx, |s, cx| {
-                    s.set_value(name, window, cx);
-                    s.focus(window, cx);
-                });
+        Tool::File | Tool::Folder => {
+            return start_new_entry(
+                this,
+                index,
+                parent,
+                matches!(tool, Tool::Folder),
+                window,
+                cx,
+            );
+        }
+        Tool::Rename => {
+            if valid_entry {
+                start_rename(this, index, selected, window, cx);
             }
+            return;
         }
         Tool::Duplicate | Tool::Copy | Tool::Cut | Tool::CopyPath | Tool::Delete => {}
     }
@@ -1651,134 +2280,171 @@ fn render_search_results(
                 } else {
                     format!("No matches for “{}”.", ws.search.query)
                 };
-                return hint(msg, t, false);
+                let mut empty_col = col().w_full().child(hint(msg, t, false));
+                if truncation_notice(*match_count, *truncated) == Some(TruncationNotice::Incomplete)
+                {
+                    empty_col = empty_col.child(hint(
+                        t.tr(
+                            "Some files were skipped; results may be incomplete.",
+                            "部分文件未被搜索，结果可能不完整。",
+                        ),
+                        t,
+                        false,
+                    ));
+                }
+                return empty_col;
             }
+            let visible_indices = Rc::new(visible_search_rows(rows, &ws.collapsed_search_files));
+            let collapsed_snapshot = ws.collapsed_search_files.clone();
             let rows = rows.clone();
             let query = ws.search.query.clone();
             let active_hit = ws.search.active_hit;
             let weak = cx.weak_entity();
             let list = uniform_list(
                 ("live-search-list", index),
-                rows.len(),
+                visible_indices.len(),
                 move |range, _, _| {
                     range
-                        .map(|i| match &rows[i] {
-                            SearchRow::File { path, count } => {
-                                let label = path.clone();
-                                div()
-                                    .id(("live-search-file", i))
-                                    .w_full()
-                                    .h(px(26.))
-                                    .flex()
-                                    .items_center()
-                                    .px(px(6.))
-                                    .gap(px(5.))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("text-primary"))
-                                    .tooltip({
-                                        let tip = label.clone();
-                                        move |window, cx| {
-                                            Tooltip::new(tip.clone()).build(window, cx)
-                                        }
-                                    })
-                                    .child(file_kind_icon(&label, t))
-                                    .child(div().min_w_0().flex_1().truncate().child(label))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .px(px(4.))
-                                            .rounded(px(4.))
-                                            .bg(t.c("bg-subtle"))
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(10.5))
-                                            .text_color(t.c("text-tertiary"))
-                                            .child(count.to_string()),
-                                    )
-                            }
-                            SearchRow::Line { path, line, text } => {
-                                let open_path = path.clone();
-                                let line_no = *line;
-                                let trimmed_line = text.trim();
-                                let snippet: AnyElement = if let Some((before, hit, after)) =
-                                    split_highlight(trimmed_line, &query)
-                                {
-                                    row()
+                        .map(|vis_i| {
+                            let i = visible_indices[vis_i];
+                            match &rows[i] {
+                                SearchRow::File { path, count } => {
+                                    let label = path.clone();
+                                    let toggle_path = path.to_string();
+                                    let collapsed = collapsed_snapshot.contains(path.as_ref());
+                                    let weak = weak.clone();
+                                    div()
+                                        .id(("live-search-file", i))
+                                        .w_full()
+                                        .h(px(26.))
+                                        .flex()
+                                        .items_center()
+                                        .px(px(6.))
+                                        .gap(px(5.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.c("bg-hover")))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .tooltip({
+                                            let tip = label.clone();
+                                            move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            }
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            _ = weak.update(cx, |this, cx| {
+                                                let ws = this
+                                                    .live_files
+                                                    .projects
+                                                    .entry(index)
+                                                    .or_default();
+                                                if !ws.collapsed_search_files.remove(&toggle_path) {
+                                                    ws.collapsed_search_files
+                                                        .insert(toggle_path.clone());
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(crate::ui::chevron(
+                                            SharedString::from(format!("live-search-chev:{label}")),
+                                            !collapsed,
+                                            11.,
+                                            t.c("text-tertiary"),
+                                            t,
+                                        ))
+                                        .child(file_kind_icon(&label, t))
+                                        .child(div().min_w_0().flex_1().truncate().child(label))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(4.))
+                                                .rounded(px(4.))
+                                                .bg(t.c("bg-subtle"))
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(count.to_string()),
+                                        )
+                                }
+                                SearchRow::Line { path, line, text } => {
+                                    let open_path = path.clone();
+                                    let line_no = *line;
+                                    let trimmed_line = text.trim();
+                                    let spans = split_all_highlights(trimmed_line, &query);
+                                    let mut snippet_row = row()
                                         .min_w_0()
                                         .flex_1()
                                         .overflow_hidden()
                                         .font_family(MONO_FONT)
                                         .text_size(px(11.5))
-                                        .text_color(t.c("text-secondary"))
-                                        .when(!before.is_empty(), |d| d.child(before.to_owned()))
+                                        .text_color(t.c("text-secondary"));
+                                    for (seg, matched) in spans {
+                                        if matched {
+                                            snippet_row = snippet_row.child(
+                                                div()
+                                                    .px(px(2.))
+                                                    .rounded(px(2.))
+                                                    .bg(t.c("mark"))
+                                                    .text_color(t.c("text-primary"))
+                                                    .child(seg.to_owned()),
+                                            );
+                                        } else {
+                                            snippet_row = snippet_row.child(seg.to_owned());
+                                        }
+                                    }
+                                    let snippet = snippet_row.into_any_element();
+                                    let weak = weak.clone();
+                                    let tip = text.clone();
+                                    let is_active_hit = active_hit == Some(i);
+                                    div()
+                                        .id(("live-search-hit", i))
+                                        .role(Role::Button)
+                                        .aria_label(format!("{path}:{line_no}"))
+                                        .w_full()
+                                        .h(px(26.))
+                                        .flex()
+                                        .items_center()
+                                        .pl(px(10.))
+                                        .pr(px(6.))
+                                        .gap(px(6.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .when(is_active_hit, |d| d.bg(t.c("bg-selected")))
+                                        .when(!is_active_hit, |d| {
+                                            d.hover(|s| s.bg(t.c("bg-hover")))
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .on_click(move |event, window, cx| {
+                                            _ = weak.update(cx, |this, cx| {
+                                                if let Some(ws) =
+                                                    this.live_files.projects.get_mut(&index)
+                                                {
+                                                    ws.search.active_hit = Some(i);
+                                                }
+                                                this.open_live_file_at_line(
+                                                    &open_path,
+                                                    line_no,
+                                                    is_double_click(event),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
                                         .child(
                                             div()
-                                                .px(px(2.))
-                                                .rounded(px(2.))
-                                                .bg(t.c("mark"))
-                                                .text_color(t.c("text-primary"))
-                                                .child(hit.to_owned()),
+                                                .flex_none()
+                                                .w(px(32.))
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(11.))
+                                                .text_color(t.c("text-disabled"))
+                                                .child(format!("{line_no:>3}")),
                                         )
-                                        .when(!after.is_empty(), |d| d.child(after.to_owned()))
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.5))
-                                        .text_color(t.c("text-secondary"))
-                                        .child(trimmed_line.to_owned())
-                                        .into_any_element()
-                                };
-                                let weak = weak.clone();
-                                let tip = text.clone();
-                                let is_active_hit = active_hit == Some(i);
-                                div()
-                                    .id(("live-search-hit", i))
-                                    .role(Role::Button)
-                                    .aria_label(format!("{path}:{line_no}"))
-                                    .w_full()
-                                    .h(px(26.))
-                                    .flex()
-                                    .items_center()
-                                    .pl(px(10.))
-                                    .pr(px(6.))
-                                    .gap(px(6.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .when(is_active_hit, |d| d.bg(t.c("bg-selected")))
-                                    .when(!is_active_hit, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(tip.clone()).build(window, cx)
-                                    })
-                                    .on_click(move |event, window, cx| {
-                                        _ = weak.update(cx, |this, cx| {
-                                            if let Some(ws) =
-                                                this.live_files.projects.get_mut(&index)
-                                            {
-                                                ws.search.active_hit = Some(i);
-                                            }
-                                            this.open_live_file_at_line(
-                                                &open_path,
-                                                line_no,
-                                                is_double_click(event),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(32.))
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.))
-                                            .text_color(t.c("text-disabled"))
-                                            .child(format!("{line_no:>3}")),
-                                    )
-                                    .child(snippet)
+                                        .child(snippet)
+                                }
                             }
                         })
                         .collect::<Vec<_>>()
@@ -1792,17 +2458,233 @@ fn render_search_results(
                 .min_h_0()
                 .w_full()
                 .child(div().flex_1().min_h_0().w_full().px(px(4.)).child(list));
-            if *truncated {
-                let more = if t.zh {
-                    format!("仅显示前 {match_count} 条匹配结果。")
-                } else {
-                    format!("Showing first {match_count} matches.")
-                };
-                body = body.child(hint(more, t, false));
+            match truncation_notice(*match_count, *truncated) {
+                Some(TruncationNotice::Limit) => {
+                    let more = if t.zh {
+                        format!("仅显示前 {match_count} 条匹配结果。")
+                    } else {
+                        format!("Showing first {match_count} matches.")
+                    };
+                    body = body.child(hint(more, t, false));
+                }
+                Some(TruncationNotice::Incomplete) => {
+                    body = body.child(hint(
+                        t.tr(
+                            "Some files were skipped; results may be incomplete.",
+                            "部分文件未被搜索，结果可能不完整。",
+                        ),
+                        t,
+                        false,
+                    ));
+                }
+                None => {}
             }
             body
         }
     }
+}
+
+struct TreeDragGhost {
+    theme: Theme,
+    label: SharedString,
+}
+
+impl gpui::Render for TreeDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+        let t = self.theme;
+        row()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .text_size(px(11.5))
+            .text_color(t.c("text-primary"))
+            .child(self.label.clone())
+    }
+}
+
+fn render_changed_files_list(
+    ws: &Workspace,
+    index: usize,
+    query: &str,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let items: Vec<_> = ws
+        .changes
+        .files
+        .iter()
+        .filter(|file| {
+            query.is_empty()
+                || file.path.to_ascii_lowercase().contains(query)
+                || file
+                    .old_path
+                    .as_ref()
+                    .is_some_and(|old| old.to_ascii_lowercase().contains(query))
+        })
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        return col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(10.))
+            .gap(px(8.))
+            .child(hint(
+                if query.is_empty() {
+                    t.tr("No uncommitted changes.", "当前无未提交改动。")
+                } else {
+                    t.tr("No matching changed files.", "没有匹配的改动文件。")
+                },
+                t,
+                false,
+            ))
+            .when(query.is_empty(), |d| {
+                d.child(
+                    pane_btn(
+                        "live-scope-back-all",
+                        Some("Folder01Icon"),
+                        t.tr("Show all files", "返回全部文件"),
+                        false,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.live_files
+                            .projects
+                            .entry(index)
+                            .or_default()
+                            .rail_scope = RailScope::All;
+                        cx.notify();
+                    })),
+                )
+            });
+    }
+    let mut list = col().w_full().px(px(4.)).py(px(2.)).gap(px(2.));
+    for (row_idx, file) in items.into_iter().enumerate() {
+        let diff_path = file.path.to_string();
+        let open_path = file.path.to_string();
+        let hover_path = file.path.to_string();
+        let is_deleted = file.status == ChangeStatus::Deleted;
+        let base = file_name(&diff_path).to_owned();
+        let parent = parent_folder(&diff_path).to_owned();
+        let insertions = file.insertions.unwrap_or(0);
+        let deletions = file.deletions.unwrap_or(0);
+        let has_counts = insertions > 0 || deletions > 0;
+        list = list.child(
+            row()
+                .id(("live-changed-file", row_idx))
+                .role(Role::Button)
+                .aria_label(diff_path.clone())
+                .w_full()
+                .min_w_0()
+                .px(px(6.))
+                .py(px(4.))
+                .gap(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .when(!is_deleted, |r| {
+                    r.on_hover(cx.listener(move |this, &over, _, cx| {
+                        if over {
+                            hover_view::schedule_hover_open(
+                                this,
+                                index,
+                                crate::files_live::HoverTarget {
+                                    root: None,
+                                    path: hover_path.clone(),
+                                    is_folder: false,
+                                    range: None,
+                                },
+                                cx,
+                            );
+                        } else {
+                            hover_view::schedule_hover_close(this, index, cx);
+                        }
+                    }))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    actions::open_diff_for_file(this, index, &diff_path, cx);
+                }))
+                .child(diff_view::live_change_badge(file.status, t))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(t.c(if is_deleted {
+                                    "text-tertiary"
+                                } else {
+                                    "text-primary"
+                                }))
+                                .child(base),
+                        )
+                        .when(!parent.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(parent),
+                            )
+                        }),
+                )
+                .when(has_counts, |d| {
+                    d.child(
+                        row()
+                            .flex_none()
+                            .gap(px(3.))
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .when(insertions > 0, |r| {
+                                r.child(
+                                    div()
+                                        .text_color(t.c("success"))
+                                        .child(format!("+{insertions}")),
+                                )
+                            })
+                            .when(deletions > 0, |r| {
+                                r.child(
+                                    div()
+                                        .text_color(t.c("danger"))
+                                        .child(format!("-{deletions}")),
+                                )
+                            }),
+                    )
+                })
+                .when(!is_deleted, |d| {
+                    d.child(
+                        icon_tool_btn(
+                            ("live-changed-open", row_idx),
+                            "File01Icon",
+                            false,
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_live_file(&open_path, true, cx);
+                        })),
+                    )
+                }),
+        );
+    }
+    div().flex_1().min_h_0().w_full().child(
+        div()
+            .id(("live-changed-scroll", index))
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(list),
+    )
 }
 
 pub(crate) fn rail(
@@ -1822,10 +2704,28 @@ pub(crate) fn rail(
         .as_deref()
         .and_then(|path| ws.tree.as_ref()?.kind(path));
     let valid_selection = selected.is_some() && selected != Some(Kind::External);
+    let multi_count = ws.operations.selection.len();
+    let batch_clipboard = ws.operations.batch_clipboard.clone();
     let clipboard = ws.clipboard.clone();
     let search_mode = ui.search_mode;
-    let busy = ws.busy();
+    let rail_scope = ws.rail_scope;
+    let changed_count = ws.changes.files.len();
+    let busy = ws.busy_any();
     let revealing = ws.revealing();
+    let upload_progress = ws.upload.progress_label(t.zh);
+    let upload_ask = ws.upload.asking().cloned();
+    let direct_delete = ws.operations.direct_delete.clone();
+    let link_target = ws.operations.link_target.clone();
+    let outside_focus = ws.outside_focus.clone();
+    let drop_target_folder = match selected {
+        Some(Kind::Folder) => selected_path.clone().unwrap_or_default(),
+        Some(Kind::File) => selected_path
+            .as_deref()
+            .map(parent_folder)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    };
 
     let mut header = row()
         .flex_none()
@@ -1835,6 +2735,26 @@ pub(crate) fn rail(
         .gap(px(1.))
         .border_b_1()
         .border_color(t.c("border-subtle"))
+        .drag_over::<TreeMoveDrag>(move |s, drag, _, _| {
+            if drag.index == index && drag.tab_from_idx.is_none() {
+                s.bg(t.c("control-on-tint"))
+            } else {
+                s
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &TreeMoveDrag, _, cx| {
+            if drag.index == index && drag.tab_from_idx.is_none() {
+                cx.stop_propagation();
+                actions::move_paths_to_folder(
+                    this,
+                    index,
+                    drag.paths.clone(),
+                    String::new(),
+                    None,
+                    cx,
+                );
+            }
+        }))
         .child(
             div()
                 .min_w_0()
@@ -1859,6 +2779,13 @@ pub(crate) fn rail(
             "live-new-folder",
             "FolderAddIcon",
             t.tr("New folder", "新建文件夹"),
+            false,
+        ),
+        (
+            Tool::Import,
+            "live-import-files",
+            "FileUploadIcon",
+            t.tr("Import files", "导入文件"),
             false,
         ),
         (
@@ -1924,6 +2851,18 @@ pub(crate) fn rail(
         .min_h_0()
         .overflow_hidden()
         .bg(t.c("bg-app"))
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+            actions::enqueue_external_paths(
+                this,
+                index,
+                drop_target_folder.clone(),
+                paths.paths().to_vec(),
+                cx,
+            );
+        }))
+        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            handle_rail_keydown(this, index, event, window, cx);
+        }))
         .child(header);
 
     let raw_query = ui
@@ -2110,9 +3049,99 @@ pub(crate) fn rail(
         );
     }
 
+    // Rail scope toggle (All files vs Changed files), matching upstream files-panel RailScope.
+    if search_mode == SearchMode::File && (changed_count > 0 || rail_scope == RailScope::Changed) {
+        let changed_label = if t.zh {
+            format!("已更改 ({changed_count})")
+        } else {
+            format!("Changed ({changed_count})")
+        };
+        rail = rail.child(
+            row()
+                .flex_none()
+                .w_full()
+                .px(px(6.))
+                .pb(px(4.))
+                .gap(px(4.))
+                .child(
+                    row()
+                        .w_full()
+                        .p(px(2.))
+                        .gap(px(2.))
+                        .rounded(px(6.))
+                        .bg(t.c("bg-subtle"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            div()
+                                .id("live-scope-all")
+                                .flex_1()
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .when(rail_scope == RailScope::All, |d| {
+                                    d.bg(t.c("bg-surface"))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                })
+                                .when(rail_scope != RailScope::All, |d| {
+                                    d.text_color(t.c("text-secondary"))
+                                        .hover(|s| s.text_color(t.c("text-primary")))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.live_files
+                                        .projects
+                                        .entry(index)
+                                        .or_default()
+                                        .rail_scope = RailScope::All;
+                                    cx.notify();
+                                }))
+                                .child(t.tr("All files", "全部文件")),
+                        )
+                        .child(
+                            div()
+                                .id("live-scope-changed")
+                                .flex_1()
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .when(rail_scope == RailScope::Changed, |d| {
+                                    d.bg(t.c("bg-surface"))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                })
+                                .when(rail_scope != RailScope::Changed, |d| {
+                                    d.text_color(t.c("text-secondary"))
+                                        .hover(|s| s.text_color(t.c("text-primary")))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.live_files
+                                        .projects
+                                        .entry(index)
+                                        .or_default()
+                                        .rail_scope = RailScope::Changed;
+                                    cx.notify();
+                                }))
+                                .child(changed_label),
+                        ),
+                ),
+        );
+    }
+
     // Contextual selection and file-clipboard bar keeps narrow drawers clean while
-    // exposing local reveal, duplicate, copy/cut/paste, relative path copy, rename and delete.
-    if search_mode == SearchMode::File && (valid_selection || clipboard.is_some()) {
+    // exposing multi-select, local reveal, duplicate, copy/cut/paste, path copy, rename and delete.
+    if search_mode == SearchMode::File
+        && rail_scope == RailScope::All
+        && (valid_selection || multi_count > 0 || batch_clipboard.is_some() || clipboard.is_some())
+    {
         let mut bar = col()
             .flex_none()
             .w_full()
@@ -2120,15 +3149,102 @@ pub(crate) fn rail(
             .px(px(6.))
             .pb(px(4.))
             .gap(px(3.));
-        if valid_selection && let Some(sel) = selected_path.as_deref() {
+        if multi_count > 1 {
+            let count_label = if t.zh {
+                format!("已选 {multi_count} 项")
+            } else {
+                format!("{multi_count} items selected")
+            };
+            bar = bar.child(
+                row()
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(3.))
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .bg(t.c("bg-subtle"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .child(count_label),
+                    )
+                    .child(
+                        tool(
+                            "live-multi-cut",
+                            "Scissor01Icon",
+                            t.tr("Cut", "剪切"),
+                            false,
+                            busy,
+                            t,
+                        )
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                activate(this, index, Tool::Cut, window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        tool(
+                            "live-multi-copy",
+                            "FilePasteIcon",
+                            t.tr("Copy", "复制"),
+                            false,
+                            busy,
+                            t,
+                        )
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                activate(this, index, Tool::Copy, window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        tool(
+                            "live-multi-delete",
+                            "Delete02Icon",
+                            t.tr("Delete selected", "删除所选"),
+                            false,
+                            busy,
+                            t,
+                        )
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                activate(this, index, Tool::Delete, window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        tool(
+                            "live-multi-clear",
+                            "Cancel01Icon",
+                            t.tr("Clear selection", "取消多选"),
+                            false,
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_files
+                                .projects
+                                .entry(index)
+                                .or_default()
+                                .operations
+                                .selection
+                                .clear();
+                            cx.notify();
+                        })),
+                    ),
+            );
+        } else if valid_selection && let Some(sel) = selected_path.as_deref() {
             let is_folder = selected == Some(Kind::Folder);
+            let has_ref = can_ref.is_some();
             let sel_tip = sel.to_owned();
             let sel_reveal = sel.to_owned();
-            let delete_label = if local_actions {
-                move_to_trash_action_label(t)
-            } else {
-                t.tr("Delete permanently…", "永久删除…")
-            };
+            let delete_label = move_to_trash_action_label(t);
             bar = bar.child(
                 col()
                     .w_full()
@@ -2243,17 +3359,8 @@ pub(crate) fn rail(
                                 } else {
                                     t.tr("Reference file in chat", "引用文件到聊天")
                                 };
-                                tool(
-                                    "live-mention-item",
-                                    "AtIcon",
-                                    label,
-                                    false,
-                                    can_ref.is_none(),
-                                    t,
-                                )
-                                .when_some(
-                                    can_ref,
-                                    |d, (owner, ws_root)| {
+                                tool("live-mention-item", "AtIcon", label, false, !has_ref, t)
+                                    .when_some(can_ref, |d, (owner, ws_root)| {
                                         d.on_click(cx.listener(move |this, _, window, cx| {
                                             reference_in_chat(
                                                 this,
@@ -2269,8 +3376,52 @@ pub(crate) fn rail(
                                                 cx,
                                             );
                                         }))
-                                    },
+                                    })
+                            })
+                            .when(has_ref, |d| {
+                                let sel_attach = sel.to_owned();
+                                d.child(
+                                    tool(
+                                        "live-attach-item",
+                                        "Attachment01Icon",
+                                        t.tr("Attach to chat", "附加到聊天"),
+                                        false,
+                                        busy,
+                                        t,
+                                    )
+                                    .when(!busy, |b| {
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            actions::attach_project_file_to_chat(
+                                                this,
+                                                index,
+                                                sel_attach.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    }),
                                 )
+                            })
+                            .child({
+                                let term_dir = if is_folder {
+                                    sel.to_owned()
+                                } else {
+                                    parent_folder(sel).to_owned()
+                                };
+                                tool(
+                                    "live-open-terminal-here",
+                                    "ComputerTerminal01Icon",
+                                    t.tr("Open terminal here", "在此打开终端"),
+                                    false,
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        actions::open_terminal_in_folder(
+                                            this, index, &term_dir, window, cx,
+                                        );
+                                    },
+                                ))
                             })
                             .child(
                                 tool(
@@ -2313,13 +3464,33 @@ pub(crate) fn rail(
                     ),
             );
         }
-        if let Some(clip) = &clipboard {
-            let clip_label = match (t.zh, clip.cut) {
+        let clip_summary: Option<String> = if let Some(clip) = &batch_clipboard {
+            let count = clip.paths.len();
+            Some(if count == 1 {
+                let base = file_name(&clip.paths[0]);
+                match (t.zh, clip.cut) {
+                    (true, true) => format!("待移动：{base}"),
+                    (true, false) => format!("待粘贴：{base}"),
+                    (false, true) => format!("Cut: {base}"),
+                    (false, false) => format!("Copied: {base}"),
+                }
+            } else {
+                match (t.zh, clip.cut) {
+                    (true, true) => format!("待移动：{count} 项"),
+                    (true, false) => format!("待粘贴：{count} 项"),
+                    (false, true) => format!("Cut: {count} items"),
+                    (false, false) => format!("Copied: {count} items"),
+                }
+            })
+        } else {
+            clipboard.as_ref().map(|clip| match (t.zh, clip.cut) {
                 (true, true) => format!("待移动：{}", file_name(&clip.path)),
                 (true, false) => format!("待粘贴：{}", file_name(&clip.path)),
                 (false, true) => format!("Cut: {}", file_name(&clip.path)),
                 (false, false) => format!("Copied: {}", file_name(&clip.path)),
-            };
+            })
+        };
+        if let Some(clip_label) = clip_summary {
             bar = bar.child(
                 row()
                     .w_full()
@@ -2363,7 +3534,9 @@ pub(crate) fn rail(
                             t,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.live_files.projects.entry(index).or_default().clipboard = None;
+                            let ws = this.live_files.projects.entry(index).or_default();
+                            ws.clipboard = None;
+                            ws.operations.batch_clipboard = None;
                             cx.notify();
                         })),
                     ),
@@ -2405,7 +3578,57 @@ pub(crate) fn rail(
                 )),
         );
     }
-    if let Some(Confirm::Delete {
+    if let Some(label) = upload_progress {
+        rail = rail.child(
+            row()
+                .w_full()
+                .flex_none()
+                .px(px(8.))
+                .py(px(5.))
+                .gap(px(6.))
+                .bg(t.c("bg-subtle"))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-secondary"))
+                        .child(label),
+                )
+                .child(
+                    pane_btn(
+                        "live-upload-cancel",
+                        None,
+                        t.tr("Stop", "停止"),
+                        false,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(summary) = this
+                            .live_files
+                            .projects
+                            .entry(index)
+                            .or_default()
+                            .upload
+                            .stop()
+                        {
+                            this.notice(summary.notice(this.theme.zh), cx);
+                        }
+                        cx.notify();
+                    })),
+                ),
+        );
+    }
+    if let Some(ask) = &upload_ask {
+        rail = rail.child(diff_view::upload_conflict_banner(index, ask, t, cx));
+    }
+    if let Some(prompt) = &direct_delete {
+        rail = rail.child(diff_view::direct_delete_banner(index, prompt, busy, t, cx));
+    } else if let Some(Confirm::Delete {
         path, permanently, ..
     }) = &ws.confirm
     {
@@ -2421,6 +3644,20 @@ pub(crate) fn rail(
             cx,
         ));
     }
+    if let Some(link) = &link_target
+        && let Some(banner) = diff_view::link_target_banner(index, link, t, cx)
+    {
+        rail = rail.child(banner);
+    }
+    if let Some(outside) = &outside_focus {
+        rail = rail.child(media_view::outside_focus_banner(
+            index,
+            outside,
+            local_actions,
+            t,
+            cx,
+        ));
+    }
     if let Some(error) = ws.error {
         rail = rail.child(hint(error.message(t), t, true));
     }
@@ -2429,6 +3666,26 @@ pub(crate) fn rail(
     }
     if search_mode == SearchMode::Content {
         return rail.child(render_search_results(ws, index, &raw_query, t, cx));
+    }
+    if rail_scope == RailScope::Changed {
+        return rail.child(render_changed_files_list(ws, index, &query, t, cx));
+    }
+    if ws.multi_root.is_multi() {
+        let primary_root = this
+            .panes
+            .projects
+            .get(index)
+            .map(|p| p.key.as_str())
+            .unwrap_or("");
+        return rail.child(render_multi_root_tree(
+            ws,
+            ui,
+            index,
+            primary_root,
+            &query,
+            t,
+            cx,
+        ));
     }
     let Some(tree) = &ws.tree else {
         return if let Some(error) = ws.tree_error {
@@ -2472,6 +3729,74 @@ pub(crate) fn rail(
             false,
         ));
     }
+    let ext_links = tree.visible_external_symlinks(ui.show_ignored);
+    if !ext_links.is_empty() {
+        let notice_open = ws.external_notice_open;
+        let (preview_links, overflow) = Tree::format_external_symlink_preview(&ext_links, 5);
+        let summary_label = if t.zh {
+            format!("{} 个指向项目外的符号链接未展开", ext_links.len())
+        } else {
+            format!("{} external symlink(s) not expanded", ext_links.len())
+        };
+        let mut notice_col = col()
+            .w_full()
+            .flex_none()
+            .px(px(8.))
+            .py(px(4.))
+            .gap(px(3.))
+            .bg(t.c("bg-subtle"))
+            .border_b_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                row()
+                    .id("live-ext-links-toggle")
+                    .w_full()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let ws = this.live_files.projects.entry(index).or_default();
+                        ws.external_notice_open = !ws.external_notice_open;
+                        cx.notify();
+                    }))
+                    .child(icon("Link01Icon", 12., t.c("text-tertiary")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(summary_label),
+                    ),
+            );
+        if notice_open {
+            for link in preview_links {
+                notice_col = notice_col.child(
+                    div()
+                        .pl(px(16.))
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .text_color(t.c("text-secondary"))
+                        .child(link),
+                );
+            }
+            if overflow > 0 {
+                notice_col = notice_col.child(
+                    div()
+                        .pl(px(16.))
+                        .text_size(px(10.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(if t.zh {
+                            format!("另有 {overflow} 项")
+                        } else {
+                            format!("+{overflow} more")
+                        }),
+                );
+            }
+        }
+        rail = rail.child(notice_col);
+    }
     if rows.is_empty() {
         return rail.child(hint(
             if query.is_empty() {
@@ -2484,7 +3809,21 @@ pub(crate) fn rail(
         ));
     }
     let weak = cx.weak_entity();
+    let drag_workspace = this
+        .panes
+        .projects
+        .get(index)
+        .map(|p| p.key.clone())
+        .unwrap_or_default();
+    let multi_selected_folders: Vec<bool> = ws
+        .operations
+        .selection
+        .iter()
+        .map(|p| tree.kind(p) == Some(Kind::Folder))
+        .collect();
     let selected = ui.selected_path.clone();
+    let multi_selected = ws.operations.selection.clone();
+    let changes_snapshot = ws.changes.clone();
     let filtered = !query.is_empty();
     let filter_cursor = ws.filter_cursor;
     let list = uniform_list(("live-file-list", index), rows.len(), move |range, _, _| {
@@ -2501,16 +3840,36 @@ pub(crate) fn rail(
                 let active = if filtered {
                     i == filter_cursor
                 } else {
-                    selected.as_deref() == Some(&*path)
+                    selected.as_deref() == Some(&*path) || multi_selected.contains(path.as_ref())
                 };
+                let change_status = (entry.kind == Kind::File)
+                    .then(|| changes_snapshot.status_of(path.as_ref()))
+                    .flatten();
                 let node = entry.kind;
                 let weak = weak.clone();
                 let retry = item.note == Some(Note::Retry);
+                let (drag_paths, drag_folders): (Vec<String>, Vec<bool>) =
+                    if multi_selected.contains(path.as_ref()) {
+                        (
+                            multi_selected.iter().cloned().collect(),
+                            multi_selected_folders.clone(),
+                        )
+                    } else {
+                        (vec![path.to_string()], vec![node == Kind::Folder])
+                    };
+                let ghost_label: SharedString = if drag_paths.len() > 1 {
+                    if t.zh {
+                        format!("{} 个项目", drag_paths.len()).into()
+                    } else {
+                        format!("{} items", drag_paths.len()).into()
+                    }
+                } else {
+                    SharedString::from(file_name(&path).to_owned())
+                };
                 div()
                     .id(("live-file", i))
-                    .when(node != Kind::External, |d| {
-                        d.role(Role::Button).aria_label(path.clone())
-                    })
+                    .role(Role::Button)
+                    .aria_label(path.clone())
                     .w_full()
                     .h(px(27.))
                     .flex()
@@ -2527,9 +3886,111 @@ pub(crate) fn rail(
                     }))
                     .when(active, |d| d.bg(t.c("bg-selected")))
                     .when(!active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
-                    .when(node != Kind::External, |d| d.cursor_pointer())
+                    .cursor_pointer()
+                    .when(node != Kind::External, |d| {
+                        let hover_path = path.to_string();
+                        let hover_is_folder = node == Kind::Folder;
+                        let w_hover = weak.clone();
+                        let menu = weak.clone();
+                        let menu_path = path.to_string();
+                        d.on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
+                            cx.stop_propagation();
+                            _ = menu.update(cx, |this, cx| {
+                                context_menu::open_tree_context_menu(
+                                    this,
+                                    index,
+                                    Some(menu_path.clone()),
+                                    hover_is_folder,
+                                    None,
+                                    event.position,
+                                    cx,
+                                )
+                            });
+                        })
+                        .on_hover(move |&over, _, cx| {
+                            _ = w_hover.update(cx, |this, cx| {
+                                if over {
+                                    hover_view::schedule_hover_open(
+                                        this,
+                                        index,
+                                        crate::files_live::HoverTarget {
+                                            root: None,
+                                            path: hover_path.clone(),
+                                            is_folder: hover_is_folder,
+                                            range: None,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    hover_view::schedule_hover_close(this, index, cx);
+                                }
+                            });
+                        })
+                        .on_drag(
+                            TreeMoveDrag {
+                                index,
+                                workspace: drag_workspace.clone(),
+                                paths: drag_paths,
+                                folders: drag_folders,
+                                tab_from_idx: None,
+                            },
+                            move |_, _, _, cx| {
+                                cx.new(|_| TreeDragGhost {
+                                    theme: t,
+                                    label: ghost_label.clone(),
+                                })
+                            },
+                        )
+                    })
                     .when(node == Kind::Folder, |d| {
-                        d.child(crate::ui::chevron(
+                        let check_dir = path.to_string();
+                        let move_dir = path.to_string();
+                        let ext_dir = path.to_string();
+                        let w_move = weak.clone();
+                        let w_ext = weak.clone();
+                        d.drag_over::<TreeMoveDrag>(move |s, drag, _, _| {
+                            if drag.index == index
+                                && drag.tab_from_idx.is_none()
+                                && crate::files_live::find_self_contained_batch_target(
+                                    &drag.paths,
+                                    &check_dir,
+                                )
+                                .is_none()
+                            {
+                                s.bg(t.c("control-on-tint"))
+                            } else {
+                                s
+                            }
+                        })
+                        .on_drop(move |drag: &TreeMoveDrag, _, cx| {
+                            if drag.index == index && drag.tab_from_idx.is_none() {
+                                cx.stop_propagation();
+                                _ = w_move.update(cx, |this, cx| {
+                                    actions::move_paths_to_folder(
+                                        this,
+                                        index,
+                                        drag.paths.clone(),
+                                        move_dir.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(t.c("control-on-tint")))
+                        .on_drop(move |external: &ExternalPaths, _, cx| {
+                            cx.stop_propagation();
+                            _ = w_ext.update(cx, |this, cx| {
+                                actions::enqueue_external_paths(
+                                    this,
+                                    index,
+                                    ext_dir.clone(),
+                                    external.paths().to_vec(),
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(crate::ui::chevron(
                             SharedString::from(format!("live-folder-chev:{path}")),
                             item.expanded,
                             12.,
@@ -2556,6 +4017,9 @@ pub(crate) fn rail(
                         d.child(icon("Link01Icon", 13., t.c("text-disabled")))
                     })
                     .child(div().min_w_0().flex_1().truncate().child(label))
+                    .when_some(change_status, |d, status| {
+                        d.child(diff_view::live_change_badge(status, t))
+                    })
                     .when_some(item.note, |d, note| {
                         let label = match note {
                             Note::Outside => t.tr("Outside project", "项目外"),
@@ -2579,6 +4043,21 @@ pub(crate) fn rail(
                             if this.file_project_index() != Some(index) {
                                 return;
                             }
+                            let toggle_multi =
+                                event.modifiers().secondary(cx) || event.modifiers().control;
+                            if toggle_multi && node != Kind::External {
+                                let ws = this.live_files.projects.entry(index).or_default();
+                                if !ws.operations.selection.remove(path.as_ref()) {
+                                    ws.operations.selection.insert(path.to_string());
+                                }
+                                this.panes.files.per_project[index].selected_path =
+                                    Some(path.to_string());
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                                ws.operations.selection.clear();
+                            }
                             match node {
                                 Kind::File => {
                                     this.open_live_file(&path, is_double_click(event), cx);
@@ -2589,6 +4068,7 @@ pub(crate) fn rail(
                                     let ws = this.live_files.projects.entry(index).or_default();
                                     ws.cancel_delete();
                                     ws.confirm = None;
+                                    ws.operations.direct_delete = None;
                                     ws.error = None;
                                     ui.tree_edit = None;
                                     ui.selected_path = Some(path.to_string());
@@ -2600,7 +4080,9 @@ pub(crate) fn rail(
                                     }
                                     cx.notify();
                                 }
-                                Kind::External => {}
+                                Kind::External => {
+                                    actions::inspect_link_target(this, index, path.to_string(), cx);
+                                }
                             }
                         });
                     })
@@ -2648,7 +4130,10 @@ fn rows(
             Some(Note::Outside)
         } else if retry {
             Some(Note::Retry)
-        } else if expanded && tree.lazy.contains(path) && !tree.children.contains_key(path) {
+        } else if expanded
+            && (tree.lazy.contains(path) || tree.partial_folders.contains(path))
+            && !tree.children.contains_key(path)
+        {
             Some(Note::Loading)
         } else if expanded && tree.children.get(path).is_none_or(Vec::is_empty) {
             Some(Note::Empty)
@@ -2666,4 +4151,386 @@ fn rows(
         }
     }
     (out, 0)
+}
+
+fn render_multi_root_tree(
+    ws: &Workspace,
+    ui: &ProjectFilesUi,
+    index: usize,
+    primary_root: &str,
+    query: &str,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    use crate::files_live::{HoverTarget, MultiRootBuildCtx, MultiRootRow, root_file_tab_id};
+    let (items, _total) = ws.multi_root.build_rows(&MultiRootBuildCtx {
+        primary_root,
+        primary_tree: ws.tree.as_ref(),
+        primary_expanded: &ui.expanded_folders,
+        primary_folder_errors: &ws.folder_errors,
+        show_ignored: ui.show_ignored,
+        query,
+        limit: LIVE_FILTER_LIMIT,
+    });
+    if items.is_empty() {
+        return div().flex_1().min_h_0().w_full().child(hint(
+            if query.is_empty() {
+                t.tr("No files to show.", "暂无可显示的文件。")
+            } else {
+                t.tr("No matching files.", "没有匹配的文件。")
+            },
+            t,
+            false,
+        ));
+    }
+    let rows_rc: Rc<[MultiRootRow]> = items.into();
+    let weak = cx.weak_entity();
+    let primary_owned = primary_root.to_owned();
+    let selected = ui.selected_path.clone();
+    let changes_snapshot = ws.changes.clone();
+    let filtered = !query.is_empty();
+    let list = uniform_list(
+        ("live-multi-root-list", index),
+        rows_rc.len(),
+        move |range, _, _| {
+            range
+                .map(|i| match &rows_rc[i] {
+                    MultiRootRow::RootHeader {
+                        root,
+                        expanded,
+                        loading,
+                        error,
+                    } => {
+                        let root_path = root.path.clone();
+                        let root_name = root.name.clone();
+                        let root_hint = root.hint.clone();
+                        let is_primary = root.is_primary;
+                        let is_expanded = *expanded;
+                        let is_loading = *loading;
+                        let has_err = error.is_some();
+                        let w_click = weak.clone();
+                        let w_term = weak.clone();
+                        row()
+                            .id(("live-mroot-head", i))
+                            .role(Role::Button)
+                            .aria_label(root.label.clone())
+                            .w_full()
+                            .h(px(28.))
+                            .px(px(5.))
+                            .gap(px(5.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(move |_, _, cx| {
+                                _ = w_click.update(cx, |this, cx| {
+                                    let ws = this.live_files.projects.entry(index).or_default();
+                                    if has_err {
+                                        ws.multi_root.secondary_errors.remove(&root_path);
+                                        ws.multi_root.expanded_roots.insert(root_path.clone());
+                                    } else {
+                                        ws.multi_root.toggle_root(&root_path);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .child(crate::ui::chevron(
+                                SharedString::from(format!("live-mroot-chev:{i}")),
+                                is_expanded,
+                                12.,
+                                t.c("text-tertiary"),
+                                t,
+                            ))
+                            .child(icon(
+                                if is_expanded {
+                                    "FolderOpenIcon"
+                                } else {
+                                    "Folder01Icon"
+                                },
+                                14.,
+                                t.c(if is_primary {
+                                    "control-on"
+                                } else {
+                                    "text-secondary"
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(root_name),
+                            )
+                            .when_some(root_hint, |r, hint_text| {
+                                r.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(t.c("bg-subtle"))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(hint_text),
+                                )
+                            })
+                            .when(is_loading, |r| {
+                                r.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(t.tr("Loading…", "载入中…")),
+                                )
+                            })
+                            .when(has_err, |r| {
+                                r.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.c("danger"))
+                                        .child(t.tr("Retry", "重试")),
+                                )
+                            })
+                            .when(is_primary, |r| {
+                                r.child(
+                                    icon_tool_btn(
+                                        ("live-mroot-term", i),
+                                        "ComputerTerminal01Icon",
+                                        false,
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            _ = w_term.update(cx, |this, cx| {
+                                                actions::open_terminal_in_folder(
+                                                    this, index, "", window, cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
+                            .into_any_element()
+                    }
+                    MultiRootRow::Entry {
+                        root,
+                        entry,
+                        depth,
+                        expanded,
+                        note,
+                    } => {
+                        let rel = entry.path.clone();
+                        let tab_id = root_file_tab_id(&primary_owned, &root.path, &rel);
+                        let active = selected.as_deref() == Some(tab_id.as_str());
+                        let is_primary = root.is_primary;
+                        let root_path = root.path.clone();
+                        let node = entry.kind;
+                        let retry = *note == Some(Note::Retry);
+                        let label: SharedString = if filtered {
+                            format!("{}/{}", root.label, rel).into()
+                        } else {
+                            file_name(&rel).to_owned().into()
+                        };
+                        let change_status = (is_primary && node == Kind::File)
+                            .then(|| changes_snapshot.status_of(rel.as_ref()))
+                            .flatten();
+                        let w_click = weak.clone();
+                        let w_hover = weak.clone();
+                        let hover_root = (!is_primary).then(|| root_path.clone());
+                        let hover_rel = rel.to_string();
+                        let menu = weak.clone();
+                        let menu_rel = hover_rel.clone();
+                        let menu_root = hover_root.clone();
+                        row()
+                            .id(("live-mroot-entry", i))
+                            .on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
+                                cx.stop_propagation();
+                                _ = menu.update(cx, |this, cx| {
+                                    context_menu::open_tree_context_menu(
+                                        this,
+                                        index,
+                                        Some(menu_rel.clone()),
+                                        node == Kind::Folder,
+                                        menu_root.clone(),
+                                        event.position,
+                                        cx,
+                                    )
+                                });
+                            })
+                            .role(Role::Button)
+                            .aria_label(tab_id.clone())
+                            .w_full()
+                            .h(px(27.))
+                            .pl(px(5. + ((*depth).min(8) as f32) * 13.))
+                            .pr(px(5.))
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .text_color(t.c(if entry.ignored {
+                                "text-tertiary"
+                            } else {
+                                "text-primary"
+                            }))
+                            .when(active, |d| d.bg(t.c("bg-selected")))
+                            .when(!active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                            .cursor_pointer()
+                            .when(node != Kind::External, |d| {
+                                let drag_rel = rel.to_string();
+                                let drag_ws = primary_owned.clone();
+                                let drag_ghost_label: SharedString =
+                                    file_name(&rel).to_owned().into();
+                                d.on_hover(move |&over, _, cx| {
+                                    _ = w_hover.update(cx, |this, cx| {
+                                        if over {
+                                            hover_view::schedule_hover_open(
+                                                this,
+                                                index,
+                                                HoverTarget {
+                                                    root: hover_root.clone(),
+                                                    path: hover_rel.clone(),
+                                                    is_folder: node == Kind::Folder,
+                                                    range: None,
+                                                },
+                                                cx,
+                                            );
+                                        } else {
+                                            hover_view::schedule_hover_close(this, index, cx);
+                                        }
+                                    });
+                                })
+                                .when(is_primary, |d| {
+                                    d.on_drag(
+                                        TreeMoveDrag {
+                                            index,
+                                            workspace: drag_ws,
+                                            paths: vec![drag_rel],
+                                            folders: vec![node == Kind::Folder],
+                                            tab_from_idx: None,
+                                        },
+                                        move |_, _, _, cx| {
+                                            cx.new(|_| TreeDragGhost {
+                                                theme: t,
+                                                label: drag_ghost_label.clone(),
+                                            })
+                                        },
+                                    )
+                                })
+                            })
+                            .when(node == Kind::Folder, |d| {
+                                d.child(crate::ui::chevron(
+                                    SharedString::from(format!("live-mroot-dir:{i}")),
+                                    *expanded,
+                                    12.,
+                                    t.c("text-tertiary"),
+                                    t,
+                                ))
+                                .child(
+                                    icon(
+                                        if *expanded {
+                                            "FolderOpenIcon"
+                                        } else {
+                                            "Folder01Icon"
+                                        },
+                                        14.,
+                                        t.c("text-secondary"),
+                                    )
+                                    .for_path(&rel, true, *expanded),
+                                )
+                            })
+                            .when(node == Kind::File, |d| {
+                                d.child(div().w(px(12.))).child(file_kind_icon(&rel, t))
+                            })
+                            .when(node == Kind::External, |d| {
+                                d.child(icon("Link01Icon", 13., t.c("text-disabled")))
+                            })
+                            .child(div().min_w_0().flex_1().truncate().child(label))
+                            .when_some(change_status, |d, status| {
+                                d.child(diff_view::live_change_badge(status, t))
+                            })
+                            .when_some(*note, |d, n| {
+                                let text = match n {
+                                    Note::Outside => t.tr("Outside project", "项目外"),
+                                    Note::Retry => t.tr("Failed · Retry", "失败 · 重试"),
+                                    Note::Loading => t.tr("Loading…", "载入中…"),
+                                    Note::Empty => t.tr("Empty", "空目录"),
+                                };
+                                d.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.c(if retry {
+                                            "danger"
+                                        } else {
+                                            "text-tertiary"
+                                        }))
+                                        .child(text),
+                                )
+                            })
+                            .on_click(move |event, window, cx| {
+                                _ = w_click.update(cx, |this, cx| {
+                                    if this.file_project_index() != Some(index) {
+                                        return;
+                                    }
+                                    match node {
+                                        Kind::File => {
+                                            actions::open_tab_at_line(
+                                                this,
+                                                index,
+                                                &tab_id,
+                                                1,
+                                                is_double_click(event),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        Kind::Folder => {
+                                            let ui = &mut this.panes.files.per_project[index];
+                                            let ws =
+                                                this.live_files.projects.entry(index).or_default();
+                                            ui.selected_path = Some(tab_id.clone());
+                                            if is_primary {
+                                                if retry {
+                                                    ws.folder_errors.remove(rel.as_ref());
+                                                    ws.visible = None;
+                                                } else if !ui.expanded_folders.remove(rel.as_ref())
+                                                {
+                                                    ui.expanded_folders.insert(rel.to_string());
+                                                }
+                                            } else if retry {
+                                                if let Some(errs) = ws
+                                                    .multi_root
+                                                    .secondary_folder_errors
+                                                    .get_mut(&root_path)
+                                                {
+                                                    errs.remove(rel.as_ref());
+                                                }
+                                            } else {
+                                                ws.multi_root
+                                                    .toggle_secondary_folder(&root_path, &rel);
+                                            }
+                                            cx.notify();
+                                        }
+                                        Kind::External => {
+                                            actions::inspect_link_target(
+                                                this,
+                                                index,
+                                                tab_id.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                });
+                            })
+                            .into_any_element()
+                    }
+                })
+                .collect::<Vec<_>>()
+        },
+    )
+    .track_scroll(&ws.scroll)
+    .w_full()
+    .h_full();
+    div().flex_1().min_h_0().w_full().px(px(4.)).child(list)
 }

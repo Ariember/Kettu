@@ -2,51 +2,75 @@
 // for GPUI --live mode. Never forwards raw entry payloads, absolute paths, credentials, or
 // host-internal identifiers to the UI.
 import { createHash } from 'node:crypto'
-import type { BotGrant } from '@shared/bots'
+import {
+  botDeliveryMerged,
+  botDeliveryStuck,
+  botDeliveryWaits,
+  type BotDeliveryStep,
+} from '@shared/bot-delivery'
+import { botTargetAccessMigrationLevel } from '@shared/bot-grants'
+import {
+  BOT_CHANNEL_REPLY_CHARS,
+  botAccessOfLevel,
+  normalizeBotProjectPath,
+  type BotGrant,
+  type BotGrantLevel,
+} from '@shared/bots'
+import { LISTING_NOTES_CHARS } from '@shared/market-publish'
 import type { McpSwitchTarget } from '@shared/mcp-switch'
 import type { Schedule } from '@shared/routines'
-import type {
-  ArtifactEntry,
-  BotChangeEntry,
-  BotChannelReplyEntry,
-  BotDeliveryEntry,
-  BotDispatchEntry,
-  BotEventEntry,
-  BotHandoffEntry,
-  BotSshAccessEntry,
-  BotTargetAccessEntry,
-  BotWorkRequestEntry,
-  BrowserOriginEntry,
-  ComputerAppEntry,
-  ComputerSetupEntry,
-  ControlAskEntry,
-  DeviceAccessEntry,
-  ExtensionChangeEntry,
-  FileAccessEntry,
-  GitEntry,
-  MarketPublishEntry,
-  McpChangeEntry,
-  MemoryWriteEntry,
-  PluginDenialEntry,
-  ProblemReportEntry,
-  ProjectHooksEntry,
-  ProjectMcpEntry,
-  RemoteDelegationEntry,
-  RoutineCardFields,
-  RoutineChangeEntry,
-  SettingsChangeEntry,
-  SshAccessEntry,
-  SshAlertEntry,
-  SshExecEntry,
-  SurfaceAccessEntry,
-  TakeoverEntry,
-  TaskDeliveryEntry,
-  ThreadEntry,
+import {
+  FROM_HANDOFF_MAX_FILES,
+  sessionReportFrom,
+  type ArtifactEntry,
+  type BotChangeEntry,
+  type BotChannelReplyEntry,
+  type BotDeliveryEntry,
+  type BotDispatchEntry,
+  type BotEventEntry,
+  type BotHandoffEntry,
+  type BotNoticeEntry,
+  type BotReceiptEntry,
+  type BotReceiptJob,
+  type BotSshAccessEntry,
+  type BotTargetAccessEntry,
+  type BotWorkRequestEntry,
+  type BrowserOriginEntry,
+  type ComputerAppEntry,
+  type ComputerSetupEntry,
+  type ControlAskEntry,
+  type DeviceAccessEntry,
+  type ExtensionChangeEntry,
+  type FileAccessEntry,
+  type FromHandoff,
+  type GitEntry,
+  type MarketPublishEntry,
+  type McpChangeEntry,
+  type MemoryWriteEntry,
+  type PluginDenialEntry,
+  type ProblemReportEntry,
+  type ProjectHooksEntry,
+  type ProjectMcpEntry,
+  type RemoteDelegationEntry,
+  type RoutineCardFields,
+  type RoutineChangeEntry,
+  type SettingsChangeEntry,
+  type SshAccessEntry,
+  type SshAlertEntry,
+  type SshExecEntry,
+  type SurfaceAccessEntry,
+  type TakeoverEntry,
+  type TaskDeliveryEntry,
+  type ThreadEntry,
 } from '@shared/thread'
-import { projectDecisionEntry, type WireReviewOption } from './review-decisions'
+import {
+  projectDecisionEntry,
+  type WireDecisionVersion,
+  type WireReviewOption,
+} from './review-decisions'
 import { projectGenUiEntry, type GenUiProjectHelpers, type WireGenUi } from './review-genui'
 
-export type { WireReviewOption } from './review-decisions'
+export type { WireDecisionVersion, WireReviewOption } from './review-decisions'
 export type {
   WireGenUi,
   WireGenUiField,
@@ -54,6 +78,191 @@ export type {
   WireGenUiOption,
   WireGenUiSubmitAction,
 } from './review-genui'
+
+export interface WireSshAccessConfig {
+  requestedLevel: 'read' | 'exec'
+  defaultDuration: 15 | 30 | 0
+  allowReadOnly: boolean
+}
+
+export interface WireSshExecConfig {
+  phase: 'pending_exec' | 'canary_running' | 'pending_rollout' | 'rolling' | 'settled'
+  canCanary: boolean
+  defaultCanary: boolean
+  canaryAlias: string
+  targetAliases: string[]
+  canaryFailed?: boolean
+}
+
+export interface WireBotTargetProject {
+  index: number
+  name: string
+  existing?: boolean
+  selected?: boolean
+}
+
+export interface WireBotTargetConfig {
+  handoff?: boolean
+  registerOnly?: boolean
+  unregisterOnly?: boolean
+  requestedLevel: BotGrantLevel
+  canLowerToRead?: boolean
+  canAllProjects?: boolean
+  hasRequestedProject?: boolean
+  canPromoteProject?: boolean
+  isFolderMigration?: boolean
+  migrationRaisesLevel?: boolean
+  migrationTargetLevel?: 'read' | 'write'
+  existingFolderLevel?: 'read' | 'write'
+  projects?: WireBotTargetProject[]
+}
+
+export interface WireBotDeliveryCheck {
+  name: string
+  ok: boolean
+  count?: number
+}
+
+export interface WireBotDeliveryStep {
+  kind: BotDeliveryStep['kind']
+  state: BotDeliveryStep['state']
+  pr?: number
+  passed?: number
+  total?: number
+  into?: string
+}
+
+export interface WireBotDeliveryConfig {
+  base?: string
+  waits?: boolean
+  canHold?: boolean
+  held?: boolean
+  diffSummary?: string
+  checks?: WireBotDeliveryCheck[]
+  checksMs?: number
+  steps?: WireBotDeliveryStep[]
+  rule?: string
+  noRule?: boolean
+  stuckStep?: string
+  stuckFailed?: boolean
+}
+
+export interface WireBotHandoffResultFile {
+  index: number
+  name: string
+  bytes: number
+  isImage: boolean
+}
+
+export interface WireBotHandoffResultConfig {
+  botName: string
+  title: string
+  failed: boolean
+  result?: string
+  resultTruncated?: boolean
+  tookMs: number
+  files?: WireBotHandoffResultFile[]
+}
+
+export interface WireBotLink {
+  key: string
+  label: string
+  meta?: string
+  status?: string
+  kind:
+    | 'bot'
+    | 'session'
+    | 'copy_session'
+    | 'edit_bot_create'
+    | 'memory'
+    | 'task'
+    | 'artifact'
+    | 'external_url'
+    | 'file_deliverable'
+    | 'save_workflow'
+    | 'publish_workflow'
+  clickable: boolean
+}
+
+export interface WireBotChannelReplyConfig {
+  editable: boolean
+  initialText: string
+  maxChars: number
+}
+
+export interface WireWorkOption {
+  id: string
+  label: string
+  kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always'
+  description?: string
+  preferred?: boolean
+  note?: boolean
+}
+
+export interface WireWorkQuestionOption {
+  label: string
+  description?: string
+}
+
+export interface WireWorkQuestion {
+  header: string
+  question: string
+  multiSelect: boolean
+  options: WireWorkQuestionOption[]
+  allowsText: boolean
+  secret: boolean
+}
+
+export interface WireWorkFormChoice {
+  value: string
+  label: string
+}
+
+export interface WireWorkFormField {
+  key: string
+  title: string
+  description?: string
+  required: boolean
+  fieldType: 'text' | 'number' | 'integer' | 'boolean' | 'choice' | 'choices'
+  format?: string
+  choices?: WireWorkFormChoice[]
+  defaultText?: string
+  defaultBool?: boolean
+  defaultChoices?: string[]
+  min?: number
+  max?: number
+  minLength?: number
+  maxLength?: number
+  minItems?: number
+  maxItems?: number
+}
+
+export interface WireWorkElicitation {
+  kind: 'form' | 'url'
+  server: string
+  message: string
+  fields?: WireWorkFormField[]
+  origin?: string
+  canOpen?: boolean
+}
+
+export interface WireFileAccessConfig {
+  source: 'tool' | 'fallback'
+  access: 'read' | 'write'
+  canPickFile: boolean
+  canOpenSettings: boolean
+  canReopen: boolean
+  isMacOs: boolean
+}
+
+export interface WireMarketPublishConfig {
+  action: 'publish' | 'unlist' | 'delete'
+  canChooseVisibility?: boolean
+  defaultVisibility: 'public' | 'link' | 'private'
+  initialNotes?: string
+  suggestedHandle?: string
+  maxNotesChars: number
+}
 
 export type WireReviewKind =
   | 'genui'
@@ -88,7 +297,10 @@ export type WireReviewKind =
   | 'takeover'
   | 'task_delivery'
   | 'bot_handoff'
+  | 'bot_handoff_result'
   | 'bot_dispatch'
+  | 'bot_receipt'
+  | 'bot_notice'
   | 'bot_event'
   | 'remote_delegation'
   | 'plugin_denial'
@@ -122,7 +334,6 @@ export type WireReviewUnsupported = 'unsupported_kind' | 'incomplete_scope' | 'l
 export interface WireReviewAction {
   id: WireReviewDecision
   style: 'primary' | 'secondary' | 'danger'
-  confirm?: boolean
 }
 
 export interface WireReviewRow {
@@ -143,7 +354,20 @@ export interface WireReview {
   summary?: string
   rows: WireReviewRow[]
   options?: WireReviewOption[]
+  decisionVersions?: WireDecisionVersion[]
   genui?: WireGenUi
+  sshAccess?: WireSshAccessConfig
+  sshExec?: WireSshExecConfig
+  botTarget?: WireBotTargetConfig
+  botChannelReply?: WireBotChannelReplyConfig
+  botDelivery?: WireBotDeliveryConfig
+  botHandoffResult?: WireBotHandoffResultConfig
+  botLinks?: WireBotLink[]
+  workOptions?: WireWorkOption[]
+  workQuestions?: WireWorkQuestion[]
+  workElicitation?: WireWorkElicitation
+  fileAccess?: WireFileAccessConfig
+  marketPublish?: WireMarketPublishConfig
   preview?: string
   warning?: string
   actions: WireReviewAction[]
@@ -162,7 +386,11 @@ const MAX_LABEL_CHARS = 80
 const MAX_VALUE_CHARS = 320
 const MAX_WARNING_CHARS = 260
 const MAX_PREVIEW_CHARS = 2_400
+const MAX_MEMORY_PREVIEW_CHARS = 8_000
+const MAX_SSH_COMMAND_CHARS = 8_000
+const MAX_CHANNEL_PREVIEW_CHARS = 8_000
 const MAX_SCOPE_ITEMS = 16
+const MAX_BOT_PROJECTS = 32
 const MAX_PROJECT_MCP_ITEMS = 20
 const MAX_PROJECT_FILES = 10
 
@@ -456,11 +684,11 @@ function projectSettingsChange(entry: SettingsChangeEntry): ProjectedReviewEntry
     if (incomplete) {
       unsupported = 'incomplete_scope'
     } else {
-      actions.push({ id: 'change', style: 'primary', confirm: true })
+      actions.push({ id: 'change', style: 'primary' })
     }
     actions.push({ id: 'keep', style: 'secondary' })
   } else if (entry.outcome?.kind === 'changed' && !entry.outcome.undone && !entry.outcome.stale) {
-    actions.push({ id: 'undo', style: 'secondary', confirm: true })
+    actions.push({ id: 'undo', style: 'secondary' })
   }
 
   const summary =
@@ -516,7 +744,7 @@ function projectMemory(entry: MemoryWriteEntry): ProjectedReviewEntry {
   if (desc) pushRow(rows, 'When it matters', desc)
 
   const bodyRes = entry.draft?.body
-    ? sanitizeMultiline(entry.draft.body, MAX_PREVIEW_CHARS)
+    ? sanitizeMultiline(entry.draft.body, MAX_MEMORY_PREVIEW_CHARS)
     : { text: '', truncated: false }
 
   const pending = entry.status === 'proposed'
@@ -555,12 +783,30 @@ function projectMemory(entry: MemoryWriteEntry): ProjectedReviewEntry {
       actions.push({
         id: 'remember',
         style: entry.action === 'forget' ? 'danger' : 'primary',
-        confirm: true,
       })
     }
     actions.push({ id: 'skip', style: 'secondary' })
   } else if (entry.status === 'written' && entry.undo !== null) {
-    actions.push({ id: 'undo', style: 'secondary', confirm: true })
+    actions.push({ id: 'undo', style: 'secondary' })
+  }
+
+  const memoryId =
+    typeof entry.memoryId === 'string' && entry.memoryId.trim().length > 0
+      ? entry.memoryId.trim()
+      : null
+  const entryExists =
+    entry.action === 'forget'
+      ? entry.status === 'undone'
+      : entry.status === 'written' || entry.status === 'accepted'
+  const botLinks: WireBotLink[] = []
+  if (entryExists && (entry.layer === 'bot' || memoryId !== null)) {
+    botLinks.push({
+      key: 'open_memory',
+      kind: 'memory',
+      label: itemTitle || layerLabel,
+      meta: layerLabel,
+      clickable: true,
+    })
   }
 
   const digest = computeDigest({
@@ -570,6 +816,7 @@ function projectMemory(entry: MemoryWriteEntry): ProjectedReviewEntry {
     action: entry.action,
     status: entry.status,
     hasUndo: entry.undo !== null,
+    memoryId,
     title: entry.title,
     draft: entry.draft
       ? {
@@ -597,6 +844,7 @@ function projectMemory(entry: MemoryWriteEntry): ProjectedReviewEntry {
       ? { warning: 'Global memory applies across all projects.' }
       : {}),
     actions,
+    ...(botLinks.length > 0 ? { botLinks } : {}),
     ...(unsupported ? { unsupported } : {}),
   }
 
@@ -722,7 +970,6 @@ function projectRoutineChange(entry: RoutineChangeEntry): ProjectedReviewEntry {
       actions.push({
         id: 'confirm',
         style: entry.action === 'delete' ? 'danger' : 'primary',
-        confirm: true,
       })
     }
     actions.push({ id: 'decline', style: 'secondary' })
@@ -827,7 +1074,33 @@ function projectBotChange(entry: BotChangeEntry): ProjectedReviewEntry {
     roleChanged && bot.roleMarkdown
       ? sanitizeMultiline(bot.roleMarkdown, MAX_PREVIEW_CHARS)
       : { text: '', truncated: false }
-  if (pending && rolePreview.truncated) incomplete = true
+  if (roleChanged && bot.roleMarkdown) {
+    const lineCount = bot.roleMarkdown.split('\n').length
+    pushRow(rows, 'Role file', `${lineCount} line${lineCount === 1 ? '' : 's'}`)
+  }
+
+  const botLinks: WireBotLink[] = []
+  if (pending && entry.action === 'create') {
+    botLinks.push({
+      key: 'edit_create',
+      label: 'Edit first',
+      kind: 'edit_bot_create',
+      clickable: true,
+    })
+  }
+  const canOpenBot =
+    (pending && entry.action !== 'create' && Boolean(entry.botId)) ||
+    (entry.outcome?.kind === 'done' &&
+      entry.action !== 'delete' &&
+      Boolean(entry.outcome.botId || entry.botId))
+  if (canOpenBot) {
+    botLinks.push({
+      key: 'open_bot',
+      label: sanitizeLine(name, MAX_LABEL_CHARS) || 'Open Bot',
+      kind: 'bot',
+      clickable: true,
+    })
+  }
 
   let status: WireReviewStatus = 'pending'
   if (entry.outcome) {
@@ -859,7 +1132,6 @@ function projectBotChange(entry: BotChangeEntry): ProjectedReviewEntry {
       actions.push({
         id: 'confirm',
         style: entry.action === 'delete' ? 'danger' : 'primary',
-        confirm: true,
       })
     }
     actions.push({ id: 'decline', style: 'secondary' })
@@ -900,6 +1172,7 @@ function projectBotChange(entry: BotChangeEntry): ProjectedReviewEntry {
         : `${entry.action} · ${name || 'Bot'}`,
     rows,
     ...(rolePreview.text ? { preview: rolePreview.text } : {}),
+    ...(botLinks.length > 0 ? { botLinks } : {}),
     ...(warning ? { warning } : {}),
     actions,
     ...(unsupported ? { unsupported } : {}),
@@ -996,8 +1269,8 @@ function projectProjectMcp(entry: ProjectMcpEntry): ProjectedReviewEntry {
     if (incomplete) {
       unsupported = 'incomplete_scope'
     } else {
-      actions.push({ id: 'use', style: 'primary', confirm: true })
-      actions.push({ id: 'all', style: 'danger', confirm: true })
+      actions.push({ id: 'use', style: 'primary' })
+      actions.push({ id: 'all', style: 'danger' })
     }
     actions.push({ id: 'skip', style: 'secondary' })
   }
@@ -1127,7 +1400,7 @@ function projectMcpChange(entry: McpChangeEntry): ProjectedReviewEntry {
     if (incomplete) {
       unsupported = 'incomplete_scope'
     } else {
-      actions.push({ id: 'confirm', style: 'primary', confirm: true })
+      actions.push({ id: 'confirm', style: 'primary' })
     }
     actions.push({ id: 'decline', style: 'secondary' })
   } else if (
@@ -1137,7 +1410,7 @@ function projectMcpChange(entry: McpChangeEntry): ProjectedReviewEntry {
     !entry.outcome.stale &&
     (entry.restore?.length ?? 0) > 0
   ) {
-    actions.push({ id: 'undo', style: 'secondary', confirm: true })
+    actions.push({ id: 'undo', style: 'secondary' })
   }
 
   const digest = computeDigest({
@@ -1262,7 +1535,7 @@ function projectExtensionChange(entry: ExtensionChangeEntry): ProjectedReviewEnt
     if (incomplete) {
       unsupported = 'incomplete_scope'
     } else {
-      actions.push({ id: 'confirm', style: 'primary', confirm: true })
+      actions.push({ id: 'confirm', style: 'primary' })
     }
     actions.push({ id: 'decline', style: 'secondary' })
   } else if (
@@ -1271,7 +1544,7 @@ function projectExtensionChange(entry: ExtensionChangeEntry): ProjectedReviewEnt
     !entry.outcome.stale &&
     (entry.restore?.length ?? 0) > 0
   ) {
-    actions.push({ id: 'undo', style: 'secondary', confirm: true })
+    actions.push({ id: 'undo', style: 'secondary' })
   }
 
   const digest = computeDigest({
@@ -1420,16 +1693,22 @@ function projectControlAsk(entry: ControlAskEntry): ProjectedReviewEntry {
       id: entry.id,
       surface: entry.surface,
       step: entry.step,
+      target: entry.target ?? null,
+      reason: entry.reason,
       outcome: entry.outcome,
     }),
     risk: pending ? 'caution' : 'info',
     op: entry.step,
     summary: pending
-      ? 'Interactive handoff step cannot be completed in this desktop view; you may skip it.'
+      ? 'Complete this step on the target surface, then mark Done or Skip.'
       : `Outcome: ${entry.outcome ?? ''}`,
     rows,
-    actions: pending ? [{ id: 'skip', style: 'secondary' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    actions: pending
+      ? [
+          { id: 'confirm', style: 'primary' },
+          { id: 'skip', style: 'secondary' },
+        ]
+      : [],
   }
   return {
     title: sanitizeLine(`Control handoff · ${entry.surface}`, MAX_TITLE_CHARS),
@@ -1441,6 +1720,7 @@ function projectControlAsk(entry: ControlAskEntry): ProjectedReviewEntry {
 function projectSurfaceAccess(entry: SurfaceAccessEntry): ProjectedReviewEntry {
   const pending = entry.decision === null
   const rows: WireReviewRow[] = []
+  let incomplete = false
   pushRow(rows, 'Surface', entry.surface)
   pushRow(rows, 'Target', entry.targetName || entry.surface)
   const flags: string[] = []
@@ -1451,8 +1731,11 @@ function projectSurfaceAccess(entry: SurfaceAccessEntry): ProjectedReviewEntry {
   if (flags.length > 0) pushRow(rows, 'Scope', flags.join(' · '))
   if (entry.browserUpload) {
     pushRow(rows, 'Upload destination', sanitizeUrl(entry.browserUpload.url), { mono: true })
+    if (entry.browserUpload.files.length > MAX_SCOPE_ITEMS) {
+      incomplete = true
+    }
     const fileNames = entry.browserUpload.files
-      .slice(0, 8)
+      .slice(0, MAX_SCOPE_ITEMS)
       .map((f) => safePathBasename(f.name || f.path))
       .filter(Boolean)
     pushRow(
@@ -1472,6 +1755,20 @@ function projectSurfaceAccess(entry: SurfaceAccessEntry): ProjectedReviewEntry {
         ? 'declined'
         : 'expired'
 
+  const actions: WireReviewAction[] = []
+  let unsupported: WireReviewUnsupported | undefined
+  if (pending) {
+    if (incomplete) {
+      unsupported = 'incomplete_scope'
+    } else {
+      actions.push({
+        id: 'use',
+        style: entry.passwords || entry.browserUpload ? 'danger' : 'primary',
+      })
+    }
+    actions.push({ id: 'decline', style: 'secondary' })
+  }
+
   const review: WireReview = {
     kind: 'surface_access',
     status,
@@ -1479,20 +1776,39 @@ function projectSurfaceAccess(entry: SurfaceAccessEntry): ProjectedReviewEntry {
       kind: entry.kind,
       id: entry.id,
       surface: entry.surface,
+      targetId: entry.targetId,
+      targetName: entry.targetName,
+      readOnly: entry.readOnly === true,
+      passwords: entry.passwords === true,
+      rename: entry.rename ?? null,
+      browserTarget: entry.browserTarget === true,
+      browserUpload: entry.browserUpload
+        ? {
+            url: entry.browserUpload.url,
+            files: entry.browserUpload.files.map((f) => ({
+              name: f.name,
+              size: f.size,
+            })),
+          }
+        : null,
       decision: entry.decision,
       revoked: entry.revoked === true,
     }),
     risk: pending ? 'high' : 'info',
     op: entry.surface,
     summary: pending
-      ? 'Granting terminal or browser surface access is disabled here; you may explicitly deny it.'
+      ? entry.browserUpload
+        ? 'Allow uploading these local files to the browser page?'
+        : entry.rename
+          ? `Allow renaming this ${entry.surface}?`
+          : `Allow the agent to use this ${entry.surface}?`
       : `Access ${entry.revoked ? 'revoked' : (entry.decision ?? '')}`,
     rows,
     ...(pending && (entry.passwords || entry.browserUpload)
       ? { warning: 'High-risk request involving password entry or local file upload.' }
       : {}),
-    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    actions,
+    ...(unsupported ? { unsupported } : {}),
   }
   return {
     title: sanitizeLine(`Surface access · ${entry.surface}`, MAX_TITLE_CHARS),
@@ -1521,16 +1837,26 @@ function projectDeviceAccess(entry: DeviceAccessEntry): ProjectedReviewEntry {
     digest: computeDigest({
       kind: entry.kind,
       id: entry.id,
+      deviceId: entry.deviceId,
+      deviceName: entry.deviceName,
       decision: entry.decision,
       revoked: entry.revoked === true,
     }),
     risk: pending ? 'high' : 'info',
     summary: pending
-      ? 'Granting mobile device control is disabled here; you may explicitly deny it.'
+      ? 'Allow the agent to inspect and control this mobile device?'
       : `Device access ${entry.revoked ? 'revoked' : (entry.decision ?? '')}`,
     rows,
-    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    ...(pending
+      ? { warning: 'Allowing device control lets the agent inspect and operate this device.' }
+      : {}),
+    actions: pending
+      ? [
+          { id: 'use', style: 'primary' },
+          { id: 'all', style: 'secondary' },
+          { id: 'decline', style: 'danger' },
+        ]
+      : [],
   }
   return {
     title: sanitizeLine(`Device access · ${entry.deviceName || 'Device'}`, MAX_TITLE_CHARS),
@@ -1567,6 +1893,10 @@ function projectComputerApp(
         ? 'expired'
         : 'applied'
 
+  const computerScope = scope
+    ? { sessionId: scope.sessionId, generation: scope.generation }
+    : undefined
+
   const review: WireReview = {
     kind: 'computer_app',
     status,
@@ -1577,7 +1907,7 @@ function projectComputerApp(
       appId: entry.appId,
       requestId: entry.requestId,
       workSessionId: entry.workSessionId,
-      ...(grantable ? { scope } : {}),
+      ...(grantable ? { scope: computerScope } : {}),
       decision: entry.decision,
     }),
     risk: pending ? 'high' : 'info',
@@ -1592,8 +1922,8 @@ function projectComputerApp(
       : undefined,
     actions: grantable
       ? [
-          { id: 'use', style: 'primary', confirm: true },
-          { id: 'all', style: 'secondary', confirm: true },
+          { id: 'use', style: 'primary' },
+          { id: 'all', style: 'secondary' },
           { id: 'decline', style: 'danger' },
         ]
       : pending
@@ -1608,11 +1938,23 @@ function projectComputerApp(
   }
 }
 
-function projectComputerSetup(entry: ComputerSetupEntry): ProjectedReviewEntry {
+function projectComputerSetup(
+  entry: ComputerSetupEntry,
+  scope?: ComputerReviewScope,
+): ProjectedReviewEntry {
   const pending = entry.outcome === null
+  const doneSet = new Set(entry.done)
+  const remaining = entry.steps.filter((s) => !doneSet.has(s))
+  const canEnable =
+    pending &&
+    scope?.canEnableComputerUse === true &&
+    remaining.length === 1 &&
+    remaining[0] === 'enable'
+
   const rows: WireReviewRow[] = []
   if (entry.steps.length > 0) pushRow(rows, 'Required setup', entry.steps.join(', '))
   if (entry.done.length > 0) pushRow(rows, 'Completed', entry.done.join(', '))
+  if (pending && remaining.length > 0) pushRow(rows, 'Remaining', remaining.join(', '))
   if (entry.workSessionTitle) pushRow(rows, 'From session', entry.workSessionTitle)
 
   const status: WireReviewStatus = pending
@@ -1632,14 +1974,25 @@ function projectComputerSetup(entry: ComputerSetupEntry): ProjectedReviewEntry {
       steps: entry.steps,
       done: entry.done,
       outcome: entry.outcome,
+      canEnable,
     }),
     risk: pending ? 'caution' : 'info',
+    op: canEnable ? 'enable' : 'os_setup',
     summary: pending
-      ? 'Computer-use permissions cannot be enabled from this thread card; you may decline.'
+      ? canEnable
+        ? 'Turn on Computer use in Kettu to continue, or decline.'
+        : 'Grant the required OS permissions in Settings, or decline this request.'
       : `Setup ${entry.outcome ?? ''}`,
     rows,
-    actions: pending ? [{ id: 'decline', style: 'secondary' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    actions: canEnable
+      ? [
+          { id: 'confirm', style: 'primary' },
+          { id: 'decline', style: 'secondary' },
+        ]
+      : pending
+        ? [{ id: 'decline', style: 'secondary' }]
+        : [],
+    ...(pending && !canEnable ? { unsupported: 'unsupported_kind' as const } : {}),
   }
   return { title: 'Computer use setup', body: buildBody(review), review }
 }
@@ -1663,21 +2016,50 @@ function projectBrowserOrigin(entry: BrowserOriginEntry): ProjectedReviewEntry {
     digest: computeDigest({
       kind: entry.kind,
       id: entry.id,
+      requestId: entry.requestId,
       origin: entry.origin,
       decision: entry.decision,
     }),
     risk: pending ? 'caution' : 'info',
     summary: pending
-      ? 'Browser origin approval is disabled in this desktop view; you may explicitly deny it.'
+      ? 'Allow the agent to open this site in the session browser?'
       : `Origin ${entry.decision ?? ''}`,
     rows,
-    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    actions: pending
+      ? [
+          { id: 'use', style: 'primary' },
+          { id: 'all', style: 'secondary' },
+          { id: 'decline', style: 'danger' },
+        ]
+      : [],
   }
   return { title: 'Browser site access', body: buildBody(review), review }
 }
 
-function projectFileAccess(entry: FileAccessEntry): ProjectedReviewEntry {
+function safeOriginOnly(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = stripLoneSurrogates(raw).trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (
+      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+      parsed.username ||
+      parsed.password ||
+      !parsed.hostname
+    ) {
+      return undefined
+    }
+    return parsed.origin
+  } catch {
+    return undefined
+  }
+}
+
+function projectFileAccess(
+  entry: FileAccessEntry,
+  scope?: ComputerReviewScope,
+): ProjectedReviewEntry {
   const pending =
     entry.source === 'tool' ? entry.outcome === null : entry.outcome === null && !entry.dismissed
   const rows: WireReviewRow[] = []
@@ -1692,6 +2074,15 @@ function projectFileAccess(entry: FileAccessEntry): ProjectedReviewEntry {
     `${entry.paths.length} item${entry.paths.length === 1 ? '' : 's'}${names.length > 0 ? ` (${names.join(', ')})` : ''}`,
   )
   if (entry.reason) pushRow(rows, 'Reason', entry.reason)
+  if (entry.copied && entry.copied.length > 0) {
+    pushRow(rows, 'Read-only copies', String(entry.copied.length))
+  }
+
+  const isMacOs = (scope?.platform ?? process.platform) === 'darwin'
+  const canPickSingleFile =
+    pending && entry.access === 'read' && !entry.hasDirectory && entry.paths.length > 0
+  const canOpenSettings = pending && isMacOs && scope?.canOpenFileAccessSettings === true
+  const canReopen = pending && isMacOs
 
   const status: WireReviewStatus = pending
     ? 'pending'
@@ -1701,6 +2092,15 @@ function projectFileAccess(entry: FileAccessEntry): ProjectedReviewEntry {
         ? 'ended'
         : 'applied'
 
+  const actions: WireReviewAction[] = []
+  if (pending) {
+    if (canPickSingleFile) {
+      actions.push({ id: 'use', style: 'primary' })
+    }
+    actions.push({ id: 'confirm', style: canPickSingleFile ? 'secondary' : 'primary' })
+    actions.push({ id: 'decline', style: 'secondary' })
+  }
+
   const review: WireReview = {
     kind: 'file_access',
     status,
@@ -1708,25 +2108,64 @@ function projectFileAccess(entry: FileAccessEntry): ProjectedReviewEntry {
       kind: entry.kind,
       id: entry.id,
       source: entry.source,
+      requestId: entry.requestId,
+      access: entry.access,
+      hasDirectory: entry.hasDirectory,
+      paths: entry.paths,
+      reason: entry.reason,
       outcome: entry.outcome,
       dismissed: entry.dismissed === true,
+      isMacOs,
+      canOpenSettings,
     }),
     risk: pending ? 'high' : 'info',
     op: entry.source,
     summary: pending
-      ? 'Granting protected OS file access is disabled here; you may decline or dismiss.'
+      ? canPickSingleFile
+        ? 'Share a read-only copy of this file, verify Full Disk Access after granting it in macOS Settings, or decline.'
+        : isMacOs
+          ? 'Grant Full Disk Access in macOS System Settings, then check access or reopen Kettu.'
+          : 'macOS Full Disk Access controls are only available on macOS; you can still check access or decline.'
       : `File access ${entry.dismissed ? 'dismissed' : (entry.outcome ?? '')}`,
     rows,
-    actions: pending ? [{ id: 'decline', style: 'secondary' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    ...(pending
+      ? {
+          fileAccess: {
+            source: entry.source,
+            access: entry.access,
+            canPickFile: canPickSingleFile,
+            canOpenSettings,
+            canReopen,
+            isMacOs,
+          },
+          warning: isMacOs
+            ? 'Full Disk Access is a macOS System Settings permission. After turning it on, check access or reopen Kettu so macOS applies it.'
+            : 'Full Disk Access is specific to macOS System Settings and cannot be granted directly on this OS.',
+        }
+      : {}),
+    actions,
   }
   return { title: 'Protected file access', body: buildBody(review), review }
 }
 
-function projectProblemReport(entry: ProblemReportEntry): ProjectedReviewEntry {
+function projectProblemReport(
+  entry: ProblemReportEntry,
+  scope?: ComputerReviewScope,
+): ProjectedReviewEntry {
   const pending = entry.outcome === null
   const rows: WireReviewRow[] = []
   pushRow(rows, 'Report', sanitizeLine(entry.title, MAX_VALUE_CHARS) || 'Problem report')
+  if (entry.error)
+    pushRow(rows, 'Error', sanitizeLine(entry.error, MAX_VALUE_CHARS), { mono: true })
+  if (pending) {
+    pushRow(rows, 'Includes', 'App info, recent logs, session & agent IDs')
+  }
+  if (entry.outcome?.kind === 'sent') {
+    pushRow(rows, 'Report ID', entry.outcome.reportId, { mono: true })
+  }
+  const detailsRes = sanitizeMultiline(entry.details, MAX_PREVIEW_CHARS)
+  const canSubmit = pending && scope?.canSubmitProblemReport !== false && !detailsRes.truncated
+
   const status: WireReviewStatus = pending
     ? 'pending'
     : entry.outcome?.kind === 'skipped'
@@ -1739,15 +2178,38 @@ function projectProblemReport(entry: ProblemReportEntry): ProjectedReviewEntry {
     digest: computeDigest({
       kind: entry.kind,
       id: entry.id,
+      title: entry.title,
+      details: entry.details,
+      error: entry.error,
       outcome: entry.outcome,
     }),
     risk: pending ? 'caution' : 'info',
     summary: pending
-      ? 'Submitting diagnostic reports is disabled in this view; you may skip it.'
-      : `Report ${entry.outcome?.kind ?? ''}`,
+      ? canSubmit
+        ? 'Drafted diagnostic report ready to send or save locally.'
+        : 'Diagnostic report packaging is unavailable here; you can skip.'
+      : entry.outcome?.kind === 'sent'
+        ? `Sent (${entry.outcome.reportId})`
+        : entry.outcome?.kind === 'saved'
+          ? 'Saved locally'
+          : 'Not sent',
     rows,
-    actions: pending ? [{ id: 'skip', style: 'secondary' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    ...(detailsRes.text ? { preview: detailsRes.text } : {}),
+    actions: canSubmit
+      ? [
+          { id: 'confirm', style: 'primary' },
+          { id: 'skip', style: 'secondary' },
+        ]
+      : pending
+        ? [{ id: 'skip', style: 'secondary' }]
+        : [],
+    ...(pending && !canSubmit
+      ? {
+          unsupported: detailsRes.truncated
+            ? ('incomplete_scope' as const)
+            : ('unsupported_kind' as const),
+        }
+      : {}),
   }
   return { title: 'Problem report', body: buildBody(review), review }
 }
@@ -1755,17 +2217,7 @@ function projectProblemReport(entry: ProblemReportEntry): ProjectedReviewEntry {
 function projectBotTargetAccess(entry: BotTargetAccessEntry): ProjectedReviewEntry {
   const pending = entry.outcome === null
   const rows: WireReviewRow[] = []
-  pushRow(rows, 'Bot', `${entry.botName} (@${entry.botHandle})`)
-  pushRow(rows, 'Host', entry.hostName)
-  if (entry.requestedProjectName || entry.requestedProjectPath) {
-    pushRow(
-      rows,
-      entry.requestedFolder ? 'Folder' : 'Project',
-      entry.requestedProjectName || safePathBasename(entry.requestedProjectPath),
-    )
-  }
-  pushRow(rows, 'Requested level', entry.level ?? 'read')
-  if (entry.reason) pushRow(rows, 'Reason', entry.reason)
+  let incomplete = false
 
   let status: WireReviewStatus = 'pending'
   if (entry.outcome) {
@@ -1786,6 +2238,152 @@ function projectBotTargetAccess(entry: BotTargetAccessEntry): ProjectedReviewEnt
     }
   }
 
+  if (entry.handoff) {
+    const handoff = entry.handoff
+    pushRow(rows, 'Bot', `${entry.botName} (@${entry.botHandle})`)
+    pushRow(rows, 'Hand off to', `${handoff.name} (@${handoff.handle})`)
+    pushRow(rows, 'Scope', 'Just this once')
+    const jobRes = sanitizeMultiline(handoff.text, MAX_PREVIEW_CHARS)
+    if (pending && jobRes.truncated) incomplete = true
+
+    const actions: WireReviewAction[] = []
+    let unsupported: WireReviewUnsupported | undefined
+    if (pending) {
+      if (incomplete) {
+        unsupported = 'incomplete_scope'
+      } else {
+        actions.push({ id: 'use', style: 'primary' })
+      }
+      actions.push({ id: 'decline', style: 'secondary' })
+    }
+
+    const review: WireReview = {
+      kind: 'bot_target_access',
+      status,
+      digest: computeDigest({
+        kind: entry.kind,
+        id: entry.id,
+        botId: entry.botId,
+        handoff,
+        outcome: entry.outcome,
+      }),
+      risk: pending ? 'caution' : 'info',
+      op: 'handoff',
+      summary: pending
+        ? `Allow ${sanitizeLine(entry.botName, 40)} to hand this job off to @${sanitizeLine(handoff.handle, 40)}?`
+        : `Handoff ${entry.outcome?.decision ?? ''}`,
+      rows,
+      botTarget: {
+        handoff: true,
+        requestedLevel: 'read',
+      },
+      ...(jobRes.text ? { preview: jobRes.text } : {}),
+      actions,
+      ...(unsupported ? { unsupported } : {}),
+    }
+    return {
+      title: sanitizeLine(`Bot handoff · @${handoff.handle}`, MAX_TITLE_CHARS),
+      body: buildBody(review),
+      review,
+    }
+  }
+
+  const requestedLevel: BotGrantLevel = entry.level ?? 'read'
+  const registerOnly = entry.registerProjectOnly === true
+  const unregisterOnly = entry.unregisterProjectOnly === true
+  const hasRequestedProject = Boolean(entry.requestedProjectPath)
+  const existingKeys = new Set(
+    (entry.existingProjects ?? []).map((p) => normalizeBotProjectPath(p, entry.platform)),
+  )
+
+  pushRow(rows, 'Bot', `${entry.botName} (@${entry.botHandle})`)
+  pushRow(rows, 'Host', entry.online ? entry.hostName : `${entry.hostName} (offline)`)
+  if (entry.requestedProjectName || entry.requestedProjectPath) {
+    pushRow(
+      rows,
+      entry.requestedFolder ? 'Folder' : 'Project',
+      entry.requestedProjectName || safePathBasename(entry.requestedProjectPath),
+    )
+  }
+  if (entry.existingFolderGrantLevel) {
+    pushRow(rows, 'Existing folder grant', entry.existingFolderGrantLevel)
+  }
+  if (registerOnly) {
+    pushRow(rows, 'Action', 'Register folder as sidebar project')
+  } else if (unregisterOnly) {
+    pushRow(rows, 'Action', 'Unregister selected sidebar projects')
+  } else {
+    pushRow(rows, 'Requested level', requestedLevel)
+  }
+  if (entry.reason) pushRow(rows, 'Reason', entry.reason)
+
+  const rawProjects = Array.isArray(entry.availableProjects) ? entry.availableProjects : []
+  if (pending && !hasRequestedProject && rawProjects.length > MAX_BOT_PROJECTS) {
+    incomplete = true
+  }
+  const projects: WireBotTargetProject[] = rawProjects
+    .slice(0, MAX_BOT_PROJECTS)
+    .map((proj, index) => {
+      const key = normalizeBotProjectPath(proj.path, entry.platform)
+      const existing = existingKeys.has(key)
+      return {
+        index,
+        name:
+          sanitizeLine(proj.name || safePathBasename(proj.path), MAX_LABEL_CHARS) ||
+          `Project ${index + 1}`,
+        ...(existing ? { existing: true } : {}),
+        ...(unregisterOnly ? { selected: true } : {}),
+      }
+    })
+
+  if (
+    pending &&
+    (registerOnly || unregisterOnly) &&
+    !hasRequestedProject &&
+    projects.length === 0
+  ) {
+    incomplete = true
+  }
+
+  const canLowerToRead = !registerOnly && !unregisterOnly && requestedLevel !== 'read'
+  const canAllProjects = !registerOnly && !unregisterOnly && !hasRequestedProject
+  const canPromoteProject =
+    !registerOnly &&
+    !unregisterOnly &&
+    entry.requestedFolder === true &&
+    entry.hostId === null &&
+    hasRequestedProject
+  const existingFolderLevel = entry.existingFolderGrantLevel
+  const isFolderMigration =
+    !registerOnly &&
+    !unregisterOnly &&
+    !entry.requestedFolder &&
+    hasRequestedProject &&
+    existingFolderLevel !== undefined
+  const migration = isFolderMigration
+    ? botTargetAccessMigrationLevel(requestedLevel, existingFolderLevel)
+    : null
+
+  const actions: WireReviewAction[] = []
+  let unsupported: WireReviewUnsupported | undefined
+  if (pending) {
+    if (incomplete) {
+      unsupported = 'incomplete_scope'
+    } else if (registerOnly || unregisterOnly) {
+      actions.push({ id: 'all', style: unregisterOnly ? 'danger' : 'primary' })
+    } else if (isFolderMigration) {
+      actions.push({ id: 'all', style: 'primary' })
+      actions.push({ id: 'use', style: 'secondary' })
+    } else {
+      actions.push({ id: 'use', style: 'primary' })
+      actions.push({ id: 'all', style: 'secondary' })
+      if (canPromoteProject) {
+        actions.push({ id: 'confirm', style: 'secondary' })
+      }
+    }
+    actions.push({ id: 'decline', style: 'danger' })
+  }
+
   const review: WireReview = {
     kind: 'bot_target_access',
     status,
@@ -1793,16 +2391,63 @@ function projectBotTargetAccess(entry: BotTargetAccessEntry): ProjectedReviewEnt
       kind: entry.kind,
       id: entry.id,
       botId: entry.botId,
-      level: entry.level ?? null,
+      hostId: entry.hostId,
+      platform: entry.platform,
+      requestedProjectPath: entry.requestedProjectPath,
+      requestedFolder: entry.requestedFolder === true,
+      registerProjectOnly: registerOnly,
+      unregisterProjectOnly: unregisterOnly,
+      existingFolderGrantLevel: existingFolderLevel ?? null,
+      availableProjects: rawProjects.map((p) => p.path),
+      existingProjects: entry.existingProjects,
+      level: requestedLevel,
+      reason: entry.reason,
       outcome: entry.outcome,
     }),
     risk: pending ? 'high' : 'info',
+    op: registerOnly
+      ? 'register_project'
+      : unregisterOnly
+        ? 'unregister_project'
+        : isFolderMigration
+          ? 'migrate_project'
+          : 'target_access',
     summary: pending
-      ? 'Granting Bot target access is not supported in this view; you may decline it here.'
+      ? registerOnly
+        ? 'Allow registering this folder as a sidebar project and granting access?'
+        : unregisterOnly
+          ? 'Allow unregistering the selected projects from the sidebar?'
+          : isFolderMigration
+            ? 'Migrate existing folder grant to a project grant, or allow just this once?'
+            : hasRequestedProject
+              ? `Allow ${sanitizeLine(entry.botName, 40)} to access this target?`
+              : 'Choose all projects or select specific projects to authorize.'
       : `Outcome: ${entry.outcome?.decision ?? ''}`,
     rows,
-    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    ...(pending
+      ? {
+          botTarget: {
+            ...(registerOnly ? { registerOnly: true } : {}),
+            ...(unregisterOnly ? { unregisterOnly: true } : {}),
+            requestedLevel,
+            ...(canLowerToRead ? { canLowerToRead: true } : {}),
+            ...(canAllProjects ? { canAllProjects: true } : {}),
+            ...(hasRequestedProject ? { hasRequestedProject: true } : {}),
+            ...(canPromoteProject ? { canPromoteProject: true } : {}),
+            ...(isFolderMigration && migration && existingFolderLevel
+              ? {
+                  isFolderMigration: true,
+                  migrationRaisesLevel: migration.raisesLevel,
+                  migrationTargetLevel: botAccessOfLevel(migration.targetLevel),
+                  existingFolderLevel: botAccessOfLevel(existingFolderLevel),
+                }
+              : {}),
+            ...(!hasRequestedProject && projects.length > 0 ? { projects } : {}),
+          },
+        }
+      : {}),
+    actions,
+    ...(unsupported ? { unsupported } : {}),
   }
   return {
     title: sanitizeLine(`Bot access · ${entry.botName}`, MAX_TITLE_CHARS),
@@ -1816,6 +2461,7 @@ function projectBotSshAccess(entry: BotSshAccessEntry): ProjectedReviewEntry {
   const rows: WireReviewRow[] = []
   pushRow(rows, 'Bot', entry.botName)
   pushRow(rows, 'Server', entry.production ? `${entry.alias} (production)` : entry.alias)
+  if (entry.endpoint) pushRow(rows, 'Endpoint', entry.endpoint, { mono: true })
   pushRow(rows, 'Requested level', entry.level, { before: entry.current })
   if (entry.reason) pushRow(rows, 'Reason', entry.reason)
 
@@ -1846,16 +2492,28 @@ function projectBotSshAccess(entry: BotSshAccessEntry): ProjectedReviewEntry {
       id: entry.id,
       botId: entry.botId,
       serverId: entry.serverId,
+      alias: entry.alias,
+      endpoint: entry.endpoint,
+      production: entry.production,
+      current: entry.current,
       level: entry.level,
+      reason: entry.reason,
       outcome: entry.outcome,
     }),
     risk: pending ? 'high' : 'info',
+    op: entry.level,
     summary: pending
-      ? 'Granting Bot SSH access is not supported in this view; you may decline it here.'
+      ? `Allow ${sanitizeLine(entry.botName, 40)} to access ${sanitizeLine(entry.alias, 40)}?`
       : `Outcome: ${entry.outcome?.decision ?? ''}`,
     rows,
-    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    ...(pending && entry.production ? { warning: 'This SSH server is marked as production.' } : {}),
+    actions: pending
+      ? [
+          { id: 'use', style: entry.production ? 'danger' : 'primary' },
+          { id: 'all', style: 'secondary' },
+          { id: 'decline', style: 'secondary' },
+        ]
+      : [],
   }
   return {
     title: sanitizeLine(`Bot SSH access · ${entry.alias}`, MAX_TITLE_CHARS),
@@ -1888,19 +2546,34 @@ function projectReadOnlyApproval(
 
 function projectSshAccess(entry: SshAccessEntry): ProjectedReviewEntry {
   const pending = entry.outcome === null
+  const targets = Array.isArray(entry.targets) ? entry.targets : []
+  const incomplete = pending && (targets.length === 0 || targets.length > MAX_SCOPE_ITEMS)
+  const hasProd = targets.some((t) => t.tier === 'production')
   const rows: WireReviewRow[] = []
-  pushRow(
-    rows,
-    'Targets',
-    entry.targets
-      .slice(0, 8)
-      .map((t) => `${sanitizeLine(t.alias, 40)} (${t.tier})`)
-      .join(', '),
-  )
+  for (const t of targets.slice(0, MAX_SCOPE_ITEMS)) {
+    const label = `${sanitizeLine(t.alias, 40)}${t.tier === 'production' ? ' [PROD]' : ` (${t.tier})`}`
+    const value = t.jumpAlias ? `${t.endpoint} via ${sanitizeLine(t.jumpAlias, 40)}` : t.endpoint
+    pushRow(rows, label, value, {
+      mono: true,
+      warning: t.tier === 'production' ? 'Production host' : undefined,
+    })
+  }
   if (entry.groupLabel) pushRow(rows, 'Group', entry.groupLabel)
   pushRow(rows, 'Requested level', entry.requestedLevel)
-  pushRow(rows, 'Default lease', `${entry.defaultDurationMinutes} min`)
+  pushRow(
+    rows,
+    'Default lease',
+    entry.defaultDurationMinutes === 0 ? 'Session' : `${entry.defaultDurationMinutes} min`,
+  )
   if (entry.reason) pushRow(rows, 'Reason', entry.reason)
+  if (entry.outcome?.kind === 'granted') {
+    pushRow(
+      rows,
+      'Granted',
+      `${entry.outcome.level} · ${entry.outcome.durationMinutes === 0 ? 'session' : `${entry.outcome.durationMinutes} min`}${entry.outcome.revoked ? ' (revoked)' : ''}`,
+    )
+  }
+
   const status: WireReviewStatus = pending
     ? 'pending'
     : entry.outcome!.kind === 'granted'
@@ -1911,6 +2584,20 @@ function projectSshAccess(entry: SshAccessEntry): ProjectedReviewEntry {
         ? 'declined'
         : entry.outcome!.kind
 
+  const actions: WireReviewAction[] = []
+  let unsupported: WireReviewUnsupported | undefined
+  if (pending) {
+    if (incomplete) {
+      unsupported = 'incomplete_scope'
+    } else {
+      actions.push({ id: 'confirm', style: hasProd ? 'danger' : 'primary' })
+      if (entry.requestedLevel === 'exec') {
+        actions.push({ id: 'use', style: 'secondary' })
+      }
+    }
+    actions.push({ id: 'decline', style: 'secondary' })
+  }
+
   const review: WireReview = {
     kind: 'ssh_access',
     status,
@@ -1918,22 +2605,37 @@ function projectSshAccess(entry: SshAccessEntry): ProjectedReviewEntry {
       kind: entry.kind,
       id: entry.id,
       requestedLevel: entry.requestedLevel,
-      targetIds: entry.targets.map((t) => t.id),
+      defaultDurationMinutes: entry.defaultDurationMinutes,
+      reason: entry.reason,
+      targets: targets.map((t) => ({
+        id: t.id,
+        alias: t.alias,
+        endpoint: t.endpoint,
+        tier: t.tier,
+        jumpAlias: t.jumpAlias ?? null,
+      })),
       outcome: entry.outcome,
     }),
-    risk: pending ? 'high' : 'info',
+    risk: pending ? (hasProd || entry.requestedLevel === 'exec' ? 'high' : 'caution') : 'info',
+    op: entry.requestedLevel,
     summary: pending
-      ? 'Granting SSH leases is disabled in this view; you may explicitly deny the request.'
+      ? `Grant ${entry.requestedLevel} SSH access to ${targets.length} host${targets.length === 1 ? '' : 's'}?`
       : `SSH lease ${status}`,
     rows,
-    ...(pending
+    ...(pending && !incomplete
       ? {
-          warning:
-            'SSH access grants remote host capabilities and is restricted from approval here.',
+          sshAccess: {
+            requestedLevel: entry.requestedLevel,
+            defaultDuration: entry.defaultDurationMinutes,
+            allowReadOnly: entry.requestedLevel === 'exec',
+          },
         }
       : {}),
-    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    ...(pending && hasProd
+      ? { warning: 'Includes production SSH hosts. Choose lease duration carefully.' }
+      : {}),
+    actions,
+    ...(unsupported ? { unsupported } : {}),
   }
   return { title: 'Managed SSH access', body: buildBody(review), review }
 }
@@ -1942,27 +2644,83 @@ function projectSshExec(entry: SshExecEntry): ProjectedReviewEntry {
   const pendingExec = entry.outcome === null && entry.phase === 'pending_exec'
   const pendingRollout = entry.outcome === null && entry.phase === 'pending_rollout'
   const pending = entry.outcome === null
+  const targets = Array.isArray(entry.targets) ? entry.targets : []
+  const commandRes = sanitizeMultiline(entry.command, MAX_SSH_COMMAND_CHARS)
+  const incomplete =
+    pendingExec &&
+    (!commandRes.text ||
+      commandRes.truncated ||
+      targets.length === 0 ||
+      targets.length > MAX_SCOPE_ITEMS)
+
   const rows: WireReviewRow[] = []
-  pushRow(
-    rows,
-    'Targets',
-    entry.targets
-      .slice(0, 8)
-      .map((t) => `${sanitizeLine(t.alias, 40)} (${t.tier})`)
-      .join(', '),
-  )
+  for (const t of targets.slice(0, MAX_SCOPE_ITEMS)) {
+    const label = `${sanitizeLine(t.alias, 40)}${t.tier === 'production' ? ' [PROD]' : ` (${t.tier})`}`
+    pushRow(rows, label, t.endpoint, { mono: true })
+  }
+  if (entry.cwd)
+    pushRow(rows, 'Working dir', sanitizeLine(entry.cwd, MAX_VALUE_CHARS), { mono: true })
   pushRow(rows, 'Phase', entry.phase)
-  if (entry.canaryTargetAlias) {
+  if (entry.canaryTargetAlias && targets.length >= 2) {
     pushRow(rows, 'Canary host', sanitizeLine(entry.canaryTargetAlias, 60))
   }
   if (entry.hasProduction) pushRow(rows, 'Environment', 'Includes production hosts')
   if (entry.highRiskMatches.length > 0) {
+    const labels = entry.highRiskMatches
+      .slice(0, 6)
+      .map((m) => sanitizeLine(m.label || m.id, 80))
+      .filter(Boolean)
     pushRow(
       rows,
       'Risk warnings',
-      `${entry.highRiskMatches.length} high-risk pattern${entry.highRiskMatches.length === 1 ? '' : 's'} detected`,
+      labels.length > 0
+        ? labels.join('; ')
+        : `${entry.highRiskMatches.length} high-risk pattern${entry.highRiskMatches.length === 1 ? '' : 's'} detected`,
     )
   }
+  if (entry.canaryResult) {
+    const cr = entry.canaryResult
+    const exit = cr.exitCode !== null ? `exit ${cr.exitCode}` : cr.status
+    pushRow(
+      rows,
+      `Canary · ${sanitizeLine(cr.alias, 40)}`,
+      `${cr.status} (${exit}, ${cr.durationMs}ms)`,
+    )
+    if (cr.error) pushRow(rows, 'Canary error', cr.error)
+  }
+  if (entry.progress && (entry.phase === 'canary_running' || entry.phase === 'rolling')) {
+    pushRow(
+      rows,
+      'Progress',
+      `${entry.progress.completed}/${entry.progress.total}${entry.progress.currentAlias ? ` (${sanitizeLine(entry.progress.currentAlias, 40)})` : ''}`,
+    )
+  }
+  if (entry.outcome && 'nodes' in entry.outcome) {
+    const okCount = entry.outcome.nodes.filter((n) => n.status === 'ok').length
+    pushRow(
+      rows,
+      'Nodes',
+      `${okCount}/${entry.outcome.nodes.length} ok (${entry.outcome.durationMs}ms)`,
+    )
+  }
+
+  const canaryFailed =
+    entry.canaryResult !== undefined &&
+    (entry.canaryResult.status !== 'ok' ||
+      (entry.canaryResult.exitCode !== null && entry.canaryResult.exitCode !== 0))
+
+  let previewText = commandRes.text
+  if (pendingRollout && entry.canaryResult) {
+    const chunks = [commandRes.text ? `$ ${commandRes.text}` : '']
+    if (entry.canaryResult.stdout) {
+      chunks.push(`--- stdout ---\n${sanitizeMultiline(entry.canaryResult.stdout, 1_200).text}`)
+    }
+    if (entry.canaryResult.stderr) {
+      chunks.push(`--- stderr ---\n${sanitizeMultiline(entry.canaryResult.stderr, 1_200).text}`)
+    }
+    previewText = chunks.filter(Boolean).join('\n\n')
+  }
+
   const status: WireReviewStatus = pending
     ? 'pending'
     : entry.outcome!.kind === 'done'
@@ -1973,11 +2731,32 @@ function projectSshExec(entry: SshExecEntry): ProjectedReviewEntry {
           ? entry.outcome!.kind
           : 'failed'
 
-  const actions: WireReviewAction[] = pendingExec
-    ? [{ id: 'decline', style: 'danger' }]
-    : pendingRollout
-      ? [{ id: 'stop', style: 'danger' }]
-      : []
+  const danger = entry.hasProduction || entry.highRiskMatches.length > 0
+  const actions: WireReviewAction[] = []
+  let unsupported: WireReviewUnsupported | undefined
+  if (pendingExec) {
+    if (incomplete) {
+      unsupported = 'incomplete_scope'
+    } else {
+      actions.push({ id: 'confirm', style: danger ? 'danger' : 'primary' })
+    }
+    actions.push({ id: 'decline', style: 'secondary' })
+  } else if (pendingRollout) {
+    if (canaryFailed) {
+      actions.push({ id: 'stop', style: 'primary' })
+      actions.push({ id: 'confirm', style: 'danger' })
+    } else {
+      actions.push({ id: 'confirm', style: entry.hasProduction ? 'danger' : 'primary' })
+      actions.push({ id: 'stop', style: 'secondary' })
+    }
+  }
+
+  const targetAliases = targets
+    .slice(0, MAX_SCOPE_ITEMS)
+    .map((t) => sanitizeLine(t.alias, 80))
+    .filter(Boolean)
+  const canCanary = targets.length >= 2 && targetAliases.length >= 2
+  const defaultCanaryAlias = sanitizeLine(entry.canaryTargetAlias || targets[0]?.alias || '', 80)
 
   const review: WireReview = {
     kind: 'ssh_exec',
@@ -1986,28 +2765,58 @@ function projectSshExec(entry: SshExecEntry): ProjectedReviewEntry {
       kind: entry.kind,
       id: entry.id,
       phase: entry.phase,
+      command: entry.command,
+      cwd: entry.cwd ?? null,
       hasProduction: entry.hasProduction,
-      targetIds: entry.targets.map((t) => t.id),
+      highRiskMatches: entry.highRiskMatches,
+      defaultCanary: entry.defaultCanary,
+      canaryTargetAlias: entry.canaryTargetAlias,
+      targets: targets.map((t) => ({
+        id: t.id,
+        alias: t.alias,
+        endpoint: t.endpoint,
+        tier: t.tier,
+      })),
+      canaryResult: entry.canaryResult ?? null,
       outcome: entry.outcome,
     }),
-    risk: pending ? 'high' : 'info',
+    risk: pending ? (danger || canaryFailed ? 'high' : 'caution') : 'info',
     op: entry.phase,
     summary: pendingExec
-      ? 'Remote SSH command execution is disabled here (raw command hidden); you may deny it.'
+      ? `Run command on ${targets.length} SSH host${targets.length === 1 ? '' : 's'}?`
       : pendingRollout
-        ? 'Continuing SSH rollout is disabled here; you may stop the rollout.'
+        ? canaryFailed
+          ? 'Canary failed. Stop rollout recommended, or continue explicitly.'
+          : `Canary succeeded. Continue rollout to remaining ${Math.max(0, targets.length - 1)} host${targets.length - 1 === 1 ? '' : 's'}?`
         : pending
           ? `SSH command ${entry.phase}`
           : `SSH command ${status}`,
     rows,
-    ...(pending
+    ...(pendingExec || pendingRollout
       ? {
-          warning:
-            'Raw SSH command text is withheld for safety; remote execution cannot be approved here.',
+          sshExec: {
+            phase: entry.phase,
+            canCanary,
+            defaultCanary: canCanary && entry.defaultCanary,
+            canaryAlias: defaultCanaryAlias,
+            targetAliases,
+            ...(canaryFailed ? { canaryFailed: true } : {}),
+          },
         }
       : {}),
+    ...(previewText ? { preview: previewText } : {}),
+    ...(pending && danger
+      ? {
+          warning:
+            entry.highRiskMatches.length > 0
+              ? 'High-risk command patterns detected. Verify the full command and targets before running.'
+              : 'Command targets production SSH hosts.',
+        }
+      : pendingRollout && canaryFailed
+        ? { warning: 'Canary host returned a non-zero status or error.' }
+        : {}),
     actions,
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    ...(unsupported ? { unsupported } : {}),
   }
   return { title: 'Managed SSH command', body: buildBody(review), review }
 }
@@ -2027,12 +2836,75 @@ function projectSshAlert(entry: SshAlertEntry): ProjectedReviewEntry {
   )
 }
 
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 function projectMarketPublish(entry: MarketPublishEntry): ProjectedReviewEntry {
+  const pending = entry.outcome === null
   const rows: WireReviewRow[] = []
+  let incomplete = false
+
   pushRow(rows, 'Item', `${entry.item.name} (${entry.item.kind})`)
+  if (entry.item.slug) pushRow(rows, 'Slug', entry.item.slug, { mono: true })
+  if (entry.item.harness) pushRow(rows, 'Harness', entry.item.harness)
   pushRow(rows, 'Action', entry.action)
   pushRow(rows, 'Visibility', entry.visibility)
-  if (entry.version) pushRow(rows, 'Version', entry.version)
+  if (entry.version) {
+    pushRow(rows, 'Version', entry.version, { before: entry.previous ?? undefined })
+  }
+  if (entry.installs > 0) pushRow(rows, 'Installs', String(entry.installs))
+  if (entry.folder) pushRow(rows, 'Folder', safeRelativeFile(entry.folder), { mono: true })
+  if (entry.manifest) pushRow(rows, 'Manifest', safeRelativeFile(entry.manifest), { mono: true })
+  if (entry.files.length > 0) {
+    pushRow(rows, 'Package', `${entry.files.length} files (${formatByteSize(entry.bytes)})`)
+  }
+  if (entry.adds.length > 0) pushRow(rows, 'Includes', entry.adds.join(', '))
+  if (entry.runs.length > MAX_SCOPE_ITEMS) {
+    incomplete = true
+  } else if (entry.runs.length > 0) {
+    pushRow(
+      rows,
+      'Runs',
+      entry.runs
+        .map((r) => sanitizeCommandOrTarget(r))
+        .filter(Boolean)
+        .join(' · '),
+      { mono: true },
+    )
+  }
+  if (entry.plugin?.permissions?.length) {
+    pushRow(rows, 'Plugin permissions', entry.plugin.permissions.join(', '))
+  }
+  if (entry.publisher?.suggested) {
+    pushRow(rows, 'Publisher handle', entry.publisher.suggested, { mono: true })
+  }
+  if (entry.outcome?.kind === 'failed' && entry.outcome.message) {
+    pushRow(rows, 'Error', entry.outcome.message)
+  }
+
+  const previewParts: string[] = []
+  if (entry.item.description) {
+    previewParts.push(sanitizeMultiline(entry.item.description, 800).text)
+  }
+  if (entry.notes) {
+    previewParts.push(`Release notes:\n${sanitizeMultiline(entry.notes, 800).text}`)
+  }
+  if (entry.changes && entry.changes.length > 0) {
+    const summaryLines = entry.changes.slice(0, 12).map((c) => {
+      const prefix = c.status === 'added' ? '+' : c.status === 'removed' ? '-' : '~'
+      return `${prefix} ${safeRelativeFile(c.path)}`
+    })
+    if (entry.changes.length > 12) {
+      summaryLines.push(`… +${entry.changes.length - 12} more files`)
+    }
+    previewParts.push(summaryLines.join('\n'))
+  }
+  const previewText = previewParts.filter(Boolean).join('\n\n')
+
   const status: WireReviewStatus = !entry.outcome
     ? 'pending'
     : entry.outcome.kind === 'published' ||
@@ -2047,23 +2919,116 @@ function projectMarketPublish(entry: MarketPublishEntry): ProjectedReviewEntry {
             ? 'ended'
             : entry.outcome.kind === 'later'
               ? 'declined'
-              : 'pending'
-  return projectReadOnlyApproval(
-    'market_publish',
-    `Marketplace · ${entry.action} ${entry.item.name}`,
+              : 'info'
+
+  const actions: WireReviewAction[] = []
+  let unsupported: WireReviewUnsupported | undefined
+  if (pending) {
+    if (incomplete) {
+      unsupported = 'incomplete_scope'
+    } else {
+      actions.push({ id: 'confirm', style: entry.action === 'delete' ? 'danger' : 'primary' })
+    }
+    actions.push({ id: 'decline', style: 'secondary' })
+  }
+
+  const defaultVisibility: 'public' | 'link' | 'private' =
+    entry.visibility === 'link' || entry.visibility === 'private' ? entry.visibility : 'public'
+
+  const review: WireReview = {
+    kind: 'market_publish',
     status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      action: entry.action,
+      item: entry.item,
+      listingId: entry.listingId,
+      version: entry.version,
+      previous: entry.previous,
+      visibility: entry.visibility,
+      notes: entry.notes,
+      runs: entry.runs,
+      fileCount: entry.files.length,
+      bytes: entry.bytes,
+      publisher: entry.publisher,
+      outcome: entry.outcome,
+    }),
+    risk: pending
+      ? entry.action === 'delete' || entry.runs.length > 0
+        ? 'high'
+        : 'caution'
+      : 'info',
+    op: entry.action,
+    summary: pending
+      ? `${entry.action} ${sanitizeLine(entry.item.name, 60)} (${entry.visibility})`
+      : entry.outcome?.kind === 'failed'
+        ? sanitizeLine(entry.outcome.message, MAX_SUMMARY_CHARS)
+        : `Publish ${entry.outcome?.kind ?? status}`,
     rows,
-    status === 'pending'
-      ? 'Marketplace publishing is not executable from this thread card.'
-      : `Publish ${status}`,
-    { kind: entry.kind, id: entry.id, outcome: entry.outcome },
-  )
+    ...(pending && !incomplete
+      ? {
+          marketPublish: {
+            action: entry.action,
+            ...(entry.action === 'publish' && entry.listingId === null
+              ? { canChooseVisibility: true }
+              : {}),
+            defaultVisibility,
+            ...(entry.notes
+              ? { initialNotes: sanitizeMultiline(entry.notes, LISTING_NOTES_CHARS).text }
+              : {}),
+            ...(entry.publisher?.suggested
+              ? { suggestedHandle: sanitizeLine(entry.publisher.suggested, 32) }
+              : {}),
+            maxNotesChars: LISTING_NOTES_CHARS,
+          },
+        }
+      : {}),
+    ...(previewText ? { preview: previewText } : {}),
+    ...(pending && entry.action === 'delete'
+      ? { warning: 'Deleting permanently removes this private Marketplace listing.' }
+      : pending && entry.visibility === 'public' && entry.action === 'publish'
+        ? { warning: 'Public listings are visible to anyone on Kettu Marketplace.' }
+        : {}),
+    actions,
+    ...(unsupported ? { unsupported } : {}),
+  }
+
+  return {
+    title: sanitizeLine(`Marketplace · ${entry.action} ${entry.item.name}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
 }
 
 function projectBotChannelReply(entry: BotChannelReplyEntry): ProjectedReviewEntry {
+  const pending = entry.state === 'waiting'
   const rows: WireReviewRow[] = []
   pushRow(rows, 'Channel', entry.channelTitle)
   if (entry.chatTitle) pushRow(rows, 'Chat', entry.chatTitle)
+  if (entry.sendAs) pushRow(rows, 'Send as', entry.sendAs)
+  if (entry.ask) {
+    const askText = entry.ask.senderLabel
+      ? `${sanitizeLine(entry.ask.senderLabel, 40)}: ${sanitizeLine(entry.ask.text, 160)}`
+      : sanitizeLine(entry.ask.text, 200)
+    pushRow(rows, 'Replying to', askText)
+  }
+  if (entry.files && entry.files.length > 0) {
+    const names = entry.files
+      .slice(0, 8)
+      .map((f) => safePathBasename(f.name))
+      .filter(Boolean)
+    pushRow(
+      rows,
+      'Attachments',
+      `${entry.files.length} file${entry.files.length === 1 ? '' : 's'}${names.length > 0 ? ` (${names.join(', ')})` : ''}`,
+    )
+  }
+  if (entry.error) pushRow(rows, 'Error', entry.error)
+
+  const bodyRes = sanitizeMultiline(entry.body, MAX_CHANNEL_PREVIEW_CHARS)
+  const incomplete = pending && bodyRes.truncated
+
   const status: WireReviewStatus =
     entry.state === 'waiting'
       ? 'pending'
@@ -2072,49 +3037,526 @@ function projectBotChannelReply(entry: BotChannelReplyEntry): ProjectedReviewEnt
         : entry.state === 'kept'
           ? 'declined'
           : 'failed'
-  return projectReadOnlyApproval(
-    'bot_channel_reply',
-    `Bot reply · ${entry.channelTitle}`,
+
+  const actions: WireReviewAction[] = []
+  let unsupported: WireReviewUnsupported | undefined
+  if (pending) {
+    if (incomplete) {
+      unsupported = 'incomplete_scope'
+    } else {
+      actions.push({ id: 'confirm', style: 'primary' })
+    }
+    actions.push({ id: 'keep', style: 'secondary' })
+  }
+
+  const review: WireReview = {
+    kind: 'bot_channel_reply',
     status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      botId: entry.botId,
+      replyId: entry.replyId,
+      channelKey: entry.channelKey,
+      chatTitle: entry.chatTitle,
+      sendAs: entry.sendAs,
+      body: entry.body,
+      files: entry.files?.map((f) => ({ name: f.name, size: f.size })) ?? null,
+      state: entry.state,
+    }),
+    risk: pending ? 'caution' : 'info',
+    op: entry.channelKey,
+    summary: pending
+      ? `Review reply before sending to ${sanitizeLine(entry.chatTitle || entry.channelTitle, 60)}.`
+      : entry.state === 'sent'
+        ? entry.edited
+          ? 'Sent (edited)'
+          : 'Sent to channel'
+        : `Reply ${entry.state}`,
     rows,
-    status === 'pending'
-      ? 'Channel reply approvals are not executable from this thread card.'
-      : `Reply ${entry.state}`,
-    { kind: entry.kind, id: entry.id, state: entry.state },
-    status === 'pending' ? 'caution' : 'info',
-  )
+    ...(pending && !incomplete
+      ? {
+          botChannelReply: {
+            editable: true,
+            initialText: bodyRes.text,
+            maxChars: BOT_CHANNEL_REPLY_CHARS,
+          },
+        }
+      : {}),
+    ...(bodyRes.text ? { preview: bodyRes.text } : {}),
+    actions,
+    ...(unsupported ? { unsupported } : {}),
+  }
+
+  return {
+    title: sanitizeLine(`Bot reply · ${entry.channelTitle}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function deliveryBaseShortName(base: string | null): string | undefined {
+  if (!base) return undefined
+  const cleaned = sanitizeLine(base.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, ''), 60)
+  return cleaned || undefined
 }
 
 function projectBotDelivery(entry: BotDeliveryEntry): ProjectedReviewEntry {
+  const delivery = entry.delivery
+  const empty = delivery.empty === true
+  const waits = botDeliveryWaits(delivery)
+  const stuck = botDeliveryStuck(delivery)
+  const discarded = delivery.choice === 'discard'
+  const merged = botDeliveryMerged(delivery)
+  const settled = discarded || delivery.cleanedAt !== undefined
+  const passed = delivery.passedAt !== undefined && !settled && !merged
+  const mergeStep = delivery.steps.find((step) => step.kind === 'merge')
+  const canHold = !settled && !passed && mergeStep !== undefined && mergeStep.state !== 'done'
+  const showNoRule = !empty && waits && !stuck && delivery.rule === null && !delivery.choice
+  const baseShort = deliveryBaseShortName(delivery.base)
+
   const rows: WireReviewRow[] = []
   pushRow(rows, 'Project', entry.projectName)
   if (entry.branch) pushRow(rows, 'Branch', entry.branch, { mono: true })
-  return projectReadOnlyApproval(
-    'bot_delivery',
-    `Bot delivery · ${entry.title}`,
-    'info',
+  const diffParts: string[] = []
+  if ((delivery.files ?? 0) > 0) {
+    diffParts.push(`+${delivery.added ?? 0} -${delivery.removed ?? 0}`)
+    diffParts.push(`${delivery.files} file${delivery.files === 1 ? '' : 's'}`)
+  }
+  const diffSummary = diffParts.length > 0 ? diffParts.join(' · ') : undefined
+  if (diffSummary) pushRow(rows, 'Diff', diffSummary, { mono: true })
+  if (empty) {
+    pushRow(rows, 'Delivery', 'No code changes to deliver')
+  } else if (passed) {
+    pushRow(rows, 'Delivery', 'Handled in chat')
+  } else if (discarded) {
+    pushRow(
+      rows,
+      'Delivery',
+      delivery.cleanedAt !== undefined ? 'Discarded and cleaned up' : 'Discarded (worktree kept)',
+    )
+  } else if (merged) {
+    pushRow(rows, 'Delivery', delivery.cleanedAt !== undefined ? 'Merged and cleaned up' : 'Merged')
+  } else if (delivery.held) {
+    pushRow(rows, 'Delivery', 'Held before merge')
+  }
+
+  const checks: WireBotDeliveryCheck[] = delivery.checks.slice(0, 8).map((c) => ({
+    name: sanitizeLine(c.name, 60) || 'check',
+    ok: c.ok,
+    ...(c.count !== undefined ? { count: c.count } : {}),
+  }))
+  const steps: WireBotDeliveryStep[] = delivery.steps.slice(0, 8).map((s) => ({
+    kind: s.kind,
+    state: s.state,
+    ...(s.pr !== undefined ? { pr: s.pr } : {}),
+    ...(s.passed !== undefined ? { passed: s.passed } : {}),
+    ...(s.total !== undefined ? { total: s.total } : {}),
+    ...(s.into ? { into: deliveryBaseShortName(s.into) } : {}),
+  }))
+
+  const actions: WireReviewAction[] = []
+  if (!empty && !settled && !passed) {
+    if (waits) {
+      actions.push({ id: 'confirm', style: 'primary' })
+      actions.push({ id: 'use', style: 'secondary' })
+      actions.push({ id: 'decline', style: 'danger' })
+    } else if (canHold) {
+      if (delivery.held) {
+        actions.push({ id: 'confirm', style: 'primary' })
+      } else {
+        actions.push({ id: 'stop', style: 'secondary' })
+      }
+    }
+  }
+
+  const botLinks: WireBotLink[] = []
+  if (entry.sessionId) {
+    botLinks.push({
+      key: 'open_session',
+      label: sanitizeLine(entry.title, MAX_LABEL_CHARS) || 'Work session',
+      meta: sanitizeLine(entry.projectName, 60),
+      kind: 'session',
+      clickable: true,
+    })
+  }
+
+  const status: WireReviewStatus =
+    waits || stuck
+      ? 'pending'
+      : discarded
+        ? 'declined'
+        : merged || delivery.cleanedAt !== undefined
+          ? 'applied'
+          : 'info'
+
+  const review: WireReview = {
+    kind: 'bot_delivery',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      botId: entry.botId,
+      requestId: entry.requestId,
+      sessionId: entry.sessionId,
+      delivery: {
+        summary: delivery.summary,
+        rule: delivery.rule,
+        base: delivery.base,
+        steps: delivery.steps,
+        held: delivery.held === true,
+        choice: delivery.choice ?? null,
+        cleanedAt: delivery.cleanedAt ?? null,
+        empty: empty,
+        stoppedAt: delivery.stoppedAt ?? null,
+        passedAt: delivery.passedAt ?? null,
+        reportedAt: delivery.reportedAt,
+      },
+    }),
+    risk: stuck ? 'high' : waits ? 'caution' : 'info',
+    op: waits ? 'choose' : canHold ? (delivery.held ? 'held' : 'pipeline') : 'settled',
+    summary: sanitizeLine(delivery.summary || entry.title, MAX_SUMMARY_CHARS),
     rows,
-    'Review delivery in the Bots view.',
-    { kind: entry.kind, id: entry.id, requestId: entry.requestId },
-    'info',
-  )
+    botDelivery: {
+      ...(baseShort ? { base: baseShort } : {}),
+      ...(waits ? { waits: true } : {}),
+      ...(canHold ? { canHold: true } : {}),
+      ...(delivery.held ? { held: true } : {}),
+      ...(diffSummary ? { diffSummary } : {}),
+      ...(checks.length > 0 ? { checks } : {}),
+      ...(delivery.checksMs && delivery.checksMs > 0 ? { checksMs: delivery.checksMs } : {}),
+      ...(steps.length > 0 ? { steps } : {}),
+      ...(delivery.rule ? { rule: sanitizeLine(delivery.rule, 240) } : {}),
+      ...(showNoRule ? { noRule: true } : {}),
+      ...(stuck ? { stuckStep: stuck.step.kind, stuckFailed: stuck.failed } : {}),
+    },
+    ...(botLinks.length > 0 ? { botLinks } : {}),
+    actions,
+  }
+  return {
+    title: sanitizeLine(`Bot delivery · ${entry.title}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
 }
 
-function projectBotWorkRequest(entry: BotWorkRequestEntry): ProjectedReviewEntry {
+function projectBotWorkRequest(
+  entry: BotWorkRequestEntry,
+  scope?: ComputerReviewScope,
+): ProjectedReviewEntry {
+  const pending = entry.permission !== null
+  const perm = entry.permission
   const rows: WireReviewRow[] = []
   pushRow(rows, 'Work session', entry.workSessionTitle)
-  pushRow(rows, 'Tool', entry.toolTitle)
-  const status: WireReviewStatus = entry.permission ? 'pending' : 'applied'
-  return projectReadOnlyApproval(
-    'bot_work_request',
-    `Bot work request · ${entry.toolTitle}`,
-    status,
-    rows,
-    status === 'pending'
-      ? 'Escalated Bot work requests are not executable from this thread card.'
-      : 'Work request settled',
-    { kind: entry.kind, id: entry.id, pending: entry.permission !== null },
+  pushRow(rows, 'Agent', entry.workAgentId)
+  if (entry.workHostName) pushRow(rows, 'Host', entry.workHostName)
+  pushRow(rows, 'Tool', `${entry.toolTitle} (${entry.toolKind})`)
+  if (entry.locations.length > 0) {
+    const locs = entry.locations
+      .slice(0, 6)
+      .map((l) => {
+        const name = safePathBasename(l.path)
+        return l.line !== undefined ? `${name}:${l.line}` : name
+      })
+      .filter(Boolean)
+    if (locs.length > 0) pushRow(rows, 'Locations', locs.join(', '), { mono: true })
+  }
+  const reason = entry.reason || perm?.reason
+  if (reason) pushRow(rows, 'Reason', reason)
+  if (entry.rawInput) {
+    pushRow(rows, 'Input', sanitizeCommandOrTarget(entry.rawInput), { mono: true })
+  }
+
+  const isDestructive = perm?.risk === 'destructive'
+  const planPreview = perm?.plan?.markdown
+    ? sanitizeMultiline(perm.plan.markdown, MAX_PREVIEW_CHARS)
+    : { text: '', truncated: false }
+  const hasRejectOption = Boolean(
+    perm?.options.some((o) => o.kind === 'reject_once' || o.kind === 'reject_always'),
   )
+  const hasAllowOnceOption = Boolean(perm?.options.some((o) => o.kind === 'allow_once'))
+
+  const workOptions: WireWorkOption[] = []
+  let workQuestions: WireWorkQuestion[] | undefined
+  let workElicitation: WireWorkElicitation | undefined
+  let incomplete = false
+  let op: string = entry.toolKind
+  let summaryText = 'Work request settled'
+  let warningText: string | undefined
+
+  const actions: WireReviewAction[] = []
+  let unsupported: WireReviewUnsupported | undefined
+
+  if (pending && perm) {
+    if (perm.questions && perm.questions.length > 0) {
+      op = 'questions'
+      if (perm.questions.length > 16) {
+        incomplete = true
+      } else {
+        const projectedQs: WireWorkQuestion[] = []
+        for (const q of perm.questions) {
+          if (q.options.length > 16) {
+            incomplete = true
+            break
+          }
+          projectedQs.push({
+            header: sanitizeLine(q.header, 80) || 'Question',
+            question: sanitizeLine(q.question, 320),
+            multiSelect: q.multiSelect === true,
+            options: q.options.map((o) => ({
+              label: sanitizeLine(o.label, 120),
+              ...(o.description ? { description: sanitizeLine(o.description, 200) } : {}),
+            })),
+            allowsText: q.allowsText === true,
+            secret: q.secret === true,
+          })
+        }
+        if (!incomplete && projectedQs.length > 0) {
+          workQuestions = projectedQs
+        }
+      }
+      summaryText = `Answer ${perm.questions.length} escalated question${perm.questions.length === 1 ? '' : 's'} from ${sanitizeLine(entry.workSessionTitle, 60)}.`
+      if (incomplete || !workQuestions) {
+        unsupported = 'incomplete_scope'
+      } else {
+        actions.push({ id: 'submit', style: 'primary' })
+      }
+      if (hasRejectOption) actions.push({ id: 'decline', style: 'secondary' })
+    } else if (perm.elicitation?.kind === 'form') {
+      op = 'elicitation_form'
+      const form = perm.elicitation
+      pushRow(rows, 'MCP server', sanitizeLine(form.server, 80))
+      if (form.fields.length > 32) {
+        incomplete = true
+      } else {
+        const projectedFields: WireWorkFormField[] = []
+        for (const f of form.fields) {
+          const title = sanitizeLine(f.title || f.key, 100)
+          const description = f.description ? sanitizeLine(f.description, 220) : undefined
+          if (f.type === 'text') {
+            projectedFields.push({
+              key: f.key,
+              title,
+              ...(description ? { description } : {}),
+              required: f.required,
+              fieldType: 'text',
+              ...(f.format ? { format: f.format } : {}),
+              ...(f.default !== undefined ? { defaultText: sanitizeLine(f.default, 240) } : {}),
+              ...(f.minLength !== undefined ? { minLength: f.minLength } : {}),
+              ...(f.maxLength !== undefined ? { maxLength: f.maxLength } : {}),
+            })
+          } else if (f.type === 'number') {
+            projectedFields.push({
+              key: f.key,
+              title,
+              ...(description ? { description } : {}),
+              required: f.required,
+              fieldType: f.integer ? 'integer' : 'number',
+              ...(f.default !== undefined ? { defaultText: String(f.default) } : {}),
+              ...(f.minimum !== undefined ? { min: f.minimum } : {}),
+              ...(f.maximum !== undefined ? { max: f.maximum } : {}),
+            })
+          } else if (f.type === 'boolean') {
+            projectedFields.push({
+              key: f.key,
+              title,
+              ...(description ? { description } : {}),
+              required: f.required,
+              fieldType: 'boolean',
+              ...(f.default !== undefined ? { defaultBool: f.default } : {}),
+            })
+          } else if (f.type === 'choice') {
+            projectedFields.push({
+              key: f.key,
+              title,
+              ...(description ? { description } : {}),
+              required: f.required,
+              fieldType: 'choice',
+              choices: f.choices.slice(0, 24).map((c) => ({
+                value: c.value,
+                label: sanitizeLine(c.label || c.value, 100),
+              })),
+              ...(f.default !== undefined ? { defaultText: f.default } : {}),
+            })
+          } else if (f.type === 'choices') {
+            projectedFields.push({
+              key: f.key,
+              title,
+              ...(description ? { description } : {}),
+              required: f.required,
+              fieldType: 'choices',
+              choices: f.choices.slice(0, 24).map((c) => ({
+                value: c.value,
+                label: sanitizeLine(c.label || c.value, 100),
+              })),
+              ...(f.default ? { defaultChoices: f.default } : {}),
+              ...(f.minItems !== undefined ? { minItems: f.minItems } : {}),
+              ...(f.maxItems !== undefined ? { maxItems: f.maxItems } : {}),
+            })
+          }
+        }
+        workElicitation = {
+          kind: 'form',
+          server: sanitizeLine(form.server, 80),
+          message: sanitizeLine(form.message, 320),
+          fields: projectedFields,
+        }
+      }
+      summaryText =
+        sanitizeLine(form.message, MAX_SUMMARY_CHARS) ||
+        `Fill in MCP form from ${sanitizeLine(form.server, 60)}.`
+      if (incomplete || !workElicitation) {
+        unsupported = 'incomplete_scope'
+      } else {
+        actions.push({ id: 'submit', style: 'primary' })
+      }
+      if (hasRejectOption) actions.push({ id: 'decline', style: 'secondary' })
+    } else if (perm.elicitation?.kind === 'url') {
+      op = 'elicitation_url'
+      const elic = perm.elicitation
+      const origin = safeOriginOnly(elic.url)
+      const canOpen = Boolean(origin && hasAllowOnceOption && scope?.canOpenExternalUrl !== false)
+      pushRow(rows, 'MCP server', sanitizeLine(elic.server, 80))
+      if (origin) pushRow(rows, 'Authorization origin', origin, { mono: true })
+      workElicitation = {
+        kind: 'url',
+        server: sanitizeLine(elic.server, 80),
+        message: sanitizeLine(elic.message, 320),
+        ...(origin ? { origin } : {}),
+        canOpen,
+      }
+      summaryText =
+        sanitizeLine(elic.message, MAX_SUMMARY_CHARS) ||
+        `Open ${origin ?? 'external authorization page'} in your browser?`
+      if (canOpen) {
+        actions.push({ id: 'use', style: 'primary' })
+      } else {
+        unsupported = origin ? 'unsupported_kind' : 'incomplete_scope'
+        warningText = origin
+          ? 'Opening external authorization links is unavailable in this workspace; you can decline.'
+          : 'Authorization URL has an invalid or unsafe origin and cannot be opened.'
+      }
+      if (hasRejectOption) actions.push({ id: 'decline', style: 'secondary' })
+    } else {
+      op = perm.plan ? 'plan' : entry.toolKind
+      for (const opt of perm.options.slice(0, 8)) {
+        if (isDestructive && opt.kind === 'allow_always') continue
+        const label = sanitizeLine(opt.name, 80)
+        if (!opt.id || !label) continue
+        workOptions.push({
+          id: opt.id,
+          label,
+          kind: opt.kind,
+          ...(opt.description ? { description: sanitizeLine(opt.description, 160) } : {}),
+          ...(opt.preferred ? { preferred: true } : {}),
+          ...(opt.note ? { note: true } : {}),
+        })
+      }
+      summaryText = perm.plan
+        ? 'Review and respond to the escalated plan.'
+        : 'Respond to this escalated tool permission request.'
+      if (isDestructive) {
+        warningText = 'Destructive action requested. Permanent allow is disabled.'
+      } else if (planPreview.truncated) {
+        warningText = 'Plan preview is clipped; open the work session to read the full plan.'
+      }
+      if (workOptions.length === 0) {
+        unsupported = 'incomplete_scope'
+        if (hasRejectOption) actions.push({ id: 'decline', style: 'secondary' })
+      } else {
+        actions.push({ id: 'pick', style: isDestructive ? 'danger' : 'primary' })
+      }
+    }
+  }
+
+  const res = entry.permissionResult
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : res === 'cancelled' || res === 'withdrawn'
+      ? 'ended'
+      : typeof res === 'object' &&
+          res !== null &&
+          (res.kind === 'reject_once' || res.kind === 'reject_always')
+        ? 'declined'
+        : 'applied'
+
+  if (!pending) {
+    if (res === 'cancelled') {
+      summaryText = 'Request cancelled'
+    } else if (res === 'withdrawn') {
+      summaryText = 'Request withdrawn'
+    } else if (typeof res === 'object' && res !== null) {
+      if (res.questions && res.questions.length > 0) {
+        summaryText = `Answered ${res.questions.length} question${res.questions.length === 1 ? '' : 's'}`
+      } else if (res.kind === 'reject_once' || res.kind === 'reject_always') {
+        summaryText = res.name ? `Declined (${sanitizeLine(res.name, 60)})` : 'Declined'
+      } else {
+        summaryText = res.name ? `Approved (${sanitizeLine(res.name, 60)})` : 'Approved'
+      }
+    }
+  }
+
+  const botLinks: WireBotLink[] = [
+    {
+      key: 'open_session',
+      label: sanitizeLine(entry.workSessionTitle, MAX_LABEL_CHARS) || 'Work session',
+      ...(entry.workHostName ? { meta: sanitizeLine(entry.workHostName, 60) } : {}),
+      kind: 'session',
+      clickable: true,
+    },
+  ]
+
+  const review: WireReview = {
+    kind: 'bot_work_request',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      workSessionId: entry.workSessionId,
+      toolTitle: entry.toolTitle,
+      toolKind: entry.toolKind,
+      permission: perm
+        ? {
+            requestId: perm.requestId,
+            risk: perm.risk ?? null,
+            risky: perm.risky === true,
+            options: perm.options.map((o) => ({
+              id: o.id,
+              name: o.name,
+              kind: o.kind,
+              note: o.note === true,
+            })),
+            questions: perm.questions ?? null,
+            elicitation: perm.elicitation ?? null,
+            plan: perm.plan?.markdown ?? null,
+          }
+        : null,
+      permissionResult: entry.permissionResult ?? null,
+      canOpenExternalUrl: scope?.canOpenExternalUrl !== false,
+    }),
+    risk: pending
+      ? isDestructive || perm?.risk === 'risky' || perm?.risky || perm?.elicitation?.kind === 'url'
+        ? 'high'
+        : 'caution'
+      : 'info',
+    op,
+    summary: summaryText,
+    rows,
+    ...(workOptions.length > 0 ? { workOptions } : {}),
+    ...(workQuestions ? { workQuestions } : {}),
+    ...(workElicitation ? { workElicitation } : {}),
+    ...(botLinks.length > 0 ? { botLinks } : {}),
+    ...(planPreview.text ? { preview: planPreview.text } : {}),
+    ...(warningText ? { warning: warningText } : {}),
+    actions,
+    ...(unsupported ? { unsupported } : {}),
+  }
+
+  return {
+    title: sanitizeLine(`Bot work request · ${entry.toolTitle}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
 }
 
 function projectGit(entry: GitEntry): ProjectedReviewEntry {
@@ -2179,25 +3621,231 @@ function projectTakeover(entry: TakeoverEntry): ProjectedReviewEntry {
   }
 }
 
+function safeExternalHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2048 || /[\p{Cc}\ud800-\udfff]/u.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+    if (parsed.username !== '' || parsed.password !== '') return null
+    return trimmed
+  } catch {
+    return null
+  }
+}
+
+function formatTaskDeliveryDuration(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  const totalSec = Math.max(1, Math.round(ms / 1000))
+  if (totalSec < 60) return `${totalSec}s`
+  const totalMin = Math.floor(totalSec / 60)
+  const remSec = totalSec % 60
+  if (totalMin < 60) return remSec > 0 ? `${totalMin}m ${remSec}s` : `${totalMin}m`
+  const hours = Math.floor(totalMin / 60)
+  const remMin = totalMin % 60
+  return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`
+}
+
 function projectTaskDelivery(entry: TaskDeliveryEntry): ProjectedReviewEntry {
   const rows: WireReviewRow[] = []
   pushRow(rows, 'Status', entry.status)
   pushRow(rows, 'Steps', String(entry.steps))
-  if (entry.deliverables.length > 0) {
-    pushRow(rows, 'Deliverables', String(entry.deliverables.length))
+  const duration = formatTaskDeliveryDuration(entry.durationMs)
+  if (duration) {
+    pushRow(rows, 'Duration', duration)
+  }
+  const deliverables = Array.isArray(entry.deliverables) ? entry.deliverables : []
+  if (deliverables.length > 0) {
+    pushRow(rows, 'Deliverables', String(deliverables.length))
+  }
+  const botLinks: WireBotLink[] = []
+  if (typeof entry.taskId === 'string' && entry.taskId.trim().length > 0) {
+    botLinks.push({
+      key: 'open_task',
+      label: sanitizeLine(entry.title, MAX_LABEL_CHARS) || sanitizeLine(entry.taskId, 64) || 'Task',
+      kind: 'task',
+      clickable: true,
+    })
+  }
+  for (const [idx, item] of deliverables.slice(0, MAX_SCOPE_ITEMS).entries()) {
+    if (!item || typeof item !== 'object') continue
+    if (item.kind === 'pull_request') {
+      const safeUrl = safeExternalHttpUrl(item.url)
+      botLinks.push({
+        key: `deliverable:${idx}`,
+        label: sanitizeLine(item.url, MAX_LABEL_CHARS) || 'Pull request',
+        meta: 'Pull request',
+        kind: 'external_url',
+        clickable: safeUrl !== null,
+      })
+    } else if (item.kind === 'document') {
+      const validArtifact =
+        typeof item.artifactId === 'string' &&
+        item.artifactId.trim().length > 0 &&
+        !/[\p{Cc}\ud800-\udfff]/u.test(item.artifactId)
+      const ver =
+        typeof item.version === 'number' && Number.isFinite(item.version) && item.version > 0
+          ? `v${Math.trunc(item.version)}`
+          : undefined
+      botLinks.push({
+        key: `deliverable:${idx}`,
+        label:
+          sanitizeLine(item.title, MAX_LABEL_CHARS) ||
+          sanitizeLine(item.artifactId, 64) ||
+          'Document',
+        ...(ver ? { meta: ver } : {}),
+        kind: 'artifact',
+        clickable: validArtifact,
+      })
+    } else if (item.kind === 'link') {
+      const safeUrl = safeExternalHttpUrl(item.url)
+      const detail = sanitizeLine(item.detail, MAX_LABEL_CHARS)
+      botLinks.push({
+        key: `deliverable:${idx}`,
+        label: sanitizeLine(item.title, MAX_LABEL_CHARS) || sanitizeLine(item.url, MAX_LABEL_CHARS),
+        ...(detail ? { meta: detail } : {}),
+        kind: 'external_url',
+        clickable: safeUrl !== null,
+      })
+    } else if (item.kind === 'file') {
+      const detail = sanitizeLine(item.detail, MAX_LABEL_CHARS)
+      botLinks.push({
+        key: `deliverable:${idx}`,
+        label: sanitizeLine(item.title, MAX_LABEL_CHARS) || 'File',
+        ...(detail ? { meta: detail } : {}),
+        kind: 'file_deliverable',
+        clickable: false,
+      })
+    }
+  }
+  if (entry.written && typeof entry.written.agentId === 'string') {
+    const writer = sanitizeLine(entry.written.agentId, 60)
+    botLinks.push({
+      key: 'save_workflow',
+      label: 'Save as my workflow',
+      ...(writer ? { meta: writer } : {}),
+      kind: 'save_workflow',
+      clickable: true,
+    })
+    botLinks.push({
+      key: 'publish_workflow',
+      label: 'Publish to Marketplace',
+      ...(entry.publishAsked !== undefined ? { status: 'Requested' } : {}),
+      kind: 'publish_workflow',
+      clickable: true,
+    })
   }
   const review: WireReview = {
     kind: 'task_delivery',
     status: entry.status === 'done' ? 'applied' : 'ended',
-    digest: computeDigest({ kind: entry.kind, id: entry.id, status: entry.status }),
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      taskId: entry.taskId,
+      status: entry.status,
+      deliverables: deliverables.slice(0, MAX_SCOPE_ITEMS),
+      written: entry.written ?? null,
+      publishAsked: entry.publishAsked ?? null,
+    }),
     risk: 'info',
     op: entry.status,
     summary: sanitizeLine(entry.title, MAX_SUMMARY_CHARS),
     rows,
     actions: [],
+    ...(botLinks.length > 0 ? { botLinks } : {}),
   }
   return {
     title: sanitizeLine(`Task · ${entry.title}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function formatBotJobLink(job: BotReceiptJob, index: number): WireBotLink {
+  const place = job.workspace ? 'Bot workspace' : sanitizeLine(job.projectName, 60)
+  const host = sanitizeLine(job.targetHostName, 40)
+  const extra = job.branch ? sanitizeLine(job.branch, 40) : job.level ? job.level : undefined
+  const metaParts = [place, host, extra].filter(Boolean)
+  if (job.status === 'queued' && job.waitsFor) {
+    metaParts.push('Waiting for previous job')
+  }
+  return {
+    key: `job:${index}`,
+    label: sanitizeLine(job.title, MAX_LABEL_CHARS) || `Job ${index + 1}`,
+    ...(metaParts.length > 0 ? { meta: metaParts.join(' · ') } : {}),
+    status: job.status,
+    kind: job.sessionId ? 'session' : 'bot',
+    clickable: true,
+  }
+}
+
+const HANDOFF_IMAGE_RE = /\.(png|jpe?g|gif|webp|svg|heic|avif)$/i
+
+function projectBotHandoffResult(
+  entry: Extract<ThreadEntry, { kind: 'user' }>,
+  handoff: FromHandoff,
+): ProjectedReviewEntry {
+  const botName = sanitizeLine(handoff.name, 80) || 'Bot'
+  const title = sanitizeLine(handoff.title, MAX_TITLE_CHARS) || 'Handoff result'
+  const failed = handoff.status === 'failed'
+  const tookMs =
+    Number.isFinite(handoff.tookMs) && handoff.tookMs > 0 ? Math.round(handoff.tookMs) : 0
+  const resultRes = handoff.result
+    ? sanitizeMultiline(handoff.result, MAX_CHANNEL_PREVIEW_CHARS)
+    : { text: '', truncated: false }
+  const files: WireBotHandoffResultFile[] = (handoff.files ?? [])
+    .slice(0, FROM_HANDOFF_MAX_FILES)
+    .map((file, index) => {
+      const name = safePathBasename(file.name) || `file-${index + 1}`
+      return {
+        index,
+        name,
+        bytes: Number.isFinite(file.bytes) && file.bytes >= 0 ? Math.round(file.bytes) : 0,
+        isImage: HANDOFF_IMAGE_RE.test(name),
+      }
+    })
+
+  const review: WireReview = {
+    kind: 'bot_handoff_result',
+    status: failed ? 'failed' : 'applied',
+    digest: computeDigest({
+      kind: 'bot_handoff_result',
+      entryId: entry.id,
+      id: handoff.id,
+      botId: handoff.botId,
+      status: handoff.status,
+      title: handoff.title,
+      tookMs,
+      files: (handoff.files ?? [])
+        .slice(0, FROM_HANDOFF_MAX_FILES)
+        .map((f) => [f.name, f.path, f.bytes]),
+    }),
+    risk: 'info',
+    op: handoff.status,
+    summary: sanitizeLine(`${botName} · ${title}`, MAX_SUMMARY_CHARS),
+    rows: [],
+    botHandoffResult: {
+      botName,
+      title,
+      failed,
+      ...(resultRes.text ? { result: resultRes.text } : {}),
+      ...(resultRes.truncated ? { resultTruncated: true } : {}),
+      tookMs,
+      ...(files.length > 0 ? { files } : {}),
+    },
+    botLinks: [
+      {
+        key: 'open_bot',
+        label: botName,
+        kind: 'bot',
+        clickable: true,
+      },
+    ],
+    actions: [],
+  }
+  return {
+    title: sanitizeLine(`${botName} · ${title}`, MAX_TITLE_CHARS),
     body: buildBody(review),
     review,
   }
@@ -2208,14 +3856,50 @@ function projectBotHandoff(entry: BotHandoffEntry): ProjectedReviewEntry {
   pushRow(rows, 'Bot', `${entry.botName} (@${entry.botHandle})`)
   pushRow(rows, 'Status', entry.status)
   if (entry.summary) pushRow(rows, 'Summary', entry.summary)
+  const promptPreview = sanitizeMultiline(entry.prompt, MAX_PREVIEW_CHARS)
+
+  const botLinks: WireBotLink[] = [
+    {
+      key: 'open_bot',
+      label: sanitizeLine(entry.botName, MAX_LABEL_CHARS) || 'Open Bot',
+      meta: entry.botHandle ? `@${sanitizeLine(entry.botHandle, 40)}` : undefined,
+      kind: 'bot',
+      clickable: true,
+    },
+  ]
+  const dispatches = Array.isArray(entry.dispatches) ? entry.dispatches : []
+  for (const [idx, item] of dispatches.slice(0, MAX_SCOPE_ITEMS).entries()) {
+    botLinks.push({
+      key: `dispatch:${idx}`,
+      label: sanitizeLine(item.title, MAX_LABEL_CHARS) || `Work ${idx + 1}`,
+      meta: sanitizeLine(item.projectName, 60) || undefined,
+      status: item.status,
+      kind: 'session',
+      clickable: Boolean(item.sessionId),
+    })
+  }
+
   const review: WireReview = {
     kind: 'bot_handoff',
     status:
       entry.status === 'failed' ? 'failed' : entry.status === 'completed' ? 'applied' : 'info',
-    digest: computeDigest({ kind: entry.kind, id: entry.id, status: entry.status }),
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      botId: entry.botId,
+      status: entry.status,
+      title: entry.title ?? null,
+      dispatches: dispatches.map((d) => ({
+        requestId: d.requestId,
+        status: d.status,
+        sessionId: d.sessionId,
+      })),
+    }),
     risk: 'info',
     summary: sanitizeLine(entry.title ?? entry.botName, MAX_SUMMARY_CHARS),
     rows,
+    ...(promptPreview.text ? { preview: promptPreview.text } : {}),
+    botLinks,
     actions: [],
   }
   return {
@@ -2227,23 +3911,175 @@ function projectBotHandoff(entry: BotHandoffEntry): ProjectedReviewEntry {
 
 function projectBotDispatch(entry: BotDispatchEntry): ProjectedReviewEntry {
   const rows: WireReviewRow[] = []
+  if (entry.targetHostName) pushRow(rows, 'Host', entry.targetHostName)
   pushRow(rows, 'Project', entry.projectName)
   pushRow(rows, 'Agent', [entry.agentId, entry.model].filter(Boolean).join(' · '))
   pushRow(rows, 'Status', entry.status)
   if (entry.branch) pushRow(rows, 'Branch', entry.branch, { mono: true })
-  if (entry.summary) pushRow(rows, 'Summary', entry.summary)
+  if (entry.sourceKind) {
+    pushRow(
+      rows,
+      'Source',
+      entry.sourceLabel ? `${entry.sourceKind} · ${entry.sourceLabel}` : entry.sourceKind,
+    )
+  }
+  if (entry.summary && entry.status !== 'waiting_host') pushRow(rows, 'Summary', entry.summary)
   if (entry.error) pushRow(rows, 'Error', entry.error)
+  if (entry.repliedAt) pushRow(rows, 'External reply', 'Replied to external channel')
+
+  const canRetry =
+    entry.status === 'waiting_host' ||
+    entry.status === 'failed' ||
+    entry.status === 'approval_timeout'
+  const canStop =
+    entry.status === 'waiting_host' ||
+    entry.status === 'approval_timeout' ||
+    entry.status === 'queued' ||
+    entry.status === 'running' ||
+    entry.status === 'waiting_user'
+
+  const actions: WireReviewAction[] = []
+  if (canRetry) actions.push({ id: 'confirm', style: 'primary' })
+  if (canStop) actions.push({ id: 'stop', style: 'danger' })
+
+  const botLinks: WireBotLink[] = []
+  if (entry.sessionId) {
+    botLinks.push({
+      key: 'open_session',
+      label: sanitizeLine(entry.title, MAX_LABEL_CHARS) || 'Open session',
+      meta: sanitizeLine(entry.projectName, 60) || undefined,
+      status: entry.status,
+      kind: 'session',
+      clickable: true,
+    })
+    botLinks.push({
+      key: 'copy_session',
+      label: 'Copy as my session',
+      kind: 'copy_session',
+      clickable: true,
+    })
+  }
+
+  const status: WireReviewStatus =
+    entry.status === 'waiting_user'
+      ? 'pending'
+      : entry.status === 'failed' || Boolean(entry.error)
+        ? 'failed'
+        : entry.status === 'delivered'
+          ? 'applied'
+          : entry.status === 'cancelled' || entry.status === 'expired'
+            ? 'ended'
+            : 'info'
+
   const review: WireReview = {
     kind: 'bot_dispatch',
-    status: entry.error ? 'failed' : 'info',
-    digest: computeDigest({ kind: entry.kind, id: entry.id, status: entry.status }),
-    risk: 'info',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      botId: entry.botId,
+      requestId: entry.requestId,
+      sessionId: entry.sessionId,
+      status: entry.status,
+      error: entry.error,
+    }),
+    risk:
+      entry.status === 'waiting_user'
+        ? 'caution'
+        : entry.status === 'failed' || entry.status === 'approval_timeout'
+          ? 'high'
+          : 'info',
+    op: entry.status,
     summary: sanitizeLine(entry.title, MAX_SUMMARY_CHARS),
     rows,
-    actions: [],
+    ...(entry.status === 'waiting_host'
+      ? { warning: 'Target computer is offline; request is saved and will dispatch when online.' }
+      : {}),
+    ...(botLinks.length > 0 ? { botLinks } : {}),
+    actions,
   }
   return {
     title: sanitizeLine(`Bot dispatch · ${entry.title}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function projectBotReceipt(entry: BotReceiptEntry): ProjectedReviewEntry | null {
+  const jobs = Array.isArray(entry.jobs) ? entry.jobs : []
+  if (jobs.length === 0) return null
+  const botLinks = jobs.slice(0, MAX_SCOPE_ITEMS).map((job, idx) => formatBotJobLink(job, idx))
+  const rows: WireReviewRow[] = []
+  if (jobs.length > MAX_SCOPE_ITEMS) {
+    pushRow(rows, 'Jobs', `${jobs.length} total (showing first ${MAX_SCOPE_ITEMS})`)
+  }
+  const review: WireReview = {
+    kind: 'bot_receipt',
+    status: 'info',
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      botId: entry.botId,
+      jobs: jobs.map((j) => ({
+        requestId: j.requestId,
+        status: j.status,
+        sessionId: j.sessionId,
+      })),
+    }),
+    risk: 'info',
+    summary: `Dispatched ${jobs.length} job${jobs.length === 1 ? '' : 's'}`,
+    rows,
+    botLinks,
+    actions: [],
+  }
+  return {
+    title: sanitizeLine(`Bot jobs · ${jobs.length}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function projectBotNotice(entry: BotNoticeEntry): ProjectedReviewEntry {
+  const rows: WireReviewRow[] = []
+  const sourceType =
+    entry.sourceKind === 'webhook'
+      ? 'Webhook'
+      : entry.sourceKind === 'routine'
+        ? 'Routine'
+        : 'Channel'
+  pushRow(rows, 'Source', `${sourceType} · ${entry.sourceLabel}`)
+  if (entry.senderLabel) pushRow(rows, 'From', entry.senderLabel)
+  if (entry.asked) pushRow(rows, 'Request', entry.asked)
+  if (entry.job.level) pushRow(rows, 'Level', entry.job.level)
+  const outside = entry.sourceKind === 'channel' || entry.sourceKind === 'webhook'
+  if (outside) pushRow(rows, 'Origin', 'External trigger (visible only to you, not sent to Bot)')
+
+  const botLinks = [formatBotJobLink(entry.job, 0)]
+  const review: WireReview = {
+    kind: 'bot_notice',
+    status: 'info',
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      botId: entry.botId,
+      requestId: entry.requestId,
+      sourceKind: entry.sourceKind,
+      sourceLabel: entry.sourceLabel,
+      job: {
+        requestId: entry.job.requestId,
+        status: entry.job.status,
+        sessionId: entry.job.sessionId,
+      },
+    }),
+    risk: 'info',
+    op: entry.sourceKind,
+    summary: sanitizeLine(`${sourceType} · ${entry.sourceLabel}`, MAX_SUMMARY_CHARS),
+    rows,
+    botLinks,
+    actions: [],
+  }
+  return {
+    title: sanitizeLine(`Bot trigger · ${entry.sourceLabel}`, MAX_TITLE_CHARS),
     body: buildBody(review),
     review,
   }
@@ -2333,6 +4169,12 @@ export const reviewProjectHelpers: GenUiProjectHelpers = {
 export interface ComputerReviewScope {
   sessionId: string
   generation: number | undefined
+  canEnableComputerUse?: boolean
+  canSubmitProblemReport?: boolean
+  canOpenFileAccessSettings?: boolean
+  canOpenExternalUrl?: boolean
+  allowLocalHtmlWindow?: boolean
+  platform?: NodeJS.Platform
 }
 
 export function projectReviewEntry(
@@ -2340,8 +4182,14 @@ export function projectReviewEntry(
   scope?: ComputerReviewScope,
 ): ProjectedReviewEntry | null {
   switch (entry.kind) {
+    case 'user': {
+      const handoff = sessionReportFrom(entry)?.handoff ?? entry.from?.handoff
+      return handoff ? projectBotHandoffResult(entry, handoff) : null
+    }
     case 'genui':
-      return projectGenUiEntry(entry, reviewProjectHelpers)
+      return projectGenUiEntry(entry, reviewProjectHelpers, {
+        allowLocalHtmlWindow: scope?.allowLocalHtmlWindow,
+      })
     case 'decision':
       return projectDecisionEntry(entry, reviewProjectHelpers)
     case 'settings_change':
@@ -2369,13 +4217,13 @@ export function projectReviewEntry(
     case 'computer_app':
       return projectComputerApp(entry, scope)
     case 'computer_setup':
-      return projectComputerSetup(entry)
+      return projectComputerSetup(entry, scope)
     case 'browser_origin':
       return projectBrowserOrigin(entry)
     case 'file_access':
-      return projectFileAccess(entry)
+      return projectFileAccess(entry, scope)
     case 'problem_report':
-      return projectProblemReport(entry)
+      return projectProblemReport(entry, scope)
     case 'project_hooks':
       return projectProjectHooks(entry)
     case 'bot_target_access':
@@ -2395,7 +4243,7 @@ export function projectReviewEntry(
     case 'bot_delivery':
       return projectBotDelivery(entry)
     case 'bot_work_request':
-      return projectBotWorkRequest(entry)
+      return projectBotWorkRequest(entry, scope)
     case 'git':
       return projectGit(entry)
     case 'takeover':
@@ -2406,6 +4254,10 @@ export function projectReviewEntry(
       return projectBotHandoff(entry)
     case 'bot_dispatch':
       return projectBotDispatch(entry)
+    case 'bot_receipt':
+      return projectBotReceipt(entry)
+    case 'bot_notice':
+      return projectBotNotice(entry)
     case 'bot_event':
       return projectBotEvent(entry)
     case 'remote_delegation':

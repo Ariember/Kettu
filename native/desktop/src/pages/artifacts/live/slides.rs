@@ -3,7 +3,8 @@
 use gpui::{
     Div, Entity, FocusHandle, Focusable as _, FontWeight, KeyDownEvent, div, prelude::*, px,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, TextareaState};
+use serde_json::json;
 
 use crate::{
     Page, Workbench,
@@ -490,6 +491,10 @@ impl Workbench {
             let state = inp.read(cx);
             state.focus_handle(cx).is_focused(window) || state.is_composing()
         };
+        let is_area_focused = |inp: &Entity<TextareaState>| {
+            let state = inp.read(cx);
+            state.focus_handle(cx).is_focused(window) || state.is_composing()
+        };
         self.live_artifacts
             .renaming
             .as_ref()
@@ -514,6 +519,12 @@ impl Workbench {
                 .search_input
                 .as_ref()
                 .is_some_and(is_focused)
+            || self.live_artifacts.slide_edit.as_ref().is_some_and(|d| {
+                is_focused(&d.title_input)
+                    || is_focused(&d.subtitle_input)
+                    || is_area_focused(&d.bullets_input)
+                    || is_area_focused(&d.notes_input)
+            })
     }
 
     fn handle_live_slides_key(
@@ -722,10 +733,13 @@ impl Workbench {
             total_slides,
             truncated,
             slides,
+            raw_json,
         } = &detail.content
         else {
             return col();
         };
+        let can_edit_slides = can_comment && raw_json.is_some();
+        let repinning = self.live_artifacts.repinning_thread_id.is_some();
 
         if slides.is_empty() {
             return col().w_full().min_w_0().child(empty_card(
@@ -871,7 +885,82 @@ impl Workbench {
                             cx.notify();
                         })),
                     )
-                    .when(can_comment, |el| {
+                    .when(can_edit_slides && !grid_open, |el| {
+                        let editing_here = self.live_artifacts.slide_edit.is_some();
+                        el.child(
+                            action_btn(
+                                "live-slide-edit-open",
+                                Some("PencilEdit02Icon"),
+                                t.tr("Edit slide", "编辑本页"),
+                                editing_here,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if this.live_artifacts.slide_edit.is_some() {
+                                        this.live_artifacts.slide_edit = None;
+                                        cx.notify();
+                                    } else {
+                                        this.start_live_slide_edit(active, window, cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            chip_btn("live-slide-add", t.tr("+ Slide", "+ 新建页"), false, t)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_live_slides_structure("add", active, cx);
+                                })),
+                        )
+                        .child(
+                            chip_btn("live-slide-dup", t.tr("Duplicate", "复制"), false, t)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_live_slides_structure("duplicate", active, cx);
+                                })),
+                        )
+                        .when(active > 0, |r| {
+                            r.child(
+                                chip_btn("live-slide-up", "↑", false, t).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.mutate_live_slides_structure("up", active, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(active + 1 < slide_count, |r| {
+                            r.child(chip_btn("live-slide-down", "↓", false, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.mutate_live_slides_structure("down", active, cx);
+                                }),
+                            ))
+                        })
+                        .when(slide_count > 1, |r| {
+                            r.child(
+                                chip_btn("live-slide-del", t.tr("Delete", "删除"), false, t)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_live_slides_structure("remove", active, cx);
+                                    })),
+                            )
+                        })
+                    })
+                    .when(repinning, |el| {
+                        let repin_t = slide_target.clone();
+                        el.child(
+                            action_btn(
+                                "live-slide-repin",
+                                Some("Location01Icon"),
+                                t.tr("Repin here", "钉到此页"),
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.apply_live_comment_repin(repin_t.clone(), cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(can_comment && !repinning, |el| {
                         el.child(
                             action_btn(
                                 "live-slide-comment",
@@ -903,6 +992,12 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.live_artifacts.selected_slide > 0 {
                                 this.live_artifacts.selected_slide -= 1;
+                                let num = this.live_artifacts.selected_slide + 1;
+                                this.keep_live_artifact_position(
+                                    json!({ "kind": "slide", "number": num, "slug": null }),
+                                    None,
+                                    cx,
+                                );
                             }
                             this.focus_live_slides(window, cx);
                             cx.notify();
@@ -927,6 +1022,12 @@ impl Workbench {
                                 let max_idx = slide_count.saturating_sub(1);
                                 if this.live_artifacts.selected_slide < max_idx {
                                     this.live_artifacts.selected_slide += 1;
+                                    let num = this.live_artifacts.selected_slide + 1;
+                                    this.keep_live_artifact_position(
+                                        json!({ "kind": "slide", "number": num, "slug": null }),
+                                        None,
+                                        cx,
+                                    );
                                 }
                                 this.focus_live_slides(window, cx);
                                 cx.notify();
@@ -949,6 +1050,9 @@ impl Workbench {
         if grid_open {
             body = body.child(self.render_slides_grid(slides, active, reader_w, &open_counts, cx));
         } else {
+            if let Some(slide_editor) = self.render_live_slide_editor(cx) {
+                body = body.child(slide_editor);
+            }
             if slide_count > 1 {
                 let mut outline = row().w_full().min_w_0().flex_wrap().gap(px(6.0));
                 for (i, slide) in slides.iter().enumerate() {
@@ -962,6 +1066,11 @@ impl Workbench {
                         chip_btn(("live-slide-outline", i), label, i == active, t).on_click(
                             cx.listener(move |this, _, window, cx| {
                                 this.live_artifacts.selected_slide = i;
+                                this.keep_live_artifact_position(
+                                    json!({ "kind": "slide", "number": i + 1, "slug": null }),
+                                    None,
+                                    cx,
+                                );
                                 this.focus_live_slides(window, cx);
                                 cx.notify();
                             }),

@@ -93,6 +93,46 @@ function validHarness(id: unknown): id is HarnessId {
   return isHarnessId(id) && id !== 'fake-agent' && MULTI_AGENT_HARNESSES.includes(id)
 }
 
+/**
+ * Registers an existing isolated config directory as an independent Kettu agent
+ * without writing or copying files into it (`readOnlyExisting: true`).
+ *
+ * Reusable helper for host `settingsCall { kind: 'addAgent', harnessId, name, configDir }`
+ * in `LiveSettings` and `LiveDesktopCalls`.
+ */
+export async function registerExistingAgentFolder(
+  settings: Pick<LiveSettings, 'snapshot' | 'changeAgentFolders'>,
+  input: { harnessId: unknown; name: unknown; configDir: unknown },
+  options?: { homeDir?: string; root?: string },
+): Promise<AgentId> {
+  const { harnessId, configDir } = input
+  if (!validHarness(harnessId)) {
+    throw new PreviewError('invalid_request')
+  }
+  let shown: string
+  try {
+    shown = agentName(input.name)
+  } catch {
+    throw new PreviewError('invalid_request')
+  }
+  const homeDir = options?.homeDir ?? homedir()
+  const root = options?.root ?? join(homeDir, '.kettu', 'agents')
+  const chosen = await selectedPath(configDir)
+  await checkIsolation(chosen.path, harnessId, homeDir)
+  let registeredId: AgentId | undefined
+  await settings.changeAgentFolders(async (current, save) => {
+    const draft = new AgentFolderDraft(root, homeDir)
+    draft.remember(chosen.path)
+    const agent = await draft.prepare(current, harnessId, shown, chosen.path, {
+      readOnlyExisting: true,
+    })
+    registeredId = agent.id
+    await save(withAddedAgent(current, agent))
+  })
+  if (!registeredId) throw new PreviewError('request_failed')
+  return registeredId
+}
+
 export class LiveAgentFolders {
   private selected?: Selected
   private readonly root: string
@@ -267,5 +307,14 @@ export class LiveAgentFolders {
     if (!id) throw new PreviewError('request_failed')
     if (chosen && this.selected === chosen) this.selected = undefined
     return { agentId: id, login }
+  }
+
+  /** Registers an existing isolated folder for host `settingsCall { kind: 'addAgent' }`. */
+  registerExisting(harnessId: unknown, name: unknown, configDir: unknown): Promise<AgentId> {
+    return registerExistingAgentFolder(
+      this.settings,
+      { harnessId, name, configDir },
+      { homeDir: this.homeDir, root: this.root },
+    )
   }
 }

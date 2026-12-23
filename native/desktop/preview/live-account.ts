@@ -4,6 +4,7 @@ import { lstat } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
+import { isPublicMarketplaceRequest } from '@shared/kettu-hosts'
 import type { AccountStatus } from '@shared/account'
 import { submitFailure, type ReportUpload } from '@shared/account-api'
 import type { ReportSubmitFailure } from '@shared/report'
@@ -34,17 +35,24 @@ import {
 } from '../../../src/host-services/account/store'
 import type { KettuAccess } from '../../../src/host-services/sharing'
 import { KettuUnauthorized } from '../../../src/host-services/sharing/kettu'
+import type { AutoSyncEnvironment } from '../../../src/host-services/sync/auto-sync'
 import { nodeSystemReleaseForRun } from '../../../src/host-services/system-name'
 import { LiveAgents, type LiveAgent } from './live-agents'
 import {
   copyRecoveryCodeToClipboard,
   createOfficialSyncBackend,
+  parseTakeoverBotRequest,
   projectWireSyncSnapshot,
+  projectWireTakeoverBotResult,
   validateSyncWireRequest,
   type LiveConfigSyncDeps,
   type LiveConfigSyncHandle,
+  type TakeoverBotRequest,
+  type WireTakeoverBotResult,
 } from './live-account-sync'
 import { liveIdentityCipher } from './live-identity-cipher'
+import type { BetaVerificationStatus, BetaVoteInput } from '@shared/updates'
+import type { DesktopBetaVerificationAccess } from './live-desktop-updates'
 import type { DesktopRuntime, ServiceContext } from './live-services'
 import { createWorkspaceSync } from './live-sync-workspace'
 import { backendRequest, LocalSyncBackends } from './live-sync-backends'
@@ -54,7 +62,10 @@ import { PreviewError } from './protocol'
 import { comparisonRequest, projectComparison, type CompareRequest } from './live-sync-comparison'
 
 export type AccountRuntime = Pick<DesktopRuntime, 'settings' | 'agentsReady'> &
-  Partial<DesktopRuntime>
+  Partial<DesktopRuntime> & {
+    hostId?: () => Promise<string | null> | string | null
+    autoSync?: AutoSyncEnvironment & { folders?: readonly string[] }
+  }
 
 export type ReportAccess = (
   upload: ReportUpload,
@@ -91,6 +102,17 @@ function actionOf(data: unknown): Action {
 
 const avatarLog = createLogger('account-avatar')
 const syncLog = createLogger('account-sync')
+const MAX_RELAY_GRANT_TOKEN_CHARS = 4096
+
+function hasUnsafeRelayTokenChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      return true
+    }
+  }
+  return false
+}
 
 function approvedAvatar(raw: string): string | null {
   const canonical = accountAvatarRequestUrl(raw, ACCOUNT_URL)
@@ -189,7 +211,8 @@ export class AccountService {
   private syncAbort = new AbortController()
   private lastSyncAccountId: string | null | undefined = undefined
   private lastSyncCloud: boolean | undefined = undefined
-  private readonly unsubCloudDisable?: () => void
+  private readonly unsubCloudChange?: () => void
+  private readonly unsubPrivacyChange?: () => void
 
   constructor(
     private readonly ctx: ServiceContext,
@@ -206,11 +229,36 @@ export class AccountService {
         remote: () => runtime.settings.snapshot().remote,
         plugins: runtime.syncPlugins,
         keys: runtime.syncRelaySecrets,
+        ...(runtime.pluginRemote
+          ? {
+              pluginState: runtime.pluginRemote,
+              onPluginBackendsChanged: ({ currentUnavailable }) => {
+                if (currentUnavailable) this.invalidatePluginSync()
+              },
+            }
+          : {}),
       })
     }
-    this.unsubCloudDisable = this.runtime?.settings.onCloudDisable?.(() => {
-      this.avatars.resetRetryState()
-      this.reconcileSyncLifecycle(true)
+    if (this.runtime?.settings.onCloudChange) {
+      this.unsubCloudChange = this.runtime.settings.onCloudChange((enabled) => {
+        if (this.runtime?.onHostAccount) void this.restoreHostAccount()
+        if (!enabled) {
+          this.avatars.resetRetryState()
+          this.reconcileSyncLifecycle(true)
+        } else {
+          this.reconcileSyncLifecycle()
+        }
+      })
+    } else {
+      this.unsubCloudChange = this.runtime?.settings.onCloudDisable?.(() => {
+        this.avatars.resetRetryState()
+        this.reconcileSyncLifecycle(true)
+      })
+    }
+    this.unsubPrivacyChange = this.runtime?.settings.onPrivacyChange?.(() => {
+      if (!this.shutdown.signal.aborted && this.account) {
+        this.push(this.account.status())
+      }
     })
   }
 
@@ -274,6 +322,16 @@ export class AccountService {
     }
   }
 
+  private invalidatePluginSync(): void {
+    if (this.shutdown.signal.aborted) return
+    this.abortSyncOperations()
+    try {
+      this.sync?.invalidate()
+    } catch {
+      // Isolate sync invalidation errors from plugin state updates.
+    }
+  }
+
   private reconcileSyncLifecycle(force = false): void {
     const currentCloud = this.enabled()
     const currentAccountId = currentCloud ? this.syncAccountId() : null
@@ -289,6 +347,11 @@ export class AccountService {
     this.lastSyncCloud = currentCloud
     if (force || accountChanged || cloudChanged) {
       this.invalidateSync()
+    }
+    try {
+      this.sync?.onAccountChanged?.()
+    } catch {
+      // Isolate automatic sync notifications from account lifecycle.
     }
   }
 
@@ -355,9 +418,20 @@ export class AccountService {
     let reading = true
     const account: Account = await Account.load({
       file,
-      api: new AccountApi(ACCOUNT_URL, (url, init) => {
+      api: new AccountApi(ACCOUNT_URL, async (url, init) => {
         if (!this.enabled()) throw new PreviewError('operation_restricted')
-        return this.request(url, init)
+        const res = await this.request(url, { ...init, redirect: 'error' })
+        if (
+          res.redirected ||
+          res.type === 'opaqueredirect' ||
+          (res.status >= 300 && res.status < 400)
+        ) {
+          return new Response('{"error":"redirect_blocked"}', {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return res
       }),
       cipher: {
         ...liveIdentityCipher,
@@ -390,7 +464,7 @@ export class AccountService {
       cloud: () =>
         this.ctx.cloud() && !this.cancelled && (!this.shutdown.signal.aborted || !!this.saving),
       openBrowser: (url) => this.openBrowser(url),
-      bringToFront: () => {},
+      bringToFront: () => this.runtime?.bringToFront?.(),
       avatar: (url) => this.avatars.load(url),
       resetAvatarRetry: () => this.avatars.resetRetryState(),
       failureText: () =>
@@ -404,6 +478,7 @@ export class AccountService {
           this.saving = undefined
         }
         this.push(status)
+        this.publishHostAccount()
         this.syncRelayAccountChange()
         this.reconcileSyncLifecycle()
       },
@@ -432,15 +507,30 @@ export class AccountService {
       throw new PreviewError('operation_restricted')
     }
     this.account = account
+    this.publishHostAccount()
     this.syncRelayAccountChange()
     this.reconcileSyncLifecycle()
     return account
+  }
+
+  private publishHostAccount(): void {
+    if (this.shutdown.signal.aborted || !this.runtime?.onHostAccount) return
+    const status = this.enabled() ? this.account?.status() : undefined
+    const id = status?.state === 'signed-in' ? this.account?.signedIn()?.id : null
+    if (!id || status?.state !== 'signed-in') this.runtime.onHostAccount(null, null)
+    else this.runtime.onHostAccount(id, { name: status.account.name, email: status.account.email })
+  }
+
+  async restoreHostAccount(): Promise<void> {
+    if (this.enabled() && !this.account && (await this.ensureLoadedAccount())) return
+    this.publishHostAccount()
   }
 
   private snapshot(status?: AccountStatus) {
     return {
       revision: ++this.revision,
       cloud: this.ctx.cloud(),
+      hideAccount: this.runtime?.settings.snapshot().privacy?.hideAccount === true,
       account: this.saving
         ? { state: 'saving' }
         : status
@@ -534,7 +624,12 @@ export class AccountService {
   }
 
   async resumeSync(): Promise<void> {
-    if (!this.runtime || !this.syncRelay || this.shutdown.signal.aborted) return
+    if (
+      !this.runtime ||
+      (!this.syncRelay && !this.runtime.autoSync) ||
+      this.shutdown.signal.aborted
+    )
+      return
     try {
       const folder = await lstat(join(this.ctx.profile, 'sync')).catch((error: unknown) => {
         if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
@@ -553,6 +648,9 @@ export class AccountService {
       const sync = await this.ensureSync()
       this.checkSyncDestination(epoch)
       await sync.resume?.()
+      if (this.runtime.autoSync && !this.shutdown.signal.aborted && this.syncEpoch === epoch) {
+        sync.startAutomatic?.(this.runtime.autoSync)
+      }
     } catch {
       if (!this.shutdown.signal.aborted) syncLog.warn('Unable to resume preference sync')
     }
@@ -568,8 +666,14 @@ export class AccountService {
       cloud: () => this.storageEnabled(),
       accountId: () => this.storageAccountId(),
       deviceId: () => this.loadSyncDeviceId(),
+      ...(runtime.hostId ? { hostId: () => runtime.hostId!() } : {}),
+      hostName: () =>
+        runtime.settings.snapshot().appearance?.thisComputerName?.trim() || hostname(),
       relay: this.syncRelay,
       initialRelayPush: () => this.backends?.relayPush === true,
+      ...(runtime.pluginRemote ? { pluginBackends: runtime.pluginRemote } : {}),
+      ...(runtime.autoSync ? { autoSync: runtime.autoSync } : {}),
+      warn: (message: string) => syncLog.warn(message),
       workspace:
         runtime.configSync && runtime.profile === this.ctx.profile
           ? createWorkspaceSync({ ...runtime, profile: this.ctx.profile }, syncNetwork, syncSecrets)
@@ -580,9 +684,9 @@ export class AccountService {
       },
       settings: {
         snapshot: () => runtime.settings.snapshot(),
-        applyExternalPatch: async (rawPatch: unknown) => {
+        applyExternalPatch: async (rawPatch: unknown, options?: { fromSync?: boolean }) => {
           if (this.shutdown.signal.aborted) throw new PreviewError('operation_restricted')
-          return runtime.settings.applyExternalPatch(rawPatch)
+          return runtime.settings.applyExternalPatch(rawPatch, options)
         },
       },
       ready: () => runtime.agentsReady(),
@@ -650,6 +754,67 @@ export class AccountService {
       })
     this.syncLoading = loading
     return loading
+  }
+
+  /** Starts background automatic config sync once a sync instance is active. */
+  async startAutomaticSync(
+    environment?: AutoSyncEnvironment & { folders?: readonly string[] },
+  ): Promise<void> {
+    if (this.shutdown.signal.aborted || !this.runtime) return
+    const env = environment ?? this.runtime.autoSync
+    if (!env) return
+    const sync = await this.ensureSync()
+    if (!this.shutdown.signal.aborted) {
+      sync.startAutomatic?.(env)
+    }
+  }
+
+  /** Signals that a synced local setting or workspace item changed. */
+  notifyLocalSyncChange(): void {
+    if (this.shutdown.signal.aborted) return
+    this.sync?.localChanged?.()
+  }
+
+  /** Signals system wake/resume so automatic sync pulls remote changes. */
+  resumeAutomaticSync(): void {
+    if (this.shutdown.signal.aborted) return
+    this.avatars.resetRetryState()
+    this.sync?.resumed?.()
+  }
+
+  /** Flushes pending automatic sync uploads before shutdown, bounded by `timeoutMs`. */
+  async flushAutomaticSync(timeoutMs?: number): Promise<void> {
+    await this.sync?.flushAutomatic?.(timeoutMs)
+  }
+
+  private async handleTakeoverBot(request: TakeoverBotRequest): Promise<WireTakeoverBotResult> {
+    if (
+      this.shutdown.signal.aborted ||
+      !this.runtime ||
+      !this.runtime.configSync ||
+      this.runtime.profile !== this.ctx.profile
+    ) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (this.enabled()) await this.ensureLoadedAccount()
+    this.reconcileSyncLifecycle()
+    const epoch = this.syncEpoch
+    if (this.backendMenu === 'changing') throw new PreviewError('session_busy')
+    await this.loadBackend()
+    const sync = await this.ensureSync()
+    if (this.shutdown.signal.aborted) {
+      throw new PreviewError('operation_restricted')
+    }
+    this.checkSyncDestination(epoch)
+    if (!sync.takeoverBot) throw new PreviewError('operation_restricted')
+    try {
+      const result = await sync.takeoverBot(request)
+      this.checkSyncDestination(epoch)
+      return projectWireTakeoverBotResult(result)
+    } catch (error) {
+      if (error instanceof PreviewError) throw error
+      throw new PreviewError('request_failed')
+    }
   }
 
   private async handleSync(data: unknown, compare?: CompareRequest): Promise<unknown> {
@@ -743,6 +908,8 @@ export class AccountService {
         this.backendMenu = undefined
       }
     }
+    const takeover = parseTakeoverBotRequest(data)
+    if (takeover) return this.handleTakeoverBot(takeover)
     const compare = comparisonRequest(data)
     if (compare) return this.handleSync(data, compare)
     const syncAction = validateSyncWireRequest(data)
@@ -811,7 +978,22 @@ export class AccountService {
     return this.shutdown.signal.aborted
   }
 
-  marketFetch(url: string, init: RequestInit): Promise<Response> {
+  catalogEnabled(): boolean {
+    return !this.isClosed() && (this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())
+  }
+
+  marketFetch(url: string, init: RequestInit, anonymous = false): Promise<Response> {
+    if (anonymous) {
+      if (!this.catalogEnabled() || !isPublicMarketplaceRequest(url, init, [ACCOUNT_URL])) {
+        throw new PreviewError('operation_restricted')
+      }
+      return this.request(url, {
+        ...init,
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        cache: 'no-store',
+      })
+    }
     if (!this.enabled()) throw new PreviewError('operation_restricted')
     return this.request(url, init)
   }
@@ -836,6 +1018,37 @@ export class AccountService {
       throw new NotSignedIn()
     }
     return account.withAccessToken(call, refused)
+  }
+
+  /** Host-only internal Bot account context access. Never exposed as an account wire action. */
+  async botAccountToken(): Promise<{ signedIn: boolean; accessToken: string | null }> {
+    const canRead = (): boolean =>
+      !this.shutdown.signal.aborted && this.enabled() && !this.saving && this.busy !== 'sign-out'
+    if (!canRead()) return { signedIn: false, accessToken: null }
+    const account = await this.ensureLoadedAccount()
+    if (
+      !canRead() ||
+      !account ||
+      this.account !== account ||
+      account.status().state !== 'signed-in'
+    ) {
+      return { signedIn: false, accessToken: null }
+    }
+    try {
+      await checkStore(accountFile(this.ctx.profile))
+    } catch {
+      return { signedIn: false, accessToken: null }
+    }
+    if (!canRead() || this.account !== account || account.status().state !== 'signed-in') {
+      return { signedIn: false, accessToken: null }
+    }
+    const current = await account.currentToken().catch(() => null)
+    if (!canRead() || this.account !== account || account.status().state !== 'signed-in') {
+      return { signedIn: false, accessToken: null }
+    }
+    const accessToken =
+      typeof current?.token === 'string' && current.token.length > 0 ? current.token : null
+    return { signedIn: true, accessToken }
   }
 
   /** Bound to the sign-in that was current when the user prepared a report. */
@@ -870,6 +1083,70 @@ export class AccountService {
           reason: valid() && !(error instanceof NotSignedIn) ? submitFailure(error) : 'signed_out',
         }
       }
+    }
+  }
+
+  /** Bound to the current signed-in Kettu account for Beta verification status & votes. */
+  betaAccess(): DesktopBetaVerificationAccess {
+    const isSignedIn = (): boolean => this.enabled() && this.syncAccountId() !== null
+    const ensureSignedIn = async (): Promise<boolean> => {
+      if (!this.enabled()) return false
+      if (!(await this.ensureLoadedAccount())) return false
+      return this.enabled() && this.syncAccountId() !== null
+    }
+    const callApi = async <T>(
+      expectedMethod: 'GET' | 'POST',
+      expectedUrl: string,
+      run: (api: AccountApi, token: string) => Promise<T>,
+    ): Promise<T> => {
+      if (!this.enabled() || !(await this.ensureLoadedAccount())) {
+        throw new NotSignedIn()
+      }
+      const owner = this.syncAccountId()
+      if (!owner || !this.enabled()) {
+        throw new NotSignedIn()
+      }
+      const epoch = this.syncEpoch
+      const signal = this.syncAbort.signal
+      const valid = (): boolean =>
+        !signal.aborted &&
+        this.enabled() &&
+        this.syncEpoch === epoch &&
+        owner === this.syncAccountId()
+      const api = new AccountApi(ACCOUNT_URL, (url, init) => {
+        if (!valid() || url !== expectedUrl || init.method !== expectedMethod) {
+          throw new NotSignedIn()
+        }
+        return this.request(url, {
+          ...init,
+          redirect: 'error',
+          signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
+        })
+      })
+      const result = await this.withAccessToken(
+        async (token) => {
+          if (!valid()) throw new NotSignedIn()
+          return run(api, token)
+        },
+        (error) =>
+          valid() &&
+          error instanceof AccountServiceError &&
+          (error.status === 401 || error.code === 'unauthorized' || error.code === 'invalid_token'),
+      )
+      if (!valid()) throw new NotSignedIn()
+      return result
+    }
+    return {
+      isSignedIn,
+      ensureSignedIn,
+      fetchStatus: (ver: string): Promise<BetaVerificationStatus> => {
+        const expectedUrl = `${ACCOUNT_URL}/api/v1/beta/status?version=${encodeURIComponent(ver)}`
+        return callApi('GET', expectedUrl, (api, token) => api.betaStatus(token, ver))
+      },
+      submitVote: (input: BetaVoteInput): Promise<BetaVerificationStatus> => {
+        const expectedUrl = `${ACCOUNT_URL}/api/v1/beta/vote`
+        return callApi('POST', expectedUrl, (api, token) => api.betaVote(token, input))
+      },
     }
   }
 
@@ -1013,6 +1290,8 @@ export class AccountService {
       if (
         typeof result.token !== 'string' ||
         result.token.length === 0 ||
+        result.token.length > MAX_RELAY_GRANT_TOKEN_CHARS ||
+        hasUnsafeRelayTokenChar(result.token) ||
         !Number.isSafeInteger(result.expiresAt) ||
         result.expiresAt <= Date.now()
       ) {
@@ -1059,7 +1338,9 @@ export class AccountService {
   async close(): Promise<void> {
     this.shutdown.abort()
     this.avatars.resetRetryState()
-    this.unsubCloudDisable?.()
+    this.unsubCloudChange?.()
+    this.unsubPrivacyChange?.()
+    this.backends?.close()
     this.abortSyncOperations()
     this.lastRelayAccountId = null
     this.emitRelayAccountChange()

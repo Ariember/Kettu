@@ -50,7 +50,8 @@ pub(crate) use shortcuts_page::{SHORTCUT_DEFS, combo_to_caps};
 use shortcuts_page::{ShortcutsState, render_shortcuts_page};
 
 pub(crate) fn live_shortcut(action: &str) -> bool {
-    action == "toggleWindow" || SHORTCUT_DEFS.iter().any(|def| def.row_id == action)
+    matches!(action, "toggleWindow" | "captureArea")
+        || SHORTCUT_DEFS.iter().any(|def| def.row_id == action)
 }
 
 pub(crate) const fn host_os_mark() -> &'static str {
@@ -105,14 +106,17 @@ pub(crate) enum ColorMode {
     Dark,
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum FontScale {
-    Small,
-    #[default]
-    Default,
-    Large,
-}
+pub(crate) const UI_SIZE_MIN: u8 = 12;
+pub(crate) const UI_SIZE_MAX: u8 = 16;
+pub(crate) const DEFAULT_UI_SIZE: u8 = 13;
+
+pub(crate) const TEXT_SIZE_MIN: u8 = 12;
+pub(crate) const TEXT_SIZE_MAX: u8 = 22;
+pub(crate) const DEFAULT_TEXT_SIZE: u8 = 15;
+
+pub(crate) const CODE_SIZE_MIN: u8 = 10;
+pub(crate) const CODE_SIZE_MAX: u8 = 20;
+pub(crate) const DEFAULT_CODE_SIZE: u8 = 12;
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum EffortStyle {
@@ -381,31 +385,42 @@ pub(crate) struct Settings {
     pub(crate) last_theme_dark: Option<bool>,
     pub(crate) last_theme_zh: Option<bool>,
     pub(crate) always_reduce_motion: bool,
+    pub(crate) background_motion: bool,
+    pub(crate) trust_in_kettu_look: bool,
     pub(crate) launch_at_login: bool,
     pub(crate) restore_last_session: bool,
     pub(crate) auto_resume_after_update: bool,
     pub(crate) keep_in_tray: bool,
     pub(crate) confirm_quit: bool,
+    pub(crate) scratch_session_subdirs: bool,
 
     pub(crate) effort_style: EffortStyle,
     pub(crate) effort_preview: EffortLevel,
     pub(crate) effort_ambient_glow: bool,
     pub(crate) app_icon_style: AppIcon,
+    pub(crate) mac_sync_app_bundle_icon: bool,
     pub(crate) tray_icon_visible: bool,
     pub(crate) tray_icon_style: Option<TrayStyle>,
     pub(crate) tray_icon_color: String,
     pub(crate) always_on_top: bool,
     pub(crate) zoom_pct: u16,
-    pub(crate) text_scale: FontScale,
-    pub(crate) code_scale: FontScale,
+    pub(crate) ui_size: u8,
+    pub(crate) text_size: u8,
+    pub(crate) code_size: u8,
+    pub(crate) code_ligatures: bool,
     pub(crate) fonts: std::collections::BTreeMap<String, String>,
+    pub(crate) plugin_positions: crate::settings_live::Positions,
+    pub(crate) tray_widgets: Vec<serde_json::Value>,
+    pub(crate) project_sort: crate::sidebar::ProjectSortMode,
     pub(crate) toolbar: Toolbar,
     pub(crate) sidebar_order: [SidebarPage; 6],
     appearance: appearance::State,
+    pub(crate) activity_sidebar: bool,
     pub(crate) hover_open_sidebar: bool,
     pub(crate) sidebar_auto_follow: bool,
+    pub(crate) sidebar_activity_time: bool,
     pub(crate) collapse_empty_panel: bool,
-    pub(crate) sidebar_pins_global: bool,
+    pub(crate) flat_sidebar: bool,
     pub(crate) sidebar_pages: [bool; 7],
 
     pub(crate) send_with_enter: bool,
@@ -415,6 +430,7 @@ pub(crate) struct Settings {
     pub(crate) new_session_list: usize,
     pub(crate) guided_questions: bool,
     pub(crate) thinking_mode: usize,
+    pub(crate) auto_translate_thoughts: bool,
     pub(crate) auto_expand_tools: bool,
     pub(crate) auto_expand_tools_mode: usize,
     pub(crate) auto_expand_depth: usize,
@@ -439,14 +455,17 @@ pub(crate) struct Settings {
     pub(crate) notify_bot_work: bool,
     pub(crate) notify_updates: bool,
     pub(crate) notify_plan_limits: bool,
+    pub(crate) notify_plugins: bool,
     pub(crate) notify_sound: bool,
     pub(crate) notify_sound_always: bool,
     pub(crate) notify_sounds: sounds::Sounds,
     pub(crate) dock_badge: bool,
+    pub(crate) notification_island: bool,
 
     pub(crate) shortcuts: ShortcutsState,
 
     pub(crate) use_kettu_cloud: bool,
+    pub(crate) marketplace_catalog: bool,
     pub(crate) browser: crate::links::BrowserPrefs,
     pub(crate) browser_open_links_in: crate::links::OpenLinksIn,
     pub(crate) browser_sites: crate::links::RememberedSites,
@@ -456,6 +475,8 @@ pub(crate) struct Settings {
     pub(crate) this_computer_name: ComputerName,
     pub(crate) custom_host_name: Option<String>,
     pub(crate) default_agent_id: Option<String>,
+    pub(crate) use_last_agent: bool,
+    pub(crate) last_used_agent: Option<String>,
     pub(crate) preview_agents: Vec<PreviewAgentProfile>,
     pub(crate) auto_session_titles: bool,
     pub(crate) prompt_suggestions: bool,
@@ -464,12 +485,14 @@ pub(crate) struct Settings {
     pub(crate) session_title_constraints: String,
     pub(crate) thinking_translation_model: ThinkingModelPref,
     pub(crate) plan_limit_fallback: bool,
+    pub(crate) pi_permission_modes: bool,
     pub(crate) auto_switch_account_on_limit: bool,
     pub(crate) auto_archive_finished_sessions: bool,
     pub(crate) idle_release: IdleReleaseMode,
     pub(crate) idle_out_of_view: u16,
     pub(crate) idle_in_view: u16,
     pub(crate) idle_limit: Option<u8>,
+    pub(crate) idle_compact: bool,
     pub(crate) started_working: Option<u16>,
     pub(crate) started_reports: Option<u16>,
     pub(crate) started_unarchived: Option<u16>,
@@ -507,6 +530,7 @@ pub(crate) struct Settings {
     confirmation: Option<confirm::Confirmation>,
     pub(crate) release: update_preferences::Release,
     pub(crate) auto_update_extensions: bool,
+    pub(crate) check_agents: bool,
 }
 
 impl Default for Settings {
@@ -562,31 +586,42 @@ impl Default for Settings {
             last_theme_dark: None,
             last_theme_zh: None,
             always_reduce_motion: false,
+            background_motion: false,
+            trust_in_kettu_look: false,
             launch_at_login: false,
             restore_last_session: true,
             auto_resume_after_update: true,
             keep_in_tray: false,
             confirm_quit: true,
+            scratch_session_subdirs: true,
 
             effort_style: EffortStyle::Dial,
             effort_preview: EffortLevel::Max,
             effort_ambient_glow: false,
             app_icon_style: AppIcon::Kettu,
+            mac_sync_app_bundle_icon: false,
             tray_icon_visible: true,
             tray_icon_style: None,
             tray_icon_color: TrayStyle::DEFAULT_COLOR.into(),
             always_on_top: false,
             zoom_pct: 100,
-            text_scale: FontScale::Default,
-            code_scale: FontScale::Default,
+            ui_size: DEFAULT_UI_SIZE,
+            text_size: DEFAULT_TEXT_SIZE,
+            code_size: DEFAULT_CODE_SIZE,
+            code_ligatures: false,
             fonts: Default::default(),
+            plugin_positions: Default::default(),
+            tray_widgets: Vec::new(),
+            project_sort: Default::default(),
             toolbar: Toolbar::default(),
             sidebar_order: SidebarPage::ALL,
             appearance: Default::default(),
+            activity_sidebar: false,
             hover_open_sidebar: true,
             sidebar_auto_follow: true,
+            sidebar_activity_time: true,
             collapse_empty_panel: false,
-            sidebar_pins_global: false,
+            flat_sidebar: false,
             sidebar_pages: [true; 7],
 
             send_with_enter: true,
@@ -596,6 +631,7 @@ impl Default for Settings {
             new_session_list: 0,
             guided_questions: false,
             thinking_mode: 2,
+            auto_translate_thoughts: false,
             auto_expand_tools: false,
             auto_expand_tools_mode: 0,
             auto_expand_depth: 1,
@@ -620,14 +656,17 @@ impl Default for Settings {
             notify_bot_work: false,
             notify_updates: true,
             notify_plan_limits: true,
+            notify_plugins: true,
             notify_sound: false,
             notify_sound_always: false,
             notify_sounds: sounds::Sounds::default(),
             dock_badge: true,
+            notification_island: true,
 
             shortcuts: ShortcutsState::default(),
 
             use_kettu_cloud: true,
+            marketplace_catalog: false,
             browser: Default::default(),
             browser_open_links_in: Default::default(),
             browser_sites: Default::default(),
@@ -637,6 +676,8 @@ impl Default for Settings {
             this_computer_name: ComputerName::default(),
             custom_host_name: None,
             default_agent_id: Some("codex".into()),
+            use_last_agent: true,
+            last_used_agent: None,
             preview_agents: vec![
                 PreviewAgentProfile {
                     id: "claude-code".into(),
@@ -703,12 +744,14 @@ impl Default for Settings {
             session_title_constraints: String::new(),
             thinking_translation_model: ThinkingModelPref::Follow,
             plan_limit_fallback: false,
+            pi_permission_modes: false,
             auto_switch_account_on_limit: false,
             auto_archive_finished_sessions: true,
             idle_release: IdleReleaseMode::Auto,
             idle_out_of_view: 5,
             idle_in_view: 30,
             idle_limit: None,
+            idle_compact: false,
             started_working: None,
             started_reports: None,
             started_unarchived: None,
@@ -746,6 +789,7 @@ impl Default for Settings {
             confirmation: None,
             release: Default::default(),
             auto_update_extensions: true,
+            check_agents: true,
         }
     }
 }
@@ -949,13 +993,15 @@ impl Settings {
     }
 
     pub(crate) fn sync_typography_to_theme(&self, theme: &mut Theme) {
-        let base_prose = match self.text_scale {
-            FontScale::Small => 13.,
-            FontScale::Default => 14.,
-            FontScale::Large => 15.,
-        };
+        let base_ui = f32::from(self.ui_size.clamp(UI_SIZE_MIN, UI_SIZE_MAX));
+        // Thread prose tracks one pixel below the composer text size preset (15 -> 14).
+        let base_prose = f32::from(
+            self.text_size
+                .clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX)
+                .saturating_sub(1),
+        );
         let factor = f32::from(self.zoom_pct) / 100.0;
-        let (ui, prose) = self.theme_text_sizes(theme.dark, base_prose);
+        let (ui, prose) = self.theme_text_sizes(theme.dark, base_ui, base_prose);
         theme.ui = (ui * factor * 2.0).round() / 2.0;
         theme.prose = (prose * factor * 2.0).round() / 2.0;
     }
@@ -983,11 +1029,7 @@ impl Settings {
     }
 
     pub(crate) fn code_px(&self) -> f32 {
-        let base = match self.code_scale {
-            FontScale::Small => 11.0f32,
-            FontScale::Default => 12.0f32,
-            FontScale::Large => 13.0f32,
-        };
+        let base = f32::from(self.code_size.clamp(CODE_SIZE_MIN, CODE_SIZE_MAX));
         let factor = f32::from(self.zoom_pct) / 100.0;
         (self.theme_code_size(base) * factor * 2.0).round() / 2.0
     }
@@ -1238,7 +1280,8 @@ impl Workbench {
             local::connection(self, cx)
         } else if searching {
             self.render_search_results_page(&query_str, &results, cx)
-        } else if themes::custom()
+        } else if self.settings.trust_in_kettu_look
+            && themes::custom()
             && matches!(
                 current,
                 SectionId::Account
@@ -1431,6 +1474,8 @@ impl Workbench {
             .children(themes::secure_dialog(|| self.sync_dialog(cx)))
             .children(self.add_computer_dialog(window, cx))
             .children(self.host_route_dialog(cx))
+            .children(self.topology_overlay(window, cx))
+            .children(self.workspace_dialog(cx))
             .children(self.computer_files_dialog(window, cx))
             .when(
                 !searching
@@ -1439,6 +1484,7 @@ impl Workbench {
                     && self.live_memory.dialog_open(),
                 |el| el.child(self.memory_dialog_overlay(layout.width, layout.height, cx)),
             )
+            .children(self.migration_dialog_overlay(window, cx))
             .children(themes::secure_dialog(|| {
                 self.add_agent_dialog(layout.width, layout.height, cx)
             }))
@@ -1917,10 +1963,13 @@ impl Workbench {
             .when(active, |s| s.bg(t.c("shell-select")))
             .when(!active, |s| s.hover(|h| h.bg(t.c("shell-hover"))))
             .when(dimmed, |s| s.opacity(0.42))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.live_ssh.close_page();
                 this.leave_settings_archives(cx);
                 this.settings.open_section(sec);
+                if sec == SectionId::Migration {
+                    this.open_migration(window, cx);
+                }
                 cx.notify();
             }))
             .child(
@@ -2003,6 +2052,7 @@ impl Workbench {
             SectionId::Permissions => host_pages::render_permissions_page(self, cx),
             SectionId::Artifacts => host_pages::render_artifacts_page(self, cx),
             SectionId::Usage => usage::render(self, cx),
+            SectionId::Migration => self.render_migration_settings_section(window, cx),
             SectionId::Storage => host_pages::render_storage_page(self, cx),
             SectionId::Advanced => local::system::advanced(self, window, cx),
             SectionId::Updates => local::system::updates(self, cx),
@@ -2039,6 +2089,7 @@ mod tests {
     #[test]
     fn live_search_keeps_all_sections_and_supports_the_global_shortcut() {
         assert!(live_shortcut("toggleWindow"));
+        assert!(live_shortcut("captureArea"));
         assert!(!live_shortcut("unknown-action"));
         assert!(live_shortcut("toggleSwarm"));
         assert!(!search_catalog("global hotkey", false).hits.is_empty());

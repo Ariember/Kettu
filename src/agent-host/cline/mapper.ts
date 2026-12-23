@@ -3,12 +3,11 @@
 // goes to. The events of a subagent's own run come between its `spawn_agent` call's start and end
 // and name no agent, so they are dropped: the call's row shows its task and what it returned.
 
-import path from 'node:path'
 import type { TokenTotals, ToolContent, ToolEntry, ToolKind } from '@shared/thread'
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
 import { fenced } from '../codex/mapper'
 import { t } from '../i18n'
-import { extractPatchInputPaths } from '../patch-paths'
+import { extractPatchInputPaths, pathApiForCwd } from '../patch-paths'
 import { isRowWhenFailed, isRowlessCall } from '../plan-tool'
 import {
   addEntry,
@@ -57,13 +56,15 @@ function list(value: unknown): unknown[] {
 }
 
 function absolute(cwd: string, file: string): string {
-  return path.isAbsolute(file) ? file : path.resolve(cwd, file)
+  const p = pathApiForCwd(cwd)
+  return p.isAbsolute(file) ? file : p.resolve(cwd, file)
 }
 
 /** A file as a title names it: within the session's folder, by its path from there. */
 function shown(cwd: string, file: string): string {
-  const inside = path.relative(cwd, absolute(cwd, file))
-  return inside === '' || inside.startsWith('..') || path.isAbsolute(inside) ? file : inside
+  const p = pathApiForCwd(cwd)
+  const inside = p.relative(cwd, absolute(cwd, file))
+  return inside === '' || inside.startsWith('..') || p.isAbsolute(inside) ? file : inside
 }
 
 /** The name Cline gives an MCP tool, `<server>__<tool>`, as its parts; null for its own tools. */

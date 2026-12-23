@@ -2,8 +2,16 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { isThemePreviewAsset } from '@shared/theme-protocol'
+import { BUILTIN_THEME_ID, type Theme } from '@shared/themes'
 import { respondThemeAsset } from './theme-protocol'
-import { resolveSafeFileInRoot } from './themes'
+import {
+  readPluginThemes,
+  readThemeFolder,
+  readThemeSources,
+  resolveSafeFileInRoot,
+  ThemeStore,
+} from './themes'
 
 const tempDirs: string[] = []
 
@@ -44,6 +52,7 @@ describe('theme asset security boundary', () => {
     let allowed = new Set<string>(['frosted-glass'])
     const store = {
       allowedThemeIds: () => allowed,
+      isPreviewAsset: () => false,
       resolveAssetPath: async (id: string, asset: string) => {
         const pkgRoot = roots.get(id)
         return pkgRoot ? resolveSafeFileInRoot(pkgRoot, asset) : null
@@ -134,6 +143,133 @@ describe('theme asset security boundary', () => {
     const inSafe = await respondThemeAsset(
       new Request('kettu-theme://frosted-glass/assets/icon.svg'),
       store,
+    )
+    expect(inSafe.status).toBe(404)
+  })
+
+  it('serves a theme not in use only the previews its manifest names (#8823)', async () => {
+    const root = makeTempDir()
+    const dir = join(root, 'atelier')
+    mkdirSync(join(dir, 'assets'), { recursive: true })
+    for (const name of ['preview.png', 'light.png', 'dark.png', 'other.png', 'ui.woff2']) {
+      writeFileSync(join(dir, 'assets', name), name)
+    }
+    writeFileSync(join(dir, 'theme.css'), 'body{}')
+    writeFileSync(join(root, 'secret.png'), 'SECRET_DATA')
+    symlinkSync(join(root, 'secret.png'), join(dir, 'assets', 'linked.png'))
+
+    let safeMode = false
+    let theme: Theme = {
+      format: 2,
+      name: 'Atelier',
+      preview: 'assets/preview.png',
+      previews: { light: 'assets/light.png', dark: 'assets/dark.png' },
+    }
+    const source = {
+      allowedThemeIds: () => new Set<string>(),
+      isPreviewAsset: (id: string, asset: string) =>
+        !safeMode && id === 'atelier' && isThemePreviewAsset(theme, asset),
+      resolveAssetPath: (_id: string, asset: string) => resolveSafeFileInRoot(dir, asset),
+    }
+    const status = async (path: string) =>
+      (await respondThemeAsset(new Request(`kettu-theme://${path}`), source)).status
+
+    for (const name of ['preview.png', 'light.png', 'dark.png']) {
+      expect(await status(`atelier/assets/${name}?v=1`), name).toBe(200)
+    }
+    for (const path of [
+      'atelier/assets/other.png',
+      'atelier/assets/ui.woff2',
+      'atelier/theme.css',
+      'atelier/theme.json',
+      'atelier/assets/../../secret.png',
+      'atelier/assets/%2e%2e/%2e%2e/secret.png',
+      'another/assets/preview.png',
+    ]) {
+      expect(await status(path), path).toBe(404)
+    }
+
+    // Naming a symlink or a user's tweak file as the preview opens neither.
+    theme = { ...theme, preview: 'assets/linked.png' }
+    expect(await status('atelier/assets/linked.png')).toBe(404)
+    expect(
+      isThemePreviewAsset({ ...theme, preview: 'assets/tweaks/a.png' }, 'assets/tweaks/a.png'),
+    ).toBe(false)
+
+    safeMode = true
+    expect(await status('atelier/assets/light.png')).toBe(404)
+  })
+
+  it('wires ThemeStore preview and safe-mode checks directly into respondThemeAsset', async () => {
+    const root = makeTempDir()
+    const themesDir = join(root, 'themes')
+    const pkgDir = join(themesDir, 'atelier')
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    ])
+    mkdirSync(join(pkgDir, 'assets'), { recursive: true })
+    writeFileSync(
+      join(pkgDir, 'theme.json'),
+      JSON.stringify({
+        kettuTheme: 2,
+        name: 'Atelier',
+        preview: 'assets/cover.png',
+        previews: { dark: 'assets/cover-dark.png' },
+        light: { colors: { 'bg-app': '#ffffff' } },
+      }),
+    )
+    writeFileSync(join(pkgDir, 'assets', 'cover.png'), pngBytes)
+    writeFileSync(join(pkgDir, 'assets', 'cover-dark.png'), pngBytes)
+    writeFileSync(join(pkgDir, 'assets', 'extra.png'), pngBytes)
+
+    const sourcesFile = join(root, 'theme-sources.json')
+    const pluginFile = join(root, 'plugin-themes.json')
+    const folder = await readThemeFolder(themesDir)
+    const themeStore = new ThemeStore(
+      folder,
+      await readThemeSources(sourcesFile),
+      await readPluginThemes(pluginFile),
+      BUILTIN_THEME_ID,
+      {
+        dir: themesDir,
+        sourcesFile,
+        pluginFile,
+        tweaksDir: join(root, 'theme-tweaks'),
+        select: () => {},
+        changed: () => {},
+      },
+    )
+    const source = {
+      allowedThemeIds: () => new Set<string>(),
+      isPreviewAsset: (id: string, asset: string) => themeStore.isPreviewAsset(id, asset),
+      resolveAssetPath: (id: string, asset: string) =>
+        themeStore.resolvePackageAssetPath(id, asset),
+    }
+
+    const cover = await respondThemeAsset(
+      new Request('kettu-theme://atelier/assets/cover.png'),
+      source,
+    )
+    expect(cover.status).toBe(200)
+    expect(cover.headers.get('content-type')).toBe('image/png')
+
+    const darkCover = await respondThemeAsset(
+      new Request('kettu-theme://atelier/assets/cover-dark.png'),
+      source,
+    )
+    expect(darkCover.status).toBe(200)
+
+    const nonPreview = await respondThemeAsset(
+      new Request('kettu-theme://atelier/assets/extra.png'),
+      source,
+    )
+    expect(nonPreview.status).toBe(404)
+
+    themeStore.setSafeMode({ active: true, reason: 'flag' })
+    const inSafe = await respondThemeAsset(
+      new Request('kettu-theme://atelier/assets/cover.png'),
+      source,
     )
     expect(inSafe.status).toBe(404)
   })

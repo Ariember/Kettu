@@ -3,6 +3,7 @@
 
 import { getEnv as getEnvVariable } from '../find-command'
 import { t, tEnglish } from '../i18n'
+import { hostKernel } from '../native-kernel'
 import { findWindowsExecutable } from './executable'
 import {
   mergeExecEnv,
@@ -20,6 +21,8 @@ export interface ExecResult {
   code: number | null
   stdout: string
   stderr: string
+  /** The output as the command wrote it, when `bytes` asked for it. */
+  stdoutBytes?: Buffer
   /** Why there is no exit code, or null when the process ran to its end. */
   failure: ExecFailure | null
   message: string
@@ -39,6 +42,8 @@ export interface ExecOptions {
   /** Merged over the base environment. */
   env?: NodeJS.ProcessEnv
   maxBuffer?: number
+  /** Also keeps the output's bytes, for a file's contents, which may not be UTF-8. */
+  bytes?: boolean
   /** Optional abort signal respected while queued and while running. */
   signal?: AbortSignal
 }
@@ -314,6 +319,7 @@ export function createExec(
     execTimeoutMs: number,
     messageTimeoutMs: number,
     maxBuffer: number,
+    keepBytes: boolean,
     signal: AbortSignal | undefined,
   ): Promise<ExecResult> {
     const execStartedAt = Date.now()
@@ -322,6 +328,27 @@ export function createExec(
       resolveDone = resolve
     })
     let registered: ActiveNativeExecution | null = null
+    let capturedStdout: Buffer | undefined
+    const execKernel: NativeExecKernel | undefined = keepBytes
+      ? {
+          createExecCancel() {
+            const inner = (kernel ?? hostKernel()).createExecCancel()
+            return {
+              async run(request) {
+                const output = await inner.run(request)
+                capturedStdout = output.stdout
+                return output
+              },
+              cancel() {
+                inner.cancel()
+              },
+              dispose() {
+                inner.dispose()
+              },
+            }
+          },
+        }
+      : kernel
     const finishActive = (): boolean => {
       if (registered) {
         activeNative.delete(registered)
@@ -342,7 +369,7 @@ export function createExec(
         timeoutMs: execTimeoutMs,
         maxBuffer,
         signal,
-        kernel,
+        kernel: execKernel,
         registerActive: (handle: ActiveExecHandle) => {
           if (stopped) return false
           registered = { cancel: handle.kill, done }
@@ -352,7 +379,13 @@ export function createExec(
         unregisterActive: finishActive,
       })
       const durationMs = Math.max(0, Date.now() - execStartedAt)
-      return toExecResult(outcome, messageTimeoutMs, durationMs, () => resolved.clear())
+      return toExecResult(
+        outcome,
+        messageTimeoutMs,
+        durationMs,
+        () => resolved.clear(),
+        capturedStdout,
+      )
     } catch (error) {
       finishActive()
       const durationMs = Math.max(0, Date.now() - execStartedAt)
@@ -419,6 +452,7 @@ export function createExec(
         execTimeoutMs,
         options.timeoutMs,
         options.maxBuffer ?? DEFAULT_MAX_BUFFER,
+        options.bytes === true,
         options.signal,
       )
     } finally {
@@ -502,37 +536,54 @@ function toExecResult(
   timeoutMs: number,
   durationMs: number,
   onNotFound: () => void,
+  stdoutBytes?: Buffer,
 ): ExecResult {
   const { stdout, stderr } = outcome
-  const fail = (failure: ExecFailure, message: string): ExecResult => ({
+  const kept = stdoutBytes !== undefined ? { stdoutBytes } : {}
+  const fail = (failure: ExecFailure, message: string, withBytes = false): ExecResult => ({
     code: null,
     stdout,
     stderr,
+    ...(withBytes ? kept : {}),
     failure,
     message,
     durationMs,
   })
   if (outcome.aborted) return fail('killed', 'The command was aborted')
   if (outcome.killedByTeardown) return fail('killed', 'The git service was disposed')
-  if (outcome.maxBufferExceeded) return fail('max-buffer', 'Command output exceeded maxBuffer')
+  if (outcome.maxBufferExceeded)
+    return fail('max-buffer', 'Command output exceeded maxBuffer', true)
   if (outcome.timedOut) return fail('timeout', `timed out after ${timeoutMs} ms`)
   if (!outcome.spawned) {
-    if (outcome.cwdMissing) return fail('cwd-missing', 'Working directory does not exist')
+    if (outcome.cwdMissing) return fail('cwd-missing', 'Working directory does not exist', true)
     if (outcome.spawnErrorCode === 'ENOENT' || outcome.spawnErrorCode === 'ENOTDIR') {
       // The cached location may be stale, such as after an uninstall.
       onNotFound()
-      return fail('not-found', outcome.spawnErrorMessage ?? 'Failed to spawn command (ENOENT)')
+      return fail(
+        'not-found',
+        outcome.spawnErrorMessage ?? 'Failed to spawn command (ENOENT)',
+        true,
+      )
     }
-    return fail('spawn', outcome.spawnErrorMessage ?? 'Failed to spawn command')
+    return fail('spawn', outcome.spawnErrorMessage ?? 'Failed to spawn command', true)
   }
   if (outcome.code !== null) {
-    return { code: outcome.code, stdout, stderr, failure: null, message: '', durationMs }
+    return {
+      code: outcome.code,
+      stdout,
+      stderr,
+      ...(outcome.code === 0 ? kept : {}),
+      failure: null,
+      message: '',
+      durationMs,
+    }
   }
   return fail(
     'killed',
     outcome.signal
       ? `Command terminated by signal ${outcome.signal}`
       : 'The command was terminated',
+    true,
   )
 }
 

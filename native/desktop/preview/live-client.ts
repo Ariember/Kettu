@@ -5,20 +5,26 @@ import type {
   AgentOptions,
   AgentStatus,
   HostEvent,
+  HostMethod,
   SessionSummary,
 } from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
+import type { MarketKeysPatch, MarketKeyState } from '@shared/marketplace'
 import type { Platform } from '@shared/platform'
+import { forbiddenToDevices } from '@shared/remote/allow-list'
+import type { HostSettingsPart } from '@shared/remote/host-admin'
+import type { SettingsPatch } from '@shared/settings'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage } from './live-attachments'
+import { readThreadMedia, type LiveMediaGrantStore } from './live-thread-media'
 import { ProjectDirectory, sameProjectPath } from './live-projects'
 import {
   liveProject,
   parseLiveRequest,
+  ALLOWED_REMOTE_SERVICES,
   type LiveRequest,
   type LiveResponse,
   type PanelRequest,
-  type ServiceName,
 } from './live-protocol'
 import type { RemoteTerminalPort } from './live-remote-hub'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
@@ -27,6 +33,11 @@ import { liveRequestsPage } from './requests'
 import { isSideOp } from './side'
 import { LiveServices, type DesktopRuntime } from './live-services'
 import { SessionDirectory, userSession } from './live-sessions'
+import {
+  attachPreparedId,
+  claimPreparedIdForCreate,
+  settlePreparedAfterCreate,
+} from './live-sessions-create-adapter'
 import { resolveWorkspacePath } from './live-workspace-folder'
 
 export { LiveAgents }
@@ -66,19 +77,54 @@ function listed(s: SessionSummary): boolean {
 }
 
 function panelRequest(req: LiveRequest): req is PanelRequest {
-  return isSideOp(req.op) || req.op === 'context' || req.op === 'requests'
+  return (
+    isSideOp(req.op) || req.op === 'context' || req.op === 'requests' || req.op === 'threadmedia'
+  )
 }
 
-const REMOTE_ALLOWED_SERVICES: ReadonlySet<ServiceName> = new Set([
-  'options',
-  'sessions',
-  'projects',
-  'files',
-  'git',
-  'review',
-  'search',
-  'terminal',
+export { ALLOWED_REMOTE_SERVICES, DESKTOP_LOCAL_SERVICES } from './live-protocol'
+
+// Mirrors REMOTE_HOST_ONLY in src/remote-host/server.ts: methods the remote host invokes on
+// a device's port whose answers must never be requested directly by a connected client.
+export const REMOTE_HOST_ONLY_METHODS: ReadonlySet<string> = new Set<HostMethod>([
+  'media.authorize',
+  'artifacts.content',
+  'artifacts.runtime',
 ])
+
+// Aligns the client-side RPC fence strictly with src/remote-host/server.ts authorization:
+// forbid only main-only / grantId methods (forbiddenToDevices) and REMOTE_HOST_ONLY_METHODS,
+// letting the remote host enforce real server-side authorization for every other HostMethod.
+export function isRemoteHostMethodAllowed(method: HostMethod, params: unknown): boolean {
+  return !forbiddenToDevices(method, params) && !REMOTE_HOST_ONLY_METHODS.has(method)
+}
+
+/**
+ * Isolated host-admin adapter for remote marketplace operations (`settings.get`,
+ * `settings.update`, and `marketplace.setKeys`), matching `RemoteMarketAdmin` and
+ * `MarketImportRemoteAdmin` without touching local desktop settings or key stores.
+ */
+export interface RemoteMarketAdminAdapter {
+  getSettings(): Promise<
+    Pick<HostSettingsPart, 'marketplace'> & Partial<Pick<HostSettingsPart, 'cloud'>>
+  >
+  updateSettings(
+    patch: SettingsPatch,
+  ): Promise<Pick<HostSettingsPart, 'marketplace'> & Partial<Pick<HostSettingsPart, 'cloud'>>>
+  setKeys(patch: MarketKeysPatch): Promise<MarketKeyState>
+}
+
+function sameAgentOrder(
+  left: readonly AgentId[] | undefined,
+  right: readonly AgentId[] | undefined,
+): boolean {
+  if (left === right) return true
+  if (!left || !right || left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false
+  }
+  return true
+}
 
 // A desktop row never changes host identity in this connection. Only visible rows
 // hold a replica. Each new subscription gets its own epoch, even for the same row.
@@ -86,6 +132,9 @@ export class LiveClient {
   private readonly agentCatalog = new LiveAgentCatalog(() => this.emitAgents())
   private readonly accountKinds = new Map<AgentId, AgentAccount['kind'] | null>()
   private readonly savedModels?: (id: AgentId) => readonly string[]
+  private readonly settingsRef?: DesktopRuntime['settings']
+  private readonly unsubAgentOrder: Array<() => void> = []
+  private lastAgentOrder?: readonly AgentId[]
   private readonly options = new Map<AgentId, AgentOptions>()
   private readonly watchAgentOptions?: DesktopRuntime['watchAgentOptions']
   private readonly drafts = new Map<number, Draft>()
@@ -95,6 +144,7 @@ export class LiveClient {
   private readonly checkTasks = new Set<Promise<void>>()
   private readonly replicas: ReplicaManager
   private readonly services: LiveServices
+  private readonly mediaGrants?: LiveMediaGrantStore
   private readonly projects: ProjectDirectory
   private readonly sessions = new SessionDirectory(
     (id) =>
@@ -126,15 +176,48 @@ export class LiveClient {
     private readonly hostPlatform: Platform = localPlatform,
     private readonly remote = false,
     private readonly remoteTerminal?: RemoteTerminalPort,
+    private readonly remoteAdmin?: RemoteMarketAdminAdapter,
+    slotAppearance?: import('./live-market-slots').SlotAppearanceStore,
+    avatarSource?: { targetHostId: string; localPort: import('./live-bot-avatar').BotAvatarPort },
   ) {
     this.projects = new ProjectDirectory(this.hostPlatform, this.remote)
+    this.mediaGrants = (runtime as { mediaGrants?: LiveMediaGrantStore } | undefined)?.mediaGrants
     if (!this.remote && runtime?.settings) {
+      this.settingsRef = runtime.settings
       this.savedModels = (id) => runtime.settings.snapshot().workflow.customModels[id] ?? []
       this.watchAgentOptions = runtime.watchAgentOptions
+      this.syncAgentOrder(runtime.settings.snapshot().agentOrder)
+      const unsubExternal = runtime.settings.onExternalChange?.(() => {
+        this.syncAgentOrder(runtime.settings.snapshot().agentOrder)
+      })
+      if (unsubExternal) this.unsubAgentOrder.push(unsubExternal)
+      const orderSub = (
+        runtime.settings as {
+          onAgentOrderChange?: (
+            listener: (order: readonly AgentId[] | undefined) => void,
+          ) => () => void
+        }
+      ).onAgentOrderChange?.((order) => {
+        this.syncAgentOrder(order)
+      })
+      if (orderSub) this.unsubAgentOrder.push(orderSub)
+    }
+    const serviceEmit = (frame: LiveResponse): void => {
+      emit(frame)
+      if (
+        !this.remote &&
+        !this.closing &&
+        frame.op === 'service' &&
+        frame.service === 'settings' &&
+        !('error' in frame)
+      ) {
+        this.syncAgentOrder(this.settingsRef?.snapshot().agentOrder)
+      }
     }
     this.services = new LiveServices(
       {
         port,
+        ...(this.remote && avatarSource ? { avatarSource } : {}),
         sessionDirectory: this.sessions,
         projectDirectory: this.projects,
         projectBusy: (path) => {
@@ -252,10 +335,12 @@ export class LiveClient {
           return this.replicas.hasReplyCommand(id, sessionId, anchor, command, this.hostPlatform)
         },
       },
-      emit,
-      runtime,
+      serviceEmit,
+      this.remote ? undefined : runtime,
       this.remote,
       this.remote ? this.remoteTerminal : undefined,
+      this.remote ? this.remoteAdmin : undefined,
+      slotAppearance,
     )
     const computer = !this.remote ? runtime?.computer : undefined
     const marketCalls = !this.remote ? runtime?.marketCalls : undefined
@@ -272,6 +357,7 @@ export class LiveClient {
       live: true,
       ...(openAuthorization ? { openAuthorization } : {}),
       ...(computer ? { computerGeneration: (id: string) => computer.generation(id) } : {}),
+      reviewCapabilities: this.services.reviewCapabilities(),
       emit: (frame) => {
         if (this.closing || (frame.op !== 'thread' && frame.op !== 'side' && frame.op !== 'error'))
           return
@@ -290,6 +376,22 @@ export class LiveClient {
         } else this.emit({ v: 1, op: 'failure', action: 'snapshot', id, error: frame.error, epoch })
       },
     })
+  }
+
+  get remoteMarketAdmin(): RemoteMarketAdminAdapter | undefined {
+    return this.remote ? this.remoteAdmin : undefined
+  }
+
+  private syncAgentOrder(order: readonly AgentId[] | undefined): void {
+    if (this.remote || this.closing) return
+    const catalog = this.agentCatalog as LiveAgentCatalog & {
+      setOrder?: (next: readonly AgentId[] | undefined) => void
+    }
+    if (typeof catalog.setOrder !== 'function') return
+    if (sameAgentOrder(this.lastAgentOrder, order)) return
+    this.lastAgentOrder = order ? [...order] : undefined
+    catalog.setOrder(this.lastAgentOrder)
+    this.emitAgents()
   }
 
   private boundSession(id: number): string | undefined {
@@ -331,6 +433,9 @@ export class LiveClient {
       sessions: visible.map((session) => this.sessions.track(session)),
     })
     this.catalogSent = true
+    if (!this.remote && this.settingsRef) {
+      this.syncAgentOrder(this.settingsRef.snapshot().agentOrder)
+    }
     this.emitAgents()
     this.services.resumeSync()
     this.services.resumeHosting()
@@ -346,6 +451,9 @@ export class LiveClient {
   }
 
   async loadAgents(): Promise<void> {
+    if (!this.remote && this.settingsRef) {
+      this.syncAgentOrder(this.settingsRef.snapshot().agentOrder)
+    }
     const seq = this.agentCatalog.beginLoad()
     let statuses: AgentStatus[]
     try {
@@ -530,13 +638,8 @@ export class LiveClient {
     if (this.remote) {
       if (
         req.op === 'service' &&
-        (!REMOTE_ALLOWED_SERVICES.has(req.service) ||
-          (req.service === 'terminal' && !this.remoteTerminal) ||
-          (req.service === 'search' &&
-            req.data !== null &&
-            typeof req.data === 'object' &&
-            !Array.isArray(req.data) &&
-            (req.data as Record<string, unknown>).action === 'resources'))
+        (!ALLOWED_REMOTE_SERVICES.has(req.service) ||
+          (req.service === 'terminal' && !this.remoteTerminal))
       ) {
         this.emit({
           v: 1,
@@ -545,22 +648,6 @@ export class LiveClient {
           id: req.id,
           token: req.token,
           error: 'operation_restricted',
-        })
-        return
-      }
-      if (
-        req.op === 'addproject' ||
-        ((req.op === 'create' || req.op === 'prompt' || req.op === 'queue') &&
-          req.attachments !== undefined)
-      ) {
-        this.emit({
-          v: 1,
-          op: 'failure',
-          id: req.id,
-          action: req.op,
-          error: 'operation_restricted',
-          ...('epoch' in req ? { epoch: req.epoch } : {}),
-          ...('token' in req ? { token: req.token } : {}),
         })
         return
       }
@@ -742,6 +829,20 @@ export class LiveClient {
         const page = await this.port.request('sessions.modelRequests', { sessionId })
         if (current())
           this.emit({ ...header, op: 'requests', token: req.token, page: liveRequestsPage(page) })
+      } else if (req.op === 'threadmedia') {
+        const result = await readThreadMedia({
+          port: this.port,
+          sessionId,
+          projectPath:
+            this.replicas.sessionProjectPath(id) ??
+            this.sessions.get(sessionId)?.projectPath ??
+            null,
+          remote: this.remote,
+          source: req.source,
+          mediaGrants: this.mediaGrants,
+          findEntry: (entryId) => this.replicas.findEntry(id, entryId),
+        })
+        if (current()) this.emit({ ...header, op: 'threadmedia', token: req.token, result })
       } else {
         const ok = await this.replicas.sideCommand(req, () => !current())
         if (current() && ok !== null) this.emit({ ...header, op: 'sideack', token: req.token, ok })
@@ -751,6 +852,8 @@ export class LiveClient {
       if (req.op === 'context') this.emit({ ...header, op: 'context', failed: true })
       else if (req.op === 'requests')
         this.emit({ ...header, op: 'requests', token: req.token, page: null })
+      else if (req.op === 'threadmedia')
+        this.emit({ ...header, op: 'threadmedia', token: req.token, result: { status: 'failed' } })
       else this.emit({ ...header, op: 'sideack', token: req.token, ok: false })
     }
   }
@@ -761,7 +864,13 @@ export class LiveClient {
     this.sessions.checkRow(id, req.op)
     switch (req.op) {
       case 'addproject': {
-        if (this.remote) throw new PreviewError('operation_restricted')
+        if (this.remote) {
+          const project = this.projects.track(
+            await this.port.request('projects.add', { path: req.path }),
+          )
+          this.emit({ v: 1, op: 'project', id, project: liveProject(project) })
+          return
+        }
         const path = await realpath(req.path)
         if (!(await stat(path)).isDirectory()) throw new PreviewError('invalid_path')
         const project = this.projects.track(await this.port.request('projects.add', { path }))
@@ -775,6 +884,12 @@ export class LiveClient {
         if (!draft) throw new PreviewError('agent_unavailable')
         const project = this.projectOrScratch(req.project)
         const options = draft.createParams(req.agent, project, req.model, req.mode)
+        const preparedTarget = {
+          agentId: options.agentId,
+          projectPath: options.projectPath,
+          worktree: req.worktree,
+        }
+        let claimedPreparedId: string | null = null
         let finishCreation: (() => void) | undefined
         const creation = sendLiveMessage(
           this.port,
@@ -787,21 +902,56 @@ export class LiveClient {
               throw new PreviewError('agent_unavailable')
             this.agentCatalog.assertUsable(options.agentId)
             finishCreation = this.sessions.beginCreation()
-            return this.port.request('sessions.create', {
-              ...options,
-              prompt,
-              ...(req.worktree ? { worktree: req.worktree } : {}),
-            })
+            claimedPreparedId = claimPreparedIdForCreate(
+              this.sessions.preparedSource(),
+              preparedTarget,
+            )
+            return this.port.request(
+              'sessions.create',
+              attachPreparedId(
+                {
+                  ...options,
+                  prompt,
+                  ...(req.worktree ? { worktree: req.worktree } : {}),
+                },
+                claimedPreparedId,
+              ),
+            )
           },
+          { remote: this.remote },
         )
         let session: SessionSummary
         try {
           session = await creation
+          await settlePreparedAfterCreate(
+            this.sessions.preparedSource(),
+            preparedTarget,
+            session.id,
+            claimedPreparedId,
+          )
           const summary = this.sessions.track(session)
           if (this.preview?.req.id === id) this.releaseDraft(this.preview)
           this.activeDraftChecks.delete(id)
           this.releaseDraft(this.drafts.get(id))
           this.emit({ v: 1, op: 'created', id, session: summary })
+        } catch (error) {
+          await settlePreparedAfterCreate(
+            this.sessions.preparedSource(),
+            preparedTarget,
+            null,
+            claimedPreparedId,
+          )
+          if (
+            req.worktree &&
+            'path' in req.worktree &&
+            error instanceof Error &&
+            error.name === 'PortRequestError' &&
+            'code' in error &&
+            (error as { code?: unknown }).code === 'conflict'
+          ) {
+            throw new PreviewError('conflict')
+          }
+          throw error
         } finally {
           finishCreation?.()
         }
@@ -844,11 +994,17 @@ export class LiveClient {
     }
     switch (req.op) {
       case 'prompt':
-        await sendLiveMessage(this.port, req, attachmentProject, (content) => {
-          if (this.closing || !this.sessions.has(sessionId))
-            throw new PreviewError('session_closed')
-          return this.port.request('sessions.prompt', { sessionId, content })
-        })
+        await sendLiveMessage(
+          this.port,
+          req,
+          attachmentProject,
+          (content) => {
+            if (this.closing || !this.sessions.has(sessionId))
+              throw new PreviewError('session_closed')
+            return this.port.request('sessions.prompt', { sessionId, content })
+          },
+          { remote: this.remote },
+        )
         this.emit({ v: 1, op: 'accepted', id })
         return
       case 'choose': {
@@ -872,11 +1028,17 @@ export class LiveClient {
       case 'page':
         return this.replicas.loadOlderPage(id)
       case 'queue': {
-        const { itemId } = await sendLiveMessage(this.port, req, attachmentProject, (content) => {
-          if (this.closing || !this.sessions.has(sessionId))
-            throw new PreviewError('session_closed')
-          return this.port.request('sessions.queue', { sessionId, content })
-        })
+        const { itemId } = await sendLiveMessage(
+          this.port,
+          req,
+          attachmentProject,
+          (content) => {
+            if (this.closing || !this.sessions.has(sessionId))
+              throw new PreviewError('session_closed')
+            return this.port.request('sessions.queue', { sessionId, content })
+          },
+          { remote: this.remote },
+        )
         this.emit({
           v: 1,
           op: 'queued',
@@ -927,6 +1089,13 @@ export class LiveClient {
 
   async close(): Promise<void> {
     this.closing = true
+    for (const unsub of this.unsubAgentOrder.splice(0)) {
+      try {
+        unsub()
+      } catch {
+        // Ignore cleanup listener errors during shutdown.
+      }
+    }
     this.releaseDraft(this.preview)
     for (const draft of this.drafts.values()) this.releaseDraft(draft)
     if (this.remote) {

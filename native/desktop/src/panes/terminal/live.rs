@@ -4,7 +4,10 @@ use super::{MONO_FONT, TermSide, icon_tool_btn, is_double_click, pane_btn, selec
 use crate::{
     Workbench,
     keys::matches_binding,
-    terminal_live::{Action, Control, Panel, Search, TextInput, TruncatedReason, reply},
+    terminal_live::{
+        Action, CloseAllConfirm, Control, Panel, Search, TabMenu, TerminalFolderOption,
+        TerminalFolderSource, TextInput, TruncatedReason, reply,
+    },
     ui::{Theme, col, icon, row},
 };
 use gpui::{
@@ -21,6 +24,41 @@ use serde_json::json;
 const STRIP: f32 = 34.;
 const PADDING: f32 = 8.;
 const SPLIT_MIN: f32 = 360.;
+
+#[derive(Clone, Copy)]
+struct TermTabDrag {
+    row: usize,
+    tab: usize,
+}
+
+struct TermTabDragView(Theme, String);
+
+impl Render for TermTabDragView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.0;
+        row()
+            .h(px(26.))
+            .max_w(px(168.))
+            .gap(px(5.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .shadow_md()
+            .text_size(px(12.))
+            .text_color(t.c("text-primary"))
+            .child(icon("ComputerTerminal01Icon", 13.5, t.c("text-primary")))
+            .child(div().min_w_0().truncate().child(self.1.clone()))
+    }
+}
+
+fn has_launch_menu(panel: &Panel) -> bool {
+    !panel.home_sign_in
+        && ((!panel.remote && !panel.scripts.is_empty())
+            || !panel.folder_options.is_empty()
+            || !panel.folders.is_empty())
+}
 
 #[derive(Clone, Copy)]
 struct Metrics {
@@ -71,6 +109,14 @@ fn unavailable(this: &Workbench) -> Option<Unavailable> {
             },
             inspect_worktree: false,
         });
+    }
+    if this
+        .live_terminal
+        .panels
+        .get(&this.active)
+        .is_some_and(|p| p.home_sign_in)
+    {
+        return None;
     }
     if row.project.is_empty() {
         return Some(Unavailable {
@@ -157,12 +203,33 @@ impl Workbench {
                 .map(|p| p.path.clone())
         });
         let Some(folder) = folder else {
-            self.run_live_agent_action_for(
-                "copySignIn",
-                Some(agent_id.to_owned()),
-                json!({"action":"agentCopySignIn","agentId":agent_id,"key":key,"confirmed":true}),
+            // No project folder is open: run host `terminals.signIn` in the user's home folder.
+            self.close_settings(window, cx);
+            if self.page != crate::Page::Chat {
+                self.navigate(crate::Page::Chat, window, cx);
+            }
+            self.show_pane(Some(crate::Pane::Terminal), cx);
+            let id = self.active;
+            let (cols, rows) = self
+                .live_terminal
+                .panels
+                .get(&id)
+                .and_then(|p| p.size)
+                .unwrap_or((80, 24));
+            if !self.start_home_sign_in_terminal(
+                agent_id.to_owned(),
+                key.to_owned(),
+                cols,
+                rows,
                 cx,
-            );
+            ) {
+                self.run_live_agent_action_for(
+                    "copySignIn",
+                    Some(agent_id.to_owned()),
+                    json!({"action":"agentCopySignIn","agentId":agent_id,"key":key,"confirmed":true}),
+                    cx,
+                );
+            }
             return;
         };
         let new_session = self.page != crate::Page::Chat || Some(folder.as_str()) != current;
@@ -340,11 +407,17 @@ impl Workbench {
             }
             return;
         };
-        if panel.search.is_some() || panel.rename.is_some() || panel.confirm.is_some() {
+        if panel.search.is_some()
+            || panel.rename.is_some()
+            || panel.confirm.is_some()
+            || panel.confirm_close_all.is_some()
+        {
             return;
         }
         if !panel.restricted
-            && workspace.is_some_and(|folder| panel.matches_binding(folder, draft, session, remote))
+            && (panel.home_sign_in
+                || workspace
+                    .is_some_and(|folder| panel.matches_binding(folder, draft, session, remote)))
         {
             if let Some(focus) = panel
                 .focused()
@@ -751,8 +824,21 @@ impl Workbench {
                 return false;
             }
             if panel.confirm.is_some() {
-                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                if let Some(panel) = this_panel_mut(&mut self.live_terminal.panels, self.active) {
                     panel.confirm = None;
+                }
+                self.refocus_live_terminal(window, cx);
+                cx.notify();
+                return true;
+            }
+            if panel.confirm_close_all.is_some() {
+                self.cancel_close_all_live_terminals(cx);
+                self.refocus_live_terminal(window, cx);
+                return true;
+            }
+            if panel.menu.is_some() {
+                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                    panel.menu = None;
                 }
                 self.refocus_live_terminal(window, cx);
                 cx.notify();
@@ -813,7 +899,7 @@ fn empty(t: Theme, label: &'static str) -> Div {
         .child(label)
 }
 
-fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> Div {
+fn tabbar(owner: usize, panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> Div {
     let allow_split = width >= SPLIT_MIN;
     let mut strip = row().h_full().gap(px(3.));
     for tab in &panel.tabs {
@@ -853,6 +939,7 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
         } else {
             "text-tertiary"
         });
+        let ghost = name.clone();
         let close = format!("{} {name}", t.tr("Close", "关闭"));
         strip = strip.child(
             row()
@@ -879,6 +966,27 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
                         .border_color(t.c("border-subtle"))
                 })
                 .when(!visible, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                .on_drag(
+                    TermTabDrag {
+                        row: owner,
+                        tab: id,
+                    },
+                    move |_, _, _, cx| cx.new(|_| TermTabDragView(t, ghost.clone())),
+                )
+                .drag_over::<TermTabDrag>(move |s, d, _, _| {
+                    if d.row == owner && d.tab != id {
+                        s.bg(t.c("control-on-tint"))
+                            .border_1()
+                            .border_color(t.c("control-on"))
+                    } else {
+                        s
+                    }
+                })
+                .on_drop(cx.listener(move |this, d: &TermTabDrag, _, cx| {
+                    if d.row == owner && owner == this.active {
+                        this.move_live_terminal_tab(d.tab, id, cx);
+                    }
+                }))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.is_middle_click() {
                         this.close_live_terminal(Some(id), false, cx);
@@ -916,6 +1024,9 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
     let split = panel.split.is_some();
     let search_open = panel.search.is_some();
     let creating = panel.creating();
+    let focused_tab = panel.focused();
+    let show_launch_menu = has_launch_menu(panel);
+    let menu_open = panel.menu;
     row()
         .flex_none()
         .w_full()
@@ -950,45 +1061,110 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
                         this.toggle_live_terminal_search(window, cx);
                     })),
             )
-        })
-        .when(allow_split && !panel.tabs.is_empty(), |d| {
-            d.child(
-                icon_tool_btn("term-live-split", "Layout2ColumnIcon", split, creating, t)
-                    .role(Role::Button)
-                    .aria_label(if split {
-                        t.tr("Unsplit", "取消拆分")
-                    } else {
-                        t.tr("Split", "拆分")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let Some(panel) = this.live_terminal.panels.get_mut(&this.active) else {
-                            return;
-                        };
-                        if panel.creating() {
-                            return;
-                        }
-                        if panel.split.take().is_some() {
-                            panel.right = false;
-                            panel.focus_requested = true;
-                        } else if let Some(other) =
-                            panel.tabs.iter().find(|tab| Some(tab.id) != panel.selected)
-                        {
-                            panel.split = Some(other.id);
-                            panel.right = true;
-                            panel.focus_requested = true;
+            .when_some(focused_tab, |r, tab_id| {
+                r.child(
+                    icon_tool_btn("term-live-clear", "Delete02Icon", false, false, t)
+                        .role(Role::Button)
+                        .aria_label(t.tr("Clear terminal", "清空终端"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.clear_live_terminal(tab_id, cx);
+                            this.refocus_live_terminal(window, cx);
+                        })),
+                )
+            })
+            .child(
+                icon_tool_btn(
+                    "term-live-actions-menu",
+                    "MoreHorizontalIcon",
+                    menu_open == Some(TabMenu::CloseMenu),
+                    false,
+                    t,
+                )
+                .role(Role::Button)
+                .aria_label(t.tr("More terminal actions", "更多终端操作"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                        panel.menu = if panel.menu == Some(TabMenu::CloseMenu) {
+                            None
                         } else {
-                            this.create_live_terminal(true, cx);
-                        }
+                            Some(TabMenu::CloseMenu)
+                        };
                         cx.notify();
-                    })),
+                    }
+                })),
             )
         })
-        .child(
-            icon_tool_btn("term-live-new", "PlusSignIcon", false, creating, t)
-                .role(Role::Button)
-                .aria_label(t.tr("New terminal", "新建终端"))
-                .on_click(cx.listener(|this, _, _, cx| this.create_live_terminal(false, cx))),
+        .when(
+            allow_split && !panel.tabs.is_empty() && !panel.home_sign_in,
+            |d| {
+                d.child(
+                    icon_tool_btn("term-live-split", "Layout2ColumnIcon", split, creating, t)
+                        .role(Role::Button)
+                        .aria_label(if split {
+                            t.tr("Unsplit", "取消拆分")
+                        } else {
+                            t.tr("Split", "拆分")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(panel) = this.live_terminal.panels.get_mut(&this.active)
+                            else {
+                                return;
+                            };
+                            if panel.creating() {
+                                return;
+                            }
+                            if panel.split.take().is_some() {
+                                panel.right = false;
+                                panel.focus_requested = true;
+                            } else if let Some(other) =
+                                panel.tabs.iter().find(|tab| Some(tab.id) != panel.selected)
+                            {
+                                panel.split = Some(other.id);
+                                panel.right = true;
+                                panel.focus_requested = true;
+                            } else {
+                                this.create_live_terminal(true, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            },
         )
+        .when(!panel.home_sign_in, |d| {
+            d.child(
+                icon_tool_btn("term-live-new", "PlusSignIcon", false, creating, t)
+                    .role(Role::Button)
+                    .aria_label(t.tr("New terminal", "新建终端"))
+                    .on_click(cx.listener(|this, _, _, cx| this.create_live_terminal(false, cx))),
+            )
+            .when(show_launch_menu, |r| {
+                r.child(
+                    icon_tool_btn(
+                        "term-live-new-menu",
+                        "ArrowDown01Icon",
+                        menu_open == Some(TabMenu::NewMenu),
+                        creating,
+                        t,
+                    )
+                    .role(Role::Button)
+                    .aria_label(if !panel.remote && !panel.scripts.is_empty() {
+                        t.tr("Folders & project scripts", "目录与项目脚本")
+                    } else {
+                        t.tr("New terminal in…", "在目录中新建终端…")
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                            panel.menu = if panel.menu == Some(TabMenu::NewMenu) {
+                                None
+                            } else {
+                                Some(TabMenu::NewMenu)
+                            };
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+        })
 }
 
 fn ansi(code: i32, t: Theme) -> Option<Hsla> {
@@ -1296,6 +1472,26 @@ fn search_bar(
         })
 }
 
+fn terminal_agent_label(
+    this: &Workbench,
+    id: usize,
+    owner_agent_id: Option<&str>,
+) -> gpui::SharedString {
+    if let Some(owner_id) = owner_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(name) = this.live.as_ref().and_then(|live| {
+            live.agents()
+                .iter()
+                .find(|a| a.id == owner_id)
+                .map(|a| a.name.as_str())
+                .filter(|name| !name.trim().is_empty())
+        }) {
+            return name.to_owned().into();
+        }
+        return owner_id.to_owned().into();
+    }
+    reply::session_agent_label(this, id)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn viewport(
     this: &mut Workbench,
@@ -1310,7 +1506,6 @@ fn viewport(
 ) -> Div {
     let id = this.active;
     let t = this.theme;
-    let agent = reply::session_agent_label(this, id);
     let local_started = !this.is_remote_workspace()
         && this
             .sessions
@@ -1328,9 +1523,12 @@ fn viewport(
         pending_control,
         held_notice,
         remote,
+        home_sign_in,
+        sign_in_status,
     ) = {
         let panel = this.live_terminal.panels.get_mut(&id).unwrap();
         let remote = panel.remote;
+        let home_sign_in = panel.home_sign_in;
         let selected = panel.focused() == Some(tab);
         let restarting = panel.restarting(tab);
         let pending_control = panel.control_pending(tab);
@@ -1341,6 +1539,7 @@ fn viewport(
             && this.overlay.is_none()
             && panel.rename.is_none()
             && panel.confirm.is_none()
+            && panel.confirm_close_all.is_none()
             && panel.search.is_none()
             && !search_focused;
         let search_active = panel
@@ -1374,6 +1573,7 @@ fn viewport(
             .clone();
         let screen = target.screen.clone();
         let info = target.info.clone();
+        let sign_in_status = target.sign_in_status.clone();
         if can_autofocus {
             panel.focus_requested = false;
             focus.focus(window, cx);
@@ -1390,9 +1590,12 @@ fn viewport(
             pending_control,
             held_notice,
             remote,
+            home_sign_in,
+            sign_in_status,
         )
     };
     let exit = info.exit_code;
+    let agent = terminal_agent_label(this, id, info.owner_agent_id.as_deref());
     let allow_local_control = local_started && !remote;
     let agent_exclusive = allow_local_control && info.is_agent_exclusive();
     let agent_locked = allow_local_control && info.blocks_user_input();
@@ -1531,7 +1734,7 @@ fn viewport(
             .size_full(),
         );
     let body = output.interactive(buffer, handler, project, tab, side, this, cx);
-    let owner_bar = allow_local_control
+    let owner_bar = (allow_local_control || (!remote && info.local_url.is_some()))
         .then(|| {
             control::owner_strip(
                 tab,
@@ -1547,6 +1750,20 @@ fn viewport(
     let password_bar = allow_local_control
         .then(|| control::password_strip(&info, agent.as_ref(), pane_width, t))
         .flatten();
+    let sign_in_bar = sign_in_status.as_ref().map(|banner| {
+        let sign_in_agent_name = this
+            .live
+            .as_ref()
+            .and_then(|live| {
+                live.agents()
+                    .iter()
+                    .find(|a| a.id == banner.agent_id)
+                    .map(|a| a.name.clone())
+            })
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| banner.agent_id.clone());
+        control::sign_in_strip(tab, banner, &sign_in_agent_name, home_sign_in, t, cx)
+    });
     let has_password_bar = password_bar.is_some();
     let has_control_pill = allow_local_control && exit.is_none() && info.control != Control::Idle;
     let overlay_bottom = if has_password_bar { 38.0 } else { 10.0 };
@@ -1612,6 +1829,16 @@ fn viewport(
                     return;
                 }
                 let has_selection = this.has_terminal_selection(window, cx);
+                if control::is_ctrl_c_interrupt(
+                    &event.keystroke,
+                    this.settings.terminal_ctrl_c_copy,
+                    has_selection,
+                ) {
+                    this.interrupt_live_terminal(tab, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if control::is_readonly_terminal_shortcut(
                     &event.keystroke,
                     this.settings.terminal_ctrl_c_copy,
@@ -1665,7 +1892,8 @@ fn viewport(
         })
         .when_some(owner_bar, |d, bar| d.child(bar))
         .child(div().relative().flex_1().min_h_0().w_full().child(body))
-        .when_some(password_bar, |d, bar| d.child(bar));
+        .when_some(password_bar, |d, bar| d.child(bar))
+        .when_some(sign_in_bar, |d, bar| d.child(bar));
     if screen.top < screen.base {
         let delta = screen.base.saturating_sub(screen.top);
         let jump_lines = delta.min(i32::MAX as usize) as i32;
@@ -1882,6 +2110,574 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
         )
 }
 
+fn this_panel_mut(
+    panels: &mut std::collections::HashMap<usize, Panel>,
+    id: usize,
+) -> Option<&mut Panel> {
+    panels.get_mut(&id)
+}
+
+fn confirm_close_all_overlay(
+    confirm: CloseAllConfirm,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let count = confirm.running_names.len();
+    let names = confirm
+        .running_names
+        .iter()
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = count.saturating_sub(4);
+    let detail = if t.zh {
+        if extra > 0 {
+            format!("有 {count} 个终端仍在运行（{names} 等），关闭将结束它们。")
+        } else {
+            format!("有 {count} 个终端仍在运行（{names}），关闭将结束它们。")
+        }
+    } else if extra > 0 {
+        format!("{count} terminals are still running ({names}, +{extra} more). Closing ends them.")
+    } else if count == 1 {
+        format!("{names} is still running. Closing ends it.")
+    } else {
+        format!("{count} terminals are still running ({names}). Closing ends them.")
+    };
+    col()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .justify_center()
+        .items_center()
+        .gap(px(8.))
+        .p(px(16.))
+        .bg(t.c("bg-surface"))
+        .text_size(px(t.ui))
+        .text_color(t.c("text-primary"))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(t.tr("Close running terminals?", "关闭正在运行的终端？")),
+        )
+        .child(
+            div()
+                .max_w(px(300.))
+                .text_size(px(12.))
+                .text_color(t.c("text-secondary"))
+                .child(detail),
+        )
+        .child(
+            row()
+                .gap(px(6.))
+                .child(
+                    pane_btn(
+                        "term-live-close-all-cancel",
+                        None,
+                        t.tr("Cancel", "取消"),
+                        false,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_close_all_live_terminals(cx);
+                        this.refocus_live_terminal(window, cx);
+                    })),
+                )
+                .child(
+                    pane_btn(
+                        "term-live-close-all-confirm",
+                        None,
+                        t.tr("End all", "全部结束"),
+                        true,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_close_all_live_terminals(cx);
+                    })),
+                ),
+        )
+}
+
+fn folder_option_row(
+    ix: usize,
+    option: &TerminalFolderOption,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    let key = option.key.clone();
+    let icon_name = match option.source {
+        TerminalFolderSource::Discovered => "GitBranchIcon",
+        TerminalFolderSource::Root | TerminalFolderSource::Added => "Folder01Icon",
+    };
+    row()
+        .id(("term-live-folder-option", ix))
+        .role(Role::Button)
+        .w_full()
+        .min_h(px(28.))
+        .px(px(8.))
+        .py(px(4.))
+        .gap(px(6.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.c("bg-hover")))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                p.menu = None;
+            }
+            this.create_live_terminal_in_option(false, key.clone(), cx);
+        }))
+        .child(icon(icon_name, 13., t.c("text-tertiary")))
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-primary"))
+                                .child(option.name.clone()),
+                        )
+                        .when(option.is_current, |r| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(99.))
+                                    .bg(t.c("bg-subtle"))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(t.tr("Current", "当前")),
+                            )
+                        }),
+                )
+                .when(!option.hint.is_empty(), |c| {
+                    c.child(
+                        div()
+                            .truncate()
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(option.hint.clone()),
+                    )
+                }),
+        )
+}
+
+fn tab_menu_overlay(
+    panel: &Panel,
+    menu: TabMenu,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let mut box_el = col()
+        .id("term-live-menu-popover")
+        .absolute()
+        .top(px(STRIP + 4.))
+        .right(px(8.))
+        .min_w(px(216.))
+        .max_w(px(296.))
+        .max_h(px(360.))
+        .overflow_y_scrollbar()
+        .p(px(4.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .occlude()
+        .bg(t.c("bg-surface"))
+        .border_1()
+        .border_color(t.c("border-default"))
+        .shadow_md()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+    match menu {
+        TabMenu::NewMenu => {
+            let mut has_section = false;
+            if !panel.remote && !panel.scripts.is_empty() {
+                has_section = true;
+                box_el = box_el.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr("Project scripts", "项目脚本")),
+                );
+                for (ix, script) in panel.scripts.iter().enumerate() {
+                    let script_id = script.id.clone();
+                    box_el = box_el.child(
+                        row()
+                            .id(("term-live-script", ix))
+                            .role(Role::Button)
+                            .w_full()
+                            .min_h(px(28.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                    p.menu = None;
+                                }
+                                this.run_live_project_script(script_id.clone(), window, cx);
+                            }))
+                            .child(icon(
+                                match script.icon.as_deref() {
+                                    Some("terminal") => "ComputerTerminal01Icon",
+                                    Some("spark") => "FlashIcon",
+                                    Some("test") => "CheckmarkCircle02Icon",
+                                    _ => "PlayIcon",
+                                },
+                                12.,
+                                t.c("success"),
+                            ))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .child(script.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.5))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(script.command.clone()),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            if !panel.folder_options.is_empty() {
+                let in_project: Vec<(usize, &TerminalFolderOption)> = panel
+                    .folder_options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.source != TerminalFolderSource::Added)
+                    .collect();
+                let added: Vec<(usize, &TerminalFolderOption)> = panel
+                    .folder_options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.source == TerminalFolderSource::Added)
+                    .collect();
+                if !in_project.is_empty() {
+                    if has_section {
+                        box_el = box_el
+                            .child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
+                    }
+                    has_section = true;
+                    box_el = box_el.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("In this project", "此项目中")),
+                    );
+                    for (ix, option) in in_project {
+                        box_el = box_el.child(folder_option_row(ix, option, t, cx));
+                    }
+                }
+                if !added.is_empty() {
+                    if has_section {
+                        box_el = box_el
+                            .child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
+                    }
+                    has_section = true;
+                    box_el = box_el.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Added folders", "已添加的目录")),
+                    );
+                    for (ix, option) in added {
+                        box_el = box_el.child(folder_option_row(ix, option, t, cx));
+                    }
+                }
+            }
+            let extra_folders: Vec<&String> = panel
+                .folders
+                .iter()
+                .filter(|folder| {
+                    !panel.folder_options.iter().any(|opt| {
+                        opt.source == TerminalFolderSource::Discovered
+                            && opt.hint.eq_ignore_ascii_case(folder)
+                    })
+                })
+                .collect();
+            if !extra_folders.is_empty() {
+                if has_section {
+                    box_el =
+                        box_el.child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
+                }
+                box_el = box_el.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-tertiary"))
+                        .child(if panel.folder_options.is_empty() {
+                            t.tr("Open in folder", "在子目录打开终端")
+                        } else {
+                            t.tr("Subfolders", "子目录")
+                        }),
+                );
+                for (ix, folder) in extra_folders.into_iter().enumerate() {
+                    let rel = folder.clone();
+                    box_el = box_el.child(
+                        row()
+                            .id(("term-live-folder", ix))
+                            .role(Role::Button)
+                            .w_full()
+                            .h(px(26.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                    p.menu = None;
+                                }
+                                this.create_live_terminal_with(false, Some(rel.clone()), None, cx);
+                            }))
+                            .child(icon("FolderOpenIcon", 12., t.c("text-tertiary")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-primary"))
+                                    .child(folder.clone()),
+                            ),
+                    );
+                }
+            }
+        }
+        TabMenu::CloseMenu => {
+            let focused = panel.focused();
+            let all_ids: Vec<usize> = panel.tabs.iter().map(|t| t.id).collect();
+            let others: Vec<usize> = focused
+                .map(|fid| all_ids.iter().copied().filter(|&id| id != fid).collect())
+                .unwrap_or_default();
+            let right_tabs: Vec<usize> = focused
+                .and_then(|fid| all_ids.iter().position(|&id| id == fid))
+                .map(|pos| all_ids[pos + 1..].to_vec())
+                .unwrap_or_default();
+
+            if let Some(fid) = focused {
+                let terminal_id = panel.tab(fid).map(|tab| tab.info.terminal.clone());
+                box_el = box_el
+                    .child(
+                        row()
+                            .id("term-live-menu-mention")
+                            .role(Role::Button)
+                            .w_full()
+                            .h(px(26.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                    p.menu = None;
+                                }
+                                if let Some(id) = terminal_id.as_deref() {
+                                    this.insert_live_terminal_mention(id, window, cx);
+                                }
+                            }))
+                            .child(icon("ComputerTerminal01Icon", 12., t.c("text-secondary")))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr("Mention in chat", "在聊天中引用")),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .id("term-live-menu-rename")
+                            .role(Role::Button)
+                            .w_full()
+                            .h(px(26.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                    p.menu = None;
+                                }
+                                this.rename_live_terminal(fid, window, cx);
+                            }))
+                            .child(icon("PencilEdit02Icon", 12., t.c("text-secondary")))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr("Rename terminal", "重命名终端")),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .id("term-live-menu-clear")
+                            .role(Role::Button)
+                            .w_full()
+                            .h(px(26.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                    p.menu = None;
+                                }
+                                this.clear_live_terminal(fid, cx);
+                                this.refocus_live_terminal(window, cx);
+                            }))
+                            .child(icon("Delete02Icon", 12., t.c("text-secondary")))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr("Clear terminal", "清空终端")),
+                            ),
+                    );
+            }
+            if !others.is_empty() {
+                box_el = box_el.child(
+                    row()
+                        .id("term-live-menu-close-others")
+                        .role(Role::Button)
+                        .w_full()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                p.menu = None;
+                            }
+                            let _ = this.close_all_live_terminals(
+                                Some(others.clone()),
+                                false,
+                                false,
+                                cx,
+                            );
+                        }))
+                        .child(icon("Cancel01Icon", 12., t.c("text-secondary")))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.c("text-primary"))
+                                .child(t.tr("Close others", "关闭其他终端")),
+                        ),
+                );
+            }
+            if !right_tabs.is_empty() {
+                box_el = box_el.child(
+                    row()
+                        .id("term-live-menu-close-right")
+                        .role(Role::Button)
+                        .w_full()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                p.menu = None;
+                            }
+                            let _ = this.close_all_live_terminals(
+                                Some(right_tabs.clone()),
+                                false,
+                                false,
+                                cx,
+                            );
+                        }))
+                        .child(icon("Cancel01Icon", 12., t.c("text-secondary")))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.c("text-primary"))
+                                .child(t.tr("Close to the right", "关闭右侧终端")),
+                        ),
+                );
+            }
+            if !all_ids.is_empty() {
+                box_el = box_el.child(
+                    row()
+                        .id("term-live-menu-close-all")
+                        .role(Role::Button)
+                        .w_full()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("danger-tint")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                p.menu = None;
+                            }
+                            let _ = this.close_all_live_terminals(None, true, false, cx);
+                        }))
+                        .child(icon("Cancel01Icon", 12., t.c("danger")))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.c("danger"))
+                                .child(t.tr("Close all terminals", "关闭全部终端")),
+                        ),
+                );
+            }
+        }
+    }
+    box_el.into_any_element()
+}
+
 fn confirm_stop(
     tab: usize,
     name: String,
@@ -2053,18 +2849,38 @@ pub(super) fn render(
     };
     let (cols, rows) = metrics.size(side_width, height);
     panel.size = Some((cols, rows));
-    if let Some(login) = panel.sign_in.take() {
-        this.create_terminal_for(false, Some(login), cx);
+    if let Some((agent_id, key)) = panel.sign_in.take() {
+        let is_home = panel.home_sign_in;
+        if is_home {
+            let _ = this.start_home_sign_in_terminal(agent_id, key, cols, rows, cx);
+        } else {
+            this.create_terminal_for(false, Some((agent_id, key)), cx);
+        }
     } else if std::mem::take(&mut panel.new_requested) {
         this.create_live_terminal(false, cx);
     }
     let panel = &this.live_terminal.panels[&id];
     let preserved_drafts = panel.preserved_drafts;
-    pane = pane.child(tabbar(panel, t, width, cx));
+    let active_menu = panel.menu;
+    let menu_overlay = active_menu.map(|menu| tab_menu_overlay(panel, menu, t, cx));
+    let confirm_all = panel.confirm_close_all.clone();
+    pane = pane
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if let Some(p) = this.live_terminal.panels.get_mut(&this.active)
+                    && p.menu.take().is_some()
+                {
+                    cx.notify();
+                }
+            }),
+        )
+        .child(tabbar(id, panel, t, width, cx));
     if preserved_drafts > 0 {
         pane = pane.child(preserved_drafts_strip(preserved_drafts, t, cx));
     }
     let Some(left) = panel.selected else {
+        let show_launch_menu = has_launch_menu(panel);
         let body = if panel.creating() {
             empty(t, t.tr("Starting…", "正在启动…"))
         } else {
@@ -2073,18 +2889,51 @@ pub(super) fn render(
                 t.tr("No terminal in this project.", "此项目还没有终端。"),
             )
             .child(
-                pane_btn(
-                    "term-live-empty-new",
-                    Some("PlusSignIcon"),
-                    t.tr("New terminal", "新建终端"),
-                    true,
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.create_live_terminal(false, cx))),
+                row()
+                    .gap(px(4.))
+                    .child(
+                        pane_btn(
+                            "term-live-empty-new",
+                            Some("PlusSignIcon"),
+                            t.tr("New terminal", "新建终端"),
+                            true,
+                            false,
+                            t,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.create_live_terminal(false, cx)),
+                        ),
+                    )
+                    .when(show_launch_menu, |r| {
+                        r.child(
+                            icon_tool_btn(
+                                "term-live-empty-menu",
+                                "ArrowDown01Icon",
+                                active_menu == Some(TabMenu::NewMenu),
+                                false,
+                                t,
+                            )
+                            .role(Role::Button)
+                            .aria_label(t.tr("New terminal in…", "在目录中新建终端…"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = this.live_terminal.panels.get_mut(&this.active) {
+                                    p.menu = if p.menu == Some(TabMenu::NewMenu) {
+                                        None
+                                    } else {
+                                        Some(TabMenu::NewMenu)
+                                    };
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                    }),
             )
         };
-        return pane.child(body).into_any_element();
+        return pane
+            .child(body)
+            .when_some(menu_overlay, |d, menu| d.child(menu))
+            .into_any_element();
     };
     let confirm = panel.confirm.and_then(|(tab, close_panel)| {
         let name = panel.tab(tab)?.info.name.clone();
@@ -2127,8 +2976,12 @@ pub(super) fn render(
         ));
     }
     pane.child(stage)
+        .when_some(menu_overlay, |d, menu| d.child(menu))
         .when_some(confirm, |d, (tab, name, close_panel)| {
             d.child(confirm_stop(tab, name, close_panel, t, cx))
+        })
+        .when_some(confirm_all, |d, confirm| {
+            d.child(confirm_close_all_overlay(confirm, t, cx))
         })
         .into_any_element()
 }

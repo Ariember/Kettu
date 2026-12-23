@@ -842,6 +842,318 @@ export async function verifyLiveRd(RdService) {
     code: 'binary_unsupported',
   })
   await noBinaryService.close()
+
+  // 14. Keep-alive pause/resume, multi-host session pool, revocation while paused,
+  //     async idle_timeout expiry, and concurrent request isolation.
+  await verifyLiveRdKeepAlivePool(RdService)
+}
+
+export async function verifyLiveRdKeepAlivePool(RdService) {
+  let nowMs = 5_000
+  const listeners = new Set()
+  const emitted = []
+  const binaryEmitted = []
+  const calls = []
+  const hosts = [
+    {
+      id: 'host_a',
+      name: 'Studio Mac',
+      platform: 'darwin',
+      online: true,
+      state: 'online',
+      version: '1.8.0',
+      via: 'lan-direct',
+    },
+    {
+      id: 'host_b',
+      name: 'Office PC',
+      platform: 'win32',
+      online: true,
+      state: 'online',
+      version: '1.8.0',
+      via: 'direct',
+    },
+  ]
+
+  const hub = {
+    async start() {},
+    p2pAvailable: () => true,
+    list: () => hosts,
+    client: () => ({
+      hostRouteInfo: () => ({
+        online: true,
+        supportsDataLane: true,
+        supportsP2p: true,
+        onOfficialRelay: false,
+        onBlockedRdRelay: false,
+      }),
+    }),
+    subscribe(fn) {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    async close() {},
+  }
+
+  const ctx = {
+    port: {
+      async request() {
+        throw new Error('Unexpected local host request')
+      },
+    },
+    emit(id, data) {
+      emitted.push({ id, data })
+    },
+    emitBinary(id, data, payload) {
+      binaryEmitted.push({ id, data, payload })
+    },
+  }
+
+  const fakeAttach = (_client, hostId, params, port) => {
+    const outbound = []
+    let closed = false
+    port.onMessage((msg) => outbound.push(msg))
+    port.onClose(() => {
+      closed = true
+    })
+    calls.push({ hostId, params, port, outbound, isClosed: () => closed })
+  }
+
+  const service = new RdService(ctx, hub, {
+    attachViewerPort: fakeAttach,
+    monotonicMs: () => nowMs,
+    minFrameIntervalMs: 10,
+    maxUnackedFrames: 2,
+    ackStaleMs: 1_000,
+    pingIntervalMs: 0,
+    statsIntervalMs: 0,
+    idleSuspendMs: 80,
+  })
+
+  // Invalid pause payloads rejected.
+  for (const [bad, code] of [
+    [{ action: 'pause', sessionSeq: 1 }, 'invalid_request'],
+    [{ action: 'pause', sessionSeq: 0, paused: true }, 'invalid_request'],
+    [{ action: 'pause', sessionSeq: 1, paused: 'yes' }, 'invalid_request'],
+    [{ action: 'pause', sessionSeq: 1, paused: true, extra: 1 }, 'unexpected_field'],
+  ]) {
+    await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
+  }
+
+  // Open Host A, confirm control mode, then pause it into background keep-alive.
+  const openA = await service.handle(0, 2, { action: 'open', hostId: 'host_a' })
+  const seqA = openA.session.sessionSeq
+  const callA = calls[0]
+  // Pausing while still connecting must fail with session_not_started.
+  await assert.rejects(
+    () => service.handle(0, 3, { action: 'pause', sessionSeq: seqA, paused: true }),
+    { name: 'PreviewError', code: 'session_not_started' },
+  )
+
+  callA.port.send({ type: 'phase', phase: 'live', routeKind: 'lan-direct' })
+  callA.port.send({
+    type: 'control',
+    message: {
+      type: 'session.ready',
+      viewerId: 'va',
+      mode: 'view',
+      displays: [],
+      activeDisplayIndex: 0,
+      codec: 'jpeg',
+      hardware: false,
+      width: 800,
+      height: 600,
+    },
+  })
+  await service.handle(0, 4, { action: 'setMode', sessionSeq: seqA, mode: 'control' })
+  callA.port.send({
+    type: 'control',
+    message: { type: 'mode.changed', viewerId: 'va', mode: 'control', activeController: null },
+  })
+
+  callA.outbound.length = 0
+  const pauseA = await service.handle(0, 5, { action: 'pause', sessionSeq: seqA, paused: true })
+  assert.equal(pauseA.phase, 'paused')
+  assert.equal(pauseA.paused, true)
+  assert.deepEqual(callA.outbound.slice(-2), [
+    { type: 'control', message: { type: 'input.releaseAll' } },
+    { type: 'control', message: { type: 'video.pause', paused: true } },
+  ])
+
+  // While paused, inputs are blocked, in-flight video frames are acked but not emitted to GPUI.
+  await assert.rejects(
+    () =>
+      service.handle(0, 6, {
+        action: 'input',
+        sessionSeq: seqA,
+        event: { kind: 'mouseMove', x: 0.5, y: 0.5 },
+      }),
+    { name: 'PreviewError', code: 'session_not_started' },
+  )
+  const validJpeg = makeMinimalJpeg(640, 360)
+  callA.outbound.length = 0
+  binaryEmitted.length = 0
+  callA.port.send({
+    type: 'video',
+    packet: {
+      kind: 'jpeg',
+      displayIndex: 0,
+      cursorIncluded: true,
+      hardwareEncoded: false,
+      seq: 1,
+      timestampUs: 1_000,
+      width: 640,
+      height: 360,
+      payload: validJpeg,
+    },
+  })
+  assert.equal(binaryEmitted.length, 0, 'Paused session must suppress binary frame emission')
+  assert.ok(
+    callA.outbound.some((m) => m.type === 'control' && m.message.type === 'video.ack'),
+    'Paused session must still ack in-flight video packets',
+  )
+
+  // Open Host B while Host A is paused -> BOTH coexist in the multi-host keep-alive pool!
+  const openB = await service.handle(0, 7, { action: 'open', hostId: 'host_b' })
+  const seqB = openB.session.sessionSeq
+  const callB = calls[1]
+  assert.equal(callA.isClosed(), false, 'Opening Host B must preserve paused Host A')
+  callB.port.send({ type: 'phase', phase: 'live', routeKind: 'direct' })
+
+  nowMs += 20
+  const listBoth = await service.handle(0, 8, { action: 'list' })
+  assert.equal(listBoth.session?.sessionSeq, seqB)
+  assert.equal(listBoth.sessions.length, 2)
+  const summaryA = listBoth.sessions.find((s) => s.sessionSeq === seqA)
+  assert.equal(summaryA?.phase, 'paused')
+  assert.equal(summaryA?.mode, 'control', 'Paused session preserves confirmed control mode')
+  assert.equal(summaryA?.idleRemainingMs, 60)
+
+  // Resuming Host A while Host B is live automatically pauses Host B and preserves Host A control mode.
+  callA.outbound.length = 0
+  callB.outbound.length = 0
+  const resumeA = await service.handle(0, 9, { action: 'pause', sessionSeq: seqA, paused: false })
+  assert.equal(resumeA.phase, 'live')
+  assert.ok(
+    callB.outbound.some(
+      (m) => m.type === 'control' && m.message.type === 'video.pause' && m.message.paused === true,
+    ),
+    'Resuming Host A must pause previously live Host B',
+  )
+  assert.deepEqual(callA.outbound.slice(-2), [
+    { type: 'control', message: { type: 'video.pause', paused: false } },
+    { type: 'control', message: { type: 'video.requestKeyframe' } },
+  ])
+  // Confirmed control mode works immediately on resume without extra confirmation friction!
+  await service.handle(0, 10, {
+    action: 'input',
+    sessionSeq: seqA,
+    event: { kind: 'mouseMove', x: 0.4, y: 0.6 },
+  })
+  // Resumed video frame emits immediately without waiting for throttle window.
+  callA.port.send({
+    type: 'video',
+    packet: {
+      kind: 'jpeg',
+      displayIndex: 0,
+      cursorIncluded: true,
+      hardwareEncoded: false,
+      seq: 2,
+      timestampUs: 2_000,
+      width: 640,
+      height: 360,
+      payload: validJpeg,
+    },
+  })
+  assert.equal(binaryEmitted.length, 1)
+
+  // Pause Host A again and simulate remote control revocation while paused:
+  // resuming afterwards must strictly enforce read-only until user re-opts-in.
+  await service.handle(0, 11, { action: 'pause', sessionSeq: seqA, paused: true })
+  callA.port.send({
+    type: 'control',
+    message: {
+      type: 'mode.changed',
+      viewerId: 'va',
+      mode: 'view',
+      activeController: {
+        viewerId: 'v_other',
+        deviceId: 'other',
+        deviceName: 'Other Mac',
+        via: 'direct',
+      },
+    },
+  })
+  await service.handle(0, 12, { action: 'pause', sessionSeq: seqA, paused: false })
+  await assert.rejects(
+    () =>
+      service.handle(0, 13, {
+        action: 'input',
+        sessionSeq: seqA,
+        event: { kind: 'text', text: 'blocked' },
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Async idle_timeout: paused Host B expires after idleSuspendMs without closing live Host A!
+  emitted.length = 0
+  await new Promise((resolve) => setTimeout(resolve, 140))
+  assert.equal(callB.isClosed(), true, 'Expired paused Host B must close on idle_timeout')
+  assert.equal(callA.isClosed(), false, 'Live Host A must stay open when Host B times out')
+  assert.ok(
+    emitted.some(
+      (e) =>
+        e.data.event === 'closed' && e.data.sessionSeq === seqB && e.data.reason === 'idle_timeout',
+    ),
+  )
+
+  // Concurrent pause + resume + list sequence on Host A stays race-free, and remote stop
+  // while paused tears down Host A cleanly.
+  const [p1, p2, l1] = await Promise.all([
+    service.handle(0, 14, { action: 'pause', sessionSeq: seqA, paused: true }),
+    service.handle(0, 15, { action: 'pause', sessionSeq: seqA, paused: false }),
+    service.handle(0, 16, { action: 'list' }),
+  ])
+  assert.equal(p1.phase, 'paused')
+  assert.equal(p2.phase, 'live')
+  assert.equal(l1.session?.sessionSeq, seqA)
+
+  await service.handle(0, 17, { action: 'pause', sessionSeq: seqA, paused: true })
+  emitted.length = 0
+  callA.port.send({
+    type: 'control',
+    message: { type: 'session.closed', reason: 'kicked_by_owner' },
+  })
+  assert.equal(callA.isClosed(), false) // bridge closed by remote side, session removed from pool
+  assert.ok(
+    emitted.some(
+      (e) =>
+        e.data.event === 'closed' &&
+        e.data.sessionSeq === seqA &&
+        e.data.reason === 'kicked_by_owner',
+    ),
+  )
+  await assert.rejects(
+    () => service.handle(0, 18, { action: 'pause', sessionSeq: seqA, paused: false }),
+    { name: 'PreviewError', code: 'session_closed' },
+  )
+
+  // Service close tears down all paused and live sessions cleanly without lingering idle timers.
+  const openA2 = await service.handle(0, 19, { action: 'open', hostId: 'host_a' })
+  const callA2 = calls.at(-1)
+  callA2.port.send({ type: 'phase', phase: 'live', routeKind: 'lan-direct' })
+  await service.handle(0, 20, {
+    action: 'pause',
+    sessionSeq: openA2.session.sessionSeq,
+    paused: true,
+  })
+  const openB2 = await service.handle(0, 21, { action: 'open', hostId: 'host_b' })
+  const callB2 = calls.at(-1)
+  callB2.port.send({ type: 'phase', phase: 'live', routeKind: 'direct' })
+  assert.ok(openB2.session.sessionSeq > openA2.session.sessionSeq)
+  await service.close()
+  assert.equal(callA2.isClosed(), true)
+  assert.equal(callB2.isClosed(), true)
 }
 
 function parseWireStream(raw) {

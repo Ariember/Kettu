@@ -19,14 +19,16 @@ import type {
   McpImportChoice,
 } from '@shared/mcp-discovery'
 import { PortRequestError } from '@shared/port-rpc'
-import { isManualMcpServer, manualMcpTarget } from './live-manual-mcp'
-import type { LiveMcpInstall } from './live-mcp-install'
+import { applyListEdit, type ListEdit, type SettingsPatch } from '@shared/settings'
+import type { HostSettingsPart } from '@shared/remote/host-admin'
+import { formatMcpTarget, isSupportedManualServer, type LiveMcpInstall } from './live-mcp-install'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
 export const MAX_MCP_PASTE_CHARS = 131_072
 
 const IMPORT_HANDLE_RE = /^mcpimp_[0-9a-f]{32}$/
+const NO_MCP_EDITS_RE = /Unknown setting "marketplace\.(mcpEdit|skillsEdit)"/
 const DEFAULT_SESSION_TTL_MS = 5 * 60_000
 const DEFAULT_RPC_TIMEOUT_MS = 15_000
 const CLEAR_DRAFT_TIMEOUT_MS = 5_000
@@ -35,121 +37,26 @@ const MAX_NAME_CHARS = 48
 const MAX_HOST_ID_CHARS = 160
 const MAX_SOURCE_ID_CHARS = 64
 const MAX_TARGET_CHARS = 1024
-const MAX_URL_CHARS = 512
-const MAX_COMMAND_CHARS = 256
-const MAX_ARG_CHARS = 256
-const MAX_ARGS_COUNT = 32
-const MAX_VALUE_ENTRIES = 32
+const MAX_URL_CHARS = 2048
+const MAX_COMMAND_CHARS = 4096
+const MAX_ARG_CHARS = 4096
+const MAX_ARGS_COUNT = 200
+const MAX_VALUE_ENTRIES = 64
 const MAX_FIELD_NAME_CHARS = 128
 
-const SHELL_REFERENCE_RE = /^(?:(?:Bearer|Basic) )?\$\{[a-zA-Z_][a-zA-Z_0-9]*\}$/
-const SENSITIVE_QUERY_KEY_RE =
-  /(?:^|[?&])(?:api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd|auth|authorization|sig|signature|key|credential|client[_-]?secret)=/i
-const SENSITIVE_FIELD_HINT_RE =
-  /(?:token|secret|password|passwd|pwd|api[_-]?key|apikey|auth|credential|private[_-]?key|cookie)/i
-const SENSITIVE_ARG_FLAG_RE =
-  /^--?(?:api[-_]?key|apikey|token|access[-_]?token|auth[-_]?token|bearer|secret|password|passwd|pwd|credential|credentials|private[-_]?key|client[-_]?secret|authorization|cookie)(?:=|$)/i
-const INLINE_SECRET_FLAG_RE = /^(?:-H|--header|-e|--env)$/
-const EXEC_HIJACK_FLAG_RE =
-  /^--?(?:node-options|require|import|loader|experimental-loader|eval|print)(?:=|$)/i
-const INLINE_TOKEN_VALUE_RE =
-  /(?:^(?:Bearer|Basic)\s+\S|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|https?:\/\/[^/\s@]+:[^/\s@]*@)/i
+const INLINE_CREDENTIAL_URL_RE = /https?:\/\/[^/\s@]+:[^/\s@]*@/i
 
-// Environment variables that can inject code, preload modules, alter interpreter resolution,
-// or hijack package registries/proxies when spawning stdio MCP servers.
-const DANGEROUS_ENV_NAMES = new Set([
-  'NODE_OPTIONS',
-  'NODE_PATH',
-  'NODE_EXTRA_CA_CERTS',
-  'NODE_TLS_REJECT_UNAUTHORIZED',
-  'NODE_REDIRECT_WARNINGS',
-  'PYTHONPATH',
-  'PYTHONSTARTUP',
-  'PYTHONHOME',
-  'PYTHONUSERBASE',
-  'PYTHONINSPECT',
-  'PYTHONEXECUTABLE',
-  'PIP_INDEX_URL',
-  'PIP_EXTRA_INDEX_URL',
-  'PIP_CONFIG_FILE',
-  'PIP_FIND_LINKS',
-  'PIP_TRUSTED_HOST',
-  'UV_INDEX_URL',
-  'UV_EXTRA_INDEX_URL',
-  'UV_DEFAULT_INDEX',
-  'UV_INDEX',
-  'UV_CONFIG_FILE',
-  'UV_PYTHON',
-  'UV_TOOL_DIR',
-  'UV_CACHE_DIR',
-  'PATH',
-  'PATHEXT',
-  'IFS',
-  'ENV',
-  'BASH_ENV',
-  'SHELL',
-  'SHELLOPTS',
-  'PS4',
-  'ZDOTDIR',
-  'FPATH',
-  'CDPATH',
-  'PROMPT_COMMAND',
-  'COMSPEC',
-  'PERL5OPT',
-  'PERL5LIB',
-  'PERLLIB',
-  'RUBYOPT',
-  'RUBYLIB',
-  'GEM_HOME',
-  'GEM_PATH',
-  'JAVA_TOOL_OPTIONS',
-  '_JAVA_OPTIONS',
-  'JDK_JAVA_OPTIONS',
-  'CLASSPATH',
-  'GOPATH',
-  'GOBIN',
-  'CARGO_HOME',
-  'RUSTC_WRAPPER',
-  'RUSTFLAGS',
-  'GIT_SSH_COMMAND',
-  'GIT_EXEC_PATH',
-  'GIT_PROXY_COMMAND',
-  'GIT_ASKPASS',
-  'SSH_ASKPASS',
-  'SSL_CERT_FILE',
-  'SSL_CERT_DIR',
-  'CURL_CA_BUNDLE',
-  'REQUESTS_CA_BUNDLE',
-  'HTTP_PROXY',
-  'HTTPS_PROXY',
-  'ALL_PROXY',
-  'NO_PROXY',
-  'ELECTRON_RUN_AS_NODE',
-  'DOTNET_STARTUP_HOOKS',
-  'COR_ENABLE_PROFILING',
-  'CORECLR_ENABLE_PROFILING',
-  'BROWSER',
-  'EDITOR',
-  'VISUAL',
-])
-
-const DANGEROUS_ENV_PREFIXES = [
-  'NPM_CONFIG_',
-  'NPX_',
-  'YARN_',
-  'PNPM_',
-  'BUN_',
-  'DENO_',
-  'LD_',
-  'DYLD_',
-  'BASH_FUNC_',
-]
+export interface MarketImportRemoteAdmin {
+  getSettings(): Promise<Pick<HostSettingsPart, 'marketplace'>>
+  updateSettings(patch: SettingsPatch): Promise<Pick<HostSettingsPart, 'marketplace'>>
+}
 
 export type WireMcpImportMode = 'preview' | 'discovered' | 'installed' | 'changed' | 'discarded'
 export type WireMcpImportBlocked = 'conflict' | 'sensitive' | 'ambiguous' | 'unsupported'
 export type McpManageOperation = 'enable' | 'disable' | 'remove'
 
 export interface WireMcpImportRow {
+  serverId?: string
   handle: string
   name: string
   transport: 'http' | 'stdio'
@@ -170,6 +77,7 @@ export interface MarketMcpImportOptions {
   sessionTtlMs?: number
   rpcTimeoutMs?: number
   now?: () => number
+  remoteAdmin?: MarketImportRemoteAdmin
 }
 
 interface StagedImportRow {
@@ -254,14 +162,7 @@ function sanitizeDisplayName(value: unknown): string {
   return clean || 'server'
 }
 
-function isDangerousEnvName(name: string): boolean {
-  const upper = name.trim().toUpperCase()
-  if (!upper) return true
-  if (DANGEROUS_ENV_NAMES.has(upper)) return true
-  return DANGEROUS_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
-}
-
-function isValidMcpValueEntry(entry: unknown): entry is McpValue {
+function isValidMcpValueEntry(entry: unknown, kind: 'header' | 'env'): entry is McpValue {
   if (!isRecord(entry)) return false
   if (
     typeof entry.name !== 'string' ||
@@ -276,7 +177,10 @@ function isValidMcpValueEntry(entry: unknown): entry is McpValue {
   if ('input' in entry && entry.input === true) {
     return typeof entry.secret === 'boolean' && typeof entry.required === 'boolean'
   }
-  return typeof entry.value === 'string' && !hasControlOrHiddenChars(entry.value)
+  if (typeof entry.value !== 'string' || entry.value.length > MAX_ARG_CHARS) return false
+  if (entry.value.includes('\0')) return false
+  if (kind === 'header' && /[\r\n]/.test(entry.value)) return false
+  return true
 }
 
 function isWellFormedSpec(spec: unknown): spec is McpSpec {
@@ -291,11 +195,16 @@ function isWellFormedSpec(spec: unknown): spec is McpSpec {
     ) {
       return false
     }
-    if (spec.oauth !== undefined) return false
+    if (
+      spec.oauth !== undefined &&
+      (!isRecord(spec.oauth) || (spec.oauth.flow !== 'browser' && spec.oauth.flow !== 'device'))
+    ) {
+      return false
+    }
     if (
       !Array.isArray(spec.headers) ||
       spec.headers.length > MAX_VALUE_ENTRIES ||
-      !spec.headers.every(isValidMcpValueEntry)
+      !spec.headers.every((entry) => isValidMcpValueEntry(entry, 'header'))
     ) {
       return false
     }
@@ -304,19 +213,19 @@ function isWellFormedSpec(spec: unknown): spec is McpSpec {
   if (spec.type === 'stdio') {
     if (
       typeof spec.command !== 'string' ||
-      spec.command.length === 0 ||
+      spec.command.trim().length === 0 ||
       spec.command.length > MAX_COMMAND_CHARS ||
-      hasControlOrHiddenChars(spec.command)
+      /[\0\r\n]/.test(spec.command)
     ) {
       return false
     }
-    if (spec.runtime !== undefined) return false
+    if (spec.runtime !== undefined && spec.runtime !== 'node') return false
     if (
       !Array.isArray(spec.args) ||
       spec.args.length > MAX_ARGS_COUNT ||
       !spec.args.every(
         (arg): arg is string =>
-          typeof arg === 'string' && arg.length <= MAX_ARG_CHARS && !hasControlOrHiddenChars(arg),
+          typeof arg === 'string' && arg.length <= MAX_ARG_CHARS && !arg.includes('\0'),
       )
     ) {
       return false
@@ -324,7 +233,7 @@ function isWellFormedSpec(spec: unknown): spec is McpSpec {
     if (
       !Array.isArray(spec.env) ||
       spec.env.length > MAX_VALUE_ENTRIES ||
-      !spec.env.every(isValidMcpValueEntry)
+      !spec.env.every((entry) => isValidMcpValueEntry(entry, 'env'))
     ) {
       return false
     }
@@ -333,78 +242,16 @@ function isWellFormedSpec(spec: unknown): spec is McpSpec {
   return false
 }
 
-function hasSensitiveSpecContent(spec: unknown, sources?: readonly McpDiscoverySource[]): boolean {
+function hasSensitiveSpecContent(spec: unknown): boolean {
   if (!isRecord(spec)) return false
-  if (spec.type === 'http') {
-    if (typeof spec.url === 'string') {
-      const parsed = URL.parse(spec.url.trim())
-      if (parsed) {
-        if (parsed.username || parsed.password) return true
-        if (parsed.search && SENSITIVE_QUERY_KEY_RE.test(parsed.search)) return true
-        if (parsed.hash && SENSITIVE_FIELD_HINT_RE.test(parsed.hash)) return true
-      } else if (INLINE_TOKEN_VALUE_RE.test(spec.url)) {
-        return true
-      }
+  if (spec.type === 'http' && typeof spec.url === 'string') {
+    const parsed = URL.parse(spec.url.trim())
+    if (parsed) {
+      if (parsed.username || parsed.password) return true
+    } else if (INLINE_CREDENTIAL_URL_RE.test(spec.url)) {
+      return true
     }
-    if (Array.isArray(spec.headers)) {
-      for (const entry of spec.headers) {
-        if (!isRecord(entry) || ('input' in entry && entry.input === true)) continue
-        if (
-          typeof entry.value === 'string' &&
-          entry.value !== '' &&
-          !SHELL_REFERENCE_RE.test(entry.value)
-        ) {
-          return true
-        }
-      }
-    }
-    return false
   }
-
-  if (spec.type === 'stdio') {
-    if (Array.isArray(spec.env)) {
-      for (const entry of spec.env) {
-        if (!isRecord(entry)) continue
-        if (typeof entry.name === 'string' && isDangerousEnvName(entry.name)) {
-          return true
-        }
-        if (
-          !('input' in entry && entry.input === true) &&
-          typeof entry.value === 'string' &&
-          entry.value !== '' &&
-          !SHELL_REFERENCE_RE.test(entry.value)
-        ) {
-          return true
-        }
-      }
-    }
-    if (Array.isArray(sources)) {
-      for (const source of sources) {
-        if (!isRecord(source) || !Array.isArray(source.keys)) continue
-        for (const keyName of source.keys) {
-          if (typeof keyName === 'string' && isDangerousEnvName(keyName)) {
-            return true
-          }
-        }
-      }
-    }
-    if (Array.isArray(spec.args)) {
-      for (const arg of spec.args) {
-        if (typeof arg !== 'string') continue
-        if (
-          SENSITIVE_ARG_FLAG_RE.test(arg) ||
-          INLINE_SECRET_FLAG_RE.test(arg) ||
-          EXEC_HIJACK_FLAG_RE.test(arg) ||
-          INLINE_TOKEN_VALUE_RE.test(arg) ||
-          SENSITIVE_QUERY_KEY_RE.test(arg)
-        ) {
-          return true
-        }
-      }
-    }
-    return false
-  }
-
   return false
 }
 
@@ -488,6 +335,7 @@ export class MarketMcpImport {
   private readonly sessionTtlMs: number
   private readonly rpcTimeoutMs: number
   private readonly now: () => number
+  private readonly remoteAdmin?: MarketImportRemoteAdmin
 
   private importSession: ImportSession | null = null
   private manageSession: ManageSession | null = null
@@ -505,12 +353,41 @@ export class MarketMcpImport {
     this.sessionTtlMs = options?.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS
     this.rpcTimeoutMs = options?.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
     this.now = options?.now ?? (() => Date.now())
+    this.remoteAdmin = options?.remoteAdmin
   }
 
-  private requireInstaller(): LiveMcpInstall {
+  private requireBackend(): void {
     if (this.closing) throw new PreviewError('request_failed')
-    if (!this.installer) throw new PreviewError('operation_restricted')
-    return this.installer
+    if (!this.installer && !this.remoteAdmin) throw new PreviewError('operation_restricted')
+  }
+
+  private async loadServers(): Promise<readonly MarketServer[]> {
+    if (this.installer) return this.installer.servers()
+    if (this.remoteAdmin) {
+      const part = await this.remoteAdmin.getSettings()
+      return structuredClone(part.marketplace?.mcp ?? [])
+    }
+    throw new PreviewError('operation_restricted')
+  }
+
+  private async applyRemoteEdit(edit: ListEdit<MarketServer>): Promise<readonly MarketServer[]> {
+    if (!this.remoteAdmin) throw new PreviewError('operation_restricted')
+    try {
+      const updated = await this.remoteAdmin.updateSettings({ marketplace: { mcpEdit: edit } })
+      return structuredClone(updated.marketplace?.mcp ?? [])
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : isRecord(error) && typeof error.message === 'string'
+            ? error.message
+            : ''
+      if (!NO_MCP_EDITS_RE.test(message)) throw classifyError(error)
+      const current = await this.loadServers()
+      const replaced = applyListEdit([...current], edit)
+      const updated = await this.remoteAdmin.updateSettings({ marketplace: { mcp: replaced } })
+      return structuredClone(updated.marketplace?.mcp ?? replaced)
+    }
   }
 
   private async withTimeout<T>(promise: Promise<T>, timeoutMs = this.rpcTimeoutMs): Promise<T> {
@@ -522,7 +399,6 @@ export class MarketMcpImport {
         },
         Math.max(1, timeoutMs),
       )
-      timer.unref?.()
     })
     try {
       return await Promise.race([promise, timeout])
@@ -627,7 +503,7 @@ export class MarketMcpImport {
         continue
       }
 
-      if (!isManualMcpServer(server) || !isWellFormedSpec(server.spec)) {
+      if (!isSupportedManualServer(server) || !isWellFormedSpec(server.spec)) {
         blockedHandles.add(handle)
         rows.push({
           handle,
@@ -641,7 +517,7 @@ export class MarketMcpImport {
         continue
       }
 
-      const target = manualMcpTarget(server.spec)
+      const target = formatMcpTarget(server.spec)
       if (!target || target.length > MAX_TARGET_CHARS || hasControlOrHiddenChars(target)) {
         blockedHandles.add(handle)
         rows.push({
@@ -659,6 +535,7 @@ export class MarketMcpImport {
       entries.set(handle, structuredClone(server))
       rows.push({
         handle,
+        serverId: server.id,
         name: server.name,
         transport,
         target,
@@ -726,7 +603,7 @@ export class MarketMcpImport {
       const sources = Array.isArray(row.sources) ? row.sources : []
 
       // 1. Sensitive checks take priority and never emit a target.
-      if (hasSensitiveSpecContent(row.spec, sources)) {
+      if (hasSensitiveSpecContent(row.spec)) {
         pushBlocked(row, 'sensitive')
         continue
       }
@@ -750,7 +627,7 @@ export class MarketMcpImport {
         continue
       }
 
-      const target = manualMcpTarget(row.spec)
+      const target = formatMcpTarget(row.spec)
       if (!target || target.length > MAX_TARGET_CHARS || hasControlOrHiddenChars(target)) {
         pushBlocked(row, 'unsupported')
         continue
@@ -833,7 +710,7 @@ export class MarketMcpImport {
   }
 
   async previewMcp(rowId: number, text: string): Promise<WireMcpImportResult> {
-    const installer = this.requireInstaller()
+    this.requireBackend()
     const boundRow = this.requireRowId(rowId)
     const validText = validateMcpPasteText(text)
     return this.withBusyGuard(async () => {
@@ -872,12 +749,8 @@ export class MarketMcpImport {
       }
 
       const list = Array.isArray(rawRows) ? rawRows : []
-      const { rows, actionableCount } = this.stageDiscoveryRows(
-        boundRow,
-        list,
-        'preview',
-        installer.servers(),
-      )
+      const library = await this.loadServers()
+      const { rows, actionableCount } = this.stageDiscoveryRows(boundRow, list, 'preview', library)
       if (actionableCount === 0) {
         await this.clearHostDraft()
       }
@@ -891,7 +764,7 @@ export class MarketMcpImport {
   }
 
   async discoverMcp(rowId: number): Promise<WireMcpImportResult> {
-    const installer = this.requireInstaller()
+    this.requireBackend()
     const boundRow = this.requireRowId(rowId)
     return this.withBusyGuard(async () => {
       if (this.hasOtherRowSnapshot(boundRow)) {
@@ -916,7 +789,8 @@ export class MarketMcpImport {
 
       const list = Array.isArray(discovery?.servers) ? discovery.servers : []
       const errors = Array.isArray(discovery?.errors) ? discovery.errors.length : 0
-      const { rows } = this.stageDiscoveryRows(boundRow, list, 'discover', installer.servers())
+      const library = await this.loadServers()
+      const { rows } = this.stageDiscoveryRows(boundRow, list, 'discover', library)
       return {
         action: 'mcpImport',
         mode: 'discovered',
@@ -927,7 +801,7 @@ export class MarketMcpImport {
   }
 
   async addMcp(rowId: number, handle: string): Promise<WireMcpImportResult> {
-    const installer = this.requireInstaller()
+    this.requireBackend()
     const boundRow = this.requireRowId(rowId)
     if (!isMcpImportHandle(handle)) throw new PreviewError('invalid_request')
 
@@ -953,13 +827,14 @@ export class MarketMcpImport {
       // One-shot: invalidate the entire import snapshot before any async operation.
       this.importSession = null
 
-      // Re-validate against closing state, A's guard, and live library before committing.
+      // Re-validate against closing state, target guard, and live library before committing.
       if (this.closing) {
         if (staged.kind === 'preview') await this.clearHostDraft()
         throw new PreviewError('request_failed')
       }
-      const currentTarget = manualMcpTarget(staged.spec)
-      const { names, fingerprints } = buildLibraryIndex(installer.servers())
+      const currentTarget = formatMcpTarget(staged.spec)
+      const currentServers = await this.loadServers()
+      const { names, fingerprints } = buildLibraryIndex(currentServers)
       const fp = fingerprintOf(staged.spec)
       if (
         !currentTarget ||
@@ -995,11 +870,16 @@ export class MarketMcpImport {
       const manageGen = this.manageGen
       let installedIds: string[]
       try {
-        // Do not race write transactions with an outer timeout: LiveMcpInstall.approve owns
-        // the in-process AgentHost callback transaction and must settle accurately.
-        installedIds = await installer.approve(expected, () =>
-          this.ctx.port.request(rpcMethod, { choices: [choice] }),
-        )
+        if (this.installer) {
+          // Do not race write transactions with an outer timeout: LiveMcpInstall.approve owns
+          // the in-process AgentHost callback transaction and must settle accurately.
+          installedIds = await this.installer.approve(expected, () =>
+            this.ctx.port.request(rpcMethod, { choices: [choice] }),
+          )
+        } else {
+          // Remote host commits the import through its own AgentHost + main/daemon process.
+          installedIds = await this.ctx.port.request(rpcMethod, { choices: [choice] })
+        }
       } catch (error) {
         if (staged.kind === 'preview') await this.clearHostDraft()
         throw classifyError(error)
@@ -1019,7 +899,7 @@ export class MarketMcpImport {
         throw new PreviewError('request_failed')
       }
 
-      const servers = installer.servers()
+      const servers = await this.loadServers()
       if (
         !servers.some(
           (server) =>
@@ -1047,7 +927,7 @@ export class MarketMcpImport {
     handle: string,
     operation: McpManageOperation,
   ): Promise<WireMcpImportResult> {
-    const installer = this.requireInstaller()
+    this.requireBackend()
     const boundRow = this.requireRowId(rowId)
     if (!isMcpImportHandle(handle) || !isMcpManageOperation(operation)) {
       throw new PreviewError('invalid_request')
@@ -1083,11 +963,12 @@ export class MarketMcpImport {
       if (this.closing) {
         throw new PreviewError('request_failed')
       }
-      if (!isManualMcpServer(expected)) {
+      if (!isSupportedManualServer(expected)) {
         throw new PreviewError('operation_restricted')
       }
       // Verify the live server row still matches the staged snapshot before committing.
-      const liveRow = installer.servers().find((server) => server?.id === expected.id)
+      const currentServers = await this.loadServers()
+      const liveRow = currentServers.find((server) => server?.id === expected.id)
       if (!liveRow) {
         throw new PreviewError('not_found')
       }
@@ -1096,15 +977,27 @@ export class MarketMcpImport {
       }
 
       const manageGen = this.manageGen
+      let nextServers: readonly MarketServer[]
       try {
-        // Await the actual LiveMcpInstall.change transaction without an outer timeout race.
-        await installer.change(structuredClone(expected), operation)
+        if (this.installer) {
+          // Await the actual LiveMcpInstall.change transaction without an outer timeout race.
+          await this.installer.change(structuredClone(expected), operation)
+          nextServers = this.installer.servers()
+        } else if (operation === 'remove') {
+          nextServers = await this.applyRemoteEdit({ remove: [expected.id] })
+        } else {
+          const nextRow: MarketServer = {
+            ...structuredClone(expected),
+            on: operation === 'enable',
+          }
+          nextServers = await this.applyRemoteEdit({ put: [nextRow] })
+        }
       } catch (error) {
         throw classifyError(error)
       }
 
       const stageHandles = !this.closing && this.manageGen === manageGen
-      const rows = this.buildManualSnapshot(boundRow, installer.servers(), stageHandles)
+      const rows = this.buildManualSnapshot(boundRow, nextServers, stageHandles)
       return {
         action: 'mcpImport',
         mode: 'changed',
@@ -1115,7 +1008,7 @@ export class MarketMcpImport {
   }
 
   async manualMcp(rowId: number): Promise<WireMcpImportResult> {
-    const installer = this.requireInstaller()
+    this.requireBackend()
     const boundRow = this.requireRowId(rowId)
     return this.withBusyGuard(async () => {
       if (this.isImportSessionExpired()) {
@@ -1124,7 +1017,7 @@ export class MarketMcpImport {
       if (this.hasOtherRowSnapshot(boundRow)) {
         await this.clearOtherRowSnapshots(boundRow)
       }
-      const rows = this.buildManualSnapshot(boundRow, installer.servers())
+      const rows = this.buildManualSnapshot(boundRow, await this.loadServers())
       return {
         action: 'mcpImport',
         mode: 'installed',
@@ -1135,7 +1028,7 @@ export class MarketMcpImport {
   }
 
   async discardMcp(rowId: number): Promise<WireMcpImportResult> {
-    this.requireInstaller()
+    this.requireBackend()
     this.requireRowId(rowId)
     this.importGen++
     this.manageGen++

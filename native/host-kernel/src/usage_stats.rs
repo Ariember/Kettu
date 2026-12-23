@@ -19,9 +19,10 @@ pub use attribution::{
     usage_aggregate_totals, usage_compute_dedupe_diff, usage_merge_projects, usage_resolve_sources,
 };
 pub use db::{
-    NativeClockRequest, NativeClockZone, NativeDayUsage, NativeDbLogEntry, NativeDbSummary,
-    NativeDbSummaryFilter, NativeFileCursor, NativeFileCursorInput, NativeHourUsage,
-    NativeModelUsage, NativeProjectSummaryRow, NativeSourceStats, NativeSummaryRequest,
+    NativeBucketPage, NativeBucketQuery, NativeBucketRow, NativeClockRequest, NativeClockZone,
+    NativeDayUsage, NativeDbLogEntry, NativeDbSummary, NativeDbSummaryFilter, NativeFileCursor,
+    NativeFileCursorInput, NativeHarnessCursor, NativeHourUsage, NativeModelUsage,
+    NativeProjectSummaryRow, NativeSettleResult, NativeSourceStats, NativeSummaryRequest,
     NativeUsageDb, NativeUsagePragmas, NativeUsageReclaimResult, NativeUsageRowInput,
     open_usage_db,
 };
@@ -43,9 +44,9 @@ pub use locations::{
 pub use pricing::{
     NativeModelPrice, NativeModelTokensInput, NativeRecordedTurn, NativeRowCostEstimate,
     NativeRowCostInput, NativeTokenTotalsInput, NativeTurnModelUsage, NativeTurnUsage,
-    usage_build_turn_usage, usage_estimate_row_cost, usage_keeps_newer, usage_normalize_model,
-    usage_parse_turn_entry_id, usage_price_for, usage_record_rows, usage_reprice_turn_usage,
-    usage_resolve_zcode_input_tokens,
+    usage_build_turn_usage, usage_canonical_model, usage_estimate_row_cost, usage_keeps_newer,
+    usage_normalize_model, usage_parse_turn_entry_id, usage_price_for, usage_record_rows,
+    usage_reprice_turn_usage, usage_resolve_zcode_input_tokens,
 };
 pub use sqlite_readers::{
     NativeAgyDescendant, NativeAgyDescendantsRequest, NativeAgyDescendantsResult,

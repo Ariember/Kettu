@@ -3,16 +3,26 @@
 // request never accepts a path, URL or stylesheet from the client.
 import { classifyThemeAsset, validateThemeAssetBytes } from '@shared/theme-package'
 import type { ThemeAssetKind } from '@shared/theme-paths'
+import { themeAssetMimeType } from '@shared/theme-protocol'
 import { THEME_ASSET_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
 import type { ThemeStore } from '../../../src/host-services/themes'
 import { PreviewError } from './protocol'
 
 type Kind = Exclude<ThemeAssetKind, 'video'>
-interface Entry {
-  owner: string
-  file: string
-  kind: Kind
-}
+type Entry =
+  | {
+      source: 'store'
+      owner: string
+      file: string
+      kind: Kind
+    }
+  | {
+      source: 'memory'
+      file: string
+      kind: Kind
+      mime: string
+      bytes: Buffer
+    }
 
 // Allow for a chosen package and the four individually selectable mix owners.
 // The largest permitted single image fits with room left in a native frame.
@@ -46,7 +56,47 @@ export class ThemeAssets {
     if (previous !== undefined) return previous
     if (this.entries.length >= MAX_REFERENCES) throw new PreviewError('invalid_request')
     const id = this.entries.length
-    this.entries.push({ owner, file, kind: asset.kind })
+    this.entries.push({ source: 'store', owner, file, kind: asset.kind })
+    this.ids.set(key, id)
+    return id
+  }
+
+  addMemory(
+    file: string | undefined,
+    bytes: Uint8Array | undefined,
+    allowed: readonly Kind[],
+  ): number | null {
+    if (!file || !bytes) return null
+    const buf = Buffer.isBuffer(bytes)
+      ? bytes
+      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const asset = classifyThemeAsset(file)
+    if (!asset.ok) return null
+    if (asset.kind === 'video' || asset.ext === '.avif') {
+      this.unsupported.add(asset.kind === 'video' ? 'video' : 'avif')
+      return null
+    }
+    if (!allowed.includes(asset.kind)) {
+      this.unsupported.add('asset')
+      return null
+    }
+    const ceiling = THEME_ASSET_MAX_BYTES[asset.kind]
+    if (buf.length === 0 || buf.length > ceiling) {
+      this.unsupported.add(asset.kind === 'font' ? 'font' : 'image')
+      return null
+    }
+    if (!validateThemeAssetBytes(file, buf, [asset.kind]).ok) {
+      this.unsupported.add(asset.kind === 'font' ? 'font' : 'image')
+      return null
+    }
+    const mime = themeAssetMimeType(file, { allowCode: asset.kind === 'code' })
+    if (!mime) return null
+    const key = 'memory\n' + file
+    const previous = this.ids.get(key)
+    if (previous !== undefined) return previous
+    if (this.entries.length >= MAX_REFERENCES) throw new PreviewError('invalid_request')
+    const id = this.entries.length
+    this.entries.push({ source: 'memory', file, kind: asset.kind, mime, bytes: buf })
     this.ids.set(key, id)
     return id
   }
@@ -61,6 +111,11 @@ export class ThemeAssets {
       const item = this.entries[next]!
       const ceiling = THEME_ASSET_MAX_BYTES[item.kind]
       if (used + ceiling > PAGE_BYTES) break
+      if (item.source === 'memory') {
+        used += item.bytes.length
+        resources.push({ id: next, mime: item.mime, bytes: item.bytes.toString('base64') })
+        continue
+      }
       const result = await store.readPackageAssetBytes(item.owner, item.file)
       // Read through ThemeStore's canonical package path check and revalidate
       // contents in case a file was replaced after discovery.

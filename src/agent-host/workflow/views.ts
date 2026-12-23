@@ -115,7 +115,16 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
         detail: round.stuck.detail,
       })
     } else if (WORKING.has(round.state) && round.limited) {
-      needs.push({ kind: 'blocked', stepId: round.stepId, reason: { ...round.limited } })
+      needs.push({
+        kind: 'blocked',
+        stepId: round.stepId,
+        reason: {
+          ...round.limited,
+          ...(round.limited.continuePaused
+            ? { continuePaused: { ...round.limited.continuePaused } }
+            : {}),
+        },
+      })
     } else if (WORKING.has(round.state) && round.asking && round.sessionId) {
       needs.push({
         kind: 'asking',
@@ -214,6 +223,7 @@ export function summaryOf(task: TaskRecord): TaskSummary {
     pinnedAt: task.pinnedAt,
     archivedAt: task.archivedAt,
     unread: task.unread,
+    ...(task.manualUnread ? { manualUnread: true as const } : {}),
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     endedAt: task.endedAt,

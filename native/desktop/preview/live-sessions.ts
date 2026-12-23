@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import type { AgentAccount, SessionSummary } from '@shared/agent-host'
+import path from 'node:path'
+import type { AgentAccount, HostEvent, RunningWork, SessionSummary } from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
+import type { WorktreeInspection } from '@shared/git'
 import { PortRequestError } from '@shared/port-rpc'
 import {
   liveProject,
@@ -10,6 +12,13 @@ import {
 } from './live-protocol'
 import type { ServiceContext } from './live-services'
 import { ArchivedLibrary } from './live-admin-archives'
+import { isSessionControlAction, SessionControls } from './live-session-controls'
+import {
+  isSessionLifecycleAction,
+  SessionLifecycle,
+  type PreparedCreateMatch,
+} from './live-session-controls-lifecycle'
+import type { PreparedCreateSource } from './live-sessions-create-adapter'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 
 type Summary = ReturnType<typeof liveSummary> & { handle: string; unread?: boolean }
@@ -21,6 +30,7 @@ interface CacheSource {
 
 interface Entry {
   summary: Summary
+  rawSummary: SessionSummary
   hostProjectPath: string
   rawParentId: string | null
   cacheSource: CacheSource
@@ -81,8 +91,12 @@ function portErrorCode(error: unknown): string | undefined {
 }
 
 export function userSession(s: SessionSummary): boolean {
+  return s.origin === 'user' && linkableSession(s)
+}
+
+function linkableSession(s: SessionSummary): boolean {
   return (
-    s.origin === 'user' &&
+    ['user', 'routine', 'task', 'bot_main', 'bot_work', 'subagent'].includes(s.origin) &&
     !s.prepared &&
     isAgentId(s.agentId) &&
     harnessOf(s.agentId) !== 'fake-agent' &&
@@ -96,7 +110,9 @@ function sameSessionIdentity(entry: Entry, s: SessionSummary): boolean {
   // A worktree session must never silently lose its worktree metadata and fall back to projectPath.
   if (known.worktree !== undefined && s.worktree == null) return false
   return (
-    userSession(s) &&
+    linkableSession(s) &&
+    (s.origin === entry.rawSummary.origin ||
+      (entry.rawSummary.origin === 'bot_work' && s.origin === 'user' && !s.bot)) &&
     s.id === known.id &&
     Boolean(s.scratch) === Boolean(known.scratch) &&
     s.projectPath === entry.hostProjectPath &&
@@ -141,6 +157,7 @@ export class SessionDirectory {
   private creating = 0
   private readonly byRawParent = new Map<string, Set<Entry>>()
   private childListener?: (sessions: Summary[]) => void
+  private prepared?: PreparedCreateSource
 
   constructor(
     private readonly pending: (id: number) => boolean,
@@ -177,6 +194,14 @@ export class SessionDirectory {
 
   onChildrenChanged(listener: ((sessions: Summary[]) => void) | undefined): void {
     this.childListener = listener
+  }
+
+  bindPreparedSource(source: PreparedCreateSource | undefined): void {
+    this.prepared = source
+  }
+
+  preparedSource(): PreparedCreateSource | undefined {
+    return this.prepared
   }
 
   private nextLinkableParent(entry: Entry): Entry | undefined {
@@ -295,6 +320,102 @@ export class SessionDirectory {
     return this.entries.get(key)?.summary
   }
 
+  rawSummary(key: string): SessionSummary | undefined {
+    return this.entries.get(key)?.rawSummary
+  }
+
+  handleOf(key: string): string | undefined {
+    return this.entries.get(key)?.summary.handle
+  }
+
+  resolveHandle(handle: string):
+    | {
+        id: string
+        handle: string
+        archived: boolean
+        hostProjectPath: string
+        agentId: AgentId
+        scratch: boolean
+      }
+    | undefined {
+    const entry = this.handles.get(handle)
+    if (!entry) return undefined
+    return {
+      id: entry.summary.id,
+      handle: entry.summary.handle,
+      archived: entry.summary.archivedAt != null,
+      hostProjectPath: entry.hostProjectPath,
+      agentId: entry.summary.agentId,
+      scratch: Boolean(entry.summary.scratch),
+    }
+  }
+
+  entryByHandle(handle: string): Entry | undefined {
+    return this.handles.get(handle)
+  }
+
+  descendantIds(rootId: string, includeArchived = false): string[] {
+    const root = this.entries.get(rootId)
+    if (!root) return []
+    if (!includeArchived && root.summary.archivedAt != null) return []
+    const visited = new Set<string>([rootId])
+    const out: string[] = []
+    const queue: string[] = [rootId]
+    while (queue.length > 0) {
+      const pid = queue.shift()!
+      const parent = this.entries.get(pid)
+      const children = this.byRawParent.get(pid)
+      if (!children) continue
+      for (const child of children) {
+        const cid = child.summary.id
+        if (visited.has(cid)) continue
+        if (!includeArchived && child.summary.archivedAt != null) continue
+        if (
+          !includeArchived &&
+          !this.canLinkParent(
+            {
+              id: cid,
+              scratch: Boolean(child.summary.scratch),
+              hostProjectPath: child.hostProjectPath,
+              archivedAt: child.summary.archivedAt,
+            },
+            parent,
+          )
+        ) {
+          continue
+        }
+        visited.add(cid)
+        out.push(cid)
+        queue.push(cid)
+      }
+    }
+    return out
+  }
+
+  rootEntries(entries: readonly Entry[]): Entry[] {
+    const picked = new Set(entries.map((entry) => entry.summary.id))
+    const seen = new Set<string>()
+    const roots: Entry[] = []
+    for (const entry of entries) {
+      const id = entry.summary.id
+      if (seen.has(id)) continue
+      seen.add(id)
+      const chain = new Set<string>([id])
+      let parentId = entry.rawParentId
+      let covered = false
+      while (parentId && !chain.has(parentId)) {
+        if (picked.has(parentId)) {
+          covered = true
+          break
+        }
+        chain.add(parentId)
+        parentId = this.entries.get(parentId)?.rawParentId ?? null
+      }
+      if (!covered) roots.push(entry)
+    }
+    return roots
+  }
+
   hostProjectPath(key: string): string | undefined {
     return this.entries.get(key)?.hostProjectPath
   }
@@ -355,7 +476,7 @@ export class SessionDirectory {
     return !!known && sameSessionAgent(known, s)
   }
 
-  track(s: SessionSummary): Summary {
+  track(s: SessionSummary, source: 'catalog' | 'link' = 'catalog'): Summary {
     this.deferred.delete(s.id)
     const rawParentId = validParentId(s.id, s.parentId)
     const accountKind = this.accountKindOf?.(s.agentId) ?? null
@@ -373,11 +494,13 @@ export class SessionDirectory {
         rawParentId,
       )
       known.cacheSource = cacheSourceOf(s)
+      known.rawSummary = s
       known.summary = projectSummary(s, known.summary.handle, parentId, accountKind)
       this.reconcileDescendantsOf(s.id, true)
       return known.summary
     }
-    if (!userSession(s) || this.removed.has(s.id)) throw new PreviewError('operation_restricted')
+    if (!(source === 'link' ? linkableSession(s) : userSession(s)) || this.removed.has(s.id))
+      throw new PreviewError('operation_restricted')
     const parentId = this.resolveVisibleParent(
       {
         id: s.id,
@@ -390,6 +513,7 @@ export class SessionDirectory {
     const summary = projectSummary(s, randomUUID(), parentId, accountKind)
     const entry: Entry = {
       summary,
+      rawSummary: s,
       hostProjectPath: s.projectPath,
       rawParentId: null,
       cacheSource: cacheSourceOf(s),
@@ -436,24 +560,57 @@ export class SessionDirectory {
   manage(id: number, handle: string, action: Change['action']): Entry {
     const entry = this.handles.get(handle)
     if (!entry) throw new PreviewError('not_found')
-    if ((entry.summary.archivedAt != null) !== (action === 'restore'))
+    if (action !== 'delete' && (entry.summary.archivedAt != null) !== (action === 'restore'))
       throw new PreviewError('operation_restricted')
-    if (this.pending(id) || entry.archiving) throw new PreviewError('session_busy')
-    this.bind(id, entry.summary.id)
-    entry.archiving = action === 'archive'
+    if ((id !== 0 && this.pending(id)) || entry.archiving) throw new PreviewError('session_busy')
+    if (id !== 0 || action !== 'delete') this.bind(id, entry.summary.id)
+    entry.archiving = action === 'archive' || action === 'delete'
     return entry
   }
 }
 
+type DeleteWorktreeChoice = 'none' | 'keep_branch' | 'delete_branch'
+
 type Change =
   | { action: 'rename'; handle: string; title: string | null }
-  | { action: 'pin'; handle: string; pinned: boolean }
+  | { action: 'pin'; handle: string; pinned: boolean; scope?: 'global' | 'project' }
   | { action: 'markUnread'; handle: string; unread: boolean }
   | { action: 'regenerateTitle'; handle: string; language?: 'en' | 'zh-CN' }
   | { action: 'fork'; handle: string; worktree?: 'new' | 'same'; anchor?: string }
-  | { action: 'archive' | 'restore'; handle: string }
+  | { action: 'archive'; handle: string; subSessions?: boolean }
+  | { action: 'restore'; handle: string }
+  | { action: 'delete'; handle: string; removeWorktree?: DeleteWorktreeChoice }
 
-function parse(data: unknown): Change | { action: 'list'; page: number } {
+type SessionRequest =
+  | Change
+  | { action: 'list'; page: number }
+  | { action: 'inspectDelete'; handles: string[] }
+  | { action: 'inspectArchive'; handles: string[] }
+
+const MAX_BATCH_HANDLES = 100
+
+function parseBatchHandles(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_BATCH_HANDLES)
+    throw new PreviewError('invalid_request')
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (
+      typeof item !== 'string' ||
+      !item ||
+      item.length > 64 ||
+      /[\p{Cc}\ud800-\udfff]/u.test(item)
+    )
+      throw new PreviewError('invalid_request')
+    if (!seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function parse(data: unknown): SessionRequest {
   if (!data || typeof data !== 'object' || Array.isArray(data))
     throw new PreviewError('invalid_request')
   const raw = data as Record<string, unknown>
@@ -467,6 +624,10 @@ function parse(data: unknown): Change | { action: 'list'; page: number } {
     const page = parseU32(raw.page)
     if (page === undefined) throw new PreviewError('invalid_request')
     return { action, page }
+  }
+  if (action === 'inspectDelete' || action === 'inspectArchive') {
+    fields('handles')
+    return { action, handles: parseBatchHandles(raw.handles) }
   }
   if (typeof handle !== 'string' || !handle || handle.length > 64)
     throw new PreviewError('invalid_request')
@@ -484,10 +645,17 @@ function parse(data: unknown): Change | { action: 'list'; page: number } {
         throw new PreviewError('invalid_request')
       return { action, handle, title: title.trim().replace(/\s+/g, ' ') }
     }
-    case 'pin':
-      fields('handle', 'pinned')
+    case 'pin': {
+      fields('handle', 'pinned', 'scope')
       if (typeof raw.pinned !== 'boolean') throw new PreviewError('invalid_request')
+      const { scope } = raw
+      if (scope !== undefined) {
+        if (!raw.pinned || (scope !== 'global' && scope !== 'project'))
+          throw new PreviewError('invalid_request')
+        return { action, handle, pinned: raw.pinned, scope }
+      }
       return { action, handle, pinned: raw.pinned }
+    }
     case 'markUnread':
       fields('handle', 'unread')
       if (typeof raw.unread !== 'boolean') throw new PreviewError('invalid_request')
@@ -513,13 +681,112 @@ function parse(data: unknown): Change | { action: 'list'; page: number } {
         ...(anchor !== undefined ? { anchor } : {}),
       }
     }
-    case 'archive':
+    case 'archive': {
+      fields('handle', 'subSessions')
+      const { subSessions } = raw
+      if (subSessions !== undefined && typeof subSessions !== 'boolean')
+        throw new PreviewError('invalid_request')
+      return { action, handle, ...(subSessions !== undefined ? { subSessions } : {}) }
+    }
     case 'restore':
       fields('handle')
       return { action, handle }
+    case 'delete': {
+      fields('handle', 'removeWorktree')
+      const { removeWorktree } = raw
+      if (
+        removeWorktree !== undefined &&
+        removeWorktree !== 'none' &&
+        removeWorktree !== 'keep_branch' &&
+        removeWorktree !== 'delete_branch'
+      )
+        throw new PreviewError('invalid_request')
+      return { action, handle, ...(removeWorktree !== undefined ? { removeWorktree } : {}) }
+    }
     default:
       throw new PreviewError('unsupported_op')
   }
+}
+
+interface WireRunningWorkItem {
+  kind: 'turn' | 'waiting' | 'command' | 'task' | 'subagent' | 'scheduled' | 'background'
+  name: string
+  count: number
+  handle: string | null
+}
+
+interface WireDeleteFolderStake {
+  folderName: string
+  files: number | null
+  isWorktree: boolean
+  branch: string | null
+}
+
+interface WireDeleteWorktreeStake {
+  handle: string
+  branch: string
+  folderName: string
+  exists: boolean
+  branchExists: boolean
+  uncommitted: number
+  unpushed: number
+  merged: boolean
+  othersCount: number
+  inspectFailed: boolean
+}
+
+function sanitizeLabel(value: unknown, max = 160): string {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/[\p{Cc}\ud800-\udfff]/gu, ' ')
+    .trim()
+    .slice(0, max)
+}
+
+function folderBasename(folder: string): string {
+  const cleaned = folder.replace(/[\\/]+$/, '')
+  if (!cleaned) return folder
+  return sanitizeLabel(path.basename(cleaned), 120) || sanitizeLabel(cleaned, 120)
+}
+
+function projectRunningWorkItems(
+  work: RunningWork,
+  directory: SessionDirectory,
+): WireRunningWorkItem[] {
+  const handle = directory.handleOf(work.sessionId) ?? null
+  const label =
+    sanitizeLabel(work.title, 120) || sanitizeLabel(directory.get(work.sessionId)?.title, 120)
+  const items: WireRunningWorkItem[] = []
+  if (work.turn) items.push({ kind: 'turn', name: label, count: 0, handle })
+  if (typeof work.waiting === 'number' && work.waiting > 0) {
+    items.push({ kind: 'waiting', name: label, count: work.waiting, handle })
+  }
+  if (Array.isArray(work.commands)) {
+    for (const cmd of work.commands.slice(0, 16)) {
+      items.push({ kind: 'command', name: sanitizeLabel(cmd, 120), count: 0, handle })
+    }
+  }
+  if (Array.isArray(work.tasks)) {
+    for (const task of work.tasks.slice(0, 16)) {
+      items.push({ kind: 'task', name: sanitizeLabel(task, 120), count: 0, handle })
+    }
+  }
+  if (Array.isArray(work.subagents)) {
+    for (const sub of work.subagents.slice(0, 16)) {
+      items.push({ kind: 'subagent', name: sanitizeLabel(sub, 120), count: 0, handle })
+    }
+  }
+  if (typeof work.scheduled === 'number' && work.scheduled > 0) {
+    items.push({ kind: 'scheduled', name: label, count: work.scheduled, handle })
+  }
+  if (work.unnamed) items.push({ kind: 'background', name: label, count: 0, handle })
+  return items
+}
+
+function stakeFolderOf(entry: Entry): string | null {
+  const raw = entry.rawSummary
+  if (raw.worktree) return hasLiveWorktree(raw) ? raw.worktree.path : null
+  return entry.hostProjectPath || null
 }
 
 function busy(s: ReturnType<typeof liveSummary>): boolean {
@@ -537,20 +804,42 @@ export class SessionsService {
   private readonly cursors: string[] = []
 
   private readonly library?: ArchivedLibrary
+  private readonly controls: SessionControls
+  private readonly lifecycle: SessionLifecycle
 
   constructor(
     private readonly ctx: ServiceContext,
     localProfile?: string,
   ) {
+    this.controls = new SessionControls(ctx)
+    this.lifecycle = new SessionLifecycle(ctx)
     if (localProfile && localProfile === ctx.profile) {
       this.library = new ArchivedLibrary(ctx, localProfile, (summary) => {
         validateRecord(summary)
         return ctx.sessionDirectory.track(summary)
       })
     }
+    this.ctx.sessionDirectory.bindPreparedSource(this)
     this.ctx.sessionDirectory.onChildrenChanged((sessions) => {
       this.ctx.emit(0, { event: 'children', sessions })
     })
+  }
+
+  receive(event: HostEvent): void {
+    this.controls.receive(event)
+    this.lifecycle.receive(event)
+  }
+
+  claimPreparedForCreate(match: PreparedCreateMatch): string | null {
+    return this.lifecycle.claimPreparedForCreate(match)
+  }
+
+  settlePreparedAfterCreate(
+    match: Pick<PreparedCreateMatch, 'agentId' | 'projectPath' | 'parentId'>,
+    createdSessionId: string | null,
+    claimedPreparedId: string | null,
+  ): Promise<void> {
+    return this.lifecycle.settlePreparedAfterCreate(match, createdSessionId, claimedPreparedId)
   }
 
   async searchArchives(query: string) {
@@ -560,6 +849,9 @@ export class SessionsService {
 
   async close(): Promise<void> {
     this.library?.close()
+    this.controls.close()
+    await this.lifecycle.close()
+    this.ctx.sessionDirectory.bindPreparedSource(undefined)
     this.ctx.sessionDirectory.onChildrenChanged(undefined)
   }
 
@@ -594,20 +886,23 @@ export class SessionsService {
     return { action: 'list', page, sessions, more: result.nextCursor !== null }
   }
 
-  private async read(entry: Entry): Promise<SessionSummary> {
+  private async read(entry: Entry, allowArchivedParent = false): Promise<SessionSummary> {
     const known = entry.summary
     const { summary, related } = await this.ctx.port.request('sessions.summary', {
       sessionId: known.id,
     })
     if (!summary || this.ctx.sessionDirectory.get(known.id)?.handle !== known.handle)
       throw new PreviewError('not_found')
-    if (!sameSessionAgent(entry, summary) || related?.some((parent) => parent.archivedAt != null))
+    if (
+      !sameSessionAgent(entry, summary) ||
+      (!allowArchivedParent && related?.some((parent) => parent.archivedAt != null))
+    )
       throw new PreviewError('operation_restricted')
     validateRecord(summary)
     return summary
   }
 
-  private async archive(entry: Entry): Promise<void> {
+  private async archive(entry: Entry, subSessions: boolean): Promise<void> {
     const known = entry.summary
     if (busy(known)) throw new PreviewError('session_busy')
     // Closed or unwatched sessions can still have a paused queue. A snapshot
@@ -635,16 +930,235 @@ export class SessionsService {
     )
       throw new PreviewError('session_busy')
     // An agent can start work or request approval while the host reads a cold thread.
-    // This also accounts for its native subagents. Listed child sessions stay open.
+    // This also accounts for its native subagents. When subSessions is true, descendants
+    // are archived too so their running work also blocks archiving without confirmation.
+    const coveredIds = subSessions
+      ? new Set([sessionId, ...this.ctx.sessionDirectory.descendantIds(sessionId)])
+      : new Set([sessionId])
     const work = await this.ctx.port.request('sessions.runningWork', { sessionIds: [sessionId] })
-    if (work.sessions.some((item) => item.sessionId === sessionId) || busy(entry.summary))
+    if (work.sessions.some((item) => coveredIds.has(item.sessionId)) || busy(entry.summary))
       throw new PreviewError('session_busy')
     if (
       this.ctx.sessionDirectory.get(sessionId)?.handle !== known.handle ||
       entry.summary.archivedAt != null
     )
       throw new PreviewError('conflict')
-    await this.ctx.port.request('sessions.archive', { sessionId, subSessions: false })
+    await this.ctx.port.request('sessions.archive', { sessionId, subSessions })
+  }
+
+  private async inspectRunningWork(
+    sessionIds: readonly string[],
+  ): Promise<{ items: WireRunningWorkItem[]; unverified: boolean }> {
+    if (sessionIds.length === 0) return { items: [], unverified: false }
+    try {
+      const result = await this.ctx.port.request('sessions.runningWork', {
+        sessionIds: [...sessionIds],
+      })
+      if (!result || !Array.isArray(result.sessions)) {
+        return { items: [], unverified: true }
+      }
+      const items = result.sessions.flatMap((work) =>
+        projectRunningWorkItems(work, this.ctx.sessionDirectory),
+      )
+      return { items, unverified: false }
+    } catch {
+      return { items: [], unverified: true }
+    }
+  }
+
+  private async inspectArchive(handles: readonly string[]) {
+    const entries = handles
+      .map((handle) => this.ctx.sessionDirectory.entryByHandle(handle))
+      .filter((entry): entry is Entry => entry !== undefined && entry.summary.archivedAt == null)
+    if (entries.length === 0) throw new PreviewError('not_found')
+    const picked = new Set(entries.map((entry) => entry.summary.id))
+    let subSessionCount = 0
+    for (const entry of entries) {
+      for (const childId of this.ctx.sessionDirectory.descendantIds(entry.summary.id)) {
+        if (!picked.has(childId)) subSessionCount += 1
+      }
+    }
+    const runningWork = await this.inspectRunningWork(entries.map((entry) => entry.summary.id))
+    return {
+      action: 'inspectArchive',
+      handles: entries.map((entry) => entry.summary.handle),
+      subSessionCount,
+      runningWork,
+    }
+  }
+
+  private async inspectDelete(handles: readonly string[]) {
+    const entries = handles
+      .map((handle) => this.ctx.sessionDirectory.entryByHandle(handle))
+      .filter((entry): entry is Entry => entry !== undefined)
+    if (entries.length === 0) throw new PreviewError('not_found')
+    const roots = this.ctx.sessionDirectory.rootEntries(entries)
+    const descendantSet = new Set<string>()
+    for (const root of roots) {
+      for (const childId of this.ctx.sessionDirectory.descendantIds(root.summary.id)) {
+        descendantSet.add(childId)
+      }
+    }
+    const rootIds = roots.map((entry) => entry.summary.id)
+    const worktreeByPath = new Map<string, Entry>()
+    const folderBranches = new Map<string, string>()
+    const uniqueFolders: string[] = []
+    const seenFolders = new Set<string>()
+    for (const entry of entries) {
+      const folder = stakeFolderOf(entry)
+      if (folder && !seenFolders.has(folder)) {
+        seenFolders.add(folder)
+        uniqueFolders.push(folder)
+      }
+      if (hasLiveWorktree(entry.rawSummary)) {
+        const wt = entry.rawSummary.worktree!
+        folderBranches.set(wt.path, wt.branch)
+        if (entry.rawSummary.parentId === null && !worktreeByPath.has(wt.path)) {
+          worktreeByPath.set(wt.path, entry)
+        }
+      }
+    }
+    const [folderStakes, runningWork, worktrees] = await Promise.all([
+      Promise.all(
+        uniqueFolders.map(async (folder): Promise<WireDeleteFolderStake> => {
+          const branch = folderBranches.get(folder) ?? null
+          const isWorktree = branch !== null || /[\\/]worktrees[\\/][^\\/]+$/.test(folder)
+          const files = await this.ctx.port.request('git.changes', { projectPath: folder }).then(
+            (changes) => (Array.isArray(changes) ? changes.length : null),
+            () => null,
+          )
+          return {
+            folderName: folderBasename(folder),
+            files,
+            isWorktree,
+            branch: branch ? sanitizeLabel(branch, 120) : null,
+          }
+        }),
+      ),
+      this.inspectRunningWork(rootIds),
+      Promise.all(
+        [...worktreeByPath.values()].map(async (entry): Promise<WireDeleteWorktreeStake> => {
+          const wt = entry.rawSummary.worktree!
+          const branch = sanitizeLabel(wt.branch, 120)
+          const folderName = folderBasename(wt.path)
+          try {
+            const inspected = await this.ctx.port.request('worktrees.inspect', {
+              sessionId: entry.summary.id,
+            })
+            return {
+              handle: entry.summary.handle,
+              branch,
+              folderName,
+              exists: Boolean(inspected?.exists),
+              branchExists: Boolean(inspected?.branchExists),
+              uncommitted:
+                typeof inspected?.uncommitted === 'number' &&
+                Number.isSafeInteger(inspected.uncommitted) &&
+                inspected.uncommitted >= 0
+                  ? inspected.uncommitted
+                  : 0,
+              unpushed:
+                typeof inspected?.unpushed === 'number' &&
+                Number.isSafeInteger(inspected.unpushed) &&
+                inspected.unpushed >= 0
+                  ? inspected.unpushed
+                  : 0,
+              merged: Boolean(inspected?.merged),
+              othersCount: Array.isArray(inspected?.others) ? inspected.others.length : 0,
+              inspectFailed: false,
+            }
+          } catch {
+            return {
+              handle: entry.summary.handle,
+              branch,
+              folderName,
+              exists: true,
+              branchExists: true,
+              uncommitted: 0,
+              unpushed: 0,
+              merged: false,
+              othersCount: 0,
+              inspectFailed: true,
+            }
+          }
+        }),
+      ),
+    ])
+    const hasRemovableWorktree = worktrees.some(
+      (wt) => wt.inspectFailed || (wt.othersCount === 0 && (wt.exists || wt.branchExists)),
+    )
+    const canDeleteAtOnce =
+      !runningWork.unverified &&
+      runningWork.items.length === 0 &&
+      descendantSet.size === 0 &&
+      !hasRemovableWorktree &&
+      folderStakes.every((folder) => folder.files === 0)
+    const canArchive = entries.every(
+      (entry) => entry.summary.archivedAt == null && !busy(entry.summary),
+    )
+    return {
+      action: 'inspectDelete',
+      handles: entries.map((entry) => entry.summary.handle),
+      rootHandles: roots.map((entry) => entry.summary.handle),
+      descendantCount: descendantSet.size,
+      folders: folderStakes,
+      runningWork,
+      worktrees,
+      canDeleteAtOnce,
+      canArchive,
+    }
+  }
+
+  private async deleteSession(
+    entry: Entry,
+    removeWorktree: DeleteWorktreeChoice = 'none',
+  ): Promise<{ action: 'delete'; key: string; deleted: string[]; worktreeRemoved: boolean }> {
+    const before = await this.read(entry, true)
+    const sessionId = before.id
+    if (before.archivedAt == null && busy(liveSummary(before))) {
+      throw new PreviewError('session_busy')
+    }
+    let worktreeRemoved = false
+    if (
+      (removeWorktree === 'keep_branch' || removeWorktree === 'delete_branch') &&
+      before.parentId === null &&
+      hasLiveWorktree(before)
+    ) {
+      const inspected = await this.ctx.port.request('worktrees.inspect', { sessionId })
+      if (
+        inspected &&
+        Array.isArray(inspected.others) &&
+        inspected.others.length === 0 &&
+        (inspected.exists || inspected.branchExists)
+      ) {
+        const expected: WorktreeInspection = {
+          exists: Boolean(inspected.exists),
+          branchExists: Boolean(inspected.branchExists),
+          head: inspected.head ?? null,
+          uncommitted: inspected.uncommitted,
+          unpushed: inspected.unpushed,
+          merged: Boolean(inspected.merged),
+          ...(inspected.repositories ? { repositories: inspected.repositories } : {}),
+        }
+        await this.ctx.port.request('worktrees.remove', {
+          sessionId,
+          branch: removeWorktree === 'delete_branch' ? 'delete' : 'keep',
+          expected,
+        })
+        worktreeRemoved = true
+      }
+    }
+    const affected = [sessionId, ...this.ctx.sessionDirectory.descendantIds(sessionId, true)]
+    await this.ctx.port.request('sessions.delete', { sessionId })
+    for (const key of affected) {
+      this.ctx.sessionDirectory.remove(key)
+    }
+    return {
+      action: 'delete',
+      key: sessionId,
+      deleted: affected,
+      worktreeRemoved,
+    }
   }
 
   private async fork(
@@ -694,6 +1208,7 @@ export class SessionsService {
   }
 
   private async change(id: number, entry: Entry, req: Change) {
+    if (req.action === 'delete') return this.deleteSession(entry, req.removeWorktree)
     const before = await this.read(entry)
     if ((before.archivedAt != null) !== (req.action === 'restore'))
       throw new PreviewError('conflict')
@@ -706,7 +1221,11 @@ export class SessionsService {
         break
       case 'pin':
         if (before.parentId != null) throw new PreviewError('operation_restricted')
-        await this.ctx.port.request('sessions.pin', { sessionId, pinned: req.pinned })
+        await this.ctx.port.request('sessions.pin', {
+          sessionId,
+          pinned: req.pinned,
+          ...(req.scope !== undefined ? { scope: req.scope } : {}),
+        })
         break
       case 'markUnread':
         await this.ctx.port.request('sessions.markUnread', { sessionId, unread: req.unread })
@@ -734,7 +1253,7 @@ export class SessionsService {
       }
       case 'archive':
         if (busy(liveSummary(before))) throw new PreviewError('session_busy')
-        await this.archive(entry)
+        await this.archive(entry, req.subSessions ?? false)
         break
       case 'restore':
         await this.ctx.port.request('sessions.unarchive', { sessionId })
@@ -745,7 +1264,13 @@ export class SessionsService {
     const after = await this.read(entry)
     if (
       (after.archivedAt != null) !== (req.action === 'archive') ||
-      (req.action === 'pin' && (after.pinnedAt != null) !== req.pinned) ||
+      (req.action === 'pin' &&
+        ((after.pinnedAt != null) !== req.pinned ||
+          (req.pinned &&
+            req.scope === 'project' &&
+            !before.scratch &&
+            after.pinScope !== 'project') ||
+          (req.pinned && req.scope === 'global' && after.pinScope === 'project'))) ||
       (req.action === 'rename' && req.title !== null && after.title !== req.title) ||
       (req.action === 'regenerateTitle' && after.title !== regeneratedTitle) ||
       (req.action === 'markUnread' &&
@@ -769,7 +1294,30 @@ export class SessionsService {
     }
   }
 
-  async handle(id: number, _token: number, data: unknown): Promise<unknown> {
+  async handle(id: number, token: number, data: unknown): Promise<unknown> {
+    if (data && typeof data === 'object' && 'action' in data && data.action === 'openLinked') {
+      if (
+        !('sessionId' in data) ||
+        Object.keys(data).length !== 2 ||
+        typeof data.sessionId !== 'string' ||
+        !parseEntryId(data.sessionId)
+      )
+        throw new PreviewError('invalid_request')
+      const sessionId = data.sessionId
+      const directory = this.ctx.sessionDirectory
+      const before = directory.get(sessionId)
+      const { summary } = await this.ctx.port.request('sessions.summary', { sessionId })
+      if (!summary || summary.archivedAt != null) throw new PreviewError('not_found')
+      if (summary.id !== sessionId || !linkableSession(summary))
+        throw new PreviewError('invalid_session_id')
+      validateRecord(summary)
+      // A newer push may have reached the directory while we waited for the host.
+      const current = directory.get(sessionId)
+      if (before !== current && (!current || current.archivedAt != null))
+        throw new PreviewError('session_closed')
+      const session = current && before !== current ? current : directory.track(summary, 'link')
+      return { action: 'openLinked', session }
+    }
     if (data && typeof data === 'object' && 'action' in data && data.action === 'archives') {
       if (!this.library || Array.isArray(data)) throw new PreviewError('operation_restricted')
       try {
@@ -778,9 +1326,17 @@ export class SessionsService {
         throw new PreviewError(error instanceof PreviewError ? error.code : 'request_failed')
       }
     }
+    if (isSessionControlAction(data)) {
+      return await this.controls.handle(id, token, data)
+    }
+    if (isSessionLifecycleAction(data)) {
+      return await this.lifecycle.handle(id, token, data)
+    }
     const req = parse(data)
     try {
       if (req.action === 'list') return await this.list(req.page)
+      if (req.action === 'inspectDelete') return await this.inspectDelete(req.handles)
+      if (req.action === 'inspectArchive') return await this.inspectArchive(req.handles)
       const entry = this.ctx.sessionDirectory.manage(id, req.handle, req.action)
       try {
         return await this.change(id, entry, req)

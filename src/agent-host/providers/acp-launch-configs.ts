@@ -4,7 +4,6 @@
 // harness expands, wherever the harness reads one; a file the run writes holds the key only when
 // the harness has no other way to take it.
 
-import path from 'node:path'
 import { splitGeminiEndpoint } from '@shared/providers'
 import type { AcpProviderLaunch, AcpProviderLaunchInput, ProviderUserContext } from './acp-launch'
 import {
@@ -21,6 +20,7 @@ import {
   tomlValue,
   trimSlashes,
   unsupported,
+  userPaths,
   withVersion,
   withoutVersion,
 } from './acp-launch-common'
@@ -165,7 +165,7 @@ function mistralVibe(input: AcpProviderLaunchInput): AcpProviderLaunch {
     },
     mirrors: [
       {
-        source: user.configDir ?? path.join(user.home, '.vibe'),
+        source: user.configDir ?? userPaths(user).join(user.home, '.vibe'),
         at: VIBE_HOME_FOLDER,
         // Changing the model or the thinking level over ACP rewrites `config.toml`, so the session
         // gets a copy of its own and the user's file is left as it was.
@@ -227,7 +227,7 @@ function codebuddy(input: AcpProviderLaunchInput): AcpProviderLaunch {
     },
     mirrors: [
       {
-        source: user.configDir ?? path.join(user.home, '.codebuddy'),
+        source: user.configDir ?? userPaths(user).join(user.home, '.codebuddy'),
         at: CODEBUDDY_HOME_FOLDER,
         // The user's own models are left out of a session on a provider.
         overlay: {
@@ -248,7 +248,15 @@ const MINION_CONFIG = 'config/config.yaml'
 
 /** Where Python finds the home folder, which holds the sign-in. */
 function pythonHome(user: ProviderUserContext): string {
-  return (user.platform === 'win32' ? user.env.USERPROFILE : user.env.HOME) || user.home
+  if (user.platform === 'win32') {
+    const profile = user.env.USERPROFILE?.trim()
+    if (profile) return profile
+    const drive = user.env.HOMEDRIVE?.trim()
+    const homePath = user.env.HOMEPATH?.trim()
+    if (drive && homePath) return `${drive}${homePath}`
+    return user.env.HOME?.trim() || user.home
+  }
+  return user.env.HOME?.trim() || user.home
 }
 
 function minion(input: AcpProviderLaunchInput): AcpProviderLaunch {
@@ -276,7 +284,7 @@ function minion(input: AcpProviderLaunchInput): AcpProviderLaunch {
     files: { [MINION_CONFIG]: `${lines.join('\n')}\n` },
     checks: [
       {
-        file: path.join(pythonHome(user), '.minion', 'credentials.json'),
+        file: userPaths(user).join(pythonHome(user), '.minion', 'credentials.json'),
         refuse: (text) => {
           let token: unknown
           try {

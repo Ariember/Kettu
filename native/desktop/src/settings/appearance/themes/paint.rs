@@ -36,11 +36,12 @@ thread_local! {
     static ACTIVE: RefCell<[Surface;2]>=RefCell::new(Default::default());
     static DARK: std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
     static PROTECTED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+    static TRUST_LOOK:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
 }
 
-/// Evaluate permission, sign-in and recovery controls against the built-in
-/// palette. A scoped guard restores the previous state even on nested calls.
-pub(crate) fn protected<R>(build: impl FnOnce() -> R) -> R {
+/// Evaluate theme recovery and preview chrome against the built-in palette
+/// unconditionally, even when `trustInKettuLook` is off.
+pub(crate) fn always_protected<R>(build: impl FnOnce() -> R) -> R {
     struct Scope(bool);
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -51,8 +52,21 @@ pub(crate) fn protected<R>(build: impl FnOnce() -> R) -> R {
     build()
 }
 
+/// Evaluate approval, sign-in and security surfaces against the built-in
+/// palette when `trustInKettuLook` is enabled; otherwise let the active theme
+/// style them while Kettu keeps ownership of their copy and controls.
+pub(crate) fn protected<R>(build: impl FnOnce() -> R) -> R {
+    if TRUST_LOOK.get() {
+        always_protected(build)
+    } else {
+        build()
+    }
+}
+
 pub(crate) fn secure_dialog(build: impl FnOnce() -> Option<Div>) -> Option<Div> {
-    protected(|| build().map(|dialog| dialog.when(custom(), |d| d.font_family("Inter"))))
+    protected(|| {
+        build().map(|dialog| dialog.when(TRUST_LOOK.get() && custom(), |d| d.font_family("Inter")))
+    })
 }
 
 pub(crate) fn custom() -> bool {
@@ -154,6 +168,10 @@ pub(super) fn mode(dark: bool) {
     DARK.set(dark)
 }
 
+pub(super) fn trust_look(enabled: bool) {
+    TRUST_LOOK.set(enabled)
+}
+
 pub(super) fn syntax(dark: bool, key: &str) -> Option<super::syntax::Rule> {
     if PROTECTED.get() {
         return None;
@@ -227,11 +245,19 @@ mod tests {
             .insert("switch-radius".into(), 4.);
         install(&package);
         mode(false);
+        trust_look(false);
         assert_eq!(radius("switch-radius", 6.), 4.);
         mode(true);
         assert_eq!(radius("switch-radius", 6.), 0.);
+        // Theme recovery surfaces stay isolated even with trustInKettuLook off.
+        assert_eq!(always_protected(|| radius("switch-radius", 6.)), 6.);
+        // Trust surfaces follow the active theme when trustInKettuLook is off.
+        assert_eq!(protected(|| radius("switch-radius", 6.)), 0.);
+        // Turning trustInKettuLook on isolates trust surfaces to built-in tokens.
+        trust_look(true);
         assert_eq!(protected(|| radius("switch-radius", 6.)), 6.);
         assert_eq!(radius("switch-radius", 6.), 0.);
+        trust_look(false);
         install(&Package::default());
         mode(false);
         assert_eq!(radius("switch-radius", 6.), 6.);

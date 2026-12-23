@@ -240,6 +240,7 @@ pub struct NativeOpenCodeSessionInfo {
     pub id: String,
     pub directory: Option<String>,
     pub updated: f64,
+    pub created: Option<f64>,
 }
 
 #[napi(object, object_from_js = false)]
@@ -257,6 +258,8 @@ pub struct NativeOpenCodeScanRequest {
     pub agent_id: String,
     pub layout: u32,
     pub sessions: Vec<NativeOpenCodeSessionInfo>,
+    pub key_prefix: Option<String>,
+    pub skip_copied: Option<bool>,
 }
 
 #[napi(object, object_from_js = false)]
@@ -363,13 +366,22 @@ fn list_opencode_sessions_sync(
         });
     };
 
+    let has_created = table_columns(&conn, layout.sessions).contains("time_created");
+
     let sql = format!(
         "SELECT s.id, s.directory, \
-           MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS updated \
+           MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS updated, \
+           {} AS created \
          FROM {} s \
          LEFT JOIN {} m ON m.session_id = s.id \
          GROUP BY s.id",
-        layout.sessions, layout.messages
+        if has_created {
+            "s.time_created"
+        } else {
+            "NULL"
+        },
+        layout.sessions,
+        layout.messages
     );
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
@@ -402,10 +414,12 @@ fn list_opencode_sessions_sync(
                 };
                 let directory = row.get_ref(1).ok().and_then(val_text);
                 let updated = row.get_ref(2).ok().and_then(val_i64).unwrap_or(0) as f64;
+                let created = row.get_ref(3).ok().and_then(val_i64).map(|v| v as f64);
                 sessions.push(NativeOpenCodeSessionInfo {
                     id,
                     directory,
                     updated,
+                    created,
                 });
             }
             Ok(None) => break,
@@ -485,6 +499,8 @@ fn scan_opencode_sessions_sync(
     );
     let mut msg_stmt = conn.prepare(&msg_sql).map_err(|e| sqlite_reason(&e))?;
 
+    let key_prefix = req.key_prefix.as_deref().unwrap_or("opencode");
+    let skip_copied = req.skip_copied.unwrap_or(false);
     let mut complete = true;
     let mut batches = Vec::new();
     let mut warnings = Vec::new();
@@ -502,6 +518,18 @@ fn scan_opencode_sessions_sync(
                 }
                 if matches!(row.get_ref(4), Ok(ValueRef::Null)) {
                     continue;
+                }
+                if skip_copied && let Some(session_created) = session.created {
+                    let msg_created = row
+                        .get_ref(10)
+                        .ok()
+                        .and_then(val_i64)
+                        .or_else(|| row.get_ref(2).ok().and_then(val_i64));
+                    if let Some(mc) = msg_created
+                        && (mc as f64) < session_created
+                    {
+                        continue;
+                    }
                 }
                 let is_complete = if msg_type.as_deref() == Some("compaction") {
                     let status = row.get_ref(12).ok().and_then(val_text);
@@ -536,7 +564,7 @@ fn scan_opencode_sessions_sync(
                     .and_then(val_text)
                     .or_else(|| row.get_ref(14).ok().and_then(val_text));
                 usage_rows.push(NativeUsageRow {
-                    key: format!("opencode:{}:{msg_id}", session.id),
+                    key: format!("{key_prefix}:{}:{msg_id}", session.id),
                     source: "log".to_string(),
                     agent_id: req.agent_id.clone(),
                     session_id: Some(session.id.clone()),
@@ -551,6 +579,7 @@ fn scan_opencode_sessions_sync(
                     cache_write_hour: 0.0,
                     turn: 0,
                     cost: None,
+                    copied: None,
                 });
             }
             Ok(())
@@ -886,6 +915,7 @@ fn scan_zcode_sessions_sync(
                     cache_write_hour: 0.0,
                     turn: 0,
                     cost: None,
+                    copied: None,
                 });
             }
             Ok(())

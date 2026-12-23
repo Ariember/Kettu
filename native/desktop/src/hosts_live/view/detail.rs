@@ -384,6 +384,7 @@ impl Workbench {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         this.settings.open_section(SectionId::Remote);
                         this.settings.subpage = Some(SubPage::HostDetail(id.clone()));
+                        this.ensure_remote_devices_loaded(&id, cx);
                         cx.notify();
                     }))
                 })
@@ -406,6 +407,7 @@ impl Workbench {
             cx,
             |this, _, cx| {
                 this.live_hosts.confirm_remove = None;
+                this.close_remote_host_pair(cx);
                 this.settings.open_section(SectionId::Remote);
                 cx.notify();
             },
@@ -440,61 +442,89 @@ impl Workbench {
         if let Some(err) = &self.live_hosts.last_error {
             page = page.child(render_error_banner(t, narrow, err, busy, cx));
         }
-        let description = host
-            .routes
-            .as_ref()
-            .map(|r| r.active_route(t))
-            .or_else(|| host.via.as_deref().map(|via| via_label(t, via)))
-            .unwrap_or_else(|| t.setting("hosts.page.notConnected").to_owned());
-        let host_id = host.id.clone();
-        let end = if !host.online && !busy && !host.is_removed() {
-            secondary_btn(
+        if let Some(wsl_section) = self.render_wsl_detail_section(host, cx) {
+            page = page.child(wsl_section);
+        } else {
+            let description = host
+                .routes
+                .as_ref()
+                .map(|r| r.active_route(t))
+                .or_else(|| host.via.as_deref().map(|via| via_label(t, via)))
+                .unwrap_or_else(|| t.setting("hosts.page.notConnected").to_owned());
+            let host_id = host.id.clone();
+            let end = if !host.online && !busy && !host.is_removed() {
+                secondary_btn(
+                    t,
+                    "computer-reconnect",
+                    t.setting(if host.disconnected {
+                        "remote.topology.disconnect.reconnect"
+                    } else {
+                        "hosts.page.ssh.reconnect"
+                    }),
+                    Some("RefreshIcon"),
+                    cx,
+                    move |this, _, cx| this.reconnect_live_host(host_id.clone(), cx),
+                )
+                .into_any_element()
+            } else if host.online && !busy {
+                let disconnect_id = host.id.clone();
+                row()
+                    .gap(px(8.))
+                    .child(state(t, host))
+                    .child(danger_btn(
+                        t,
+                        "computer-disconnect",
+                        t.setting("remote.topology.disconnect.button"),
+                        false,
+                        cx,
+                        move |this, window, cx| {
+                            this.stage_disconnect_live_host(disconnect_id.clone(), None, window, cx)
+                        },
+                    ))
+                    .into_any_element()
+            } else {
+                state(t, host).into_any_element()
+            };
+            let connection = card(t, false).child(setting_row(
                 t,
-                "computer-reconnect",
-                t.setting("hosts.page.ssh.reconnect"),
-                Some("RefreshIcon"),
-                cx,
-                move |this, _, cx| this.reconnect_live_host(host_id.clone(), cx),
-            )
-            .into_any_element()
-        } else {
-            state(t, host).into_any_element()
-        };
-        let connection = card(t, false).child(setting_row(
-            t,
-            "host-route",
-            rows,
-            true,
-            t.setting("hosts.page.route"),
-            Some(&description),
-            end,
-        ));
-        let ssh = host.is_ssh;
-        let target = if ssh {
-            let target = host.ssh_target.as_deref().unwrap_or_default();
-            host.ssh_port
-                .map_or_else(|| target.to_owned(), |port| format!("{target} · {port}"))
-        } else if host.direct_addresses.is_empty() {
-            t.setting("hosts.page.noAddresses").to_owned()
-        } else {
-            host.direct_addresses.join(" · ")
-        };
-        let hint = if ssh {
-            label("hosts.page.sshNote")
-                .replace("{{target}}", host.ssh_target.as_deref().unwrap_or_default())
-        } else {
-            label("hosts.page.addressesNote")
-        };
+                "host-route",
+                rows,
+                true,
+                t.setting("hosts.page.route"),
+                Some(&description),
+                end,
+            ));
+            let ssh = host.is_ssh;
+            let target = if ssh {
+                let target = host.ssh_target.as_deref().unwrap_or_default();
+                host.ssh_port
+                    .map_or_else(|| target.to_owned(), |port| format!("{target} · {port}"))
+            } else if host.direct_addresses.is_empty() {
+                t.setting("hosts.page.noAddresses").to_owned()
+            } else {
+                host.direct_addresses.join(" · ")
+            };
+            let hint = if host.disconnected {
+                t.setting("remote.topology.disconnect.computerDone")
+                    .to_owned()
+            } else if ssh {
+                label("hosts.page.sshNote")
+                    .replace("{{target}}", host.ssh_target.as_deref().unwrap_or_default())
+            } else {
+                label("hosts.page.addressesNote")
+            };
+            page = page
+                .child(first_group_head(
+                    t,
+                    t.setting("hosts.page.connection"),
+                    None,
+                    None,
+                    None,
+                ))
+                .child(self.computer_connection(connection, host, &target, cx))
+                .child(group_note(t, &hint));
+        }
         page = page
-            .child(first_group_head(
-                t,
-                t.setting("hosts.page.connection"),
-                None,
-                None,
-                None,
-            ))
-            .child(self.computer_connection(connection, host, &target, cx))
-            .child(group_note(t, &hint))
             .child(group_head(t, &label("hosts.page.self"), None, None, None))
             .child(card(t, false).child(setting_row(
                 t,
@@ -579,6 +609,12 @@ impl Workbench {
                         .when(!online, |d| d.opacity(0.5).cursor_default()),
                     )),
             );
+        }
+        if let Some(pair_section) = self.render_remote_pair_section(host, cx) {
+            page = page.child(pair_section);
+        }
+        if let Some(devices_section) = self.render_remote_devices_section(host, cx) {
+            page = page.child(devices_section);
         }
         if host.stop_reason == Some(StopReason::Removed) {
             let add = secondary_btn(

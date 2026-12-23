@@ -46,6 +46,24 @@ The [GPUI desktop](./native/desktop/README.md) is developed and released directl
 - [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows, macOS and Linux.
 - [ ] Integrate the side browser separately. Check live previews, docked DevTools, agent control and user takeover while resizing and switching tabs.
 
+#### Remaining desktop work against upstream `fc141b139`
+
+Snapshot from 2026-12-23. This list separates known differences from features that still need evidence on the final source tree.
+
+**Known differences**
+
+- [ ] Plugin system integration. [The OS adapter](native/desktop/preview/live-plugin-system-os.ts) registers global shortcuts on Windows only. macOS and Linux can display notifications, but clicks do not reach the plugin callback. Support shortcuts where the platform allows them and route notification clicks and dismissal to the right plugin.
+- [ ] Files. [Media previews](native/desktop/src/panes/files/live/media_view.rs) show video metadata and open a system player. Audio preview stops after two minutes. PDF previews use extracted text and miss scanned pages and page layout. Add in-app playback, seeking and visual PDF rendering.
+- [ ] HTML surfaces. Interactive HTML cards and plugin frames use separate WebView2 or WebKit windows. Match the upstream placement, sizing, focus and scrolling in the conversation and panels. The docked side browser remains a separate project.
+- [ ] Visual details. Compare the native Marketplace, Bot conversations, settings and workbench against the upstream layouts in both languages, themes and window sizes. Font metrics, transitions, focus and narrow layouts remain open.
+
+**Implemented paths that still need confirmation**
+
+- [ ] Marketplace. Earlier isolated runs exercised public downloads, installation, execution, disabling, removal and restart. Check the final installed-state and management links for skills, MCP servers, workflows and avatar packs. Check remote catalog settings, native plugin availability by platform, plugin upgrades and signed-in publishing. Theme compatibility is partial.
+- [ ] Bots. Local channel setup, memory, projects and restart were exercised earlier. Check the latest project-by-project grants and read-level selection. Use two computers to check same-name `@` targets, attachment transfer, failed-transfer cleanup and reconnects. Verify inbound and outbound delivery with a real channel.
+- [ ] Other services. Compare remaining confirmations and read-only actions with the upstream flows. Check cloud login and sync, SSH and relay workspaces, device streaming and control, desktop sharing, sleep and resume, artifact export, Git sub-repositories, MCP, workflows and routines on the final build.
+- [ ] Build status. Earlier Rust and TypeScript runs had failures. Subsequent edits have no final regression, build or packaging result. The Windows visual run stopped at the report draft interaction. Linux WebKit was exercised separately. Full Linux and macOS desktop runs remain open.
+
 ## Later
 
 - [ ] A native Android app, after the iPhone and iPad app

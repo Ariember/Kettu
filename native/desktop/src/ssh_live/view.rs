@@ -5,8 +5,8 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 
 use super::{
-    ConfirmAction, ImportBatch, ServerDraft, ServerFormMode, Snapshot, SshAgentProvider,
-    SshAuthType, SshCredential, SshServer, SshSignIn, SshTier, safe_error_text,
+    DeleteTarget, DraftProbePhase, ImportBatch, ServerDraft, ServerFormMode, Snapshot,
+    SshAgentProvider, SshAuthType, SshCredential, SshServer, SshSignIn, SshTier, safe_error_text,
 };
 use crate::{
     Workbench,
@@ -16,7 +16,7 @@ use crate::{
     ui::{Theme, col, row},
 };
 
-fn field_input(t: Theme, label: &str, state: &Entity<InputState>, mono: bool) -> Div {
+pub(super) fn field_input(t: Theme, label: &str, state: &Entity<InputState>, mono: bool) -> Div {
     col()
         .gap(px(4.))
         .child(
@@ -49,7 +49,7 @@ fn field_input(t: Theme, label: &str, state: &Entity<InputState>, mono: bool) ->
         )
 }
 
-fn auth_label(cred: &SshCredential, t: Theme) -> &'static str {
+pub(super) fn auth_label(cred: &SshCredential, t: Theme) -> &'static str {
     t.setting(match cred.auth_type {
         SshAuthType::SshAgent => "sshServers.credentials.types.ssh_agent",
         SshAuthType::KeyFile => "sshServers.credentials.types.key_file",
@@ -72,10 +72,10 @@ impl Workbench {
         t: Theme,
         idx: usize,
         srv: &SshServer,
-        confirm: Option<&ConfirmAction>,
+        confirm: Option<&DeleteTarget>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let confirming = matches!(confirm, Some(ConfirmAction::DeleteServer(id)) if id == &srv.id);
+        let confirming = matches!(confirm, Some(DeleteTarget::Server(id)) if id == &srv.id);
         let tier_is_prod = srv.tier == Some(SshTier::Production);
         let auth_tag = self
             .live_ssh
@@ -100,26 +100,43 @@ impl Workbench {
             addr.push_str(" · ");
             addr.push_str(&t.setting("sshServers.row.via").replace("{{jump}}", jump));
         }
-        let status_badge = match srv.effective_status() {
-            "ready" => (PillTone::Success, t.setting("sshServers.status.ready")),
-            "signin_failed" => (
-                PillTone::Warning,
-                t.setting("sshServers.status.signinFailed"),
-            ),
-            "new_host_key" => (PillTone::Warning, t.setting("sshServers.status.newHostKey")),
-            "host_key_changed" => (
-                PillTone::Warning,
-                t.setting("sshServers.status.hostKeyChanged"),
-            ),
-            "git_only" => (PillTone::Neutral, t.setting("sshServers.status.gitOnly")),
-            "unreachable" => (
-                PillTone::Warning,
-                t.setting("sshServers.status.unreachable"),
-            ),
-            _ => (PillTone::Neutral, t.setting("sshServers.status.unchecked")),
+        let checking = self.live_ssh.checking_ids.contains(&srv.id);
+        let status_badge = if checking {
+            (PillTone::Neutral, t.setting("sshServers.status.checking"))
+        } else {
+            match srv.effective_status() {
+                "ready" => (PillTone::Success, t.setting("sshServers.status.ready")),
+                "signin_failed" => (
+                    PillTone::Warning,
+                    t.setting("sshServers.status.signinFailed"),
+                ),
+                "new_host_key" => (PillTone::Warning, t.setting("sshServers.status.newHostKey")),
+                "host_key_changed" => (
+                    PillTone::Warning,
+                    t.setting("sshServers.status.hostKeyChanged"),
+                ),
+                "git_only" => (PillTone::Neutral, t.setting("sshServers.status.gitOnly")),
+                "unreachable" => (
+                    PillTone::Warning,
+                    t.setting("sshServers.status.unreachable"),
+                ),
+                _ => (PillTone::Neutral, t.setting("sshServers.status.unchecked")),
+            }
         };
         let srv_clone = srv.clone();
+        let srv_edit_diag = srv.clone();
         let del_id = srv.id.clone();
+        let probe_id = srv.id.clone();
+        let select_id = srv.id.clone();
+        let quick_pw_id = srv.id.clone();
+        let show_select = self.live_ssh.select_mode || !self.live_ssh.selected_ids.is_empty();
+        let is_selected = self.live_ssh.selected_ids.contains(&srv.id);
+        let display_name = srv.display_name().to_owned();
+        let show_alias_sub = srv
+            .name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|n| !n.is_empty() && n != srv.alias);
 
         let actions = if confirming {
             row()
@@ -145,6 +162,24 @@ impl Workbench {
         } else {
             row()
                 .gap(px(6.))
+                .when(self.live.is_some(), |el| {
+                    el.child(
+                        ghost_btn(
+                            t,
+                            ("btn-ssh-check-srv", idx),
+                            if checking {
+                                t.setting("sshServers.status.checking")
+                            } else {
+                                t.setting("sshServers.actions.check")
+                            },
+                            cx,
+                            move |this, _, cx| {
+                                this.probe_ssh_servers(vec![probe_id.clone()], true, cx)
+                            },
+                        )
+                        .when(checking, |btn| btn.opacity(0.5).cursor_default()),
+                    )
+                })
                 .child(ghost_btn(
                     t,
                     ("btn-ssh-edit-srv", idx),
@@ -159,58 +194,264 @@ impl Workbench {
                     false,
                     cx,
                     move |this, _, cx| {
-                        this.live_ssh.confirm = Some(ConfirmAction::DeleteServer(del_id.clone()));
+                        this.live_ssh.confirm = Some(DeleteTarget::Server(del_id.clone()));
                         cx.notify();
                     },
                 ))
         };
 
-        row()
+        let show_diag =
+            !checking && matches!(srv.effective_status(), "signin_failed" | "unreachable");
+        let diag_message = if show_diag {
+            if srv.effective_status() == "signin_failed" {
+                let text = match srv.auth_reason.as_deref() {
+                    Some("needs_password") => t
+                        .setting("sshServers.fix.signinNeedsPassword")
+                        .replace("{{alias}}", &display_name),
+                    Some("too_many_failures") => t
+                        .setting("sshServers.fix.signinTooManyFailures")
+                        .replace("{{alias}}", &display_name),
+                    _ if srv.sign_in == SshSignIn::Credential && srv.credential_id.is_none() => t
+                        .setting("sshServers.fix.signinNoCredential")
+                        .replace("{{alias}}", &display_name),
+                    _ if srv.sign_in == SshSignIn::Credential => t
+                        .setting("sshServers.fix.signinCredentialFailed")
+                        .to_owned(),
+                    _ => t
+                        .setting("sshServers.fix.signinConfigFailed")
+                        .replace("{{alias}}", &display_name),
+                };
+                Some(text)
+            } else {
+                Some(
+                    srv.last_error
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| srv.unreachable_cause.as_deref().filter(|s| !s.is_empty()))
+                        .or_else(|| srv.error_code.as_deref().filter(|s| !s.is_empty()))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            t.setting("sshServers.addDialog.unreachableTitle")
+                                .replace("{{host}}", &srv.host)
+                                .replace("{{port}}", &srv.port.to_string())
+                        }),
+                )
+            }
+        } else {
+            None
+        };
+        let raw_err = srv.last_error.as_deref().filter(|s| !s.is_empty());
+        let expanded = self.live_ssh.expanded_errors.contains(&srv.id);
+        let toggle_err_id = srv.id.clone();
+        let recheck_id = srv.id.clone();
+        let can_change_pw = self.live.is_some()
+            && srv.effective_status() == "signin_failed"
+            && self
+                .live_ssh
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.encrypted_secrets);
+        let quick_pw_panel = self
+            .live_ssh
+            .snapshot
+            .as_ref()
+            .and_then(|snap| self.render_quick_password_panel(t, snap, srv, cx));
+
+        col()
             .px(px(12.))
             .py(px(8.))
-            .gap(px(10.))
+            .gap(px(6.))
             .rounded(px(8.))
             .bg(t.c("bg-surface"))
             .border_1()
-            .border_color(t.c("border-subtle"))
-            .justify_between()
+            .border_color(t.c(if is_selected {
+                "accent"
+            } else {
+                "border-subtle"
+            }))
             .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(3.))
+                row()
+                    .gap(px(10.))
+                    .justify_between()
+                    .when(show_select, |el| {
+                        el.child(secondary_btn(
+                            t,
+                            ("btn-ssh-row-select", idx),
+                            if is_selected { "✓" } else { " " },
+                            None,
+                            cx,
+                            move |this, _, cx| {
+                                if !this.live_ssh.selected_ids.remove(&select_id) {
+                                    this.live_ssh.selected_ids.insert(select_id.clone());
+                                }
+                                cx.notify();
+                            },
+                        ))
+                    })
                     .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.))
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(t.ui - 0.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("shell-ink"))
+                                            .child(SharedString::from(display_name)),
+                                    )
+                                    .when(show_alias_sub, |el| {
+                                        el.child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(t.ui - 2.))
+                                                .text_color(t.c("shell-muted"))
+                                                .child(SharedString::from(srv.alias.clone())),
+                                        )
+                                    })
+                                    .when(tier_is_prod, |el| {
+                                        el.child(status_pill(
+                                            t,
+                                            PillTone::Warning,
+                                            t.setting("sshServers.badges.production"),
+                                        ))
+                                    })
+                                    .when_some(auth_tag.as_deref(), |el, label| {
+                                        el.child(status_pill(t, PillTone::Accent, label))
+                                    })
+                                    .child(status_pill(t, status_badge.0, status_badge.1)),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(t.ui - 0.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-ink"))
-                                    .child(SharedString::from(srv.alias.clone())),
-                            )
-                            .when(tier_is_prod, |el| {
-                                el.child(status_pill(
-                                    t,
-                                    PillTone::Warning,
-                                    t.setting("sshServers.badges.production"),
-                                ))
-                            })
-                            .when_some(auth_tag.as_deref(), |el, label| {
-                                el.child(status_pill(t, PillTone::Accent, label))
-                            })
-                            .child(status_pill(t, status_badge.0, status_badge.1)),
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(t.ui - 2.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(SharedString::from(addr)),
+                            ),
                     )
-                    .child(
-                        div()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(t.ui - 2.))
-                            .text_color(t.c("shell-muted"))
-                            .child(SharedString::from(addr)),
-                    ),
+                    .child(actions),
             )
-            .child(actions)
+            .when_some(diag_message, |el, msg| {
+                el.child(
+                    col()
+                        .gap(px(4.))
+                        .pt(px(4.))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(t.ui - 1.5))
+                                        .text_color(t.c("settings-warn-ink"))
+                                        .child(SharedString::from(msg)),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .when(raw_err.is_some(), |r| {
+                                            r.child(ghost_btn(
+                                                t,
+                                                ("btn-ssh-err-toggle", idx),
+                                                if expanded {
+                                                    t.tr("Hide details", "收起详情")
+                                                } else {
+                                                    t.tr("Details", "详情")
+                                                },
+                                                cx,
+                                                move |this, _, cx| {
+                                                    if !this
+                                                        .live_ssh
+                                                        .expanded_errors
+                                                        .remove(&toggle_err_id)
+                                                    {
+                                                        this.live_ssh
+                                                            .expanded_errors
+                                                            .insert(toggle_err_id.clone());
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ))
+                                        })
+                                        .when(can_change_pw, |r| {
+                                            r.child(secondary_btn(
+                                                t,
+                                                ("btn-ssh-quick-pw", idx),
+                                                t.setting("sshServers.fix.changePassword"),
+                                                None,
+                                                cx,
+                                                move |this, window, cx| {
+                                                    this.open_ssh_quick_password(
+                                                        quick_pw_id.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            ))
+                                        })
+                                        .when(
+                                            self.live.is_some()
+                                                && srv.effective_status() == "signin_failed",
+                                            |r| {
+                                                r.child(ghost_btn(
+                                                    t,
+                                                    ("btn-ssh-change-signin", idx),
+                                                    t.setting("sshServers.fix.changeSignIn"),
+                                                    cx,
+                                                    move |this, window, cx| {
+                                                        this.open_ssh_server_form(
+                                                            Some(&srv_edit_diag),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ))
+                                            },
+                                        )
+                                        .when(self.live.is_some(), |r| {
+                                            r.child(secondary_btn(
+                                                t,
+                                                ("btn-ssh-recheck-srv", idx),
+                                                t.setting("sshServers.fix.checkAgain"),
+                                                None,
+                                                cx,
+                                                move |this, _, cx| {
+                                                    this.probe_ssh_servers(
+                                                        vec![recheck_id.clone()],
+                                                        true,
+                                                        cx,
+                                                    )
+                                                },
+                                            ))
+                                        }),
+                                ),
+                        )
+                        .when(expanded, |col_el| {
+                            col_el.when_some(raw_err, |inner, detail| {
+                                inner.child(
+                                    div()
+                                        .p(px(6.))
+                                        .rounded(px(6.))
+                                        .bg(t.c("bg-app"))
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(t.ui - 2.5))
+                                        .text_color(t.c("shell-muted"))
+                                        .child(SharedString::from(detail.to_owned())),
+                                )
+                            })
+                        }),
+                )
+            })
+            .when_some(quick_pw_panel, |el, panel| el.child(panel))
     }
 
     fn render_import_panel(&self, t: Theme, batch: &ImportBatch, cx: &mut Context<Self>) -> Div {
@@ -315,11 +556,10 @@ impl Workbench {
                             None,
                             cx,
                             move |this, _, cx| {
-                                if let Some(b) = this.live_ssh.import_batch.as_mut() {
-                                    if !b.selected.remove(&alias) {
-                                        b.selected.insert(alias.clone());
-                                    }
-                                    b.confirming = false;
+                                if let Some(b) = this.live_ssh.import_batch.as_mut()
+                                    && !b.selected.remove(&alias)
+                                {
+                                    b.selected.insert(alias.clone());
                                 }
                                 cx.notify();
                             },
@@ -349,41 +589,24 @@ impl Workbench {
             |this, tier, _, cx| {
                 if let Some(b) = this.live_ssh.import_batch.as_mut() {
                     b.tier = tier;
-                    b.confirming = false;
                 }
                 cx.notify();
             },
         );
-        let import_btn = if batch.confirming {
-            primary_btn(
-                t,
-                "btn-ssh-import-confirm",
-                t.tr("Confirm import", "确认导入"),
-                None,
-                cx,
-                |this, _, cx| this.confirm_import_ssh_config(cx),
-            )
-        } else {
-            primary_btn(
-                t,
-                "btn-ssh-import-stage",
-                &format!(
-                    "{} ({})",
-                    t.tr("Import selected", "导入所选"),
-                    batch.selected.len()
-                ),
-                None,
-                cx,
-                |this, _, cx| {
-                    if let Some(b) = this.live_ssh.import_batch.as_mut()
-                        && !b.selected.is_empty()
-                    {
-                        b.confirming = true;
-                        cx.notify();
-                    }
-                },
-            )
-        };
+        let can_import = !batch.selected.is_empty() && !self.live_ssh.busy();
+        let import_btn = primary_btn(
+            t,
+            "btn-ssh-import-confirm",
+            &format!(
+                "{} ({})",
+                t.tr("Import selected", "导入所选"),
+                batch.selected.len()
+            ),
+            None,
+            cx,
+            |this, _, cx| this.import_ssh_config(cx),
+        )
+        .when(!can_import, |el| el.opacity(0.5).cursor_default());
 
         box_el.child(
             row()
@@ -411,8 +634,8 @@ impl Workbench {
         let title = saved.map_or_else(
             || t.setting("sshServers.add.tabs.manual").to_owned(),
             |saved| {
-                t.setting("sshServers.edit.title")
-                    .replace("{{alias}}", &saved.alias)
+                t.setting("sshServers.editDialog.title")
+                    .replace("{{name}}", saved.display_name())
             },
         );
         let mut form = col()
@@ -437,6 +660,23 @@ impl Workbench {
                         .child(details::subtitle(t, server)),
                 )
             });
+
+        if let Some(name) = &self.live_ssh.name_input {
+            form = form.child(field_input(
+                t,
+                t.setting("sshServers.addDialog.name"),
+                name,
+                false,
+            ));
+            if draft.from_config {
+                form = form.child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("sshServers.editDialog.nameConfigHint")),
+                );
+            }
+        }
 
         if draft.from_config {
             if let Some(saved) = saved {
@@ -473,6 +713,7 @@ impl Workbench {
                         }),
                 );
             }
+            form = form.child(self.server_jump_field(snap, draft, cx));
         } else if let (Some(alias), Some(host), Some(port), Some(user)) = (
             &self.live_ssh.alias_input,
             &self.live_ssh.host_input,
@@ -492,6 +733,19 @@ impl Workbench {
                     host,
                     true,
                 ))
+                .when(draft.mode == ServerFormMode::Add, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(t.ui - 1.5))
+                            .text_color(t.c("shell-muted"))
+                            .child(match self.live_ssh.split_note.as_deref() {
+                                Some(src) => t
+                                    .setting("sshServers.addDialog.split")
+                                    .replace("{{source}}", src),
+                                None => t.setting("sshServers.addDialog.addressHint").to_owned(),
+                            }),
+                    )
+                })
                 .child(
                     row()
                         .gap(px(8.))
@@ -509,6 +763,58 @@ impl Workbench {
                         ))),
                 )
                 .child(self.server_jump_field(snap, draft, cx));
+        }
+        let editing_id = match &draft.mode {
+            ServerFormMode::Edit(id) => Some(id.as_str()),
+            ServerFormMode::Add => None,
+        };
+        if !draft.from_config
+            && let (Some(h_in), Some(u_in), Some(p_in)) = (
+                &self.live_ssh.host_input,
+                &self.live_ssh.user_input,
+                &self.live_ssh.port_input,
+            )
+        {
+            let h = h_in.read(cx).value().trim().to_lowercase();
+            let u = u_in.read(cx).value().trim().to_owned();
+            let p = p_in.read(cx).value().trim().parse::<u16>().unwrap_or(22);
+            if !h.is_empty()
+                && !u.is_empty()
+                && let Some(dup) = snap.servers.iter().find(|s| {
+                    editing_id != Some(s.id.as_str())
+                        && s.host.to_lowercase() == h
+                        && s.port == p
+                        && s.username == u
+                })
+            {
+                form = form.child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("settings-warn-ink"))
+                        .child(
+                            t.setting("sshServers.addDialog.duplicate")
+                                .replace("{{name}}", dup.display_name()),
+                        ),
+                );
+            }
+        }
+        if let Some(name_in) = &self.live_ssh.name_input {
+            let trimmed = name_in.read(cx).value().trim().to_lowercase();
+            if !trimmed.is_empty()
+                && let Some(taken) = snap.servers.iter().find(|s| {
+                    editing_id != Some(s.id.as_str()) && s.display_name().to_lowercase() == trimmed
+                })
+            {
+                form = form.child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("danger"))
+                        .child(
+                            t.setting("sshServers.addDialog.nameTaken")
+                                .replace("{{name}}", taken.display_name()),
+                        ),
+                );
+            }
         }
         form = form.child(self.server_group_field(cx));
         if let Some(note) = &self.live_ssh.note_input {
@@ -532,37 +838,13 @@ impl Workbench {
             |this, tier, _, cx| {
                 if let Some(d) = this.live_ssh.server_draft.as_mut() {
                     d.tier = tier;
-                    d.confirming = false;
                 }
                 cx.notify();
             },
         );
-        let signin_seg = segmented(
-            t,
-            "seg-ssh-srv-signin",
-            draft.sign_in,
-            &[
-                (SshSignIn::SshConfig, t.tr("SSH config", "系统 SSH 配置")),
-                (SshSignIn::Credential, t.tr("Credential", "凭据")),
-            ],
-            cx,
-            |this, sign_in, _, cx| {
-                if let Some(d) = this.live_ssh.server_draft.as_mut() {
-                    d.sign_in = sign_in;
-                    d.confirming = false;
-                }
-                cx.notify();
-            },
-        );
-        form = form.child(
-            row()
-                .flex_wrap()
-                .gap(px(8.))
-                .child(tier_seg)
-                .child(signin_seg),
-        );
-
-        form = form.child(self.server_credential_field(snap, draft, cx));
+        form = form
+            .child(row().flex_wrap().gap(px(8.)).child(tier_seg))
+            .child(self.render_inline_login_section(t, snap, draft, cx));
         if draft.tier == SshTier::Production {
             form = form.child(
                 div()
@@ -580,6 +862,160 @@ impl Workbench {
                 cx,
             ));
         }
+        if let Some(probe) = &self.live_ssh.draft_probe {
+            form = form.child(match &probe.phase {
+                DraftProbePhase::Connecting => row()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.c("bg-app"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-ink"))
+                            .child(t.setting("sshServers.addDialog.connecting")),
+                    )
+                    .child(ghost_btn(
+                        t,
+                        "btn-ssh-draft-cancel",
+                        t.setting("sshServers.actions.cancel"),
+                        cx,
+                        |this, _, cx| this.cancel_ssh_draft_probe(cx),
+                    )),
+                DraftProbePhase::HostKey {
+                    algorithm,
+                    fingerprint,
+                } => {
+                    let algo = algorithm.clone();
+                    let fp = fingerprint.clone();
+                    col()
+                        .p(px(10.))
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.c("settings-warn-bg"))
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 0.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("shell-ink"))
+                                .child(t.setting("sshServers.addDialog.firstTitle")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("shell-ink"))
+                                .child(t.setting("sshServers.addDialog.firstBody")),
+                        )
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(t.ui - 1.5))
+                                .text_color(t.c("shell-ink"))
+                                .child(SharedString::from(format!("{algorithm} {fingerprint}"))),
+                        )
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .flex_wrap()
+                                .child(primary_btn(
+                                    t,
+                                    "btn-ssh-draft-trust",
+                                    t.setting("sshServers.addDialog.trust"),
+                                    None,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.probe_ssh_draft(Some((algo.clone(), fp.clone())), cx)
+                                    },
+                                ))
+                                .child(ghost_btn(
+                                    t,
+                                    "btn-ssh-draft-hostkey-cancel",
+                                    t.setting("sshServers.actions.cancel"),
+                                    cx,
+                                    |this, _, cx| this.cancel_ssh_draft_probe(cx),
+                                )),
+                        )
+                }
+                DraftProbePhase::Mismatch {
+                    expected,
+                    received,
+                    algorithm,
+                } => col()
+                    .p(px(10.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(t.c("settings-warn-bg"))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("danger"))
+                            .child(t.setting("sshServers.addDialog.mismatchTitle")),
+                    )
+                    .child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(t.ui - 1.5))
+                            .text_color(t.c("shell-ink"))
+                            .child(SharedString::from(format!(
+                                "{} {}\n{} {} {}",
+                                t.setting("sshServers.fingerprint.expected"),
+                                expected.as_deref().unwrap_or("—"),
+                                t.setting("sshServers.fingerprint.received"),
+                                algorithm.as_deref().unwrap_or(""),
+                                received.as_deref().unwrap_or("—"),
+                            ))),
+                    )
+                    .child(row().child(ghost_btn(
+                        t,
+                        "btn-ssh-draft-mismatch-cancel",
+                        t.setting("sshServers.actions.cancel"),
+                        cx,
+                        |this, _, cx| this.cancel_ssh_draft_probe(cx),
+                    ))),
+                DraftProbePhase::Problem {
+                    auth_failed,
+                    message,
+                } => col()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.c("settings-warn-bg"))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c(if *auth_failed {
+                                "danger"
+                            } else {
+                                "settings-warn-ink"
+                            }))
+                            .child(SharedString::from(message.clone())),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .child(secondary_btn(
+                                t,
+                                "btn-ssh-draft-retry",
+                                t.setting("sshServers.addDialog.tryAgain"),
+                                None,
+                                cx,
+                                |this, _, cx| this.probe_ssh_draft(None, cx),
+                            ))
+                            .child(ghost_btn(
+                                t,
+                                "btn-ssh-draft-add-anyway",
+                                t.setting("sshServers.addDialog.addAnyway"),
+                                cx,
+                                |this, _, cx| this.submit_ssh_server_form(cx),
+                            )),
+                    ),
+            });
+        }
         if let Some(code) = form_error {
             form = form.child(
                 div()
@@ -589,34 +1025,71 @@ impl Workbench {
             );
         }
 
-        form.child(
-            row()
-                .justify_end()
-                .gap(px(8.))
-                .child(ghost_btn(
-                    t,
-                    "btn-ssh-srv-cancel",
-                    t.tr("Cancel", "取消"),
-                    cx,
-                    |this, _, cx| {
-                        this.live_ssh.server_draft = None;
-                        this.live_ssh.form_error = None;
-                        cx.notify();
-                    },
-                ))
-                .child(primary_btn(
+        let can_probe_draft = draft.mode == ServerFormMode::Add
+            && draft.sign_in == SshSignIn::Credential
+            && self
+                .live_ssh
+                .inline_login
+                .as_ref()
+                .map_or(draft.credential_id.is_some(), |l| l.can_probe(draft, cx));
+        let probing_draft = self
+            .live_ssh
+            .draft_probe
+            .as_ref()
+            .is_some_and(|p| p.phase == DraftProbePhase::Connecting);
+
+        let mut footer = row().flex_wrap().justify_end().gap(px(8.)).child(ghost_btn(
+            t,
+            "btn-ssh-srv-cancel",
+            t.tr("Cancel", "取消"),
+            cx,
+            |this, _, cx| {
+                this.cancel_ssh_draft_probe(cx);
+                this.live_ssh.server_draft = None;
+                this.live_ssh.inline_login = None;
+                this.live_ssh.split_note = None;
+                this.live_ssh.trusted_draft_key = None;
+                this.live_ssh.form_error = None;
+                cx.notify();
+            },
+        ));
+        if can_probe_draft {
+            footer = footer
+                .child(secondary_btn(
                     t,
                     "btn-ssh-srv-save",
-                    if draft.confirming {
-                        t.tr("Confirm save", "确认保存")
-                    } else {
-                        t.tr("Save server", "保存服务器")
-                    },
+                    t.tr("Save without checking", "直接保存"),
                     None,
                     cx,
                     |this, _, cx| this.submit_ssh_server_form(cx),
-                )),
-        )
+                ))
+                .child(
+                    primary_btn(
+                        t,
+                        "btn-ssh-srv-connect-add",
+                        if probing_draft {
+                            t.setting("sshServers.addDialog.connecting")
+                        } else {
+                            t.setting("sshServers.addDialog.connect")
+                        },
+                        None,
+                        cx,
+                        |this, _, cx| this.probe_ssh_draft(None, cx),
+                    )
+                    .when(probing_draft, |el| el.opacity(0.5).cursor_default()),
+                );
+        } else {
+            footer = footer.child(primary_btn(
+                t,
+                "btn-ssh-srv-save",
+                t.tr("Save server", "保存服务器"),
+                None,
+                cx,
+                |this, _, cx| this.submit_ssh_server_form(cx),
+            ));
+        }
+
+        form.child(footer)
     }
 
     fn render_cred_row(
@@ -624,11 +1097,10 @@ impl Workbench {
         t: Theme,
         idx: usize,
         cred: &SshCredential,
-        confirm: Option<&ConfirmAction>,
+        confirm: Option<&DeleteTarget>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let confirming =
-            matches!(confirm, Some(ConfirmAction::DeleteCredential(id)) if id == &cred.id);
+        let confirming = matches!(confirm, Some(DeleteTarget::Credential(id)) if id == &cred.id);
         let (used, encrypted) = self.live_ssh.snapshot.as_ref().map_or((0, false), |snap| {
             (
                 snap.servers
@@ -680,8 +1152,7 @@ impl Workbench {
                     false,
                     cx,
                     move |this, _, cx| {
-                        this.live_ssh.confirm =
-                            Some(ConfirmAction::DeleteCredential(cred_id.clone()));
+                        this.live_ssh.confirm = Some(DeleteTarget::Credential(cred_id.clone()));
                         cx.notify();
                     },
                 ))

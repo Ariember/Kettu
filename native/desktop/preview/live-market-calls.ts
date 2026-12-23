@@ -26,8 +26,9 @@ export type MarketCallHost = Pick<AgentHost, 'marketResult'>
 
 export interface MarketAccountBridge {
   cloudEnabled(): boolean
+  catalogEnabled?(): boolean
   isClosed(): boolean
-  marketFetch(url: string, init: RequestInit): Promise<Response>
+  marketFetch(url: string, init: RequestInit, anonymous?: boolean): Promise<Response>
   withAccessToken<T>(
     call: (token: string) => Promise<T>,
     refused: (error: unknown) => boolean,
@@ -243,7 +244,11 @@ export class LiveMarketCalls {
   // existing authenticated, origin-restricted account bridge for its files.
   themeClient(): import('../../../src/host-services/themes').ThemeMarketClient {
     return {
-      cloudEnabled: () => !this.closed && this.getAccount?.().cloudEnabled() === true,
+      cloudEnabled: () => {
+        if (this.closed) return false
+        const account = this.getAccount?.()
+        return !!account && (account.catalogEnabled?.() ?? account.cloudEnabled())
+      },
       call: (call) =>
         new Promise<MarketCallAnswer>((resolve) => {
           this.handleMarketCall({ marketResult: (_, answer) => resolve(answer) }, 0, call)
@@ -332,35 +337,46 @@ export class LiveMarketCalls {
         settle({ error: { ...UNAVAILABLE_FAILURE } })
         return
       }
-      const guardedFetch: Fetch = async (url, init) => {
-        if (this.closed || account.isClosed() || !account.cloudEnabled()) {
-          throw new MarketApiError({ ...UNAVAILABLE_FAILURE })
+      const catalogEnabled = () =>
+        !this.closed &&
+        !account.isClosed() &&
+        (account.catalogEnabled?.() ?? account.cloudEnabled())
+      const guardedFetch =
+        (anonymous: boolean): Fetch =>
+        async (url, init) => {
+          if (
+            this.closed ||
+            account.isClosed() ||
+            !(anonymous ? catalogEnabled() : account.cloudEnabled())
+          ) {
+            throw new MarketApiError({ ...UNAVAILABLE_FAILURE })
+          }
+          const parsed = URL.parse(url)
+          if (
+            !parsed ||
+            parsed.origin !== this.baseOrigin ||
+            !url.startsWith(`${this.base}${MARKET_API_PREFIX}`)
+          ) {
+            throw new MarketApiError({ ...INVALID_FAILURE })
+          }
+          const signal = init.signal
+            ? AbortSignal.any([this.shutdown.signal, init.signal])
+            : this.shutdown.signal
+          const requestInit: RequestInit = { ...init, signal }
+          try {
+            return this.customFetch
+              ? await this.customFetch(url, requestInit)
+              : await account.marketFetch(url, requestInit, anonymous)
+          } catch {
+            throw new Error(NETWORK_FAILURE.message)
+          }
         }
-        const parsed = URL.parse(url)
-        if (
-          !parsed ||
-          parsed.origin !== this.baseOrigin ||
-          !url.startsWith(`${this.base}${MARKET_API_PREFIX}`)
-        ) {
-          throw new MarketApiError({ ...INVALID_FAILURE })
-        }
-        const signal = init.signal
-          ? AbortSignal.any([this.shutdown.signal, init.signal])
-          : this.shutdown.signal
-        const requestInit: RequestInit = { ...init, signal }
-        try {
-          return this.customFetch
-            ? await this.customFetch(url, requestInit)
-            : await account.marketFetch(url, requestInit)
-        } catch {
-          throw new Error(NETWORK_FAILURE.message)
-        }
-      }
 
       try {
         const answer = await runMarketCall(call, {
           base: this.base,
-          fetch: guardedFetch,
+          fetch: guardedFetch(false),
+          anonymousFetch: guardedFetch(true),
           withToken: async (run) => {
             try {
               return await account.withAccessToken(
@@ -379,7 +395,7 @@ export class LiveMarketCalls {
             }
           },
           signedOut: isNotSignedInError,
-          allowAnonymous: () => !this.closed && !account.isClosed() && account.cloudEnabled(),
+          allowAnonymous: catalogEnabled,
         })
         if (this.closed || account.isClosed()) {
           settle({ error: { ...UNAVAILABLE_FAILURE } })

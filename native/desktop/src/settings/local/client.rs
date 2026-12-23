@@ -540,9 +540,225 @@ fn clear_browsing_data(this: &Workbench, cx: &mut Context<Workbench>) -> Statefu
     button
 }
 
+const BROUGHT_SHOWN: usize = 3;
+
+fn brought_browser_name(browser: &str) -> &str {
+    match browser {
+        "chrome" => "Chrome",
+        "edge" => "Edge",
+        "brave" => "Brave",
+        "arc" => "Arc",
+        "firefox" => "Firefox",
+        "safari" => "Safari",
+        other => other,
+    }
+}
+
+fn format_brought_date(at_ms: u64, zh: bool) -> String {
+    // Civil date conversion from Unix days (Howard Hinnant's algorithm).
+    let days = (at_ms / 86_400_000) as i64 + 719_468;
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if zh {
+        format!("{month}月{day}日")
+    } else {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let name = MONTHS[(month as usize).saturating_sub(1).min(11)];
+        format!("{name} {day}")
+    }
+}
+
+fn sign_ins_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let rows = this.settings.row_state();
+    let prefs = &this.live_settings.preferences;
+    let pending = prefs.brought_request.is_some();
+    let mut block = card(t, false).child(browser_item(
+        this,
+        ("bring-sign-ins", true),
+        "BrowserIcon",
+        t.setting("browser.signIns.name"),
+        t.setting("browser.signIns.description"),
+        unavailable_action(
+            t,
+            "browser-disabled-sign-ins",
+            t.setting("browser.signIns.button"),
+        ),
+    ));
+
+    if prefs.brought_failed {
+        let retry = row()
+            .id("brought-sites")
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(12.))
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("danger"))
+                    .child(t.tr(
+                        "Could not read brought sign-ins.",
+                        "无法读取已迁入的登录状态。",
+                    )),
+            )
+            .child(secondary_btn(
+                t,
+                "browser-brought-retry",
+                t.setting("projectConfig.retry"),
+                None,
+                cx,
+                |this, _, cx| this.request_brought_sites(None, cx),
+            ));
+        return block.child(rows.apply(
+            retry,
+            "brought-sites",
+            t,
+            false,
+            t.setting("browser.groups.signIns"),
+        ));
+    }
+
+    let sites = prefs
+        .brought_sites
+        .as_ref()
+        .map(|list| list.sites.as_slice())
+        .unwrap_or_default();
+    if sites.is_empty() {
+        return block;
+    }
+
+    let visible_count = if prefs.show_all_brought {
+        sites.len()
+    } else {
+        sites.len().min(BROUGHT_SHOWN)
+    };
+    let mut list = col().id("brought-sites");
+    for (idx, site) in sites.iter().take(visible_count).enumerate() {
+        let site_name = site.site.clone();
+        let subtitle = t
+            .setting("browser.signIns.from")
+            .replace("{{browser}}", brought_browser_name(&site.browser))
+            .replace("{{profile}}", &site.profile)
+            .replace("{{date}}", &format_brought_date(site.at, t.zh));
+        let remove = secondary_btn(
+            t,
+            ("brought-site-remove", idx),
+            t.setting("browser.signIns.remove"),
+            None,
+            cx,
+            move |this, _, cx| {
+                if !pending {
+                    this.request_brought_sites(Some(site_name.clone()), cx);
+                }
+            },
+        )
+        .when(pending, |el| el.opacity(0.5).cursor_default());
+        let label = row()
+            .when(!rows.narrow, |el| el.flex_1())
+            .min_w_0()
+            .gap(px(12.))
+            .child(
+                row()
+                    .size(px(24.))
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon("Globe02Icon", 18., t.c("shell-muted"))),
+            )
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(t.ui))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("shell-strong"))
+                            .child(site.site.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(t.ui - 1.))
+                            .line_height(px(16.))
+                            .text_color(t.c("shell-muted"))
+                            .child(subtitle),
+                    ),
+            );
+        let line = if rows.narrow {
+            col()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(12.))
+                .child(label)
+                .child(row().flex_wrap().child(remove))
+        } else {
+            row()
+                .min_h(px(56.))
+                .py(px(10.))
+                .pl(px(16.))
+                .pr(px(12.))
+                .gap(px(12.))
+                .justify_between()
+                .child(label)
+                .child(remove.flex_none())
+        };
+        list = list.child(rows.apply_item(
+            line.id(("brought-site", idx)),
+            "brought-sites",
+            t,
+            false,
+            &site.site,
+            &site.site,
+        ));
+    }
+
+    if sites.len() > BROUGHT_SHOWN {
+        let more_label = if prefs.show_all_brought {
+            t.setting("browser.signIns.showFewer").to_owned()
+        } else {
+            t.setting("browser.signIns.showAll")
+                .replace("{{count}}", &sites.len().to_string())
+        };
+        list = list.child(
+            row()
+                .id("brought-more")
+                .px(px(16.))
+                .py(px(8.))
+                .border_t(px(0.5))
+                .border_color(t.c("border-subtle"))
+                .child(ghost_btn(
+                    t,
+                    "brought-more-btn",
+                    &more_label,
+                    cx,
+                    |this, _, cx| this.toggle_show_all_brought(cx),
+                )),
+        );
+    }
+
+    block = block.child(rows.apply(
+        list,
+        "brought-sites",
+        t,
+        true,
+        t.setting("browser.groups.signIns"),
+    ));
+    block
+}
+
 pub(in crate::settings) fn browser(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     this.load_default_browser(cx);
     this.ensure_browser_connection(cx);
+    this.ensure_brought_sites(cx);
     let t = this.theme;
     col()
         .child(page_header(
@@ -573,18 +789,7 @@ pub(in crate::settings) fn browser(this: &mut Workbench, cx: &mut Context<Workbe
             None,
             None,
         ))
-        .child(card(t, false).child(browser_item(
-            this,
-            ("bring-sign-ins", true),
-            "BrowserIcon",
-            t.setting("browser.signIns.name"),
-            t.setting("browser.signIns.description"),
-            unavailable_action(
-                t,
-                "browser-disabled-sign-ins",
-                t.setting("browser.signIns.button"),
-            ),
-        )))
+        .child(sign_ins_card(this, cx))
         .child(group_head(
             t,
             t.setting("browser.groups.links"),
@@ -615,4 +820,17 @@ pub(in crate::settings) fn browser(this: &mut Workbench, cx: &mut Context<Workbe
 
 pub(super) fn cloud_sync(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     this.render_live_cloud_sync(cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{brought_browser_name, format_brought_date};
+
+    #[test]
+    fn formats_brought_site_browser_and_date() {
+        assert_eq!(brought_browser_name("chrome"), "Chrome");
+        assert_eq!(brought_browser_name("arc"), "Arc");
+        assert_eq!(format_brought_date(1_700_000_000_000, false), "Nov 14");
+        assert_eq!(format_brought_date(1_700_000_000_000, true), "11月14日");
+    }
 }

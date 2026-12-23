@@ -23,6 +23,46 @@ pub(crate) struct ResolvedWorkspaceFile {
     pub(crate) line: Option<u32>,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedAgentFile {
+    pub(crate) absolute_path: String,
+    pub(crate) relative_path: String,
+    pub(crate) line: Option<u32>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutsideTarget {
+    pub(crate) path: String,
+    pub(crate) line: Option<u32>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkResolution {
+    InWorkspace(ResolvedWorkspaceFile),
+    InAgentFolder(ResolvedAgentFile),
+    OutsideCandidate(OutsideTarget),
+    Rejected(RejectReason),
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkClickTarget {
+    FilesPane,
+    DefaultApp,
+}
+
+#[allow(dead_code)]
+pub(crate) fn file_link_click_target(local_available: bool, mod_key: bool) -> LinkClickTarget {
+    if local_available && mod_key {
+        LinkClickTarget::DefaultApp
+    } else {
+        LinkClickTarget::FilesPane
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RejectReason {
     UnsupportedScheme,
@@ -425,6 +465,7 @@ pub(crate) fn is_explicit_code_file_path(raw: &str) -> bool {
     parse_explicit_code_file(raw).is_some()
 }
 
+#[allow(dead_code)]
 pub(crate) fn resolve_in_workspace(
     target: &LocalTarget,
     workspace_root: &str,
@@ -478,6 +519,186 @@ fn resolve_in_workspace_for(
         relative_path: checked,
         line: target.line,
     })
+}
+
+/// Resolves an absolute or `file://` target inside a session agent's own read-only folder
+/// (for example `~/.gemini/antigravity-cli/brain/<sessionId>`). Never traverses out of it.
+#[allow(dead_code)]
+pub(crate) fn resolve_agent_file(
+    target: &LocalTarget,
+    agent_folder: &str,
+) -> Option<ResolvedAgentFile> {
+    resolve_agent_file_for(target, agent_folder, cfg!(windows))
+}
+
+#[allow(dead_code)]
+fn resolve_agent_file_for(
+    target: &LocalTarget,
+    agent_folder: &str,
+    case_insensitive: bool,
+) -> Option<ResolvedAgentFile> {
+    if has_unsafe_chars(agent_folder) {
+        return None;
+    }
+    let trimmed = agent_folder.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = trimmed.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    let raw_path = target.path.as_str();
+    let is_abs = raw_path.starts_with('/') || is_windows_drive_path(raw_path);
+    if !is_abs {
+        return None;
+    }
+    let prefix = raw_path.get(..root.len())?;
+    let matches = if case_insensitive {
+        prefix.eq_ignore_ascii_case(root)
+    } else {
+        prefix == root
+    };
+    if !matches {
+        return None;
+    }
+    let relative = raw_path.get(root.len()..)?.strip_prefix('/')?;
+    validate_relative_segments(relative).ok()?;
+    Some(ResolvedAgentFile {
+        absolute_path: format!("{root}/{relative}"),
+        relative_path: relative.to_owned(),
+        line: target.line,
+    })
+}
+
+/// Extracts an outside-project path candidate (`/...`, `C:/...`, `~/...`, `file:///...`)
+/// suitable for host `files.statOutside` probing, while rejecting UNC/device/traversal/control paths.
+#[allow(dead_code)]
+pub(crate) fn parse_outside_target(raw: &str) -> Option<OutsideTarget> {
+    if has_unsafe_chars(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_LINK_LEN || trimmed.contains("<redacted>") {
+        return None;
+    }
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with(r"\??\")
+        || trimmed.contains('?')
+        || has_blocked_percent_escape(trimmed)
+    {
+        return None;
+    }
+    if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+    {
+        let parsed = parse_file_uri(trimmed).ok()?;
+        let normalized = parsed.path;
+        if !(normalized.starts_with('/') || is_windows_drive_path(&normalized)) {
+            return None;
+        }
+        let check_part = if is_windows_drive_path(&normalized) {
+            &normalized[3..]
+        } else {
+            normalized.trim_start_matches('/')
+        };
+        if !check_part.is_empty() {
+            validate_relative_segments(check_part.trim_end_matches('/')).ok()?;
+        }
+        return Some(OutsideTarget {
+            path: normalized,
+            line: parsed.line,
+        });
+    }
+    if has_mixed_separators(trimmed) {
+        return None;
+    }
+    if !is_windows_drive_path(trimmed) && split_uri_scheme(trimmed).is_some() {
+        return None;
+    }
+    let (without_frag, frag_line) = match trimmed.split_once('#') {
+        Some((before, frag)) => (before, Some(parse_line_fragment(frag)?)),
+        None => (trimmed, None),
+    };
+    let (clean_path, colon_line) = strip_colon_line_suffix(without_frag);
+    if frag_line.is_some() && colon_line.is_some() {
+        return None;
+    }
+    let normalized = clean_path.replace('\\', "/");
+    let is_home = normalized == "~" || normalized.starts_with("~/");
+    let is_abs = normalized.starts_with('/') || is_windows_drive_path(&normalized);
+    if !is_home && !is_abs {
+        return None;
+    }
+    let check_part = if let Some(rest) = normalized.strip_prefix("~/") {
+        rest
+    } else if normalized == "~" {
+        ""
+    } else if is_windows_drive_path(&normalized) {
+        &normalized[3..]
+    } else {
+        normalized.trim_start_matches('/')
+    };
+    if !check_part.is_empty() {
+        validate_relative_segments(check_part.trim_end_matches('/')).ok()?;
+    }
+    Some(OutsideTarget {
+        path: normalized,
+        line: frag_line.or(colon_line),
+    })
+}
+
+/// Classifies a local reference against the workspace root, the optional session agent folder,
+/// and validated outside-project candidates.
+#[allow(dead_code)]
+pub(crate) fn resolve_link_scope(
+    raw: &str,
+    workspace_root: &str,
+    agent_folder: Option<&str>,
+) -> LinkResolution {
+    resolve_link_scope_for(raw, workspace_root, agent_folder, cfg!(windows))
+}
+
+#[allow(dead_code)]
+fn resolve_link_scope_for(
+    raw: &str,
+    workspace_root: &str,
+    agent_folder: Option<&str>,
+    case_insensitive: bool,
+) -> LinkResolution {
+    match classify_link(raw) {
+        LinkIntent::Local(target) => {
+            match resolve_in_workspace_for(&target, workspace_root, case_insensitive) {
+                Ok(in_ws) => LinkResolution::InWorkspace(in_ws),
+                Err(reason) => {
+                    if let Some(af) = agent_folder
+                        && let Some(agent_file) =
+                            resolve_agent_file_for(&target, af, case_insensitive)
+                    {
+                        return LinkResolution::InAgentFolder(agent_file);
+                    }
+                    if reason == RejectReason::OutsideWorkspace
+                        && let Some(outside) = parse_outside_target(raw)
+                    {
+                        return LinkResolution::OutsideCandidate(outside);
+                    }
+                    LinkResolution::Rejected(reason)
+                }
+            }
+        }
+        LinkIntent::Rejected(RejectReason::OutsideWorkspace) => {
+            if let Some(outside) = parse_outside_target(raw) {
+                LinkResolution::OutsideCandidate(outside)
+            } else {
+                LinkResolution::Rejected(RejectReason::OutsideWorkspace)
+            }
+        }
+        LinkIntent::Rejected(reason) => LinkResolution::Rejected(reason),
+        LinkIntent::Web => LinkResolution::Rejected(RejectReason::UnsupportedScheme),
+    }
 }
 
 #[cfg(test)]
@@ -659,5 +880,91 @@ mod tests {
                 "expected non-clickable code header for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn resolves_agent_folder_and_outside_candidates_safely() {
+        let brain_posix = "/Users/dev/.gemini/antigravity-cli/brain/sess-1";
+        assert_eq!(
+            resolve_link_scope_for(
+                "/Users/dev/.gemini/antigravity-cli/brain/sess-1/plan.md:14",
+                "/work/repo",
+                Some(brain_posix),
+                false,
+            ),
+            LinkResolution::InAgentFolder(ResolvedAgentFile {
+                absolute_path: "/Users/dev/.gemini/antigravity-cli/brain/sess-1/plan.md".into(),
+                relative_path: "plan.md".into(),
+                line: Some(14),
+            })
+        );
+        let brain_win = r"C:\Users\dev\.gemini\antigravity-cli\brain\sess-2";
+        assert_eq!(
+            resolve_link_scope_for(
+                r"c:\users\dev\.gemini\antigravity-cli\brain\sess-2\walkthrough.md#L5",
+                r"E:\code\Kettu",
+                Some(brain_win),
+                true,
+            ),
+            LinkResolution::InAgentFolder(ResolvedAgentFile {
+                absolute_path: "C:/Users/dev/.gemini/antigravity-cli/brain/sess-2/walkthrough.md"
+                    .into(),
+                relative_path: "walkthrough.md".into(),
+                line: Some(5),
+            })
+        );
+        // Outside absolute and home paths become OutsideCandidate for host statOutside verification.
+        assert_eq!(
+            resolve_link_scope_for("~/notes/todo.md:8", "/work/repo", Some(brain_posix), false),
+            LinkResolution::OutsideCandidate(OutsideTarget {
+                path: "~/notes/todo.md".into(),
+                line: Some(8),
+            })
+        );
+        assert_eq!(
+            resolve_link_scope_for(
+                "/opt/docs/guide.pdf",
+                "/work/repo",
+                Some(brain_posix),
+                false,
+            ),
+            LinkResolution::OutsideCandidate(OutsideTarget {
+                path: "/opt/docs/guide.pdf".into(),
+                line: None,
+            })
+        );
+        // Traversal, prefix collision, UNC, device paths, and .git stay rejected.
+        for bad in [
+            "/Users/dev/.gemini/antigravity-cli/brain/sess-1/../sess-2/plan.md",
+            "/Users/dev/.gemini/antigravity-cli/brain/sess-10/plan.md",
+            r"\\server\share\notes.md",
+            r"\??\C:\Windows\System32\cmd.exe",
+            "~/../etc/passwd",
+            "/opt/repo/.git/config",
+        ] {
+            let res = resolve_link_scope_for(bad, "/work/repo", Some(brain_posix), false);
+            assert!(
+                !matches!(res, LinkResolution::InAgentFolder(_)),
+                "must not resolve as agent file: {bad}"
+            );
+            if bad != "/Users/dev/.gemini/antigravity-cli/brain/sess-10/plan.md" {
+                assert!(
+                    matches!(res, LinkResolution::Rejected(_)),
+                    "must reject unsafe outside path: {bad}, got {res:?}"
+                );
+            }
+        }
+        assert_eq!(
+            file_link_click_target(true, false),
+            LinkClickTarget::FilesPane
+        );
+        assert_eq!(
+            file_link_click_target(true, true),
+            LinkClickTarget::DefaultApp
+        );
+        assert_eq!(
+            file_link_click_target(false, true),
+            LinkClickTarget::FilesPane
+        );
     }
 }

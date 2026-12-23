@@ -1,4 +1,11 @@
-use super::Failure;
+use super::{
+    Failure,
+    media::{
+        AudioDoc, DocxBlock, DocxPreview, OfficeDoc, PdfDoc, PdfPage, PptxPreview, SheetPreview,
+        SlidePreview, VideoDoc, XlsxPreview, decode_audio_wire,
+    },
+    media_audio::MAX_AUDIO_PREVIEW_BYTES,
+};
 use crate::base64::decode_base64;
 use gpui::{Image, ImageFormat, SharedString};
 use serde::Deserialize;
@@ -8,10 +15,154 @@ use std::sync::Arc;
 pub(crate) const IMAGE_PREVIEW_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8_192;
 pub(crate) const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+#[allow(dead_code)]
+pub(crate) const DEFAULT_FILE_READ_LIMIT: u64 = 1024 * 1024;
+#[allow(dead_code)]
+pub(crate) const HTML_PREVIEW_LIMIT: u64 = 10_000_000;
+#[allow(dead_code)]
+pub(crate) const HTML_PREVIEW_WARN_BYTES: u64 = 2_000_000;
+#[allow(dead_code)]
+pub(crate) const PANE_FIT_MARGIN: f32 = 24.0;
 const MAX_INSPECT_CHUNKS: usize = 128;
 const ZOOM_STEPS: &[u16] = &[25, 50, 75, 100, 125, 150, 200, 300, 400];
 const MIN_ZOOM: u16 = 25;
 const MAX_ZOOM: u16 = 400;
+
+#[allow(dead_code)]
+pub(crate) fn is_html_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_svg_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("svg"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn file_read_limit(path: &str) -> u64 {
+    if is_html_path(path) {
+        HTML_PREVIEW_LIMIT
+    } else {
+        DEFAULT_FILE_READ_LIMIT
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_large_html_preview(path: &str, size: u64) -> bool {
+    is_html_path(path) && size > HTML_PREVIEW_WARN_BYTES && size <= HTML_PREVIEW_LIMIT
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageSurface {
+    Checkerboard,
+    Canvas,
+}
+
+#[allow(dead_code)]
+pub(crate) fn image_surface(path: &str) -> ImageSurface {
+    match path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg" | "bmp") => ImageSurface::Canvas,
+        _ => ImageSurface::Checkerboard,
+    }
+}
+
+/// Interactive image viewport supporting dynamic stage-fit sizing, 100% toggle, and clamped pan.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ImageViewport {
+    pub zoom_pct: Option<u16>,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+#[allow(dead_code)]
+impl ImageViewport {
+    pub(crate) fn display_size(&self, natural: (u32, u32), stage: (f32, f32)) -> (f32, f32) {
+        let iw = (natural.0 as f32).max(1.0);
+        let ih = (natural.1 as f32).max(1.0);
+        let scale = match self.zoom_pct {
+            Some(pct) => f32::from(pct.clamp(MIN_ZOOM, MAX_ZOOM)) / 100.0,
+            None => {
+                let avail_w = (stage.0 - PANE_FIT_MARGIN * 2.0).max(64.0);
+                let avail_h = (stage.1 - PANE_FIT_MARGIN * 2.0).max(64.0);
+                (avail_w / iw).min(avail_h / ih).min(1.0)
+            }
+        };
+        (
+            (iw * scale).round().max(16.0),
+            (ih * scale).round().max(16.0),
+        )
+    }
+
+    pub(crate) fn toggle_actual_size(&mut self) {
+        if self.zoom_pct == Some(100) {
+            self.zoom_pct = None;
+        } else {
+            self.zoom_pct = Some(100);
+        }
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+    }
+
+    pub(crate) fn step_zoom(&mut self, zoom_in: bool) {
+        let current = self.zoom_pct.unwrap_or(100);
+        let next = if zoom_in {
+            ZOOM_STEPS
+                .iter()
+                .copied()
+                .find(|&step| step > current)
+                .unwrap_or(MAX_ZOOM)
+        } else {
+            ZOOM_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&step| step < current)
+                .unwrap_or(MIN_ZOOM)
+        };
+        self.zoom_pct = Some(next);
+    }
+
+    pub(crate) fn pan_by(&mut self, dx: f32, dy: f32, natural: (u32, u32), stage: (f32, f32)) {
+        let (dw, dh) = self.display_size(natural, stage);
+        let max_x = ((dw - stage.0) * 0.5).max(0.0);
+        let max_y = ((dh - stage.1) * 0.5).max(0.0);
+        self.pan_x = (self.pan_x + dx).clamp(-max_x, max_x);
+        self.pan_y = (self.pan_y + dy).clamp(-max_y, max_y);
+    }
+
+    pub(crate) fn is_zoomed(&self, natural: (u32, u32), stage: (f32, f32)) -> bool {
+        let (dw, dh) = self.display_size(natural, stage);
+        dw > stage.0 + 1.0 || dh > stage.1 + 1.0
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_html_preview_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://localhost:"));
+    let Some(after_host) = rest else {
+        return false;
+    };
+    let Some((port, path)) = after_host.split_once('/') else {
+        return false;
+    };
+    !port.is_empty()
+        && port.len() <= 5
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+        && !path
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -98,11 +249,52 @@ pub(crate) enum DecodedPreview {
         redacted: bool,
     },
     Image(ImageDoc),
+    Audio(AudioDoc),
+    Video(VideoDoc),
+    Pdf(PdfDoc),
+    Office(OfficeDoc),
     Media(MediaDoc),
     Binary(u64),
     TooLarge {
         size: u64,
         limit: Option<u64>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "format", rename_all = "lowercase")]
+enum WireOffice {
+    #[serde(rename_all = "camelCase")]
+    Docx {
+        size: u64,
+        #[serde(default)]
+        blocks: Vec<DocxBlock>,
+        #[serde(default)]
+        tables: Vec<Vec<Vec<String>>>,
+        #[serde(default)]
+        headings: usize,
+        #[serde(default)]
+        table_count: usize,
+        #[serde(default)]
+        truncated: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Xlsx {
+        size: u64,
+        #[serde(default)]
+        sheets: Vec<SheetPreview>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Pptx {
+        size: u64,
+        #[serde(default)]
+        slides: Vec<SlidePreview>,
+        #[serde(default)]
+        total_slides: usize,
+        #[serde(default)]
+        truncated: bool,
     },
 }
 
@@ -125,6 +317,47 @@ enum WirePreview {
         height: Option<u32>,
         data: String,
     },
+    Audio {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        size: u64,
+        data: String,
+    },
+    Video {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        size: u64,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(rename = "durationMs", default)]
+        duration_ms: Option<u64>,
+        #[serde(rename = "videoCodec", default)]
+        video_codec: Option<String>,
+        #[serde(rename = "audioCodec", default)]
+        audio_codec: Option<String>,
+        #[serde(default)]
+        container: String,
+    },
+    Pdf {
+        size: u64,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        author: Option<String>,
+        #[serde(rename = "pageCount", default)]
+        page_count: usize,
+        #[serde(default)]
+        pages: Vec<PdfPage>,
+        #[serde(default)]
+        encrypted: bool,
+        #[serde(default)]
+        truncated: bool,
+    },
+    Office(WireOffice),
     Media {
         #[serde(rename = "mediaKind")]
         media_kind: MediaKind,
@@ -223,6 +456,118 @@ pub(crate) fn decode_preview(value: Value) -> Result<DecodedPreview, Failure> {
         }),
         WirePreview::Binary { size } => Ok(DecodedPreview::Binary(size)),
         WirePreview::TooLarge { size, limit } => Ok(DecodedPreview::TooLarge { size, limit }),
+        WirePreview::Audio {
+            mime_type,
+            size,
+            data,
+        } => {
+            if size > MAX_AUDIO_PREVIEW_BYTES as u64 {
+                return Ok(DecodedPreview::Media(MediaDoc {
+                    media_kind: MediaKind::Audio,
+                    mime_type: mime_type.into(),
+                    size,
+                    dimensions: None,
+                    limit: Some(MAX_AUDIO_PREVIEW_BYTES as u64),
+                    reason: PreviewReason::TooLarge,
+                }));
+            }
+            match decode_audio_wire(mime_type.clone(), size, data) {
+                Some(audio) => Ok(DecodedPreview::Audio(audio)),
+                None => Ok(DecodedPreview::Media(MediaDoc {
+                    media_kind: MediaKind::Audio,
+                    mime_type: mime_type.into(),
+                    size,
+                    dimensions: None,
+                    limit: None,
+                    reason: PreviewReason::Unsupported,
+                })),
+            }
+        }
+        WirePreview::Video {
+            mime_type,
+            size,
+            width,
+            height,
+            duration_ms,
+            video_codec,
+            audio_codec,
+            container,
+        } => Ok(DecodedPreview::Video(VideoDoc {
+            mime_type: mime_type.into(),
+            size,
+            dimensions: width.zip(height).filter(|&(w, h)| w > 0 && h > 0),
+            duration_ms,
+            video_codec: video_codec.map(SharedString::from),
+            audio_codec: audio_codec.map(SharedString::from),
+            container: if container.is_empty() {
+                "VIDEO".into()
+            } else {
+                container.into()
+            },
+        })),
+        WirePreview::Pdf {
+            size,
+            version,
+            title,
+            author,
+            page_count,
+            pages,
+            encrypted,
+            truncated,
+        } => Ok(DecodedPreview::Pdf(PdfDoc {
+            size,
+            version: version.map(SharedString::from),
+            title: title.map(SharedString::from),
+            author: author.map(SharedString::from),
+            page_count,
+            pages,
+            active_page: 0,
+            encrypted,
+            truncated,
+        })),
+        WirePreview::Office(office) => {
+            let doc = match office {
+                WireOffice::Docx {
+                    size,
+                    blocks,
+                    tables,
+                    headings,
+                    table_count,
+                    truncated,
+                } => OfficeDoc::Docx(DocxPreview {
+                    size,
+                    blocks,
+                    tables,
+                    headings,
+                    table_count,
+                    truncated,
+                }),
+                WireOffice::Xlsx {
+                    size,
+                    sheets,
+                    truncated,
+                } => OfficeDoc::Xlsx(XlsxPreview {
+                    size,
+                    sheets,
+                    active_sheet: 0,
+                    truncated,
+                }),
+                WireOffice::Pptx {
+                    size,
+                    slides,
+                    total_slides,
+                    truncated,
+                } => OfficeDoc::Pptx(PptxPreview {
+                    size,
+                    slides,
+                    total_slides,
+                    active_slide: 0,
+                    show_notes: false,
+                    truncated,
+                }),
+            };
+            Ok(DecodedPreview::Office(doc))
+        }
         WirePreview::Media {
             media_kind,
             mime_type,
@@ -710,8 +1055,35 @@ mod tests {
         assert!(is_media_preview_path("docs/spec.pdf"));
         assert!(is_media_preview_path("clips/demo.mp4"));
         assert!(!is_media_preview_path("assets/icon.svg"));
+        assert!(is_svg_path("assets/icon.SVG"));
         assert!(!is_media_preview_path("src/main.rs"));
         assert!(!is_media_preview_path("README"));
+
+        assert!(is_html_path("demo/index.HTML"));
+        assert_eq!(file_read_limit("demo/index.html"), HTML_PREVIEW_LIMIT);
+        assert_eq!(file_read_limit("src/main.rs"), DEFAULT_FILE_READ_LIMIT);
+        assert!(is_large_html_preview("page.html", 3_000_000));
+        assert!(!is_large_html_preview("page.html", 500_000));
+        assert!(!is_large_html_preview("notes.txt", 3_000_000));
+
+        assert_eq!(image_surface("photo.jpg"), ImageSurface::Canvas);
+        assert_eq!(image_surface("logo.png"), ImageSurface::Checkerboard);
+
+        let mut vp = ImageViewport::default();
+        assert_eq!(vp.display_size((1000, 500), (548.0, 448.0)), (500.0, 250.0));
+        vp.toggle_actual_size();
+        assert_eq!(vp.zoom_pct, Some(100));
+        assert!(vp.is_zoomed((1000, 500), (548.0, 448.0)));
+        vp.pan_by(999.0, -999.0, (1000, 500), (548.0, 448.0));
+        assert!(vp.pan_x <= 226.0 && vp.pan_y >= -26.0);
+        vp.toggle_actual_size();
+        assert_eq!(vp.zoom_pct, None);
+
+        assert!(validate_html_preview_url(
+            "http://127.0.0.1:43210/preview/index.html"
+        ));
+        assert!(!validate_html_preview_url("https://example.com/index.html"));
+        assert!(!validate_html_preview_url("http://127.0.0.1:0/index.html"));
     }
 
     #[test]
@@ -814,5 +1186,88 @@ mod tests {
                 limit: Some(1_048_576)
             }
         ));
+    }
+
+    #[test]
+    fn decodes_rich_video_pdf_and_office_previews() {
+        let video = decode_preview(json!({
+            "kind": "video",
+            "mimeType": "video/mp4",
+            "size": 1024,
+            "width": 1920,
+            "height": 1080,
+            "durationMs": 4500,
+            "videoCodec": "H.264",
+            "audioCodec": "AAC",
+            "container": "MP4"
+        }))
+        .unwrap();
+        assert!(matches!(
+            video,
+            DecodedPreview::Video(VideoDoc {
+                dimensions: Some((1920, 1080)),
+                duration_ms: Some(4500),
+                ..
+            })
+        ));
+
+        let pdf = decode_preview(json!({
+            "kind": "pdf",
+            "mimeType": "application/pdf",
+            "size": 4096,
+            "version": "1.7",
+            "title": "Spec",
+            "author": "Kettu",
+            "pageCount": 2,
+            "pages": [{"number": 1, "text": "Hello PDF"}],
+            "encrypted": false,
+            "truncated": false
+        }))
+        .unwrap();
+        assert!(matches!(
+            pdf,
+            DecodedPreview::Pdf(PdfDoc {
+                page_count: 2,
+                encrypted: false,
+                ..
+            })
+        ));
+
+        let docx = decode_preview(json!({
+            "kind": "office",
+            "format": "docx",
+            "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "size": 512,
+            "blocks": [{"heading": 1, "text": "Title"}],
+            "tables": [[["A", "B"]]],
+            "headings": 1,
+            "tableCount": 1,
+            "truncated": false
+        }))
+        .unwrap();
+        assert!(matches!(docx, DecodedPreview::Office(OfficeDoc::Docx(_))));
+
+        let xlsx = decode_preview(json!({
+            "kind": "office",
+            "format": "xlsx",
+            "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "size": 512,
+            "sheets": [{"name": "Sheet1", "rows": [["K", "V"]], "totalRows": 1, "totalCols": 2, "truncated": false}],
+            "truncated": false
+        }))
+        .unwrap();
+        assert!(matches!(xlsx, DecodedPreview::Office(OfficeDoc::Xlsx(_))));
+
+        let pptx = decode_preview(json!({
+            "kind": "office",
+            "format": "pptx",
+            "mimeType": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "size": 512,
+            "slides": [{"index": 1, "title": "Intro", "blocks": ["Point 1"], "notes": "Note"}],
+            "totalSlides": 1,
+            "truncated": false
+        }))
+        .unwrap();
+        assert!(matches!(pptx, DecodedPreview::Office(OfficeDoc::Pptx(_))));
     }
 }

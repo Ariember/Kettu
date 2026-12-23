@@ -5,13 +5,24 @@
 import { randomBytes } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import type { McpStatus } from '@shared/agent-host'
+import {
+  resolveCliAgentsSettings,
+  type CliAgentsCommand,
+  type CliAgentsSettings,
+} from '@shared/cli-agents'
+import {
+  isValidExternalMcpPort,
+  resolveExternalMcpSettings,
+  type ExternalMcpSettings,
+  type ExternalMcpStatus,
+} from '@shared/external-mcp'
 import type {
   ConnectStart,
   MarketConnection,
   MarketConnections,
   MarketKeyState,
 } from '@shared/marketplace'
-import type { McpCheck } from '@shared/mcp-discovery'
+import type { McpCheck, McpDiscovery } from '@shared/mcp-discovery'
 import {
   changedCount,
   type McpInstanceInfo,
@@ -23,10 +34,15 @@ import {
   type McpToolInfo,
   type SessionMcpServer,
 } from '@shared/mcp-insight'
+import type { HostSettingsPart } from '@shared/remote/host-admin'
+import type { SettingsFile, SettingsPatch } from '@shared/settings'
 import {
   canonicalJsonString,
   toolDiffDigest,
 } from '../../../src/agent-host/mcp-router/tool-diff-digest'
+import { mergeSettings, validateSettingsPatch } from '../../../src/host-services/settings-schema'
+import { applyBuiltinEdit, type BuiltinEditStore } from './live-builtin-edits'
+import { redactMcpPreviewUrlsInText } from '@shared/mcp-terminal'
 import { sanitizeDeviceVerificationLocation } from './live-market-calls'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
@@ -39,11 +55,9 @@ const MAX_DEVICE_OAUTH_TTL_MS = 30 * 60_000
 const DEVICE_USER_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
 const MAX_LOGIN_ID_CHARS = 128
 const MAX_STAGED_REVIEWS = 32
-const MAX_INSTANCES = 32
-const MAX_DIFF_ITEMS = 40
-const MAX_DIFF_DESC_CHARS = 800
-const MAX_DIFF_SCHEMA_CHARS = 2_400
-const MAX_TOOL_NAME_CHARS = 128
+const MAX_TOOL_NAME_CHARS = 256
+const MAX_NOTICE_ID_CHARS = 128
+const LOOPBACK_HTTP_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}(?:\/[^\s\0]*)?$/i
 
 export type WireMcpRunState =
   'running' | 'idle' | 'starting' | 'needs-sign-in' | 'by-agent' | 'error'
@@ -95,6 +109,59 @@ export interface WireMcpOAuthState {
   expiresAt: number | null
   errorCode: WireMcpOAuthErrorCode | null
 }
+
+export interface WireExternalMcpStatus {
+  enabled: boolean
+  httpEnabled: boolean
+  configuredPort: number
+  httpUrl: string | null
+  httpPort: number | null
+  httpToken: string | null
+  httpTokenMasked: string | null
+  httpError: string | null
+  bridgeCommand: string | null
+  bridgeArgs: string[]
+  toolCount: number
+  activeConnections: number
+}
+
+export interface WireCliAgentsCommand {
+  command: string
+  args: string[]
+}
+
+export type CliAgentsPatch = Pick<CliAgentsSettings, 'enabled'>
+
+export interface WireMcpDiscoveryNotice {
+  notice: string | null
+  newCount: number
+  totalCount: number
+  errorCount: number
+}
+
+export type ExternalMcpPatch = Partial<ExternalMcpSettings>
+
+export interface McpLifecycleSettingsAdapter {
+  snapshot(): SettingsFile
+  readTrustedSnapshot?(): Promise<SettingsFile>
+  mutate(transform: (current: SettingsFile) => SettingsFile): Promise<void>
+}
+
+export interface McpLifecycleRemoteAdmin {
+  getSettings(): Promise<Partial<Pick<HostSettingsPart, 'mcp' | 'marketplace' | 'cloud'>>>
+  updateSettings(
+    patch: SettingsPatch,
+  ): Promise<Partial<Pick<HostSettingsPart, 'mcp' | 'marketplace' | 'cloud'>>>
+}
+
+export interface McpLifecycleOptions {
+  settings?: McpLifecycleSettingsAdapter
+  remoteAdmin?: McpLifecycleRemoteAdmin
+}
+
+const EXTERNAL_MCP_PATCH_KEYS = new Set(['enabled', 'httpEnabled', 'port'])
+const CLI_AGENTS_PATCH_KEYS = new Set(['enabled'])
+const EXTERNAL_MCP_RESYNC_DELAY_MS = 150
 
 export interface WireMcpDetail<TStatus, TTool> {
   kind: 'mcp'
@@ -159,6 +226,167 @@ export function isDiffReviewHandle(value: unknown): value is string {
   return typeof value === 'string' && DIFF_HANDLE_RE.test(value)
 }
 
+export function isSafeMcpNoticeId(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (value.length === 0 || value.length > MAX_NOTICE_ID_CHARS) return false
+  if (value.trim() !== value) return false
+  return !/[\p{Cc}\ud800-\udfff\s]/u.test(value)
+}
+
+export function parseExternalMcpPatch(raw: unknown): ExternalMcpPatch {
+  if (!isRecord(raw)) throw new PreviewError('invalid_request')
+  for (const key of Object.keys(raw)) {
+    if (!EXTERNAL_MCP_PATCH_KEYS.has(key)) {
+      throw new PreviewError('unexpected_field')
+    }
+  }
+  const patch: ExternalMcpPatch = {}
+  if (raw.enabled !== undefined) {
+    if (typeof raw.enabled !== 'boolean') throw new PreviewError('invalid_request')
+    patch.enabled = raw.enabled
+  }
+  if (raw.httpEnabled !== undefined) {
+    if (typeof raw.httpEnabled !== 'boolean') throw new PreviewError('invalid_request')
+    patch.httpEnabled = raw.httpEnabled
+  }
+  if (raw.port !== undefined) {
+    if (!isValidExternalMcpPort(raw.port)) throw new PreviewError('invalid_request')
+    patch.port = raw.port
+  }
+  if (patch.enabled === undefined && patch.httpEnabled === undefined && patch.port === undefined) {
+    throw new PreviewError('invalid_request')
+  }
+  return patch
+}
+
+export function parseCliAgentsPatch(raw: unknown): CliAgentsPatch {
+  if (!isRecord(raw)) throw new PreviewError('invalid_request')
+  for (const key of Object.keys(raw)) {
+    if (!CLI_AGENTS_PATCH_KEYS.has(key)) {
+      throw new PreviewError('unexpected_field')
+    }
+  }
+  if (typeof raw.enabled !== 'boolean') {
+    throw new PreviewError('invalid_request')
+  }
+  return { enabled: raw.enabled }
+}
+
+export function maskExternalMcpToken(token: string): string {
+  if (token.length <= 16) return '••••••••••••••••'
+  return `${token.slice(0, 12)}••••••••••••${token.slice(-4)}`
+}
+
+function sanitizeLoopbackHttpUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (
+    trimmed.length === 0 ||
+    /[\p{Cc}\ud800-\udfff]/u.test(trimmed) ||
+    !LOOPBACK_HTTP_URL_RE.test(trimmed)
+  ) {
+    return null
+  }
+  return trimmed
+}
+
+function sanitizePortNumber(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) return null
+  if (value < 0 || value > 65_535) return null
+  return value
+}
+
+function sanitizeExternalToken(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  if (value.length === 0 || /[\p{Cc}\ud800-\udfff\s]/u.test(value)) {
+    return null
+  }
+  return value
+}
+
+/**
+ * Validates a copyable bridge command or argument without ever truncating it.
+ * Rejects control characters or lone surrogates instead of mutating paths/flags.
+ */
+function sanitizeBridgeSegment(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0) return null
+  if (/[\p{Cc}\ud800-\udfff]/u.test(value)) return null
+  return value
+}
+
+function sanitizeSingleLineError(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const clean = value
+    .replace(/[\r\n\0]+/g, ' ')
+    .replace(/[\p{Cc}\ud800-\udfff]/gu, '')
+    .trim()
+  return clean.length > 0 ? clean : null
+}
+
+function sanitizeDiffText(value: string): string {
+  return redactMcpPreviewUrlsInText(value)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\p{Cc}\ud800-\udfff]/gu, (ch) => (ch === '\n' || ch === '\t' ? ch : ''))
+}
+
+export function projectExternalMcpStatus(
+  raw: ExternalMcpStatus | null | undefined,
+): WireExternalMcpStatus | null {
+  if (!raw || typeof raw !== 'object') return null
+  const httpToken = sanitizeExternalToken(raw.httpToken)
+  const configuredPort = sanitizePortNumber(raw.configuredPort) ?? 0
+  const httpPort = sanitizePortNumber(raw.httpPort)
+  const bridgeCommand = sanitizeBridgeSegment(raw.bridgeCommand)
+  const bridgeArgs = Array.isArray(raw.bridgeArgs)
+    ? raw.bridgeArgs
+        .map((arg) => sanitizeBridgeSegment(arg))
+        .filter((arg): arg is string => arg !== null)
+    : []
+  const toolCount =
+    typeof raw.toolCount === 'number' && Number.isFinite(raw.toolCount)
+      ? Math.max(0, Math.floor(raw.toolCount))
+      : 0
+  const activeConnections =
+    typeof raw.activeConnections === 'number' && Number.isFinite(raw.activeConnections)
+      ? Math.max(0, Math.floor(raw.activeConnections))
+      : 0
+
+  return {
+    enabled: raw.enabled === true,
+    httpEnabled: raw.httpEnabled === true,
+    configuredPort,
+    httpUrl: sanitizeLoopbackHttpUrl(raw.httpUrl),
+    httpPort: httpPort && httpPort > 0 ? httpPort : null,
+    httpToken,
+    httpTokenMasked: httpToken ? maskExternalMcpToken(httpToken) : null,
+    httpError: sanitizeSingleLineError(raw.httpError),
+    bridgeCommand,
+    bridgeArgs,
+    toolCount,
+    activeConnections,
+  }
+}
+
+/**
+ * Validates the host-provided `kettu agents` command without truncating paths or flags.
+ * Rejects the whole command if the executable or any argument contains control characters
+ * or lone surrogates, so positional arguments like `--data <dir>` are never silently dropped.
+ */
+export function projectCliAgentsCommand(
+  raw: CliAgentsCommand | null | undefined,
+): WireCliAgentsCommand | null {
+  if (!raw || typeof raw !== 'object') return null
+  const command = sanitizeBridgeSegment(raw.command)
+  if (!command || !Array.isArray(raw.args)) return null
+  const args: string[] = []
+  for (const item of raw.args) {
+    const clean = sanitizeBridgeSegment(item)
+    if (clean === null) return null
+    args.push(clean)
+  }
+  return { command, args }
+}
+
 /**
  * Validates an MCP tool name without mutating it (no trim), so the displayed name
  * strictly equals the raw host tool name. Rejects empty, overly long, leading/trailing
@@ -198,6 +426,82 @@ function safeTimestamp(value: unknown): number | null {
   return Math.floor(value)
 }
 
+export function projectToolDiffs(rawDiffs: readonly McpToolDiff[]): {
+  diffs: WireMcpToolDiff[]
+  pendingNames: string[]
+  truncated: boolean
+} {
+  let anyTruncated = false
+  const diffs: WireMcpToolDiff[] = []
+  const pendingNames: string[] = []
+  const seen = new Set<string>()
+
+  for (const entry of rawDiffs) {
+    if (!entry || typeof entry !== 'object') {
+      anyTruncated = true
+      continue
+    }
+    const name = strictToolName(entry.name)
+    if (!name || seen.has(name)) {
+      anyTruncated = true
+      continue
+    }
+    if (entry.kind !== 'added' && entry.kind !== 'changed' && entry.kind !== 'removed') {
+      anyTruncated = true
+      continue
+    }
+    const missingDef =
+      (entry.kind === 'added' && !entry.after) ||
+      (entry.kind === 'changed' && (!entry.before || !entry.after)) ||
+      (entry.kind === 'removed' && !entry.before)
+    const nameMismatch =
+      (entry.before !== null && entry.before !== undefined && entry.before.name !== name) ||
+      (entry.after !== null && entry.after !== undefined && entry.after.name !== name)
+    if (missingDef || nameMismatch) {
+      anyTruncated = true
+      continue
+    }
+    seen.add(name)
+
+    const rawBeforeDesc = entry.before ? (entry.before.description ?? '') : null
+    const rawAfterDesc = entry.after ? (entry.after.description ?? '') : null
+    const beforeDescription = rawBeforeDesc === null ? null : sanitizeDiffText(rawBeforeDesc)
+    const afterDescription = rawAfterDesc === null ? null : sanitizeDiffText(rawAfterDesc)
+
+    const beforeSchemaFmt = entry.before ? formatSchema(entry.before.inputSchema) : null
+    const afterSchemaFmt = entry.after ? formatSchema(entry.after.inputSchema) : null
+    const itemTruncated = Boolean(beforeSchemaFmt?.truncated) || Boolean(afterSchemaFmt?.truncated)
+
+    if (itemTruncated) {
+      anyTruncated = true
+    }
+
+    const descriptionChanged = (rawBeforeDesc ?? '') !== (rawAfterDesc ?? '')
+    const schemaChanged =
+      (beforeSchemaFmt?.text ?? null) !== (afterSchemaFmt?.text ?? null) ||
+      Boolean(beforeSchemaFmt?.truncated) ||
+      Boolean(afterSchemaFmt?.truncated)
+
+    if (entry.kind === 'added' || entry.kind === 'changed') {
+      pendingNames.push(name)
+    }
+
+    diffs.push({
+      name,
+      kind: entry.kind,
+      descriptionChanged,
+      beforeDescription,
+      afterDescription,
+      schemaChanged,
+      beforeSchema: beforeSchemaFmt?.text ?? null,
+      afterSchema: afterSchemaFmt?.text ?? null,
+      truncated: itemTruncated,
+    })
+  }
+
+  return { diffs, pendingNames, truncated: anyTruncated }
+}
+
 function formatSchema(schema: unknown): { text: string; truncated: boolean } {
   let raw: string
   try {
@@ -205,14 +509,9 @@ function formatSchema(schema: unknown): { text: string; truncated: boolean } {
   } catch {
     return { text: '', truncated: true }
   }
-  const clean = raw
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\p{Cc}\ud800-\udfff]/gu, (ch) => (ch === '\n' || ch === '\t' ? ch : ''))
-  const stripped = clean !== raw.replace(/\r\n?/g, '\n')
-  if (clean.length > MAX_DIFF_SCHEMA_CHARS) {
-    return { text: `${clean.slice(0, MAX_DIFF_SCHEMA_CHARS - 1)}…`, truncated: true }
-  }
-  return { text: clean, truncated: stripped }
+  const normalized = raw.replace(/\r\n?/g, '\n')
+  const clean = sanitizeDiffText(normalized)
+  return { text: clean, truncated: clean !== normalized }
 }
 
 function settled<T>(result: PromiseSettledResult<T>): { value: T | null; ok: boolean } {
@@ -271,12 +570,19 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
   private readonly activeOAuth = new Map<string, ActiveMcpOAuth>()
   private readonly oauthOutcomes = new Map<string, WireMcpOAuthState>()
   private readonly cancelledLogins = new Set<string>()
+  private readonly resyncTimers = new Set<() => void>()
+  private readonly settings?: McpLifecycleSettingsAdapter
+  private readonly remoteAdmin?: McpLifecycleRemoteAdmin
   private closing = false
 
   constructor(
     private readonly ctx: ServiceContext,
     private readonly helpers: McpLifecycleHelpers<TStatus, TTool, TBuiltin>,
-  ) {}
+    options?: McpLifecycleOptions,
+  ) {
+    this.settings = options?.settings
+    this.remoteAdmin = options?.remoteAdmin
+  }
 
   setKnownServers(ids: Iterable<string>): void {
     this.knownServers.clear()
@@ -321,12 +627,93 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     }
   }
 
+  private requireLocalOrRemoteAdmin(): void {
+    if (this.remoteAdmin) return
+    this.requireLocalProfile()
+  }
+
+  private canEditExternalMcp(): boolean {
+    return Boolean(this.settings || this.remoteAdmin)
+  }
+
+  private canEditCliAgents(): boolean {
+    // Only the computer itself may turn its local command line on or off, never a paired host.
+    return Boolean(this.settings && !this.remoteAdmin)
+  }
+
+  private resolveCliSettings(): CliAgentsSettings {
+    if (this.remoteAdmin || !this.settings) {
+      return resolveCliAgentsSettings(undefined)
+    }
+    return resolveCliAgentsSettings(this.settings.snapshot().cli?.agents)
+  }
+
+  private projectHostCli(status: McpStatus | null | undefined): WireCliAgentsCommand | null {
+    if (this.remoteAdmin) return null
+    return projectCliAgentsCommand(status?.cli)
+  }
+
+  private async resolveExternalSettings(
+    status: McpStatus | null | undefined,
+  ): Promise<ExternalMcpSettings> {
+    if (this.remoteAdmin) {
+      try {
+        const part = await this.remoteAdmin.getSettings()
+        if (part?.mcp?.kettu?.external) {
+          return resolveExternalMcpSettings(part.mcp.kettu.external)
+        }
+      } catch {
+        // Fall through to runtime status projection when remote settings omit mcp.
+      }
+    } else if (this.settings) {
+      return resolveExternalMcpSettings(this.settings.snapshot().mcp?.kettu?.external)
+    }
+    const ext = status?.external
+    if (ext) {
+      return resolveExternalMcpSettings({
+        enabled: ext.enabled,
+        httpEnabled: ext.httpEnabled,
+        port: ext.configuredPort,
+      })
+    }
+    return resolveExternalMcpSettings(undefined)
+  }
+
+  private externalStatusMatches(
+    status: McpStatus | null | undefined,
+    expected: ExternalMcpSettings,
+  ): boolean {
+    const ext = status?.external
+    if (!ext) return false
+    return (
+      ext.enabled === expected.enabled &&
+      ext.httpEnabled === expected.httpEnabled &&
+      ext.configuredPort === expected.port
+    )
+  }
+
+  private async readSyncedMcpStatus(expected: ExternalMcpSettings): Promise<McpStatus | null> {
+    const first = await this.ctx.port.request('mcp.status', undefined).catch(() => null)
+    if (this.closing || this.externalStatusMatches(first, expected)) return first
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer)
+        this.resyncTimers.delete(finish)
+        resolve()
+      }
+      const timer = setTimeout(finish, EXTERNAL_MCP_RESYNC_DELAY_MS)
+      this.resyncTimers.add(finish)
+    })
+    if (this.closing) return first
+    return (await this.ctx.port.request('mcp.status', undefined).catch(() => null)) ?? first
+  }
+
   private async ensureInstalledOAuthServer(serverId: string): Promise<{
     insight: McpServerInsight
     connections: MarketConnections
     connection: MarketConnection
   }> {
-    this.requireLocalProfile()
+    this.requireLocalOrRemoteAdmin()
     if (!this.helpers.isSafeMcpId(serverId)) {
       throw new PreviewError('invalid_request')
     }
@@ -505,7 +892,7 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     activeSessionId: string | null,
   ): WireMcpInstance[] {
     const out: WireMcpInstance[] = []
-    for (const inst of raw.slice(0, MAX_INSTANCES)) {
+    for (const inst of raw) {
       if (!inst || typeof inst !== 'object') continue
       const sharing: WireMcpInstance['sharing'] =
         inst.sharing === 'session' ||
@@ -550,94 +937,6 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     }
   }
 
-  private projectToolDiffs(rawDiffs: readonly McpToolDiff[]): {
-    diffs: WireMcpToolDiff[]
-    pendingNames: string[]
-    truncated: boolean
-  } {
-    let anyTruncated = rawDiffs.length > MAX_DIFF_ITEMS
-    const diffs: WireMcpToolDiff[] = []
-    const pendingNames: string[] = []
-    const seen = new Set<string>()
-
-    for (const entry of rawDiffs.slice(0, MAX_DIFF_ITEMS)) {
-      if (!entry || typeof entry !== 'object') {
-        anyTruncated = true
-        continue
-      }
-      const name = strictToolName(entry.name)
-      if (!name || seen.has(name)) {
-        anyTruncated = true
-        continue
-      }
-      if (entry.kind !== 'added' && entry.kind !== 'changed' && entry.kind !== 'removed') {
-        anyTruncated = true
-        continue
-      }
-      const missingDef =
-        (entry.kind === 'added' && !entry.after) ||
-        (entry.kind === 'changed' && (!entry.before || !entry.after)) ||
-        (entry.kind === 'removed' && !entry.before)
-      const nameMismatch =
-        (entry.before !== null && entry.before !== undefined && entry.before.name !== name) ||
-        (entry.after !== null && entry.after !== undefined && entry.after.name !== name)
-      if (missingDef || nameMismatch) {
-        anyTruncated = true
-        continue
-      }
-      seen.add(name)
-
-      const rawBeforeDesc = entry.before ? (entry.before.description ?? '') : null
-      const rawAfterDesc = entry.after ? (entry.after.description ?? '') : null
-      const beforeDescTrunc = rawBeforeDesc !== null && rawBeforeDesc.length > MAX_DIFF_DESC_CHARS
-      const afterDescTrunc = rawAfterDesc !== null && rawAfterDesc.length > MAX_DIFF_DESC_CHARS
-      const beforeDescription =
-        rawBeforeDesc === null
-          ? null
-          : this.helpers.sanitizeMultilineText(rawBeforeDesc, MAX_DIFF_DESC_CHARS)
-      const afterDescription =
-        rawAfterDesc === null
-          ? null
-          : this.helpers.sanitizeMultilineText(rawAfterDesc, MAX_DIFF_DESC_CHARS)
-
-      const beforeSchemaFmt = entry.before ? formatSchema(entry.before.inputSchema) : null
-      const afterSchemaFmt = entry.after ? formatSchema(entry.after.inputSchema) : null
-      const itemTruncated =
-        beforeDescTrunc ||
-        afterDescTrunc ||
-        Boolean(beforeSchemaFmt?.truncated) ||
-        Boolean(afterSchemaFmt?.truncated)
-
-      if (itemTruncated) {
-        anyTruncated = true
-      }
-
-      const descriptionChanged = (rawBeforeDesc ?? '') !== (rawAfterDesc ?? '')
-      const schemaChanged =
-        (beforeSchemaFmt?.text ?? null) !== (afterSchemaFmt?.text ?? null) ||
-        Boolean(beforeSchemaFmt?.truncated) ||
-        Boolean(afterSchemaFmt?.truncated)
-
-      if (entry.kind === 'added' || entry.kind === 'changed') {
-        pendingNames.push(name)
-      }
-
-      diffs.push({
-        name,
-        kind: entry.kind,
-        descriptionChanged,
-        beforeDescription,
-        afterDescription,
-        schemaChanged,
-        beforeSchema: beforeSchemaFmt?.text ?? null,
-        afterSchema: afterSchemaFmt?.text ?? null,
-        truncated: itemTruncated,
-      })
-    }
-
-    return { diffs, pendingNames, truncated: anyTruncated }
-  }
-
   private stageReview(serverId: string, digest: string, pendingNames: readonly string[]): string {
     this.invalidateServerReviews(serverId)
     if (this.stagedReviews.size >= MAX_STAGED_REVIEWS) {
@@ -658,7 +957,6 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
   async loadMcpDetail(
     rowId: number,
     serverId: string,
-    maxDetailTools: number,
   ): Promise<WireMcpDetail<TStatus, TTool> | null> {
     if (!this.helpers.isSafeMcpId(serverId)) {
       throw new PreviewError('invalid_request')
@@ -715,7 +1013,6 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
 
     const tools = Array.isArray(matched.tools)
       ? matched.tools
-          .slice(0, maxDetailTools)
           .map((tool) => this.helpers.projectMcpTool(tool))
           .filter((tool): tool is TTool => tool !== null)
       : null
@@ -723,7 +1020,6 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     const changes = matched.changes ?? toolChanges.find((c) => c.serverId === serverId) ?? null
     const safeNames = (arr: readonly string[] | undefined) =>
       (Array.isArray(arr) ? arr : [])
-        .slice(0, 64)
         .map((n) => strictToolName(n))
         .filter((n): n is string => n !== null)
 
@@ -748,7 +1044,7 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
       try {
         const rawDiffs = await this.ctx.port.request('market.mcpToolDiff', { serverId })
         if (Array.isArray(rawDiffs) && rawDiffs.length > 0) {
-          const projected = this.projectToolDiffs(rawDiffs)
+          const projected = projectToolDiffs(rawDiffs)
           toolDiffs = projected.diffs
           toolDiffTruncated = projected.truncated
           if (projected.pendingNames.length > 0 && !projected.truncated) {
@@ -930,7 +1226,6 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     serverId: string,
     handle: string,
     names: readonly string[],
-    maxDetailTools: number,
   ): Promise<{
     action: 'acceptMcpTools'
     serverId: string
@@ -994,7 +1289,7 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
       throw error
     }
 
-    const detail = await this.loadMcpDetail(rowId, serverId, maxDetailTools)
+    const detail = await this.loadMcpDetail(rowId, serverId)
     if (!detail) {
       throw new PreviewError('not_found')
     }
@@ -1241,7 +1536,7 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     status: TStatus | null
     oauth: null
   }> {
-    this.requireLocalProfile()
+    this.requireLocalOrRemoteAdmin()
     if (!this.helpers.isSafeMcpId(serverId)) {
       throw new PreviewError('invalid_request')
     }
@@ -1345,6 +1640,8 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
   async retryBuiltinMcp(): Promise<{
     action: 'retryBuiltinMcp'
     builtin: TBuiltin
+    external: WireExternalMcpStatus | null
+    cli: WireCliAgentsCommand | null
   }> {
     const status = await this.ctx.port.request('mcp.retry', undefined)
     const builtin = this.helpers.projectBuiltinMcp(status)
@@ -1354,11 +1651,218 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     return {
       action: 'retryBuiltinMcp',
       builtin,
+      external: projectExternalMcpStatus(status?.external),
+      cli: this.projectHostCli(status),
+    }
+  }
+
+  public async editBuiltin(data: Record<string, unknown>): Promise<{ changed: boolean }> {
+    if (this.closing) throw new PreviewError('request_failed')
+    this.requireLocalOrRemoteAdmin()
+    if (!this.canEditExternalMcp()) {
+      throw new PreviewError('operation_restricted')
+    }
+    const store: BuiltinEditStore = this.remoteAdmin
+      ? { kind: 'remote', remoteAdmin: this.remoteAdmin }
+      : {
+          kind: 'local',
+          settings: {
+            readTrustedSnapshot: () =>
+              this.settings!.readTrustedSnapshot
+                ? this.settings!.readTrustedSnapshot()
+                : Promise.resolve(this.settings!.snapshot()),
+            mutate: (transform) => this.settings!.mutate(transform),
+          },
+        }
+    return applyBuiltinEdit(this.ctx.port, store, data)
+  }
+
+  async loadExternalMcpStatus(): Promise<{
+    action: 'externalMcpStatus'
+    builtin: TBuiltin | null
+    external: WireExternalMcpStatus | null
+    settings: ExternalMcpSettings
+    canEdit: boolean
+    cli: WireCliAgentsCommand | null
+    cliSettings: CliAgentsSettings
+    canEditCli: boolean
+  }> {
+    this.requireLocalOrRemoteAdmin()
+    const status = await this.ctx.port.request('mcp.status', undefined)
+    const settings = await this.resolveExternalSettings(status)
+    return {
+      action: 'externalMcpStatus',
+      builtin: this.helpers.projectBuiltinMcp(status),
+      external: projectExternalMcpStatus(status?.external),
+      settings,
+      canEdit: this.canEditExternalMcp(),
+      cli: this.projectHostCli(status),
+      cliSettings: this.resolveCliSettings(),
+      canEditCli: this.canEditCliAgents(),
+    }
+  }
+
+  async updateExternalMcp(rawPatch: unknown): Promise<{
+    action: 'updateExternalMcp'
+    builtin: TBuiltin | null
+    external: WireExternalMcpStatus | null
+    settings: ExternalMcpSettings
+    canEdit: boolean
+    cli: WireCliAgentsCommand | null
+    cliSettings: CliAgentsSettings
+    canEditCli: boolean
+  }> {
+    this.requireLocalOrRemoteAdmin()
+    const patch = parseExternalMcpPatch(rawPatch)
+    if (!this.canEditExternalMcp()) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    let nextSettings: ExternalMcpSettings
+    if (this.remoteAdmin) {
+      const updated = await this.remoteAdmin.updateSettings({
+        mcp: { kettu: { external: patch } },
+      })
+      if (updated?.mcp?.kettu?.external) {
+        nextSettings = resolveExternalMcpSettings(updated.mcp.kettu.external)
+      } else {
+        const current = await this.resolveExternalSettings(null)
+        nextSettings = resolveExternalMcpSettings({ ...current, ...patch })
+      }
+    } else {
+      let validated: SettingsPatch
+      try {
+        validated = validateSettingsPatch({ mcp: { kettu: { external: patch } } })
+      } catch {
+        throw new PreviewError('invalid_request')
+      }
+      await this.settings!.mutate((current) => mergeSettings(current, validated))
+      nextSettings = resolveExternalMcpSettings(this.settings!.snapshot().mcp?.kettu?.external)
+    }
+
+    const status = await this.readSyncedMcpStatus(nextSettings)
+    return {
+      action: 'updateExternalMcp',
+      builtin: this.helpers.projectBuiltinMcp(status),
+      external: projectExternalMcpStatus(status?.external),
+      settings: nextSettings,
+      canEdit: true,
+      cli: this.projectHostCli(status),
+      cliSettings: this.resolveCliSettings(),
+      canEditCli: this.canEditCliAgents(),
+    }
+  }
+
+  async updateCliAgents(rawPatch: unknown): Promise<{
+    action: 'updateCliAgents'
+    builtin: TBuiltin | null
+    external: WireExternalMcpStatus | null
+    settings: ExternalMcpSettings
+    canEdit: boolean
+    cli: WireCliAgentsCommand | null
+    cliSettings: CliAgentsSettings
+    canEditCli: boolean
+  }> {
+    if (this.closing) throw new PreviewError('request_failed')
+    if (this.remoteAdmin) throw new PreviewError('operation_restricted')
+    this.requireLocalProfile()
+    const patch = parseCliAgentsPatch(rawPatch)
+    if (!this.canEditCliAgents()) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    let validated: SettingsPatch
+    try {
+      validated = validateSettingsPatch({ cli: { agents: { enabled: patch.enabled } } })
+    } catch {
+      throw new PreviewError('invalid_request')
+    }
+    await this.settings!.mutate((current) => mergeSettings(current, validated))
+    const cliSettings = this.resolveCliSettings()
+    const status = await this.ctx.port.request('mcp.status', undefined).catch(() => null)
+    const settings = await this.resolveExternalSettings(status)
+    return {
+      action: 'updateCliAgents',
+      builtin: this.helpers.projectBuiltinMcp(status),
+      external: projectExternalMcpStatus(status?.external),
+      settings,
+      canEdit: this.canEditExternalMcp(),
+      cli: this.projectHostCli(status),
+      cliSettings,
+      canEditCli: true,
+    }
+  }
+
+  async rotateExternalToken(): Promise<{
+    action: 'rotateExternalToken'
+    builtin: TBuiltin
+    external: WireExternalMcpStatus | null
+    settings: ExternalMcpSettings
+    canEdit: boolean
+    cli: WireCliAgentsCommand | null
+    cliSettings: CliAgentsSettings
+    canEditCli: boolean
+  }> {
+    this.requireLocalOrRemoteAdmin()
+    const status = await this.ctx.port.request('mcp.rotateExternalToken', undefined)
+    const builtin = this.helpers.projectBuiltinMcp(status)
+    if (!builtin) {
+      throw new PreviewError('request_failed')
+    }
+    const settings = await this.resolveExternalSettings(status)
+    return {
+      action: 'rotateExternalToken',
+      builtin,
+      external: projectExternalMcpStatus(status?.external),
+      settings,
+      canEdit: this.canEditExternalMcp(),
+      cli: this.projectHostCli(status),
+      cliSettings: this.resolveCliSettings(),
+      canEditCli: this.canEditCliAgents(),
+    }
+  }
+
+  async loadMcpDiscoveryNotice(): Promise<
+    { action: 'mcpDiscoveryNotice' } & WireMcpDiscoveryNotice
+  > {
+    this.requireLocalOrRemoteAdmin()
+    const discovery: McpDiscovery = await this.ctx.port.request('market.discoverMcp', undefined)
+    const servers = Array.isArray(discovery?.servers) ? discovery.servers : []
+    const errors = Array.isArray(discovery?.errors) ? discovery.errors : []
+    const newCount = servers.filter((row) => row?.isNew === true).length
+    const notice = isSafeMcpNoticeId(discovery?.notice) && newCount > 0 ? discovery.notice : null
+    return {
+      action: 'mcpDiscoveryNotice',
+      notice,
+      newCount,
+      totalCount: servers.length,
+      errorCount: errors.length,
+    }
+  }
+
+  async dismissMcpNotice(noticeId: string): Promise<{
+    action: 'dismissMcpNotice'
+    id: string
+    dismissed: boolean
+  }> {
+    this.requireLocalOrRemoteAdmin()
+    if (!isSafeMcpNoticeId(noticeId)) {
+      throw new PreviewError('invalid_request')
+    }
+    await this.ctx.port.request('market.dismissMcpNotice', { id: noticeId })
+    return {
+      action: 'dismissMcpNotice',
+      id: noticeId,
+      dismissed: true,
     }
   }
 
   close(): void {
     this.closing = true
+    for (const finish of [...this.resyncTimers]) {
+      finish()
+    }
+    this.resyncTimers.clear()
     for (const active of this.activeOAuth.values()) {
       this.clearActiveTimer(active)
       active.userCode = null

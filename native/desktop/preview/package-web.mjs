@@ -7,7 +7,7 @@ import process from 'node:process'
 import console from 'node:console'
 
 const main = fileURLToPath(import.meta.url)
-const installed = resolve(dirname(main), '../../../out/desktop-web')
+const build = resolve(dirname(main), '../../../out')
 
 async function regular(path, directory = false) {
   const info = await lstat(path)
@@ -53,19 +53,70 @@ export async function copyWebBundle(source, destination) {
   }
 }
 
-export async function copyInstalledWeb(runtime) {
+async function present(directory) {
   try {
-    await lstat(installed)
+    await lstat(directory)
+    return true
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
-    console.log('Packaging without a LAN web client. See native/desktop/README.md to include it.')
-    return
+    return false
   }
-  await copyWebBundle(installed, join(runtime, 'web'))
+}
+
+export async function copyViewerBundle(source, destination) {
+  await regular(source, true)
+  const entries = ['document', 'slides', 'sheet']
+  const required = ['parts.json', ...entries.flatMap((name) => [name + '.js', name + '.css'])]
+  for (const file of required) await regular(join(source, file))
+  for (const dir of ['assets', 'chunks']) await regular(join(source, dir), true)
+  await mkdir(dirname(destination), { recursive: true })
+  const stage = await mkdtemp(join(dirname(destination), '.viewers-'))
+  try {
+    for (const file of required) await copyFile(join(source, file), join(stage, file))
+    for (const file of await readdir(source)) {
+      if (!/^lib\d*\.css$/.test(file)) continue
+      await regular(join(source, file))
+      await copyFile(join(source, file), join(stage, file))
+    }
+    for (const dir of ['assets', 'chunks']) await copyTree(join(source, dir), join(stage, dir))
+    await rename(stage, destination)
+  } finally {
+    await rm(stage, { recursive: true, force: true })
+  }
+}
+
+export async function installWeb(source, destination = build) {
+  const viewers = join(dirname(source), 'viewers')
+  const hasViewers = await present(viewers)
+  const webTarget = join(destination, 'web')
+  const viewerTarget = join(destination, 'viewers')
+  if ((await present(webTarget)) || (hasViewers && (await present(viewerTarget)))) {
+    throw new Error('Move the previous web and viewers builds aside before importing')
+  }
+  await copyWebBundle(source, webTarget)
+  if (!hasViewers) return
+  try {
+    await copyViewerBundle(viewers, viewerTarget)
+  } catch (error) {
+    await rm(webTarget, { recursive: true, force: true })
+    throw error
+  }
+}
+
+export async function copyInstalledWeb(runtime, directory = build) {
+  const standard = join(directory, 'web')
+  const installed = (await present(standard)) ? standard : join(directory, 'desktop-web')
+  if (await present(installed)) {
+    await copyWebBundle(installed, join(runtime, 'web'))
+  } else {
+    console.log('Packaging without a LAN web client. See native/desktop/README.md to include it.')
+  }
+  const viewers = join(directory, 'viewers')
+  if (await present(viewers)) await copyViewerBundle(viewers, join(runtime, 'viewers'))
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === main) {
   if (process.argv.length !== 3) throw new Error('Pass the built Kettu out/web directory')
-  await copyWebBundle(resolve(process.argv[2]), installed)
-  console.log('Installed the web bundle for GPUI development and packaging.')
+  await installWeb(resolve(process.argv[2]))
+  console.log('Installed the web bundle for desktop and daemon builds.')
 }

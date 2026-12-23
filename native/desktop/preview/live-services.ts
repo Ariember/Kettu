@@ -1,17 +1,24 @@
 // Each service translates a small set of validated UI actions. No host method name,
 // session key, filesystem root or account object is accepted directly from the wire.
+import { execFile } from 'node:child_process'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { platform as localPlatform } from 'node:process'
+import { version as PACKAGE_VERSION } from '../../../package.json'
 import type { HostEvent } from '@shared/agent-host'
 import type { AgentId } from '@shared/agents'
 import type { Locale } from '@shared/locale'
 import type { SessionView, ThreadEntry } from '@shared/thread'
 import type { AgentHost } from '../../../src/agent-host/host'
+import { createStorageCleanupService } from '../../../src/host-services/storage-cleanup'
+import { hasNetwork, type AutoSyncEnvironment } from '../../../src/host-services/sync/auto-sync'
 import { AccessService } from './live-access'
 import { AccountService } from './live-account'
 import { LiveSyncRelay } from './live-sync-relay'
 import { AdminService } from './live-admin'
 import { LiveArtifactSharing, isArtifactSharingAction } from './live-artifact-sharing'
 import { ArtifactsService } from './live-artifacts'
+import { AttachmentsService } from './live-attachments'
 import { BoardService } from './live-board'
 import { BotsService } from './live-bots'
 import { CommandsService } from './live-commands'
@@ -24,14 +31,19 @@ import { FilesService } from './live-files'
 import { GitService } from './live-git'
 import { HandoffService } from './live-handoff'
 import { HostingService } from './live-hosting'
+import { parseHostingPresenceRequest } from './live-hosting-notifications'
 import { HostsService } from './live-hosts'
 import { InboxService } from './live-inbox'
 import { LinkpreviewService } from './live-linkpreview'
 import { MarketService } from './live-market'
+import { MigrationService } from './live-migration'
+import type { SlotAppearanceStore } from './live-market-slots'
 import type { LiveMarketCalls } from './live-market-calls'
 import type { LiveMcpInstall } from './live-mcp-install'
 import { MemoryService } from './live-memory'
-import { ProviderBridgeService, SharingService, type LiveNative } from './live-native'
+import type { LiveNative } from './live-native'
+import { LiveSharingService } from './live-sharing'
+import { LiveProviderBridgeService } from './live-provider-bridge'
 import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
@@ -41,20 +53,27 @@ import { RdService } from './live-rd'
 import { RecoveryService } from './live-recovery'
 import { RemoteHub, type RemoteTerminalPort } from './live-remote-hub'
 import { RemoteTerminalService } from './live-remote-terminal'
+import { TunnelsService, type LiveRemoteTunnelsOptions } from './live-remote-tunnels'
 import { RemoteWorkspaceService } from './live-remote-workspace'
-import { ReviewService } from './live-review'
+import { ReviewService, type ReviewServiceOptions } from './live-review'
 import { RewindService } from './live-rewind'
 import { RolesService } from './live-roles'
 import { RoutinesService } from './live-routines'
 import { SearchService } from './live-search'
 import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
+import { LiveSessionBrowserService, getExternalBrowserHost } from './live-browser-external'
 import { SideagentsService } from './live-sideagents'
 import { SshService, type LiveSsh } from './live-ssh'
 import { TasksService } from './live-tasks'
 import { TerminalService } from './live-terminal'
 import type { LiveTerminalBinding, TerminalAgentService } from './live-terminal-binding'
 import { TurnundoService } from './live-turnundo'
+import { ALLOWED_REMOTE_SERVICES } from './live-protocol'
+import { ComputerControlService } from './live-computer-control'
+import { ThreadInsightsService } from './live-thread-insights'
+import type { RemoteMarketAdmin } from './live-market-servers'
+import type { LivePluginRemote } from './live-plugin-remote'
 import { UsageService } from './live-usage'
 import { WorkflowsService } from './live-workflows'
 import { WorktreesService } from './live-worktrees'
@@ -62,12 +81,27 @@ import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
 export interface DesktopRuntime {
+  onHostAccount?(
+    id: string | null,
+    market: import('@shared/market-publish').MarketAccount | null,
+  ): void
+  onWebhookChange?(): void
   profile: string
   settings: LiveSettings
   agentsReady(): Promise<void>
+  hostId?(): Promise<string | null> | string | null
+  hostReady?(): boolean
+  autoSync?: AutoSyncEnvironment & { folders?: readonly string[] }
+  bringToFront?(): void
+  onShowWindow?(listener: () => void): () => void
+  onSystemResume?(listener: () => void): () => void
+  onSyncedDataChanged?(listener: () => void): () => void
   watchAgentOptions?(agent: AgentId, project: string | null, changed: () => void): () => void
   remoteHub?: RemoteHub
+  tunnelsOptions?: LiveRemoteTunnelsOptions
+  remoteCalls?: import('./live-remote-calls').LiveRemoteCalls
   marketCalls?: LiveMarketCalls
+  pluginRemote?: LivePluginRemote
   mcpInstaller?: LiveMcpInstall
   terminalBinding?: LiveTerminalBinding
   diagnostics?: LiveDiagnostics
@@ -75,21 +109,29 @@ export interface DesktopRuntime {
   configSync?: ReturnType<AgentHost['localConfigSync']>
   syncPlugins?: ReturnType<AgentHost['localSyncPlugins']>
   computer?: LocalComputer
+  artifactRuntime?: import('./live-artifacts').ArtifactsServiceOptions['runtimeRequest']
+  artifactImporter?: import('./live-artifacts').ArtifactsServiceOptions['importPath']
+  decisionRenderer?: import('./live-genui-render').LiveDecisionRenderBridge
   publishingHost?: import('../../../src/host-services/sharing').SharingHost
   deviceHost?: LiveDeviceHost
   hostingHost?: Pick<AgentHost, 'connect'>
+  hostingNotifications?: import('./live-hosting-notifications').HostingNotificationFeed
   syncNetwork?: HostingService['syncNetwork']
   syncRelaySecrets?: HostingService['syncRelaySecrets']
   syncMarketSecrets?: import('./live-credentials').LiveCredentials['syncSecrets']
+  setAgentEnv?: import('./live-credentials').LiveCredentials['setAgentEnv']
   syncCloudflare?: LiveArtifactSharing['syncCloudflare']
   webRoot?: string
   browserHost?: string
   native?: LiveNative
   ssh?: LiveSsh
+  grantUploadPath?: import('./live-files').UploadPathGranter
+  editors?: import('./live-editors').LiveEditors
 }
 
 interface Bindings {
   port: HostRequester
+  avatarSource?: { targetHostId: string; localPort: import('./live-bot-avatar').BotAvatarPort }
   sessionDirectory: import('./live-sessions').SessionDirectory
   projectDirectory?: ProjectDirectory
   projectBusy?: (path: string) => boolean
@@ -114,14 +156,16 @@ interface Bindings {
 }
 
 export interface ServiceContext extends Bindings {
+  remoteWorkspace?: boolean
   profile: string
   locale(): Locale
   cloud(): boolean
+  marketplaceCatalog?(): boolean
   emit(id: number, data: unknown): void
   emitBinary?(id: 0, data: unknown, payload: Uint8Array): void
 }
 
-interface Service {
+export interface Service {
   handle(id: number, token: number, data: unknown): Promise<unknown>
   receive?(event: HostEvent): void
   close?(): Promise<void>
@@ -132,17 +176,6 @@ function isTerminalAgentService(service: Service): service is Service & Terminal
   return typeof candidate.agentCall === 'function' && typeof candidate.turnEnded === 'function'
 }
 
-const REMOTE_SERVICES: ReadonlySet<ServiceName> = new Set([
-  'options',
-  'sessions',
-  'projects',
-  'files',
-  'git',
-  'review',
-  'search',
-  'terminal',
-])
-
 // Long-running native component download lanes are cancelled via their service
 // close() hooks; shutdown must never block waiting for a download to finish on its own.
 const DETACHED_INSTALL_LANES: ReadonlySet<string> = new Set([
@@ -150,13 +183,35 @@ const DETACHED_INSTALL_LANES: ReadonlySet<string> = new Set([
   'providerBridge:install',
 ])
 
+const SYNC_WRITE_SERVICES: ReadonlySet<ServiceName> = new Set([
+  'workflows',
+  'commands',
+  'roles',
+  'memory',
+  'bots',
+  'routines',
+  'board',
+  'ssh',
+  'providers',
+  'market',
+  'hosting',
+  'hosts',
+])
+
 export class LiveServices {
   private readonly runtime?: DesktopRuntime
   private readonly syncRelay?: LiveSyncRelay
   private readonly remoteTerminal?: RemoteTerminalPort
+  private remoteCloud?: { enabled: boolean; marketplaceCatalog: boolean }
   private readonly instances = new Map<ServiceName, Service>()
   private readonly pending = new Map<string, Promise<void>>()
   private readonly unsubRestore?: () => void
+  private readonly unsubLocalSync?: () => void
+  private readonly unsubSyncedData?: () => void
+  private readonly unsubShowWindow?: () => void
+  private readonly unsubSystemResume?: () => void
+  private readonly sessionBrowser?: LiveSessionBrowserService
+  private unbindRemoteAccountContext?: () => void
   private unbindTerminal?: () => void
   private unbindRelayAccount?: () => void
   private unsubCloudDisable?: () => void
@@ -173,21 +228,59 @@ export class LiveServices {
     runtime?: DesktopRuntime,
     private readonly remote = false,
     remoteTerminal?: RemoteTerminalPort,
+    private readonly remoteAdmin?: RemoteMarketAdmin,
+    private readonly slotAppearance?: SlotAppearanceStore,
   ) {
     // Remote workspaces must never touch the local DesktopRuntime (profile,
     // settings, account, RemoteHub, or local desktop callbacks).
     this.runtime = this.remote ? undefined : runtime
     this.remoteTerminal = this.remote ? remoteTerminal : undefined
     const localRuntime = this.runtime
+    localRuntime?.decisionRenderer?.bindEmitter((request) => {
+      if (!this.closing)
+        this.emit({
+          v: 1,
+          op: 'service',
+          service: 'review',
+          id: 0,
+          token: 0,
+          data: { event: 'decisionRenderRequest', ...request },
+        })
+    })
     this.unsubRestore = localRuntime?.settings?.onRestoreLastSessionDisable?.(() =>
       this.purgeDraftsOnDisable(localRuntime.profile),
     )
+    this.unsubLocalSync = localRuntime?.settings?.onLocalSyncChange?.(() =>
+      this.notifyLocalSyncChange(),
+    )
+    this.unsubSyncedData = localRuntime?.onSyncedDataChanged?.(() => this.notifyLocalSyncChange())
+    this.unsubShowWindow = localRuntime?.onShowWindow?.(() => {
+      if (!this.closing) this.emit({ v: 1, op: 'showwindow' })
+    })
+    this.unsubSystemResume = localRuntime?.onSystemResume?.(() => this.resumeAutomaticSync())
     if (localRuntime?.remoteHub) this.syncRelay = new LiveSyncRelay(localRuntime.remoteHub)
     localRuntime?.marketCalls?.bindAccount(() => this.ensureAccount())
+    this.unbindRemoteAccountContext = localRuntime?.remoteCalls?.bindAccountContext({
+      account: () => this.ensureAccount(),
+      ownRelayKeys: (assertAlive) => this.syncStore('hosting').syncRelaySecrets(assertAlive),
+    })
     this.unbindTerminal = localRuntime?.terminalBinding?.bind({
       get: () => this.ensureLocalTerminal(),
       peek: () => this.peekLocalTerminal(),
     })
+    const externalBrowser = localRuntime?.profile
+      ? getExternalBrowserHost(localRuntime.profile)
+      : undefined
+    if (externalBrowser) {
+      this.sessionBrowser = new LiveSessionBrowserService(externalBrowser, {
+        rowKey: (rowId) => this.bindings.sessionDirectory.rowKey(rowId),
+        emit: (rowId, data) => {
+          if (!this.closing) {
+            this.emit({ v: 1, op: 'service', service: 'settings', id: rowId, token: 0, data })
+          }
+        },
+      })
+    }
   }
 
   private purgeDraftsOnDisable(profile: string): Promise<void> {
@@ -214,8 +307,31 @@ export class LiveServices {
   }
 
   resumeSync(): void {
-    if (!this.closing && !this.remote && this.syncRelay && this.runtime) {
-      void this.ensureAccount().resumeSync()
+    if (
+      !this.closing &&
+      !this.remote &&
+      this.runtime &&
+      (this.syncRelay || this.runtime.autoSync || this.runtime.hostReady)
+    ) {
+      const account = this.ensureAccount()
+      void account.resumeSync()
+      if (this.runtime.onHostAccount) void account.restoreHostAccount()
+    }
+  }
+
+  notifyLocalSyncChange(): void {
+    if (this.closing || this.remote) return
+    const account = this.instances.get('account')
+    if (account instanceof AccountService) {
+      account.notifyLocalSyncChange()
+    }
+  }
+
+  resumeAutomaticSync(): void {
+    if (this.closing || this.remote) return
+    const account = this.instances.get('account')
+    if (account instanceof AccountService) {
+      account.resumeAutomaticSync()
     }
   }
 
@@ -252,6 +368,18 @@ export class LiveServices {
       this.instances.set(name, instance)
     }
     return instance as T extends 'settings' ? SettingsService : HostingService
+  }
+
+  private peekLocalTerminalService(): TerminalService | null {
+    if (this.closing || this.remote || !this.runtime) return null
+    const instance = this.instances.get('terminal')
+    return instance instanceof TerminalService ? instance : null
+  }
+
+  private peekLocalAccount(): AccountService | null {
+    if (this.closing || this.remote || !this.runtime) return null
+    const instance = this.instances.get('account')
+    return instance instanceof AccountService ? instance : null
   }
 
   private ensureAccount(): AccountService {
@@ -322,20 +450,72 @@ export class LiveServices {
     return hub
   }
 
+  private reviewOptions(): ReviewServiceOptions {
+    const runtime = this.runtime
+    if (!runtime) return { remoteWorkspace: this.remote, platform: localPlatform }
+    return {
+      computer: runtime.computer,
+      platform: localPlatform,
+      allowLocalHtmlWindow: ['win32', 'darwin', 'linux'].includes(localPlatform),
+      ...(localPlatform === 'darwin'
+        ? {
+            openFileAccessSettings: async () => {
+              await promisify(execFile)(
+                '/usr/bin/open',
+                ['x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'],
+                { timeout: 15000 },
+              )
+            },
+          }
+        : {}),
+      ...(runtime.diagnostics
+        ? {
+            diagnostics: runtime.diagnostics,
+            reportAccess: () => this.ensureAccount().reportAccess(),
+          }
+        : {}),
+      enableComputerUse: async () => {
+        runtime.computer?.invalidate()
+        await runtime.settings.mutate((current) => ({
+          ...current,
+          computerUse: { ...current.computerUse, enabled: true },
+        }))
+      },
+    }
+  }
+
+  reviewCapabilities(): import('./protocol').ReviewCapabilities {
+    const options = this.reviewOptions()
+    return {
+      platform: options.platform,
+      canEnableComputerUse: !!options.enableComputerUse,
+      canSubmitProblemReport: !!this.runtime?.diagnostics,
+      canOpenFileAccessSettings: !!options.openFileAccessSettings,
+      canOpenExternalUrl: !this.remote,
+      allowLocalHtmlWindow: options.allowLocalHtmlWindow === true,
+    }
+  }
+
   private create(service: ServiceName): Service {
-    if (this.remote && !REMOTE_SERVICES.has(service)) {
+    if (this.remote && !ALLOWED_REMOTE_SERVICES.has(service)) {
       throw new PreviewError('operation_restricted')
     }
     const runtime = this.runtime
     const context: ServiceContext = {
       ...this.bindings,
+      remoteWorkspace: this.remote,
       ...(this.remote ? { terminalRow: undefined, replyCommand: undefined } : {}),
       get profile() {
         if (!runtime) throw new PreviewError('operation_restricted')
         return runtime.profile
       },
       locale: () => runtime?.settings.locale() ?? 'en',
-      cloud: () => runtime?.settings.cloud() ?? false,
+      cloud: () =>
+        this.remote ? (this.remoteCloud?.enabled ?? true) : (runtime?.settings.cloud() ?? false),
+      marketplaceCatalog: () =>
+        this.remote
+          ? (this.remoteCloud?.marketplaceCatalog ?? true)
+          : (runtime?.settings.marketplaceCatalog?.() ?? runtime?.settings.cloud() ?? false),
       emit: (id, data) => {
         if (!this.closing) this.emit({ v: 1, op: 'service', service, id, token: 0, data })
       },
@@ -356,7 +536,11 @@ export class LiveServices {
           this.remote
             ? { readBytes: async () => ({ kind: 'unavailable' }) }
             : runtime
-              ? { allowLocalFileActions: true }
+              ? {
+                  allowLocalFileActions: true,
+                  ...(runtime.grantUploadPath ? { grantUploadPath: runtime.grantUploadPath } : {}),
+                  ...(runtime.editors ? { editors: runtime.editors } : {}),
+                }
               : undefined,
         )
       case 'git':
@@ -380,19 +564,55 @@ export class LiveServices {
       case 'options':
         return new OptionsService(context)
       case 'projects':
-        return new ProjectsService(context)
+        return new ProjectsService(context, {
+          settings: this.remote ? undefined : runtime?.settings,
+          remoteAdmin: this.remote ? this.remoteAdmin : undefined,
+        })
+      case 'insights':
+        return new ThreadInsightsService(context)
+      case 'computer':
+        return new ComputerControlService(context, {
+          platform: process.platform,
+          remoteWorkspace: this.remote,
+          getHold: () => runtime?.computer?.currentHold() ?? null,
+          onStopLocal: () => runtime?.computer?.invalidate(),
+          ...(runtime?.computer && {
+            controlLocalHold: runtime.computer.control.bind(runtime.computer),
+          }),
+        })
       case 'sessions':
         return new SessionsService(context, !this.remote ? runtime?.profile : undefined)
       case 'inbox':
         return new InboxService(context)
       case 'artifacts':
-        return new ArtifactsService(context)
+        return new ArtifactsService(context, {
+          runtimeRequest: runtime?.artifactRuntime,
+          importPath: runtime?.artifactImporter,
+        })
+      case 'attachments':
+        return new AttachmentsService({
+          port: context.port,
+          workspace: context.workspace,
+          remote: this.remote,
+        })
       case 'routines':
         return new RoutinesService(context)
       case 'market':
-        return new MarketService(context, this.remote ? undefined : runtime?.mcpInstaller)
+        return new MarketService(
+          context,
+          this.remote ? undefined : runtime?.mcpInstaller,
+          this.remote ? undefined : runtime?.settings,
+          this.remote ? undefined : runtime?.native,
+          this.remote ? this.remoteAdmin : undefined,
+          this.remote || !runtime ? undefined : this.ensureRemoteHub(),
+          this.slotAppearance,
+        )
       case 'bots':
-        return new BotsService(context, !this.remote && !!runtime)
+        return new BotsService(context, this.remote || !!runtime, {
+          remote: this.remote,
+          mentionHub: runtime?.remoteHub,
+          ...(this.remote ? this.bindings.avatarSource : undefined),
+        })
       case 'workflows':
         return new WorkflowsService(context)
       case 'tasks':
@@ -410,14 +630,20 @@ export class LiveServices {
       case 'recovery':
         return new RecoveryService(context)
       case 'review':
-        return new ReviewService(
-          context,
-          !this.remote && runtime
-            ? { allowLocalHtmlWindow: localPlatform === 'win32', computer: runtime.computer }
-            : undefined,
-        )
+        return new ReviewService(context, this.reviewOptions())
       case 'handoff':
-        return new HandoffService(context)
+        return new HandoffService(
+          context,
+          this.remote || !runtime
+            ? undefined
+            : {
+                remoteHub: this.ensureRemoteHub(),
+                accountId: () => {
+                  const account = this.instances.get('account')
+                  return account instanceof AccountService ? account.relayAccountId() : null
+                },
+              },
+        )
       case 'turnundo':
         return new TurnundoService(context)
       case 'sideagents':
@@ -448,6 +674,8 @@ export class LiveServices {
       case 'drafts':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new DraftsService(context, runtime.settings, { registerDisableHandler: false })
+      case 'migration':
+        return new MigrationService(context, context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(
@@ -464,19 +692,45 @@ export class LiveServices {
             : undefined,
           () => this.ensureAccount().reportAccess(),
           runtime.browserHost,
+          runtime.native,
+          {
+            queryBusyTerminals: (timeoutMs) => {
+              const terminal = this.peekLocalTerminalService()
+              return terminal
+                ? terminal.busyTerminals(timeoutMs)
+                : Promise.resolve({ ok: true, items: [] })
+            },
+            betaVerification: {
+              isSignedIn: () => this.peekLocalAccount()?.betaAccess().isSignedIn() ?? false,
+              ensureSignedIn: () => this.ensureAccount().betaAccess().ensureSignedIn!(),
+              fetchStatus: (ver) => this.ensureAccount().betaAccess().fetchStatus(ver),
+              submitVote: (input) => this.ensureAccount().betaAccess().submitVote(input),
+            },
+          },
+          runtime.setAgentEnv,
         )
-      case 'account':
+      case 'account': {
         if (!runtime) throw new PreviewError('operation_restricted')
+        const autoSync =
+          runtime.autoSync ??
+          (runtime.hostReady
+            ? {
+                hostReady: () => !this.closing && runtime.hostReady!(),
+                online: () => hasNetwork(),
+              }
+            : undefined)
         return new AccountService(
           context,
           {
             ...runtime,
+            ...(autoSync ? { autoSync } : {}),
             syncNetwork: (...args) => this.syncStore('hosting').syncNetwork(...args),
             syncRelaySecrets: (...args) => this.syncStore('hosting').syncRelaySecrets(...args),
             syncCloudflare: (...args) => this.syncStore('settings').syncCloudflare(...args),
           },
           this.syncRelay,
         )
+      }
       case 'hosts':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new HostsService(
@@ -484,21 +738,65 @@ export class LiveServices {
           this.ensureRemoteHub(),
           (code, signal) => this.ensureAccount().redeemPairingCode(code, signal),
           runtime.settings,
+          { shortCodes: () => this.ensureAccount() },
         )
       case 'hosting':
         if (!runtime?.hostingHost) throw new PreviewError('operation_restricted')
         return new HostingService(context, runtime.hostingHost, {
           ...(runtime.webRoot ? { webRoot: runtime.webRoot } : {}),
+          ...(runtime.hostingNotifications
+            ? { notificationFeed: runtime.hostingNotifications }
+            : {}),
+          ...(runtime.remoteCalls
+            ? {
+                onOwnRelayFeatures: (url, pin, features) => {
+                  runtime.remoteCalls?.seedOwnRelayCapabilities(url, pin, features)
+                  runtime.onWebhookChange?.()
+                },
+                onOwnRelaysChanged: () => {
+                  runtime.remoteCalls?.invalidateOwnRelayCapabilities()
+                  runtime.onWebhookChange?.()
+                },
+              }
+            : {}),
           syncRelay: this.syncRelay,
+          pluginRemote: runtime.pluginRemote,
           settings: runtime.settings,
           prepareSettings: runtime.agentsReady,
+          storage: createStorageCleanupService({
+            userDataPath: runtime.profile,
+            logsDir: () =>
+              runtime.diagnostics?.journalState === 'available'
+                ? join(runtime.profile, 'logs')
+                : null,
+            ownsRotatedLog: (name) => /^(verbose-)?gpui-\d{4}-\d{2}-\d{2}\.1\.log$/.test(name),
+            rebuildSearchIndex: runtime.rebuildSearchIndex,
+            platform: localPlatform,
+            currentVersion: PACKAGE_VERSION,
+          }),
           account: () => this.ensureAccount(),
           shortCodes: () => this.ensureAccount(),
           ...(runtime.native ? { native: runtime.native } : {}),
         })
+      case 'tunnels':
+        if (this.remote || !runtime) throw new PreviewError('operation_restricted')
+        return new TunnelsService(this.ensureRemoteHub(), runtime.tunnelsOptions)
       case 'remote':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new RemoteWorkspaceService(context, this.ensureRemoteHub())
+        return new RemoteWorkspaceService(context, this.ensureRemoteHub(), {
+          slotAppearance: {
+            snapshot: () => {
+              const { appearance, general } = runtime.settings.snapshot()
+              return { appearance, general: { language: general.language } }
+            },
+            applyAgentPatch: async (raw) => {
+              if (!raw || typeof raw !== 'object' || !('appearance' in raw))
+                throw new PreviewError('invalid_request')
+              await runtime.settings.applyAgentPatch({ appearance: raw.appearance })
+            },
+            onAppearanceChange: (fn) => runtime.settings.onAppearanceChange(fn),
+          },
+        })
       case 'rd':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new RdService(context, this.ensureRemoteHub())
@@ -508,10 +806,11 @@ export class LiveServices {
         return new SshService(context, runtime.ssh)
       case 'sharing':
         if (this.remote || !runtime?.native) throw new PreviewError('operation_restricted')
-        return new SharingService(context, runtime.native)
+        return new LiveSharingService(context, runtime.native)
       case 'providerBridge':
-        if (this.remote || !runtime?.native) throw new PreviewError('operation_restricted')
-        return new ProviderBridgeService(context, runtime.native)
+        if (this.remote) return new LiveProviderBridgeService(context)
+        if (!runtime?.native) throw new PreviewError('operation_restricted')
+        return new LiveProviderBridgeService(context, runtime.native)
       case 'devices':
         if (this.remote || !runtime?.deviceHost) throw new PreviewError('operation_restricted')
         return new DevicesService(context, runtime.deviceHost)
@@ -532,6 +831,8 @@ export class LiveServices {
       Object.prototype.hasOwnProperty.call(data, 'action')
         ? (data as { action?: unknown }).action
         : undefined
+    const decisionAnswer = service === 'review' && ownAction === 'decisionRenderAnswer'
+    const sessionBrowserCall = service === 'settings' && ownAction === 'sessionBrowser'
     const archiveSearch =
       service === 'search' &&
       ownAction === 'search' &&
@@ -548,13 +849,43 @@ export class LiveServices {
     const hostsRelayTask =
       service === 'hosts' && (ownAction === 'enableRelay' || ownAction === 'refreshRelay')
     const sharingInstall = service === 'sharing' && ownAction === 'install'
-    const providerBridgeInstall = service === 'providerBridge' && ownAction === 'install'
+    const providerBridgeInstall =
+      service === 'providerBridge' && (ownAction === 'install' || ownAction === 'ensure')
+    const hostingPresence = service === 'hosting' && ownAction === 'presence'
     const key =
       archiveCancel ||
+      decisionAnswer ||
+      service === 'computer' ||
+      (service === 'devices' &&
+        (ownAction === 'ack' || ownAction === 'unwatch' || ownAction === 'unwatchList')) ||
+      service === 'insights' ||
+      ((service === 'settings' || service === 'migration') &&
+        (ownAction === 'migration.cancelScan' ||
+          ownAction === 'migration.scan' ||
+          ownAction === 'migration.importBatch')) ||
+      (service === 'projects' && (ownAction === 'cancelDeepScan' || ownAction === 'deepScan')) ||
+      (service === 'git' && (ownAction === 'cancelDeepScan' || ownAction === 'deepScan')) ||
+      (service === 'market' &&
+        // The plugin action can itself be waiting for this project decision.
+        (ownAction === 'views.answerProjectAdd' ||
+          ownAction === 'views.pendingProjectAdds' ||
+          ownAction === 'cancelMcpOAuth' ||
+          ownAction === 'servers.cancelOAuth' ||
+          ownAction === 'communityPage' ||
+          ownAction === 'translateListing' ||
+          ownAction === 'search')) ||
       service === 'account' ||
       (service === 'settings' && ownAction === 'agentAuthenticate') ||
       (service === 'settings' && ownAction === 'stopComputer') ||
+      (service === 'ssh' &&
+        (ownAction === 'claimSignIn' ||
+          ownAction === 'answerSignIn' ||
+          ownAction === 'cancelDraftProbe')) ||
       (service === 'bots' && ownAction === 'cancelBotPairing') ||
+      (service === 'hosts' &&
+        (ownAction === 'workspacePage' ||
+          ownAction === 'fleetTopology' ||
+          ownAction === 'remotePairShortCode')) ||
       service === 'remote' ||
       (service === 'hosting' && ownAction === 'shortCode')
         ? `${service}:${token}`
@@ -566,27 +897,52 @@ export class LiveServices {
               ? 'settings:artifact-sharing'
               : service === 'settings' && ownAction === 'browserConnection'
                 ? 'settings:browserConnection'
-                : agentTask
-                  ? 'settings:agent-task'
-                  : fleet
-                    ? fleetCommand === 'harnessCancel'
-                      ? 'hosts:fleet-cancel'
-                      : 'hosts:fleet'
-                    : hostsReconnect
-                      ? 'hosts:reconnect'
-                      : hostsRelayTask
-                        ? 'hosts:relay'
-                        : sharingInstall
-                          ? 'sharing:install'
-                          : providerBridgeInstall
-                            ? 'providerBridge:install'
-                            : service
+                : sessionBrowserCall
+                  ? 'settings:sessionBrowser'
+                  : agentTask
+                    ? 'settings:agent-task'
+                    : fleet
+                      ? fleetCommand === 'harnessCancel'
+                        ? 'hosts:fleet-cancel'
+                        : 'hosts:fleet'
+                      : hostsReconnect
+                        ? 'hosts:reconnect'
+                        : hostsRelayTask
+                          ? 'hosts:relay'
+                          : sharingInstall
+                            ? 'sharing:install'
+                            : providerBridgeInstall
+                              ? 'providerBridge:install'
+                              : hostingPresence
+                                ? 'hosting:presence'
+                                : service
     const header = { v: 1, op: 'service', id, service, token } as const
     const task = (this.pending.get(key) ?? Promise.resolve())
       .then(async () => {
         if (this.closing) return
-        if (this.remote && !REMOTE_SERVICES.has(service)) {
+        if (this.remote && !ALLOWED_REMOTE_SERVICES.has(service)) {
           throw new PreviewError('operation_restricted')
+        }
+        if (decisionAnswer) {
+          const renderer = this.runtime?.decisionRenderer
+          if (!renderer) throw new PreviewError('operation_restricted')
+          const reply = renderer.handleDecisionRenderAnswer(data)
+          if (!this.closing) this.emit({ ...header, data: reply })
+          return
+        }
+        if (sessionBrowserCall) {
+          if (!this.sessionBrowser) throw new PreviewError('operation_restricted')
+          const reply = await this.sessionBrowser.handle(id, data)
+          if (!this.closing) this.emit({ ...header, data: reply ?? null })
+          return
+        }
+        if (hostingPresence) {
+          if (this.remote || !this.runtime) throw new PreviewError('operation_restricted')
+          if (id !== 0) throw new PreviewError('invalid_session_id')
+          const present = parseHostingPresenceRequest(data)
+          this.runtime.hostingNotifications?.setPresent(present)
+          if (!this.closing) this.emit({ ...header, data: { ok: true, present } })
+          return
         }
         if (service === 'drafts' && this.draftsNeedsPurge) {
           if (!this.runtime) throw new PreviewError('operation_restricted')
@@ -611,9 +967,32 @@ export class LiveServices {
             : undefined
         let ok = false
         try {
+          if (
+            service === 'market' &&
+            this.remote &&
+            this.remoteAdmin &&
+            (!this.remoteCloud ||
+              ownAction === 'overview' ||
+              ownAction === 'discover' ||
+              ownAction === 'communityPage')
+          ) {
+            const { cloud } = await this.remoteAdmin.getSettings()
+            if (this.closing) return
+            // Legacy remote hosts predate the separate public catalog switch.
+            const enabled = cloud?.enabled ?? true
+            this.remoteCloud = {
+              enabled,
+              marketplaceCatalog: enabled || cloud?.marketplaceCatalog === true,
+            }
+          }
           const result = await instance.handle(id, token, data)
           ok = true
-          if (!this.closing) this.emit({ ...header, data: result ?? null })
+          if (!this.closing) {
+            this.emit({ ...header, data: result ?? null })
+            if (!this.remote && SYNC_WRITE_SERVICES.has(service)) {
+              this.notifyLocalSyncChange()
+            }
+          }
         } finally {
           finishCreation?.()
           if (!this.remote)
@@ -631,6 +1010,10 @@ export class LiveServices {
 
   receive(event: HostEvent): void {
     if (!this.closing) {
+      if (event.type === 'ssh.signInOffer' && this.runtime?.ssh && !this.instances.has('ssh')) {
+        this.instances.set('ssh', this.create('ssh'))
+      }
+      this.sessionBrowser?.receive(event)
       for (const instance of this.instances.values()) instance.receive?.(event)
     }
   }
@@ -644,18 +1027,6 @@ export class LiveServices {
   }
 
   private async closeOnce(): Promise<void> {
-    this.closing = true
-    const unbindTerminal = this.unbindTerminal
-    this.unbindTerminal = undefined
-    unbindTerminal?.()
-    this.unsubRestore?.()
-    const unsubCloud = this.unsubCloudDisable
-    this.unsubCloudDisable = undefined
-    unsubCloud?.()
-    const unbindRelay = this.unbindRelayAccount
-    this.unbindRelayAccount = undefined
-    this.boundRelayHub = undefined
-    unbindRelay?.()
     const errors: unknown[] = []
     const runClose = async (closeFn?: () => Promise<void>): Promise<void> => {
       if (!closeFn) return
@@ -665,6 +1036,33 @@ export class LiveServices {
         errors.push(error)
       }
     }
+    // Flush pending debounced sync uploads while AgentHost and network are still alive.
+    const accountBeforeClose = this.instances.get('account')
+    if (accountBeforeClose instanceof AccountService) {
+      await runClose(() => accountBeforeClose.flushAutomaticSync())
+    }
+    this.closing = true
+    this.runtime?.hostingNotifications?.setPresent(false)
+    this.sessionBrowser?.close()
+    this.runtime?.decisionRenderer?.unbindEmitter()
+    const unbindRemoteAccountContext = this.unbindRemoteAccountContext
+    this.unbindRemoteAccountContext = undefined
+    unbindRemoteAccountContext?.()
+    const unbindTerminal = this.unbindTerminal
+    this.unbindTerminal = undefined
+    unbindTerminal?.()
+    this.unsubRestore?.()
+    this.unsubLocalSync?.()
+    this.unsubSyncedData?.()
+    this.unsubShowWindow?.()
+    this.unsubSystemResume?.()
+    const unsubCloud = this.unsubCloudDisable
+    this.unsubCloudDisable = undefined
+    unsubCloud?.()
+    const unbindRelay = this.unbindRelayAccount
+    this.unbindRelayAccount = undefined
+    this.boundRelayHub = undefined
+    unbindRelay?.()
     // Stop desktop sharing and protocol-bridge installs first, then inbound hosting,
     // then cancel pending browser sign-in, host pairing, or remote work before draining.
     const sharing = this.instances.get('sharing')
@@ -687,7 +1085,15 @@ export class LiveServices {
     if (settings instanceof SettingsService) {
       await runClose(() => settings.stopAgentSignIn())
     }
-    for (const name of ['account', 'hosts', 'remote', 'rd', 'terminal', 'devices'] as const) {
+    for (const name of [
+      'account',
+      'hosts',
+      'tunnels',
+      'remote',
+      'rd',
+      'terminal',
+      'devices',
+    ] as const) {
       const instance = this.instances.get(name)
       if (instance) {
         this.instances.delete(name)

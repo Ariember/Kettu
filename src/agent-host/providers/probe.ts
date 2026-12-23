@@ -11,6 +11,7 @@ import {
   normalizeProtocolEndpointUrl,
   normalizeProviderEndpoints,
   splitGeminiEndpoint,
+  type ModelPrice,
   type ModelReasoningLevel,
   type ProviderAuthKind,
   type ProviderDiscoveredModel,
@@ -211,6 +212,32 @@ function parsePositiveInt(value: unknown): number | null {
   return null
 }
 
+/** A price per token, in dollars, as the decimal text or number a listing gives; per million here. */
+function perMillion(value: unknown): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined
+  const amount = Number(value)
+  // A router that picks the model itself answers -1.
+  if (!Number.isFinite(amount) || amount < 0) return undefined
+  return Number((amount * 1_000_000).toPrecision(9))
+}
+
+/** What a listing with `pricing: { prompt, completion }` charges for a model. */
+function listedPrice(value: unknown): ModelPrice | null {
+  if (!isRecord(value)) return null
+  const input = perMillion(value.prompt)
+  const output = perMillion(value.completion)
+  if (input === undefined || output === undefined) return null
+  const cacheRead = perMillion(value.input_cache_read)
+  const cacheWrite = perMillion(value.input_cache_write)
+  return {
+    currency: 'USD',
+    input,
+    output,
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+  }
+}
+
 function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] | null {
   let list: unknown[] | null = null
   if (Array.isArray(body)) {
@@ -290,9 +317,11 @@ function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] | nul
       const unique = [...new Set(item.protocols)]
       if (unique.length > 0) protocols = unique
     }
+    const price = listedPrice(item.pricing)
     out.push({
       id,
       ...(name ? { name } : {}),
+      ...(price ? { price } : {}),
       contextWindow,
       ...(maxOutputTokens !== null ? { maxOutputTokens } : {}),
       ...(reasoning !== undefined ? { reasoning } : {}),
@@ -508,6 +537,45 @@ function looksUnsupportedBody(bodyText: string): boolean {
 function looksLikeAuthBody(bodyText: string): boolean {
   return /invalid[_\s-]?api[_\s-]?key|unauthorized|authentication[_\s-]?error|incorrect api key|missing[_\s-]?(?:api[_\s-]?key|authorization)/i.test(
     bodyText,
+  )
+}
+
+const VALIDATION_ERROR_CODES: ReadonlySet<unknown> = new Set([
+  'invalid_request',
+  'invalid_request_error',
+])
+
+const MISSING_PROBE_FIELD_RE =
+  /\b(?:messages|input)\b['"`]?:?\s+(?:field\s+|parameter\s+)?(?:(?:is|are)\s+)?(?:required|missing)\b|\bmissing\s+(?:required\s+)?(?:(?:field|param|parameter|argument)s?\b:?\s*)?['"`]?(?:messages|input)\b|缺少(?:必填|必要|必需)?(?:的)?(?:字段|参数)?[:：]?\s*['"`]?(?:messages|input)\b/i
+
+const ACCOUNT_ERROR_RE =
+  /authenti|authoriz|\bapi[_\s-]?key\b|\btoken\b|credential|permission|forbidden|access denied|balance|quota|credit|billing|payment|令牌|密钥|鉴权|认证|权限|余额|额度|欠费/i
+
+/**
+ * Whether an HTTP 500 body plainly says the probe's own missing `messages`/`input` was rejected.
+ * Some relays answer a failed parameter check with 500; anything ambiguous stays a failure.
+ */
+function isValidationErrorBody(bodyText: string): boolean {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(bodyText)
+  } catch {
+    return false
+  }
+  if (!isRecord(parsed)) return false
+  const error = isRecord(parsed.error) ? parsed.error : parsed
+  const message = [error.message, parsed.error, parsed.message].find(
+    (value) => typeof value === 'string',
+  )
+  if (!VALIDATION_ERROR_CODES.has(error.code) && !MISSING_PROBE_FIELD_RE.test(message ?? '')) {
+    return false
+  }
+  return !(
+    ACCOUNT_ERROR_RE.test(bodyText) ||
+    looksLikeAuthBody(bodyText) ||
+    INSUFFICIENT_BALANCE_BODY_RE.test(bodyText) ||
+    looksUnsupportedBody(bodyText) ||
+    looksModelSpecificProbeError(bodyText)
   )
 }
 
@@ -849,7 +917,12 @@ async function probeInferenceRoute(
         },
       }
     }
-    if (response.ok || response.status === 400 || response.status === 422) {
+    if (
+      response.ok ||
+      response.status === 400 ||
+      response.status === 422 ||
+      (response.status === 500 && isValidationErrorBody(bodyText))
+    ) {
       if (looksLikeHtmlResponse(response, bodyText)) {
         return {
           models: [],
@@ -1308,7 +1381,7 @@ async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<Provid
       errorKind: authFailure.errorKind ?? 'auth_invalid',
       isLocal,
       latencyMs: authFailure.latencyMs,
-      models: [],
+      models: modelsOk ? models : [],
       httpStatus: authFailure.httpStatus ?? null,
       message: authFailure.error ?? null,
       protocols,
@@ -1322,7 +1395,7 @@ async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<Provid
       errorKind: 'auth_forbidden',
       isLocal,
       latencyMs: firstForbidden.latencyMs,
-      models: [],
+      models: modelsOk ? models : [],
       httpStatus: firstForbidden.httpStatus ?? 403,
       message: firstForbidden.error ?? null,
       protocols,
@@ -1604,7 +1677,7 @@ export async function testProviderConnection(
       errorKind: authFailure.errorKind ?? 'auth_invalid',
       isLocal,
       latencyMs: authFailure.latencyMs,
-      models: [],
+      models: anyModelsOk ? models : [],
       httpStatus: authFailure.httpStatus ?? null,
       message: authFailure.error ?? null,
       protocols,
@@ -1617,7 +1690,7 @@ export async function testProviderConnection(
       errorKind: 'auth_forbidden',
       isLocal,
       latencyMs: firstForbidden.latencyMs,
-      models: [],
+      models: anyModelsOk ? models : [],
       httpStatus: firstForbidden.httpStatus ?? 403,
       message: firstForbidden.error ?? null,
       protocols,

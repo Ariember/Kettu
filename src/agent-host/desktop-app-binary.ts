@@ -140,8 +140,9 @@ type PlistValue =
  * 不匹配时返回 null（例如常规 CLI 或 `Contents/Resources/` 下的辅助工具）。
  */
 export function macAppBundleRoot(file: string): string | null {
-  const match = MAC_APP_BUNDLE_BINARY.exec(file)
-  return match ? `${match[1] ?? ''}${match[2]}` : null
+  const slashed = file.replaceAll('\\', '/')
+  const match = MAC_APP_BUNDLE_BINARY.exec(slashed)
+  return match ? file.slice(0, (match[1]?.length ?? 0) + match[2]!.length) : null
 }
 
 /**
@@ -159,7 +160,7 @@ export function isMacAppBundleExecutable(file: string): boolean {
  * `.app` bundle in between.
  */
 export function isNestedResourcesMacAppBundle(bundleRoot: string): boolean {
-  const normalized = path.posix.normalize(bundleRoot).replace(/\/+$/, '')
+  const normalized = path.posix.normalize(bundleRoot.replaceAll('\\', '/')).replace(/\/+$/, '')
   const match = /^(.*\/)?([^/]+\.app)\/Contents\/Resources\/(.+\.app)$/i.exec(normalized)
   if (!match) return false
   const relativeInner = match[3]!
@@ -406,7 +407,7 @@ export function isHeadlessCliMacBundlePlist(xml: string, bundleRoot: string): bo
  * 调用 `/usr/bin/plutil` 只读转换，绝不执行目标二进制。读取或转换失败时返回 null。
  */
 async function readBundleInfoPlistXml(bundleRoot: string): Promise<string | null> {
-  const plistPath = `${bundleRoot}/Contents/Info.plist`
+  const plistPath = path.join(bundleRoot, 'Contents', 'Info.plist')
   let handle
   try {
     handle = await open(plistPath, 'r')

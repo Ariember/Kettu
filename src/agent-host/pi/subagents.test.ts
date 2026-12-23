@@ -445,7 +445,7 @@ describe('local .jsonl resolution, security containment, and fork prefix dedupli
       asyncId: 'run-01a2b3c4',
     })
     expect(freshResolved?.isFork).toBe(false)
-    expect(freshResolved?.realFile.endsWith('run-0/session.jsonl')).toBe(true)
+    expect(freshResolved?.realFile.endsWith(path.join('run-0', 'session.jsonl'))).toBe(true)
 
     const forkResolved = await resolveSubagentSessionFile({
       parentFile,

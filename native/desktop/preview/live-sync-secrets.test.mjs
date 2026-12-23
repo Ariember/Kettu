@@ -95,14 +95,19 @@ const sharing = new LiveArtifactSharing(ctx, {
 const domain = 'secrets'
 const change = (itemId, value) => ({ domain, itemId, value })
 const ids = [
-  change('provider-key:studio', { kind: 'provider_key', providerId: 'studio', apiKey: mock }),
+  change('provider-key:studio', {
+    kind: 'provider_key',
+    providerId: 'studio',
+    apiKey: mock,
+    addresses: ['https://a.example.com', 'https://b.example.com'],
+  }),
   change('mcp-values:local', { kind: 'mcp_values', serverId: 'local', values: { TOKEN: mock } }),
   change('mcp-oauth:local', {
     kind: 'mcp_oauth',
     serverId: 'local',
     state: JSON.stringify({ token: mock }),
   }),
-  change('agent-env:cli', { kind: 'agent_env', agentId: 'cli', env: { TOKEN: mock } }),
+  change('agent-env:codex', { kind: 'agent_env', agentId: 'codex', env: { TOKEN: mock } }),
   change('plugin-secret:p0123456789ab', {
     kind: 'plugin_secret',
     pluginId: 'p0123456789ab',
@@ -208,6 +213,14 @@ try {
     value: { ...ids[1].value, values: JSON.parse('{"__proto__":"fixture"}') },
   })
   await reject(change('provider-key:bad', { kind: 'provider_key', providerId: 'bad', apiKey: {} }))
+  await reject(
+    change('provider-key:bad-addr', {
+      kind: 'provider_key',
+      providerId: 'bad-addr',
+      apiKey: mock,
+      addresses: [''],
+    }),
+  )
   await reject(
     change('ssh-secret:c1', {
       kind: 'ssh_secret',

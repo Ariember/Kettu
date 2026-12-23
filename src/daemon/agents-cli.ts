@@ -616,13 +616,14 @@ export function parseBridgeConnectText(text: string): { port: number; key: strin
 export async function readBridgeConnectFile(
   dataDir: string,
   platform: NodeJS.Platform = process.platform,
+  statFile: typeof lstat = lstat,
 ): Promise<
   { ok: true; target: BridgeConnectTarget } | { ok: false; missing: boolean; message: string }
 > {
   const file = path.join(dataDir, CONNECT_FILE)
   let info
   try {
-    info = await lstat(file)
+    info = await statFile(file)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ENOENT') {
@@ -1120,7 +1121,7 @@ export async function runAgentsCli(
   if (command.kind === 'toggle') {
     if (!deps.toggleDaemonCliAgents) {
       writeErr(
-        'kettu agents: toggling via CLI requires a running Kettu daemon; on desktop, update `cli.agents.enabled` in Kettu settings.\n',
+        'kettu agents: this can only be turned on or off in the Kettu app: "Command line" under Marketplace > Installed > Built into Kettu.\n',
       )
       return 1
     }

@@ -291,7 +291,7 @@ mod tests {
             tray_icon_style: Some(TrayStyle::Color),
             tray_icon_color: "#3C85E9".into(),
             always_on_top: true,
-            sidebar_pins_global: true,
+            flat_sidebar: true,
             sidebar_auto_follow: false,
             ..Preferences::default()
         };

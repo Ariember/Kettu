@@ -29,7 +29,7 @@ enum StepAgent {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Tier {
+pub(crate) enum Tier {
     Fast,
     Balanced,
     Strong,
@@ -72,6 +72,20 @@ impl Policy {
             .get(agent)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn tier(&self, agent: &str, model: &str) -> Option<Tier> {
+        self.custom_model_tiers
+            .get(&format!("{agent}:{model}"))
+            .copied()
+    }
+
+    pub(crate) fn remove_model(&mut self, agent: &str, model: &str) {
+        self.remove(agent, model);
+    }
+
+    pub(crate) fn set_model_tier(&mut self, agent: &str, model: &str, tier: Option<Tier>) {
+        self.set_tier(agent, model, tier);
     }
 
     pub(crate) fn add_model(&mut self, agent: &str, model: &str) -> Result<(), &'static str> {

@@ -561,12 +561,44 @@ export function verifyReviewGenUi(
   )
   assert.equal(htmlActive.review.status, 'info')
   assert.equal(htmlActive.review.genui.mode, 'html')
+  assert.equal(htmlActive.review.genui.canPromote, true)
   assert.deepEqual(
     htmlActive.review.actions.map((a) => a.id),
     ['dismiss'],
   )
   const htmlSubmitted = projectGenUiEntry({ ...htmlWaiting, status: 'submitted' }, helpers)
   assert.deepEqual(htmlSubmitted.review.actions, [])
+  assert.equal(htmlSubmitted.review.genui.canPromote, true)
+
+  // Promoted GenUI card exposes open action and hasArtifact, without leaking raw artifactId, and changes digest.
+  const promotedArtId = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
+  const htmlPromoted = projectGenUiEntry(
+    { ...htmlWaiting, status: 'submitted', artifactId: promotedArtId },
+    helpers,
+  )
+  assert.equal(htmlPromoted.review.genui.hasArtifact, true)
+  assert.equal(htmlPromoted.review.genui.canPromote, undefined)
+  assert.deepEqual(
+    htmlPromoted.review.actions.map((a) => a.id),
+    ['open'],
+  )
+  assert.notEqual(htmlPromoted.review.digest, htmlSubmitted.review.digest)
+  assert.ok(!JSON.stringify(htmlPromoted).includes(promotedArtId))
+
+  // Local Windows HTML window scope projects interactive HTML card without fallback-only warnings,
+  // while keeping an identical digest to the fallback projection.
+  const htmlLocalWin = projectGenUiEntry(htmlWaiting, helpers, { allowLocalHtmlWindow: true })
+  assert.equal(htmlLocalWin.review.digest, htmlProj1.review.digest)
+  assert.equal(htmlLocalWin.review.unsupported, undefined)
+  assert.equal(htmlLocalWin.review.warning, undefined)
+  assert.equal(htmlLocalWin.review.genui.blockedReasons, undefined)
+  assert.equal(htmlLocalWin.review.summary, 'Waiting · HTML interactive card')
+  assert.ok(!JSON.stringify(htmlLocalWin).includes('<script>'))
+
+  // Spec submit action no longer sets secondary confirm flag.
+  const specSubmitAction = dispProj.review.actions.find((a) => a.id === 'submit')
+  assert.ok(specSubmitAction)
+  assert.equal(specSubmitAction.confirm, undefined)
 }
 
 if (import.meta.main) {

@@ -21,12 +21,17 @@ fn defaults(name: &str, cloud: bool) -> Snapshot {
         web_enabled: false,
         web_available: false,
         web_error: false,
+        web_push_ready: false,
         prevent_sleep: "off".into(),
         state: HostState::Off,
         reason: None,
         plain_text_key: false,
         addresses: Vec::new(),
         own_addresses: Vec::new(),
+        listen: None,
+        listen_on: Vec::new(),
+        unavailable: Vec::new(),
+        sessions: Vec::new(),
         devices: Vec::new(),
         discovery: None,
         pairing: None,
@@ -37,6 +42,8 @@ fn defaults(name: &str, cloud: bool) -> Snapshot {
                     url: None,
                     alias: None,
                     pinned: false,
+                    web: false,
+                    webhooks: None,
                     name: None,
                     enabled: slot == "community",
                     state: "off".into(),
@@ -68,10 +75,13 @@ impl Workbench {
             .cloud = cloud;
         self.live_hosts.snapshot.get_or_insert_with(|| Hosts {
             revision: 1,
+            self_device_id: None,
             hosts: Vec::new(),
             pairing: None,
             identity: IdentityStatus::default(),
             auto_update_ssh_daemons: None,
+            wsl_adds: Vec::new(),
+            connect_all: None,
             relay_nodes: Vec::new(),
             relay_preference_unavailable: false,
             relay: Some(RelayDiscovery {
@@ -112,6 +122,13 @@ impl Workbench {
                 state.invite_after_start = false;
             }
             ("direct", Value::Bool(on)) => host.direct_enabled = *on,
+            ("listen", value) => {
+                host.listen = if value.is_null() {
+                    None
+                } else {
+                    serde_json::from_value(value.clone()).ok()
+                };
+            }
             ("addAddress", Value::String(address)) => host.own_addresses.push(address.clone()),
             ("removeAddress", Value::String(address)) => host
                 .own_addresses
@@ -133,6 +150,12 @@ impl Workbench {
                 } else {
                     super::pools::RoutingMode::Priority
                 };
+            }
+            ("webhookRelayId", Value::String(id)) => {
+                host.relay.webhook_relay_id = Some(id.clone());
+            }
+            ("webhookRelayId", Value::Null) => {
+                host.relay.webhook_relay_id = None;
             }
             ("name", Value::String(_) | Value::Null) => {
                 let name = value.as_str().filter(|s| *s != self.sidebar.host_name);
@@ -183,6 +206,8 @@ mod tests {
         for id in [
             "remote-prevent-sleep",
             "remote-devices",
+            "remote-topology",
+            "remote-direct-listen",
             "remote-direct-own",
             "remote-add-device",
             "remote-forwards-active",
@@ -193,6 +218,8 @@ mod tests {
         for id in [
             "remote-prevent-sleep",
             "remote-devices",
+            "remote-topology",
+            "remote-direct-listen",
             "remote-direct-own",
             "remote-add-device",
             "remote-forwards-active",

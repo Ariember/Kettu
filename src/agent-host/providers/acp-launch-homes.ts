@@ -6,7 +6,7 @@
 // reads one.
 
 import { randomBytes } from 'node:crypto'
-import path from 'node:path'
+import { KIMI_KETTU_MODEL } from '@shared/agent-providers'
 import { splitGeminiEndpoint } from '@shared/providers'
 import type { AcpProviderLaunch, AcpProviderLaunchInput } from './acp-launch'
 import {
@@ -22,6 +22,7 @@ import {
   tomlValue,
   trimSlashes,
   unsupported,
+  userPaths,
   withVersion,
   withoutVersion,
 } from './acp-launch-common'
@@ -100,7 +101,7 @@ function copilot(input: AcpProviderLaunchInput): AcpProviderLaunch {
     },
     mirrors: [
       {
-        source: user.configDir ?? path.join(user.home, '.copilot'),
+        source: user.configDir ?? userPaths(user).join(user.home, '.copilot'),
         at: COPILOT_HOME_FOLDER,
         // A copy, which is the file the harness changes when it trusts a folder.
         overlay: {
@@ -208,7 +209,7 @@ function grok(input: AcpProviderLaunchInput): AcpProviderLaunch {
     },
     mirrors: [
       {
-        source: user.configDir ?? path.join(user.home, '.grok'),
+        source: user.configDir ?? userPaths(user).join(user.home, '.grok'),
         at: GROK_HOME_FOLDER,
         // A copy, since a first start writes into the file it finds, and a link would pass that on.
         overlay: { 'config.toml': (current) => `${(current ?? '').trimEnd()}\n\n${table}\n` },
@@ -267,7 +268,7 @@ function minimax(input: AcpProviderLaunchInput): AcpProviderLaunch {
     },
     models: { [input.model]: model },
   }
-  const source = user.configDir ?? path.join(user.home, '.minimax')
+  const source = user.configDir ?? userPaths(user).join(user.home, '.minimax')
   return {
     env: {
       MINIMAX_DATA_DIR: `${PRIVATE_DIR_TOKEN}/${MINIMAX_FOLDER}`,
@@ -313,7 +314,6 @@ function minimax(input: AcpProviderLaunchInput): AcpProviderLaunch {
 // the user's are cleared. The key is read from a variable and the headers from another.
 
 const KIMI_FOLDER = 'home'
-const KIMI_ALIAS = 'kettu-model'
 const KIMI_PROVIDER = 'kettu'
 const KIMI_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
 const KIMI_DEFAULT_CONTEXT = 128_000
@@ -365,16 +365,16 @@ function kimi(input: AcpProviderLaunchInput): AcpProviderLaunch {
     },
     mirrors: [
       {
-        source: user.configDir ?? path.join(user.home, '.kimi-code'),
+        source: user.configDir ?? userPaths(user).join(user.home, '.kimi-code'),
         at: KIMI_FOLDER,
         overlay: {
           'config.toml': layered('toml', (own) => ({
             ...own,
-            default_model: KIMI_ALIAS,
+            default_model: KIMI_KETTU_MODEL,
             telemetry: false,
             // The user's own providers, and the managed one the sign-in belongs to, are left out.
             providers: { [KIMI_PROVIDER]: provider },
-            models: { [KIMI_ALIAS]: model },
+            models: { [KIMI_KETTU_MODEL]: model },
           })),
         },
         onlyIn: {
@@ -394,7 +394,7 @@ function kimi(input: AcpProviderLaunchInput): AcpProviderLaunch {
         },
       },
     ],
-    acpModel: KIMI_ALIAS,
+    acpModel: KIMI_KETTU_MODEL,
   }
 }
 

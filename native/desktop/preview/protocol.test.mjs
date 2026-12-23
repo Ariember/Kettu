@@ -61,7 +61,11 @@ function applyWireDiff(previous, diff) {
   return [...next, ...diff.messages]
 }
 
-export function verifyStreamAppendProtocol({ diffThreadMessages, encodeAdapterResponse }) {
+export function verifyStreamAppendProtocol({
+  diffThreadMessages,
+  encodeAdapterResponse,
+  ThreadWireMapper,
+}) {
   const a1 = 'a'.repeat(64)
   const a2 = 'b'.repeat(64)
   const u1 = 'c'.repeat(64)
@@ -220,6 +224,43 @@ export function verifyStreamAppendProtocol({ diffThreadMessages, encodeAdapterRe
   assert.equal(full.from, 0)
   assert.equal('append' in full, false)
   assert.deepEqual(full.messages, nextAssistant.messages)
+
+  // 7. User entries carrying from.handoff map to bot_handoff_result review cards in live mode,
+  // while ordinary user entries stay plain user messages and never resolve as review cards.
+  if (ThreadWireMapper) {
+    const mapper = new ThreadWireMapper(null, true)
+    const plainUser = { kind: 'user', id: 'u-plain', content: [{ type: 'text', text: 'hello' }] }
+    const handoffUser = {
+      kind: 'user',
+      id: 'u-ho-1',
+      content: [{ type: 'text', text: 'Internal handoff prompt text' }],
+      from: {
+        sessionId: 'sess-bot-main',
+        title: 'Ops Bot',
+        ended: { agentName: 'Codex', stopReason: 'end_turn' },
+        handoff: {
+          id: 'ho-1',
+          botId: 'bot-ops-1',
+          name: 'Ops Bot',
+          title: 'Check staging latency',
+          status: 'completed',
+          result: 'Latency is 42ms p95.',
+          tookMs: 8_200,
+          files: [{ name: 'latency.csv', path: 'reports/latency.csv', bytes: 1_536 }],
+        },
+      },
+    }
+    assert.deepEqual(mapper.entry(plainUser, 'sess-1')?.kind, 'user')
+    assert.equal(mapper.review(plainUser, 'sess-1'), null)
+    const mappedHandoff = mapper.entry(handoffUser, 'sess-1')
+    assert.equal(mappedHandoff?.kind, 'tool')
+    assert.equal(mappedHandoff?.info?.review?.kind, 'bot_handoff_result')
+    assert.equal(mappedHandoff?.info?.review?.botHandoffResult?.botName, 'Ops Bot')
+    assert.equal(mappedHandoff?.info?.review?.botHandoffResult?.files?.[0]?.name, 'latency.csv')
+    assert.ok(!JSON.stringify(mappedHandoff).includes('bot-ops-1'))
+    assert.ok(!JSON.stringify(mappedHandoff).includes('reports/latency.csv'))
+    assert.deepEqual(mapper.review(handoffUser, 'sess-1'), mappedHandoff)
+  }
 }
 
 if (import.meta.main) {

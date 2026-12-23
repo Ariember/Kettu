@@ -2,15 +2,16 @@ use gpui::{AnyElement, Context, Div, div, prelude::*, px};
 
 use crate::{
     Workbench,
-    ui::{Theme, col, icon},
+    session_controls::IDLE_ARCHIVE_DAYS,
+    ui::{Theme, col, icon, row},
 };
 
 use super::{
     LanguagePref,
     controls::{
         card, cn_flag, first_group_head, group_head, inline_select_menu, inline_select_menu_lead,
-        page_header, segmented, select_trigger, select_trigger_lead, setting_row, switch_btn,
-        us_flag,
+        page_header, secondary_btn_small, segmented, select_trigger, select_trigger_lead,
+        setting_row, switch_btn, us_flag,
     },
 };
 
@@ -399,6 +400,86 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
         },
     );
 
+    let no_translate_agent = this
+        .live_settings
+        .agents_overview
+        .as_ref()
+        .is_some_and(|ov| {
+            !ov.agents
+                .iter()
+                .any(|a| a.can_be_light_task && !a.disabled && a.state == "available")
+        });
+    let auto_translate_desc = if no_translate_agent {
+        format!(
+            "{} ({})",
+            t.setting("conversation.autoTranslateThoughts.description"),
+            t.setting("conversation.autoTranslateThoughts.noAgent")
+        )
+    } else {
+        t.setting("conversation.autoTranslateThoughts.description")
+            .to_owned()
+    };
+
+    let idle_archive = this.session_controls.idle_archive.clone();
+    let idle_waiting = idle_archive.waiting();
+    let idle_counting = idle_archive.counting_days.is_some();
+    let idle_off_label = t.setting("conversation.archiveInactive.off").to_owned();
+    let idle_day_labels: Vec<(Option<u16>, String)> = std::iter::once((None, idle_off_label))
+        .chain(IDLE_ARCHIVE_DAYS.into_iter().map(|d| {
+            (
+                Some(d),
+                t.setting("conversation.archiveInactive.days")
+                    .replace("{{days}}", &d.to_string()),
+            )
+        }))
+        .collect();
+    let idle_current_label = idle_day_labels
+        .iter()
+        .find(|(v, _)| *v == idle_archive.days)
+        .map_or_else(
+            || t.setting("conversation.archiveInactive.off").to_owned(),
+            |(_, label)| label.clone(),
+        );
+    let idle_menu_opts: Vec<(Option<u16>, &str, Option<&str>)> = idle_day_labels
+        .iter()
+        .map(|(v, label)| (*v, label.as_str(), None))
+        .collect();
+    let idle_desc = if let Some(err) = idle_archive.error.clone() {
+        err
+    } else if idle_waiting && let Some(days) = idle_archive.days {
+        t.setting("conversation.archiveInactive.waiting")
+            .replace("{{days}}", &days.to_string())
+    } else {
+        t.setting("conversation.archiveInactive.description")
+            .to_owned()
+    };
+    let idle_trigger = select_trigger(
+        t,
+        "menu-conv-archive-inactive",
+        this.settings.open_menu,
+        None,
+        &idle_current_label,
+        cx,
+    );
+    let idle_controls = row()
+        .gap(px(8.))
+        .when(idle_waiting && !idle_counting, |r| {
+            let pending_days = idle_archive.days;
+            r.child(secondary_btn_small(
+                t,
+                "btn-conv-archive-inactive-review",
+                t.setting("conversation.archiveInactive.review"),
+                None,
+                cx,
+                move |this, _, cx| {
+                    if pending_days.is_some() {
+                        this.choose_idle_archive_days(pending_days, cx);
+                    }
+                },
+            ))
+        })
+        .child(idle_trigger);
+
     col()
         .child(page_header(
             t,
@@ -523,6 +604,27 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                     t.setting("general.thoughtExpand.name"),
                     Some(t.setting("general.thoughtExpand.description")),
                     thinking_seg,
+                ))
+                .child(setting_row(
+                    t,
+                    "conv-auto-translate-thoughts",
+                    flashed,
+                    false,
+                    t.setting("conversation.autoTranslateThoughts.name"),
+                    Some(auto_translate_desc.as_str()),
+                    switch_btn(
+                        t,
+                        "sw-auto-translate-thoughts",
+                        this.settings.auto_translate_thoughts,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.auto_translate_thoughts =
+                                !this.settings.auto_translate_thoughts;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
                 ))
                 .child(setting_row(
                     t,
@@ -782,6 +884,40 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                         },
                     ),
                 )),
+        )
+        .child(group_head(
+            t,
+            t.setting("conversation.groups.archive"),
+            None,
+            None,
+            None,
+        ))
+        .child(
+            card(t, false)
+                .child(setting_row(
+                    t,
+                    "conv-archive-inactive",
+                    flashed,
+                    true,
+                    t.setting("conversation.archiveInactive.name"),
+                    Some(idle_desc.as_str()),
+                    idle_controls,
+                ))
+                .when(
+                    this.settings.open_menu == Some("menu-conv-archive-inactive") && !idle_counting,
+                    |c| {
+                        c.child(inline_select_menu(
+                            t,
+                            "menu-conv-archive-inactive-opt",
+                            idle_archive.days,
+                            &idle_menu_opts,
+                            cx,
+                            |this, choice, _, cx| {
+                                this.choose_idle_archive_days(choice, cx);
+                            },
+                        ))
+                    },
+                ),
         )
 }
 

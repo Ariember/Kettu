@@ -28,7 +28,8 @@ impl Workbench {
         }
         let formats = ExportFormat::for_kind(detail.summary.kind);
         let is_doc = matches!(&detail.content, ArtifactContent::Document { .. });
-        if formats.is_empty() && !is_doc {
+        let plugin_formats = self.artifact_export_formats(detail);
+        if formats.is_empty() && !is_doc && plugin_formats.is_empty() {
             return None;
         }
 
@@ -38,7 +39,11 @@ impl Workbench {
             .export_in_flight
             .as_ref()
             .map(|p| p.format);
-        let any_busy = busy_format.is_some();
+        let busy_plugin_key = self
+            .live_export
+            .busy_artifact_entry_key(&detail.summary.id, detail.version)
+            .map(str::to_owned);
+        let any_busy = busy_format.is_some() || self.live_export.is_busy();
 
         let mut bar = row().w_full().min_w_0().flex_wrap().gap(px(6.0));
         if is_doc {
@@ -73,6 +78,29 @@ impl Workbench {
                 .when(any_busy, |el| el.opacity(0.55))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.request_live_artifact_export(fmt, cx);
+                })),
+            );
+        }
+
+        for (pidx, entry) in plugin_formats.into_iter().enumerate() {
+            let is_this_busy = busy_plugin_key.as_deref() == Some(entry.key.as_str());
+            let label = if is_this_busy {
+                t.tr("Exporting…", "导出中…").to_owned()
+            } else {
+                entry.title.clone()
+            };
+            let glyph = crate::export::plugin_export_icon_glyph(entry.icon.as_deref());
+            bar = bar.child(
+                action_btn(
+                    ("live-art-plugin-export", pidx),
+                    Some(glyph),
+                    label,
+                    false,
+                    t,
+                )
+                .when(any_busy, |el| el.opacity(0.55))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.request_live_artifact_plugin_export(entry.clone(), window, cx);
                 })),
             );
         }

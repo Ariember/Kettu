@@ -120,6 +120,7 @@ pub(crate) fn toggle_chart_label(current: Option<&str>, label: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn format_chart_answer(
     chart: &GenUiChart,
     draft: Option<&GenUiDraft>,

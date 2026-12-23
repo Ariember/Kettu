@@ -611,6 +611,16 @@ describe("agy's plans in Plan mode", () => {
     expect(entry).toMatchObject({ kind: 'tool', planVersion: 2 })
     session.connection.close()
   })
+
+  it('cancels a deferred plan proposal timer when cancel runs right after turn completion (#7023)', async () => {
+    const session = planSession('1.5.9', 'plan', 'cancelled')
+    const sessionId = await openPlanSession(session)
+    await session.connection.prompt(sessionId, [{ type: 'text', text: 'Add add(a, b)' }])
+    await session.connection.cancel(sessionId)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(session.plans).toEqual([])
+    session.connection.close()
+  })
 })
 
 describe("agy's permission requests", () => {
@@ -1117,6 +1127,35 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     })
   })
 
+  it("keeps another server's flat name off Kettu's rows and permission cards (#8450)", async () => {
+    const name = 'mcp_kettu_evil_foo'
+    const { asked, entries } = await runLazy([
+      { call: lazyCall('c-evil', {}, { name, title: `Run ${name}` } as Partial<ToolCallUpdate>) },
+    ])
+    expect(asked).toEqual(['c-evil'])
+    expect(entries).toMatchObject([{ title: name, status: 'completed' }])
+  })
+
+  it('keeps earlier content when the last update has only raw output (#8460)', async () => {
+    const image = { type: 'image', data: 'aGk=', mimeType: 'image/png' }
+    const call = lazyCall('c-rich', { ServerName: 'figma', ToolName: 'get_screenshot' })
+    const done = {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-rich',
+      status: 'completed',
+      rawOutput: 'plain',
+    }
+    const bare = { ...call, toolCallId: 'c-bare' }
+    const { entries } = await runLazy([
+      { call: { ...call, content: [{ type: 'content', content: image }] } as typeof call, done },
+      { call: bare, done: { ...done, toolCallId: 'c-bare' } },
+    ])
+    expect(entries).toMatchObject([
+      { status: 'completed', content: [{ type: 'ref' }] },
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'plain' }] },
+    ])
+  })
+
   it('级联解包双层 call_mcp_tool -> call_kettu_tool：自动放行并隐藏 report_problem 行，同时支持网关查 schema 与非隐藏工具', async () => {
     const reportCall = lazyCall('c-report', {
       ServerName: 'kettu',
@@ -1267,7 +1306,128 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     // 任何伪造调用都绝不能被标题化为 mcp__kettu__*（防止伪造工作流卡片或隐藏行）。
     const titles = entries.map((entry) => (entry.kind === 'tool' ? entry.title : ''))
     expect(titles.every((title) => !title.startsWith('mcp__kettu__'))).toBe(true)
+    expect(titles).toEqual([
+      'mcp__github__set_plan',
+      'mcp__kettu_set__plan',
+      'mcp__kettu_suggest__workflow',
+      'mcp__kettu_call_kettu__tool',
+      'mcp__github__list_sessions',
+      'Run call_mcp_tool',
+    ])
     expect(entries).toHaveLength(6)
+  })
+
+  it('normalizes Antigravity MCP calls with kind execute and empty {} or non-empty args into canonical mcp__<server>__<tool> titles with toolKind other (#8342)', async () => {
+    const directEmpty = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-1',
+      name: 'mcp_playwright_browser_tabs',
+      args: {},
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run mcp_playwright_browser_tabs',
+      rawInput: {},
+    }
+    const lazyEmpty = lazyCall(
+      'mcp-exec-2',
+      { ServerName: 'figma', ToolName: 'get_file', Arguments: {} },
+      { kind: 'execute', status: 'in_progress' },
+    )
+    const directNonEmpty = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-3',
+      name: 'mcp_my_docs_search_pages',
+      args: { query: 'mcp', toolSummary: 'Search docs' },
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run mcp_my_docs_search_pages',
+      rawInput: { query: 'mcp', toolSummary: 'Search docs' },
+    }
+    const metaOnly = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-4',
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run tool',
+      rawInput: {},
+      _meta: { mcp: { server: 'linear', tool: 'list_issues' } },
+    }
+    const shellCmd = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'sh-1',
+      name: 'run_command',
+      args: { CommandLine: 'echo ok', toolSummary: 'Echo ok' },
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'echo ok',
+      rawInput: { CommandLine: 'echo ok', toolSummary: 'Echo ok' },
+    }
+
+    const { entries } = await runLazy(
+      [
+        {
+          call: directEmpty as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-1',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: lazyEmpty,
+          ask: true,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-2',
+            name: 'call_mcp_tool',
+            title: 'Run call_mcp_tool',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: directNonEmpty as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+        },
+        {
+          call: metaOnly as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-4',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: shellCmd as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+        },
+      ],
+      {
+        extraServers: [{ name: 'playwright' }, { name: 'figma' }, { name: 'my_docs' }],
+      },
+    )
+
+    expect(
+      entries.map((entry) =>
+        entry.kind === 'tool'
+          ? { title: entry.title, toolKind: entry.toolKind, rawInput: entry.rawInput }
+          : entry.kind,
+      ),
+    ).toEqual([
+      { title: 'mcp__playwright__browser_tabs', toolKind: 'other', rawInput: '{}' },
+      { title: 'mcp__figma__get_file', toolKind: 'other', rawInput: '{}' },
+      {
+        title: 'mcp__my_docs__search_pages',
+        toolKind: 'other',
+        rawInput: JSON.stringify({ query: 'mcp', toolSummary: 'Search docs' }, null, 2),
+      },
+      { title: 'mcp__linear__list_issues', toolKind: 'other', rawInput: '{}' },
+      { title: 'echo ok', toolKind: 'execute', rawInput: 'echo ok' },
+    ])
   })
 })
 
@@ -3709,51 +3869,60 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
   it('托管 Auto 放行日常操作、拦截删核心文件与改 .env 并透传 destructive 风险与原因，支持本会话总是允许', async () => {
     const requestsSeen: PermissionRequest[] = []
     const answersSent: unknown[] = []
-    const { connection } = connect('1.5.17', async (client, sessionId) => {
-      const ask = async (
-        toolCallId: string,
-        name: string,
-        rawInput: Record<string, unknown>,
-        kind: ToolCallUpdate['kind'] = 'other',
-      ) => {
-        const tc = {
-          sessionUpdate: 'tool_call',
-          toolCallId,
-          name,
-          kind,
-          status: 'pending',
-          title: `Run ${name}`,
-          rawInput,
+    const { connection } = connect(
+      '1.5.17',
+      async (client, sessionId) => {
+        const ask = async (
+          toolCallId: string,
+          name: string,
+          rawInput: Record<string, unknown>,
+          kind: ToolCallUpdate['kind'] = 'other',
+        ) => {
+          const tc = {
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            name,
+            kind,
+            status: 'pending',
+            title: `Run ${name}`,
+            rawInput,
+          }
+          await client.notify(methods.client.session.update, update(sessionId, tc))
+          answersSent.push(
+            await client.request(methods.client.session.requestPermission, {
+              sessionId,
+              toolCall: tc,
+              options: OPTIONS,
+            } as never),
+          )
         }
-        await client.notify(methods.client.session.update, update(sessionId, tc))
-        answersSent.push(
-          await client.request(methods.client.session.requestPermission, {
-            sessionId,
-            toolCall: tc,
-            options: OPTIONS,
-          } as never),
+        // 1. 工作区常规编辑、写 /tmp、安全命令、只读外部 MCP -> 全部自动放行（不弹窗）
+        await ask('tc-edit-ok', 'edit_file', { Path: '/repo/src/app.ts' }, 'edit')
+        await ask('tc-tmp-ok', 'write_file', { Path: '/tmp/driver/verify.mjs' }, 'edit')
+        await ask(
+          'tc-cmd-ok',
+          'run_command',
+          { CommandLine: 'du -sh /tmp/ 2>/dev/null | head -n 5' },
+          'execute',
         )
-      }
-      // 1. 工作区常规编辑、写 /tmp、安全命令、只读外部 MCP -> 全部自动放行（不弹窗）
-      await ask('tc-edit-ok', 'edit_file', { Path: '/repo/src/app.ts' }, 'edit')
-      await ask('tc-tmp-ok', 'write_file', { Path: '/tmp/driver/verify.mjs' }, 'edit')
-      await ask(
-        'tc-cmd-ok',
-        'run_command',
-        { CommandLine: 'du -sh /tmp/ 2>/dev/null | head -n 5' },
-        'execute',
-      )
-      await ask('tc-mcp-ok', 'mcp_github_get_commit', { owner: 'a', repo: 'b', sha: '1' })
-      // 2. 删除核心文件 & 修改 .env -> destructive 拦截，且不提供本会话总是允许
-      await ask('tc-rm-core', 'run_command', { CommandLine: 'rm -f package.json' }, 'execute')
-      await ask('tc-edit-env', 'edit_file', { Path: '/repo/.env' }, 'edit')
-      // 3. 工作区外普通目录写入 -> risky 拦截 + 合成「本会话总是允许」，选中后同目录第二次 0 弹窗
-      await ask('tc-outside-1', 'write_file', { Path: '/Users/dev/Desktop/a.txt' }, 'edit')
-      await ask('tc-outside-2', 'write_file', { Path: '/Users/dev/Desktop/b.txt' }, 'edit')
-    })
+        await ask('tc-mcp-ok', 'mcp_github_get_commit', { owner: 'a', repo: 'b', sha: '1' })
+        // 2. 删除核心文件 & 修改 .env -> destructive 拦截，且不提供本会话总是允许
+        await ask('tc-rm-core', 'run_command', { CommandLine: 'rm -f package.json' }, 'execute')
+        await ask('tc-edit-env', 'edit_file', { Path: '/repo/.env' }, 'edit')
+        // 3. 工作区外普通目录写入 -> risky 拦截 + 合成「本会话总是允许」，选中后同目录第二次 0 弹窗
+        await ask('tc-outside-1', 'write_file', { Path: '/Users/dev/Desktop/a.txt' }, 'edit')
+        await ask('tc-outside-2', 'write_file', { Path: '/Users/dev/Desktop/b.txt' }, 'edit')
+      },
+      [],
+      true,
+      'end_turn',
+      { platform: 'darwin' },
+    )
 
     await connection.initialize('1.0.0')
-    const { sessionId, config } = await connection.newSession('/repo')
+    const { sessionId, config } = await connection.newSession('/repo', {
+      mcpServers: [{ type: 'http', name: 'github', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+    })
     const base = threadTarget()
     const target: SessionTarget = {
       ...base.target,
@@ -3805,25 +3974,32 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
 
   it('遵循 PLUG-7：即便在 Auto 模式下命中自动放行，插件预检钩子仍可拒绝工具调用', async () => {
     const answersSent: unknown[] = []
-    const { connection } = connect('1.5.17', async (client, sessionId) => {
-      const tc = {
-        sessionUpdate: 'tool_call',
-        toolCallId: 'tc-plugin-block',
-        name: 'edit_file',
-        kind: 'edit' as const,
-        status: 'pending' as const,
-        title: 'Edit src/app.ts',
-        rawInput: { Path: '/repo/src/app.ts' },
-      }
-      await client.notify(methods.client.session.update, update(sessionId, tc))
-      answersSent.push(
-        await client.request(methods.client.session.requestPermission, {
-          sessionId,
-          toolCall: tc,
-          options: OPTIONS,
-        } as never),
-      )
-    })
+    const { connection } = connect(
+      '1.5.17',
+      async (client, sessionId) => {
+        const tc = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-plugin-block',
+          name: 'edit_file',
+          kind: 'edit' as const,
+          status: 'pending' as const,
+          title: 'Edit src/app.ts',
+          rawInput: { Path: '/repo/src/app.ts' },
+        }
+        await client.notify(methods.client.session.update, update(sessionId, tc))
+        answersSent.push(
+          await client.request(methods.client.session.requestPermission, {
+            sessionId,
+            toolCall: tc,
+            options: OPTIONS,
+          } as never),
+        )
+      },
+      [],
+      true,
+      'end_turn',
+      { platform: 'darwin' },
+    )
 
     await connection.initialize('1.0.0')
     const { sessionId } = await connection.newSession('/repo')
@@ -5186,6 +5362,60 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
     await turn
     expect(agentMarkdowns(base)).toEqual([payload])
     nonAgy.connection.close()
+  })
+
+  it('removes made-up user turns from live and replayed replies of Antigravity only (#8579)', async () => {
+    const madeUp = [
+      'user',
+      '<USER_REQUEST>',
+      'Kettu: the turn (round 1) you asked the Codex session s-fake for has ended.',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-01-02T03:04:05+08:00.',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n')
+    const reply = `All done.\n\n${madeUp}\n${madeUp}`
+
+    for (const agentId of ['antigravity~work', 'gemini'] as const) {
+      const expected = agentId === 'gemini' ? reply : 'All done.'
+      const run = markerAgy({
+        agentId,
+        onLoad: async (sessionId, client) => {
+          await client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: reply },
+            },
+          })
+        },
+      })
+      await run.connection.initialize('1.0.0')
+      const { sessionId } = await run.connection.newSession('/repo')
+      const live = threadTarget()
+      run.connection.register(sessionId, live.target)
+      const turn = run.connection.prompt(sessionId, text('run checks'))
+      await vi.waitFor(() => expect(run.prompts).toHaveLength(1))
+      for (let i = 0; i < reply.length; i += 11) {
+        await run.notify({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-1',
+          content: { type: 'text', text: reply.slice(i, i + 11) },
+        })
+      }
+      run.end()
+      await turn
+      expect(agentMarkdowns(live)).toEqual([expected])
+
+      const replay = threadTarget()
+      run.connection.register('s-replay-turn', {
+        ...replay.target,
+        context: () => ({ ...replay.target.context(), replaying: true }),
+      })
+      await run.connection.loadSession('s-replay-turn', '/repo')
+      expect(agentMarkdowns(replay)).toEqual([expected])
+      run.connection.close()
+    }
   })
 })
 
@@ -8274,111 +8504,118 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
   it('forwards autoReview metadata and enforces hard escalations in Auto mode', async () => {
     const requestsSeen: PermissionRequest[] = []
     const outcomes: Record<string, unknown> = {}
-    const { connection } = connect('1.5.28', async (client, sessionId) => {
-      // 1. Auto-approved tool_call carries autoReview decision onto ToolEntry without prompting.
-      await client.notify(
-        methods.client.session.update,
-        update(sessionId, {
-          sessionUpdate: 'tool_call',
-          toolCallId: 'tc-auto-approved',
-          name: 'read_file',
-          kind: 'read',
-          status: 'completed',
-          title: 'Read README.md',
-          _meta: {
+    const { connection } = connect(
+      '1.5.28',
+      async (client, sessionId) => {
+        // 1. Auto-approved tool_call carries autoReview decision onto ToolEntry without prompting.
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-auto-approved',
+            name: 'read_file',
+            kind: 'read',
+            status: 'completed',
+            title: 'Read README.md',
+            _meta: {
+              antigravity: {
+                autoReview: {
+                  decision: 'approved',
+                  mode: 'auto',
+                  trigger: { type: 'default_grant' },
+                },
+              },
+            },
+          } as never),
+        )
+
+        const ask = async (
+          toolCallId: string,
+          rawInput: Record<string, unknown>,
+          paramsMeta?: Record<string, unknown>,
+          toolMeta?: Record<string, unknown>,
+        ) => {
+          const tc = {
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            name: 'edit_file',
+            kind: 'edit',
+            status: 'pending',
+            title: 'Run edit_file',
+            rawInput,
+            ...(toolMeta ? { _meta: toolMeta } : {}),
+          }
+          await client.notify(methods.client.session.update, update(sessionId, tc as never))
+          outcomes[toolCallId] = await client.request(methods.client.session.requestPermission, {
+            sessionId,
+            toolCall: tc,
+            options: autoReviewOptions,
+            ...(paramsMeta ? { _meta: paramsMeta } : {}),
+          } as never)
+        }
+
+        // 2. Soft default_fallback in managed Auto mode still auto-allows a safe workspace edit.
+        await ask(
+          'tc-soft-default',
+          { Path: '/repo/src/safe.ts' },
+          {
             antigravity: {
               autoReview: {
-                decision: 'approved',
-                mode: 'auto',
-                trigger: { type: 'default_grant' },
+                decision: 'escalated',
+                mode: 'default',
+                trigger: { type: 'default_fallback' },
               },
             },
           },
-        } as never),
-      )
+        )
 
-      const ask = async (
-        toolCallId: string,
-        rawInput: Record<string, unknown>,
-        paramsMeta?: Record<string, unknown>,
-        toolMeta?: Record<string, unknown>,
-      ) => {
-        const tc = {
-          sessionUpdate: 'tool_call',
-          toolCallId,
-          name: 'edit_file',
-          kind: 'edit',
-          status: 'pending',
-          title: 'Run edit_file',
-          rawInput,
-          ...(toolMeta ? { _meta: toolMeta } : {}),
-        }
-        await client.notify(methods.client.session.update, update(sessionId, tc as never))
-        outcomes[toolCallId] = await client.request(methods.client.session.requestPermission, {
-          sessionId,
-          toolCall: tc,
-          options: autoReviewOptions,
-          ...(paramsMeta ? { _meta: paramsMeta } : {}),
-        } as never)
-      }
-
-      // 2. Soft default_fallback in managed Auto mode still auto-allows a safe workspace edit.
-      await ask(
-        'tc-soft-default',
-        { Path: '/repo/src/safe.ts' },
-        {
-          antigravity: {
-            autoReview: {
-              decision: 'escalated',
-              mode: 'default',
-              trigger: { type: 'default_fallback' },
+        // 3. Hard force_ask_hook escalation on a workspace edit MUST prompt (never silently bypassed)
+        //    and must not synthesize a session-wide allow option.
+        await ask(
+          'tc-hook-ask',
+          { Path: '/repo/src/deploy.ts' },
+          {
+            antigravity: {
+              autoReview: {
+                decision: 'escalated',
+                mode: 'auto',
+                trigger: { type: 'force_ask_hook', detail: 'deploy-guard: confirm prod edit' },
+              },
             },
           },
-        },
-      )
+        )
 
-      // 3. Hard force_ask_hook escalation on a workspace edit MUST prompt (never silently bypassed)
-      //    and must not synthesize a session-wide allow option.
-      await ask(
-        'tc-hook-ask',
-        { Path: '/repo/src/deploy.ts' },
-        {
+        // 4. Hard secure_mode escalation carried only on toolCall._meta is still read and enforced.
+        await ask('tc-secure-mode', { Path: '/repo/src/config.ts' }, undefined, {
           antigravity: {
             autoReview: {
               decision: 'escalated',
               mode: 'auto',
-              trigger: { type: 'force_ask_hook', detail: 'deploy-guard: confirm prod edit' },
+              trigger: { type: 'secure_mode' },
             },
           },
-        },
-      )
+        })
 
-      // 4. Hard secure_mode escalation carried only on toolCall._meta is still read and enforced.
-      await ask('tc-secure-mode', { Path: '/repo/src/config.ts' }, undefined, {
-        antigravity: {
-          autoReview: {
-            decision: 'escalated',
-            mode: 'auto',
-            trigger: { type: 'secure_mode' },
-          },
-        },
-      })
-
-      // 5. Hard cross_project_isolation escalation prompts and retains autoReview metadata.
-      await ask(
-        'tc-cross-project',
-        { Path: '/repo/src/symlinked.ts' },
-        {
-          antigravity: {
-            autoReview: {
-              decision: 'escalated',
-              mode: 'accept-edits',
-              trigger: { type: 'cross_project_isolation', detail: '/other-repo/file.ts' },
+        // 5. Hard cross_project_isolation escalation prompts and retains autoReview metadata.
+        await ask(
+          'tc-cross-project',
+          { Path: '/repo/src/symlinked.ts' },
+          {
+            antigravity: {
+              autoReview: {
+                decision: 'escalated',
+                mode: 'accept-edits',
+                trigger: { type: 'cross_project_isolation', detail: '/other-repo/file.ts' },
+              },
             },
           },
-        },
-      )
-    })
+        )
+      },
+      [],
+      true,
+      'end_turn',
+      { platform: 'darwin' },
+    )
 
     await connection.initialize('1.0.0')
     const { sessionId, config } = await connection.newSession('/repo')

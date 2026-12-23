@@ -13,6 +13,36 @@ const MIN_W: f32 = 360.;
 const MIN_H: f32 = 240.;
 const EDGE: f32 = 24.;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PaneItem {
+    Session(usize),
+    NewChat(usize),
+}
+
+impl PaneItem {
+    pub(crate) fn session_index(self) -> usize {
+        match self {
+            Self::Session(id) | Self::NewChat(id) => id,
+        }
+    }
+
+    pub(crate) fn is_new_chat(self) -> bool {
+        matches!(self, Self::NewChat(_))
+    }
+
+    pub(crate) fn promote(self) -> Self {
+        Self::Session(self.session_index())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TreeNode<T> {
     Pane {
@@ -27,6 +57,12 @@ pub(crate) enum TreeNode<T> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitReason {
+    MaxPanes,
+    NoRoom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
     Left,
     Right,
@@ -37,7 +73,7 @@ pub(super) enum Side {
 
 #[derive(Clone)]
 enum Content {
-    Pane(usize),
+    Pane(PaneItem),
     Split { row: bool, children: Vec<Node> },
 }
 #[derive(Clone)]
@@ -49,12 +85,13 @@ struct Node {
 #[derive(Clone)]
 pub(crate) struct Model {
     root: Node,
-    active: usize,
+    active: PaneItem,
     visible: RefCell<Vec<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Leaf {
+    pub item: PaneItem,
     pub session: usize,
     pub x: f32,
     pub y: f32,
@@ -103,16 +140,31 @@ impl Rect {
 }
 
 impl Node {
+    #[cfg(test)]
     fn to_tree(&self) -> TreeNode<usize> {
         match &self.content {
-            Content::Pane(id) => TreeNode::Pane {
-                item: *id,
+            Content::Pane(item) => TreeNode::Pane {
+                item: item.session_index(),
                 share: self.share,
             },
             Content::Split { row, children } => TreeNode::Split {
                 row: *row,
                 share: self.share,
                 children: children.iter().map(Self::to_tree).collect(),
+            },
+        }
+    }
+
+    fn to_typed_tree(&self) -> TreeNode<PaneItem> {
+        match &self.content {
+            Content::Pane(item) => TreeNode::Pane {
+                item: *item,
+                share: self.share,
+            },
+            Content::Split { row, children } => TreeNode::Split {
+                row: *row,
+                share: self.share,
+                children: children.iter().map(Self::to_typed_tree).collect(),
             },
         }
     }
@@ -134,7 +186,7 @@ impl Node {
                 seen.push(item);
                 Some(Self {
                     share,
-                    content: Content::Pane(item),
+                    content: Content::Pane(PaneItem::Session(item)),
                 })
             }
             TreeNode::Split {
@@ -165,41 +217,70 @@ impl Node {
         }
     }
 
-    fn pane(id: usize) -> Self {
+    fn pane(item: PaneItem) -> Self {
         Self {
             share: 1.,
-            content: Content::Pane(id),
+            content: Content::Pane(item),
+        }
+    }
+
+    fn find_item(&self, id: usize) -> Option<PaneItem> {
+        match &self.content {
+            Content::Pane(item) => (item.session_index() == id).then_some(*item),
+            Content::Split { children, .. } => {
+                children.iter().find_map(|child| child.find_item(id))
+            }
         }
     }
 
     fn contains(&self, id: usize) -> bool {
+        self.find_item(id).is_some()
+    }
+
+    fn order_items(&self, items: &mut Vec<PaneItem>) {
         match &self.content {
-            Content::Pane(session) => *session == id,
-            Content::Split { children, .. } => children.iter().any(|child| child.contains(id)),
+            Content::Pane(item) => items.push(*item),
+            Content::Split { children, .. } => {
+                children.iter().for_each(|child| child.order_items(items))
+            }
         }
     }
 
-    fn order(&self, ids: &mut Vec<usize>) {
-        match &self.content {
-            Content::Pane(id) => ids.push(*id),
-            Content::Split { children, .. } => children.iter().for_each(|child| child.order(ids)),
-        }
-    }
-
-    fn substitute(&mut self, old: usize, new: usize) {
+    fn replace_leaf(&mut self, old: usize, new: PaneItem) {
         match &mut self.content {
-            Content::Pane(session) if *session == old => *session = new,
-            Content::Pane(session) if *session == new => *session = old,
+            Content::Pane(item) if item.session_index() == old => *item = new,
             Content::Pane(_) => {}
             Content::Split { children, .. } => children
                 .iter_mut()
-                .for_each(|child| child.substitute(old, new)),
+                .for_each(|child| child.replace_leaf(old, new)),
+        }
+    }
+
+    fn swap_leaves(&mut self, a: usize, a_item: PaneItem, b: usize, b_item: PaneItem) {
+        match &mut self.content {
+            Content::Pane(item) if item.session_index() == a => *item = b_item,
+            Content::Pane(item) if item.session_index() == b => *item = a_item,
+            Content::Pane(_) => {}
+            Content::Split { children, .. } => children
+                .iter_mut()
+                .for_each(|child| child.swap_leaves(a, a_item, b, b_item)),
+        }
+    }
+
+    fn promote(&mut self, id: usize) -> bool {
+        match &mut self.content {
+            Content::Pane(item) if item.session_index() == id && item.is_new_chat() => {
+                *item = item.promote();
+                true
+            }
+            Content::Pane(_) => false,
+            Content::Split { children, .. } => children.iter_mut().any(|child| child.promote(id)),
         }
     }
 
     fn spans(&self, id: usize, row: bool) -> bool {
         match &self.content {
-            Content::Pane(session) => *session == id,
+            Content::Pane(item) => item.session_index() == id,
             Content::Split {
                 row: axis,
                 children,
@@ -239,19 +320,21 @@ impl Node {
 
     fn remove(&mut self, id: usize) {
         if let Content::Split { children, .. } = &mut self.content {
-            children.retain(|c| !matches!(c.content,Content::Pane(session) if session==id));
+            children.retain(
+                |c| !matches!(c.content, Content::Pane(item) if item.session_index() == id),
+            );
             for child in children {
                 child.remove(id);
             }
         }
     }
 
-    fn insert(&mut self, target: Option<usize>, session: usize, side: Side) {
+    fn insert(&mut self, target: Option<usize>, item: PaneItem, side: Side) {
         if let Some(id) = target
             && let Content::Split { children, .. } = &mut self.content
         {
             if let Some(child) = children.iter_mut().find(|c| c.contains(id)) {
-                child.insert(target, session, side);
+                child.insert(target, item, side);
             }
             return;
         }
@@ -265,7 +348,7 @@ impl Node {
         };
         let added = Node {
             share: 1. / (count + 1) as f32,
-            ..Self::pane(session)
+            ..Self::pane(item)
         };
         let prior = Node {
             share: 1. - added.share,
@@ -281,7 +364,9 @@ impl Node {
 
     fn minimum(&self, keep: &[usize]) -> Option<(f32, f32)> {
         match &self.content {
-            Content::Pane(id) => keep.contains(id).then_some((MIN_W, MIN_H)),
+            Content::Pane(item) => keep
+                .contains(&item.session_index())
+                .then_some((MIN_W, MIN_H)),
             Content::Split { row, children } => children
                 .iter()
                 .filter_map(|c| c.minimum(keep))
@@ -297,7 +382,11 @@ impl Node {
 
     fn centers(&self, rect: Rect, out: &mut Vec<(usize, f32, f32)>) {
         match &self.content {
-            Content::Pane(id) => out.push((*id, rect.x + rect.w / 2., rect.y + rect.h / 2.)),
+            Content::Pane(item) => out.push((
+                item.session_index(),
+                rect.x + rect.w / 2.,
+                rect.y + rect.h / 2.,
+            )),
             Content::Split { row, children } => {
                 let mut start = 0.;
                 for child in children {
@@ -318,9 +407,10 @@ impl Node {
         bars: &mut Vec<Divider>,
     ) {
         let (row, children) = match &self.content {
-            Content::Pane(id) => {
+            Content::Pane(item) => {
                 leaves.push(Leaf {
-                    session: *id,
+                    item: *item,
+                    session: item.session_index(),
                     x: area.x,
                     y: area.y,
                     w: area.w,
@@ -415,19 +505,30 @@ impl Node {
 }
 
 impl Model {
+    #[cfg(test)]
     pub(super) fn new(session: usize) -> Self {
+        Self::new_item(PaneItem::Session(session))
+    }
+
+    pub(super) fn new_item(item: PaneItem) -> Self {
         Self {
-            active: session,
-            root: Node::pane(session),
+            active: item,
+            root: Node::pane(item),
             visible: RefCell::default(),
         }
     }
+
     pub(crate) fn active(&self) -> usize {
-        self.active
+        self.active.session_index()
     }
 
+    #[cfg(test)]
     pub(crate) fn export_tree(&self) -> (TreeNode<usize>, usize) {
-        (self.root.to_tree(), self.active)
+        (self.root.to_tree(), self.active())
+    }
+
+    pub(crate) fn export_typed_tree(&self) -> (TreeNode<PaneItem>, PaneItem) {
+        (self.root.to_typed_tree(), self.active)
     }
 
     pub(crate) fn from_tree(root: TreeNode<usize>, active: usize) -> Option<Self> {
@@ -443,56 +544,206 @@ impl Model {
         }
         Some(Self {
             root: node,
-            active,
+            active: PaneItem::Session(active),
             visible: RefCell::default(),
         })
     }
+
+    pub(super) fn item_for(&self, id: usize) -> Option<PaneItem> {
+        self.root.find_item(id)
+    }
+
     pub(super) fn contains(&self, id: usize) -> bool {
         self.root.contains(id)
     }
-    pub(super) fn focus(&mut self, id: usize) -> bool {
-        if !self.contains(id) {
-            return false;
-        }
-        self.active = id;
-        true
-    }
-    pub(super) fn order(&self) -> Vec<usize> {
-        let mut ids = Vec::new();
-        self.root.order(&mut ids);
-        ids
-    }
-    pub(super) fn len(&self) -> usize {
-        self.order().len()
+
+    pub(super) fn new_chat_pane(&self) -> Option<usize> {
+        self.order_items()
+            .into_iter()
+            .find(|item| item.is_new_chat())
+            .map(PaneItem::session_index)
     }
 
-    pub(super) fn replace(&mut self, old: usize, new: usize) -> bool {
-        if !self.contains(old) || self.contains(new) {
+    pub(super) fn promote_session(&mut self, id: usize) -> bool {
+        let promoted = self.root.promote(id);
+        if promoted && self.active.session_index() == id {
+            self.active = self.active.promote();
+        }
+        promoted
+    }
+
+    pub(super) fn focus(&mut self, id: usize) -> bool {
+        let Some(item) = self.item_for(id) else {
+            return false;
+        };
+        self.active = item;
+        true
+    }
+
+    pub(super) fn order_items(&self) -> Vec<PaneItem> {
+        let mut items = Vec::new();
+        self.root.order_items(&mut items);
+        items
+    }
+
+    pub(super) fn order(&self) -> Vec<usize> {
+        self.order_items()
+            .into_iter()
+            .map(PaneItem::session_index)
+            .collect()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.order_items().len()
+    }
+
+    pub(super) fn step_pane(&self, delta: isize) -> Option<PaneItem> {
+        let items = self.order_items();
+        if items.len() <= 1 {
+            return None;
+        }
+        let pos = items
+            .iter()
+            .position(|item| item.session_index() == self.active())
+            .unwrap_or(0);
+        let next_pos = (pos as isize + delta).rem_euclid(items.len() as isize) as usize;
+        let target = items[next_pos];
+        (target.session_index() != self.active()).then_some(target)
+    }
+
+    pub(super) fn neighbor_pane(&self, dir: StepDirection, w: f32, h: f32) -> Option<PaneItem> {
+        let (leaves, _) = self.layout(w, h);
+        if leaves.len() <= 1 {
+            return None;
+        }
+        let current = leaves.iter().find(|leaf| leaf.session == self.active())?;
+        let cx = current.x + current.w / 2.;
+        let cy = current.y + current.h / 2.;
+        leaves
+            .iter()
+            .filter(|leaf| leaf.session != current.session)
+            .filter_map(|leaf| {
+                let lx = leaf.x + leaf.w / 2.;
+                let ly = leaf.y + leaf.h / 2.;
+                let (primary, cross) = match dir {
+                    StepDirection::Left => (cx - lx, (cy - ly).abs()),
+                    StepDirection::Right => (lx - cx, (cy - ly).abs()),
+                    StepDirection::Up => (cy - ly, (cx - lx).abs()),
+                    StepDirection::Down => (ly - cy, (cx - lx).abs()),
+                };
+                if primary <= 1. {
+                    return None;
+                }
+                // Strongly favor aligned panes along the travel axis, breaking ties by distance.
+                let score = primary + cross * 2.5;
+                Some((leaf.item, score))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(item, _)| item)
+    }
+
+    pub(super) fn replace_item(&mut self, old: usize, new: PaneItem) -> bool {
+        let new_id = new.session_index();
+        if !self.contains(old) || (old != new_id && self.contains(new_id)) {
             return false;
         }
-        self.root.substitute(old, new);
-        if self.active == old {
+        self.root.replace_leaf(old, new);
+        if self.active() == old {
             self.active = new;
         }
         true
     }
 
+    pub(super) fn replace(&mut self, old: usize, new: usize) -> bool {
+        self.replace_item(old, PaneItem::Session(new))
+    }
+
     pub(super) fn close(&mut self, id: usize) -> bool {
-        let order = self.order();
-        if order.len() == 1 {
+        let items = self.order_items();
+        if items.len() == 1 {
             return false;
         }
-        let Some(pos) = order.iter().position(|item| *item == id) else {
+        let Some(pos) = items.iter().position(|item| item.session_index() == id) else {
             return false;
         };
         self.root.remove(id);
         self.root.normalize();
-        if self.active == id {
-            self.active = order[if pos == 0 { 1 } else { pos - 1 }];
+        if self.active() == id {
+            self.active = items[if pos == 0 { 1 } else { pos - 1 }];
         }
         true
     }
 
+    pub(super) fn swap(&mut self, a: usize, b: usize) -> bool {
+        if a == b {
+            return false;
+        }
+        let (Some(a_item), Some(b_item)) = (self.item_for(a), self.item_for(b)) else {
+            return false;
+        };
+        self.root.swap_leaves(a, a_item, b, b_item);
+        true
+    }
+
+    pub(super) fn try_drop_item(
+        &mut self,
+        item: PaneItem,
+        target: Option<usize>,
+        side: Side,
+        w: f32,
+        h: f32,
+    ) -> Result<(), SplitReason> {
+        let id = item.session_index();
+        if target.is_some_and(|t| t == id || !self.contains(t)) {
+            return Err(SplitReason::NoRoom);
+        }
+        let effective = self.item_for(id).unwrap_or(item);
+        if side == Side::Center {
+            let Some(target) = target else {
+                return Err(SplitReason::NoRoom);
+            };
+            if let Some(existing_source) = self.item_for(id)
+                && let Some(target_item) = self.item_for(target)
+            {
+                self.root
+                    .swap_leaves(id, existing_source, target, target_item);
+            } else {
+                self.root.replace_leaf(target, effective);
+            }
+        } else {
+            let mut next = self.clone();
+            if next.contains(id) && !next.close(id) {
+                return Err(SplitReason::NoRoom);
+            }
+            if next.len() >= MAX_PANES {
+                return Err(SplitReason::MaxPanes);
+            }
+            next.root.insert(target, effective, side);
+            next.root.normalize();
+            let order = next.order();
+            if !next.fits(&order, w, h) {
+                return Err(SplitReason::NoRoom);
+            }
+            self.root = next.root;
+        }
+        self.active = effective;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_drop_session(
+        &mut self,
+        id: usize,
+        target: Option<usize>,
+        side: Side,
+        w: f32,
+        h: f32,
+    ) -> Result<(), SplitReason> {
+        let item = self.item_for(id).unwrap_or(PaneItem::Session(id));
+        self.try_drop_item(item, target, side, w, h)
+    }
+
+    #[cfg(test)]
     pub(super) fn drop_session(
         &mut self,
         id: usize,
@@ -501,30 +752,7 @@ impl Model {
         w: f32,
         h: f32,
     ) -> bool {
-        if target.is_some_and(|t| t == id || !self.contains(t)) {
-            return false;
-        }
-        if side == Side::Center {
-            let Some(target) = target else { return false };
-            self.root.substitute(target, id);
-        } else {
-            let mut next = self.clone();
-            if next.contains(id) && !next.close(id) {
-                return false;
-            }
-            if next.len() >= MAX_PANES {
-                return false;
-            }
-            next.root.insert(target, id, side);
-            next.root.normalize();
-            let order = next.order();
-            if !next.fits(&order, w, h) {
-                return false;
-            }
-            self.root = next.root;
-        }
-        self.active = id;
-        true
+        self.try_drop_session(id, target, side, w, h).is_ok()
     }
 
     pub(super) fn hit(
@@ -557,9 +785,13 @@ impl Model {
         if !own {
             base.close(from);
         }
+        let dragged = self.item_for(from).unwrap_or(PaneItem::Session(from));
         if let Some(side) = edge
             && !base.root.spans(pane.session, matches!(side, Left | Right))
-            && self.clone().drop_session(from, None, side, w, h)
+            && self
+                .clone()
+                .try_drop_item(dragged, None, side, w, h)
+                .is_ok()
         {
             return Some((None, side));
         }
@@ -573,7 +805,12 @@ impl Model {
             (y < pane.y + pane.h / 4., Top),
             (y >= pane.y + pane.h * 3. / 4., Bottom),
         ] {
-            if inside && self.clone().drop_session(from, target, side, w, h) {
+            if inside
+                && self
+                    .clone()
+                    .try_drop_item(dragged, target, side, w, h)
+                    .is_ok()
+            {
                 return Some((target, side));
             }
         }
@@ -581,9 +818,10 @@ impl Model {
     }
 
     fn fits(&self, ids: &[usize], w: f32, h: f32) -> bool {
+        // Half-pixel tolerance matches upstream layout.ts so HiDPI fractional bounds fit cleanly.
         self.root
             .minimum(ids)
-            .is_some_and(|(width, height)| width <= w && height <= h)
+            .is_some_and(|(width, height)| width <= w + 0.5 && height <= h + 0.5)
     }
 
     fn visible(&self, rect: Rect) -> Vec<usize> {
@@ -593,12 +831,13 @@ impl Model {
         }
         let mut centers = Vec::with_capacity(order.len());
         self.root.centers(rect, &mut centers);
-        let (_, x, y) = *centers.iter().find(|c| c.0 == self.active).unwrap();
-        centers.retain(|c| c.0 != self.active);
+        let active_id = self.active();
+        let (_, x, y) = *centers.iter().find(|c| c.0 == active_id).unwrap();
+        centers.retain(|c| c.0 != active_id);
         let before = self.visible.borrow();
         // At most eight other panes. Prefer the largest set, then retain
         // the panes the user saw, then choose the nearest to the focus.
-        let mut best = vec![self.active];
+        let mut best = vec![active_id];
         let mut retained = 0;
         let mut nearest = f32::INFINITY;
         let mut picked = Vec::with_capacity(order.len());
@@ -607,7 +846,7 @@ impl Model {
                 continue;
             }
             picked.clear();
-            picked.push(self.active);
+            picked.push(active_id);
             let mut count = 0;
             let mut distance = 0.;
             for (i, &(id, cx, cy)) in centers.iter().enumerate() {
@@ -695,6 +934,22 @@ impl Model {
         }
         true
     }
+
+    /// Resets the two adjacent slots around `bar` to an equal 50/50 split,
+    /// clamped by their minimum pane sizes so cramped layouts stay valid.
+    pub(super) fn reset_divider(&mut self, bar: &Divider) -> bool {
+        let (Some(&(_, left)), Some(&(_, right))) =
+            (bar.sizes.get(bar.index), bar.sizes.get(bar.index + 1))
+        else {
+            return false;
+        };
+        let target = (left + right) / 2.;
+        let delta = target - left;
+        if delta.abs() < 0.5 {
+            return false;
+        }
+        self.resize(bar, delta)
+    }
 }
 
 #[cfg(test)]
@@ -769,5 +1024,35 @@ mod restore_tests {
         assert!(Model::from_tree(dup, 1).is_none());
         let (exported, _) = model.export_tree();
         assert!(Model::from_tree(exported, 99).is_none());
+    }
+
+    #[test]
+    fn fractional_tolerance_split_reasons_and_swap_match_upstream() {
+        // Two side-by-side panes need 360 + 8 + 360 = 728px; 727.6px fits within 0.5px tolerance.
+        let mut model = Model::new(0);
+        assert_eq!(
+            model.try_drop_session(1, Some(0), Side::Right, 727.6, 400.),
+            Ok(())
+        );
+        assert!(model.swap(0, 1));
+        assert_eq!(model.order(), [1, 0]);
+        assert!(!model.swap(0, 99));
+
+        // Filling up to MAX_PANES (9) reports SplitReason::MaxPanes on the 10th pane.
+        let mut full = Model::new(0);
+        for next in 1..MAX_PANES {
+            assert_eq!(
+                full.try_drop_session(next, Some(0), Side::Right, 5000., 2000.),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            full.try_drop_session(MAX_PANES, Some(0), Side::Right, 5000., 2000.),
+            Err(SplitReason::MaxPanes)
+        );
+        assert_eq!(
+            model.try_drop_session(2, Some(0), Side::Right, 728., 400.),
+            Err(SplitReason::NoRoom)
+        );
     }
 }

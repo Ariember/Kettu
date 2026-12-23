@@ -1298,31 +1298,115 @@ export async function verifyLiveNative(deps) {
       await native.close()
     }
 
-    // 8. host:protocol-bridge callback: requires authentic cached Ed25519-signed manifest matching
-    //    pinned version, filename, protocol, size, and SHA-256; zero auto-download.
+    // 8. host:protocol-bridge callback (upstream ensureProtocolBridge parity):
+    //    auto-installs with Ed25519/SHA-256 verification and 0..100 progress, reuses valid cache
+    //    with zero network, replaces corrupt/outdated/forged cache, rejects forged remote
+    //    signatures/digests/offline failures, deduplicates concurrent calls, and settles cleanly
+    //    on cancel and close.
     {
       const profile = path.join(root, 'bridge-profile')
       await mkdir(profile)
-      let fetchCalls = 0
+      const bridgeFile = protocolBridgeFile('win32')
+      const validBridgeBytes = Buffer.from('signed-protocol-bridge-binary-official-v1')
+      const validBridgeEntry = makeProtocolBridgeEntry(deps, {
+        platform: 'win32',
+        arch: 'x64',
+        bytes: validBridgeBytes,
+      })
+      const validBridgeManifest = makeSignedReleaseManifest(deps, privateKey, '1.0.0', [
+        validBridgeEntry,
+      ])
+      const forgedBridgeManifest = makeSignedReleaseManifest(deps, wrongPrivateKey, '1.0.0', [
+        validBridgeEntry,
+      ])
+
+      let mode = 'forged-manifest'
+      let manifestFetches = 0
+      let binaryFetches = 0
+      let gateResolve = null
+      let gateEnteredResolve = null
+      let gateAborted = false
+      const resetGate = () => {
+        gateAborted = false
+        const entered = new Promise((resolve) => {
+          gateEnteredResolve = resolve
+        })
+        const release = new Promise((resolve) => {
+          gateResolve = resolve
+        })
+        return { entered, release }
+      }
+      let activeGate = null
+
+      const fetcher = async (url, init) => {
+        const isManifest = url.endsWith('native-plugins-manifest.json')
+        if (isManifest) manifestFetches++
+        else binaryFetches++
+
+        if (mode === 'offline') {
+          throw new Error('getaddrinfo ENOTFOUND')
+        }
+        if (mode === 'gated' && !isManifest && activeGate) {
+          gateEnteredResolve?.()
+          await new Promise((resolve, reject) => {
+            const onAbort = () => {
+              gateAborted = true
+              reject(new DOMException('Aborted', 'AbortError'))
+            }
+            if (init?.signal?.aborted) {
+              onAbort()
+              return
+            }
+            init?.signal?.addEventListener('abort', onAbort, { once: true })
+            activeGate.release.then(() => {
+              init?.signal?.removeEventListener('abort', onAbort)
+              resolve()
+            })
+          })
+          return streamBytesResponse(validBridgeBytes, 10)
+        }
+        if (isManifest) {
+          return jsonResponse(
+            mode === 'forged-manifest' ? forgedBridgeManifest : validBridgeManifest,
+          )
+        }
+        if (mode === 'tampered-binary') {
+          return streamBytesResponse(Buffer.from('TAMPERED_REMOTE_BINARY_BYTES_12345'), 10)
+        }
+        return streamBytesResponse(validBridgeBytes, 10)
+      }
+
       const native = new LiveNative(profile, createFakeSettings(deps), {
         platform: 'win32',
         arch: 'x64',
         appVersion: '1.0.0',
         keys: [trustedKey],
-        fetcher: async () => {
-          fetchCalls++
-          throw new Error('protocol-bridge must never auto-download')
-        },
+        fetcher,
         writeLog: () => {},
       })
 
       const results = []
+      const progressByCall = new Map()
+      const waiters = new Map()
+      const waitCall = (callId) => {
+        const existing = results.find((r) => r.callId === callId)
+        if (existing) return Promise.resolve(existing)
+        return new Promise((resolve) => waiters.set(callId, resolve))
+      }
       const fakeHost = {
-        protocolBridgeProgress() {
-          throw new Error('unexpected progress when not downloading')
+        protocolBridgeProgress(callId, percent) {
+          const list = progressByCall.get(callId) ?? []
+          list.push(percent)
+          progressByCall.set(callId, list)
         },
         protocolBridgeResult(callId, answer) {
-          results.push({ callId, answer })
+          const entry = { callId, answer }
+          results.push(entry)
+          const resolve = waiters.get(callId)
+          if (resolve) {
+            waiters.delete(callId)
+            resolve(entry)
+          }
         },
       }
 
@@ -1332,116 +1416,162 @@ export async function verifyLiveNative(deps) {
         false,
       )
 
-      // 8a. Missing installation -> immediate not_found error, zero network.
+      // 8a. Forged remote release manifest -> untrusted, never downloads binary, nothing installed.
+      mode = 'forged-manifest'
       assert.equal(native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 10 }), true)
-      await flushMicrotasks()
-      assert.equal(results[0].callId, 10)
-      assert.equal(results[0].answer.path, null)
-      assert.equal(results[0].answer.error.code, 'not_found')
-      assert.equal(fetchCalls, 0)
+      const r10 = await waitCall(10)
+      assert.equal(r10.answer.path, null)
+      assert.equal(r10.answer.error.code, 'untrusted')
+      assert.equal(binaryFetches, 0)
 
-      // 8b. Registry-only binary (no cached signed manifest) -> untrusted, never returns path.
-      const bridgeFile = protocolBridgeFile('win32')
-      const validBridgeBytes = Buffer.from('signed-protocol-bridge-binary')
-      await writePreinstalledComponent(
-        profile,
-        PROTOCOL_BRIDGE_PLUGIN_ID,
-        PROTOCOL_BRIDGE_VERSION,
-        bridgeFile,
-        validBridgeBytes,
-      )
+      // 8b. Tampered remote binary (SHA-256 mismatch) -> integrity error, never returns path.
+      mode = 'tampered-binary'
       native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 11 })
-      await flushMicrotasks()
-      assert.equal(results[1].callId, 11)
-      assert.equal(results[1].answer.path, null)
-      assert.equal(results[1].answer.error.code, 'untrusted')
-      assert.equal(fetchCalls, 0)
+      const r11 = await waitCall(11)
+      assert.equal(r11.answer.path, null)
+      assert.equal(r11.answer.error.code, 'integrity')
 
-      // 8c. Forged signed manifest (wrong Ed25519 key) -> untrusted.
-      await writePreinstalledComponent(
-        profile,
-        PROTOCOL_BRIDGE_PLUGIN_ID,
-        PROTOCOL_BRIDGE_VERSION,
-        bridgeFile,
-        validBridgeBytes,
-        {
-          signedManifest: makeSignedReleaseManifest(deps, wrongPrivateKey, '1.0.0', [
-            makeProtocolBridgeEntry(deps, { bytes: validBridgeBytes }),
-          ]),
-        },
-      )
+      // 8c. Offline failure -> network error.
+      mode = 'offline'
       native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 12 })
-      await flushMicrotasks()
-      assert.equal(results[2].callId, 12)
-      assert.equal(results[2].answer.path, null)
-      assert.equal(results[2].answer.error.code, 'untrusted')
-      assert.equal(fetchCalls, 0)
+      const r12 = await waitCall(12)
+      assert.equal(r12.answer.path, null)
+      assert.equal(r12.answer.error.code, 'network')
 
-      // 8d. Authentic signed manifest for an older bridge version -> not_found (version mismatch).
-      const oldBridgeBytes = Buffer.from('old-bridge')
-      await writePreinstalledComponent(
-        profile,
-        PROTOCOL_BRIDGE_PLUGIN_ID,
-        '0.0.1',
-        bridgeFile,
-        oldBridgeBytes,
-        {
-          signedManifest: makeSignedReleaseManifest(deps, privateKey, '0.9.0', [
-            makeProtocolBridgeEntry(deps, { version: '0.0.1', bytes: oldBridgeBytes }),
-          ]),
-        },
-      )
+      // 8d. First-time valid install -> downloads once, emits monotonic 0..100 progress,
+      //     persists enabled=false, caches signed manifest, and returns verified binary path.
+      mode = 'valid'
+      const binBeforeFirst = binaryFetches
       native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 13 })
-      await flushMicrotasks()
-      assert.equal(results[3].callId, 13)
-      assert.equal(results[3].answer.path, null)
-      assert.equal(results[3].answer.error.code, 'not_found')
-      assert.equal(fetchCalls, 0)
+      const r13 = await waitCall(13)
+      assert.equal(r13.answer.error, null)
+      assert.ok(r13.answer.path.endsWith(bridgeFile))
+      assert.deepEqual(await readFile(r13.answer.path), validBridgeBytes)
+      assert.equal(binaryFetches, binBeforeFirst + 1)
+      const p13 = progressByCall.get(13) ?? []
+      assert.ok(p13.length >= 2, `expected progress updates, got ${JSON.stringify(p13)}`)
+      assert.equal(p13.at(-1), 100)
+      for (let i = 1; i < p13.length; i++) {
+        assert.ok(
+          p13[i] > p13[i - 1],
+          `progress must be strictly monotonic: ${JSON.stringify(p13)}`,
+        )
+      }
 
-      // 8e. Authentic signed manifest for pinned version, but tampered binary on disk -> integrity error.
-      const validBridgeManifest = makeSignedReleaseManifest(deps, privateKey, '0.9.9', [
-        makeProtocolBridgeEntry(deps, { bytes: validBridgeBytes }),
-      ])
-      const bridgePath = await writePreinstalledComponent(
+      // 8e. Valid cached install -> returns exact path with ZERO network and ZERO progress.
+      const manifestBeforeCache = manifestFetches
+      const binBeforeCache = binaryFetches
+      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 14 })
+      const r14 = await waitCall(14)
+      assert.equal(r14.answer.error, null)
+      assert.equal(r14.answer.path, r13.answer.path)
+      assert.equal(manifestFetches, manifestBeforeCache)
+      assert.equal(binaryFetches, binBeforeCache)
+      assert.equal(progressByCall.get(14), undefined)
+
+      // 8f. Corrupt/tampered binary on disk -> auto-replaces with official verified binary.
+      await writePreinstalledComponent(
         profile,
         PROTOCOL_BRIDGE_PLUGIN_ID,
         PROTOCOL_BRIDGE_VERSION,
         bridgeFile,
-        Buffer.from('TAMPERED_BRIDGE_BYTES_DIFF_CONTENT'),
+        Buffer.from('TAMPERED_ON_DISK_BYTES'),
         {
           sha256Override: sha256Hex(validBridgeBytes),
           signedManifest: validBridgeManifest,
         },
       )
-      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 14 })
-      await flushMicrotasks()
-      assert.equal(results[4].callId, 14)
-      assert.equal(results[4].answer.path, null)
-      assert.equal(results[4].answer.error.code, 'integrity')
-      assert.equal(fetchCalls, 0)
+      const binBeforeRepair = binaryFetches
+      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 15 })
+      const r15 = await waitCall(15)
+      assert.equal(r15.answer.error, null)
+      assert.equal(r15.answer.path, r13.answer.path)
+      assert.deepEqual(await readFile(r15.answer.path), validBridgeBytes)
+      assert.equal(binaryFetches, binBeforeRepair + 1)
 
-      // 8f. Authentic signed manifest + matching pinned binary -> returns exact managed path, zero network.
+      // 8g. Outdated version + forged cached manifest -> auto-replaces with official pinned version.
+      const oldBytes = Buffer.from('old-bridge-v0.0.1')
       await writePreinstalledComponent(
         profile,
         PROTOCOL_BRIDGE_PLUGIN_ID,
-        PROTOCOL_BRIDGE_VERSION,
+        '0.0.1',
         bridgeFile,
-        validBridgeBytes,
-        { signedManifest: validBridgeManifest },
+        oldBytes,
+        {
+          signedManifest: makeSignedReleaseManifest(deps, wrongPrivateKey, '0.9.0', [
+            makeProtocolBridgeEntry(deps, {
+              version: '0.0.1',
+              platform: 'win32',
+              arch: 'x64',
+              bytes: oldBytes,
+            }),
+          ]),
+        },
       )
-      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 15 })
-      await flushMicrotasks()
-      assert.equal(results[5].callId, 15)
-      assert.equal(results[5].answer.path, bridgePath)
-      assert.equal(results[5].answer.error, null)
-      assert.equal(fetchCalls, 0)
+      const binBeforeUpgrade = binaryFetches
+      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 155 })
+      const r155 = await waitCall(155)
+      assert.equal(r155.answer.error, null)
+      assert.equal(r155.answer.path, r13.answer.path)
+      assert.deepEqual(await readFile(r155.answer.path), validBridgeBytes)
+      assert.equal(binaryFetches, binBeforeUpgrade + 1)
 
-      // 8g. Closed LiveNative settles callId immediately with explicit error.
-      await native.close()
+      // Remove pinned binary so concurrent test 8h also exercises fresh single-flight download.
+      await rm(path.join(profile, 'native-plugins', PROTOCOL_BRIDGE_PLUGIN_ID), {
+        recursive: true,
+        force: true,
+      })
+
+      // 8h. Concurrent host:protocol-bridge calls share ONE download, both get progress & path.
+      mode = 'gated'
+      activeGate = resetGate()
+      const binBeforeConcurrent = binaryFetches
       native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 16 })
-      assert.equal(results[6].callId, 16)
-      assert.equal(results[6].answer.path, null)
-      assert.equal(results[6].answer.error.code, 'not_found')
+      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 17 })
+      await activeGate.entered
+      gateResolve()
+      const [r16, r17] = await Promise.all([waitCall(16), waitCall(17)])
+      assert.equal(r16.answer.error, null)
+      assert.equal(r17.answer.error, null)
+      assert.equal(r16.answer.path, r17.answer.path)
+      assert.equal(
+        binaryFetches,
+        binBeforeConcurrent + 1,
+        'concurrent calls must share one download',
+      )
+      assert.equal((progressByCall.get(16) ?? []).at(-1), 100)
+      assert.equal((progressByCall.get(17) ?? []).at(-1), 100)
+
+      // 8i. Cancelling an in-flight host:protocol-bridge install aborts download & settles callId.
+      await rm(path.join(profile, 'native-plugins', PROTOCOL_BRIDGE_PLUGIN_ID), {
+        recursive: true,
+        force: true,
+      })
+      activeGate = resetGate()
+      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 18 })
+      await activeGate.entered
+      await native.cancelProviderBridgeInstall()
+      const r18 = await waitCall(18)
+      assert.equal(gateAborted, true)
+      assert.equal(r18.answer.path, null)
+      assert.equal(r18.answer.error.code, 'not_found')
+
+      // 8j. Closing LiveNative during in-flight host:protocol-bridge settles immediately once,
+      //     and calls after close settle immediately with not_found.
+      activeGate = resetGate()
+      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 19 })
+      await activeGate.entered
+      await native.close()
+      const r19 = await waitCall(19)
+      assert.equal(gateAborted, true)
+      assert.equal(r19.answer.path, null)
+      assert.equal(r19.answer.error.code, 'not_found')
+      assert.equal(results.filter((r) => r.callId === 19).length, 1)
+
+      native.handleEvent(fakeHost, { type: 'host:protocol-bridge', callId: 20 })
+      const r20 = await waitCall(20)
+      assert.equal(r20.answer.path, null)
+      assert.equal(r20.answer.error.code, 'not_found')
     }
 
     // 9. ProviderBridgeService: read-only status, forged signature rejection, explicit signed
@@ -1545,7 +1675,12 @@ export async function verifyLiveNative(deps) {
         code: 'invalid_session_id',
       })
       await assert.rejects(
-        () => bridgeService.handle(0, ++token, { action: 'install', revision: snap.revision }),
+        () =>
+          bridgeService.handle(0, ++token, {
+            action: 'install',
+            confirmed: false,
+            revision: snap.revision,
+          }),
         { name: 'PreviewError', code: 'invalid_request' },
       )
       await assert.rejects(
@@ -1568,13 +1703,9 @@ export async function verifyLiveNative(deps) {
         { name: 'PreviewError', code: 'conflict' },
       )
 
-      // 9b. Forged manifest signature fails closed with signature_invalid.
+      // 9b. Forged manifest signature fails closed with signature_invalid via both `ensure` and `install`.
       bridgeMode = 'forged'
-      snap = await bridgeService.handle(0, ++token, {
-        action: 'install',
-        confirmed: true,
-        revision: snap.revision,
-      })
+      snap = await bridgeService.handle(0, ++token, { action: 'ensure' })
       assert.equal(snap.state, 'failed')
       assert.equal(snap.installed, false)
       assert.equal(snap.reason, 'signature_invalid')
@@ -1698,6 +1829,384 @@ export async function verifyLiveNative(deps) {
   }
 }
 
+function makeDynamicIslandEntry(
+  deps,
+  { version = '1.0.0', bytes = Buffer.from('mock-signed-island-binary-v1') } = {},
+) {
+  const binaryName = 'kettu-island'
+  return {
+    id: deps.DYNAMIC_ISLAND_PLUGIN_ID,
+    name: 'Dynamic Island',
+    version,
+    publisher: '@kettu-labs',
+    official: true,
+    runtimeTier: 3,
+    category: 'desktop',
+    headless: false,
+    platforms: ['darwin'],
+    arches: ['arm64', 'x64'],
+    binaryName,
+    sizeBytes: bytes.byteLength,
+    sha256: sha256Hex(bytes),
+    urls: {
+      mirror: `https://download.kettu.sh/native-plugins/island/v${version}/${binaryName}`,
+      github: `https://github.com/KettuAI/plugins/releases/download/dynamic-island-v${version}/${binaryName}`,
+    },
+    minProtocolVersion: 1,
+    maxProtocolVersion: 1,
+    signingIdentity: 'KettuAI · Team 5PY8L3B2PV',
+    license: 'AGPL-3.0',
+    notarized: true,
+  }
+}
+
+function createMockIslandHelper() {
+  const received = []
+  const stdoutListeners = []
+  const stderrListeners = []
+  const exitListeners = []
+  let exited = false
+  let killed = false
+
+  const emitExit = (code = 0, signal = null) => {
+    if (exited) return
+    exited = true
+    for (const listener of exitListeners) listener(code, signal)
+  }
+
+  return {
+    received,
+    get exited() {
+      return exited
+    },
+    get killed() {
+      return killed
+    },
+    emitStdout(msg) {
+      const payload = Buffer.from(`${JSON.stringify(msg)}\n`, 'utf8')
+      for (const listener of stdoutListeners) listener(payload)
+    },
+    crash() {
+      emitExit(1, null)
+    },
+    process: {
+      write(line) {
+        const parsed = JSON.parse(line)
+        received.push(parsed)
+        if (parsed.type === 'quit') {
+          setTimeout(() => emitExit(0, null), 5)
+        }
+      },
+      unread: () => 0,
+      onStdout: (listener) => stdoutListeners.push(listener),
+      onStderr: (listener) => stderrListeners.push(listener),
+      onExit: (listener) => exitListeners.push(listener),
+      kill() {
+        killed = true
+        emitExit(null, 'SIGKILL')
+      },
+    },
+  }
+}
+
+function createMockIslandAgentHost() {
+  const liveActivityToggles = []
+  const connectedChannels = []
+  const methodsSeen = []
+
+  return {
+    liveActivityToggles,
+    connectedChannels,
+    methodsSeen,
+    host: {
+      setLiveActivityEnabled(enabled) {
+        liveActivityToggles.push(enabled)
+      },
+      connect(channel, _device, events) {
+        connectedChannels.push({ channel, events })
+        channel.onMessage((raw) => {
+          const msg = raw
+          if (msg?.type !== 'request') return
+          methodsSeen.push(msg.method)
+          let result = []
+          if (msg.method === 'agents.options') result = {}
+          else if (msg.method === 'sessions.requests') result = []
+          else if (msg.method === 'plugins.placed') result = []
+          channel.send({ type: 'response', id: msg.id, result })
+        })
+        return `island-port-${connectedChannels.length}`
+      },
+    },
+  }
+}
+
+async function verifyDynamicIslandAndLiveActivity(deps) {
+  const { LiveNative, DYNAMIC_ISLAND_PLUGIN_ID, DEFAULT_SETTINGS, exportRawEd25519PublicKey } = deps
+
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-live-island-'))
+  try {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+    const rawPubKey = exportRawEd25519PublicKey(publicKey)
+    const islandBytes = Buffer.from('signed-macos-dynamic-island-binary')
+    const islandEntry = makeDynamicIslandEntry(deps, { version: '1.2.0', bytes: islandBytes })
+    const channelManifest = makeSignedChannelManifest(deps, privateKey, DYNAMIC_ISLAND_PLUGIN_ID, [
+      islandEntry,
+    ])
+    const releaseManifest = makeSignedReleaseManifest(deps, privateKey, '1.2.0', [islandEntry])
+
+    const makeJsonRes = (obj, status = 200) => {
+      const buf = Buffer.from(JSON.stringify(obj), 'utf8')
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        headers: { get: () => String(buf.byteLength) },
+        text: async () => buf.toString('utf8'),
+        arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+      }
+    }
+    const makeBytesRes = (buf) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => String(buf.byteLength) },
+      text: async () => '',
+      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    })
+
+    const fetcher = async (url) => {
+      if (
+        (url.includes('dynamic-island-latest') || url.includes(DYNAMIC_ISLAND_PLUGIN_ID)) &&
+        url.endsWith('manifest.json')
+      ) {
+        return makeJsonRes(channelManifest)
+      }
+      if (url.includes('manifest.json')) {
+        return makeJsonRes(releaseManifest)
+      }
+      if (url.includes('/kettu-island')) {
+        return makeBytesRes(islandBytes)
+      }
+      return makeJsonRes({ error: 'not_found' }, 404)
+    }
+
+    // Part A: macOS platform runs Dynamic Island helper, handles style/attention/live-activity/restart/uninstall.
+    {
+      const profile = path.join(root, 'mac-profile')
+      await mkdir(profile, { recursive: true })
+      const settingsSnap = structuredClone(DEFAULT_SETTINGS)
+      settingsSnap.cloud.enabled = true
+      settingsSnap.notifications.island = false
+      settingsSnap.notifications.islandStyle = 'auto'
+      settingsSnap.notifications.turnEnded = true
+      const settingPatches = []
+      const fakeSettings = {
+        snapshot: () => settingsSnap,
+        locale: () => 'en',
+        async applyExternalPatch(patch) {
+          settingPatches.push(structuredClone(patch))
+          if (patch?.notifications) {
+            Object.assign(settingsSnap.notifications, patch.notifications)
+          }
+          return settingsSnap
+        },
+      }
+
+      const helpers = []
+      const stateHistory = []
+      const liveActivities = []
+      const mockHost = createMockIslandAgentHost()
+
+      const native = new LiveNative(profile, fakeSettings, {
+        platform: 'darwin',
+        arch: 'arm64',
+        appVersion: '1.2.0',
+        fetcher,
+        keys: [rawPubKey],
+        islandSpawn: async (resolveBinary) => {
+          const binPath = resolveBinary()
+          assert.ok(binPath && binPath.includes(DYNAMIC_ISLAND_PLUGIN_ID))
+          const helper = createMockIslandHelper()
+          helpers.push(helper)
+          return helper.process
+        },
+        onIslandStateChange: (state) => stateHistory.push(state),
+        onLiveActivity: (activity) => liveActivities.push(activity),
+      })
+
+      assert.equal(helpers.length, 0, 'constructor must perform zero helper spawns')
+      const unbindHost = native.bindHost(mockHost.host)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      assert.equal(helpers.length, 0, 'uninstalled Dynamic Island must not spawn helper')
+
+      // Install & enable Dynamic Island via ClientNativePluginHost driver.
+      const installed = await native.installNativePlugin(DYNAMIC_ISLAND_PLUGIN_ID)
+      assert.equal(installed.installState, 'installed')
+      const enabled = await native.setNativePluginEnabled(DYNAMIC_ISLAND_PLUGIN_ID, true)
+      assert.equal(enabled.enabled, true)
+
+      // Driver sync updates settings.notifications.island and spawns helper.
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      assert.equal(settingsSnap.notifications.island, true)
+      assert.equal(helpers.length, 1, 'enabling Dynamic Island on macOS must spawn helper')
+
+      const helper1 = helpers[0]
+      const hello = helper1.received.find((m) => m.type === 'hello')
+      assert.ok(hello, 'IslandBridge must send hello handshake')
+      assert.equal(hello.style, 'auto')
+
+      // Helper answers ready -> state transitions to running and sends initial view.
+      helper1.emitStdout({ type: 'ready', protocol: hello.protocol, version: '1.2.0' })
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      assert.deepEqual(native.islandState(), { state: 'running' })
+      assert.ok(helper1.received.some((m) => m.type === 'view'))
+      assert.ok(mockHost.connectedChannels.length >= 1, 'IslandBridge must connect local AgentHost')
+
+      // Changing islandStyle pushes live `{ type: 'style', style: 'pill' }` to helper.
+      settingsSnap.notifications.islandStyle = 'pill'
+      native.notifyIslandSettingsChanged()
+      assert.ok(
+        helper1.received.some((m) => m.type === 'style' && m.style === 'pill'),
+        'islandStyle change must push style update to running helper',
+      )
+
+      // Non-task host:attention is taken over by Dynamic Island and pops on helper.
+      const tookOver = native.handleIslandAttention({
+        type: 'host:attention',
+        kind: 'turn-ended',
+        sessionId: 'sess-1',
+        title: 'Build finished',
+        body: 'All tests green',
+      })
+      assert.equal(tookOver, true, 'running macOS Dynamic Island must take over session attention')
+      assert.ok(
+        helper1.received.some((m) => m.type === 'pop' && m.kind === 'turn-ended'),
+        'running helper must receive pop payload for session attention',
+      )
+
+      // Workflow task attention is NOT suppressed by island.shows().
+      const taskTookOver = native.handleIslandAttention({
+        type: 'host:attention',
+        kind: 'turn-ended',
+        taskId: 'task-1',
+        title: 'Workflow done',
+        body: 'Done',
+      })
+      assert.equal(taskTookOver, false)
+
+      // host:live-activity snapshots are forwarded to subscribers and cached.
+      const subActivities = []
+      const unsubActivity = native.subscribeLiveActivity((act) => subActivities.push(act))
+      const sampleActivity = {
+        running: [],
+        recent: [],
+        waitingCount: 0,
+        runningCount: 1,
+        updatedAt: Date.now(),
+      }
+      const handledActivity = native.handleEvent(
+        {
+          protocolBridgeProgress() {},
+          protocolBridgeResult() {},
+        },
+        { type: 'host:live-activity', activity: sampleActivity },
+      )
+      assert.equal(handledActivity, true)
+      assert.equal(liveActivities.length, 1)
+      assert.equal(subActivities.length, 1)
+      assert.deepEqual(native.latestLiveActivity(), sampleActivity)
+      unsubActivity()
+
+      // Restart cleanly quits old helper and spawns a fresh one.
+      await native.restartNativePlugin(DYNAMIC_ISLAND_PLUGIN_ID)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      assert.equal(helper1.exited, true)
+      assert.equal(helpers.length, 2)
+      helpers[1].emitStdout({ type: 'ready', protocol: hello.protocol, version: '1.2.0' })
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      assert.deepEqual(native.islandState(), { state: 'running' })
+
+      // Uninstall stops helper and resets notifications.island to false.
+      const removed = await native.uninstallNativePlugin(DYNAMIC_ISLAND_PLUGIN_ID)
+      assert.equal(removed.installState, 'not-installed')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      assert.equal(helpers[1].exited, true)
+      assert.deepEqual(native.islandState(), { state: 'off' })
+      assert.equal(settingsSnap.notifications.island, false)
+
+      unbindHost()
+      await native.close()
+      assert.ok(
+        stateHistory.some((s) => s.state === 'running'),
+        'state callback must observe running state',
+      )
+      const snapshotPath = path.join(profile, 'state', 'island-snapshot.json')
+      assert.equal(existsSync(snapshotPath), true, 'close must flush offline island snapshot')
+      const offlineSnapshot = JSON.parse(await readFile(snapshotPath, 'utf8'))
+      assert.equal(offlineSnapshot.hosts[0].online, false)
+    }
+
+    // Part B: Windows platform stays strictly isolated (no island helper spawn, attention not suppressed,
+    // while live-activity demand still toggles dynamically on remote/subscribers).
+    {
+      const profile = path.join(root, 'win-profile')
+      await mkdir(profile, { recursive: true })
+      const settingsSnap = structuredClone(DEFAULT_SETTINGS)
+      settingsSnap.remote.enabled = false
+      settingsSnap.notifications.island = true
+      const fakeSettings = {
+        snapshot: () => settingsSnap,
+        locale: () => 'en',
+      }
+      let spawnCount = 0
+      const mockHost = createMockIslandAgentHost()
+      const native = new LiveNative(profile, fakeSettings, {
+        platform: 'win32',
+        arch: 'x64',
+        appVersion: '1.2.0',
+        islandSnapshot: null,
+        islandSpawn: async () => {
+          spawnCount += 1
+          return null
+        },
+      })
+
+      assert.equal(native.shouldEnableLiveActivity(), false)
+      const unbindHost = native.bindHost(mockHost.host)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(spawnCount, 0, 'Windows must never spawn Dynamic Island helper')
+      assert.deepEqual(native.islandState(), { state: 'off' })
+      assert.equal(
+        native.handleIslandAttention({
+          type: 'host:attention',
+          kind: 'turn-ended',
+          sessionId: 'sess-win',
+          title: 'Done',
+          body: 'Win',
+        }),
+        false,
+        'Windows must never suppress desktop notifications via Dynamic Island',
+      )
+
+      // Subscribing to live-activity or enabling remote toggles AgentHost live-activity on demand.
+      const unsub = native.subscribeLiveActivity(() => {})
+      assert.equal(native.shouldEnableLiveActivity(), true)
+      assert.equal(mockHost.liveActivityToggles.at(-1), true)
+      unsub()
+      assert.equal(native.shouldEnableLiveActivity(), false)
+      assert.equal(mockHost.liveActivityToggles.at(-1), false)
+
+      settingsSnap.remote.enabled = true
+      native.notifyIslandSettingsChanged()
+      assert.equal(native.shouldEnableLiveActivity(), true)
+      assert.equal(mockHost.liveActivityToggles.at(-1), true)
+
+      unbindHost()
+      await native.close()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('./host-import.mjs')
   const previewDir = import.meta.dirname
@@ -1720,7 +2229,7 @@ if (import.meta.main) {
             `export { channelManifestSigningBytes, exportRawEd25519PublicKey, signReleaseManifest } from ${toImportPath(path.join(repoRoot, 'src/host-services/native-plugins/manifest.ts'))}`,
             `export { updateFileMessage } from ${toImportPath(path.join(repoRoot, 'src/host-services/update-sources.ts'))}`,
             `export { PROTOCOL_BRIDGE_VERSION } from ${toImportPath(path.join(repoRoot, 'src/host-services/native-plugins/protocol-bridge.ts'))}`,
-            `export { REMOTE_DESKTOP_PLUGIN_ID, PROTOCOL_BRIDGE_PLUGIN_ID } from '@shared/native-plugins'`,
+            `export { DYNAMIC_ISLAND_PLUGIN_ID, REMOTE_DESKTOP_PLUGIN_ID, PROTOCOL_BRIDGE_PLUGIN_ID } from '@shared/native-plugins'`,
             `export { protocolBridgeFile } from '@shared/protocol-bridge'`,
             `export { REMOTE_DESKTOP_CONTROL_CHANNEL, REMOTE_DESKTOP_IPC_PROTOCOL_VERSION } from '@shared/remote-desktop'`,
             `export { DEFAULT_SETTINGS } from '@shared/settings'`,
@@ -1731,5 +2240,6 @@ if (import.meta.main) {
     logLevel: 'silent',
   })
   await verifyLiveNative(module)
-  console.log('Live native checks passed.')
+  await verifyDynamicIslandAndLiveActivity(module)
+  console.log('Live native & Dynamic Island checks passed.')
 }

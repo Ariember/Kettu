@@ -47,12 +47,12 @@ struct Relay {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct Node {
-    id: String,
-    kind: String,
-    name: Option<String>,
-    active: bool,
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) name: Option<String>,
+    pub(super) active: bool,
     preferred: bool,
-    rtt: Option<u32>,
+    pub(super) rtt: Option<u32>,
 }
 
 impl Node {

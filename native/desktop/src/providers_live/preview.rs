@@ -36,6 +36,8 @@ fn provider(
 ) -> Result<ProviderItem, &'static str> {
     let mut models: Vec<_> = create.models.into_iter().map(model).collect();
     let mut icon = None;
+    let mut preset_id_val = None;
+    let mut route_id_val = None;
     let hosts = if let Some((sequence, preset_id, route_id)) = create.preset {
         let selected = selection
             .filter(|s| {
@@ -46,6 +48,8 @@ fn provider(
             .ok_or("conflict")?;
         let preset = &selected.preset;
         icon = Some(preset.icon.clone());
+        preset_id_val = Some(preset.id.clone());
+        route_id_val = route_id;
         let default_selection = models.is_empty();
         let mut all = Vec::new();
         for item in &preset.models {
@@ -72,17 +76,24 @@ fn provider(
     } else {
         endpoint_hosts(&create.endpoints)?
     };
+    let is_preset = icon.is_some();
     Ok(ProviderItem {
         id,
         name: create.name,
         kind: if create.is_local {
             ProviderKind::Local
-        } else if icon.is_some() {
+        } else if is_preset {
             ProviderKind::Preset
         } else {
             ProviderKind::Custom
         },
         icon,
+        preset_id: preset_id_val,
+        route_id: route_id_val,
+        follow_preset_updates: is_preset,
+        new_models: NewModelsPolicy::default(),
+        disabled: false,
+        turned_on: false,
         read_only: false,
         is_local: create.is_local,
         host_label: hosts.values().next().cloned(),
@@ -90,8 +101,11 @@ fn provider(
         protocol_hosts: hosts,
         auth_kind: create.auth_kind,
         key_configured: false,
+        key_unconfirmed: false,
         has_custom_headers: false,
         has_balance_spec: false,
+        has_quota_spec: false,
+        balance_error: false,
         status: ConnectionState::Unknown,
         error_kind: None,
         latency_ms: None,
@@ -99,6 +113,8 @@ fn provider(
         balance: None,
         enabled_model_count: 0,
         total_model_count: 0,
+        new_model_count: 0,
+        missing_model_count: 0,
         models,
     })
 }
@@ -185,6 +201,7 @@ impl Snapshot {
                     main_model: None,
                     fast_model: None,
                     subagent_model: None,
+                    context_window: None,
                     convert: true,
                     terminal_enabled: false,
                     route: provider.route.clone(),
@@ -220,6 +237,28 @@ impl Snapshot {
                     .find(|b| b.provider_id == provider_id)
                     .ok_or("not_found")?;
                 binding.convert = convert;
+            }
+            Mutation::UpdateBinding(u) => {
+                let binding = agent
+                    .bindings
+                    .iter_mut()
+                    .find(|b| b.provider_id == u.provider_id)
+                    .ok_or("not_found")?;
+                if let Some(fast) = u.fast_model {
+                    binding.fast_model = fast;
+                }
+                if let Some(sub) = u.subagent_model {
+                    binding.subagent_model = sub;
+                }
+                if let Some(ctx) = u.context_window {
+                    binding.context_window = ctx;
+                }
+                if let Some(conv) = u.convert {
+                    binding.convert = conv;
+                }
+                if let Some(term) = u.terminal_enabled {
+                    binding.terminal_enabled = term;
+                }
             }
             _ => return Err("operation_restricted"),
         }
@@ -272,6 +311,7 @@ impl State {
                 main_model: None,
                 fast_model: None,
                 subagent_model: None,
+                context_window: None,
                 convert: true,
                 terminal_enabled: false,
                 route,
@@ -304,6 +344,10 @@ impl State {
             name: name.to_owned(),
             harness_id: harness.to_owned(),
             supported_protocols,
+            supports_terminal_config: matches!(
+                harness,
+                "claude-code" | "codex" | "opencode" | "pi"
+            ),
             official_disabled: false,
             default_selection: None,
             bindings: Vec::new(),
@@ -327,6 +371,15 @@ impl State {
             }
             Mutation::RemoveProvider { provider_id } => {
                 snapshot.providers.retain(|p| p.id != provider_id);
+                for agent in &mut snapshot.agents {
+                    agent.bindings.retain(|b| b.provider_id != provider_id);
+                    if matches!(
+                        agent.default_selection.as_ref(),
+                        Some(DefaultSelection::Provider { provider_id: id, .. }) if id == &provider_id
+                    ) {
+                        agent.default_selection = None;
+                    }
+                }
             }
             mutation if mutation.agent_id().is_some() => snapshot.apply_agent_preview(mutation)?,
             mutation => {
@@ -352,6 +405,18 @@ impl State {
                             target.protocol_hosts = hosts;
                         }
                     }
+                    Mutation::ToggleProviderDisabled { disabled, .. } => {
+                        target.disabled = disabled;
+                    }
+                    Mutation::DismissTurnedOn { .. } => {
+                        target.turned_on = false;
+                    }
+                    Mutation::SetFollowPreset { follow, .. } => {
+                        target.follow_preset_updates = follow;
+                    }
+                    Mutation::SetNewModels { policy, .. } => {
+                        target.new_models = policy;
+                    }
                     Mutation::ToggleModel {
                         model_id, enabled, ..
                     } => {
@@ -361,6 +426,20 @@ impl State {
                             .find(|m| m.id == model_id)
                             .ok_or("not_found")?
                             .enabled = enabled;
+                    }
+                    Mutation::BatchSetModels {
+                        model_ids,
+                        enabled,
+                        replace_with_id,
+                        ..
+                    } => {
+                        for m in &mut target.models {
+                            if replace_with_id.as_deref() == Some(m.id.as_str()) {
+                                m.enabled = true;
+                            } else if model_ids.iter().any(|id| id == &m.id) {
+                                m.enabled = enabled;
+                            }
+                        }
                     }
                     Mutation::RemoveModel { model_id, .. } => {
                         target.models.retain(|m| m.id != model_id)
@@ -499,26 +578,15 @@ mod tests {
         );
         state
             .apply_preview(Mutation::Bind {
-                agent_id: agent_id.clone(),
+                agent_id,
                 provider_id: provider_id.clone(),
             })
             .unwrap();
-        let remove = Mutation::RemoveProvider {
-            provider_id: provider_id.clone(),
-        };
-        assert_eq!(
-            state.apply_preview(remove.clone()),
-            Err("operation_restricted")
-        );
-        state
-            .apply_preview(Mutation::Unbind {
-                agent_id,
-                provider_id,
-            })
-            .unwrap();
+        let remove = Mutation::RemoveProvider { provider_id };
         state.apply_preview(remove).unwrap();
         let snapshot = state.snapshot.as_ref().unwrap();
         assert!(snapshot.providers.is_empty());
+        assert!(snapshot.agents[0].bindings.is_empty());
         assert!(snapshot.agents[0].compatible_providers.is_empty());
     }
 }

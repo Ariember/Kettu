@@ -63,9 +63,21 @@ function isValidPathToken(value: string): boolean {
   )
 }
 
+/**
+ * Picks the path API matching `cwd` so POSIX roots (such as `/work/app` on remote hosts or
+ * cross-platform fixtures) resolve with POSIX semantics even on Windows, and Windows roots
+ * (`C:\...`, `C:/...`, `\\server\share`) resolve with Win32 semantics on any host.
+ */
+export function pathApiForCwd(cwd: string): path.PlatformPath {
+  if (/^[A-Za-z]:[/\\]|^\\\\/.test(cwd)) return path.win32
+  if (cwd.startsWith('/') && !cwd.startsWith('//') && !cwd.includes('\\')) return path.posix
+  return path
+}
+
 function resolveTarget(file: string, cwd?: string): string {
   if (cwd === undefined) return file
-  return path.isAbsolute(file) ? file : path.resolve(cwd, file)
+  const p = pathApiForCwd(cwd)
+  return p.isAbsolute(file) ? file : p.resolve(cwd, file)
 }
 
 /** Decodes a git C-quoted path (e.g. `"a/docs/caf\303\251.md"`), or returns unquoted text as is. */

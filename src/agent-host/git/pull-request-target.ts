@@ -1,146 +1,93 @@
-// Target confirmation and drift protection for git.createPullRequest.
+// The one place that decides which repository gh and glab are asked about. Left to themselves they
+// pick a remote on their own, which need not be the one the branch is pushed to.
 
-import type { PullRequestExpectedTarget } from '@shared/agent-host'
 import {
-  GITHUB_LOGIN,
-  isRepositoryName,
-  isValidStashOid,
+  mergeRequestTargetOf,
+  pullRequestTargetOf,
+  sameGithubRepository,
   type GitStatus,
-  type PushTarget,
+  type MergeRequestTarget,
 } from '@shared/git'
-import { HostError, invalidParams } from '../errors'
-import { t } from '../i18n'
+import { resolveGhBaseRepository, type GithubRepo } from './parse'
 
-const MAX_REF_CHARS = 128
-const INVALID_REF_RE = /[\s~^:?*[\\\0]/
-const EXPECTED_KEYS = new Set(['headBranch', 'headOid', 'baseRepo', 'headRepo', 'headRef'])
+type ConfigEntries = readonly [string, string][]
 
-export type GithubRemotePushTarget = Extract<PushTarget, { kind: 'remote' }> & {
-  github: { owner: string; repo: string }
+/** One `gh pr view`: the pull request of `head` in `repository`. */
+export interface PullRequestLookup {
+  repository: GithubRepo
+  /** `branch`, `owner:branch` for a head in another repository, or the number of a checked out one. */
+  head: { kind: 'branch'; name: string } | { kind: 'number'; number: number }
 }
 
-export interface VerifiedPullRequestTarget {
-  base: { owner: string; repo: string }
-  to: GithubRemotePushTarget
-}
-
-function isValidRefName(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= MAX_REF_CHARS &&
-    !value.startsWith('-') &&
-    !INVALID_REF_RE.test(value)
-  )
-}
-
-function isGithubOwnerRepo(value: unknown): value is string {
-  if (typeof value !== 'string') return false
-  const slash = value.indexOf('/')
-  if (slash <= 0 || slash !== value.lastIndexOf('/')) return false
-  const owner = value.slice(0, slash)
-  const repo = value.slice(slash + 1)
-  return GITHUB_LOGIN.test(owner) && isRepositoryName(repo)
-}
-
-/** Validates an optional expected pull request target without echoing input in error messages. */
-export function parsePullRequestExpectedTarget(value: unknown): PullRequestExpectedTarget {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw invalidParams('expected must be an object')
-  }
-  const record = value as Record<string, unknown>
-  for (const key of Object.keys(record)) {
-    if (!EXPECTED_KEYS.has(key)) {
-      throw invalidParams('expected contains an unexpected field')
-    }
-  }
-  if (!isValidRefName(record.headBranch)) {
-    throw invalidParams('expected.headBranch is not a branch name')
-  }
-  if (typeof record.headOid !== 'string' || !isValidStashOid(record.headOid)) {
-    throw invalidParams('expected.headOid must be a full commit id')
-  }
-  if (!isGithubOwnerRepo(record.baseRepo)) {
-    throw invalidParams('expected.baseRepo must be a GitHub owner/repo')
-  }
-  if (!isGithubOwnerRepo(record.headRepo)) {
-    throw invalidParams('expected.headRepo must be a GitHub owner/repo')
-  }
-  if (!isValidRefName(record.headRef)) {
-    throw invalidParams('expected.headRef is not a branch name')
-  }
-  return {
-    headBranch: record.headBranch,
-    headOid: record.headOid.toLowerCase(),
-    baseRepo: record.baseRepo,
-    headRepo: record.headRepo,
-    headRef: record.headRef,
-  }
+/** One `gh pr list`; with `headOwner`, only the pull requests from that account count. */
+export interface PullRequestListing {
+  repository: GithubRepo
+  headOwner: string | null
 }
 
 /**
- * Verifies refreshed repository status against the confirmed pull request target.
- * Rejects stale status, in-progress git operations, non-GitHub remotes, unpublished or unsynced
- * branches, and any branch/commit/repository/ref drift without echoing expected values.
+ * The value of gh's `--repo`, with its host: without one gh takes the host from `GH_HOST`, which
+ * may name a GitHub Enterprise server.
  */
-export function assertPullRequestTarget(
+export function ghRepository(repository: GithubRepo): string {
+  return `github.com/${repository.owner}/${repository.repo}`
+}
+
+// gh pr checkout and glab mr checkout track the request's own ref when its branch is out of reach.
+function trackedRequest(entries: ConfigEntries, branch: string | null): RegExpExecArray | null {
+  if (branch === null) return null
+  const merge = entries.findLast(([key]) => key === `branch.${branch}.merge`)?.[1] ?? ''
+  return /^refs\/(pull|merge-requests)\/(\d+)\/head$/.exec(merge)
+}
+
+/** The repository gh itself would take, when it is another one than new pull requests go to. */
+function parentRepository(status: GitStatus, entries: ConfigEntries): GithubRepo | null {
+  const own = status.remote?.github
+  const parent = resolveGhBaseRepository(entries)
+  return own && parent && !sameGithubRepository(own, parent) ? parent : null
+}
+
+/**
+ * Where the pull request of the checked out branch is looked for, in order: the repository Kettu
+ * would create it in, then, from a fork, the repository it was forked from. Empty when the branch
+ * is pushed to no known remote, so only gh can tell, as after `gh pr checkout` of a fork's branch.
+ */
+export function pullRequestLookups(status: GitStatus, entries: ConfigEntries): PullRequestLookup[] {
+  const own = status.remote?.github
+  if (!own) return []
+  const checkedOut = trackedRequest(entries, status.head.branch)
+  if (checkedOut) {
+    return [{ repository: own, head: { kind: 'number', number: Number(checkedOut[2]) } }]
+  }
+  const parent = parentRepository(status, entries)
+  return [own, ...(parent ? [parent] : [])].flatMap((repository) => {
+    const target = pullRequestTargetOf(status, repository)
+    return target ? [{ repository, head: { kind: 'branch' as const, name: target.head } }] : []
+  })
+}
+
+/** The repositories whose pull requests the local branches are matched with, the first one winning. */
+export function pullRequestListings(
   status: GitStatus,
-  expected: PullRequestExpectedTarget,
-): VerifiedPullRequestTarget {
-  const target = parsePullRequestExpectedTarget(expected)
-  if (status.stale) {
-    throw new HostError('conflict', 'Git status is stale. Refresh and try again.')
-  }
-  if (!status.repo) {
-    throw new Error(t('git.notRepository'))
-  }
-  if (status.operation) {
-    throw new HostError('conflict', t('git.operationInProgress'))
-  }
-  if (
-    status.head.detached ||
-    status.head.branch === null ||
-    status.head.oid === null ||
-    !isValidStashOid(status.head.oid)
-  ) {
-    throw new HostError('conflict', t('git.noBranch'))
-  }
-  const base = status.remote?.github
-  const push = status.push
-  if (!base || push?.kind !== 'remote' || !push.github) {
-    throw new Error(t('git.notOnGithub'))
-  }
-  if (push.setUpstream || status.upstream === null) {
-    throw new HostError('conflict', t('git.noUpstream'))
-  }
-  const expectedUpstream = `${push.remote}/${push.branch}`
-  if (status.upstream.name !== expectedUpstream) {
-    throw new HostError('conflict', 'Upstream does not match the pull request target.')
-  }
-  if (status.upstream.ahead > 0 && status.upstream.behind > 0) {
-    throw new HostError('conflict', t('git.diverged', { upstream: status.upstream.name }))
-  }
-  if (status.upstream.behind > 0) {
-    throw new HostError('conflict', t('git.pullFirst', { upstream: status.upstream.name }))
-  }
-  if (status.upstream.ahead > 0) {
-    throw new HostError('conflict', 'The branch has unpushed commits. Push before creating a PR.')
-  }
+  entries: ConfigEntries,
+): PullRequestListing[] {
+  const own = status.remote?.github
+  if (!own) return []
+  const parent = parentRepository(status, entries)
+  const headOwner = pullRequestTargetOf(status)?.headOwner ?? own.owner
+  return [
+    { repository: own, headOwner: null },
+    ...(parent ? [{ repository: parent, headOwner }] : []),
+  ]
+}
 
-  const actualBaseRepo = `${base.owner}/${base.repo}`
-  const actualHeadRepo = `${push.github.owner}/${push.github.repo}`
-  if (
-    status.head.branch !== target.headBranch ||
-    status.head.oid.toLowerCase() !== target.headOid ||
-    actualBaseRepo.toLowerCase() !== target.baseRepo.toLowerCase() ||
-    actualHeadRepo.toLowerCase() !== target.headRepo.toLowerCase() ||
-    push.branch !== target.headRef
-  ) {
-    throw new HostError('conflict', 'Pull request target changed. Refresh and try again.')
-  }
-
-  return {
-    base,
-    to: { ...push, github: push.github },
-  }
+/** The project and source branch of the checked out branch's merge request. */
+export function mergeRequestLookup(
+  status: GitStatus,
+  entries: ConfigEntries,
+): MergeRequestTarget | null {
+  const target = mergeRequestTargetOf(status)
+  return target && trackedRequest(entries, status.head.branch)
+    ? { ...target, crossProject: null }
+    : target
 }

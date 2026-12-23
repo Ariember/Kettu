@@ -1,10 +1,11 @@
-//! Native read-only Canvas overview, static Web summary, and version changes strip.
-//! Renders bounded proportional page frames and annotations without executing HTML/scripts.
+//! Interactive Canvas editor, Web page inspector/editor, and version changes strip.
+//! Supports live `canvasOps`/`canvasConvert`, HTML `setParams`/`editElement`, and `view`/`keepPosition`.
 use gpui::{
     Div, FocusHandle, Focusable as _, FontWeight, Hsla, KeyDownEvent, SharedString, div,
     prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use serde_json::json;
 
 use crate::{
     Page, Workbench,
@@ -12,7 +13,9 @@ use crate::{
         CanvasNote, CanvasNoteFilter, CanvasOverview, CanvasPage, CommentTarget, CommentThread,
         DetailTab, VersionChanges, WebOverview,
         annotations::{match_canvas_page_index, thread_numbers},
-        artifact_error_label, format_bytes_short,
+        artifact_error_label,
+        editing::CANVAS_NOTE_COLORS,
+        format_bytes_short,
     },
     pages::kit::{action_btn, chip_btn, empty_card, pill_badge, seg_btn, seg_track, surface_card},
     ui::{Theme, col, icon, row},
@@ -300,11 +303,26 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
+        let detail = self.live_artifacts.detail.as_ref();
+        let art_id = detail.map(|d| d.summary.id.clone()).unwrap_or_default();
+        let art_ver = detail.map(|d| d.version).unwrap_or(1);
+        let can_edit = can_comment;
+        let repinning = self.live_artifacts.repinning_thread_id.is_some();
+        let (active_path, active_params, active_elements, active_blocks) = self
+            .live_artifacts
+            .active_html_params_and_elements()
+            .unwrap_or((
+                web.entry_path.as_str(),
+                &web.params,
+                &web.elements,
+                &web.text_blocks,
+            ));
+        let active_path_owned = active_path.to_owned();
         let heading: SharedString = web
             .page_title
             .clone()
             .map(Into::into)
-            .unwrap_or_else(|| t.tr("Static page overview", "静态网页概览").into());
+            .unwrap_or_else(|| t.tr("Web page", "网页产物").into());
         let files_badge = if t.zh {
             format!("{} 个文件", web.file_count)
         } else if web.file_count == 1 {
@@ -346,8 +364,16 @@ impl Workbench {
                         row()
                             .flex_wrap()
                             .gap(px(6.0))
+                            .child(self.render_live_frame_launch_btn(
+                                "live-web-run-interactive",
+                                Some(active_path_owned.clone()),
+                                "Run interactive HTML",
+                                "运行交互网页",
+                                true,
+                                cx,
+                            ))
                             .child(pill_badge(
-                                web.entry_path.clone(),
+                                active_path_owned.clone(),
                                 t.c("kind-web-tint"),
                                 t.c("kind-web"),
                             ))
@@ -362,22 +388,77 @@ impl Workbench {
                                 t.c("text-tertiary"),
                             )),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(px(12.5))
-                    .line_height(px(18.5))
-                    .text_color(t.c("text-secondary"))
-                    .child(t.tr(
-                        "Page scripts and external links are not run here. Review the extracted outline below, inspect files and versions on the side, or leave a comment.",
-                        "此处以只读静态方式展示网页，不执行页面脚本或外链。你可以浏览下方标题结构、在侧栏查看文件与版本，或发表评论。",
-                    )),
             );
 
-        if !web.headings.is_empty() {
+        if web.html_files.len() > 1 {
+            let mut file_tabs = row().w_full().flex_wrap().gap(px(6.0));
+            for (i, hf) in web.html_files.iter().enumerate() {
+                let selected = hf == active_path;
+                let aid = art_id.clone();
+                let next_f = hf.clone();
+                file_tabs = file_tabs.child(
+                    chip_btn(("live-web-file", i), hf.clone(), selected, t).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.request_live_inspect_html(
+                                aid.clone(),
+                                art_ver,
+                                next_f.clone(),
+                                cx,
+                            );
+                            this.keep_live_artifact_position(
+                                json!({ "kind": "file", "path": next_f }),
+                                None,
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
+            card = card.child(file_tabs);
+        }
+
+        if let Some(params_panel) =
+            self.render_live_params_panel(&active_path_owned, active_params, can_edit, cx)
+        {
+            card = card.child(params_panel);
+        }
+
+        if let Some(editor_panel) = self.render_live_element_editor(cx) {
+            card = card.child(editor_panel);
+        }
+
+        if !active_blocks.is_empty() {
+            let mut body_box = col()
+                .w_full()
+                .min_w_0()
+                .p(px(14.0))
+                .gap(px(6.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-app"));
+            for block in active_blocks.iter().take(40) {
+                let is_h = block.starts_with("H1:")
+                    || block.starts_with("H2:")
+                    || block.starts_with("H3:");
+                body_box = body_box.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(if is_h { px(13.5) } else { px(12.5) })
+                        .font_weight(if is_h {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .line_height(px(18.5))
+                        .text_color(t.c("text-primary"))
+                        .child(block.clone()),
+                );
+            }
+            card = card.child(body_box);
+        } else if !web.headings.is_empty() {
             let mut outline = col()
                 .w_full()
                 .min_w_0()
@@ -386,14 +467,7 @@ impl Workbench {
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(t.c("border-subtle"))
-                .bg(t.c("bg-app"))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr("Extracted headings", "页面标题结构")),
-                );
+                .bg(t.c("bg-app"));
             for item in &web.headings {
                 outline = outline.child(
                     div()
@@ -407,6 +481,130 @@ impl Workbench {
                 );
             }
             card = card.child(outline);
+        }
+
+        if !active_elements.is_empty() {
+            let mut el_col = col()
+                .w_full()
+                .min_w_0()
+                .p(px(12.0))
+                .gap(px(6.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-app"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-tertiary"))
+                        .child(if repinning {
+                            t.tr(
+                                "Pick an element to repin the comment thread:",
+                                "点选一个元素以重新定位评论：",
+                            )
+                        } else {
+                            t.tr(
+                                "Editable page elements (click Edit to update text/styles as a new version)",
+                                "可编辑页面元素（点击编辑直接修改文字或样式并存为新版本）",
+                            )
+                        }),
+                );
+            for (idx, el) in active_elements.iter().take(48).enumerate() {
+                let el_clone = el.clone();
+                let edit_path = active_path_owned.clone();
+                let target = CommentTarget::DocumentSection {
+                    offset: el.offset,
+                    tag: el.tag.clone(),
+                    text: el.text.clone(),
+                };
+                let repin_target = target.clone();
+                let label = if el.text.is_empty() {
+                    format!("<{}> @{}", el.tag, el.offset)
+                } else {
+                    format!("<{}> {}", el.tag, el.text)
+                };
+                el_col = el_col.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .py(px(4.0))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(t.c("text-primary"))
+                                .child(label),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(4.0))
+                                .when(repinning, |r| {
+                                    r.child(
+                                        chip_btn(
+                                            ("live-web-el-repin", idx),
+                                            t.tr("Repin here", "钉到这里"),
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.apply_live_comment_repin(
+                                                    repin_target.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(can_edit && !repinning, |r| {
+                                    r.child(
+                                        chip_btn(
+                                            ("live-web-el-edit", idx),
+                                            t.tr("Edit", "编辑"),
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.start_live_element_edit(
+                                                    edit_path.clone(),
+                                                    &el_clone,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        chip_btn(
+                                            ("live-web-el-comment", idx),
+                                            t.tr("Comment", "评论"),
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.start_live_artifact_comment(
+                                                    target.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            card = card.child(el_col);
         }
 
         let mut actions = row().w_full().flex_wrap().gap(px(8.0)).child(
@@ -470,6 +668,30 @@ impl Workbench {
                 .reply_input
                 .as_ref()
                 .is_some_and(is_focused)
+            || self
+                .live_artifacts
+                .canvas_note_draft
+                .as_ref()
+                .is_some_and(|d| is_focused(&d.input))
+            || self
+                .live_artifacts
+                .canvas_rename_draft
+                .as_ref()
+                .is_some_and(|d| is_focused(&d.input))
+            || self.live_artifacts.element_edit.as_ref().is_some_and(|d| {
+                d.text_input.as_ref().is_some_and(is_focused)
+                    || is_focused(&d.color_input)
+                    || is_focused(&d.bg_input)
+                    || is_focused(&d.size_input)
+                    || is_focused(&d.padding_input)
+                    || is_focused(&d.radius_input)
+            })
+            || self
+                .live_artifacts
+                .param_drafts
+                .text_inputs
+                .values()
+                .any(is_focused)
     }
 
     fn handle_live_canvas_key(
@@ -571,6 +793,7 @@ impl Workbench {
         };
 
         if ov.legacy && ov.pages.is_empty() && ov.notes.is_empty() {
+            let busy = self.live_artifacts.is_action_busy();
             return out.child(
                 surface_card(t)
                     .w_full()
@@ -594,8 +817,8 @@ impl Workbench {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.c("text-primary"))
                                             .child(t.tr(
-                                                "Single-page canvas snapshot",
-                                                "单页画布快照",
+                                                "Legacy single-file canvas",
+                                                "旧格式单文件画布",
                                             )),
                                     ),
                             )
@@ -614,24 +837,46 @@ impl Workbench {
                             .line_height(px(18.5))
                             .text_color(t.c("text-secondary"))
                             .child(t.tr(
-                                "This version stores a single HTML canvas without separate frame coordinates. You can inspect its files, switch versions, or leave a comment.",
-                                "该版本为单文件画布，未包含独立页面框坐标。你可以查看文件清单、切换历史版本或发起评论。",
+                                "This is a legacy canvas. Convert it into separate editable frames as a new version without changing any page content.",
+                                "这是旧格式的画布：转换为新版画布后，会拆成每个画框一个文件并写成新版本，里面的内容不会改动。",
                             )),
                     )
                     .child(
-                        row().flex_wrap().gap(px(8.0)).child(
-                            action_btn(
-                                "live-canvas-legacy-files",
-                                Some("File01Icon"),
-                                t.tr("Inspect files", "查看文件清单"),
-                                false,
-                                t,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.live_artifacts.side_tab = DetailTab::Files;
-                                cx.notify();
-                            })),
-                        ),
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .when(can_comment, |el| {
+                                el.child(
+                                    action_btn(
+                                        "live-canvas-legacy-convert",
+                                        Some("PaintBoardIcon"),
+                                        if busy {
+                                            t.tr("Converting…", "转换中…")
+                                        } else {
+                                            t.tr("Edit on canvas", "在画布上编辑")
+                                        },
+                                        true,
+                                        t,
+                                    )
+                                    .when(busy, |b| b.opacity(0.55))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.convert_live_legacy_canvas(cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                action_btn(
+                                    "live-canvas-legacy-files",
+                                    Some("File01Icon"),
+                                    t.tr("Inspect files", "查看文件清单"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_artifacts.side_tab = DetailTab::Files;
+                                    cx.notify();
+                                })),
+                            ),
                     ),
             );
         }
@@ -666,12 +911,212 @@ impl Workbench {
                                 .child(summary_line),
                         ),
                 )
-                .child(pill_badge(
-                    source_badge,
-                    t.c("kind-canvas-tint"),
-                    t.c("kind-canvas"),
-                )),
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .when(can_comment, |el| {
+                            let can_undo = !self.live_artifacts.canvas_undo.is_empty();
+                            let can_redo = !self.live_artifacts.canvas_redo.is_empty();
+                            el.child(
+                                chip_btn(
+                                    "live-canvas-add-sheet",
+                                    t.tr("+ Page", "+ 新页面"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.add_live_canvas_sheet(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                chip_btn(
+                                    "live-canvas-add-sticky",
+                                    t.tr("+ Sticky", "+ 便签"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.start_add_live_canvas_note("sticky", window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                chip_btn(
+                                    "live-canvas-add-text",
+                                    t.tr("+ Text", "+ 文字"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.start_add_live_canvas_note("text", window, cx);
+                                    },
+                                )),
+                            )
+                            .when(can_undo, |r| {
+                                r.child(
+                                    chip_btn("live-canvas-undo", t.tr("Undo", "撤销"), false, t)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.undo_live_canvas(cx);
+                                        })),
+                                )
+                            })
+                            .when(can_redo, |r| {
+                                r.child(
+                                    chip_btn("live-canvas-redo", t.tr("Redo", "重做"), false, t)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.redo_live_canvas(cx);
+                                        })),
+                                )
+                            })
+                        })
+                        .child(pill_badge(
+                            source_badge,
+                            t.c("kind-canvas-tint"),
+                            t.c("kind-canvas"),
+                        )),
+                ),
         );
+
+        if let Some(draft) = self.live_artifacts.canvas_note_draft.clone() {
+            let mut color_row = row().flex_wrap().gap(px(4.0));
+            for (ci, col_name) in CANVAS_NOTE_COLORS.iter().enumerate() {
+                let active = draft.color == *col_name;
+                let next_c = (*col_name).to_owned();
+                color_row = color_row.child(
+                    chip_btn(("live-canvas-note-color", ci), *col_name, active, t).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(d) = &mut this.live_artifacts.canvas_note_draft {
+                                d.color = next_c.clone();
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            out = out.child(
+                surface_card(t)
+                    .w_full()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .child(color_row)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(8.0))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(t.c("border-default"))
+                                    .bg(t.c("bg-app"))
+                                    .child(
+                                        Input::new(&draft.input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .focus_bordered(false)
+                                            .w_full()
+                                            .text_size(px(12.0))
+                                            .text_color(t.c("text-primary"))
+                                            .px_0()
+                                            .py_0(),
+                                    ),
+                            )
+                            .child(
+                                action_btn(
+                                    "live-canvas-note-add-submit",
+                                    Some("Tick02Icon"),
+                                    t.tr("Add", "添加"),
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.submit_add_live_canvas_note(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                action_btn(
+                                    "live-canvas-note-add-cancel",
+                                    None,
+                                    t.tr("Cancel", "取消"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.live_artifacts.canvas_note_draft = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(rename) = self.live_artifacts.canvas_rename_draft.clone() {
+            out = out.child(
+                surface_card(t).w_full().p(px(12.0)).child(
+                    row()
+                        .w_full()
+                        .gap(px(8.0))
+                        .child(
+                            row()
+                                .flex_1()
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .bg(t.c("bg-app"))
+                                .child(
+                                    Input::new(&rename.input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .w_full()
+                                        .text_size(px(12.0))
+                                        .text_color(t.c("text-primary"))
+                                        .px_0()
+                                        .py_0(),
+                                ),
+                        )
+                        .child(
+                            action_btn(
+                                "live-canvas-rename-save",
+                                Some("Tick02Icon"),
+                                t.tr("Rename", "重命名"),
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_rename_live_canvas_item(cx);
+                            })),
+                        )
+                        .child(
+                            action_btn(
+                                "live-canvas-rename-cancel",
+                                None,
+                                t.tr("Cancel", "取消"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_artifacts.canvas_rename_draft = None;
+                                cx.notify();
+                            })),
+                        ),
+                ),
+            );
+        }
 
         if ov.truncated {
             let body = if t.zh {
@@ -735,6 +1180,13 @@ impl Workbench {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.live_artifacts.selected_canvas_id = Some(target_cid.clone());
                         this.live_artifacts.selected_canvas_page_id = first_page.clone();
+                        let zoom = (this.live_artifacts.canvas_zoom() as f64) / 100.0;
+                        this.report_live_canvas_view(Some(target_cid.clone()), cx);
+                        this.keep_live_artifact_position(
+                            json!({ "kind": "page", "id": target_cid }),
+                            Some(json!({ "x": 0.0, "y": 0.0, "z": zoom, "fitted": true })),
+                            cx,
+                        );
                         cx.notify();
                     })),
                 );
@@ -1361,7 +1813,65 @@ impl Workbench {
                     )
                     .child(
                         row()
+                            .flex_wrap()
                             .gap(px(6.0))
+                            .when(!note.locked && note.kind == "sticky", |el| {
+                                let n = note.clone();
+                                el.child(
+                                    chip_btn(
+                                        "live-canvas-note-toggle-done",
+                                        if note.done {
+                                            t.tr("Reopen", "标为未完成")
+                                        } else {
+                                            t.tr("Mark done", "标为已完成")
+                                        },
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_live_canvas_note_done(&n, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(!note.locked, |el| {
+                                let n = note.clone();
+                                let nid = note.id.clone();
+                                el.child(
+                                    chip_btn(
+                                        "live-canvas-note-cycle-color",
+                                        t.tr("Color", "换色"),
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.cycle_live_canvas_note_color(&n, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    chip_btn(
+                                        "live-canvas-note-remove",
+                                        t.tr("Delete", "删除"),
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.remove_live_canvas_note(nid.clone(), cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(note.locked, |el| {
+                                el.child(pill_badge(
+                                    t.tr("Locked", "已锁定"),
+                                    t.c("bg-subtle"),
+                                    t.c("text-tertiary"),
+                                ))
+                            })
                             .when_some(nearby_page, |el, (_, page)| {
                                 let pid = page.id.clone();
                                 let label = if t.zh {
@@ -1429,88 +1939,305 @@ impl Workbench {
             page_file: (!page.file.is_empty()).then(|| page.file.clone()),
         };
 
-        let mut card = surface_card(t)
-            .w_full()
-            .min_w_0()
-            .p(px(14.0))
-            .gap(px(10.0))
-            .child(
-                row()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("text-primary"))
-                                    .child(page.name.clone()),
-                            )
-                            .child(pill_badge(
-                                page.canvas_name.clone(),
-                                t.c("kind-canvas-tint"),
-                                t.c("kind-canvas"),
-                            ))
-                            .when(page.locked, |el| {
-                                el.child(pill_badge(
-                                    t.tr("Locked", "已锁定"),
-                                    t.c("settings-warn-bg"),
-                                    t.c("settings-warn-ink"),
+        let mut card =
+            surface_card(t)
+                .w_full()
+                .min_w_0()
+                .p(px(14.0))
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.c("text-primary"))
+                                        .child(page.name.clone()),
+                                )
+                                .child(pill_badge(
+                                    page.canvas_name.clone(),
+                                    t.c("kind-canvas-tint"),
+                                    t.c("kind-canvas"),
                                 ))
-                            }),
-                    )
-                    .when(can_comment, |el| {
-                        el.child(
-                            action_btn(
-                                "live-canvas-page-comment",
-                                Some("Comment01Icon"),
-                                t.tr("Comment on page", "评论此页面"),
-                                false,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.start_live_artifact_comment(
-                                        comment_target.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
+                                .when(page.locked, |el| {
+                                    el.child(pill_badge(
+                                        t.tr("Locked", "已锁定"),
+                                        t.c("settings-warn-bg"),
+                                        t.c("settings-warn-ink"),
+                                    ))
+                                }),
                         )
-                    }),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(pill_badge(
-                        format!("{} × {} px", page.width, page.height),
-                        t.c("bg-subtle"),
-                        t.c("text-secondary"),
-                    ))
-                    .child(pill_badge(
-                        format!("({}, {})", page.x, page.y),
-                        t.c("bg-subtle"),
-                        t.c("text-tertiary"),
-                    ))
-                    .when(!page.file.is_empty(), |el| {
-                        el.child(pill_badge(
-                            page.file.clone(),
+                        .when(can_comment, |el| {
+                            let repinning = self.live_artifacts.repinning_thread_id.is_some();
+                            let repin_target = comment_target.clone();
+                            let p_ren_id = page.id.clone();
+                            let p_ren_name = page.name.clone();
+                            let p_lock = page.clone();
+                            let p_del_id = page.id.clone();
+                            let p_file = page.file.clone();
+                            let art_id = self
+                                .live_artifacts
+                                .detail
+                                .as_ref()
+                                .map(|d| d.summary.id.clone())
+                                .unwrap_or_default();
+                            let art_ver = self
+                                .live_artifacts
+                                .detail
+                                .as_ref()
+                                .map(|d| d.version)
+                                .unwrap_or(1);
+                            let p_file_run = page.file.clone();
+                            el.child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(self.render_live_frame_launch_btn(
+                                        "live-canvas-page-run",
+                                        (!p_file_run.is_empty()).then_some(p_file_run),
+                                        "Run frame",
+                                        "运行页面",
+                                        true,
+                                        cx,
+                                    ))
+                                    .when(repinning, |r| {
+                                        r.child(
+                                            action_btn(
+                                                "live-canvas-page-repin",
+                                                Some("Location01Icon"),
+                                                t.tr("Repin here", "钉到此画框"),
+                                                true,
+                                                t,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.apply_live_comment_repin(
+                                                        repin_target.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(!p_file.is_empty(), |r| {
+                                        let f = p_file.clone();
+                                        let aid = art_id.clone();
+                                        r.child(
+                                            action_btn(
+                                                "live-canvas-page-inspect-html",
+                                                Some("SlidersHorizontalIcon"),
+                                                t.tr("Tweaks & Edit", "调节与编辑"),
+                                                false,
+                                                t,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.request_live_inspect_html(
+                                                        aid.clone(),
+                                                        art_ver,
+                                                        f.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        chip_btn(
+                                            "live-canvas-page-rename",
+                                            t.tr("Rename", "重命名"),
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.start_rename_live_canvas_item(
+                                                    p_ren_id.clone(),
+                                                    p_ren_name.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        chip_btn(
+                                            "live-canvas-page-lock",
+                                            if page.locked {
+                                                t.tr("Unlock", "解锁")
+                                            } else {
+                                                t.tr("Lock", "锁定")
+                                            },
+                                            page.locked,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_live_canvas_page_lock(&p_lock, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        action_btn(
+                                            "live-canvas-page-comment",
+                                            Some("Comment01Icon"),
+                                            t.tr("Comment on page", "评论此页面"),
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.start_live_artifact_comment(
+                                                    comment_target.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .when(!page.locked, |r| {
+                                        r.child(
+                                            chip_btn(
+                                                "live-canvas-page-remove",
+                                                t.tr("Delete", "删除"),
+                                                false,
+                                                t,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.remove_live_canvas_page(
+                                                        p_del_id.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+                .when(can_comment && !page.locked, |el| {
+                    let p1 = page.clone();
+                    let p2 = page.clone();
+                    let p3 = page.clone();
+                    let p4 = page.clone();
+                    let p5 = page.clone();
+                    let p6 = page.clone();
+                    el.child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(chip_btn("live-canvas-move-l", "←", false, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.nudge_live_canvas_page(&p1, -40, 0, 0, 0, cx);
+                                }),
+                            ))
+                            .child(chip_btn("live-canvas-move-r", "→", false, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.nudge_live_canvas_page(&p2, 40, 0, 0, 0, cx);
+                                }),
+                            ))
+                            .child(chip_btn("live-canvas-move-u", "↑", false, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.nudge_live_canvas_page(&p3, 0, -40, 0, 0, cx);
+                                }),
+                            ))
+                            .child(chip_btn("live-canvas-move-d", "↓", false, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.nudge_live_canvas_page(&p4, 0, 40, 0, 0, cx);
+                                }),
+                            ))
+                            .child(chip_btn("live-canvas-w-plus", "W+80", false, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.nudge_live_canvas_page(&p5, 0, 0, 80, 0, cx);
+                                }),
+                            ))
+                            .child(chip_btn("live-canvas-h-plus", "H+80", false, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.nudge_live_canvas_page(&p6, 0, 0, 0, 80, cx);
+                                }),
+                            )),
+                    )
+                })
+                .when_some(
+                    self.live_artifacts
+                        .inspected_html
+                        .as_ref()
+                        .filter(|insp| insp.path == page.file)
+                        .cloned(),
+                    |el, insp| {
+                        let mut box_el = el;
+                        if let Some(pp) =
+                            self.render_live_params_panel(&insp.path, &insp.params, can_comment, cx)
+                        {
+                            box_el = box_el.child(pp);
+                        }
+                        if let Some(ed) = self.render_live_element_editor(cx) {
+                            box_el = box_el.child(ed);
+                        }
+                        if !insp.elements.is_empty() {
+                            let mut el_row = row().flex_wrap().gap(px(4.0));
+                            for (ei, elem) in insp.elements.iter().take(12).enumerate() {
+                                let elem_c = elem.clone();
+                                let ep = insp.path.clone();
+                                let label = if elem.text.is_empty() {
+                                    format!("<{}>", elem.tag)
+                                } else {
+                                    format!("<{}> {}", elem.tag, elem.text)
+                                };
+                                el_row = el_row.child(
+                                    chip_btn(("live-canvas-frame-el", ei), label, false, t)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if can_comment {
+                                                this.start_live_element_edit(
+                                                    ep.clone(),
+                                                    &elem_c,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                );
+                            }
+                            box_el = box_el.child(el_row);
+                        }
+                        box_el
+                    },
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(pill_badge(
+                            format!("{} × {} px", page.width, page.height),
                             t.c("bg-subtle"),
                             t.c("text-secondary"),
                         ))
-                    }),
-            );
+                        .child(pill_badge(
+                            format!("({}, {})", page.x, page.y),
+                            t.c("bg-subtle"),
+                            t.c("text-tertiary"),
+                        ))
+                        .when(!page.file.is_empty(), |el| {
+                            el.child(pill_badge(
+                                page.file.clone(),
+                                t.c("bg-subtle"),
+                                t.c("text-secondary"),
+                            ))
+                        }),
+                );
 
         if !page_pins.is_empty() {
             let mut pin_row = row().w_full().flex_wrap().gap(px(6.0)).child(

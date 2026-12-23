@@ -36,7 +36,7 @@ export interface NativeWorktreeSetupHandle {
 
 export interface NativeWorktreeHostCall {
   id: number
-  kind: 'git' | 'takenByPullRequest' | 'realpath' | 'readDotGitPointer'
+  kind: 'git' | 'takenByPullRequest' | 'stillWanted' | 'realpath' | 'readDotGitPointer'
   cwd: string | null
   args: string[] | null
   timeoutMs: number | null
@@ -157,6 +157,7 @@ export interface RunNativeWorktreeOpOptions {
   exec?: Exec
   signal?: AbortSignal
   takenByPullRequest?: (branch: string) => boolean
+  stillWanted?: () => boolean
   realpath?: (value: string) => Promise<string>
   readDotGitPointer?: (dir: string) => Promise<string | null>
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
@@ -229,6 +230,11 @@ export async function runNativeWorktreeOp<T>(
       if (call.kind === 'takenByPullRequest') {
         const taken = Boolean(options.takenByPullRequest?.(call.value ?? ''))
         handle.respond(call.id, JSON.stringify({ taken }))
+        return
+      }
+      if (call.kind === 'stillWanted') {
+        const wanted = options.stillWanted ? Boolean(options.stillWanted()) : true
+        handle.respond(call.id, JSON.stringify({ wanted }))
         return
       }
       if (call.kind === 'realpath') {

@@ -79,12 +79,87 @@ pub(crate) struct Application {
     pub(crate) name: String,
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SystemPermissionState {
+    Loading,
+    Granted,
+    Off,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_system_permission_state(
+    value: Option<&str>,
+    loading: bool,
+) -> SystemPermissionState {
+    if loading {
+        return SystemPermissionState::Loading;
+    }
+    if value == Some("granted") {
+        SystemPermissionState::Granted
+    } else {
+        SystemPermissionState::Off
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn system_permission_pane_url(kind: &str) -> Option<&'static str> {
+    match kind {
+        "full-disk-access" => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        }
+        "accessibility" => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        }
+        "screen-recording" => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn kettu_app_bundle_for_current_process() -> Option<&'static PathBuf> {
+    static BUNDLE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| kettu_app_bundle_path(&exe))
+        })
+        .as_ref()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn kettu_app_bundle_path(exec_path: &std::path::Path) -> Option<PathBuf> {
+    let mut outermost = None;
+    for ancestor in exec_path.ancestors() {
+        if ancestor
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            outermost = Some(ancestor.to_path_buf());
+        }
+    }
+    outermost
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Permissions {
     pub(crate) driver: bool,
     #[serde(default)]
     pub(crate) driver_invalid: bool,
+    #[cfg(any(target_os = "macos", test))]
+    #[serde(default)]
+    pub(crate) full_disk_access: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) accessibility: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) screen_recording: Option<String>,
     pub(crate) session_type: Option<String>,
     enabled: bool,
     allow_remote_agent_automation: bool,
@@ -115,6 +190,7 @@ impl Permissions {
 pub(crate) struct Folders {
     pub(crate) profile: PathBuf,
     pub(crate) scratch_root: Option<String>,
+    scratch_session_subdirs: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -130,12 +206,32 @@ pub(crate) struct BrowserSites {
     removed: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct BroughtSite {
+    pub(crate) site: String,
+    pub(crate) browser: String,
+    pub(crate) profile: String,
+    pub(crate) at: u64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BroughtSites {
+    revision: u64,
+    pub(crate) sites: Vec<BroughtSite>,
+    removed: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) browser_sites: Option<BrowserSites>,
     pub(crate) sites_request: Option<u32>,
     pub(crate) sites_failed: bool,
     sites_epoch: Option<usize>,
+    pub(crate) brought_sites: Option<BroughtSites>,
+    pub(crate) brought_request: Option<u32>,
+    pub(crate) brought_failed: bool,
+    brought_epoch: Option<usize>,
+    pub(crate) show_all_brought: bool,
     pub(crate) permissions: Option<Permissions>,
     pub(crate) permission_request: Option<u32>,
     pub(crate) permission_failed: bool,
@@ -230,6 +326,104 @@ impl Workbench {
         if self.live_settings.preferences.sites_epoch != Some(self.settings.scroll_epoch) {
             self.request_browser_sites(None, cx);
         }
+    }
+
+    pub(crate) fn ensure_brought_sites(&mut self, cx: &mut Context<Self>) {
+        if self.live_settings.preferences.brought_epoch != Some(self.settings.scroll_epoch) {
+            self.request_brought_sites(None, cx);
+        }
+    }
+
+    pub(crate) fn request_brought_sites(&mut self, site: Option<String>, cx: &mut Context<Self>) {
+        let prefs = &self.live_settings.preferences;
+        if self.is_remote_workspace() || self.live.is_none() || prefs.brought_request.is_some() {
+            return;
+        }
+        let request = if let Some(site) = site {
+            let Some(list) = prefs.brought_sites.as_ref() else {
+                return;
+            };
+            json!({"action":"removeBroughtSite","revision":list.revision,"site":site})
+        } else {
+            json!({"action":"broughtSites"})
+        };
+        let token = self.send_service("settings", self.active, request, cx);
+        let prefs = &mut self.live_settings.preferences;
+        prefs.brought_request = token;
+        prefs.brought_failed = token.is_none();
+        prefs.brought_epoch = Some(self.settings.scroll_epoch);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_show_all_brought(&mut self, cx: &mut Context<Self>) {
+        self.live_settings.preferences.show_all_brought =
+            !self.live_settings.preferences.show_all_brought;
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_system_permission_settings(
+        &mut self,
+        kind: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() {
+            return;
+        }
+        if kind == "full-disk-access" {
+            if let Some(url) = system_permission_pane_url(kind) {
+                cx.open_url(url);
+            }
+            if self.live.is_some() {
+                self.request_permission_change(json!({"action":"desktopPermissions"}), cx);
+            }
+            return;
+        }
+        self.request_computer_permission(kind, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reveal_kettu_app_bundle(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote_workspace() {
+            return;
+        }
+        let Some(bundle) = kettu_app_bundle_for_current_process().cloned() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(&bundle)
+                    .status();
+            })
+            .detach();
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn request_computer_permission(
+        &mut self,
+        kind: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() {
+            return;
+        }
+        if self.live.is_none() {
+            let section = match kind {
+                "accessibility" => "Privacy_Accessibility",
+                "screen-recording" => "Privacy_ScreenCapture",
+                _ => return,
+            };
+            cx.open_url(&format!(
+                "x-apple.systempreferences:com.apple.preference.security?{section}"
+            ));
+            return;
+        }
+        self.request_permission_change(
+            json!({"action":"requestComputerPermission","kind":kind}),
+            cx,
+        );
     }
 
     pub(crate) fn request_browser_sites(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
@@ -425,6 +619,9 @@ impl Workbench {
                 .folders
                 .get_or_insert_default();
             folders.scratch_root = payload["path"].as_str().map(str::to_owned);
+            if folders.scratch_root.is_none() {
+                self.settings.scratch_session_subdirs = true;
+            }
             cx.notify();
             return;
         }
@@ -609,12 +806,34 @@ impl Workbench {
             } else {
                 state.sites_failed = true;
             }
+        } else if state.brought_request == Some(token) {
+            state.brought_request = None;
+            if let Some(list) =
+                data.and_then(|v| serde_json::from_value::<BroughtSites>(v.clone()).ok())
+            {
+                let removed = list.removed.clone();
+                state.brought_sites = Some(list);
+                state.brought_failed = false;
+                if let Some(site) = removed {
+                    self.notice(
+                        self.theme
+                            .setting("browser.signIns.removed")
+                            .replace("{{site}}", &site),
+                        cx,
+                    );
+                }
+            } else {
+                state.brought_failed = true;
+            }
         } else if state.folder_request == Some(token) {
             state.folder_request = None;
             if let Some(folders) = data
                 .and_then(|v| serde_json::from_value::<Folders>(v.clone()).ok())
                 .filter(|paths| paths.profile.is_absolute())
             {
+                if folders.scratch_root.is_none() && folders.scratch_session_subdirs == Some(true) {
+                    self.settings.scratch_session_subdirs = true;
+                }
                 state.folders = Some(folders);
                 state.folder_failed = false;
             } else {
@@ -669,5 +888,112 @@ mod tests {
             stop_accelerator(&stroke).as_deref(),
             Some("Control+Alt+F24")
         );
+    }
+
+    #[test]
+    fn deserializes_macos_computer_permissions_and_brought_sites() {
+        let perms: Permissions = serde_json::from_value(json!({
+            "driver": true,
+            "driverInvalid": false,
+            "fullDiskAccess": "granted",
+            "accessibility": "granted",
+            "screenRecording": "not-determined",
+            "sessionType": null,
+            "enabled": true,
+            "allowRemoteAgentAutomation": false,
+            "pauseOnUse": true,
+            "stopShortcut": "",
+            "agentPasswords": false,
+            "documentProjectFiles": false,
+            "artifactsBuiltinMcp": true,
+            "allowedApps": []
+        }))
+        .expect("permissions payload");
+        assert_eq!(perms.full_disk_access.as_deref(), Some("granted"));
+        assert_eq!(perms.accessibility.as_deref(), Some("granted"));
+        assert_eq!(perms.screen_recording.as_deref(), Some("not-determined"));
+
+        let legacy_perms: Permissions = serde_json::from_value(json!({
+            "driver": false,
+            "accessibility": null,
+            "screenRecording": null,
+            "sessionType": null,
+            "enabled": false,
+            "allowRemoteAgentAutomation": false,
+            "pauseOnUse": false,
+            "stopShortcut": "",
+            "agentPasswords": false,
+            "documentProjectFiles": false,
+            "artifactsBuiltinMcp": false,
+            "allowedApps": []
+        }))
+        .expect("legacy permissions payload without fullDiskAccess");
+        assert_eq!(legacy_perms.full_disk_access, None);
+
+        assert_eq!(
+            classify_system_permission_state(None, true),
+            SystemPermissionState::Loading
+        );
+        assert_eq!(
+            classify_system_permission_state(Some("granted"), false),
+            SystemPermissionState::Granted
+        );
+        assert_eq!(
+            classify_system_permission_state(Some("denied"), false),
+            SystemPermissionState::Off
+        );
+        assert_eq!(
+            classify_system_permission_state(Some("unknown"), false),
+            SystemPermissionState::Off
+        );
+        assert_eq!(
+            classify_system_permission_state(None, false),
+            SystemPermissionState::Off
+        );
+        assert_eq!(
+            system_permission_pane_url("full-disk-access"),
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        );
+        assert_eq!(
+            system_permission_pane_url("accessibility"),
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        );
+        assert_eq!(
+            system_permission_pane_url("screen-recording"),
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        );
+        assert_eq!(system_permission_pane_url("other"), None);
+        assert_eq!(
+            kettu_app_bundle_path(std::path::Path::new(
+                "/Applications/Kettu.app/Contents/MacOS/kettu-desktop"
+            )),
+            Some(PathBuf::from("/Applications/Kettu.app"))
+        );
+        assert_eq!(
+            kettu_app_bundle_path(std::path::Path::new(
+                "/Applications/Kettu.app/Contents/Frameworks/Helper.app/Contents/MacOS/helper"
+            )),
+            Some(PathBuf::from("/Applications/Kettu.app"))
+        );
+        assert_eq!(
+            kettu_app_bundle_path(std::path::Path::new("/usr/local/bin/kettu-desktop")),
+            None
+        );
+
+        let brought: BroughtSites = serde_json::from_value(json!({
+            "revision": 3,
+            "removed": "github.com",
+            "sites": [{
+                "site": "linear.app",
+                "browser": "chrome",
+                "profile": "Default",
+                "at": 1_700_000_000_000u64
+            }]
+        }))
+        .expect("brought sites payload");
+        assert_eq!(brought.revision, 3);
+        assert_eq!(brought.removed.as_deref(), Some("github.com"));
+        assert_eq!(brought.sites.len(), 1);
+        assert_eq!(brought.sites[0].site, "linear.app");
     }
 }

@@ -1,5 +1,5 @@
-//! Confirmed `artifacts.stopSync` flow for detaching synced project files without deleting
-//! artifacts or local files. Enforces strict id/version/projectFile/editing/row/page matching.
+//! Direct `artifacts.stopSync` flow for detaching synced project files or Office files without
+//! deleting artifacts or local files. Matches upstream non-destructive behavior.
 use std::collections::HashMap;
 
 use gpui::Context;
@@ -7,17 +7,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Page, Workbench,
-    artifacts_live::{ArtifactSummary, ListPayload, LiveKind, State},
+    Workbench,
+    artifacts_live::{
+        ArtifactSummary, ListPayload, State,
+        office::{OfficeFileLink, extract_office_files_from_list},
+    },
 };
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ConfirmStopSync {
-    pub(crate) id: String,
-    pub(crate) title: String,
-    pub(crate) version: u64,
-    pub(crate) project_file: String,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingStopSync {
@@ -25,7 +20,8 @@ pub(crate) struct PendingStopSync {
     pub(crate) row_id: usize,
     pub(crate) artifact_id: String,
     pub(crate) version: u64,
-    pub(crate) project_file: String,
+    pub(crate) synced_path: String,
+    pub(crate) is_office: bool,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +31,10 @@ struct StopSyncPayload {
     stopped_path: String,
     items: Vec<ArtifactSummary>,
     deleted: Vec<ArtifactSummary>,
+    #[serde(default)]
+    hidden_ids: Vec<String>,
+    #[serde(default)]
+    hidden_count: usize,
     #[serde(default)]
     items_truncated: bool,
     #[serde(default)]
@@ -47,9 +47,12 @@ pub(crate) enum StopSyncOutcome {
         stopped_path: String,
         items: Vec<ArtifactSummary>,
         deleted: Vec<ArtifactSummary>,
+        hidden_ids: Vec<String>,
+        hidden_count: usize,
         items_truncated: bool,
         deleted_truncated: bool,
         synced_files: HashMap<String, String>,
+        office_files: HashMap<String, OfficeFileLink>,
     },
     Error(String),
     Stale,
@@ -96,27 +99,38 @@ pub(crate) fn parse_stop_sync_response(
         Err(code) => return StopSyncOutcome::Error(code),
     };
     let synced_files = extract_synced_files_from_list(&value);
+    let office_files = extract_office_files_from_list(&value);
     let Ok(payload) = serde_json::from_value::<StopSyncPayload>(value) else {
         return StopSyncOutcome::Error("invalid_response".into());
     };
-    if payload.id != pending.artifact_id || payload.stopped_path != pending.project_file {
+    if payload.id != pending.artifact_id || payload.stopped_path != pending.synced_path {
         return StopSyncOutcome::Error("invalid_response".into());
     }
     let active_present = payload
         .items
         .iter()
         .any(|item| item.id == pending.artifact_id && item.deleted_at.is_none());
+    let still_synced = if pending.is_office {
+        office_files
+            .get(&pending.artifact_id)
+            .is_some_and(|o| o.sync)
+    } else {
+        synced_files.contains_key(&pending.artifact_id)
+    };
     // Never fake success if the host response still reports the artifact as synced.
-    if !active_present || synced_files.contains_key(&pending.artifact_id) {
+    if !active_present || still_synced {
         return StopSyncOutcome::Error("invalid_response".into());
     }
     StopSyncOutcome::Stopped {
         stopped_path: payload.stopped_path,
         items: payload.items,
         deleted: payload.deleted,
+        hidden_ids: payload.hidden_ids,
+        hidden_count: payload.hidden_count,
         items_truncated: payload.items_truncated,
         deleted_truncated: payload.deleted_truncated,
         synced_files,
+        office_files,
     }
 }
 
@@ -126,7 +140,6 @@ impl State {
     }
 
     pub(crate) fn invalidate_stop_sync(&mut self) {
-        self.confirm_stop_sync = None;
         self.stop_sync_in_flight = None;
         self.stop_sync_error = None;
         self.stop_sync_notice = None;
@@ -159,8 +172,6 @@ impl State {
             && active_row == pending.row_id
             && on_artifacts_page
             && self.selected_id.as_deref() == Some(pending.artifact_id.as_str())
-            && self.synced_project_file(&pending.artifact_id)
-                == Some(pending.project_file.as_str())
             && self.detail.as_ref().is_some_and(|d| {
                 d.summary.id == pending.artifact_id
                     && d.version == pending.version
@@ -175,7 +186,8 @@ impl State {
 }
 
 impl Workbench {
-    pub(crate) fn ask_live_artifact_stop_sync(&mut self, cx: &mut Context<Self>) {
+    /// Stops syncing to either `projectFile` or `officeFile` immediately (matches upstream).
+    pub(crate) fn stop_live_artifact_sync(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none()
             || !self.services_ready()
             || self.live_artifacts.stop_sync_in_flight.is_some()
@@ -185,65 +197,23 @@ impl Workbench {
         let Some(detail) = self.live_artifacts.detail.as_ref() else {
             return;
         };
-        if detail.summary.kind != LiveKind::Document
-            || detail.summary.deleted_at.is_some()
+        if detail.summary.deleted_at.is_some()
             || detail.summary.editing
             || detail.summary.project.is_none()
             || detail.version < detail.latest_version
         {
             return;
         }
-        let Some(project_file) = self
-            .live_artifacts
-            .synced_project_file(&detail.summary.id)
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        self.live_artifacts.confirm_stop_sync = Some(ConfirmStopSync {
-            id: detail.summary.id.clone(),
-            title: detail.title.clone(),
-            version: detail.version,
-            project_file,
-        });
-        self.live_artifacts.stop_sync_error = None;
-        self.live_artifacts.stop_sync_notice = None;
-        self.live_artifacts.renaming = None;
-        self.live_artifacts.confirm_trash = None;
-        self.live_artifacts.confirm_restore_version = None;
-        self.live_artifacts.saving_to_project = None;
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_live_artifact_stop_sync(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none()
-            || !self.services_ready()
-            || self.live_artifacts.stop_sync_in_flight.is_some()
-        {
-            return;
-        }
-        let Some(confirm) = self.live_artifacts.confirm_stop_sync.clone() else {
-            return;
-        };
-        let target_valid = self.page == Page::Artifacts
-            && self.live_artifacts.selected_id.as_deref() == Some(confirm.id.as_str())
-            && self.live_artifacts.synced_project_file(&confirm.id)
-                == Some(confirm.project_file.as_str())
-            && self.live_artifacts.detail.as_ref().is_some_and(|d| {
-                d.summary.id == confirm.id
-                    && d.summary.kind == LiveKind::Document
-                    && d.summary.deleted_at.is_none()
-                    && !d.summary.editing
-                    && d.summary.project.is_some()
-                    && d.version == confirm.version
-                    && d.version >= d.latest_version
-            });
-        if !target_valid {
-            self.live_artifacts.confirm_stop_sync = None;
-            self.live_artifacts.stop_sync_error = Some("conflict".into());
-            cx.notify();
-            return;
-        }
+        let art_id = detail.summary.id.clone();
+        let version = detail.version;
+        let (synced_path, is_office) =
+            if let Some(pf) = self.live_artifacts.synced_project_file(&art_id) {
+                (pf.to_owned(), false)
+            } else if let Some(of) = self.live_artifacts.office_file(&art_id).filter(|o| o.sync) {
+                (of.path.clone(), true)
+            } else {
+                return;
+            };
 
         let row_id = self.active;
         if let Some(token) = self.send_service(
@@ -251,21 +221,20 @@ impl Workbench {
             row_id,
             json!({
                 "action": "stopSync",
-                "id": confirm.id,
-                "version": confirm.version,
-                "projectFile": confirm.project_file,
-                "confirm": true,
+                "id": art_id,
             }),
             cx,
         ) {
             self.live_artifacts.stop_sync_in_flight = Some(PendingStopSync {
                 token,
                 row_id,
-                artifact_id: confirm.id,
-                version: confirm.version,
-                project_file: confirm.project_file,
+                artifact_id: art_id,
+                version,
+                synced_path,
+                is_office,
             });
             self.live_artifacts.stop_sync_error = None;
+            self.live_artifacts.stop_sync_notice = None;
             cx.notify();
         }
     }
@@ -279,34 +248,34 @@ impl Workbench {
         match outcome {
             StopSyncOutcome::Stale => {}
             StopSyncOutcome::Error(code) => {
-                if code == "conflict" || code == "not_found" {
-                    self.live_artifacts.confirm_stop_sync = None;
-                }
                 self.live_artifacts.stop_sync_error = Some(code);
             }
             StopSyncOutcome::Stopped {
                 stopped_path,
                 items,
                 deleted,
+                hidden_ids,
+                hidden_count,
                 items_truncated,
                 deleted_truncated,
                 synced_files,
+                office_files,
             } => {
                 self.live_artifacts.synced_files = synced_files;
+                self.live_artifacts.office_files = office_files;
                 self.live_artifacts.apply_list_payload(ListPayload {
                     items,
                     deleted,
+                    hidden_ids,
+                    hidden_count,
                     items_truncated,
                     deleted_truncated,
                 });
-                self.live_artifacts.confirm_stop_sync = None;
                 self.live_artifacts.stop_sync_error = None;
                 self.live_artifacts.stop_sync_notice = Some(if t.zh {
-                    format!("已停止同步至 {stopped_path}。产物与项目中的本地文件均已保留。")
+                    format!("{stopped_path} 不再同步")
                 } else {
-                    format!(
-                        "Stopped syncing to {stopped_path}. Both the artifact and local file remain intact."
-                    )
+                    format!("{stopped_path} is no longer synced")
                 });
             }
         }
@@ -366,7 +335,8 @@ mod tests {
                 row_id: 0,
                 artifact_id: id.into(),
                 version: 2,
-                project_file: "docs/spec.md".into(),
+                synced_path: "docs/spec.md".into(),
+                is_office: false,
             }),
             ..Default::default()
         };
@@ -392,7 +362,8 @@ mod tests {
             row_id: 0,
             artifact_id: id.into(),
             version: 2,
-            project_file: "docs/spec.md".into(),
+            synced_path: "docs/spec.md".into(),
+            is_office: false,
         });
         let still_bound = json!({
             "id": id,
@@ -412,7 +383,8 @@ mod tests {
             row_id: 0,
             artifact_id: id.into(),
             version: 2,
-            project_file: "docs/spec.md".into(),
+            synced_path: "docs/spec.md".into(),
+            is_office: false,
         });
         assert_eq!(
             state.finish_stop_sync_response(0, 53, 0, true, Ok(ok_payload.clone())),
@@ -426,7 +398,8 @@ mod tests {
             row_id: 0,
             artifact_id: id.into(),
             version: 2,
-            project_file: "docs/spec.md".into(),
+            synced_path: "docs/spec.md".into(),
+            is_office: false,
         });
         assert!(matches!(
             state.finish_stop_sync_response(0, 54, 0, true, Ok(ok_payload)),

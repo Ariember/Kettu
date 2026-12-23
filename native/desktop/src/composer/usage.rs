@@ -541,7 +541,7 @@ fn wave(share: f32, limit: &PlanLimit, key: &str, t: Theme) -> impl IntoElement 
                 motion.sample([target], now, 320., [0.22, 1., 0.36, 1.], t.reduce_motion);
             tween.set(motion);
             let flowing = moving || (share > 0. && share < 0.99);
-            if flowing && !t.reduce_motion && window.is_window_active() {
+            if flowing && !t.reduce_motion {
                 window.request_animation_frame();
             }
             if level <= -6. {

@@ -1,6 +1,6 @@
-//! Fixed, non-private mock payloads and a small 3-frame page smoke for
+//! Fixed, non-private mock payloads and page checks for
 //! `--empty --capture-services` under the `visual-tests` feature.
-use super::{PROJECT, frame, wait_for};
+use super::{PROJECT, extensions, frame, wait_for};
 use crate::{Page, Workbench, artifacts_live::LiveKind};
 use gpui::{AsyncWindowContext, Entity, Result};
 use serde_json::{Value, json};
@@ -625,6 +625,66 @@ pub(super) async fn exercise(
         },
     )
     .await?;
+
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.navigate(Page::Chat, window, cx);
+            app.navigate(Page::Marketplace, window, cx);
+        })
+    })?;
+    wait_for("marketplace listings", view, cx, |app| {
+        app.page == Page::Marketplace
+            && !app.live_workflows.visible
+            && app
+                .live_market
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.community.items.len() == 4)
+    })
+    .await?;
+    frame(path, "marketplace", cx).await?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.open_live_market_detail(
+                crate::market_live::LiveDetailTarget::Community(extensions::PLUGIN.to_owned()),
+                cx,
+            );
+        })
+    })?;
+    wait_for("plugin description", view, cx, |app| {
+        app.live_market.detail_data.is_some() && app.live_market.directory.document.is_some()
+    })
+    .await?;
+    frame(path, "marketplace-detail", cx).await?;
+
+    cx.update(|window, cx| view.update(cx, |app, cx| app.navigate(Page::Bots, window, cx)))?;
+    wait_for("bot list", view, cx, |app| {
+        app.page == Page::Bots && app.live_bots.bots.len() == 2
+    })
+    .await?;
+    frame(path, "bots", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.select_live_bot(extensions::BOT.to_owned(), window, cx)
+        })
+    })?;
+    wait_for("bot chat", view, cx, |app| {
+        app.live_bots.selected_bot_id.as_deref() == Some(extensions::BOT)
+            && app.live_bots.history_session_id.as_deref() == Some("release-chat")
+            && app.live_bots.history_error.is_none()
+    })
+    .await?;
+    frame(path, "bot-chat", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.open_live_bot_edit(extensions::BOT, window, cx)
+        })
+    })?;
+    wait_for("edit bot", view, cx, |app| {
+        matches!(&app.live_bots.mode, crate::bots_live::LiveBotMode::Edit(id) if id == extensions::BOT)
+            && app.live_bots.avatar_packs_loaded
+    }).await?;
+    frame(path, "bot-edit", cx).await?;
 
     // Restore the original draft chat scene before continuing the remaining checks.
     cx.update(|window, cx| {

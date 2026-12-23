@@ -1,7 +1,6 @@
 use gpui::{
-    BoxShadow, Context, Div, Entity, FontWeight, InteractiveElement as _, MouseButton,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    BoxShadow, Context, Div, Entity, FontWeight, MouseButton, ObjectFit, Role, div, img,
+    prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 
@@ -12,14 +11,16 @@ use crate::{
 };
 
 use super::{
-    NoteMode, Review, ReviewAction, ReviewActionStyle, ReviewDecision, ReviewDecisionRequest,
-    ReviewKind, ReviewOption, ReviewRisk, ReviewStatus, ReviewUnsupported, State,
+    CardControls, CardTarget, NoteMode, Review, ReviewAction, ReviewActionStyle, ReviewDecision,
+    ReviewDecisionRequest, ReviewKind, ReviewOption, ReviewRisk, ReviewStatus, ReviewUnsupported,
+    State, WorkFormChoiceEdit, WorkFormTextEdit, WorkOption,
     genui::{
         self, GenUiButtonVariant, GenUiCard, GenUiDraft, GenUiMode, GenUiSubmitAction,
         GenUiTabScope, active_tab_for, is_submit_action_disabled,
     },
     genui_chart, genui_table,
-    html::{self, HtmlCardView, HtmlPendingAction},
+    html::{self, HtmlCardView, HtmlOpenMode},
+    media::MediaEntry,
 };
 
 pub(crate) struct RenderOpts<'a> {
@@ -46,7 +47,10 @@ fn kind_icon(kind: ReviewKind) -> &'static str {
         | ReviewKind::BotDelivery
         | ReviewKind::BotWorkRequest
         | ReviewKind::BotHandoff
+        | ReviewKind::BotHandoffResult
         | ReviewKind::BotDispatch
+        | ReviewKind::BotReceipt
+        | ReviewKind::BotNotice
         | ReviewKind::BotEvent => "BotIcon",
         ReviewKind::ProjectMcp | ReviewKind::McpChange | ReviewKind::ProjectHooks => {
             "PlugSocketIcon"
@@ -106,7 +110,10 @@ fn kind_label(kind: ReviewKind, t: Theme) -> &'static str {
         ReviewKind::Takeover => t.tr("Handover", "交接"),
         ReviewKind::TaskDelivery => t.tr("Task", "任务交付"),
         ReviewKind::BotHandoff => t.tr("Handoff", "机器人交接"),
+        ReviewKind::BotHandoffResult => t.tr("Handoff result", "交接结果"),
         ReviewKind::BotDispatch => t.tr("Dispatch", "派发记录"),
+        ReviewKind::BotReceipt => t.tr("Bot jobs", "派发任务"),
+        ReviewKind::BotNotice => t.tr("Bot trigger", "外部触发"),
         ReviewKind::BotEvent => t.tr("Bot event", "机器人事件"),
         ReviewKind::RemoteDelegation => t.tr("Remote", "跨机委托"),
         ReviewKind::PluginDenial => t.tr("Plugin", "插件拦截"),
@@ -176,14 +183,37 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
         ReviewDecision::Revise => t.tr("Ask to revise", "要求修改"),
         ReviewDecision::None => t.tr("None of these", "都不选"),
         ReviewDecision::Change => t.tr("Change", "应用修改"),
-        ReviewDecision::Keep => t.tr("Don't change", "保持不变"),
+        ReviewDecision::Keep => match review.kind {
+            ReviewKind::BotChannelReply => t.tr("Keep in Kettu", "仅留在 Kettu"),
+            _ => t.tr("Don't change", "保持不变"),
+        },
         ReviewDecision::Remember => match review.op.as_deref() {
             Some("forget") => t.tr("Forget", "确认遗忘"),
             Some("update") => t.tr("Update", "确认更新"),
             _ => t.tr("Remember", "确认记住"),
         },
-        ReviewDecision::Skip => t.tr("Skip", "跳过"),
+        ReviewDecision::Skip => match review.kind {
+            ReviewKind::ProblemReport => t.tr("Don't send", "暂不发送"),
+            _ => t.tr("Skip", "跳过"),
+        },
         ReviewDecision::Confirm => match (review.kind, review.op.as_deref()) {
+            (ReviewKind::ControlAsk, _) => t.tr("Done", "已完成"),
+            (ReviewKind::SurfaceAccess, _) => t.tr("Allow", "允许"),
+            (ReviewKind::SshAccess, _) => t.tr("Allow", "允许"),
+            (ReviewKind::SshExec, Some("pending_rollout")) => t.tr("Continue rollout", "继续发布"),
+            (ReviewKind::SshExec, _) => t.tr("Run command", "运行命令"),
+            (ReviewKind::BotChannelReply, _) => t.tr("Send reply", "发送回复"),
+            (ReviewKind::BotTargetAccess, _) => t.tr("Add as project & allow", "添加为项目并允许"),
+            (ReviewKind::BotDelivery, Some("held")) => t.tr("Continue", "继续合并"),
+            (ReviewKind::BotDelivery, _) => t.tr("Merge", "合并"),
+            (ReviewKind::BotDispatch, Some("approval_timeout")) => t.tr("Restart", "重新启动"),
+            (ReviewKind::BotDispatch, _) => t.tr("Dispatch now", "立即派发"),
+            (ReviewKind::MarketPublish, Some("unlist")) => t.tr("Unlist", "下架"),
+            (ReviewKind::MarketPublish, Some("delete")) => t.tr("Delete listing", "删除发布项"),
+            (ReviewKind::MarketPublish, _) => t.tr("Publish", "发布"),
+            (ReviewKind::FileAccess, _) => t.tr("Check access", "检查权限"),
+            (ReviewKind::ComputerSetup, _) => t.tr("Turn on Computer use", "开启应用控制"),
+            (ReviewKind::ProblemReport, _) => t.tr("Send or save report", "发送或保存报告"),
             (ReviewKind::RoutineChange, Some("delete"))
             | (ReviewKind::BotChange, Some("delete")) => t.tr("Delete", "确认删除"),
             (ReviewKind::RoutineChange, Some("run")) => t.tr("Run now", "立即运行"),
@@ -191,119 +221,82 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
             (ReviewKind::McpChange, Some("add")) => t.tr("Add server", "添加服务"),
             _ => t.tr("Confirm", "确认"),
         },
-        ReviewDecision::Decline => t.tr("Decline", "拒绝"),
-        ReviewDecision::Stop => t.tr("Stop rollout", "停止发布"),
-        ReviewDecision::Use if review.kind == ReviewKind::ComputerApp => {
-            t.tr("Allow for session", "仅本会话允许")
-        }
-        ReviewDecision::All if review.kind == ReviewKind::ComputerApp => {
-            t.tr("Always allow", "始终允许")
-        }
-        ReviewDecision::Use => t.tr("Allow listed", "允许以上项"),
-        ReviewDecision::All => t.tr("Allow all", "始终允许此目录"),
+        ReviewDecision::Decline => match review.kind {
+            ReviewKind::BotDelivery => t.tr("Discard", "丢弃更改"),
+            ReviewKind::MarketPublish | ReviewKind::FileAccess | ReviewKind::ComputerSetup => {
+                t.tr("Not now", "暂不")
+            }
+            _ => t.tr("Decline", "拒绝"),
+        },
+        ReviewDecision::Stop => match review.kind {
+            ReviewKind::BotDelivery => t.tr("Hold before merge", "合并前暂停"),
+            ReviewKind::BotDispatch => t.tr("Stop", "停止任务"),
+            _ => t.tr("Stop rollout", "停止发布"),
+        },
+        ReviewDecision::Use => match (review.kind, review.op.as_deref()) {
+            (ReviewKind::SurfaceAccess, _) => t.tr("Allow", "允许"),
+            (ReviewKind::SshAccess, _) => t.tr("Allow read-only", "仅允许只读"),
+            (ReviewKind::FileAccess, _) => t.tr("Allow this file", "仅允许此文件"),
+            (ReviewKind::BotDelivery, _) => t.tr("Push & PR", "推送并创建 PR"),
+            (ReviewKind::BotWorkRequest, Some("elicitation_url")) => {
+                t.tr("Open in browser & allow", "打开浏览器并允许")
+            }
+            (ReviewKind::BotTargetAccess, Some("handoff")) => t.tr("Allow handoff", "允许交接"),
+            (ReviewKind::BotTargetAccess, _) | (ReviewKind::BotSshAccess, _) => {
+                t.tr("Just this once", "仅此一次")
+            }
+            (ReviewKind::ComputerApp | ReviewKind::DeviceAccess | ReviewKind::BrowserOrigin, _) => {
+                t.tr("Allow for session", "仅本会话允许")
+            }
+            _ => t.tr("Allow listed", "允许以上项"),
+        },
+        ReviewDecision::All => match (review.kind, review.op.as_deref()) {
+            (ReviewKind::BrowserOrigin, _) => t.tr("Always allow site", "始终允许此站点"),
+            (ReviewKind::ComputerApp | ReviewKind::DeviceAccess, _) => {
+                t.tr("Always allow", "始终允许")
+            }
+            (ReviewKind::BotTargetAccess, Some("register_project")) => {
+                t.tr("Register & allow", "注册并允许")
+            }
+            (ReviewKind::BotTargetAccess, Some("unregister_project")) => {
+                t.tr("Unregister selected", "取消注册所选项")
+            }
+            (ReviewKind::BotTargetAccess, Some("migrate_project")) => {
+                t.tr("Migrate to project grant", "迁移为项目授权")
+            }
+            (ReviewKind::BotTargetAccess, _) | (ReviewKind::BotSshAccess, _) => {
+                t.tr("Add to grants", "加入持久授权")
+            }
+            _ => t.tr("Allow all", "始终允许此目录"),
+        },
         ReviewDecision::Undo => t.tr("Undo", "撤销"),
         ReviewDecision::Open => t.tr("Open artifact", "打开产物"),
         ReviewDecision::Save => t.tr("Save draft", "保存草稿"),
-        ReviewDecision::Submit => t.tr("Submit", "提交"),
+        ReviewDecision::Submit => match (review.kind, review.op.as_deref()) {
+            (ReviewKind::BotWorkRequest, Some("questions")) => t.tr("Submit answers", "提交回答"),
+            (ReviewKind::BotWorkRequest, Some("elicitation_form")) => {
+                t.tr("Submit form", "提交表单")
+            }
+            _ => t.tr("Submit", "提交"),
+        },
         ReviewDecision::Dismiss => t.tr("Dismiss", "关闭"),
     }
 }
 
-fn confirm_prompt(
-    review: &Review,
-    active_genui: Option<&GenUiCard>,
-    decision: ReviewDecision,
-    option_id: Option<&str>,
-    t: Theme,
-) -> String {
-    match decision {
-        ReviewDecision::Pick => {
-            if let Some(opt) = option_id.and_then(|id| review.options.iter().find(|o| o.id == id)) {
-                if t.zh {
-                    format!(
-                        "已核对方案差异与未渲染预览提示，再次确认选择 {} · {}？",
-                        opt.letter, opt.label
-                    )
-                } else {
-                    format!(
-                        "Confirm picking {} · {} after reviewing differences and preview notices?",
-                        opt.letter, opt.label
-                    )
-                }
-            } else {
-                t.tr(
-                    "Confirm picking the selected option?",
-                    "再次确认选择当前方案？",
-                )
-                .to_owned()
-            }
+fn pick_action_label(review: &Review, selected_option: Option<&str>, t: Theme) -> String {
+    if let Some(opt) = selected_option.and_then(|id| review.options.iter().find(|o| o.id == id)) {
+        if opt.current {
+            return t.tr("Keep current and go", "沿用当前方案").to_owned();
         }
-        ReviewDecision::None => t
-            .tr(
-                "Confirm answering that none of these options fit?",
-                "再次确认提交“都不选”？",
-            )
-            .to_owned(),
-        ReviewDecision::Use if review.kind == ReviewKind::ComputerApp => t
-            .tr(
-                "Let the agent read and control this app during this session?",
-                "允许智能体在本会话中读取并控制此应用？",
-            )
-            .to_owned(),
-        ReviewDecision::All if review.kind == ReviewKind::ComputerApp => t
-            .tr(
-                "Always let agents read and control this app without asking?",
-                "以后允许智能体读取并控制此应用，无需再次询问？",
-            )
-            .to_owned(),
-        ReviewDecision::All => t
-            .tr(
-                "Confirm allowing all current and future config in this folder?",
-                "再次确认：允许此目录当前及后续所有配置？",
-            )
-            .to_owned(),
-        ReviewDecision::Undo => t
-            .tr("Confirm undoing this change?", "再次确认撤销此项更改？")
-            .to_owned(),
-        ReviewDecision::Confirm if review.op.as_deref() == Some("delete") => t
-            .tr(
-                "Confirm permanent deletion after reviewing scope above?",
-                "已核对上方影响范围，再次确认删除？",
-            )
-            .to_owned(),
-        ReviewDecision::Submit => {
-            let label = active_genui
-                .and_then(|g| {
-                    option_id.and_then(|id| g.submit_actions.iter().find(|a| a.action_id == id))
-                })
-                .map(|a| a.label.as_str());
-            if let Some(lbl) = label {
-                if t.zh {
-                    format!("请核对下方实际答案，确认提交“{lbl}”并发送给智能体？")
-                } else {
-                    format!("Confirm submitting \"{lbl}\" with the answers below to the agent?")
-                }
+        if !opt.letter.is_empty() {
+            return if t.zh {
+                format!("选 {} 并继续", opt.letter)
             } else {
-                t.tr(
-                    "Confirm submitting the answers below to the agent?",
-                    "请核对下方实际答案，确认提交并发送给智能体？",
-                )
-                .to_owned()
-            }
+                format!("Pick {} and go", opt.letter)
+            };
         }
-        ReviewDecision::Remember if review.op.as_deref() == Some("forget") => t
-            .tr(
-                "Confirm forgetting this memory entry?",
-                "已核对上方内容，再次确认遗忘此条记忆？",
-            )
-            .to_owned(),
-        _ => t
-            .tr(
-                "Reviewed the scope above — confirm applying this action?",
-                "已核对上方影响范围，再次确认执行此操作？",
-            )
-            .to_owned(),
     }
+    t.tr("Choose selected", "选择方案").to_owned()
 }
 
 fn unsupported_text(reason: ReviewUnsupported, t: Theme) -> &'static str {
@@ -323,11 +316,110 @@ fn unsupported_text(reason: ReviewUnsupported, t: Theme) -> &'static str {
     }
 }
 
+fn dynamic_action_label(
+    review: &Review,
+    decision: ReviewDecision,
+    selected_option: Option<&str>,
+    controls: Option<&CardControls>,
+    cloud_report_ready: Option<bool>,
+    t: Theme,
+) -> String {
+    if decision == ReviewDecision::Pick {
+        return pick_action_label(review, selected_option, t);
+    }
+    if review.kind == ReviewKind::ProblemReport && decision == ReviewDecision::Confirm {
+        return match cloud_report_ready {
+            Some(true) => t.tr("Send to Kettu", "发送给 Kettu").to_owned(),
+            Some(false) => t.tr("Save locally", "保存到本地").to_owned(),
+            None => t.tr("Send or save report", "发送或保存报告").to_owned(),
+        };
+    }
+    if review.kind == ReviewKind::BotDelivery
+        && decision == ReviewDecision::Confirm
+        && let Some(cfg) = review.bot_delivery.as_ref()
+        && cfg.waits
+        && let Some(base) = cfg.base.as_deref().filter(|s| !s.is_empty())
+    {
+        return if t.zh {
+            format!("合并到 {base}")
+        } else {
+            format!("Merge into {base}")
+        };
+    }
+    if review.kind == ReviewKind::BotTargetAccess
+        && decision == ReviewDecision::All
+        && review
+            .bot_target
+            .as_ref()
+            .is_some_and(|cfg| cfg.can_promote_project)
+    {
+        return t
+            .tr("Allow folder permanently", "永久允许此文件夹")
+            .to_owned();
+    }
+    if review.kind == ReviewKind::SshExec
+        && decision == ReviewDecision::Confirm
+        && let Some(cfg) = review.ssh_exec.as_ref()
+        && cfg.phase == "pending_exec"
+    {
+        let canary = cfg.can_canary
+            && controls
+                .and_then(|c| c.ssh_canary)
+                .unwrap_or(cfg.default_canary);
+        if canary {
+            let alias = controls
+                .and_then(|c| c.ssh_canary_alias.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.canary_alias);
+            if !alias.is_empty() {
+                return if t.zh {
+                    format!("先在 {alias} 灰度运行")
+                } else {
+                    format!("Run canary on {alias}")
+                };
+            }
+        }
+        if cfg.target_aliases.len() > 1 {
+            let count = cfg.target_aliases.len();
+            return if t.zh {
+                format!("在全部 {count} 台主机运行")
+            } else {
+                format!("Run on all {count} hosts")
+            };
+        }
+    }
+    action_label(review, decision, t).to_owned()
+}
+
 fn error_text(code: &str, t: Theme) -> &'static str {
     match code {
         "permission_already_answered" => {
             t.tr("Already answered elsewhere.", "该请求已在别处处理。")
         }
+        "permission_failed" => t.tr(
+            "Permission is not granted yet or selection was cancelled.",
+            "权限尚未生效或已取消选择，请确认后重试。",
+        ),
+        "permission_option_missing" | "invalid_permission_option" => t.tr(
+            "Choose an available option on this card.",
+            "请选择该卡片上的可用选项。",
+        ),
+        "invalid_permission_note" => t.tr(
+            "Notes are only accepted on options that support feedback.",
+            "仅支持备注的选项可附加说明。",
+        ),
+        "invalid_permission_answers" => t.tr(
+            "Check your answers and select only listed choices.",
+            "请检查回答内容并仅选择列出的选项。",
+        ),
+        "invalid_permission_form" => t.tr(
+            "Check required form fields, types, and ranges before submitting.",
+            "请核对必填字段、格式与取值范围后重新提交。",
+        ),
+        "permission_browser_failed" => t.tr(
+            "Approved, but the system browser could not be opened. Ask the agent to send the link again.",
+            "已确认，但未能打开系统浏览器，请让智能体重新发起授权。",
+        ),
         "conflict" => t.tr(
             "State or version changed since this card was shown.",
             "卡片状态或版本已变化/过期，请以最新状态为准。",
@@ -369,17 +461,58 @@ fn error_text(code: &str, t: Theme) -> &'static str {
             "交互卡片运行环境当前不可用。",
         ),
         "html_result_too_large" => t.tr(
-            "Returned card data is too large to review completely here and was rejected without sending.",
-            "卡片返回的数据过长，无法在此完整展示供核对，已拒绝且未发送。",
+            "Returned card data exceeds allowed size limits and was rejected.",
+            "卡片返回的数据超出允许大小限制，已拒绝且未发送。",
         ),
         "html_result_invalid" => t.tr(
             "Returned card data was invalid and was rejected without sending.",
             "卡片返回的数据格式无效，已拒绝且未发送。",
         ),
+        "report_save_failed" => t.tr(
+            "Could not save the report. Choose a new .zip file.",
+            "无法保存报告，请选择一个新的 .zip 文件。",
+        ),
         _ => t.tr(
             "Request failed. Check connection and retry.",
             "请求失败，请检查连接后重试。",
         ),
+    }
+}
+
+fn format_handoff_duration(ms: u64, zh: bool) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let secs = ms / 1_000;
+    if secs < 60 {
+        return if zh {
+            format!("{secs} 秒")
+        } else {
+            format!("{secs}s")
+        };
+    }
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if zh {
+        if rem == 0 {
+            format!("{mins} 分钟")
+        } else {
+            format!("{mins} 分 {rem} 秒")
+        }
+    } else if rem == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m {rem}s")
+    }
+}
+
+fn format_handoff_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -429,20 +562,60 @@ pub(super) fn note_editor(
         )
 }
 
-fn render_option_row(
-    option: &ReviewOption,
+struct OptionRowProps<'a> {
+    option: &'a ReviewOption,
     selected: bool,
     interactive: bool,
     digest: String,
-    opts: &RenderOpts<'_>,
+    view_version: Option<u32>,
     idx: usize,
+}
+
+fn render_option_row(
+    props: OptionRowProps<'_>,
+    state: &State,
+    opts: &RenderOpts<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui::Stateful<Div> {
+    let OptionRowProps {
+        option,
+        selected,
+        interactive,
+        digest,
+        view_version,
+        idx,
+    } = props;
     let t = opts.t;
     let key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8) | (idx as u64);
     let session_ix = opts.session_ix;
     let anchor = opts.anchor.map(str::to_owned);
+    let select_anchor = anchor.clone();
+    let select_digest = digest.clone();
     let option_id = option.id.clone();
+    let select_option_id = option_id.clone();
+    let media_entry = opts.anchor.and_then(|a| {
+        state.decision_media_for(opts.session_ix, a, &digest, &option.id, view_version)
+    });
+    let auto_loading_media =
+        option.can_load_media && media_entry.is_none() && opts.live_ready && opts.anchor.is_some();
+    if auto_loading_media && let Some(auto_anchor) = anchor.clone() {
+        let auto_digest = digest.clone();
+        let auto_opt_id = option_id.clone();
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.load_decision_media(
+                    session_ix,
+                    auto_anchor,
+                    auto_digest,
+                    auto_opt_id,
+                    view_version,
+                    cx,
+                );
+            });
+        });
+    }
+    let can_html_window = html::supports_html_window_platform() && !state.is_remote_workspace();
 
     row()
         .id(("rv-opt", key))
@@ -480,12 +653,12 @@ fn render_option_row(
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if let Some(anchor) = anchor.clone() {
+                    if let Some(a) = select_anchor.clone() {
                         this.select_review_option(
                             session_ix,
-                            anchor,
-                            digest.clone(),
-                            option_id.clone(),
+                            a,
+                            select_digest.clone(),
+                            select_option_id.clone(),
                             cx,
                         );
                     }
@@ -575,24 +748,293 @@ fn render_option_row(
                             .child(format!("{} {}", t.tr("Next:", "后续："), option.then)),
                     )
                 })
-                .when(!option.preview_note.is_empty(), |d| {
-                    d.child(
-                        row()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(4.0))
-                            .items_center()
-                            .child(icon("InformationCircleIcon", 12.0, t.c("attention")))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(t.ui - 1.5))
-                                    .text_color(t.c("attention"))
-                                    .child(option.preview_note.clone()),
-                            ),
-                    )
-                }),
+                .when(
+                    option.preview_kind.is_some()
+                        || !option.preview_note.is_empty()
+                        || option.can_open_artifact
+                        || option.can_load_media
+                        || option.can_open_html,
+                    |d| {
+                        let badge_text = option.preview_kind.as_deref().map(|kind| {
+                            let label = match kind {
+                                "artifact" => t.tr("Artifact", "产物画布"),
+                                "image" => t.tr("Image", "图片预览"),
+                                "html" => t.tr("HTML", "HTML 预览"),
+                                other => other,
+                            };
+                            if let Some(dims) = option.preview_dims.as_deref() {
+                                format!("{label} · {dims}")
+                            } else {
+                                label.to_owned()
+                            }
+                        });
+                        let can_open = option.can_open_artifact
+                            && opts.live_ready
+                            && opts.anchor.is_some()
+                            && opts.focused;
+                        let can_retry_media = option.can_load_media
+                            && opts.live_ready
+                            && opts.anchor.is_some()
+                            && opts.focused
+                            && matches!(media_entry, Some(MediaEntry::Failed(_)));
+                        let can_open_html = option.can_open_html
+                            && can_html_window
+                            && opts.live_ready
+                            && opts.anchor.is_some()
+                            && opts.focused;
+                        let open_anchor = anchor.clone();
+                        let open_digest = digest.clone();
+                        let open_opt_id = option_id.clone();
+                        let load_anchor = anchor.clone();
+                        let load_digest = digest.clone();
+                        let load_opt_id = option_id.clone();
+                        let html_anchor = anchor.clone();
+                        let html_digest = digest.clone();
+                        let html_opt_id = option_id.clone();
+                        let open_msg_ix = opts.msg_ix;
+                        let open_label = t.tr("Open artifact", "打开产物");
+                        let load_label = t.tr("Retry preview", "重试加载预览");
+                        let html_label = t.tr("Open HTML preview", "打开 HTML 预览");
+                        d.child(
+                            col()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(5.0))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .items_center()
+                                        .when_some(badge_text, |r, text| {
+                                            r.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.c("bg-subtle"))
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.c("text-secondary"))
+                                                    .child(text),
+                                            )
+                                        })
+                                        .when(!option.preview_note.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(t.ui - 1.5))
+                                                    .text_color(
+                                                        if option.can_open_artifact
+                                                            || option.can_load_media
+                                                            || (option.can_open_html
+                                                                && can_html_window)
+                                                        {
+                                                            t.c("thread-muted")
+                                                        } else {
+                                                            t.c("attention")
+                                                        },
+                                                    )
+                                                    .child(option.preview_note.clone()),
+                                            )
+                                        })
+                                        .when(can_retry_media, |r| {
+                                            r.child(
+                                                row()
+                                                    .id(("rv-opt-media", key))
+                                                    .role(Role::Button)
+                                                    .aria_label(load_label)
+                                                    .flex_none()
+                                                    .gap(px(4.0))
+                                                    .h(px(22.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(t.c("bg-subtle"))
+                                                    .border_1()
+                                                    .border_color(t.c("border-default"))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.c("control-on"))
+                                                    .hover(|s| s.border_color(t.c("control-on")))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, cx| {
+                                                            window.prevent_default();
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(a) = load_anchor.clone() {
+                                                            this.load_decision_media(
+                                                                session_ix,
+                                                                a,
+                                                                load_digest.clone(),
+                                                                load_opt_id.clone(),
+                                                                view_version,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }))
+                                                    .child(load_label),
+                                            )
+                                        })
+                                        .when(can_open_html, |r| {
+                                            r.child(
+                                                row()
+                                                    .id(("rv-opt-html", key))
+                                                    .role(Role::Button)
+                                                    .aria_label(html_label)
+                                                    .flex_none()
+                                                    .gap(px(4.0))
+                                                    .h(px(22.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(t.c("bg-subtle"))
+                                                    .border_1()
+                                                    .border_color(t.c("border-default"))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.c("control-on"))
+                                                    .hover(|s| s.border_color(t.c("control-on")))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, cx| {
+                                                            window.prevent_default();
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(a) = html_anchor.clone() {
+                                                            this.open_decision_html_preview(
+                                                                session_ix,
+                                                                a,
+                                                                html_digest.clone(),
+                                                                html_opt_id.clone(),
+                                                                view_version,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }))
+                                                    .child(icon(
+                                                        "ArrowUpRight01Icon",
+                                                        11.5,
+                                                        t.c("control-on"),
+                                                    ))
+                                                    .child(html_label),
+                                            )
+                                        })
+                                        .when(can_open, |r| {
+                                            r.child(
+                                                row()
+                                                    .id(("rv-opt-open", key))
+                                                    .role(Role::Button)
+                                                    .aria_label(open_label)
+                                                    .flex_none()
+                                                    .gap(px(4.0))
+                                                    .h(px(22.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(t.c("bg-subtle"))
+                                                    .border_1()
+                                                    .border_color(t.c("border-default"))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.c("control-on"))
+                                                    .hover(|s| s.border_color(t.c("control-on")))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, cx| {
+                                                            window.prevent_default();
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(a) = open_anchor.clone() {
+                                                            this.send_review_decision(
+                                                                ReviewDecisionRequest {
+                                                                    session_ix,
+                                                                    msg_ix: open_msg_ix,
+                                                                    anchor: a,
+                                                                    digest: open_digest.clone(),
+                                                                    decision: ReviewDecision::Open,
+                                                                    option_id: Some(
+                                                                        open_opt_id.clone(),
+                                                                    ),
+                                                                    note: None,
+                                                                    action_id: None,
+                                                                    state: None,
+                                                                },
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }))
+                                                    .child(icon(
+                                                        "ArrowUpRight01Icon",
+                                                        11.5,
+                                                        t.c("control-on"),
+                                                    ))
+                                                    .child(open_label),
+                                            )
+                                        }),
+                                )
+                                .when(
+                                    auto_loading_media
+                                        || matches!(media_entry, Some(MediaEntry::Loading)),
+                                    |c| {
+                                        c.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(t.c("thread-muted"))
+                                                .child(t.tr("Loading preview…", "正在加载预览…")),
+                                        )
+                                    },
+                                )
+                                .when_some(
+                                    match media_entry {
+                                        Some(MediaEntry::Loaded(image)) => Some(image.clone()),
+                                        _ => None,
+                                    },
+                                    |c, image| {
+                                        c.child(
+                                            div()
+                                                .w_full()
+                                                .max_w(px(360.0))
+                                                .h(px(176.0))
+                                                .rounded(px(6.0))
+                                                .overflow_hidden()
+                                                .bg(t.c("bg-subtle"))
+                                                .border_1()
+                                                .border_color(t.c("border-subtle"))
+                                                .child(
+                                                    img(image)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        )
+                                    },
+                                )
+                                .when_some(
+                                    match media_entry {
+                                        Some(MediaEntry::Failed(code)) => Some(code.as_str()),
+                                        _ => None,
+                                    },
+                                    |c, code| {
+                                        c.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(t.c("danger"))
+                                                .child(error_text(code, t)),
+                                        )
+                                    },
+                                ),
+                        )
+                    },
+                ),
         )
         .when(selected, |d| {
             d.child(div().flex_none().pt(px(2.0)).child(icon(
@@ -603,17 +1045,36 @@ fn render_option_row(
         })
 }
 
+struct ActionButtonCtx<'a> {
+    review: &'a Review,
+    controls: Option<&'a CardControls>,
+    cloud_report_ready: Option<bool>,
+    selected_option: Option<String>,
+}
+
 fn render_action_button(
-    review: &Review,
+    ctx: ActionButtonCtx<'_>,
     action: &ReviewAction,
     opts: &RenderOpts<'_>,
-    selected_option: Option<String>,
     disabled: bool,
     idx: usize,
     cx: &mut Context<Workbench>,
 ) -> gpui::Stateful<Div> {
+    let ActionButtonCtx {
+        review,
+        controls,
+        cloud_report_ready,
+        selected_option,
+    } = ctx;
     let t = opts.t;
-    let label = action_label(review, action.id, t);
+    let label = dynamic_action_label(
+        review,
+        action.id,
+        selected_option.as_deref(),
+        controls,
+        cloud_report_ready,
+        t,
+    );
     let pick_missing = action.id == ReviewDecision::Pick && selected_option.is_none();
     let effective_disabled = disabled || pick_missing;
     let (bg, fg, border) = match action.style {
@@ -645,12 +1106,11 @@ fn render_action_button(
     let anchor = opts.anchor.map(str::to_owned);
     let digest = review.digest.clone();
     let decision = action.id;
-    let needs_confirm = action.confirm;
 
     row()
         .id(("rv-act", key))
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .gap(px(5.0))
         .h(px(28.0))
         .px(px(10.0))
@@ -680,46 +1140,149 @@ fn render_action_button(
                         return;
                     };
                     if decision == ReviewDecision::Revise {
-                        this.open_review_note(
+                        this.handle_review_revise_click(
                             session_ix,
+                            msg_ix,
                             anchor,
                             digest.clone(),
-                            NoteMode::Revise,
                             window,
                             cx,
                         );
                         return;
                     }
-                    if needs_confirm {
-                        this.arm_review_confirm(
-                            session_ix,
-                            anchor,
-                            digest.clone(),
-                            decision,
-                            selected_option.clone(),
-                            cx,
-                        );
+                    let note = if matches!(decision, ReviewDecision::Pick | ReviewDecision::None) {
+                        let Some(note) =
+                            this.read_optional_review_note(session_ix, &anchor, &digest, cx)
+                        else {
+                            return;
+                        };
+                        note
                     } else {
-                        this.send_review_decision(
-                            ReviewDecisionRequest {
-                                session_ix,
-                                msg_ix,
-                                anchor,
-                                digest: digest.clone(),
-                                decision,
-                                confirmed: false,
-                                option_id: None,
-                                note: None,
-                                action_id: None,
-                                state: None,
+                        None
+                    };
+                    this.send_review_decision(
+                        ReviewDecisionRequest {
+                            session_ix,
+                            msg_ix,
+                            anchor,
+                            digest: digest.clone(),
+                            decision,
+                            option_id: if decision == ReviewDecision::Pick {
+                                selected_option.clone()
+                            } else {
+                                None
                             },
-                            cx,
-                        );
-                    }
+                            note,
+                            action_id: None,
+                            state: None,
+                        },
+                        cx,
+                    );
                 }))
         })
         .when_some(glyph, |d, g| d.child(icon(g, 13.0, fg)))
         .child(label)
+}
+
+fn render_work_option_button(
+    opt: &WorkOption,
+    digest: String,
+    opts: &RenderOpts<'_>,
+    disabled: bool,
+    idx: usize,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    let t = opts.t;
+    let is_reject = opt.kind.starts_with("reject");
+    let is_primary = opt.preferred || opt.kind == "allow_once";
+    let (bg, fg, border) = if is_reject {
+        (t.c("bg-subtle"), t.c("text-primary"), t.c("border-default"))
+    } else if is_primary {
+        (
+            t.c("control-on"),
+            t.c("primary-foreground"),
+            t.c("control-on"),
+        )
+    } else {
+        (t.c("bg-subtle"), t.c("text-primary"), t.c("border-default"))
+    };
+    let glyph = if is_reject {
+        "Cancel01Icon"
+    } else {
+        "Tick02Icon"
+    };
+    let aria = match opt.description.as_deref() {
+        Some(desc) if !desc.is_empty() => format!("{} — {desc}", opt.label),
+        _ => opt.label.clone(),
+    };
+    let key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8) | (idx as u64);
+    let session_ix = opts.session_ix;
+    let msg_ix = opts.msg_ix;
+    let anchor = opts.anchor.map(str::to_owned);
+    let option_id = opt.id.clone();
+    let needs_note = opt.note;
+
+    row()
+        .id(("rv-work-opt", key))
+        .role(Role::Button)
+        .aria_label(aria)
+        .gap(px(5.0))
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(t.ui - 0.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .when(disabled, |d| d.opacity(0.45))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.opacity(0.9))
+                .when(opts.focused, |b| {
+                    b.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let Some(anchor) = anchor.clone() else {
+                        return;
+                    };
+                    if needs_note {
+                        this.open_review_work_note(
+                            session_ix,
+                            anchor,
+                            digest.clone(),
+                            option_id.clone(),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    this.send_review_decision(
+                        ReviewDecisionRequest {
+                            session_ix,
+                            msg_ix,
+                            anchor,
+                            digest: digest.clone(),
+                            decision: ReviewDecision::Pick,
+                            option_id: Some(option_id.clone()),
+                            note: None,
+                            action_id: None,
+                            state: None,
+                        },
+                        cx,
+                    );
+                }))
+        })
+        .child(icon(glyph, 13.0, fg))
+        .child(opt.label.clone())
 }
 
 fn render_genui_submit_button(
@@ -780,7 +1343,7 @@ fn render_genui_submit_button(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     if let Some(a) = anchor.clone() {
-                        this.arm_genui_submit(
+                        this.submit_genui(
                             session_ix,
                             msg_ix,
                             a,
@@ -873,7 +1436,6 @@ fn render_genui_scope(
         let tab_base_key =
             ((opts.session_ix as u64) << 36) | ((opts.msg_ix as u64) << 18) | ((g_idx as u64) << 8);
         let session_ix = opts.session_ix;
-        let anchor_live = opts.anchor.map(str::to_owned);
 
         let mut tab_bar = row()
             .w_full()
@@ -889,7 +1451,6 @@ fn render_genui_scope(
         for (t_idx, tab) in group.tabs.iter().enumerate() {
             let is_active = active_id == Some(tab.id.as_str());
             let click_view_anchor = view_anchor.clone();
-            let click_live_anchor = anchor_live.clone();
             let click_group = group.id.clone();
             let click_tab = tab.id.clone();
             tab_bar = tab_bar.child(
@@ -938,7 +1499,6 @@ fn render_genui_scope(
                         this.select_genui_tab(
                             session_ix,
                             click_view_anchor.clone(),
-                            click_live_anchor.clone(),
                             click_group.clone(),
                             click_tab.clone(),
                             cx,
@@ -1005,335 +1565,6 @@ fn render_genui_scope(
     has_any.then_some(section)
 }
 
-fn render_html_kv_field(
-    label: String,
-    value: String,
-    mono_label: bool,
-    mono_value: bool,
-    narrow: bool,
-    opts: &RenderOpts<'_>,
-) -> Div {
-    let t = opts.t;
-    let is_empty = value.is_empty();
-    let shown_value = if is_empty {
-        t.tr("(empty)", "（空）").to_owned()
-    } else {
-        value
-    };
-    let label_el = div()
-        .min_w_0()
-        .text_size(px(t.ui - 1.0))
-        .text_color(t.c("thread-muted"))
-        .when(mono_label, |d| d.font_family(opts.code_family))
-        .child(label);
-    let value_el = div()
-        .min_w_0()
-        .text_size(px(t.ui - 1.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if is_empty {
-            t.c("thread-muted")
-        } else {
-            t.c("text-primary")
-        })
-        .when(mono_value && !is_empty, |d| d.font_family(opts.code_family))
-        .child(shown_value);
-    if narrow {
-        col()
-            .w_full()
-            .min_w_0()
-            .gap(px(2.0))
-            .child(label_el)
-            .child(value_el)
-    } else {
-        row()
-            .w_full()
-            .min_w_0()
-            .gap(px(8.0))
-            .items_start()
-            .child(label_el.w(px(128.0)).flex_none())
-            .child(value_el.flex_1())
-    }
-}
-
-fn render_html_kv_section(
-    heading: &'static str,
-    rows: &[(String, String)],
-    empty_text: &'static str,
-    narrow: bool,
-    opts: &RenderOpts<'_>,
-) -> Div {
-    let t = opts.t;
-    let mut section = col().w_full().min_w_0().gap(px(4.0)).child(
-        div()
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.c("thread-muted"))
-            .child(heading),
-    );
-    if rows.is_empty() {
-        section = section.child(
-            div()
-                .min_w_0()
-                .text_size(px(t.ui - 1.0))
-                .text_color(t.c("thread-muted"))
-                .child(empty_text),
-        );
-    } else {
-        for (k, v) in rows {
-            section = section.child(render_html_kv_field(
-                k.clone(),
-                v.clone(),
-                true,
-                true,
-                narrow,
-                opts,
-            ));
-        }
-    }
-    section
-}
-
-fn render_html_confirm_box(
-    action: &HtmlPendingAction,
-    anchor: String,
-    digest: String,
-    narrow: bool,
-    opts: &RenderOpts<'_>,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let t = opts.t;
-    let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
-    let session_ix = opts.session_ix;
-    let (headline, subtitle, confirm_label) = match action {
-        HtmlPendingAction::Save { .. } => (
-            t.tr(
-                "Confirm saving interactive card draft?",
-                "确认保存交互卡片草稿？",
-            ),
-            t.tr(
-                "Returned by the isolated card window — nothing is saved until you confirm below.",
-                "来自独立隔离卡片窗口 — 在你点击下方确认前不会保存任何内容。",
-            ),
-            t.tr("Confirm save", "确认保存"),
-        ),
-        HtmlPendingAction::Submit(_) => (
-            t.tr(
-                "Confirm submitting interactive card result to the agent?",
-                "确认将交互卡片结果提交给智能体？",
-            ),
-            t.tr(
-                "Untrusted card output — review every action, state, and payload field below before sending.",
-                "不可信卡片输出 — 发送给智能体前请完整核对下方动作、状态与载荷数据。",
-            ),
-            t.tr("Confirm submit", "确认提交"),
-        ),
-        HtmlPendingAction::Dismiss => (
-            t.tr(
-                "Confirm dismissing this interactive card?",
-                "确认关闭并结束此交互卡片？",
-            ),
-            t.tr(
-                "Returned by the isolated card window — confirming will end this card without submitting data.",
-                "来自独立隔离卡片窗口 — 确认后将结束此卡片且不提交数据。",
-            ),
-            t.tr("Confirm dismiss", "确认关闭"),
-        ),
-    };
-    let cancel_label = t.tr("Cancel", "取消");
-
-    let mut details = col()
-        .w_full()
-        .min_w_0()
-        .rounded(px(6.0))
-        .bg(t.c("bg-surface"))
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .px(px(9.0))
-        .py(px(8.0))
-        .gap(px(6.0));
-
-    match action {
-        HtmlPendingAction::Dismiss => {
-            details = details.child(
-                div()
-                    .min_w_0()
-                    .text_size(px(t.ui - 1.0))
-                    .text_color(t.c("text-secondary"))
-                    .child(t.tr(
-                        "No state or payload will be submitted. The card will be marked dismissed.",
-                        "不会提交任何状态或载荷数据，卡片将标记为已关闭。",
-                    )),
-            );
-        }
-        HtmlPendingAction::Save { state_rows, .. } => {
-            details = details.child(render_html_kv_section(
-                t.tr("State to save", "待保存状态 (state)"),
-                state_rows,
-                t.tr("Empty state object ({})", "空状态对象 ({})"),
-                narrow,
-                opts,
-            ));
-        }
-        HtmlPendingAction::Submit(submit) => {
-            details = details.child(render_html_kv_field(
-                t.tr("Action", "动作 ID").to_owned(),
-                submit.action.clone(),
-                false,
-                true,
-                narrow,
-                opts,
-            ));
-            if let Some(lbl) = &submit.label {
-                details = details.child(render_html_kv_field(
-                    t.tr("Label", "动作名称").to_owned(),
-                    lbl.clone(),
-                    false,
-                    false,
-                    narrow,
-                    opts,
-                ));
-            }
-            if let Some(sum) = &submit.summary {
-                details = details.child(render_html_kv_field(
-                    t.tr("Summary", "摘要").to_owned(),
-                    sum.clone(),
-                    false,
-                    false,
-                    narrow,
-                    opts,
-                ));
-            }
-            details = details.child(render_html_kv_section(
-                t.tr("State", "状态数据 (state)"),
-                &submit.state_rows,
-                t.tr("Empty state object ({})", "空状态对象 ({})"),
-                narrow,
-                opts,
-            ));
-            if submit.payload.is_some() {
-                details = details.child(render_html_kv_section(
-                    t.tr("Payload", "附加载荷 (payload)"),
-                    &submit.payload_rows,
-                    t.tr("Empty payload object ({})", "空载荷对象 ({})"),
-                    narrow,
-                    opts,
-                ));
-            }
-        }
-    }
-
-    col()
-        .w_full()
-        .min_w_0()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(9.0))
-        .rounded(px(7.0))
-        .bg(t.c("bg-subtle"))
-        .border_1()
-        .border_color(t.c("attention").opacity(0.55))
-        .child(
-            row()
-                .w_full()
-                .min_w_0()
-                .gap(px(6.0))
-                .items_start()
-                .child(
-                    div()
-                        .pt(px(2.0))
-                        .child(icon("Shield01Icon", 14.0, t.c("attention"))),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(t.ui - 0.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.c("text-primary"))
-                                .child(headline),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(t.ui - 1.5))
-                                .text_color(t.c("thread-muted"))
-                                .child(subtitle),
-                        ),
-                ),
-        )
-        .child(details)
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    row()
-                        .id(("rv-g-html-cancel", key))
-                        .role(Role::Button)
-                        .aria_label(cancel_label)
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .cursor_pointer()
-                        .text_size(px(t.ui - 0.5))
-                        .text_color(t.c("text-primary"))
-                        .when(opts.focused, |b| {
-                            b.focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.cancel_live_review_html(cx);
-                        }))
-                        .child(cancel_label),
-                )
-                .child(
-                    row()
-                        .id(("rv-g-html-confirm", key))
-                        .role(Role::Button)
-                        .aria_label(confirm_label)
-                        .gap(px(5.0))
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .rounded(px(6.0))
-                        .bg(t.c("control-on"))
-                        .cursor_pointer()
-                        .text_size(px(t.ui - 0.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("primary-foreground"))
-                        .when(opts.focused, |b| {
-                            b.focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.confirm_html_genui(session_ix, anchor.clone(), digest.clone(), cx);
-                        }))
-                        .child(icon("Tick02Icon", 13.0, t.c("primary-foreground")))
-                        .child(confirm_label),
-                ),
-        )
-}
-
 pub(crate) fn render_card(
     title: &str,
     review: &Review,
@@ -1348,21 +1579,35 @@ pub(crate) fn render_card(
     let badge_color = t.c(badge_color_token);
 
     let anchor_str = opts.anchor;
+    if review.kind == ReviewKind::ProblemReport
+        && pending
+        && opts.live_ready
+        && state.needs_cloud_report_sync()
+    {
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.sync_problem_report_cloud_status(cx);
+            });
+        });
+    }
+    let cloud_report_ready = state.cloud_report_ready();
+    let report_dialog_open =
+        anchor_str.is_some_and(|a| state.is_report_dialog_open(opts.session_ix, a));
     let in_flight =
         anchor_str.is_some_and(|a| state.is_in_flight(opts.session_ix, a, &review.digest));
-    let armed = anchor_str.and_then(|a| state.armed_for(opts.session_ix, a, &review.digest));
     let card_error = anchor_str.and_then(|a| state.error_for(opts.session_ix, a, &review.digest));
     let awaiting = anchor_str.and_then(|a| state.awaiting_for(opts.session_ix, a, &review.digest));
-    let selected_option =
-        anchor_str.and_then(|a| state.selected_option_for(opts.session_ix, a, &review.digest));
+    let selected_option = state.effective_selected_option(opts.session_ix, anchor_str, review);
     let note_draft = anchor_str.and_then(|a| state.note_for(opts.session_ix, a, &review.digest));
+    let controls = anchor_str.and_then(|a| state.controls_for(opts.session_ix, a, &review.digest));
     let genui_draft =
         anchor_str.and_then(|a| state.genui_draft_for(opts.session_ix, a, &review.digest));
     let active_genui = anchor_str
         .and_then(|a| state.genui_preview_for(opts.session_ix, a, &review.digest))
         .or(review.genui.as_ref());
-    let html_openable = active_genui.is_some_and(|g| {
-        html::is_html_card_openable_for(
+    let html_open_mode = active_genui.and_then(|g| {
+        html::html_card_open_mode_for(
             review,
             g,
             html::supports_html_window_platform(),
@@ -1371,6 +1616,7 @@ pub(crate) fn render_card(
             anchor_str.is_some(),
         )
     });
+    let html_openable = html_open_mode.is_some();
     let html_view =
         anchor_str.and_then(|a| state.html_view_for(opts.session_ix, a, &review.digest));
     let other_html_busy =
@@ -1729,17 +1975,56 @@ pub(crate) fn render_card(
                             }),
                     )
                     .when(dirty_badge, |d| {
+                        let reset_key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+                        let reset_anchor = anchor_str.map(str::to_owned);
+                        let session_ix = opts.session_ix;
+                        let reset_label = t.tr("Reset", "重置");
                         d.child(
-                            div()
+                            row()
                                 .flex_none()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(t.c("control-on-tint"))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("control-on"))
-                                .child(t.tr("Unsaved edits", "有未保存修改")),
+                                .gap(px(6.0))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.c("control-on-tint"))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("control-on"))
+                                        .child(t.tr("Unsaved edits", "有未保存修改")),
+                                )
+                                .when_some(reset_anchor, |r, a| {
+                                    r.child(
+                                        row()
+                                            .id(("rv-g-reset", reset_key))
+                                            .role(Role::Button)
+                                            .aria_label(reset_label)
+                                            .gap(px(3.0))
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(t.c("bg-subtle"))
+                                            .border_1()
+                                            .border_color(t.c("border-default"))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(t.c("text-secondary"))
+                                            .hover(|s| s.text_color(t.c("text-primary")))
+                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.reset_genui_draft(session_ix, &a, cx);
+                                            }))
+                                            .child(icon("RefreshIcon", 11.0, t.c("text-secondary")))
+                                            .child(reset_label),
+                                    )
+                                }),
                         )
                     }),
             );
@@ -1750,8 +2035,7 @@ pub(crate) fn render_card(
                 .iter()
                 .any(|a| a.id == ReviewDecision::Submit)
             && !in_flight
-            && awaiting.is_none()
-            && armed.is_none();
+            && awaiting.is_none();
         let action_disabled_base = !opts.live_ready || anchor_str.is_none() || !opts.focused;
         if let Some(body) = render_genui_scope(
             genui,
@@ -1772,24 +2056,1616 @@ pub(crate) fn render_card(
         }
     }
 
-    // Expandable decision options section
+    // Structured card-specific interactive controls (SSH, Bot target, Channel reply, Marketplace)
+    let card_controls_interactive = pending
+        && opts.live_ready
+        && anchor_str.is_some()
+        && opts.focused
+        && !in_flight
+        && awaiting.is_none();
+
+    if let Some(cfg) = review.ssh_access.as_ref()
+        && card_controls_interactive
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let selected_dur = controls
+            .and_then(|c| c.ssh_duration)
+            .unwrap_or(cfg.default_duration);
+        let session_ix = opts.session_ix;
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+        let mut dur_bar = row()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(6.0))
+            .items_center();
+        dur_bar = dur_bar.child(
+            div()
+                .text_size(px(t.ui - 1.0))
+                .text_color(t.c("thread-muted"))
+                .child(format!(
+                    "{} ({})",
+                    t.tr("Lease duration", "租约时长"),
+                    cfg.requested_level
+                )),
+        );
+        for (i, minutes) in [15u16, 30, 0].into_iter().enumerate() {
+            let active = selected_dur == minutes;
+            let text = match minutes {
+                15 => t.tr("15 min", "15 分钟"),
+                30 => t.tr("30 min", "30 分钟"),
+                _ => t.tr("This session", "整个会话"),
+            };
+            let a = anchor.clone();
+            let d = review.digest.clone();
+            dur_bar = dur_bar.child(
+                row()
+                    .id(("rv-ssh-dur", base_key | (i as u64)))
+                    .role(Role::Button)
+                    .aria_label(text)
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(if active {
+                        t.c("control-on-tint")
+                    } else {
+                        t.c("bg-subtle")
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        t.c("control-on")
+                    } else {
+                        t.c("border-default")
+                    })
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if active {
+                        t.c("control-on")
+                    } else {
+                        t.c("text-primary")
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_review_ssh_duration(session_ix, a.clone(), d.clone(), minutes, cx);
+                    }))
+                    .child(text),
+            );
+        }
+        if cfg.allow_read_only {
+            dur_bar = dur_bar.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(t.tr("or allow read-only below", "或下方降级为只读")),
+            );
+        }
+        card = card.child(dur_bar);
+    }
+
+    if let Some(cfg) = review.ssh_exec.as_ref()
+        && card_controls_interactive
+        && cfg.phase == "pending_exec"
+        && cfg.can_canary
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let canary_on = controls
+            .and_then(|c| c.ssh_canary)
+            .unwrap_or(cfg.default_canary);
+        let chosen_alias = controls
+            .and_then(|c| c.ssh_canary_alias.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.canary_alias);
+        let session_ix = opts.session_ix;
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+        let toggle_anchor = anchor.clone();
+        let toggle_digest = review.digest.clone();
+        let toggle_label = t.tr("Run on 1 canary host first", "先在单台主机灰度验证");
+        let mut ssh_box = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(7.0))
+            .bg(t.c("bg-subtle"))
+            .child(
+                row()
+                    .id(("rv-ssh-canary", base_key))
+                    .role(Role::Button)
+                    .aria_label(toggle_label)
+                    .gap(px(6.0))
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(t.ui - 0.5))
+                    .text_color(t.c("text-primary"))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_review_ssh_canary(
+                            session_ix,
+                            toggle_anchor.clone(),
+                            toggle_digest.clone(),
+                            !canary_on,
+                            cx,
+                        );
+                    }))
+                    .child(icon(
+                        if canary_on {
+                            "CheckmarkSquare02Icon"
+                        } else {
+                            "SquareIcon"
+                        },
+                        14.0,
+                        if canary_on {
+                            t.c("control-on")
+                        } else {
+                            t.c("thread-muted")
+                        },
+                    ))
+                    .child(toggle_label),
+            );
+        if canary_on && !cfg.target_aliases.is_empty() {
+            let mut host_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(5.0))
+                .items_center();
+            host_row = host_row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(t.tr("Canary host:", "灰度主机：")),
+            );
+            for (i, alias) in cfg.target_aliases.iter().enumerate() {
+                let active = chosen_alias == alias.as_str();
+                let a = anchor.clone();
+                let d = review.digest.clone();
+                let al = alias.clone();
+                host_row = host_row.child(
+                    row()
+                        .id(("rv-ssh-calias", base_key | (i as u64)))
+                        .role(Role::Button)
+                        .aria_label(alias.clone())
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("bg-surface")
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-default")
+                        })
+                        .cursor_pointer()
+                        .font_family(opts.code_family)
+                        .text_size(px(11.0))
+                        .text_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("text-primary")
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_review_ssh_canary_alias(
+                                session_ix,
+                                a.clone(),
+                                d.clone(),
+                                al.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(alias.clone()),
+                );
+            }
+            ssh_box = ssh_box.child(host_row);
+        }
+        card = card.child(ssh_box);
+    }
+
+    if let Some(cfg) = review.ssh_exec.as_ref()
+        && cfg.phase == "pending_rollout"
+        && cfg.canary_failed
+    {
+        card = card.child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(t.c("bg-subtle"))
+                .border_1()
+                .border_color(t.c("danger").opacity(0.45))
+                .items_center()
+                .child(icon("Alert02Icon", 13.0, t.c("danger")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui - 1.0))
+                        .text_color(t.c("danger"))
+                        .child(t.tr(
+                            "Canary failed. Stopping rollout is recommended.",
+                            "灰度主机执行失败，建议停止继续发布。",
+                        )),
+                ),
+        );
+    }
+
+    let mut bot_target_needs_selection = false;
+    if let Some(cfg) = review.bot_target.as_ref()
+        && card_controls_interactive
+        && !cfg.handoff
+        && (cfg.can_lower_to_read || cfg.can_all_projects || !cfg.projects.is_empty())
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let session_ix = opts.session_ix;
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+        let default_indices: Vec<usize> = cfg
+            .projects
+            .iter()
+            .filter(|p| p.selected)
+            .map(|p| p.index)
+            .collect();
+        let all_projects =
+            cfg.can_all_projects && controls.and_then(|c| c.bot_all_projects).unwrap_or(false);
+        let selected_indices: Vec<usize> = controls
+            .and_then(|c| c.bot_project_indices.clone())
+            .unwrap_or_else(|| default_indices.clone());
+        let chosen_level = controls
+            .and_then(|c| c.bot_level.as_deref())
+            .unwrap_or(&cfg.requested_level);
+        if !cfg.has_requested_project && !all_projects && selected_indices.is_empty() {
+            bot_target_needs_selection = true;
+        }
+
+        let mut bot_box = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(7.0))
+            .bg(t.c("bg-subtle"));
+
+        if cfg.is_folder_migration {
+            let existing = cfg.existing_folder_level.as_deref().unwrap_or("read");
+            let target = cfg.migration_target_level.as_deref().unwrap_or("read");
+            let existing_word = if existing == "read" {
+                t.tr("read-only", "仅只读")
+            } else {
+                t.tr("read & write", "读写")
+            };
+            let target_word = if target == "read" {
+                t.tr("read-only", "仅只读")
+            } else {
+                t.tr("read & write", "读写")
+            };
+            let note = if cfg.migration_raises_level {
+                if t.zh {
+                    format!(
+                        "该路径已有“{existing_word}”文件夹持久授权；迁移为项目授权将提升为“{target_word}”。"
+                    )
+                } else {
+                    format!(
+                        "This path already has a permanent {existing_word} folder grant; migrating to a project grant raises it to {target_word}."
+                    )
+                }
+            } else if t.zh {
+                format!("该路径已有“{existing_word}”文件夹持久授权，可一键迁移为项目授权。")
+            } else {
+                format!(
+                    "This path already has a permanent {existing_word} folder grant and can be migrated to a project grant."
+                )
+            };
+            bot_box = bot_box.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(note),
+            );
+        }
+
+        if cfg.can_lower_to_read && !cfg.register_only && !cfg.unregister_only {
+            let mut lvl_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(6.0))
+                .items_center();
+            lvl_row = lvl_row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(t.tr("Permission level:", "授权级别：")),
+            );
+            let choices = ["read", cfg.requested_level.as_str()];
+            for (i, lvl) in choices.into_iter().enumerate() {
+                let active = chosen_level == lvl;
+                let label = if lvl == "read" {
+                    t.tr("Read only", "仅只读")
+                } else {
+                    t.tr("Read & write", "读写")
+                };
+                let a = anchor.clone();
+                let d = review.digest.clone();
+                let lv = lvl.to_owned();
+                lvl_row = lvl_row.child(
+                    row()
+                        .id(("rv-bot-lvl", base_key | (i as u64)))
+                        .role(Role::Button)
+                        .aria_label(label.to_owned())
+                        .h(px(23.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("bg-surface")
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-default")
+                        })
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("text-primary")
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_review_bot_level(
+                                session_ix,
+                                a.clone(),
+                                d.clone(),
+                                lv.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(label.to_owned()),
+                );
+            }
+            bot_box = bot_box.child(lvl_row);
+        }
+
+        if cfg.can_all_projects {
+            let mut scope_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(6.0))
+                .items_center();
+            scope_row = scope_row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(t.tr("Scope:", "授权范围：")),
+            );
+            for (i, (is_all, label)) in [
+                (false, t.tr("Selected projects", "仅所选项目")),
+                (true, t.tr("All projects on host", "此电脑全部项目")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = all_projects == is_all;
+                let a = anchor.clone();
+                let d = review.digest.clone();
+                scope_row = scope_row.child(
+                    row()
+                        .id(("rv-bot-scope", base_key | (i as u64)))
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .h(px(23.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("bg-surface")
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-default")
+                        })
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("text-primary")
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_review_bot_all_projects(
+                                session_ix,
+                                a.clone(),
+                                d.clone(),
+                                is_all,
+                                cx,
+                            );
+                        }))
+                        .child(label),
+                );
+            }
+            bot_box = bot_box.child(scope_row);
+        }
+
+        if !cfg.has_requested_project && !all_projects && !cfg.projects.is_empty() {
+            let mut proj_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(5.0))
+                .items_center();
+            for proj in &cfg.projects {
+                let locked_existing = proj.existing && !cfg.unregister_only;
+                let checked = locked_existing || selected_indices.contains(&proj.index);
+                let a = anchor.clone();
+                let d = review.digest.clone();
+                let def = default_indices.clone();
+                let idx = proj.index;
+                let label = if proj.existing {
+                    if t.zh {
+                        format!("{}（已授权）", proj.name)
+                    } else {
+                        format!("{} (granted)", proj.name)
+                    }
+                } else {
+                    proj.name.clone()
+                };
+                proj_row = proj_row.child(
+                    row()
+                        .id(("rv-bot-proj", base_key | (idx as u64)))
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .gap(px(4.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(if checked {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("bg-surface")
+                        })
+                        .border_1()
+                        .border_color(if checked {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-default")
+                        })
+                        .when(locked_existing, |d| d.opacity(0.6))
+                        .when(!locked_existing, |button| {
+                            button
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_review_bot_project(
+                                        session_ix,
+                                        a.clone(),
+                                        d.clone(),
+                                        idx,
+                                        def.clone(),
+                                        cx,
+                                    );
+                                }))
+                        })
+                        .text_size(px(11.5))
+                        .text_color(if checked {
+                            t.c("control-on")
+                        } else {
+                            t.c("text-primary")
+                        })
+                        .child(icon(
+                            if checked {
+                                "CheckmarkSquare02Icon"
+                            } else {
+                                "SquareIcon"
+                            },
+                            12.5,
+                            if checked {
+                                t.c("control-on")
+                            } else {
+                                t.c("thread-muted")
+                            },
+                        ))
+                        .child(label),
+                );
+            }
+            bot_box = bot_box.child(proj_row);
+        }
+
+        if bot_target_needs_selection {
+            bot_box = bot_box.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("attention"))
+                    .child(t.tr(
+                        "Select at least one project or choose All projects before approving.",
+                        "请先至少选择一个项目，或切换为全部项目后再授权。",
+                    )),
+            );
+        }
+        card = card.child(bot_box);
+    }
+
+    if let Some(cfg) = review.bot_channel_reply.as_ref()
+        && cfg.editable
+        && card_controls_interactive
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let session_ix = opts.session_ix;
+        let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+        if let Some(input) = controls.and_then(|c| c.channel_text.as_ref()) {
+            let label = t.tr("Reply text", "回复内容");
+            card = card.child(
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.c("thread-muted"))
+                            .child(if t.zh {
+                                format!("编辑回复文本（最多 {} 字符）", cfg.max_chars)
+                            } else {
+                                format!("Edit reply text (up to {} chars)", cfg.max_chars)
+                            }),
+                    )
+                    .child(note_editor(input, label, opts.focused, t)),
+            );
+        } else {
+            let edit_label = t.tr("Edit reply text", "编辑回复内容");
+            let initial = cfg.initial_text.clone();
+            let d = review.digest.clone();
+            card = card.child(
+                row().w_full().justify_start().child(
+                    row()
+                        .id(("rv-chan-edit", key))
+                        .role(Role::Button)
+                        .aria_label(edit_label)
+                        .gap(px(4.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(t.c("bg-subtle"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(t.c("control-on"))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_review_channel_editor(
+                                session_ix,
+                                anchor.clone(),
+                                d.clone(),
+                                initial.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(edit_label),
+                ),
+            );
+        }
+    }
+
+    if let Some(cfg) = review.market_publish.as_ref()
+        && card_controls_interactive
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let session_ix = opts.session_ix;
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+        let mut pub_box = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(7.0))
+            .bg(t.c("bg-subtle"));
+        let mut has_pub_ui = false;
+
+        if cfg.can_choose_visibility {
+            has_pub_ui = true;
+            let chosen_vis = controls
+                .and_then(|c| c.market_visibility.as_deref())
+                .unwrap_or(&cfg.default_visibility);
+            let mut vis_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(5.0))
+                .items_center();
+            vis_row = vis_row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(format!(
+                        "{} ({}):",
+                        t.tr("Visibility", "可见性"),
+                        cfg.action
+                    )),
+            );
+            for (i, (vis, label)) in [
+                ("public", t.tr("Public", "公开")),
+                ("link", t.tr("Unlisted link", "仅链接可见")),
+                ("private", t.tr("Private", "私有")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = chosen_vis == vis;
+                let a = anchor.clone();
+                let d = review.digest.clone();
+                let v = vis.to_owned();
+                vis_row = vis_row.child(
+                    row()
+                        .id(("rv-mkt-vis", base_key | (i as u64)))
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .h(px(23.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("bg-surface")
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-default")
+                        })
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("text-primary")
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_review_market_visibility(
+                                session_ix,
+                                a.clone(),
+                                d.clone(),
+                                v.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(label),
+                );
+            }
+            pub_box = pub_box.child(vis_row);
+        }
+
+        if let Some(notes_input) = controls.and_then(|c| c.market_notes.as_ref()) {
+            has_pub_ui = true;
+            let notes_label = t.tr("Version notes", "版本说明");
+            pub_box = pub_box
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.c("thread-muted"))
+                        .child(if t.zh {
+                            format!("版本说明（最多 {} 字符）", cfg.max_notes_chars)
+                        } else {
+                            format!("Version notes (up to {} chars)", cfg.max_notes_chars)
+                        }),
+                )
+                .child(note_editor(notes_input, notes_label, opts.focused, t));
+            if let Some(handle_input) = controls.and_then(|c| c.market_handle.as_ref()) {
+                let handle_label = t.tr("Publisher handle", "发布者标识");
+                pub_box = pub_box
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.c("thread-muted"))
+                            .child(handle_label),
+                    )
+                    .child(note_editor(handle_input, handle_label, opts.focused, t));
+            }
+        } else if cfg.action == "publish" {
+            has_pub_ui = true;
+            let btn_label = if cfg.suggested_handle.is_some() {
+                t.tr("Edit notes & publisher handle", "编辑版本说明与发布者标识")
+            } else {
+                t.tr("Edit version notes", "编辑版本说明")
+            };
+            let a = anchor.clone();
+            let d = review.digest.clone();
+            let init_notes = cfg.initial_notes.clone();
+            let init_handle = cfg.suggested_handle.clone();
+            pub_box = pub_box.child(
+                row().w_full().justify_start().child(
+                    row()
+                        .id(("rv-mkt-edit", base_key))
+                        .role(Role::Button)
+                        .aria_label(btn_label)
+                        .h(px(23.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(t.c("control-on"))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_review_market_editor(
+                                CardTarget {
+                                    session_ix,
+                                    anchor: a.clone(),
+                                    digest: d.clone(),
+                                },
+                                init_notes.clone(),
+                                init_handle.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(btn_label),
+                ),
+            );
+        }
+
+        if has_pub_ui {
+            card = card.child(pub_box);
+        }
+    }
+
+    // macOS File Access quick OS actions (Open System Settings / Reopen Kettu)
+    if let Some(cfg) = review.file_access.as_ref()
+        && card_controls_interactive
+        && (cfg.can_open_settings || cfg.can_reopen || !cfg.is_mac_os)
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let session_ix = opts.session_ix;
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+        let mut fa_bar = row()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(6.0))
+            .items_center();
+        if cfg.can_open_settings {
+            let a = anchor.clone();
+            let d = review.digest.clone();
+            let lbl = t.tr("Open System Settings", "打开系统设置");
+            fa_bar = fa_bar.child(
+                row()
+                    .id(("rv-fa-settings", base_key))
+                    .role(Role::Button)
+                    .aria_label(lbl)
+                    .gap(px(4.0))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(t.c("control-on"))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.run_file_access_op(
+                            session_ix,
+                            a.clone(),
+                            d.clone(),
+                            "openSettings",
+                            cx,
+                        );
+                    }))
+                    .child(icon("ArrowUpRight01Icon", 12.0, t.c("control-on")))
+                    .child(lbl),
+            );
+        }
+        if cfg.can_reopen {
+            let a = anchor.clone();
+            let d = review.digest.clone();
+            let lbl = t.tr("Reopen Kettu", "重新打开 Kettu");
+            fa_bar = fa_bar.child(
+                row()
+                    .id(("rv-fa-reopen", base_key | 1))
+                    .role(Role::Button)
+                    .aria_label(lbl)
+                    .gap(px(4.0))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-primary"))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.run_file_access_op(session_ix, a.clone(), d.clone(), "reopen", cx);
+                    }))
+                    .child(icon("RefreshIcon", 12.0, t.c("text-secondary")))
+                    .child(lbl),
+            );
+        }
+        if !cfg.is_mac_os {
+            fa_bar = fa_bar.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(t.tr(
+                        "System Settings & Reopen apply on macOS only.",
+                        "系统设置与重新打开仅适用于 macOS。",
+                    )),
+            );
+        }
+        card = card.child(fa_bar);
+    }
+
+    // Escalated Bot work request: nested questions
+    if !review.work_questions.is_empty()
+        && card_controls_interactive
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let session_ix = opts.session_ix;
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 12);
+        let mut q_box = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(7.0))
+            .bg(t.c("bg-subtle"));
+
+        for (q_idx, q) in review.work_questions.iter().enumerate() {
+            let draft = controls.and_then(|c| c.work_answers.get(&q_idx));
+            let picked = draft.map(|d| d.choices.as_slice()).unwrap_or(&[]);
+            let mut item = col().w_full().min_w_0().gap(px(5.0)).child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(t.c("bg-surface"))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-secondary"))
+                            .child(q.header.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(t.ui - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .child(q.question.clone()),
+                    ),
+            );
+            if !q.options.is_empty() {
+                let mut opts_row = row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .items_center();
+                for (c_idx, opt) in q.options.iter().enumerate() {
+                    let active = picked.contains(&c_idx);
+                    let a = anchor.clone();
+                    let d = review.digest.clone();
+                    let multi = q.multi_select;
+                    let aria = match opt.description.as_deref() {
+                        Some(desc) if !desc.is_empty() => format!("{} — {desc}", opt.label),
+                        _ => opt.label.clone(),
+                    };
+                    opts_row = opts_row.child(
+                        row()
+                            .id((
+                                "rv-wq-opt",
+                                base_key | ((q_idx as u64) << 6) | (c_idx as u64),
+                            ))
+                            .role(Role::Button)
+                            .aria_label(aria)
+                            .gap(px(4.0))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(if active {
+                                t.c("control-on-tint")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                t.c("control-on")
+                            } else {
+                                t.c("border-default")
+                            })
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(if active {
+                                t.c("control-on")
+                            } else {
+                                t.c("text-primary")
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_work_question_choice(
+                                    CardTarget {
+                                        session_ix,
+                                        anchor: a.clone(),
+                                        digest: d.clone(),
+                                    },
+                                    q_idx,
+                                    c_idx,
+                                    multi,
+                                    cx,
+                                );
+                            }))
+                            .child(opt.label.clone()),
+                    );
+                }
+                item = item.child(opts_row);
+            }
+            if q.allows_text {
+                if let Some(input) = draft.and_then(|d| d.text.as_ref()) {
+                    let lbl = t.tr("Custom answer", "自定义回答");
+                    item = item.child(note_editor(input, lbl, opts.focused, t));
+                } else {
+                    let a = anchor.clone();
+                    let d = review.digest.clone();
+                    let secret = q.secret;
+                    let lbl = if secret {
+                        t.tr("Enter secret answer…", "输入敏感回答…")
+                    } else {
+                        t.tr("Write custom answer…", "填写自定义回答…")
+                    };
+                    item = item.child(
+                        row().w_full().justify_start().child(
+                            row()
+                                .id(("rv-wq-txt", base_key | (q_idx as u64)))
+                                .role(Role::Button)
+                                .aria_label(lbl)
+                                .h(px(23.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(t.c("bg-surface"))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(t.c("control-on"))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_work_question_text(
+                                        CardTarget {
+                                            session_ix,
+                                            anchor: a.clone(),
+                                            digest: d.clone(),
+                                        },
+                                        q_idx,
+                                        secret,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(lbl),
+                        ),
+                    );
+                }
+            }
+            q_box = q_box.child(item);
+        }
+        card = card.child(q_box);
+    }
+
+    // Escalated Bot work request: MCP elicitation (form or URL authorization)
+    if let Some(elic) = review.work_elicitation.as_ref()
+        && card_controls_interactive
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+    {
+        let session_ix = opts.session_ix;
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 12);
+        if elic.kind == "form" {
+            let mut f_box = col()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(t.c("bg-subtle"))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-secondary"))
+                        .child(if elic.message.is_empty() {
+                            elic.server.clone()
+                        } else {
+                            format!("{} · {}", elic.server, elic.message)
+                        }),
+                );
+
+            for (f_idx, field) in elic.fields.iter().enumerate() {
+                let title_text = if field.required {
+                    format!("{} *", field.title)
+                } else {
+                    field.title.clone()
+                };
+                let mut f_col = col().w_full().min_w_0().gap(px(4.0)).child(
+                    div()
+                        .text_size(px(t.ui - 1.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-primary"))
+                        .child(title_text),
+                );
+                if let Some(desc) = field.description.as_deref().filter(|s| !s.is_empty()) {
+                    f_col = f_col.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.c("thread-muted"))
+                            .child(desc.to_owned()),
+                    );
+                }
+                match field.field_type.as_str() {
+                    "boolean" => {
+                        let def = field.default_bool.unwrap_or(false);
+                        let val = controls
+                            .and_then(|c| c.work_form_bool.get(&field.key).copied())
+                            .unwrap_or(def);
+                        let a = anchor.clone();
+                        let d = review.digest.clone();
+                        let k = field.key.clone();
+                        let lbl = if val {
+                            t.tr("Yes (true)", "是（true）")
+                        } else {
+                            t.tr("No (false)", "否（false）")
+                        };
+                        f_col = f_col.child(
+                            row()
+                                .id(("rv-wf-bool", base_key | (f_idx as u64)))
+                                .role(Role::Button)
+                                .aria_label(lbl)
+                                .gap(px(5.0))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(if val {
+                                    t.c("control-on-tint")
+                                } else {
+                                    t.c("bg-surface")
+                                })
+                                .border_1()
+                                .border_color(if val {
+                                    t.c("control-on")
+                                } else {
+                                    t.c("border-default")
+                                })
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(if val {
+                                    t.c("control-on")
+                                } else {
+                                    t.c("text-primary")
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_work_form_bool(
+                                        session_ix,
+                                        a.clone(),
+                                        d.clone(),
+                                        k.clone(),
+                                        def,
+                                        cx,
+                                    );
+                                }))
+                                .child(lbl),
+                        );
+                    }
+                    "choice" | "choices" => {
+                        let multi = field.field_type == "choices";
+                        let defaults: Vec<String> = if multi {
+                            field.default_choices.clone()
+                        } else {
+                            field.default_text.clone().into_iter().collect()
+                        };
+                        let current = controls
+                            .and_then(|c| c.work_form_choices.get(&field.key).cloned())
+                            .unwrap_or_else(|| defaults.clone());
+                        let mut c_row = row()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .items_center();
+                        for (c_idx, ch) in field.choices.iter().enumerate() {
+                            let active = current.iter().any(|v| v == &ch.value);
+                            let a = anchor.clone();
+                            let d = review.digest.clone();
+                            let k = field.key.clone();
+                            let v = ch.value.clone();
+                            let defs = defaults.clone();
+                            c_row = c_row.child(
+                                row()
+                                    .id((
+                                        "rv-wf-ch",
+                                        base_key | ((f_idx as u64) << 6) | (c_idx as u64),
+                                    ))
+                                    .role(Role::Button)
+                                    .aria_label(ch.label.clone())
+                                    .h(px(23.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(if active {
+                                        t.c("control-on-tint")
+                                    } else {
+                                        t.c("bg-surface")
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        t.c("control-on")
+                                    } else {
+                                        t.c("border-default")
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(if active {
+                                        t.c("control-on")
+                                    } else {
+                                        t.c("text-primary")
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_work_form_choice(
+                                            CardTarget {
+                                                session_ix,
+                                                anchor: a.clone(),
+                                                digest: d.clone(),
+                                            },
+                                            WorkFormChoiceEdit {
+                                                key: k.clone(),
+                                                value: v.clone(),
+                                                multi,
+                                                defaults: defs.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child(ch.label.clone()),
+                            );
+                        }
+                        f_col = f_col.child(c_row);
+                    }
+                    _ => {
+                        if let Some(input) = controls.and_then(|c| c.work_form_text.get(&field.key))
+                        {
+                            let lbl = t.tr("Field value", "字段内容");
+                            f_col = f_col.child(note_editor(input, lbl, opts.focused, t));
+                        } else {
+                            let a = anchor.clone();
+                            let d = review.digest.clone();
+                            let k = field.key.clone();
+                            let init = field.default_text.clone();
+                            let ph = match field.format.as_deref() {
+                                Some(fmt) => format!("{} ({fmt})", field.title),
+                                None if field.field_type == "integer" => {
+                                    t.tr("Enter integer…", "输入整数…").to_owned()
+                                }
+                                None if field.field_type == "number" => {
+                                    t.tr("Enter number…", "输入数字…").to_owned()
+                                }
+                                _ => t.tr("Enter value…", "输入内容…").to_owned(),
+                            };
+                            let shown = init
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| ph.clone());
+                            f_col = f_col.child(
+                                row()
+                                    .id(("rv-wf-txt", base_key | (f_idx as u64)))
+                                    .role(Role::Button)
+                                    .aria_label(shown.clone())
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.c("bg-surface"))
+                                    .border_1()
+                                    .border_color(t.c("border-default"))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(if init.is_some() {
+                                        t.c("text-primary")
+                                    } else {
+                                        t.c("thread-muted")
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_work_form_text(
+                                            CardTarget {
+                                                session_ix,
+                                                anchor: a.clone(),
+                                                digest: d.clone(),
+                                            },
+                                            WorkFormTextEdit {
+                                                key: k.clone(),
+                                                initial: init.clone(),
+                                                placeholder: ph.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(shown),
+                            );
+                        }
+                    }
+                }
+                f_box = f_box.child(f_col);
+            }
+            card = card.child(f_box);
+        } else if elic.kind == "url" {
+            let origin_text = elic
+                .origin
+                .as_deref()
+                .unwrap_or_else(|| t.tr("Unsafe or unavailable origin", "不安全或不可用的来源"));
+            let hint = if elic.can_open {
+                t.tr(
+                    "Clicking Open will approve once and launch your system browser.",
+                    "点击打开将允许一次并启动系统浏览器完成授权。",
+                )
+            } else {
+                t.tr(
+                    "Opening external links is unavailable here; you can decline.",
+                    "当前环境不支持打开外部授权链接，可安全拒绝。",
+                )
+            };
+            card = card.child(
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(t.c("bg-subtle"))
+                    .child(
+                        div()
+                            .font_family(opts.code_family)
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-primary"))
+                            .child(format!("{} · {origin_text}", elic.server)),
+                    )
+                    .when(!elic.message.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(t.c("text-secondary"))
+                                .child(elic.message.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.c("thread-muted"))
+                            .child(hint),
+                    ),
+            );
+        }
+    }
+
+    // Expandable decision options section (with historical version switcher when history exists)
+    let mut viewing_old_decision = false;
     if !review.options.is_empty() {
         let toggle_key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
         let toggle_anchor = anchor_str.map(str::to_owned);
         let session_ix = opts.session_ix;
+        let viewing_ver = controls.and_then(|c| c.decision_view_version);
+        let history_snap = viewing_ver.and_then(|v| {
+            review
+                .decision_versions
+                .iter()
+                .find(|snap| snap.version == v)
+        });
+        viewing_old_decision = history_snap.is_some();
+        let shown_options: &[ReviewOption] = history_snap
+            .map(|snap| snap.options.as_slice())
+            .unwrap_or(review.options.as_slice());
+
         let opt_header = if options_expanded {
             if t.zh {
-                format!("收起 {} 个候选方案", review.options.len())
+                format!("收起 {} 个候选方案", shown_options.len())
             } else {
-                format!("Hide {} options", review.options.len())
+                format!("Hide {} options", shown_options.len())
             }
         } else if t.zh {
-            format!("展开 {} 个候选方案", review.options.len())
+            format!("展开 {} 个候选方案", shown_options.len())
         } else {
-            format!("Show {} options", review.options.len())
+            format!("Show {} options", shown_options.len())
         };
 
         let mut opt_section = col().w_full().min_w_0().gap(px(6.0));
+        if !review.decision_versions.is_empty()
+            && let Some(ver_anchor) = anchor_str.map(str::to_owned)
+        {
+            let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+            let mut ver_bar = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(5.0))
+                .items_center();
+            ver_bar = ver_bar.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(t.tr("Versions:", "版本切换：")),
+            );
+            for (i, snap) in review.decision_versions.iter().enumerate() {
+                let active = history_snap.is_some_and(|s| s.version == snap.version);
+                let a = ver_anchor.clone();
+                let d = review.digest.clone();
+                let ver = snap.version;
+                let lbl = format!("v{ver}");
+                ver_bar = ver_bar.child(
+                    row()
+                        .id(("rv-dec-ver", base_key | (i as u64)))
+                        .role(Role::Button)
+                        .aria_label(lbl.clone())
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("bg-subtle")
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-default")
+                        })
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("text-secondary")
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_review_decision_version(
+                                session_ix,
+                                a.clone(),
+                                d.clone(),
+                                Some(ver),
+                                cx,
+                            );
+                        }))
+                        .child(lbl),
+                );
+            }
+            let cur_ver = review.version.unwrap_or(1);
+            let cur_active = history_snap.is_none();
+            let cur_lbl = if t.zh {
+                format!("v{cur_ver}（当前）")
+            } else {
+                format!("v{cur_ver} (current)")
+            };
+            let a = ver_anchor.clone();
+            let d = review.digest.clone();
+            ver_bar = ver_bar.child(
+                row()
+                    .id(("rv-dec-ver-cur", base_key))
+                    .role(Role::Button)
+                    .aria_label(cur_lbl.clone())
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(if cur_active {
+                        t.c("control-on-tint")
+                    } else {
+                        t.c("bg-subtle")
+                    })
+                    .border_1()
+                    .border_color(if cur_active {
+                        t.c("control-on")
+                    } else {
+                        t.c("border-default")
+                    })
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(if cur_active {
+                        t.c("control-on")
+                    } else {
+                        t.c("text-secondary")
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_review_decision_version(
+                            session_ix,
+                            a.clone(),
+                            d.clone(),
+                            None,
+                            cx,
+                        );
+                    }))
+                    .child(cur_lbl),
+            );
+            opt_section = opt_section.child(ver_bar);
+        }
+
+        if let Some(snap) = history_snap {
+            let (hist_status, _, _) = status_badge(ReviewKind::Decision, snap.status, t);
+            let cur_ver = review.version.unwrap_or(1);
+            let back_label = if t.zh {
+                format!("返回最新 v{cur_ver}")
+            } else {
+                format!("Back to v{cur_ver}")
+            };
+            let back_anchor = anchor_str.map(str::to_owned);
+            let back_digest = review.digest.clone();
+            let back_key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+            opt_section = opt_section.child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .items_center()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(t.c("bg-subtle"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(t.c("thread-muted"))
+                            .child(format!(
+                                "v{} · {} · {} — {}",
+                                snap.version, snap.title, hist_status, snap.summary
+                            )),
+                    )
+                    .when_some(back_anchor, |r, a| {
+                        r.child(
+                            row()
+                                .id(("rv-dec-back", back_key))
+                                .role(Role::Button)
+                                .aria_label(back_label.clone())
+                                .flex_none()
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(5.0))
+                                .bg(t.c("bg-surface"))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(t.c("control-on"))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_review_decision_version(
+                                        session_ix,
+                                        a.clone(),
+                                        back_digest.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                                .child(back_label),
+                        )
+                    }),
+            );
+        }
+
         if toggle_anchor.is_some() {
             opt_section = opt_section.child(
                 row()
@@ -1826,7 +3702,8 @@ pub(crate) fn render_card(
         }
 
         if options_expanded {
-            let can_select = pending
+            let can_select = history_snap.is_none()
+                && pending
                 && opts.live_ready
                 && anchor_str.is_some()
                 && opts.focused
@@ -1841,15 +3718,20 @@ pub(crate) fn render_card(
                 .border_color(t.c("border-subtle"))
                 .p(px(8.0))
                 .gap(px(6.0));
-            for (idx, option) in review.options.iter().enumerate() {
-                let is_sel = selected_option == Some(option.id.as_str());
+            let shown_ver = history_snap.map(|s| s.version);
+            for (idx, option) in shown_options.iter().enumerate() {
+                let is_sel = history_snap.is_none() && selected_option == Some(option.id.as_str());
                 opt_box = opt_box.child(render_option_row(
-                    option,
-                    is_sel,
-                    can_select,
-                    review.digest.clone(),
+                    OptionRowProps {
+                        option,
+                        selected: is_sel,
+                        interactive: can_select,
+                        digest: review.digest.clone(),
+                        view_version: shown_ver,
+                        idx,
+                    },
+                    state,
                     &opts,
-                    idx,
                     cx,
                 ));
             }
@@ -1940,8 +3822,15 @@ pub(crate) fn render_card(
         let close_anchor = anchor.clone();
         let submit_digest = review.digest.clone();
         let is_revise = draft.mode == NoteMode::Revise;
+        let work_note_opt = if review.kind == ReviewKind::BotWorkRequest {
+            controls.and_then(|c| c.work_note_option_id.clone())
+        } else {
+            None
+        };
         let field_label = if is_revise {
             t.tr("Revision feedback (required)", "修改要求（必填）")
+        } else if work_note_opt.is_some() {
+            t.tr("Feedback note (optional)", "回复说明（可选）")
         } else {
             t.tr("Optional note for your decision", "附加备注（可选）")
         };
@@ -2014,6 +3903,57 @@ pub(crate) fn render_card(
                                     t.tr("Hide note", "收起备注")
                                 }),
                         )
+                        .when_some(work_note_opt, |d, opt_id| {
+                            let send_label = t.tr("Send response", "发送回复");
+                            let send_anchor = anchor.clone();
+                            let send_digest = submit_digest.clone();
+                            d.child(
+                                row()
+                                    .id(("rv-work-note-send", key))
+                                    .role(Role::Button)
+                                    .aria_label(send_label)
+                                    .gap(px(5.0))
+                                    .h(px(26.0))
+                                    .px(px(11.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.c("control-on"))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("primary-foreground"))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let Some(note) = this.read_optional_review_note(
+                                            session_ix,
+                                            &send_anchor,
+                                            &send_digest,
+                                            cx,
+                                        ) else {
+                                            return;
+                                        };
+                                        this.send_review_decision(
+                                            ReviewDecisionRequest {
+                                                session_ix,
+                                                msg_ix,
+                                                anchor: send_anchor.clone(),
+                                                digest: send_digest.clone(),
+                                                decision: ReviewDecision::Pick,
+                                                option_id: Some(opt_id.clone()),
+                                                note,
+                                                action_id: None,
+                                                state: None,
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon("Tick02Icon", 12.5, t.c("primary-foreground")))
+                                    .child(send_label),
+                            )
+                        })
                         .when(is_revise, |d| {
                             let send_label = t.tr("Send revision", "提交修改要求");
                             d.child(
@@ -2053,6 +3993,552 @@ pub(crate) fn render_card(
         );
     }
 
+    // Structured Bot delivery checks, rule, and pipeline steps
+    if let Some(cfg) = review.bot_delivery.as_ref()
+        && (!cfg.checks.is_empty()
+            || !cfg.steps.is_empty()
+            || cfg.rule.is_some()
+            || cfg.no_rule
+            || cfg.stuck_step.is_some())
+    {
+        let mut dl_box = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(7.0))
+            .bg(t.c("bg-subtle"));
+
+        if !cfg.checks.is_empty() {
+            let mut chk_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(6.0))
+                .items_center();
+            for chk in &cfg.checks {
+                let text = match chk.count {
+                    Some(n) => format!("{} ({n})", chk.name),
+                    None => chk.name.clone(),
+                };
+                let color = if chk.ok {
+                    t.c("success")
+                } else {
+                    t.c("danger")
+                };
+                chk_row = chk_row.child(
+                    row()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .text_size(px(11.0))
+                        .text_color(color)
+                        .child(icon(
+                            if chk.ok { "Tick02Icon" } else { "Cancel01Icon" },
+                            11.5,
+                            color,
+                        ))
+                        .child(text),
+                );
+            }
+            if let Some(ms) = cfg.checks_ms.filter(|&m| m > 0) {
+                let dur = if ms >= 1000 {
+                    format!("{:.1}s", ms as f64 / 1000.0)
+                } else {
+                    format!("{ms}ms")
+                };
+                chk_row = chk_row.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.c("thread-muted"))
+                        .child(dur),
+                );
+            }
+            dl_box = dl_box.child(chk_row);
+        }
+
+        if let Some(rule) = cfg.rule.as_deref() {
+            dl_box = dl_box.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-secondary"))
+                    .child(if t.zh {
+                        format!("交付规则：{rule}")
+                    } else {
+                        format!("Delivery rule: {rule}")
+                    }),
+            );
+        } else if cfg.no_rule {
+            dl_box = dl_box.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "No automatic delivery rule for this project. Choose how to handle the worktree changes below.",
+                        "此项目未配置自动交付规则，请在下方选择如何处理工作树中的代码更改。",
+                    )),
+            );
+        }
+
+        if !cfg.steps.is_empty() {
+            let mut steps_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(5.0))
+                .items_center();
+            for step in &cfg.steps {
+                let label = match step.kind.as_str() {
+                    "push" => t.tr("Push", "推送").to_owned(),
+                    "pr" => match step.pr {
+                        Some(n) => format!("PR #{n}"),
+                        None => t.tr("Open PR", "创建 PR").to_owned(),
+                    },
+                    "ci" => match (step.state.as_str(), step.passed, step.total) {
+                        ("running", Some(p), Some(tot)) => format!("CI {p}/{tot}"),
+                        _ => "CI".to_owned(),
+                    },
+                    "merge" => match step.into.as_deref().or(cfg.base.as_deref()) {
+                        Some(b) => {
+                            if t.zh {
+                                format!("合并到 {b}")
+                            } else {
+                                format!("Merge → {b}")
+                            }
+                        }
+                        None => t.tr("Merge", "合并").to_owned(),
+                    },
+                    "cleanup" => t.tr("Cleanup", "清理工作树").to_owned(),
+                    other => other.to_owned(),
+                };
+                let (glyph, color) = match step.state.as_str() {
+                    "done" => ("Tick02Icon", t.c("success")),
+                    "failed" => ("Cancel01Icon", t.c("danger")),
+                    "running" => ("Clock01Icon", t.c("control-on")),
+                    _ => ("Clock01Icon", t.c("thread-muted")),
+                };
+                steps_row = steps_row.child(
+                    row()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .text_size(px(11.0))
+                        .text_color(color)
+                        .child(icon(glyph, 11.0, color))
+                        .child(label),
+                );
+            }
+            dl_box = dl_box.child(steps_row);
+        }
+
+        if let Some(stuck) = cfg.stuck_step.as_deref() {
+            let text = if cfg.stuck_failed {
+                if t.zh {
+                    format!("交付步骤“{stuck}”失败，可在下方重新选择合并、创建 PR 或丢弃。")
+                } else {
+                    format!(
+                        "Delivery step \"{stuck}\" failed. Choose Merge, Push & PR, or Discard below."
+                    )
+                }
+            } else if t.zh {
+                format!("交付停留在“{stuck}”步骤，可在下方手动完成或丢弃。")
+            } else {
+                format!(
+                    "Delivery stopped at \"{stuck}\". Choose an action below to finish or discard."
+                )
+            };
+            dl_box = dl_box.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("danger"))
+                    .child(text),
+            );
+        }
+
+        card = card.child(dl_box);
+    }
+
+    // HandoffResultCard: rich Bot handoff return card (result, files, duration, privacy footer)
+    if let Some(hr) = review.bot_handoff_result.as_ref() {
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+        let session_ix = opts.session_ix;
+        let links_interactive = opts.live_ready && anchor_str.is_some() && opts.focused;
+        let open_bot_anchor = anchor_str.map(str::to_owned);
+        let open_bot_digest = review.digest.clone();
+        let status_verb = if hr.failed {
+            t.tr("failed on", "执行失败：")
+        } else {
+            t.tr("replied on", "已回复：")
+        };
+        let mut hr_box = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(9.0))
+            .rounded(px(7.0))
+            .bg(t.c("bg-subtle"))
+            .border_1()
+            .border_color(if hr.failed {
+                t.c("danger").opacity(0.45)
+            } else {
+                t.c("border-subtle")
+            });
+
+        hr_box = hr_box.child(
+            row()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .items_center()
+                        .child(
+                            row()
+                                .id(("rv-hr-bot", base_key))
+                                .role(Role::Button)
+                                .aria_label(hr.bot_name.clone())
+                                .gap(px(4.0))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(t.c("bg-surface"))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .text_size(px(t.ui - 0.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("control-on"))
+                                .when(links_interactive, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.border_color(t.c("control-on")))
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(a) = open_bot_anchor.clone() {
+                                                this.open_review_bot_link(
+                                                    CardTarget {
+                                                        session_ix,
+                                                        anchor: a,
+                                                        digest: open_bot_digest.clone(),
+                                                    },
+                                                    "open_bot".into(),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                })
+                                .child(icon("BotIcon", 12.0, t.c("control-on")))
+                                .child(hr.bot_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 0.5))
+                                .text_color(if hr.failed {
+                                    t.c("danger")
+                                } else {
+                                    t.c("text-secondary")
+                                })
+                                .child(format!("{status_verb} {}", hr.title)),
+                        ),
+                )
+                .when(hr.took_ms > 0, |r| {
+                    r.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(t.c("thread-muted"))
+                            .child(format_handoff_duration(hr.took_ms, t.zh)),
+                    )
+                }),
+        );
+
+        if let Some(body) = hr.result.as_deref().filter(|s| !s.is_empty()) {
+            hr_box = hr_box.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(t.c("bg-surface"))
+                    .text_size(px(t.ui - 0.5))
+                    .text_color(if hr.failed {
+                        t.c("danger")
+                    } else {
+                        t.c("text-primary")
+                    })
+                    .child(body.to_owned()),
+            );
+            if hr.result_truncated {
+                hr_box = hr_box.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.c("thread-muted"))
+                        .child(t.tr(
+                            "Long handoff result clipped in preview.",
+                            "较长的交接结果已在预览中截断。",
+                        )),
+                );
+            }
+        } else {
+            hr_box = hr_box.child(
+                div()
+                    .text_size(px(t.ui - 1.0))
+                    .text_color(t.c("thread-muted"))
+                    .child(t.tr("No text returned.", "未返回文本内容。")),
+            );
+        }
+
+        if !hr.files.is_empty() {
+            let mut files_row = row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(6.0))
+                .items_center();
+            for file in &hr.files {
+                let file_anchor = anchor_str.map(str::to_owned);
+                let file_digest = review.digest.clone();
+                let file_key = format!("handoff_file:{}", file.index);
+                let glyph = if file.is_image {
+                    "Image01Icon"
+                } else {
+                    "File02Icon"
+                };
+                let size_str = format_handoff_bytes(file.bytes);
+                files_row = files_row.child(
+                    row()
+                        .id(("rv-hr-file", base_key | (file.index as u64)))
+                        .role(Role::Button)
+                        .aria_label(format!("{} ({size_str})", file.name))
+                        .gap(px(5.0))
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-primary"))
+                        .when(links_interactive, |btn| {
+                            btn.cursor_pointer()
+                                .hover(|s| s.border_color(t.c("control-on")))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(a) = file_anchor.clone() {
+                                        this.open_review_bot_link(
+                                            CardTarget {
+                                                session_ix,
+                                                anchor: a,
+                                                digest: file_digest.clone(),
+                                            },
+                                            file_key.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }))
+                        })
+                        .child(icon(glyph, 12.5, t.c("control-on")))
+                        .child(file.name.clone())
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.c("thread-muted"))
+                                .child(size_str),
+                        ),
+                );
+            }
+            hr_box = hr_box.child(files_row);
+        }
+
+        let privacy_note = if t.zh {
+            format!(
+                "仅你可见此交接结果；{} 的其余内容不会暴露给当前会话。",
+                hr.bot_name
+            )
+        } else {
+            format!(
+                "Only you see this result; nothing else from {} is shared with this session.",
+                hr.bot_name
+            )
+        };
+        hr_box = hr_box.child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(5.0))
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(t.c("thread-muted"))
+                .child(icon("LockIcon", 11.5, t.c("thread-muted")))
+                .child(div().flex_1().min_w_0().child(privacy_note)),
+        );
+
+        card = card.child(hr_box);
+    }
+
+    // Bot navigation & session links (Open Bot, Open work session, Copy as my session, job rows)
+    if !review.bot_links.is_empty() && review.bot_handoff_result.is_none() {
+        let base_key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8);
+        let session_ix = opts.session_ix;
+        let links_interactive = opts.live_ready && anchor_str.is_some() && opts.focused;
+        let mut links_col = col().w_full().min_w_0().gap(px(5.0));
+        for (idx, link) in review.bot_links.iter().enumerate() {
+            let can_click = link.clickable && links_interactive;
+            let click_anchor = anchor_str.map(str::to_owned);
+            let click_digest = review.digest.clone();
+            let click_key = link.key.clone();
+            let prefix = match (review.kind, link.kind.as_str()) {
+                (ReviewKind::BotWorkRequest, "session") => t.tr("Work session:", "来源工作会话："),
+                (_, "memory") => t.tr("Open in Memory:", "查看 / 编辑记忆："),
+                (_, "bot") => t.tr("Open Bot:", "打开 Bot："),
+                (_, "copy_session" | "edit_bot_create") => "",
+                _ => t.tr("Session:", "打开会话："),
+            };
+            let title_text = if link.kind == "copy_session" {
+                t.tr("Copy as my session", "复制为我的会话").to_owned()
+            } else if link.kind == "edit_bot_create" {
+                t.tr("Edit first", "先编辑再创建").to_owned()
+            } else if prefix.is_empty() {
+                link.label.clone()
+            } else {
+                format!("{prefix} {}", link.label)
+            };
+            let glyph = match link.kind.as_str() {
+                "memory" => "AiBrain01Icon",
+                "bot" => "BotIcon",
+                "copy_session" => "Copy01Icon",
+                "edit_bot_create" => "Edit02Icon",
+                _ => "ArrowUpRight01Icon",
+            };
+            links_col = links_col.child(
+                row()
+                    .id(("rv-bot-link", base_key | (idx as u64)))
+                    .role(Role::Button)
+                    .aria_label(title_text.clone())
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .when(can_click, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.border_color(t.c("control-on")))
+                            .when(opts.focused, |b| {
+                                b.focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(a) = click_anchor.clone() {
+                                    this.open_review_bot_link(
+                                        CardTarget {
+                                            session_ix,
+                                            anchor: a,
+                                            digest: click_digest.clone(),
+                                        },
+                                        click_key.clone(),
+                                        cx,
+                                    );
+                                }
+                            }))
+                    })
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(icon(
+                                glyph,
+                                13.0,
+                                if can_click {
+                                    t.c("control-on")
+                                } else {
+                                    t.c("thread-muted")
+                                },
+                            ))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(t.ui - 0.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if can_click {
+                                                t.c("text-primary")
+                                            } else {
+                                                t.c("thread-muted")
+                                            })
+                                            .child(title_text),
+                                    )
+                                    .when_some(
+                                        link.meta.as_deref().filter(|s| !s.is_empty()),
+                                        |c, meta| {
+                                            c.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.c("thread-muted"))
+                                                    .child(meta.to_owned()),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    )
+                    .when_some(link.status.as_deref().filter(|s| !s.is_empty()), |r, st| {
+                        r.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(t.c("bg-surface"))
+                                .text_size(px(10.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(st.to_owned()),
+                        )
+                    }),
+            );
+        }
+        card = card.child(links_col);
+    }
+
     // Unsupported / incomplete scope notice (omit legacy UnsupportedKind when HTML window entry is active)
     if let Some(reason) = review.unsupported
         && !(html_openable && reason == ReviewUnsupported::UnsupportedKind)
@@ -2079,11 +4565,6 @@ pub(crate) fn render_card(
         let retry_option = selected_option.map(str::to_owned);
         let session_ix = opts.session_ix;
         let msg_ix = opts.msg_ix;
-        let retry_needs_confirm = review
-            .actions
-            .iter()
-            .find(|a| a.id == retry_decision)
-            .is_some_and(|a| a.confirm);
         let is_html_card = review.kind == ReviewKind::Genui
             && active_genui.is_some_and(|g| g.mode == GenUiMode::Html);
         let can_retry = opts.live_ready
@@ -2143,11 +4624,11 @@ pub(crate) fn render_card(
                                     return;
                                 };
                                 if retry_decision == ReviewDecision::Revise {
-                                    this.open_review_note(
+                                    this.handle_review_revise_click(
                                         session_ix,
+                                        msg_ix,
                                         anchor,
                                         retry_digest.clone(),
-                                        NoteMode::Revise,
                                         window,
                                         cx,
                                     );
@@ -2163,32 +4644,40 @@ pub(crate) fn render_card(
                                     );
                                     return;
                                 }
-                                if retry_needs_confirm {
-                                    this.arm_review_confirm(
+                                let note = if matches!(
+                                    retry_decision,
+                                    ReviewDecision::Pick | ReviewDecision::None
+                                ) {
+                                    let Some(note) = this.read_optional_review_note(
                                         session_ix,
-                                        anchor,
-                                        retry_digest.clone(),
-                                        retry_decision,
-                                        retry_option.clone(),
+                                        &anchor,
+                                        &retry_digest,
                                         cx,
-                                    );
+                                    ) else {
+                                        return;
+                                    };
+                                    note
                                 } else {
-                                    this.send_review_decision(
-                                        ReviewDecisionRequest {
-                                            session_ix,
-                                            msg_ix,
-                                            anchor,
-                                            digest: retry_digest.clone(),
-                                            decision: retry_decision,
-                                            confirmed: false,
-                                            option_id: None,
-                                            note: None,
-                                            action_id: None,
-                                            state: None,
+                                    None
+                                };
+                                this.send_review_decision(
+                                    ReviewDecisionRequest {
+                                        session_ix,
+                                        msg_ix,
+                                        anchor,
+                                        digest: retry_digest.clone(),
+                                        decision: retry_decision,
+                                        option_id: if retry_decision == ReviewDecision::Pick {
+                                            retry_option.clone()
+                                        } else {
+                                            None
                                         },
-                                        cx,
-                                    );
-                                }
+                                        note,
+                                        action_id: None,
+                                        state: None,
+                                    },
+                                    cx,
+                                );
                             }))
                             .child(icon("RefreshIcon", 12.0, t.c("text-secondary")))
                             .child(retry_label),
@@ -2197,10 +4686,41 @@ pub(crate) fn render_card(
         );
     }
 
-    // Footer: loading, awaiting host sync, HTML window lifecycle / confirmation, 2-step confirmation bar, or action buttons
-    if in_flight || matches!(html_view, Some(HtmlCardView::Answering(_))) {
+    if review.kind == ReviewKind::ProblemReport && pending && state.is_remote_workspace() {
+        card = card.child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
+                .items_center()
+                .text_size(px(t.ui - 1.0))
+                .text_color(t.c("thread-muted"))
+                .child(icon("InformationCircleIcon", 13.0, t.c("thread-muted")))
+                .child(div().flex_1().min_w_0().child(t.tr(
+                    "Problem reports can only be sent or saved from a local workspace. You can choose Don't send.",
+                    "问题报告仅支持在本地工作区发送或保存，可选择暂不发送。",
+                ))),
+        );
+    }
+
+    // Footer: loading, awaiting host sync, HTML window lifecycle, or direct action buttons
+    if report_dialog_open {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(px(6.0))
+                .items_center()
+                .text_size(px(t.ui - 1.0))
+                .text_color(t.c("thread-muted"))
+                .child(icon("Clock01Icon", 13.0, t.c("control-on")))
+                .child(t.tr(
+                    "Choose where to save the report locally…",
+                    "请选择本地路径保存问题报告…",
+                )),
+        );
+    } else if in_flight || matches!(html_view, Some(HtmlCardView::Answering(_))) {
         let busy_text = if matches!(html_view, Some(HtmlCardView::Answering(_))) {
-            t.tr("Submitting confirmed result…", "正在提交已确认结果…")
+            t.tr("Submitting card result…", "正在回传卡片结果…")
         } else {
             t.tr("Submitting decision…", "正在提交到主机…")
         };
@@ -2236,8 +4756,8 @@ pub(crate) fn render_card(
         let is_open = matches!(html_view, Some(HtmlCardView::WindowOpen));
         let status_label = if is_open {
             t.tr(
-                "Isolated interactive window is open — complete or cancel there, then confirm here.",
-                "独立交互窗口已打开 — 请在窗口中操作后回到此处确认或取消。",
+                "Isolated interactive window is open — submit, save, or close there.",
+                "独立交互窗口已打开 — 请在窗口中提交、保存或关闭。",
             )
         } else {
             t.tr(
@@ -2299,255 +4819,10 @@ pub(crate) fn render_card(
                         .child(abort_label),
                 ),
         );
-    } else if let Some(HtmlCardView::Confirming(action)) = html_view
-        && let Some(anchor) = anchor_str.map(str::to_owned)
-        && opts.live_ready
-        && html_openable
+    } else if (!review.actions.is_empty() && !viewing_old_decision)
+        || html_openable
+        || active_genui.is_some_and(|g| g.can_promote)
     {
-        card = card.child(render_html_confirm_box(
-            action,
-            anchor,
-            review.digest.clone(),
-            narrow,
-            &opts,
-            cx,
-        ));
-    } else if let Some(armed_confirm) = armed
-        && let Some(anchor) = anchor_str.map(str::to_owned)
-        && opts.live_ready
-    {
-        let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
-        let session_ix = opts.session_ix;
-        let msg_ix = opts.msg_ix;
-        let cancel_anchor = anchor.clone();
-        let confirm_digest = review.digest.clone();
-        let armed_decision = armed_confirm.decision;
-        let armed_option = armed_confirm.option_id.clone();
-        let is_danger = review
-            .actions
-            .iter()
-            .find(|a| a.id == armed_decision)
-            .is_some_and(|a| a.style == ReviewActionStyle::Danger)
-            || (armed_decision == ReviewDecision::Submit
-                && active_genui.is_some_and(|g| {
-                    armed_option.as_deref().is_some_and(|id| {
-                        g.submit_actions
-                            .iter()
-                            .any(|a| a.action_id == id && a.variant == GenUiButtonVariant::Danger)
-                    })
-                }))
-            || review.risk == ReviewRisk::High;
-        let cancel_label = t.tr("Cancel", "取消");
-        let ok_label: String = if armed_decision == ReviewDecision::Submit {
-            active_genui
-                .and_then(|g| {
-                    armed_option
-                        .as_deref()
-                        .and_then(|id| g.submit_actions.iter().find(|a| a.action_id == id))
-                })
-                .map(|a| a.label.clone())
-                .unwrap_or_else(|| action_label(review, armed_decision, t).to_owned())
-        } else {
-            action_label(review, armed_decision, t).to_owned()
-        };
-
-        let mut confirm_box = col()
-            .w_full()
-            .min_w_0()
-            .gap(px(8.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(7.0))
-            .bg(t.c("bg-subtle"))
-            .border_1()
-            .border_color(if is_danger {
-                t.c("danger").opacity(0.45)
-            } else {
-                t.c("attention").opacity(0.45)
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(px(t.ui - 0.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("text-primary"))
-                    .child(confirm_prompt(
-                        review,
-                        active_genui,
-                        armed_decision,
-                        armed_option.as_deref(),
-                        t,
-                    )),
-            );
-
-        if armed_decision == ReviewDecision::Submit {
-            let mut ans_box = col()
-                .w_full()
-                .min_w_0()
-                .rounded(px(6.0))
-                .bg(t.c("bg-surface"))
-                .border_1()
-                .border_color(t.c("border-subtle"))
-                .px(px(9.0))
-                .py(px(7.0))
-                .gap(px(4.0));
-            if armed_confirm.genui_answers.is_empty() {
-                ans_box = ans_box.child(
-                    div()
-                        .text_size(px(t.ui - 1.0))
-                        .text_color(t.c("thread-muted"))
-                        .child(t.tr(
-                            "No form values attached — only this action will be sent.",
-                            "无附带表单字段 — 仅发送此操作。",
-                        )),
-                );
-            } else {
-                for (lbl, val) in &armed_confirm.genui_answers {
-                    ans_box = ans_box.child(
-                        row()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(8.0))
-                            .items_start()
-                            .child(
-                                div()
-                                    .w(px(if narrow { 92.0 } else { 124.0 }))
-                                    .flex_none()
-                                    .text_size(px(t.ui - 1.0))
-                                    .text_color(t.c("thread-muted"))
-                                    .child(lbl.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(t.ui - 1.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("text-primary"))
-                                    .child(val.clone()),
-                            ),
-                    );
-                }
-            }
-            confirm_box = confirm_box.child(ans_box);
-        }
-
-        card = card.child(
-            confirm_box.child(
-                row()
-                    .w_full()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        row()
-                            .id(("rv-cancel", key))
-                            .role(Role::Button)
-                            .aria_label(cancel_label)
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
-                            .bg(t.c("bg-surface"))
-                            .border_1()
-                            .border_color(t.c("border-default"))
-                            .cursor_pointer()
-                            .text_size(px(t.ui - 0.5))
-                            .text_color(t.c("text-primary"))
-                            .when(opts.focused, |b| {
-                                b.focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.cancel_review_confirm(session_ix, &cancel_anchor, cx);
-                            }))
-                            .child(cancel_label),
-                    )
-                    .child(
-                        row()
-                            .id(("rv-confirm", key))
-                            .role(Role::Button)
-                            .aria_label(ok_label.clone())
-                            .gap(px(5.0))
-                            .h(px(28.0))
-                            .px(px(12.0))
-                            .rounded(px(6.0))
-                            .bg(if is_danger {
-                                t.c("danger")
-                            } else {
-                                t.c("control-on")
-                            })
-                            .cursor_pointer()
-                            .text_size(px(t.ui - 0.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("primary-foreground"))
-                            .when(opts.focused, |b| {
-                                b.focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if armed_decision == ReviewDecision::Submit {
-                                    if let Some(action_id) = armed_option.clone() {
-                                        this.confirm_genui_submit(
-                                            session_ix,
-                                            msg_ix,
-                                            anchor.clone(),
-                                            confirm_digest.clone(),
-                                            action_id,
-                                            cx,
-                                        );
-                                    }
-                                    return;
-                                }
-                                let note = if matches!(
-                                    armed_decision,
-                                    ReviewDecision::Pick | ReviewDecision::None
-                                ) {
-                                    let Some(note) = this.read_optional_review_note(
-                                        session_ix,
-                                        &anchor,
-                                        &confirm_digest,
-                                        cx,
-                                    ) else {
-                                        return;
-                                    };
-                                    note
-                                } else {
-                                    None
-                                };
-                                this.send_review_decision(
-                                    ReviewDecisionRequest {
-                                        session_ix,
-                                        msg_ix,
-                                        anchor: anchor.clone(),
-                                        digest: confirm_digest.clone(),
-                                        decision: armed_decision,
-                                        confirmed: true,
-                                        option_id: armed_option.clone(),
-                                        note,
-                                        action_id: None,
-                                        state: None,
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .child(icon("Tick02Icon", 13.0, t.c("primary-foreground")))
-                            .child(ok_label),
-                    ),
-            ),
-        );
-    } else if !review.actions.is_empty() || html_openable {
         let disabled = !opts.live_ready || anchor_str.is_none() || !opts.focused;
         let selected_owned = selected_option.map(str::to_owned);
         let mut bar = row().w_full().flex_wrap().justify_end().gap(px(8.0));
@@ -2555,13 +4830,27 @@ pub(crate) fn render_card(
         if review.kind == ReviewKind::Genui
             && let Some(genui) = active_genui
         {
-            if html_openable {
+            if let Some(mode) = html_open_mode {
                 let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
                 let session_ix = opts.session_ix;
                 let msg_ix = opts.msg_ix;
                 let open_anchor = anchor_str.map(str::to_owned);
                 let open_digest = review.digest.clone();
-                let open_label = t.tr("Open interactive card", "打开交互卡片");
+                let is_ro = mode == HtmlOpenMode::ReadOnly;
+                let open_label = if is_ro {
+                    t.tr("View card", "查看卡片")
+                } else {
+                    t.tr("Open interactive card", "打开交互卡片")
+                };
+                let (open_bg, open_fg, open_border) = if is_ro {
+                    (t.c("bg-subtle"), t.c("text-primary"), t.c("border-default"))
+                } else {
+                    (
+                        t.c("control-on"),
+                        t.c("primary-foreground"),
+                        t.c("control-on"),
+                    )
+                };
                 let open_disabled = disabled || other_html_busy;
                 bar = bar.child(
                     row()
@@ -2572,12 +4861,12 @@ pub(crate) fn render_card(
                         .h(px(28.0))
                         .px(px(11.0))
                         .rounded(px(6.0))
-                        .bg(t.c("control-on"))
+                        .bg(open_bg)
                         .border_1()
-                        .border_color(t.c("control-on"))
+                        .border_color(open_border)
                         .text_size(px(t.ui - 0.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("primary-foreground"))
+                        .text_color(open_fg)
                         .when(open_disabled, |d| d.opacity(0.45))
                         .when(!open_disabled, |d| {
                             d.cursor_pointer()
@@ -2604,9 +4893,84 @@ pub(crate) fn render_card(
                                     }
                                 }))
                         })
-                        .child(icon("ArrowUpRight01Icon", 13.0, t.c("primary-foreground")))
+                        .child(icon("ArrowUpRight01Icon", 13.0, open_fg))
                         .child(open_label),
                 );
+            }
+
+            if genui.can_promote && !genui.has_artifact {
+                let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+                let session_ix = opts.session_ix;
+                let msg_ix = opts.msg_ix;
+                let promote_anchor = anchor_str.map(str::to_owned);
+                let promote_digest = review.digest.clone();
+                let promote_label = t.tr("Save as artifact", "保存为产物");
+                bar = bar.child(
+                    row()
+                        .id(("rv-g-promote", key))
+                        .role(Role::Button)
+                        .aria_label(promote_label)
+                        .gap(px(5.0))
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(t.c("bg-subtle"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-primary"))
+                        .when(disabled, |d| d.opacity(0.45))
+                        .when(!disabled, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .when(opts.focused, |b| {
+                                    b.focusable()
+                                        .tab_stop(true)
+                                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(a) = promote_anchor.clone() {
+                                        this.promote_genui_artifact(
+                                            session_ix,
+                                            msg_ix,
+                                            a,
+                                            promote_digest.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }))
+                        })
+                        .child(icon("Layers01Icon", 13.0, t.c("text-primary")))
+                        .child(promote_label),
+                );
+            }
+
+            if genui.has_artifact
+                && let Some((idx, open_action)) = review
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.id == ReviewDecision::Open)
+            {
+                bar = bar.child(render_action_button(
+                    ActionButtonCtx {
+                        review,
+                        controls,
+                        cloud_report_ready,
+                        selected_option: None,
+                    },
+                    open_action,
+                    &opts,
+                    disabled,
+                    idx,
+                    cx,
+                ));
             }
 
             if genui.can_save
@@ -2694,10 +5058,28 @@ pub(crate) fn render_card(
                 .find(|(_, a)| a.id == ReviewDecision::Dismiss)
             {
                 bar = bar.child(render_action_button(
-                    review,
+                    ActionButtonCtx {
+                        review,
+                        controls,
+                        cloud_report_ready,
+                        selected_option: None,
+                    },
                     dismiss_action,
                     &opts,
-                    None,
+                    disabled,
+                    idx,
+                    cx,
+                ));
+            }
+        } else if review.kind == ReviewKind::BotWorkRequest
+            && pending
+            && !review.work_options.is_empty()
+        {
+            for (idx, opt) in review.work_options.iter().enumerate() {
+                bar = bar.child(render_work_option_button(
+                    opt,
+                    review.digest.clone(),
+                    &opts,
                     disabled,
                     idx,
                     cx,
@@ -2750,12 +5132,23 @@ pub(crate) fn render_card(
             }
 
             for (idx, action) in review.actions.iter().enumerate() {
+                let remote_report_confirm = review.kind == ReviewKind::ProblemReport
+                    && action.id == ReviewDecision::Confirm
+                    && state.is_remote_workspace();
+                let action_disabled = disabled
+                    || remote_report_confirm
+                    || (bot_target_needs_selection
+                        && matches!(action.id, ReviewDecision::Use | ReviewDecision::All));
                 bar = bar.child(render_action_button(
-                    review,
+                    ActionButtonCtx {
+                        review,
+                        controls,
+                        cloud_report_ready,
+                        selected_option: selected_owned.clone(),
+                    },
                     action,
                     &opts,
-                    selected_owned.clone(),
-                    disabled,
+                    action_disabled,
                     idx,
                     cx,
                 ));
@@ -2796,6 +5189,8 @@ mod tests {
             charts: Vec::new(),
             submit_actions: Vec::new(),
             can_save: false,
+            can_promote: true,
+            has_artifact: false,
             blocked_reasons: vec!["html_mode_not_executed".into()],
         };
 
@@ -2804,23 +5199,244 @@ mod tests {
 
         let en_open = genui::interaction_hint(&html_card, true, en).expect("en open hint");
         assert!(en_open.contains("isolated offline window"));
-        assert!(!en_open.contains("disabled"));
+        assert!(en_open.contains("directly"));
+        assert!(!en_open.contains("confirm here"));
 
         let zh_open = genui::interaction_hint(&html_card, true, zh).expect("zh open hint");
         assert!(zh_open.contains("独立离线隔离窗口"));
-        assert!(!zh_open.contains("已禁用"));
+        assert!(zh_open.contains("直接回传"));
+        assert!(!zh_open.contains("由你确认"));
 
         let en_fallback = genui::interaction_hint(&html_card, false, en).expect("en fallback hint");
-        assert!(en_fallback.contains("disabled"));
+        assert!(en_fallback.contains("cannot open an interactive HTML window"));
 
         let zh_fallback = genui::interaction_hint(&html_card, false, zh).expect("zh fallback hint");
-        assert!(zh_fallback.contains("已禁用"));
+        assert!(zh_fallback.contains("无法打开 HTML 交互窗口"));
 
-        assert!(error_text("html_result_too_large", en).contains("too large"));
-        assert!(error_text("html_result_too_large", zh).contains("过长"));
+        assert!(error_text("html_result_too_large", en).contains("size limits"));
+        assert!(error_text("html_result_too_large", zh).contains("大小限制"));
         assert!(error_text("html_result_invalid", en).contains("invalid"));
         assert!(error_text("html_result_invalid", zh).contains("无效"));
         assert!(error_text("unsupported_op", zh).contains("不支持"));
         assert!(error_text("agent_unavailable", en).contains("unavailable"));
+
+        let dec: Review = serde_json::from_value(serde_json::json!({
+            "kind": "decision",
+            "status": "pending",
+            "digest": "a".repeat(64),
+            "options": [
+                { "id": "opt-a", "letter": "A", "label": "Alpha", "summary": "First" },
+                { "id": "opt-cur", "letter": "B", "label": "Current", "summary": "Keep", "current": true }
+            ]
+        }))
+        .expect("decision review");
+        assert_eq!(pick_action_label(&dec, Some("opt-a"), en), "Pick A and go");
+        assert_eq!(pick_action_label(&dec, Some("opt-a"), zh), "选 A 并继续");
+        assert_eq!(
+            pick_action_label(&dec, Some("opt-cur"), en),
+            "Keep current and go"
+        );
+        assert_eq!(pick_action_label(&dec, Some("opt-cur"), zh), "沿用当前方案");
+
+        let ssh_exec: Review = serde_json::from_value(serde_json::json!({
+            "kind": "ssh_exec",
+            "status": "pending",
+            "digest": "b".repeat(64),
+            "op": "pending_exec",
+            "sshExec": {
+                "phase": "pending_exec",
+                "canCanary": true,
+                "defaultCanary": true,
+                "canaryAlias": "web-01",
+                "targetAliases": ["web-01", "web-02"]
+            }
+        }))
+        .expect("ssh_exec review");
+        assert_eq!(
+            dynamic_action_label(&ssh_exec, ReviewDecision::Confirm, None, None, None, en),
+            "Run canary on web-01"
+        );
+        assert_eq!(
+            dynamic_action_label(&ssh_exec, ReviewDecision::Confirm, None, None, None, zh),
+            "先在 web-01 灰度运行"
+        );
+        let non_canary = CardControls {
+            digest: "b".repeat(64),
+            ssh_canary: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            dynamic_action_label(
+                &ssh_exec,
+                ReviewDecision::Confirm,
+                None,
+                Some(&non_canary),
+                None,
+                en
+            ),
+            "Run on all 2 hosts"
+        );
+        let prob_report: Review = serde_json::from_value(serde_json::json!({
+            "kind": "problem_report",
+            "status": "pending",
+            "digest": "d".repeat(64)
+        }))
+        .expect("problem_report review");
+        assert_eq!(
+            dynamic_action_label(
+                &prob_report,
+                ReviewDecision::Confirm,
+                None,
+                None,
+                Some(true),
+                en
+            ),
+            "Send to Kettu"
+        );
+        assert_eq!(
+            dynamic_action_label(
+                &prob_report,
+                ReviewDecision::Confirm,
+                None,
+                None,
+                Some(true),
+                zh
+            ),
+            "发送给 Kettu"
+        );
+        assert_eq!(
+            dynamic_action_label(
+                &prob_report,
+                ReviewDecision::Confirm,
+                None,
+                None,
+                Some(false),
+                en
+            ),
+            "Save locally"
+        );
+        assert_eq!(
+            dynamic_action_label(
+                &prob_report,
+                ReviewDecision::Confirm,
+                None,
+                None,
+                Some(false),
+                zh
+            ),
+            "保存到本地"
+        );
+        assert_eq!(
+            dynamic_action_label(&prob_report, ReviewDecision::Confirm, None, None, None, en),
+            "Send or save report"
+        );
+        assert_eq!(
+            dynamic_action_label(&prob_report, ReviewDecision::Skip, None, None, None, en),
+            "Don't send"
+        );
+        assert_eq!(
+            dynamic_action_label(&prob_report, ReviewDecision::Skip, None, None, None, zh),
+            "暂不发送"
+        );
+        assert!(error_text("report_save_failed", en).contains(".zip"));
+        assert!(error_text("report_save_failed", zh).contains(".zip"));
+
+        let delivery_wait: Review = serde_json::from_value(serde_json::json!({
+            "kind": "bot_delivery",
+            "status": "pending",
+            "digest": "e".repeat(64),
+            "op": "choose",
+            "botDelivery": { "base": "main", "waits": true }
+        }))
+        .expect("bot_delivery wait review");
+        assert_eq!(
+            dynamic_action_label(
+                &delivery_wait,
+                ReviewDecision::Confirm,
+                None,
+                None,
+                None,
+                en
+            ),
+            "Merge into main"
+        );
+        assert_eq!(
+            dynamic_action_label(
+                &delivery_wait,
+                ReviewDecision::Confirm,
+                None,
+                None,
+                None,
+                zh
+            ),
+            "合并到 main"
+        );
+        assert_eq!(
+            dynamic_action_label(&delivery_wait, ReviewDecision::Use, None, None, None, en),
+            "Push & PR"
+        );
+        assert_eq!(
+            dynamic_action_label(
+                &delivery_wait,
+                ReviewDecision::Decline,
+                None,
+                None,
+                None,
+                zh
+            ),
+            "丢弃更改"
+        );
+
+        let folder_promote: Review = serde_json::from_value(serde_json::json!({
+            "kind": "bot_target_access",
+            "status": "pending",
+            "digest": "f".repeat(64),
+            "op": "target_access",
+            "botTarget": { "requestedLevel": "full", "canPromoteProject": true }
+        }))
+        .expect("bot_target_access promote review");
+        assert_eq!(
+            dynamic_action_label(&folder_promote, ReviewDecision::All, None, None, None, en),
+            "Allow folder permanently"
+        );
+        assert_eq!(
+            dynamic_action_label(
+                &folder_promote,
+                ReviewDecision::Confirm,
+                None,
+                None,
+                None,
+                zh
+            ),
+            "添加为项目并允许"
+        );
+        assert_eq!(kind_label(ReviewKind::BotReceipt, zh), "派发任务");
+        assert_eq!(kind_label(ReviewKind::BotNotice, zh), "外部触发");
+        assert_eq!(
+            kind_label(ReviewKind::BotHandoffResult, en),
+            "Handoff result"
+        );
+        assert_eq!(kind_label(ReviewKind::BotHandoffResult, zh), "交接结果");
+        assert_eq!(format_handoff_duration(450, false), "450ms");
+        assert_eq!(format_handoff_duration(12_000, true), "12 秒");
+        assert_eq!(format_handoff_duration(125_000, false), "2m 5s");
+        assert_eq!(format_handoff_bytes(512), "512 B");
+        assert_eq!(format_handoff_bytes(2048), "2.0 KB");
+        assert_eq!(format_handoff_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(
+            action_label(
+                &serde_json::from_value::<Review>(serde_json::json!({
+                    "kind": "file_access",
+                    "status": "pending",
+                    "digest": "c".repeat(64)
+                }))
+                .unwrap(),
+                ReviewDecision::Use,
+                zh
+            ),
+            "仅允许此文件"
+        );
+        assert!(error_text("permission_failed", en).contains("not granted"));
+        assert!(error_text("permission_failed", zh).contains("权限尚未生效"));
     }
 }

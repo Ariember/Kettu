@@ -3,23 +3,25 @@
 
 import type { AgentId, TurnUsage } from '@shared/thread'
 import type { ClockRequest, TokenParts, UsageSource, UsageSummary } from '@shared/usage'
-import type { FileCursor, UsageRow } from './model'
+import { QUARTER_MS, type FileCursor, type SessionTotals, type UsageRow } from './model'
 import {
+  fromNativeBucketPage,
   fromNativeCursor,
   fromNativeTurnUsage,
   normalizeDbStatus,
   normalizeDbSummary,
   openUsageDbNative,
+  toNativeBucketQuery,
   toNativeCursorInput,
+  toNativeSessionTotals,
   toNativeSummaryRequest,
   toNativeUsageRowInput,
   type NativeUsageDbHandle,
 } from './native-stats'
 
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
-/** Every time zone's offset is a multiple of 15 minutes, so a local day is a range of these. */
-export const QUARTER_MS = 900_000
+export { QUARTER_MS }
 
 const INCREMENTAL_VACUUM_PAGES = 500
 
@@ -41,10 +43,49 @@ export type DbSummary = Omit<UsageSummary, 'sources' | 'first' | 'agents' | 'pro
 
 /** Optional drill-down filters applied by `UsageDb.summary`. */
 export interface DbSummaryFilter {
-  /** Exact model id, or '' for rows without a model. */
+  /** Model id, matching rows stored under its aliases too, or '' for rows without a model. */
   model?: string
   /** Raw `buckets.project` values to include ('' stands for no project). */
   projects?: readonly string[]
+}
+
+/** Which quarter hours to read, by their number since the epoch, and of what. */
+export interface BucketQuery {
+  /** The first quarter hour. */
+  from: number
+  /** The first one after them. */
+  to: number
+  agentId?: AgentId
+  source?: UsageSource
+  /** Raw `buckets.project` values to include ('' stands for no project). */
+  projects?: readonly string[]
+  limit: number
+}
+
+/** The use of one model by one agent in one folder within a quarter hour. */
+export interface BucketRow {
+  quarter: number
+  source: UsageSource
+  agentId: AgentId
+  model: string
+  /** As it was stored; '' for none. */
+  project: string
+  requests: number
+  turns: number
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  cacheWrite1h: number
+  /** In USD; null when no price is known. */
+  cost: number | null
+}
+
+export interface BucketPage {
+  rows: BucketRow[]
+  /** The quarter hour the next page starts at; null after the last. */
+  next: number | null
 }
 
 /** What one agent's rows from one source hold, for Settings and the page's first day. */
@@ -103,14 +144,20 @@ export class UsageDb {
   }
 
   /**
-   * Stores rows, adding each new one to its bucket and moving a grown one by the difference,
-   * and the cursor they were read up to, in one transaction. Returns how many rows changed.
+   * Stores rows, adding each new one to its bucket and moving a grown one by the difference, with
+   * the running totals read beside them and the cursor they were read up to, in one transaction.
+   * Returns how many rows changed.
    */
-  write(rows: readonly UsageRow[], cursor: FileCursor | null = null): number {
+  write(
+    rows: readonly UsageRow[],
+    cursor: FileCursor | null = null,
+    totals: SessionTotals | null = null,
+  ): number {
     return this.run((native) =>
       native.write(
         rows.map(toNativeUsageRowInput),
         cursor ? toNativeCursorInput(cursor) : null,
+        totals ? toNativeSessionTotals(totals) : null,
         this.now(),
       ),
     )
@@ -126,6 +173,16 @@ export class UsageDb {
   /** Distinct raw project paths stored in buckets ('' stands for no project). */
   projects(): string[] {
     return this.run((native) => native.projects(this.now()))
+  }
+
+  /**
+   * The stored quarter hours of a range, oldest first. A page never ends inside one, so what it
+   * holds of a quarter hour is all of it; it is larger than `limit` only when a single one is.
+   */
+  buckets(query: BucketQuery): BucketPage {
+    return this.run((native) =>
+      fromNativeBucketPage(native.buckets(toNativeBucketQuery(query, this.now()))),
+    )
   }
 
   /**
@@ -214,6 +271,49 @@ export class UsageDb {
     })
   }
 
+  /**
+   * Works out what the messages of up to `limit` changed sessions leave out of their usage, and
+   * brings the rows that hold it up to date. Returns how many rows changed and whether more
+   * sessions wait. An agent no log was read for is left alone: Kettu's own record counts for it.
+   */
+  settle(limit: number): { changed: number; more: boolean } {
+    return this.run((native) => native.settle(limit, this.now()))
+  }
+
+  /**
+   * Shows the requests Kettu made of an agent for itself among the agent's logs, where those do not
+   * hold them. Returns how many rows changed.
+   */
+  settleHidden(agentId: AgentId): number {
+    return this.run((native) => native.settleHidden(agentId, this.now()))
+  }
+
+  /** The files a harness has read, its added instances' included. */
+  cursorsOf(harness: string): { id: string; agentId: AgentId }[] {
+    return this.run((native) =>
+      native.cursorsOf(harness, this.now()).map((row) => ({
+        id: row.id,
+        agentId: row.agentId as AgentId,
+      })),
+    )
+  }
+
+  /**
+   * Removes the rows an agent stored from `files`, which belong to another now, and returns how
+   * many. A row can stand for a request copied into a file the agent keeps, so all its files but
+   * the `unread` ones are read again, which restores such a row.
+   */
+  releaseLogs(
+    agentId: AgentId,
+    files: readonly string[],
+    keys: Iterable<string>,
+    unread: ReadonlySet<string>,
+  ): number {
+    return this.run((native) =>
+      native.releaseLogs(agentId, [...files], [...keys], [...unread], this.now()),
+    )
+  }
+
   /** Forgets an agent's imported rows and cursors, so the next scan reads its logs afresh. */
   removeLogs(agentId: AgentId, includeAdded = !agentId.includes('~')): void {
     this.run((native) => native.removeLogs(agentId, includeAdded, this.now()))
@@ -235,6 +335,11 @@ export class UsageDb {
   /** Runs a non-blocking passive WAL checkpoint so reclaimed pages can truncate on disk. */
   checkpointPassive(): void {
     this.run((native) => native.checkpointPassive(this.now()))
+  }
+
+  /** Folds the WAL into the file once it is over `minBytes`; false when a reader is in the way. */
+  foldWal(minBytes?: number): boolean {
+    return this.run((native) => native.foldWal(minBytes ?? null, this.now()))
   }
 
   /** Reads SQLite page and auto_vacuum metrics for diagnostics and tests. */

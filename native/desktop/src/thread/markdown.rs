@@ -23,7 +23,10 @@ use super::{
 };
 
 pub(crate) mod command;
+pub(crate) mod plugin_slot;
 mod tail;
+
+pub(super) use plugin_slot::CodeFenceSlots;
 
 const CODE_FOLD_THRESHOLD: usize = 20;
 const CODE_FOLD_HEAD_LINES: usize = 16;
@@ -307,6 +310,49 @@ impl CachedMarkdown {
         for block in &self.blocks {
             collect_block_segments(&block.kind, msg_ix, &mut seg_ix, out);
         }
+    }
+
+    /// Returns `code_ix` indices of folded code blocks containing at least one match for `words`,
+    /// so in-page Find can unfold them automatically when navigating to a match.
+    pub(super) fn folded_code_indices_matching(&self, words: &[String]) -> Vec<usize> {
+        let mut code_ix = 0;
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            collect_matching_folded_code(&block.kind, words, &mut code_ix, &mut out);
+        }
+        out
+    }
+}
+
+fn collect_matching_folded_code(
+    kind: &MdBlockKind,
+    words: &[String],
+    code_ix: &mut usize,
+    out: &mut Vec<usize>,
+) {
+    match kind {
+        MdBlockKind::Code(code) => {
+            let cur = *code_ix;
+            *code_ix += 1;
+            if code.folded_code.is_some()
+                && !super::find::find_match_ranges(&code.code, words, &[], 1).is_empty()
+            {
+                out.push(cur);
+            }
+        }
+        MdBlockKind::BlockQuote { blocks, .. } => {
+            for sub in blocks {
+                collect_matching_folded_code(sub, words, code_ix, out);
+            }
+        }
+        MdBlockKind::List { items } => {
+            for item in items {
+                for sub in &item.blocks {
+                    collect_matching_folded_code(sub, words, code_ix, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1438,13 +1484,24 @@ pub(super) fn code_block_is_folded(
     }
 }
 
-pub(super) fn render_markdown_doc_with_reply_commands(
+#[derive(Clone, Copy)]
+struct MarkdownExtras<'a> {
+    reply_commands: Option<&'a command::ReplyCommandContext>,
+    fence_slots: Option<&'a CodeFenceSlots>,
+}
+
+pub(super) fn render_markdown_doc_with_slots(
     doc: &CachedMarkdown,
     rctx: &MarkdownRenderCtx<'_>,
     reply_commands: Option<&command::ReplyCommandContext>,
+    fence_slots: Option<&CodeFenceSlots>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = rctx.theme;
+    let extras = MarkdownExtras {
+        reply_commands,
+        fence_slots,
+    };
     let block_count = doc.blocks.len();
     let mut tail = doc.tail.prepare(rctx, block_count);
     let prefix = tail.prefix;
@@ -1472,7 +1529,7 @@ pub(super) fn render_markdown_doc_with_reply_commands(
         let el = render_block_kind(
             &block.kind,
             rctx,
-            reply_commands,
+            extras,
             &mut seg_ix,
             &mut code_ix,
             is_last_block,
@@ -1488,7 +1545,7 @@ pub(super) fn render_markdown_doc_with_reply_commands(
 fn render_block_kind(
     kind: &MdBlockKind,
     rctx: &MarkdownRenderCtx<'_>,
-    reply_commands: Option<&command::ReplyCommandContext>,
+    extras: MarkdownExtras<'_>,
     seg_ix: &mut usize,
     code_ix: &mut usize,
     is_last_block: bool,
@@ -1551,16 +1608,8 @@ fn render_block_kind(
             let cur_code_ix = *code_ix;
             *code_ix += 1;
             let is_incomplete = rctx.is_streaming_tail && is_last_block && rctx.unclosed_fence;
-            render_code_frame(
-                code,
-                node,
-                cur_code_ix,
-                is_incomplete,
-                rctx,
-                reply_commands,
-                cx,
-            )
-            .into_any_element()
+            render_code_frame(code, node, cur_code_ix, is_incomplete, rctx, extras, cx)
+                .into_any_element()
         }
         MdBlockKind::BlockQuote { kind, blocks } => {
             let mut inner = col().w_full().min_w_0().gap(px(6.0));
@@ -1569,7 +1618,7 @@ fn render_block_kind(
                 inner = inner.child(render_block_kind(
                     sub,
                     rctx,
-                    reply_commands,
+                    extras,
                     seg_ix,
                     code_ix,
                     is_last_block && idx + 1 == len,
@@ -1653,7 +1702,7 @@ fn render_block_kind(
                     item_body = item_body.child(render_block_kind(
                         sub,
                         rctx,
-                        reply_commands,
+                        extras,
                         seg_ix,
                         code_ix,
                         last_item && s_idx + 1 == sub_len,
@@ -1725,11 +1774,24 @@ fn render_code_frame(
     code_ix: usize,
     is_incomplete: bool,
     rctx: &MarkdownRenderCtx<'_>,
-    reply_commands: Option<&command::ReplyCommandContext>,
+    extras: MarkdownExtras<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let reply_commands = extras.reply_commands;
     let t = rctx.theme;
     let key = (rctx.session_ix, rctx.msg_ix, code_ix);
+    let matched_fence = extras.fence_slots.and_then(|slots| {
+        slots.match_block(
+            code,
+            is_incomplete,
+            rctx.is_streaming_tail,
+            rctx.unclosed_fence,
+        )
+    });
+    let fence_source_mode = extras
+        .fence_slots
+        .is_some_and(|slots| slots.is_source_mode(key));
+    let show_fence_preview = matched_fence.is_some() && !fence_source_mode;
     let is_copied = rctx.copied == Some(CopiedTarget::CodeBlock(key));
     let runnable_command = reply_commands
         .filter(|_| !is_incomplete && !rctx.is_streaming_tail && !rctx.unclosed_fence)
@@ -1774,6 +1836,7 @@ fn render_code_frame(
         .collect();
 
     let compact = !is_runnable
+        && matched_fence.is_none()
         && !is_incomplete
         && code.filename.is_none()
         && code.lang.is_empty()
@@ -2046,6 +2109,26 @@ fn render_code_frame(
                         .child(code.lang.clone()),
                 )
             })
+            .when_some(matched_fence.as_ref(), |d, (entry, _)| {
+                d.child(
+                    row()
+                        .flex_none()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(t.c("bg-subtle"))
+                        .child(icon("PuzzleIcon", 11.0, t.c("control-on")))
+                        .child(
+                            div()
+                                .max_w(px(110.0))
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(entry.plugin_name.clone()),
+                        ),
+                )
+            })
             .when(is_incomplete, |d| {
                 d.child(
                     div()
@@ -2055,18 +2138,35 @@ fn render_code_frame(
                 )
             })
             .child(div().flex_1())
+            .when(matched_fence.is_some(), |d| {
+                d.child(plugin_slot::render_preview_source_switch(
+                    key,
+                    fence_source_mode,
+                    t,
+                    cx,
+                ))
+            })
             .when_some(run_btn, |d, btn| d.child(btn))
-            .when(!is_runnable, |d| d.child(wrap_btn))
+            .when(!is_runnable && !show_fence_preview, |d| d.child(wrap_btn))
             .child(copy_btn);
 
-        frame = frame.child(header).child(body_row);
+        let stage_body = if let Some((entry, matched_lang)) = matched_fence
+            && show_fence_preview
+        {
+            plugin_slot::render_code_fence_stage(key, entry, &matched_lang, &code.code, cx)
+                .into_any_element()
+        } else {
+            body_row.into_any_element()
+        };
+
+        frame = frame.child(header).child(stage_body);
     }
 
     if let Some(footer) = reply_footer {
         frame = frame.child(footer);
     }
 
-    if !is_runnable && !is_incomplete && code.folded_code.is_some() {
+    if !show_fence_preview && !is_runnable && !is_incomplete && code.folded_code.is_some() {
         let fold_label = if show_folded {
             if t.zh {
                 format!("展开其余 {hidden_lines} 行")

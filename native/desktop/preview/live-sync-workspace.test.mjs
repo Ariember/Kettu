@@ -96,6 +96,8 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
       cloud: () => true,
       accountId: () => 'workspace-fixture-owner',
       deviceId: async () => id,
+      ...(capabilities.hostId ? { hostId: async () => capabilities.hostId } : {}),
+      ...(capabilities.hostName ? { hostName: () => capabilities.hostName } : {}),
       workspace,
       settings,
       cipher,
@@ -148,19 +150,13 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
   const prefs = {
     enabled: true,
     relayPush: false,
+    executableGate: true,
     settings: false,
     clientPrefs: false,
     layout: false,
     usage: false,
     terminal: false,
     collections: { commandsRoles: true, workflows: true },
-  }
-  const expectReview = (state, changes) => {
-    assert.equal(state.problem, 'review', JSON.stringify(state))
-    assert.deepEqual(
-      state.workspace.changes.map((c) => [c.collection, c.operation, c.count]).sort(),
-      changes.sort(),
-    )
   }
   try {
     await writeFile(source.command, 'do-not-project initial version\n')
@@ -190,42 +186,31 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
       code: 'operation_restricted',
     })
     a = await source.configure(a, prefs)
-    const uploads = [
-      ['commandsRoles', 'send', 1],
-      ['workflows', 'send', 1],
-    ]
-    expectReview(a, uploads)
-    assert.equal(vault.putCalls, 0)
+    assert.equal(a.state, 'ready', JSON.stringify(a))
+    assert.equal(a.workspace.changes, undefined)
+    assert.equal(vault.putCalls, 2)
     assert.ok(source.scopes.every((s) => s.length === 1 && s[0] === 'workflows'))
     await writeFile(source.command, 'do-not-project revised\n')
-    a = await source.decide(a)
-    expectReview(a, uploads)
-    assert.equal(vault.putCalls, 0, 'stale approval cannot upload a new revision')
-    const stale = a
-    a = await source.decide(a, 'cancel')
-    assert.equal(vault.putCalls, 0)
-    await assert.rejects(source.decide(stale), { code: 'conflict' })
     a = await source.run(a)
-    expectReview(a, uploads)
-    a = await source.decide(a)
     assert.equal(a.state, 'ready', JSON.stringify(a))
-    assert.equal(vault.putCalls, 2)
+    assert.equal(a.workspace.changes, undefined)
+    assert.equal(vault.putCalls, 3)
     a = await source.call(a, 'syncCopy')
     assert.ok(source.code())
     let b = await target.call(await target.status(), 'syncRestore', { recoveryCode: source.code() })
     assert.ok(b.hasKey, JSON.stringify(b))
     b = await target.configure(b, prefs)
-    expectReview(b, [['commandsRoles', 'receive', 1]])
-    await assert.rejects(readFile(target.command), { code: 'ENOENT' })
-    b = await target.decide(b)
     assert.equal(await readFile(target.command, 'utf8'), 'do-not-project revised\n')
     await assert.rejects(readFile(target.workflow), { code: 'ENOENT' })
+    assert.equal(b.problem, 'review')
+    assert.equal(b.workspace.changes, undefined)
     assert.deepEqual(
       b.workspace.approvals?.map((x) => x.collection),
       ['workflows'],
       JSON.stringify(b),
     )
-    assert.ok(b.backupCount >= 1)
+    // Pure additions onto an empty workspace do not overwrite local state, so no backup is created.
+    assert.equal(b.backupCount ?? 0, 0)
     const remoteFlow = [...vault.items.values()].find((entry) => entry.domain === 'workflows')
     assert.ok(remoteFlow)
     const version = remoteFlow.etag
@@ -243,32 +228,51 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
     assert.equal(await readFile(target.workflow, 'utf8'), await readFile(source.workflow, 'utf8'))
     assert.equal(b.state, 'ready', JSON.stringify(b))
     assert.equal(b.workspace.approvals, undefined)
+    assert.ok(b.backupCount >= 1)
     assert.deepEqual(target.settings.appliedPatches, [])
     const lists = vault.listCalls
     b = await target.call(b, 'syncRollback', {
       backup: 0,
       extras: ['collections', 'collectionsOnly'],
     })
-    expectReview(b, [['workflows', 'removeLocal', 1]])
-    assert.equal(b.workspace.restoring, true)
-    b = await target.decide(b)
+    assert.equal(b.state, 'ready', JSON.stringify(b))
     assert.equal(b.rolledBack, true, JSON.stringify(b))
+    assert.equal(b.workspace.changes, undefined)
     assert.equal(vault.listCalls, lists, 'rollback must stay local')
     await assert.rejects(readFile(target.workflow), { code: 'ENOENT' })
 
+    // Overwriting an existing local item during a normal sync automatically creates a pre-sync
+    // backup so the user can roll back locally without touching the cloud vault.
+    const backupsBeforeOverwrite = b.backupCount ?? 0
+    await writeFile(source.command, 'do-not-project overwritten by cloud\n')
+    a = await source.run(a)
+    assert.equal(a.state, 'ready', JSON.stringify(a))
+    b = await target.run(b)
+    assert.equal(b.state, 'ready', JSON.stringify(b))
+    assert.equal(await readFile(target.command, 'utf8'), 'do-not-project overwritten by cloud\n')
+    assert.ok(b.backupCount > backupsBeforeOverwrite, JSON.stringify(b))
+    const listsBeforeOverwriteRollback = vault.listCalls
+    b = await target.call(b, 'syncRollback', {
+      backup: 0,
+      extras: ['collections', 'collectionsOnly'],
+    })
+    assert.equal(b.state, 'ready', JSON.stringify(b))
+    assert.equal(b.rolledBack, true, JSON.stringify(b))
+    assert.equal(vault.listCalls, listsBeforeOverwriteRollback, 'rollback must stay local')
+    assert.equal(await readFile(target.command, 'utf8'), 'do-not-project revised\n')
+
     // Domain edits made while a collection is switched off cannot be
-    // overwritten by a cloud update. Neither copy leaves its host unreviewed.
+    // overwritten by a cloud update; true concurrent conflicts still require a user choice.
     const disabled = { ...prefs, collections: { workflows: true } }
     const onlyCommands = { ...prefs, collections: { commandsRoles: true } }
     b = await target.configure(b, disabled)
     await writeFile(target.command, 'do-not-project local while off\n')
     await writeFile(source.command, 'do-not-project cloud update\n')
     a = await source.run(a)
-    expectReview(a, [['commandsRoles', 'send', 1]])
-    a = await source.decide(a)
     assert.equal(a.state, 'ready', JSON.stringify(a))
     b = await target.configure(b, onlyCommands)
     b = await target.run(b)
+    assert.equal(b.problem, 'conflict', JSON.stringify(b))
     assert.deepEqual(
       b.workspace.conflicts?.map((x) => x.collection),
       ['commandsRoles'],
@@ -320,9 +324,7 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
     assert.equal(b.state, 'ready', JSON.stringify(b))
     assert.equal(await readFile(target.command, 'utf8'), 'do-not-project newest edit\n')
     b = await target.run(b)
-    expectReview(b, [['commandsRoles', 'send', 1]])
-    b = await target.decide(b)
-    assert.equal(b.state, 'ready')
+    assert.equal(b.state, 'ready', JSON.stringify(b))
     await writeFile(source.command, 'do-not-project source edit\n')
     a = await source.run(a)
     assert.equal(a.workspace.conflicts?.length, 1, JSON.stringify(a))
@@ -333,9 +335,7 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
     await writeFile(source.command, 'do-not-project original retained\n')
     await writeFile(target.command, 'do-not-project remote sibling\nwith a second line\n')
     b = await target.run(b)
-    expectReview(b, [['commandsRoles', 'send', 1]])
-    b = await target.decide(b)
-    assert.equal(b.state, 'ready')
+    assert.equal(b.state, 'ready', JSON.stringify(b))
     a = await source.run(a)
     assert.equal(a.workspace.conflicts[0].documents.localLines, 1)
     assert.equal(a.workspace.conflicts[0].documents.remoteLines, 2)
@@ -510,21 +510,13 @@ async function verifyCredentials(make, prefs, recoveryCode, vault) {
   const selected = { ...prefs, collections: { secrets: true } }
   try {
     const initialCalls = vault.putCalls
-    let first = await sender.configure(sender.restored, selected)
-    assert.deepEqual(first.workspace.changes, [
-      { collection: 'secrets', operation: 'send', count: 1, risks: ['credential'] },
-    ])
-    assert.equal(vault.putCalls, initialCalls)
-    first = await sender.decide(first)
+    const first = await sender.configure(sender.restored, selected)
     assert.equal(first.state, 'ready', JSON.stringify(first))
+    assert.equal(first.workspace.changes, undefined)
     assert.equal(vault.putCalls, initialCalls + 1)
-    let second = await receiver.configure(receiver.restored, selected)
-    assert.deepEqual(second.workspace.changes, [
-      { collection: 'secrets', operation: 'receive', count: 1, risks: ['credential'] },
-    ])
-    assert.equal(receiver.key(), undefined)
-    second = await receiver.decide(second)
+    const second = await receiver.configure(receiver.restored, selected)
     assert.equal(second.state, 'ready', JSON.stringify(second))
+    assert.equal(second.workspace.changes, undefined)
     assert.equal(receiver.key(), 'synthetic-credential')
     assert.equal(second.backupCount ?? 0, 0)
     const { readdir } = await import('node:fs/promises')
@@ -565,6 +557,8 @@ async function verifyBots(make, prefs, recoveryCode, vault) {
       writes++
       const [bot] = request.botUpserts
       assert.equal(bot.id, persona.id)
+      assert.equal(bot.homeHostId, 'host-bot-b')
+      assert.equal(bot.homeHostName, 'Bot Host B')
       assert.equal(bot.homeDeviceId, 'bot-b')
       assert.equal(bot.forceInstantiate, true)
       assert.equal(request.memoryUpserts, undefined)
@@ -575,46 +569,36 @@ async function verifyBots(make, prefs, recoveryCode, vault) {
       return { warnings: [], outcomes: { botUpserts: [{ status: 'applied' }] } }
     },
   })
-  const source = await make('bot-a', { bridge: bridge(sourceData) })
-  const target = await make('bot-b', { bridge: bridge(targetData) })
+  const source = await make('bot-a', {
+    bridge: bridge(sourceData),
+    hostId: 'host-bot-a',
+    hostName: 'Bot Host A',
+  })
+  const target = await make('bot-b', {
+    bridge: bridge(targetData),
+    hostId: 'host-bot-b',
+    hostName: 'Bot Host B',
+  })
   const selected = { ...prefs, collections: { botPersonas: true, botPersonasBackupOnly: true } }
   try {
     let a = await source.call(await source.status(), 'syncRestore', { recoveryCode })
     a = await source.configure(a, selected)
-    assert.deepEqual(
-      a.workspace.changes?.map((c) => c.collection),
-      ['botPersonas'],
-      JSON.stringify(a),
-    )
-    a = await source.decide(a)
-    assert.equal(a.state, 'ready')
+    assert.equal(a.state, 'ready', JSON.stringify(a))
+    assert.equal(a.workspace.changes, undefined)
     let b = await target.call(await target.status(), 'syncRestore', { recoveryCode })
     b = await target.configure(b, selected)
-    assert.equal(b.problem, 'review')
-    b = await target.decide(b)
+    assert.equal(b.state, 'ready', JSON.stringify(b))
     assert.equal(writes, 0)
     assert.equal(b.workspace.remoteBots, 1, JSON.stringify(b))
     assert.deepEqual(b.workspace.botHandles, ['fixture'])
     const puts = vault.putCalls
     b = await target.decide(b, 'takeover')
-    assert.equal(b.problem, 'review', JSON.stringify(b))
+    assert.equal(b.state, 'ready', JSON.stringify(b))
+    assert.equal(b.workspace.changes, undefined)
     assert.equal(writes, 1)
     assert.equal(targetData.length, 1)
     assert.equal(b.workspace.remoteBots, undefined)
-    assert.equal(
-      vault.putCalls,
-      puts,
-      'takeover stages the reviewed claim without silently uploading',
-    )
-    assert.deepEqual(
-      b.workspace.changes?.map((c) => [c.collection, c.operation]),
-      [['botPersonas', 'send']],
-      JSON.stringify(b),
-    )
-    assert.equal(vault.putCalls, puts)
-    b = await target.decide(b)
-    assert.equal(b.state, 'ready')
-    assert.equal(vault.putCalls, puts + 1)
+    assert.equal(vault.putCalls, puts + 1, 'inline takeover pushes ownership claim in one step')
     const before = vault.statusCalls
     const withoutBackup = { ...prefs, collections: { botPersonas: true } }
     b = await target.configure(b, withoutBackup)

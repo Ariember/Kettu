@@ -1,6 +1,6 @@
 //! Live access & SSH/device management state and host service bridge for GPUI `--live` mode.
-//! Receives only whitelist-projected metadata for the user's visible sessions and requires
-//! explicit single-target confirmation before dispatching revoke or stop actions.
+//! Receives only whitelist-projected metadata for the user's visible sessions and dispatches
+//! direct single-target device and SSH actions with revision conflict protection.
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Window};
@@ -142,7 +142,6 @@ impl Mutation {
             } => json!({
                 "action": "forgetDevice",
                 "deviceId": device_id,
-                "confirmed": true,
                 "expectedRevision": revision,
             }),
             Self::RevokeDevice {
@@ -151,13 +150,11 @@ impl Mutation {
             } => json!({
                 "action": "revokeDevice",
                 "deviceId": device_id,
-                "confirmed": true,
                 "expectedRevision": revision,
             }),
             Self::RevokeLease { lease_id, revision } => json!({
                 "action": "revokeLease",
                 "leaseId": lease_id,
-                "confirmed": true,
                 "expectedRevision": revision,
             }),
             Self::StopForward {
@@ -166,7 +163,6 @@ impl Mutation {
             } => json!({
                 "action": "stopForward",
                 "forwardId": forward_id,
-                "confirmed": true,
                 "expectedRevision": revision,
             }),
         }
@@ -184,21 +180,34 @@ impl Mutation {
                         .ok_items()
                         .is_some_and(|items| items.iter().any(|d| d.id == *device_id))
             }
-            Self::RevokeDevice { device_id, .. } => {
-                snapshot.active_session_bound
+            Self::RevokeDevice {
+                device_id,
+                revision,
+            } => {
+                snapshot.revision == *revision
+                    && snapshot.active_session_bound
                     && snapshot
                         .devices
                         .ok_items()
                         .is_some_and(|items| items.iter().any(|d| d.id == *device_id))
             }
-            Self::RevokeLease { lease_id, .. } => snapshot
-                .leases
-                .ok_items()
-                .is_some_and(|items| items.iter().any(|l| l.id == *lease_id)),
-            Self::StopForward { forward_id, .. } => snapshot
-                .forwards
-                .ok_items()
-                .is_some_and(|items| items.iter().any(|f| f.id == *forward_id)),
+            Self::RevokeLease { lease_id, revision } => {
+                snapshot.revision == *revision
+                    && snapshot
+                        .leases
+                        .ok_items()
+                        .is_some_and(|items| items.iter().any(|l| l.id == *lease_id))
+            }
+            Self::StopForward {
+                forward_id,
+                revision,
+            } => {
+                snapshot.revision == *revision
+                    && snapshot
+                        .forwards
+                        .ok_items()
+                        .is_some_and(|items| items.iter().any(|f| f.id == *forward_id))
+            }
         }
     }
 
@@ -281,7 +290,6 @@ pub(crate) struct State {
     pending: Option<Pending>,
     pub(crate) failed: bool,
     pub(crate) last_error: Option<String>,
-    pub(crate) confirm: Option<Mutation>,
     pub(crate) last_notice: Option<ActionNotice>,
 }
 
@@ -367,12 +375,6 @@ impl State {
     }
 
     fn record_error(&mut self, code: String) {
-        if matches!(
-            code.as_str(),
-            "conflict" | "not_found" | "session_not_started"
-        ) {
-            self.confirm = None;
-        }
         self.last_notice = None;
         self.last_error = Some(code);
         if self.snapshot.is_none() {
@@ -381,11 +383,6 @@ impl State {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, notice: Option<ActionNotice>) {
-        if let Some(confirm) = &self.confirm
-            && !confirm.still_valid_for(&snapshot)
-        {
-            self.confirm = None;
-        }
         self.snapshot = Some(snapshot);
         self.failed = false;
         self.last_error = None;
@@ -454,8 +451,8 @@ pub(crate) fn format_expiry(t: Theme, expires_at_ms: Option<i64>, now_ms: i64) -
 pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
     match code {
         "conflict" => t.tr(
-            "Access state changed before your confirmation completed. Refresh and try again.",
-            "确认前访问状态已变化，请刷新核对后再试。",
+            "Access state changed before this action completed. Refresh and try again.",
+            "操作完成前访问状态已变化，请刷新核对后再试。",
         ),
         "not_found" => t.tr(
             "That device grant, SSH lease, or port forward no longer exists. Refresh to update.",
@@ -505,41 +502,14 @@ impl Workbench {
         if self.live_access.is_busy() {
             return;
         }
-        self.live_access.confirm = None;
         self.live_access.last_notice = None;
         self.request_access(json!({ "action": "refresh" }), PendingKind::Load, cx);
     }
 
-    pub(crate) fn stage_access_mutation(&mut self, mutation: Mutation, cx: &mut Context<Self>) {
+    pub(crate) fn run_access_mutation(&mut self, mutation: Mutation, cx: &mut Context<Self>) {
         if self.live_access.is_busy() {
             return;
         }
-        if self
-            .live_access
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| mutation.still_valid_for(snapshot))
-        {
-            self.live_access.confirm = Some(mutation);
-            self.live_access.last_error = None;
-            self.live_access.last_notice = None;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn cancel_access_mutation(&mut self, cx: &mut Context<Self>) {
-        if self.live_access.confirm.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_access_mutation(&mut self, cx: &mut Context<Self>) {
-        if self.live_access.is_busy() {
-            return;
-        }
-        let Some(mutation) = self.live_access.confirm.take() else {
-            return;
-        };
         let Some(snapshot) = self.live_access.snapshot.as_ref() else {
             self.live_access.last_error = Some("conflict".to_owned());
             cx.notify();
@@ -551,6 +521,8 @@ impl Workbench {
             return;
         }
         let notice = mutation.notice(snapshot);
+        self.live_access.last_error = None;
+        self.live_access.last_notice = None;
         self.request_access(mutation.payload(), PendingKind::Mutation(notice), cx);
     }
 
@@ -666,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_payloads_target_single_confirmed_object_with_revision() {
+    fn mutation_payloads_target_single_object_with_revision() {
         let forget = Mutation::ForgetDevice {
             device_id: "ios-sim:1234".to_owned(),
             revision: 2,
@@ -676,7 +648,6 @@ mod tests {
             json!({
                 "action": "forgetDevice",
                 "deviceId": "ios-sim:1234",
-                "confirmed": true,
                 "expectedRevision": 2,
             })
         );
@@ -689,7 +660,6 @@ mod tests {
             json!({
                 "action": "revokeDevice",
                 "deviceId": "ios-sim:1234",
-                "confirmed": true,
                 "expectedRevision": 3,
             })
         );
@@ -702,7 +672,6 @@ mod tests {
             json!({
                 "action": "revokeLease",
                 "leaseId": "lease-1",
-                "confirmed": true,
                 "expectedRevision": 4,
             })
         );
@@ -715,7 +684,6 @@ mod tests {
             json!({
                 "action": "stopForward",
                 "forwardId": "fwd-1",
-                "confirmed": true,
                 "expectedRevision": 5,
             })
         );
@@ -752,16 +720,15 @@ mod tests {
         // Push event for a different active row is ignored.
         assert!(!state.receive(0, 0, 2, Some("/repo-b"), Ok(sample_snapshot_json(3))));
 
-        // Newer push event for the same active row updates snapshot and clears stale confirm.
-        state.confirm = Some(Mutation::StopForward {
-            forward_id: "fwd-1".to_owned(),
-            revision: 2,
-        });
+        // Newer push event for the same active row updates snapshot.
         let mut updated = sample_snapshot_json(3);
         updated["forwards"] = json!({ "status": "ok", "items": [] });
         assert!(state.receive(0, 0, 1, Some("/repo-a"), Ok(updated)));
         assert_eq!(state.snapshot.as_ref().map(|s| s.revision), Some(3));
-        assert!(state.confirm.is_none());
+        assert_eq!(
+            state.snapshot.as_ref().and_then(|s| s.forwards.count()),
+            Some(0)
+        );
     }
 
     #[test]
@@ -785,15 +752,11 @@ mod tests {
     }
 
     #[test]
-    fn conflict_error_clears_staged_confirmation_and_preserves_existing_snapshot() {
+    fn conflict_error_preserves_existing_snapshot() {
         let mut state = State {
             bound_row: Some(0),
             bound_project: Some("/repo-a".to_owned()),
             snapshot: Some(serde_json::from_value(sample_snapshot_json(2)).unwrap()),
-            confirm: Some(Mutation::RevokeLease {
-                lease_id: "lease-1".to_owned(),
-                revision: 2,
-            }),
             pending: Some(Pending {
                 id: 0,
                 project: "/repo-a".to_owned(),
@@ -806,7 +769,6 @@ mod tests {
         assert!(state.receive(0, 15, 0, Some("/repo-a"), Err("conflict".to_owned())));
         assert!(!state.failed);
         assert!(state.snapshot.is_some());
-        assert!(state.confirm.is_none());
         assert_eq!(state.last_error.as_deref(), Some("conflict"));
     }
 
@@ -836,27 +798,21 @@ mod tests {
     }
 
     #[test]
-    fn sync_row_resets_snapshot_and_staged_confirmation_on_row_or_project_change() {
+    fn sync_row_resets_snapshot_on_row_or_project_change() {
         let mut state = State {
             bound_row: Some(1),
             bound_project: Some("/repo-a".to_owned()),
             snapshot: Some(serde_json::from_value(sample_snapshot_json(2)).unwrap()),
-            confirm: Some(Mutation::RevokeDevice {
-                device_id: "ios-sim:00008110-AAA1".to_owned(),
-                revision: 2,
-            }),
             ..Default::default()
         };
 
         // Same row and project keeps state intact.
         state.sync_row(1, "/repo-a");
         assert!(state.snapshot.is_some());
-        assert!(state.confirm.is_some());
 
         // Switching row resets state so stale active-session metadata is never shown.
         state.sync_row(2, "/repo-a");
         assert!(state.snapshot.is_none());
-        assert!(state.confirm.is_none());
         assert!(state.needs_load());
     }
 
@@ -942,12 +898,11 @@ mod tests {
         assert_eq!(state.last_notice, Some(notice));
         assert!(state.last_error.is_none());
 
-        // Host not_found failure clears staged confirmation and never pretends success.
+        // Host not_found failure never pretends success.
         let mut err_state = State {
             bound_row: Some(0),
             bound_project: Some(String::new()),
             snapshot: Some(draft_snap),
-            confirm: Some(forget),
             pending: Some(Pending {
                 id: 0,
                 project: String::new(),
@@ -959,9 +914,53 @@ mod tests {
             ..Default::default()
         };
         assert!(err_state.receive(0, 22, 0, Some(""), Err("not_found".to_owned())));
-        assert!(err_state.confirm.is_none());
         assert!(err_state.last_notice.is_none());
         assert_eq!(err_state.last_error.as_deref(), Some("not_found"));
         assert!(err_state.snapshot.is_some());
+
+        // All four mutations reject stale revisions against a bound snapshot.
+        let bound_snap: Snapshot = serde_json::from_value(sample_snapshot_json(5)).unwrap();
+        assert!(
+            Mutation::RevokeDevice {
+                device_id: "ios-sim:00008110-AAA1".to_owned(),
+                revision: 5,
+            }
+            .still_valid_for(&bound_snap)
+        );
+        assert!(
+            !Mutation::RevokeDevice {
+                device_id: "ios-sim:00008110-AAA1".to_owned(),
+                revision: 4,
+            }
+            .still_valid_for(&bound_snap)
+        );
+        assert!(
+            Mutation::RevokeLease {
+                lease_id: "lease-1".to_owned(),
+                revision: 5,
+            }
+            .still_valid_for(&bound_snap)
+        );
+        assert!(
+            !Mutation::RevokeLease {
+                lease_id: "lease-1".to_owned(),
+                revision: 4,
+            }
+            .still_valid_for(&bound_snap)
+        );
+        assert!(
+            Mutation::StopForward {
+                forward_id: "fwd-1".to_owned(),
+                revision: 5,
+            }
+            .still_valid_for(&bound_snap)
+        );
+        assert!(
+            !Mutation::StopForward {
+                forward_id: "fwd-1".to_owned(),
+                revision: 4,
+            }
+            .still_valid_for(&bound_snap)
+        );
     }
 }

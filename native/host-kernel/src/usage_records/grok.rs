@@ -27,6 +27,7 @@ pub struct NativeGrokSessionRequest {
     pub meta_file: Option<String>,
     pub agent_id: String,
     pub fallback_session_id: String,
+    pub fallback_project: Option<String>,
     pub fallback_at: f64,
     pub platform: String,
     pub max_bytes: Option<f64>,
@@ -744,6 +745,7 @@ fn push_grok_row(
         cache_write_hour: 0.0,
         turn: 0,
         cost: None,
+        copied: None,
     });
     index_by_key.insert(key, idx);
 }
@@ -773,7 +775,10 @@ pub(crate) fn scan_grok_session_sync(
         _ => None,
     };
     let is_windows = request.platform == "win32";
-    let meta = parse_meta(meta_val.as_ref(), is_windows);
+    let mut meta = parse_meta(meta_val.as_ref(), is_windows);
+    if meta.project.is_none() {
+        meta.project = request.fallback_project;
+    }
     let fallback_at = if request.fallback_at.is_finite() {
         request.fallback_at.trunc() as i64
     } else {

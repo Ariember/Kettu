@@ -156,28 +156,33 @@ pub(super) fn render(this: &Workbench, mode: Intro, cx: &mut Context<Workbench>)
     let rows = this.settings.row_state();
     let actions = row().flex_wrap().gap(px(8.));
     let actions = match mode {
-        Intro::SignedOut => actions
-            .child(
-                crate::ui::test_target(div(), "settings-sync-sign-in").child(primary_btn(
-                    t,
-                    "sync-sign-in",
-                    t.setting("sync.free.signInAction"),
-                    None,
-                    cx,
-                    |app, window, cx| app.leave_live_cloud_sync(window, cx),
-                )),
-            )
-            .children(this.guest_relay_action(cx))
-            .when(this.page_available(Page::Marketplace), |el| {
-                el.child(secondary_btn(
-                    t,
-                    "sync-browse-plugins",
-                    t.setting("sync.free.browsePlugins"),
-                    None,
-                    cx,
-                    |app, window, cx| app.open_channel_plugins(window, cx),
-                ))
-            }),
+        Intro::SignedOut => {
+            let relay = this.guest_relay_action(cx);
+            let missing_relay = relay.is_none();
+            actions
+                .child(
+                    crate::ui::test_target(div(), "settings-sync-sign-in").child(primary_btn(
+                        t,
+                        "sync-sign-in",
+                        t.setting("sync.free.signInAction"),
+                        None,
+                        cx,
+                        |app, window, cx| app.leave_live_cloud_sync(window, cx),
+                    )),
+                )
+                .children(relay)
+                .when(this.page_available(Page::Marketplace), |el| {
+                    el.child(secondary_btn(
+                        t,
+                        "sync-browse-plugins",
+                        t.setting("sync.free.browsePlugins"),
+                        None,
+                        cx,
+                        |app, window, cx| app.open_channel_plugins(window, cx),
+                    ))
+                })
+                .when(missing_relay, |el| el.child(this.manage_sync_relays(cx)))
+        }
         Intro::FirstDevice => actions
             .child(capture_control(
                 "sync-onboard-start",

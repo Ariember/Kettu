@@ -1,5 +1,5 @@
 //! Account and cloud controls share the local profile and use host-owned links.
-use super::{Account, Action, Problem, Profile, usage_size};
+use super::{ACCOUNT_MASK, Account, Action, Problem, Profile, usage_size};
 use crate::{
     Workbench,
     settings::{
@@ -138,6 +138,14 @@ pub(super) fn meter(t: Theme, used: u64, limit: Option<u64>, label: String) -> D
         )
 }
 
+fn masked_text<'a>(value: &'a str, hidden: bool, revealed: bool) -> &'a str {
+    if hidden && !revealed {
+        ACCOUNT_MASK
+    } else {
+        value
+    }
+}
+
 fn note(t: Theme, text: &str) -> Div {
     div()
         .pt(px(10.))
@@ -231,14 +239,21 @@ impl Workbench {
             );
         }
         let idle = pending.is_none() && self.services_ready();
+        let hidden = self.account_hidden();
         let mut actions = row().flex_wrap().gap(px(8.));
         let mut name = t.setting("account.name");
         let mut initial = None;
         let mut warning = None;
+        let mut mask_name = false;
+        let mut mask_email = false;
         let line = match self.live_account.account() {
             Some(Account::SignedIn(profile)) => {
                 name = profile.label();
-                initial = name.chars().next().map(|c| c.to_uppercase().to_string());
+                mask_name = hidden;
+                // A face or a letter tells who it is, so hiding accounts hides them too.
+                initial = (!hidden)
+                    .then(|| name.chars().next().map(|c| c.to_uppercase().to_string()))
+                    .flatten();
                 if idle {
                     actions = actions
                         .child(action_button(t, Action::Manage, cx))
@@ -254,6 +269,7 @@ impl Workbench {
                 } else if name == profile.email {
                     t.setting("account.name")
                 } else {
+                    mask_email = hidden;
                     profile.email.as_str()
                 }
             }
@@ -326,9 +342,62 @@ impl Workbench {
             .text_size(px(t.ui + 1.))
             .font_weight(FontWeight::SEMIBOLD);
         let avatar = match (initial, &self.live_account.avatar.image) {
-            (Some(_), Some(image)) => avatar.child(img(image.clone()).size_full().rounded_full()),
-            (Some(text), None) => avatar.child(text),
-            (None, _) => avatar.child(icon("UserIcon", 16., t.c("shell-ink"))),
+            (Some(_), Some(image)) if !hidden => {
+                avatar.child(img(image.clone()).size_full().rounded_full())
+            }
+            (Some(text), _) if !hidden => avatar.child(text),
+            _ => avatar.child(icon("UserIcon", 16., t.c("shell-ink"))),
+        };
+        let label = if mask_name || mask_email {
+            let shown_name = masked_text(name, mask_name, self.live_account.revealed_name);
+            let shown_line = masked_text(line, mask_email, self.live_account.revealed_email);
+            let name_el = div()
+                .id("account-mask-name")
+                .cursor_pointer()
+                .rounded(px(4.))
+                .px(px(2.))
+                .hover(|s| s.bg(t.c("shell-chip")))
+                .text_size(px(t.ui))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("shell-strong"))
+                .child(shown_name.to_owned())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.live_account.revealed_name = !this.live_account.revealed_name;
+                    cx.notify();
+                }));
+            let line_el = if mask_email {
+                div()
+                    .id("account-mask-email")
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .px(px(2.))
+                    .hover(|s| s.bg(t.c("shell-chip")))
+                    .text_size(px(t.ui - 1.))
+                    .line_height(px(16.))
+                    .text_color(t.c("shell-muted"))
+                    .child(shown_line.to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.live_account.revealed_email = !this.live_account.revealed_email;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .line_height(px(16.))
+                    .text_color(t.c("shell-muted"))
+                    .child(shown_line.to_owned())
+                    .into_any_element()
+            };
+            col()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .child(name_el)
+                .child(line_el)
+        } else {
+            row_label(t, name, Some(line))
         };
         let narrow = self.settings.narrow_page;
         let identity = row()
@@ -336,7 +405,7 @@ impl Workbench {
             .min_w_0()
             .when(!narrow, |d| d.flex_1())
             .child(avatar)
-            .child(row_label(t, name, Some(line)));
+            .child(label);
         let outer = if narrow {
             col()
         } else {
@@ -539,10 +608,11 @@ impl Workbench {
             return;
         };
         let t = self.theme;
+        let email = masked_text(&profile.email, self.account_hidden(), false);
         let detail = [
             t.setting("general.cloud.offBody").to_owned(),
             t.setting("general.cloud.offSignOut")
-                .replace("{{email}}", &profile.email),
+                .replace("{{email}}", email),
             t.setting("general.cloud.offDevices").to_owned(),
             t.setting("general.cloud.offSharing").to_owned(),
         ]
@@ -584,8 +654,9 @@ impl Workbench {
         let line = if !cloud {
             t.setting("general.cloud.off").to_owned()
         } else if let Some(Account::SignedIn(profile)) = self.live_account.account() {
+            let email = masked_text(&profile.email, self.account_hidden(), false);
             t.setting("general.cloud.signedIn")
-                .replace("{{email}}", &profile.email)
+                .replace("{{email}}", email)
         } else {
             t.setting("general.cloud.signedOut").to_owned()
         };
@@ -710,23 +781,56 @@ impl Workbench {
             None,
         ))
         .child(
-            card(t, false).child(self.cloud_row(cloud, cx)).child(
-                setting_block_row(
-                    t,
-                    ("other-connections", state, false),
-                    (
-                        t.setting("general.others.name"),
-                        Some(t.setting("general.others.description")),
-                    ),
-                    None,
-                    other_connections(t),
-                )
-                .pt(px(12.))
-                .pb(px(10.))
-                .pl(px(16.))
-                .pr(px(12.))
-                .gap(px(12.)),
-            ),
+            card(t, false)
+                .child(self.cloud_row(cloud, cx))
+                .when(!cloud, |card| {
+                    card.child(
+                        setting_block_row(
+                            t,
+                            ("marketplace-catalog", state, true),
+                            (
+                                t.setting("general.marketplaceCatalog.name"),
+                                Some(t.setting("general.marketplaceCatalog.description")),
+                            ),
+                            None,
+                            switch_btn(
+                                t,
+                                "live-marketplace-catalog",
+                                self.settings.marketplace_catalog,
+                                self.live.is_some()
+                                    && (!self.services_ready() || !self.live_settings.loaded()),
+                                cx,
+                                |this, _, cx| {
+                                    this.settings.marketplace_catalog =
+                                        !this.settings.marketplace_catalog;
+                                    this.sync_live_settings(cx);
+                                    cx.notify();
+                                },
+                            ),
+                        )
+                        .py(px(12.))
+                        .pl(px(16.))
+                        .pr(px(12.))
+                        .gap(px(12.)),
+                    )
+                })
+                .child(
+                    setting_block_row(
+                        t,
+                        ("other-connections", state, false),
+                        (
+                            t.setting("general.others.name"),
+                            Some(t.setting("general.others.description")),
+                        ),
+                        None,
+                        other_connections(t),
+                    )
+                    .pt(px(12.))
+                    .pb(px(10.))
+                    .pl(px(16.))
+                    .pr(px(12.))
+                    .gap(px(12.)),
+                ),
         )
         .child(note(t, t.setting("general.cloud.note")))
         .child(
@@ -757,5 +861,18 @@ mod tests {
         assert_eq!(share(1, Some(0)), 1.);
         assert_eq!(share(7, Some(10)), 0.7);
         assert_eq!(share(15, Some(10)), 1.);
+    }
+
+    #[test]
+    fn hide_account_masks_identity_until_explicitly_revealed() {
+        assert_eq!(
+            masked_text("alice@example.test", false, false),
+            "alice@example.test"
+        );
+        assert_eq!(masked_text("alice@example.test", true, false), ACCOUNT_MASK);
+        assert_eq!(
+            masked_text("alice@example.test", true, true),
+            "alice@example.test"
+        );
     }
 }

@@ -4,6 +4,9 @@
 //! platform calls so automated tests never emit real OS notifications.
 mod audio;
 mod events;
+mod presence;
+
+pub(crate) use events::island as slot_item;
 
 use super::{RemoteSession, live};
 use crate::{
@@ -85,9 +88,7 @@ impl Preferences {
     }
 
     fn test_tone(self) -> Option<(Scenario, Preset)> {
-        Scenario::ALL
-            .into_iter()
-            .find_map(|scenario| self.tone(scenario, false).map(|preset| (scenario, preset)))
+        self.sound.then(|| self.sounds.first_playable()).flatten()
     }
 }
 
@@ -225,6 +226,7 @@ pub(super) struct Tracker {
     allow_os: bool,
     // Set only by an adapter that forwards the host's canonical attention stream.
     badge: Option<u32>,
+    presence_synced: Option<bool>,
     other_targets: events::Targets,
     sessions: HashMap<String, SessionRecord>,
     posted_tags: HashMap<usize, PostedSession>,
@@ -235,6 +237,7 @@ impl Tracker {
         Self {
             allow_os: true,
             badge: None,
+            presence_synced: None,
             other_targets: events::Targets::default(),
             sessions: HashMap::new(),
             posted_tags: HashMap::new(),
@@ -245,6 +248,7 @@ impl Tracker {
         Self {
             allow_os: false,
             badge: None,
+            presence_synced: None,
             other_targets: events::Targets::default(),
             sessions: HashMap::new(),
             posted_tags: HashMap::new(),
@@ -409,7 +413,7 @@ fn notification_tag() -> String {
     format!("{:016x}", NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed))
 }
 
-fn activate_notification_window(window: &mut Window, cx: &mut Context<Workbench>) {
+pub(super) fn activate_notification_window(window: &mut Window, cx: &mut Context<Workbench>) {
     #[cfg(windows)]
     crate::settings_live::show_native_window(window);
     cx.activate(true);
@@ -498,6 +502,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_hosting_presence_if_needed(window, cx);
         if !self.system_notifications_available() {
             return;
         }
@@ -594,12 +599,9 @@ impl Workbench {
             return;
         }
         let prefs = Preferences::from_settings(&self.settings);
-        let Some(delivery) = plan_delivery(
-            kind,
-            prefs,
-            window.is_window_active(),
-            self.session_in_view(id),
-        ) else {
+        let app_focused = window.is_window_active() || cx.active_window().is_some();
+        let visible = window.is_window_active() && self.session_in_view(id);
+        let Some(delivery) = plan_delivery(kind, prefs, app_focused, visible) else {
             return;
         };
         let (title, body) = copy(kind, self.theme.zh);

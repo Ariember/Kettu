@@ -68,6 +68,7 @@ export interface NativeRenamePlan {
   fileId?: string
   realLockKey: string
   destLockKey: string
+  createdParents?: string[]
 }
 
 export interface NativeMoveLockPlan {
@@ -205,7 +206,9 @@ export function translateFileIoError(error: unknown): Error {
       case 'not_exist':
         return notFound(t('files.notExist', { path: subject }))
       case 'outside_project':
-        return invalidParams(t('files.outsideProject', { path: subject }))
+        return invalidParams(t('files.outsideProject', { path: subject }), {
+          reason: 'outside_project',
+        })
       case 'not_folder':
         return invalidParams(t('files.notFolder', { path: subject }))
       case 'not_file':
@@ -244,6 +247,8 @@ export function translateFileIoError(error: unknown): Error {
         return new HostError('conflict', t('files.alreadyExists', { path: subject }))
       case 'too_many_copies':
         return new HostError('conflict', t('files.tooManyCopies', { name: subject }))
+      case 'copy_name_too_long':
+        return invalidParams(t('files.copyNameTooLong', { name: subject }))
       case 'xattr_error':
         return new Error(detail || tagged.message)
       default:

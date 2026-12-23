@@ -15,12 +15,15 @@ use crate::{
     settings::{
         SectionId,
         controls::{
-            PillTone, card, ghost_btn, group_head, secondary_btn, segmented_enabled,
-            setting_block_row, status_pill, switch_btn,
+            PillTone, card, ghost_btn, group_head, inline_select_menu, secondary_btn,
+            segmented_enabled, select_trigger, setting_block_row, setting_row, status_pill,
+            switch_btn,
         },
     },
     ui::{Theme, col, icon, row},
 };
+
+const WEBHOOK_RELAY_MENU: &str = "hosting-webhook-relay";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -522,6 +525,9 @@ fn render_pool(app: &Workbench, s: &Snapshot, i: usize, cx: &mut Context<Workben
                 .child(SharedString::new(label)),
         )
         .child(status_pill(t, PillTone::Neutral, tag))
+        .when(pool.slot.starts_with("own:") && pool.web, |el| {
+            el.child(status_pill(t, PillTone::Neutral, t.tr("Web", "网页端")))
+        })
         .child(pool_status(t, pool, s.enabled));
     let text = col()
         .min_w_0()
@@ -884,6 +890,9 @@ impl Workbench {
             true,
             t.tr("Private relay", "自建中继"),
         ));
+        if should_show_webhook_relay_selector(own.len(), relay.webhook_relay_id.as_deref()) {
+            list = list.child(self.render_webhook_relay_row(s, &own, cx));
+        }
         let note = t.tr(
             "Devices on the same LAN prefer direct connections when available. Online devices receive relay changes automatically.",
             "同一局域网内的设备优先直连。在线设备会自动同步最新的中继组合。",
@@ -893,6 +902,144 @@ impl Workbench {
             .child(list)
             .child(description(t, note).mt(px(10.)))
     }
+
+    fn render_webhook_relay_row(
+        &self,
+        s: &Snapshot,
+        own: &[&RelayPool],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let rows = self.settings.row_state();
+        let busy = self.live_hosts.incoming.is_busy();
+        let entries = build_webhook_relay_options(t, own);
+        let selected_idx =
+            selected_webhook_relay_index(s.relay.webhook_relay_id.as_deref(), &entries);
+        let current_label = entries
+            .get(selected_idx)
+            .map_or_else(|| t.tr("Auto", "自动选择"), |opt| opt.label.as_str());
+        let trigger = select_trigger(
+            t,
+            WEBHOOK_RELAY_MENU,
+            self.settings.open_menu,
+            None,
+            current_label,
+            cx,
+        );
+        let title = t.tr("Webhook ingress relay", "Webhook 接入中继");
+        let hint = t.tr(
+            "Choose which self-hosted relay receives Bot webhooks, or leave on Auto to pick the highest-priority compatible relay.",
+            "指定用于接收机器人 Webhook 的自建中继，或保留自动选择以使用优先级最高的兼容中继。",
+        );
+        let mut block = col().child(setting_row(
+            t,
+            "remote-webhook-relay",
+            rows,
+            false,
+            title,
+            Some(hint),
+            trigger.when(busy, |el| el.opacity(0.5)),
+        ));
+        if self.settings.open_menu == Some(WEBHOOK_RELAY_MENU) && !busy {
+            let option_refs: Vec<(usize, &str, Option<&str>)> = entries
+                .iter()
+                .enumerate()
+                .map(|(idx, opt)| (idx, opt.label.as_str(), opt.hint.as_deref()))
+                .collect();
+            let ids: Vec<Option<String>> = entries.iter().map(|opt| opt.id.clone()).collect();
+            block = block.child(div().px(px(16.)).pb(px(10.)).child(inline_select_menu(
+                t,
+                WEBHOOK_RELAY_MENU,
+                selected_idx,
+                &option_refs,
+                cx,
+                move |app, idx, _, cx| {
+                    if let Some(target) = ids.get(idx) {
+                        app.configure_hosting("webhookRelayId", json!(target), None, cx);
+                    }
+                },
+            )));
+        }
+        block
+    }
+}
+
+struct WebhookRelayOption {
+    id: Option<String>,
+    label: String,
+    hint: Option<String>,
+}
+
+fn should_show_webhook_relay_selector(own_count: usize, webhook_relay_id: Option<&str>) -> bool {
+    own_count >= 2 || webhook_relay_id.is_some()
+}
+
+fn webhook_relay_host_label(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| url.to_owned())
+}
+
+fn build_webhook_relay_options(t: Theme, own: &[&RelayPool]) -> Vec<WebhookRelayOption> {
+    let mut out = vec![WebhookRelayOption {
+        id: None,
+        label: t.tr("Auto", "自动选择").to_owned(),
+        hint: Some(
+            t.tr(
+                "Pick an enabled HTTPS relay supporting webhooks",
+                "自动选择支持 Webhook 的已启用 HTTPS 中继",
+            )
+            .to_owned(),
+        ),
+    }];
+    for pool in own {
+        let Some(id) = pool.slot.strip_prefix("own:") else {
+            continue;
+        };
+        let host = pool
+            .url
+            .as_deref()
+            .map(webhook_relay_host_label)
+            .unwrap_or_else(|| id.to_owned());
+        let display = match pool
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(alias) => format!("{alias} ({host})"),
+            None => host.clone(),
+        };
+        let hint = if !pool.enabled {
+            t.tr("Disabled", "已禁用").to_owned()
+        } else if pool.webhooks == Some(true) {
+            t.tr("Supports webhooks", "支持 Webhook").to_owned()
+        } else if pool.webhooks == Some(false) {
+            t.tr("Relay 0.2.0+ required", "需要中继 0.2.0+").to_owned()
+        } else {
+            host
+        };
+        out.push(WebhookRelayOption {
+            id: Some(id.to_owned()),
+            label: display,
+            hint: Some(hint),
+        });
+    }
+    out
+}
+
+fn selected_webhook_relay_index(
+    webhook_relay_id: Option<&str>,
+    options: &[WebhookRelayOption],
+) -> usize {
+    let Some(target) = webhook_relay_id else {
+        return 0;
+    };
+    options
+        .iter()
+        .position(|opt| opt.id.as_deref() == Some(target))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -959,5 +1106,46 @@ mod tests {
             assert!(remove.body.contains('2') && !remove.body.contains("{{"));
             assert!(!remove.title.contains("{{"));
         }
+    }
+
+    #[test]
+    fn webhook_relay_selector_shows_for_multi_own_or_explicit_id_and_handles_stale_ids() {
+        let t = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        assert!(!should_show_webhook_relay_selector(0, None));
+        assert!(!should_show_webhook_relay_selector(1, None));
+        assert!(should_show_webhook_relay_selector(1, Some("one")));
+        assert!(should_show_webhook_relay_selector(2, None));
+
+        let mut s = fixture();
+        s.relay.pools[2].url = Some("https://home.relay.example".into());
+        s.relay.pools[2].alias = Some("Home".into());
+        s.relay.pools[2].webhooks = Some(true);
+        s.relay.pools[3].url = Some("https://office.relay.example".into());
+        s.relay.pools[3].alias = Some("Office".into());
+        s.relay.pools[3].webhooks = Some(false);
+        let own: Vec<&RelayPool> = s
+            .relay
+            .pools
+            .iter()
+            .filter(|p| p.slot.starts_with("own:"))
+            .collect();
+        let opts = build_webhook_relay_options(t, &own);
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[0].id, None);
+        assert_eq!(opts[1].id.as_deref(), Some("one"));
+        assert_eq!(opts[1].label, "Home (home.relay.example)");
+        assert_eq!(opts[1].hint.as_deref(), Some("Supports webhooks"));
+        assert_eq!(opts[2].id.as_deref(), Some("two"));
+        assert_eq!(opts[2].hint.as_deref(), Some("Disabled"));
+        assert_eq!(selected_webhook_relay_index(None, &opts), 0);
+        assert_eq!(selected_webhook_relay_index(Some("one"), &opts), 1);
+        assert_eq!(selected_webhook_relay_index(Some("removed"), &opts), 0);
     }
 }

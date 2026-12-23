@@ -3,7 +3,6 @@
 // its call and its result. The same mapper reads a session's stored messages, for a history
 // Kettu does not have and for what a dropped event stream missed.
 
-import path from 'node:path'
 import type {
   ContentRef,
   EntryChanges,
@@ -21,7 +20,7 @@ import { replayedBlock } from '../acp/mapper'
 import { patchFiles } from '../cline/mapper'
 import { diffHunks, fenced } from '../codex/mapper'
 import { t } from '../i18n'
-import { extractPatchInputPaths } from '../patch-paths'
+import { extractPatchInputPaths, pathApiForCwd } from '../patch-paths'
 import {
   addEntry,
   commandDescription,
@@ -97,13 +96,15 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 function absolute(cwd: string, file: string): string {
-  return path.isAbsolute(file) ? file : path.resolve(cwd, file)
+  const p = pathApiForCwd(cwd)
+  return p.isAbsolute(file) ? file : p.resolve(cwd, file)
 }
 
 /** A file as a title names it: within the session's folder by its path there. */
 function shown(cwd: string, file: string): string {
-  const relative = path.relative(cwd, absolute(cwd, file))
-  return relative === '' || relative.startsWith('..') || path.isAbsolute(relative) ? file : relative
+  const p = pathApiForCwd(cwd)
+  const relative = p.relative(cwd, absolute(cwd, file))
+  return relative === '' || relative.startsWith('..') || p.isAbsolute(relative) ? file : relative
 }
 
 function fileLocationsOf(input: Record<string, unknown>, cwd: string): ToolEntry['locations'] {
@@ -765,7 +766,7 @@ export class SessionMapper {
       return
     }
     if (text === '') return
-    const id = messageEntryId(ctx, 'agent', key)!
+    const id = messageEntryId(ctx, 'agent', key) ?? ctx.nextId()
     addEntry(ctx, out, {
       kind: 'agent',
       id,
@@ -820,7 +821,7 @@ export class SessionMapper {
       return
     }
     if (text.trim() === '') return
-    const id = messageEntryId(ctx, 'thought', key, { preferSuffix: true })!
+    const id = messageEntryId(ctx, 'thought', key, { preferSuffix: true }) ?? ctx.nextId()
     const live = streaming && !ctx.replaying
     addEntry(ctx, out, { kind: 'thought', id, markdown: text, streaming: live })
     if (live) ctx.scope.thoughts.set(id, ctx.now)
@@ -1059,7 +1060,7 @@ export class SessionMapper {
     text: string,
     files: readonly MessageFile[],
   ): void {
-    const id = messageEntryId(ctx, 'user', messageId, { preferSuffix: true })!
+    const id = messageEntryId(ctx, 'user', messageId, { preferSuffix: true }) ?? ctx.nextId()
     if (ctx.thread.byId[id]) return
     let content: UserContent[] = []
     const said = withoutAhead(text)

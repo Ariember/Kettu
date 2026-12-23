@@ -22,9 +22,12 @@ export async function verifyLiveFileActions(mod) {
     TRASH_TIMED_OUT,
     TRASH_TOO_LARGE,
     TRASH_UNAVAILABLE,
+    WINDOWS_OPEN_SCRIPT,
     WINDOWS_REVEAL_SCRIPT,
     WINDOWS_TRASH_MAX_PATH_LENGTH,
     WINDOWS_TRASH_SCRIPT,
+    isSafeOpenableFilePath,
+    openLocalPath,
     revealLocalPath,
     trashLocalPaths,
     validateLocalActionPath,
@@ -557,6 +560,146 @@ export async function verifyLiveFileActions(mod) {
     assert.equal(gdbusCalls[1].command, '/bin/gdbus')
     assert.equal(gdbusCalls[1].args[7], 'org.freedesktop.FileManager1.ShowFolders')
     assert.equal(gdbusCalls[1].args[8], "['file:///home/alice/project']")
+  }
+
+  // 6. openLocalPath: opens verified non-executable files via stdin/trusted binaries and blocks executables/symlinks/dirs.
+  {
+    assert(WINDOWS_OPEN_SCRIPT.includes('IsRegularFile'))
+    assert(WINDOWS_OPEN_SCRIPT.includes('FILE_ATTRIBUTE_REPARSE_POINT'))
+
+    // Blocked executable / script / shortcut extensions never spawn commands.
+    for (const blocked of [
+      'C:\\work\\run.exe',
+      'C:\\work\\script.BAT',
+      'C:\\work\\payload.ps1',
+      'C:\\work\\link.lnk',
+      'C:\\work\\hook.js',
+      'C:\\work\\installer.msi',
+      '/Users/alice/tool.command',
+      '/home/alice/start.sh',
+      '/home/alice/app.desktop',
+    ]) {
+      assert.equal(isSafeOpenableFilePath(blocked), false, `Expected blocked: ${blocked}`)
+    }
+    for (const allowed of [
+      'C:\\work\\spec.pdf',
+      'C:\\work\\photo.png',
+      'C:\\work\\notes.md',
+      'C:\\work\\Makefile',
+      '/Users/alice/report.docx',
+    ]) {
+      assert.equal(isSafeOpenableFilePath(allowed), true, `Expected allowed: ${allowed}`)
+    }
+
+    let blockedRuns = 0
+    const noOpenRun = async () => {
+      blockedRuns++
+      return { stdout: 'KETTU_OPEN_OK', stderr: '' }
+    }
+    assert.equal(
+      await openLocalPath('C:\\work\\run.bat', {
+        platform: 'win32',
+        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
+        runCommand: noOpenRun,
+      }),
+      false,
+    )
+    assert.equal(
+      await openLocalPath('C:\\work\\folder', {
+        platform: 'win32',
+        statPath: async () => ({ isDirectory: true, isSymbolicLink: false }),
+        runCommand: noOpenRun,
+      }),
+      false,
+    )
+    assert.equal(
+      await openLocalPath('C:\\work\\link.pdf', {
+        platform: 'win32',
+        statPath: async () => ({ isDirectory: false, isSymbolicLink: true }),
+        runCommand: noOpenRun,
+      }),
+      false,
+    )
+    assert.equal(
+      await openLocalPath('C:\\work\\missing.pdf', {
+        platform: 'win32',
+        statPath: async () => null,
+        runCommand: noOpenRun,
+      }),
+      false,
+    )
+    assert.equal(blockedRuns, 0)
+
+    // Windows open: stdin-only Base64 JSON, no path in argv.
+    const winOpenCalls = []
+    const winPdf = `C:\\Users\\Alice\\${SECRET_CANARY}\\设计稿.pdf`
+    assert.equal(
+      await openLocalPath(winPdf, {
+        platform: 'win32',
+        env: { SystemRoot: 'C:\\Windows' },
+        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
+        runCommand: async (req) => {
+          winOpenCalls.push(req)
+          return { stdout: 'KETTU_OPEN_OK', stderr: '' }
+        },
+      }),
+      true,
+    )
+    assert.equal(winOpenCalls.length, 1)
+    for (const arg of winOpenCalls[0].args) {
+      assert.equal(arg.includes(SECRET_CANARY), false)
+    }
+    assert.deepEqual(decodeBase64Json(winOpenCalls[0].stdin), { path: winPdf })
+
+    // macOS open: osascript JXA via stdin only.
+    const macOpenCalls = []
+    const macDoc = `/Users/alice/${SECRET_CANARY}/spec.pdf`
+    assert.equal(
+      await openLocalPath(macDoc, {
+        platform: 'darwin',
+        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
+        runCommand: async (req) => {
+          macOpenCalls.push(req)
+          return { stdout: 'KETTU_OPEN_OK\n', stderr: '' }
+        },
+      }),
+      true,
+    )
+    assert.equal(macOpenCalls[0].command, '/usr/bin/osascript')
+    for (const arg of macOpenCalls[0].args) {
+      assert.equal(arg.includes(SECRET_CANARY), false)
+    }
+    assert.deepEqual(JSON.parse(macOpenCalls[0].stdin), { path: macDoc })
+
+    // Linux open: rejects headless, uses gio open or xdg-open with graphical session.
+    assert.equal(
+      await openLocalPath('/home/alice/spec.pdf', {
+        platform: 'linux',
+        env: {},
+        fileExists: async () => true,
+        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
+        runCommand: noOpenRun,
+      }),
+      false,
+    )
+    assert.equal(blockedRuns, 0)
+
+    const linuxOpenCalls = []
+    assert.equal(
+      await openLocalPath('/home/alice/spec.pdf', {
+        platform: 'linux',
+        env: { WAYLAND_DISPLAY: 'wayland-0' },
+        fileExists: async (p) => p === '/usr/bin/gio',
+        statPath: async () => ({ isDirectory: false, isSymbolicLink: false }),
+        runCommand: async (req) => {
+          linuxOpenCalls.push(req)
+          return { stdout: '', stderr: '' }
+        },
+      }),
+      true,
+    )
+    assert.equal(linuxOpenCalls[0].command, '/usr/bin/gio')
+    assert.deepEqual(linuxOpenCalls[0].args, ['open', '--', '/home/alice/spec.pdf'])
   }
 }
 

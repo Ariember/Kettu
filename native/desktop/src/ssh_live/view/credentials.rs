@@ -1,11 +1,13 @@
 use super::{field_input, safe_error_text};
 use crate::{
     Workbench,
-    settings::controls::{ghost_btn, primary_btn, secondary_btn, segmented_when},
-    ssh_live::{SshAgentProvider, SshAuthType, credentials::CredentialDraft},
+    settings::controls::{
+        PillTone, ghost_btn, primary_btn, secondary_btn, segmented_when, status_pill,
+    },
+    ssh_live::{AgentKeysState, SshAgentProvider, SshAuthType, credentials::CredentialDraft},
     ui::{Theme, col, row},
 };
-use gpui::{Context, Div, FontWeight, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::{Disableable as _, checkbox::Checkbox};
 
 fn hint(t: Theme, label: &'static str) -> Div {
@@ -134,11 +136,7 @@ impl Workbench {
                     primary_btn(
                         t,
                         "btn-ssh-cred-save",
-                        if draft.confirming {
-                            t.tr("Confirm save", "确认保存")
-                        } else {
-                            t.setting("sshServers.actions.save")
-                        },
+                        t.setting("sshServers.actions.save"),
                         None,
                         cx,
                         |this, window, cx| this.submit_ssh_cred_form(window, cx),
@@ -216,12 +214,79 @@ impl Workbench {
                         .on_change(cx.listener(|this, &checked, _, cx| {
                             if let Some(draft) = &mut this.live_ssh.cred_draft {
                                 draft.clear_socket = checked;
-                                draft.confirming = false;
                                 cx.notify();
                             }
                         })),
                 );
             }
+        }
+        let preset = draft.agent_preset;
+        body = body.child(row().flex_wrap().gap(px(6.)).child(secondary_btn(
+            t,
+            "ssh-cred-agent-refresh",
+            t.tr("Query agent keys", "读取 Agent 公钥"),
+            Some("RefreshIcon"),
+            cx,
+            move |this, _, cx| {
+                let custom_socket = this
+                    .live_ssh
+                    .cred_draft
+                    .as_ref()
+                    .map(|d| d.path.read(cx).value().trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                this.list_ssh_agent_keys(preset, custom_socket, cx);
+            },
+        )));
+        match self.live_ssh.agent_keys.as_ref() {
+            Some(AgentKeysState::Loading) => {
+                body = body.child(hint(t, t.setting("sshServers.login.agentLooking")));
+            }
+            Some(AgentKeysState::Unavailable(_)) => {
+                body = body.child(hint(t, t.setting("sshServers.login.agentUnavailable")));
+            }
+            Some(AgentKeysState::Ok(keys)) if keys.is_empty() => {
+                body = body.child(hint(t, t.setting("sshServers.login.agentEmpty")));
+            }
+            Some(AgentKeysState::Ok(keys)) => {
+                let mut key_row = row().flex_wrap().gap(px(6.));
+                for (idx, key) in keys.iter().take(8).enumerate() {
+                    let fp = key.fingerprint.clone();
+                    let label = if key.comment.is_empty() {
+                        format!("{} · {}", key.algorithm, key.fingerprint)
+                    } else {
+                        format!("{} ({})", key.comment, key.algorithm)
+                    };
+                    key_row = key_row.child(secondary_btn(
+                        t,
+                        ("ssh-cred-agent-key", idx),
+                        &label,
+                        None,
+                        cx,
+                        move |this, window, cx| {
+                            if let Some(draft) = &mut this.live_ssh.cred_draft {
+                                draft.clear_filter = false;
+                                draft
+                                    .filter
+                                    .update(cx, |s, cx| s.set_value(fp.clone(), window, cx));
+                                cx.notify();
+                            }
+                        },
+                    ));
+                }
+                body = body.child(
+                    col()
+                        .gap(px(4.))
+                        .child(hint(
+                            t,
+                            t.tr(
+                                "Click an agent key to pin this credential to it:",
+                                "点击 Agent 中的公钥可直接限定此凭据：",
+                            ),
+                        ))
+                        .child(key_row),
+                );
+            }
+            None => {}
         }
         body = body.child(field_input(
             t,
@@ -239,7 +304,6 @@ impl Workbench {
                         .on_change(cx.listener(|this, &checked, _, cx| {
                             if let Some(draft) = &mut this.live_ssh.cred_draft {
                                 draft.clear_filter = checked;
-                                draft.confirming = false;
                                 cx.notify();
                             }
                         })),
@@ -284,6 +348,65 @@ impl Workbench {
                 true,
             ));
         }
+        if self.live_ssh.key_files_loading {
+            body = body.child(hint(t, t.setting("sshServers.login.lookingForKeys")));
+        } else if let Some(files) = self.live_ssh.key_files.as_ref()
+            && !files.is_empty()
+        {
+            let mut chips = row().flex_wrap().gap(px(6.));
+            for (idx, file) in files.iter().take(8).enumerate() {
+                let path = file.path.clone();
+                let is_encrypted = file.encrypted;
+                let mut label = file.display_path.clone();
+                if let Some(algo) = file.algorithm.as_deref() {
+                    label.push_str(" · ");
+                    label.push_str(algo);
+                }
+                if file.encrypted {
+                    label.push_str(if t.zh {
+                        " · 有口令"
+                    } else {
+                        " · passphrase"
+                    });
+                }
+                chips = chips.child(secondary_btn(
+                    t,
+                    ("ssh-cred-discovered-key", idx),
+                    &label,
+                    None,
+                    cx,
+                    move |this, window, cx| {
+                        if let Some(draft) = &mut this.live_ssh.cred_draft {
+                            draft.pasted = None;
+                            draft.inspected = Some(is_encrypted);
+                            draft
+                                .path
+                                .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                            this.live_ssh.form_error = None;
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            body = body.child(
+                col()
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(t.ui - 1.5))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(SharedString::from(
+                                        t.tr("Keys found in ~/.ssh:", "在 ~/.ssh 中发现的密钥："),
+                                    )),
+                            )
+                            .child(status_pill(t, PillTone::Neutral, &files.len().to_string())),
+                    )
+                    .child(chips),
+            );
+        }
         body = body.child(
             row()
                 .gap(px(6.))
@@ -299,6 +422,13 @@ impl Workbench {
                     None,
                     cx,
                     |this, window, cx| this.choose_ssh_key_file(window, cx),
+                ))
+                .child(ghost_btn(
+                    t,
+                    "ssh-cred-key-refresh",
+                    t.tr("Scan ~/.ssh", "扫描 ~/.ssh"),
+                    cx,
+                    |this, _, cx| this.list_ssh_key_files(cx),
                 ))
                 .when(managed, |el| {
                     el.child(ghost_btn(
@@ -318,7 +448,6 @@ impl Workbench {
                         |this, _, cx| {
                             if let Some(draft) = &mut this.live_ssh.cred_draft {
                                 draft.pasted = None;
-                                draft.confirming = false;
                                 cx.notify();
                             }
                         },
@@ -354,8 +483,8 @@ impl Workbench {
                 &draft.secret,
                 true,
             ));
-            if !managed
-                && !has_file
+            if !has_file
+                && draft.pasted.is_none()
                 && draft.secret.read(cx).value().is_empty()
                 && draft.retaining().is_some_and(|e| e.has_passphrase)
             {
@@ -367,7 +496,6 @@ impl Workbench {
                         .on_change(cx.listener(|this, &checked, _, cx| {
                             if let Some(draft) = &mut this.live_ssh.cred_draft {
                                 draft.clear_passphrase = checked;
-                                draft.confirming = false;
                                 cx.notify();
                             }
                         })),

@@ -271,6 +271,7 @@ fn read_record(
                 cache_write_hour: 0.0,
                 turn: 0,
                 cost: parsed.cost,
+                copied: None,
             })
         }
         "usage" => {
@@ -318,6 +319,7 @@ fn read_record(
                 cache_write_hour: 0.0,
                 turn: 0,
                 cost: parsed.cost,
+                copied: None,
             })
         }
         _ => None,

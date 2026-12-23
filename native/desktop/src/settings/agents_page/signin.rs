@@ -1,6 +1,7 @@
 //! Login methods are advertised by the active harness. Only a host-held
 //! method can launch a new terminal or hand off to the system browser.
 use super::*;
+use crate::settings_live::LiveSharedAccountState;
 
 impl Workbench {
     fn choose_agent_sign_in(
@@ -66,7 +67,13 @@ pub(super) fn rows(
     let t = this.theme;
     let state = this.settings.row_state();
     let extra = &this.live_settings.agents_extra;
-    let busy = this.live_settings.agents_action_token.is_some();
+    let controls_state = &extra.controls;
+    let panel = controls_state.panels.get(&agent.id);
+    let can_clear = panel.is_some_and(|p| p.can_clear_credentials);
+    let credential_expired = panel.is_some_and(|p| p.credential_expired);
+    let clearing = controls_state.clear_credentials_token.is_some();
+    let credentials_cleared = controls_state.credentials_cleared_for.as_deref() == Some(&agent.id);
+    let busy = this.live_settings.agents_action_token.is_some() || clearing;
     let pending = this.live_settings.active_agent_action() == Some("authenticate")
         && extra.action_target.as_deref() == Some(&agent.id);
     let mut controls = row().flex_wrap().gap(px(8.));
@@ -90,11 +97,14 @@ pub(super) fn rows(
             ));
         has_controls = true;
     }
-    let mut environment = col().gap(px(6.));
+    let mut environment = col().gap(px(10.));
     let mut variables = 0usize;
+    let env_busy = busy || controls_state.env_saving.is_some();
+    let can_edit_env = !this.is_remote_workspace();
     for (index, method) in agent.sign_in_methods.iter().enumerate() {
         if method.kind == "env" {
             for variable in &method.variables {
+                let var_idx = variables;
                 let label = if variable.set {
                     t.tr("Set", "已设置")
                 } else if variable.optional {
@@ -107,21 +117,150 @@ pub(super) fn rows(
                 } else {
                     (PillTone::Neutral, t.c("shell-faint"))
                 };
-                environment = environment.child(
+                let env_key = (agent.id.clone(), variable.name.clone());
+                let draft = can_edit_env
+                    .then(|| controls_state.env_drafts.get(&env_key))
+                    .flatten();
+                let saving_this = controls_state
+                    .env_saving
+                    .as_ref()
+                    .is_some_and(|(_, a, v)| a == &agent.id && v == &variable.name);
+                let env_err = controls_state.env_errors.get(&env_key).cloned();
+                let env_desc = variable.set.then(|| {
+                    t.setting("agents.key.envSet")
+                        .replace("{{name}}", &agent.name)
+                });
+
+                let mut var_block = col().gap(px(6.)).child(
                     row()
                         .gap(px(8.))
-                        .child(icon("ComputerTerminal01Icon", 14., color))
+                        .justify_between()
                         .child(
-                            div()
+                            row()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(t.ui))
-                                .text_color(t.c("shell-ink"))
-                                .child(variable.name.clone()),
+                                .gap(px(8.))
+                                .child(icon("ComputerTerminal01Icon", 14., color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(this.settings.code_family())
+                                        .text_size(px(t.ui - 0.5))
+                                        .text_color(t.c("shell-ink"))
+                                        .child(variable.name.clone()),
+                                ),
                         )
                         .child(status_pill(t, tone, label)),
                 );
+                if let Some(desc) = env_desc {
+                    var_block = var_block.child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(SharedString::from(desc)),
+                    );
+                }
+                if let Some(draft) = draft {
+                    let input = draft.input.clone();
+                    let ready = !env_busy && !input.read(cx).value().trim().is_empty();
+                    let save_agent = agent.id.clone();
+                    let save_var = variable.name.clone();
+                    let clear_agent = agent.id.clone();
+                    let clear_var = variable.name.clone();
+                    let mut action_row = row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w(px(160.))
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .bg(t.c("bg-app"))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .child(
+                                    Input::new(&input)
+                                        .disabled(env_busy)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .px_0()
+                                        .py_0()
+                                        .w_full()
+                                        .text_size(px(t.ui - 0.5)),
+                                ),
+                        )
+                        .child(
+                            secondary_btn(
+                                t,
+                                ("agent-env-save", var_idx),
+                                if saving_this {
+                                    t.tr("Saving…", "保存中…")
+                                } else {
+                                    t.setting("agents.key.save")
+                                },
+                                None,
+                                cx,
+                                move |this, _, cx| {
+                                    if !ready {
+                                        return;
+                                    }
+                                    let val = this
+                                        .live_settings
+                                        .agents_extra
+                                        .controls
+                                        .env_drafts
+                                        .get(&(save_agent.clone(), save_var.clone()))
+                                        .map(|d| d.input.read(cx).value().trim().to_owned())
+                                        .unwrap_or_default();
+                                    if !val.is_empty() {
+                                        this.save_live_agent_env(
+                                            &save_agent,
+                                            &save_var,
+                                            Some(val),
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )
+                            .when(!ready, |el| el.opacity(0.5).cursor_default()),
+                        );
+                    if variable.set {
+                        action_row = action_row.child(
+                            ghost_btn(
+                                t,
+                                ("agent-env-clear", var_idx),
+                                t.setting("agents.key.clear"),
+                                cx,
+                                move |this, _, cx| {
+                                    if !env_busy {
+                                        this.save_live_agent_env(
+                                            &clear_agent,
+                                            &clear_var,
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )
+                            .when(env_busy, |el| el.opacity(0.5).cursor_default()),
+                        );
+                    }
+                    var_block = var_block.child(action_row);
+                }
+                if let Some(err) = env_err {
+                    var_block = var_block.child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("danger"))
+                            .child(SharedString::from(err)),
+                    );
+                }
+                environment = environment.child(var_block);
                 variables += 1;
             }
             continue;
@@ -150,6 +289,32 @@ pub(super) fn rows(
             secondary_btn(t, ("agent-login", index), label, None, cx, click)
         };
         controls = controls.child(button.when(busy, |s| s.opacity(0.5).cursor_default()));
+        has_controls = true;
+    }
+    if can_clear && !pending {
+        let id = agent.id.clone();
+        controls = controls.child(
+            danger_btn(
+                t,
+                "btn-agent-clear-credentials",
+                if clearing {
+                    t.tr("Clearing…", "正在清除…")
+                } else {
+                    t.tr(
+                        "Clear local expired credentials & sign in again",
+                        "清除本地过期凭据并重新登录",
+                    )
+                },
+                false,
+                cx,
+                move |this, _, cx| {
+                    if !clearing {
+                        this.clear_live_agent_credentials(&id, cx);
+                    }
+                },
+            )
+            .when(busy, |el| el.opacity(0.5).cursor_default()),
+        );
         has_controls = true;
     }
     if agent.can_logout && agent.signed_in && !pending {
@@ -234,6 +399,173 @@ pub(super) fn rows(
             (&method.name, method.description.as_deref()),
             None,
             environment,
+        ));
+        first = false;
+    }
+    if credential_expired || credentials_cleared {
+        let note = if credentials_cleared {
+            if t.zh {
+                format!("已清除 {} 的本地过期凭据，请重新登录。", agent.name)
+            } else {
+                format!(
+                    "Cleared local expired credentials for {}. Sign in again to continue.",
+                    agent.name
+                )
+            }
+        } else if t.zh {
+            format!("{} 当前登录凭据已过期（401）。", agent.name)
+        } else {
+            format!("{} sign-in credentials expired (401).", agent.name)
+        };
+        let post_clear_term = controls_state
+            .post_clear_terminal
+            .as_ref()
+            .filter(|(id, _)| id == &agent.id)
+            .cloned();
+        card = card.child(
+            row()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(10.))
+                .when(!first, |el| {
+                    el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui - 0.5))
+                        .text_color(if credentials_cleared {
+                            t.c("shell-muted")
+                        } else {
+                            t.c("danger")
+                        })
+                        .child(SharedString::from(note)),
+                )
+                .when_some(post_clear_term, |el, (term_id, term_key)| {
+                    el.child(primary_btn(
+                        t,
+                        "btn-post-clear-terminal",
+                        t.tr("Open sign-in terminal", "打开登录终端"),
+                        Some("ComputerTerminal01Icon"),
+                        cx,
+                        move |this, window, cx| {
+                            this.live_settings.agents_extra.controls.post_clear_terminal = None;
+                            this.open_agent_login_terminal(&term_id, &term_key, window, cx);
+                        },
+                    ))
+                }),
+        );
+        first = false;
+    }
+    if agent.shares_sign_in || panel.is_some_and(|p| p.shares_sign_in) {
+        let shared_state = controls_state.shared_account.get(&agent.id);
+        let check_id = agent.id.clone();
+        let (desc, action_row) = match shared_state {
+            Some(LiveSharedAccountState::Detected(account)) => {
+                let accept_id = agent.id.clone();
+                let accept_acct = account.clone();
+                let desc = if t.zh {
+                    format!("检测到外部应用已将共享登录切换为 {account}。")
+                } else {
+                    format!("An external app switched the shared sign-in to {account}.")
+                };
+                (
+                    desc,
+                    row()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .child(primary_btn(
+                            t,
+                            "btn-accept-shared-account",
+                            t.tr("Continue with this account", "使用此账号继续"),
+                            None,
+                            cx,
+                            move |this, _, cx| {
+                                this.check_live_shared_account(&accept_id, Some(&accept_acct), cx);
+                            },
+                        ))
+                        .child(secondary_btn(
+                            t,
+                            "btn-recheck-shared-account",
+                            t.tr("Check again", "重新检测"),
+                            None,
+                            cx,
+                            move |this, _, cx| {
+                                this.check_live_shared_account(&check_id, None, cx);
+                            },
+                        )),
+                )
+            }
+            Some(LiveSharedAccountState::Clear) => (
+                t.tr(
+                    "Shared sign-in matches the account Kettu expects.",
+                    "共享登录账号与当前一致。",
+                )
+                .to_owned(),
+                row().child(secondary_btn(
+                    t,
+                    "btn-check-shared-account",
+                    t.tr("Check shared account", "检测共享账号"),
+                    None,
+                    cx,
+                    move |this, _, cx| this.check_live_shared_account(&check_id, None, cx),
+                )),
+            ),
+            Some(LiveSharedAccountState::Error(err)) => (
+                err.clone(),
+                row().child(secondary_btn(
+                    t,
+                    "btn-check-shared-account",
+                    t.tr("Retry check", "重新检测"),
+                    None,
+                    cx,
+                    move |this, _, cx| this.check_live_shared_account(&check_id, None, cx),
+                )),
+            ),
+            Some(LiveSharedAccountState::Checking) => (
+                t.tr("Checking shared sign-in…", "正在检测共享登录状态…")
+                    .to_owned(),
+                row().child(
+                    secondary_btn(
+                        t,
+                        "btn-check-shared-account",
+                        t.tr("Checking…", "检测中…"),
+                        None,
+                        cx,
+                        |_, _, _| {},
+                    )
+                    .opacity(0.5),
+                ),
+            ),
+            None => (
+                t.tr(
+                    "This agent shares its sign-in with the vendor’s own app.",
+                    "该智能体与厂商自带应用共享登录凭据。",
+                )
+                .to_owned(),
+                row().child(secondary_btn(
+                    t,
+                    "btn-check-shared-account",
+                    t.tr("Check shared account", "检测共享账号"),
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        this.check_live_shared_account(&check_id, None, cx);
+                    },
+                )),
+            ),
+        };
+        card = card.child(setting_row(
+            t,
+            "agent-detail-shared-account",
+            state,
+            first,
+            t.tr("Shared sign-in", "共享登录检测"),
+            Some(&desc),
+            action_row,
         ));
         first = false;
     }

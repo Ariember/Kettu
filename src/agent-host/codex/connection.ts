@@ -107,6 +107,7 @@ import {
   initialServiceTier,
   isStandardTier,
   MODE_ID,
+  MODEL_ID,
   modeFromCodexConfig,
   modeFromPolicy,
   modeOf,
@@ -137,6 +138,7 @@ import {
   cleanCodexTitle,
   isReservedCodexTitle,
   normalizeSubagentTitle,
+  streamRetryEffect,
   subagentPathTitle,
   ThreadMapper,
 } from './mapper'
@@ -266,7 +268,7 @@ const OPTED_OUT = ['turn/moderationMetadata']
 const NOT_FOUND = /no rollout found|thread not loaded|thread not found|unknown thread/i
 // Another process on the same Codex home holds the thread's writer lock: the Codex app, a CLI or
 // an editor that has it loaded, which app-server keeps for a minute after its last client leaves.
-const HELD_ELSEWHERE = /already has an active writer/i
+const HELD_ELSEWHERE = /already has an active writer|writer lock/i
 // A thread Kettu let go of a moment ago and app-server still unloads, until `thread/closed`.
 const CLOSING = /is closing; retry/i
 const CLOSING_WAIT_MS = 10_000
@@ -336,6 +338,17 @@ function addUsage(sum: TokenUsageBreakdown | null, next: TokenUsageBreakdown): T
     outputTokens: sum.outputTokens + next.outputTokens,
     reasoningOutputTokens: sum.reasoningOutputTokens + next.reasoningOutputTokens,
   }
+}
+
+function sameUsage(a: TokenUsageBreakdown, b: TokenUsageBreakdown): boolean {
+  return (
+    a.totalTokens === b.totalTokens &&
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheWriteInputTokens === b.cacheWriteInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningOutputTokens === b.reasoningOutputTokens
+  )
 }
 
 /** `[@name](uri)`, as codex-acp sent a file link, which a replay reads back as an attachment. */
@@ -847,6 +860,8 @@ interface ThreadRecord {
   watch: ((event: ThreadEvent) => void) | null
   /** The item of the plan the running turn proposed, which the user is asked about once it ends. */
   plan: string | null
+  /** Deferred timer scheduled to present `plan` after the host closes the planning turn. */
+  planProposeTimer: ReturnType<typeof setTimeout> | null
   /** The items of questions Codex asked without waiting, each asked of the user once. */
   asked: Set<string>
   /**
@@ -923,6 +938,7 @@ function threadRecord(
     command: null,
     watch: null,
     plan: null,
+    planProposeTimer: null,
     asked: new Set(),
     activeTurnSandbox: null,
     deferredModeSync: false,
@@ -1018,6 +1034,16 @@ type Delivery = { method: string; params: unknown }
 type PendingItem =
   { kind: 'notification'; delivery: Delivery } | { kind: 'effects'; effects: MapperEffect[] }
 
+export interface CodexConnectionTimings {
+  /** How long a control-plane RPC stays unanswered before triggering a liveness probe (0 disables). */
+  rpcStallProbeMs?: number
+  /** How long a liveness probe (`account/read`) waits before declaring app-server unresponsive. */
+  livenessTimeoutMs?: number
+}
+
+const DEFAULT_RPC_STALL_PROBE_MS = 15_000
+const DEFAULT_LIVENESS_TIMEOUT_MS = 10_000
+
 export class CodexConnection implements AgentConnection {
   private readonly rpc: RpcPeer
   private readonly closeTransport: () => void
@@ -1078,12 +1104,20 @@ export class CodexConnection implements AgentConnection {
   private accountReadSeq = 0
   private readonly startup = new McpStartup()
   private readonly suggestions = new Map<string, CodexSuggestionState>()
+  private readonly rpcStallProbeMs: number
+  private readonly livenessTimeoutMs: number
+  private readonly stallTimers = new Set<ReturnType<typeof setTimeout>>()
+  private livenessProbe: Promise<boolean> | null = null
+  private unresponsiveReported = false
 
   constructor(
     transport: AgentTransport,
     private readonly hooks: ConnectionHooks,
     private readonly launch: CodexLaunch | null = null,
+    timings: CodexConnectionTimings = {},
   ) {
+    this.rpcStallProbeMs = timings.rpcStallProbeMs ?? DEFAULT_RPC_STALL_PROBE_MS
+    this.livenessTimeoutMs = timings.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS
     const { stream, close } = messageStream(transport)
     this.closeTransport = close
     this.rpc = new RpcPeer(
@@ -1097,6 +1131,7 @@ export class CodexConnection implements AgentConnection {
       () => this.closeTransport(),
     )
     void this.rpc.closed.then(() => {
+      this.clearStallTimers()
       const closedError = new AgentRequestError('closed', 'The agent connection closed')
       for (const record of this.threads.values()) {
         if (record.prompting !== null || record.agentTurnId !== null || record.running !== null) {
@@ -1133,8 +1168,119 @@ export class CodexConnection implements AgentConnection {
   }
 
   close(): void {
+    this.clearStallTimers()
+    for (const record of this.threads.values()) this.clearPlanProposeTimer(record)
     this.rpc.close()
     this.closeTransport()
+  }
+
+  private clearStallTimers(): void {
+    for (const timer of this.stallTimers) clearTimeout(timer)
+    this.stallTimers.clear()
+  }
+
+  /**
+   * Probes whether `codex app-server`'s JSON-RPC loop still responds to a local-only
+   * `account/read({ refreshToken: false })` request. Returns `true` when alive (or already closed)
+   * and `false` when the probe timed out with no answer.
+   */
+  async probeLiveness(timeoutMs = this.livenessTimeoutMs): Promise<boolean> {
+    if (this.isClosed || !this.initialized) return true
+    if (this.livenessProbe) return this.livenessProbe
+    const effectiveMs = Math.max(1, timeoutMs)
+    const probe = (async (): Promise<boolean> => {
+      const abort = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        abort.abort(new Error(`Codex liveness probe timed out after ${effectiveMs}ms`))
+      }, effectiveMs)
+      timer.unref?.()
+      this.stallTimers.add(timer)
+      try {
+        await this.rpc.request<GetAccountResponse>(
+          'account/read',
+          { refreshToken: false },
+          undefined,
+          abort.signal,
+        )
+        return true
+      } catch (error) {
+        if (this.isClosed || error instanceof RpcClosed) return true
+        // Any JSON-RPC error answer from app-server still proves the server loop is responsive.
+        if (error instanceof RpcError) return true
+        if (timedOut || abort.signal.aborted) return false
+        return true
+      } finally {
+        clearTimeout(timer)
+        this.stallTimers.delete(timer)
+      }
+    })().finally(() => {
+      if (this.livenessProbe === probe) this.livenessProbe = null
+    })
+    this.livenessProbe = probe
+    return probe
+  }
+
+  private reportUnresponsive(reason: string): void {
+    if (this.isClosed || this.unresponsiveReported) return
+    this.hooks.log('warn', reason)
+    // A report nothing acted on must not end the probing, or the connection stays wedged for good.
+    this.unresponsiveReported = this.hooks.unresponsive?.(reason) ?? false
+  }
+
+  private async rpcRequest<T>(
+    method: string,
+    params?: unknown,
+    options?: { watchStall?: boolean },
+  ): Promise<T> {
+    const watchStall =
+      options?.watchStall === true &&
+      this.initialized &&
+      this.rpcStallProbeMs > 0 &&
+      !this.isClosed &&
+      !this.unresponsiveReported
+    if (!watchStall) return this.rpc.request<T>(method, params)
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const clearTimer = (): void => {
+      if (!timer) return
+      clearTimeout(timer)
+      this.stallTimers.delete(timer)
+      timer = null
+    }
+    const arm = (): void => {
+      if (settled || this.isClosed || this.unresponsiveReported) return
+      timer = setTimeout(() => {
+        if (timer) this.stallTimers.delete(timer)
+        timer = null
+        if (settled || this.isClosed || this.unresponsiveReported) return
+        void this.probeLiveness().then((alive) => {
+          if (settled || this.isClosed || this.unresponsiveReported) return
+          if (!alive) {
+            this.reportUnresponsive(
+              `Codex app-server did not answer liveness probe while waiting on ${method}`,
+            )
+          }
+          arm()
+        })
+      }, this.rpcStallProbeMs)
+      timer.unref?.()
+      this.stallTimers.add(timer)
+    }
+    arm()
+    try {
+      return await this.rpc.request<T>(method, params)
+    } finally {
+      settled = true
+      clearTimer()
+    }
+  }
+
+  private clearPlanProposeTimer(record: ThreadRecord): void {
+    if (record.planProposeTimer === null) return
+    clearTimeout(record.planProposeTimer)
+    record.planProposeTimer = null
   }
 
   // Requests to app-server.
@@ -1169,7 +1315,7 @@ export class CodexConnection implements AgentConnection {
       throw new AgentRequestError('closed', 'The agent connection is not initialized')
     }
     try {
-      return await this.rpc.request<T>(method, params)
+      return await this.rpcRequest<T>(method, params, { watchStall: method !== 'initialize' })
     } catch (error) {
       throw this.toError(error)
     }
@@ -1528,10 +1674,11 @@ export class CodexConnection implements AgentConnection {
   }
 
   private async trustRoots(cwd: string, options: SessionOptions): Promise<string[]> {
+    const platform = this.launch?.platform
     const extra = options.additionalDirectories?.filter((dir) => dir.length > 0) ?? []
-    if (extra.length === 0) return projectRoots(cwd)
+    if (extra.length === 0) return projectRoots(cwd, platform)
     const dirs = [cwd, ...extra]
-    const all = await Promise.all(dirs.map((dir) => projectRoots(dir)))
+    const all = await Promise.all(dirs.map((dir) => projectRoots(dir, platform)))
     return [...new Set([...dirs, ...all.flat()])]
   }
 
@@ -1778,6 +1925,13 @@ export class CodexConnection implements AgentConnection {
     const explicitMode = explicitModeId ? modeOf(explicitModeId) : null
     await this.setSkillRoots(options.skillRoots)
     const builtConfig = await this.buildSessionConfig(cwd, options)
+    const rawInitialModel =
+      !codexProvider && typeof options.initialModel === 'string' ? options.initialModel.trim() : ''
+    const initialModel =
+      rawInitialModel &&
+      (this.knownModels.length === 0 || findModel(this.knownModels, rawInitialModel) !== undefined)
+        ? rawInitialModel
+        : null
     const response = await this.call<ThreadResponse>('thread/start', {
       cwd,
       ...(explicitMode
@@ -1794,9 +1948,10 @@ export class CodexConnection implements AgentConnection {
             model: codexProvider.model,
             serviceTier: STANDARD_SERVICE_TIER,
           }
-        : explicitProvider
-          ? { modelProvider: explicitProvider }
-          : {}),
+        : {
+            ...(explicitProvider ? { modelProvider: explicitProvider } : {}),
+            ...(initialModel ? { model: initialModel } : {}),
+          }),
       ...developerInstructions(options),
       ephemeral: hidden,
       experimentalRawEvents: false,
@@ -1868,6 +2023,12 @@ export class CodexConnection implements AgentConnection {
     const mode = resolvedModeId ? modeOf(resolvedModeId) : null
     await this.setSkillRoots(options.skillRoots)
     const builtConfig = await this.buildSessionConfig(cwd, options)
+    const resumeKnownModel =
+      !codexProvider &&
+      known?.model &&
+      !(seen?.customProvider && !isCustomModelProvider(explicitProvider))
+        ? known.model
+        : null
     const response = await this.resumeThread({
       threadId,
       cwd,
@@ -1885,9 +2046,10 @@ export class CodexConnection implements AgentConnection {
             model: codexProvider.model,
             serviceTier: STANDARD_SERVICE_TIER,
           }
-        : explicitProvider
-          ? { modelProvider: explicitProvider }
-          : {}),
+        : {
+            ...(explicitProvider ? { modelProvider: explicitProvider } : {}),
+            ...(resumeKnownModel ? { model: resumeKnownModel } : {}),
+          }),
       ...developerInstructions(options),
       excludeTurns: true,
     })
@@ -2702,11 +2864,15 @@ export class CodexConnection implements AgentConnection {
         const turnId = currentRecord.running?.id ?? currentRecord.prompting?.turnId ?? activeTurnId
         if (!turnId) return 'promptRequired'
         try {
-          await this.rpc.request('turn/steer', {
-            threadId,
-            input: userInputs(sidePromptBlocks(text, images)),
-            expectedTurnId: turnId,
-          })
+          await this.rpcRequest(
+            'turn/steer',
+            {
+              threadId,
+              input: userInputs(sidePromptBlocks(text, images)),
+              expectedTurnId: turnId,
+            },
+            { watchStall: true },
+          )
           return 'injected'
         } catch (error) {
           if (
@@ -3043,6 +3209,7 @@ export class CodexConnection implements AgentConnection {
     this.suggestions.delete(sessionId)
     const record = this.threads.get(sessionId)
     if (record) {
+      this.clearPlanProposeTimer(record)
       record.commands = null
       record.agentTurnId = null
     }
@@ -3224,6 +3391,19 @@ export class CodexConnection implements AgentConnection {
       if (record.settings.mode === 'agent-full-access' && !this.isClosed) {
         void this.syncModeSettings(record)
       }
+    }
+  }
+
+  /** Pushes updated model settings to Codex app-server without changing permission mode policy. */
+  private async syncThreadSettings(record: ThreadRecord): Promise<void> {
+    try {
+      await this.call('thread/settings/update', this.settingsParams(record, true))
+    } catch (error) {
+      if (this.isClosed) throw error
+      this.hooks.log(
+        'warn',
+        `Could not update Codex thread settings for ${record.id}: ${(error as Error).message}`,
+      )
     }
   }
 
@@ -3646,6 +3826,13 @@ export class CodexConnection implements AgentConnection {
               approvalsReviewer: settings.approvalsReviewer ?? rec.nativePolicy.approvalsReviewer,
               sandbox: settings.sandboxPolicy ?? rec.nativePolicy.sandbox,
             }
+            if (rec.followConfigPolicy) {
+              const nextMode = modeFromPolicy(rec.nativePolicy)
+              if (nextMode !== rec.settings.mode) {
+                rec.settings = { ...rec.settings, mode: nextMode }
+                this.publishConfig(rec, this.knownModels)
+              }
+            }
           }
           this.reconcileConstrainedSandbox(rec, settings.approvalPolicy, settings.sandboxPolicy)
         }
@@ -3824,6 +4011,7 @@ export class CodexConnection implements AgentConnection {
     record.running = { id: turn.id, usage: null, error: null }
     record.lastCompletedTurnId = null
     record.plan = null
+    this.clearPlanProposeTimer(record)
     const prompting = record.prompting
     if (prompting) {
       if (prompting.turnId === null) {
@@ -3851,12 +4039,15 @@ export class CodexConnection implements AgentConnection {
   private countTokens(threadId: string, params: Record<string, unknown>): void {
     const record = this.threads.get(threadId)
     const usage = params.tokenUsage as ThreadTokenUsage | undefined
+    const counted = record?.usage?.total
     if (record && usage?.total) record.usage = usage
     const running = record?.running
     const last = usage?.last
     if (!running || !last || (params.turnId && params.turnId !== running.id)) return
     // Codex reports a compaction with a total but no input or output, and leaves it out of its own.
     if (last.inputTokens === 0 && last.outputTokens === 0) return
+    // Codex may report a request again; the thread's total only moves with a new one.
+    if (counted && usage.total && sameUsage(counted, usage.total)) return
     running.usage = addUsage(running.usage, last)
   }
 
@@ -3946,12 +4137,16 @@ export class CodexConnection implements AgentConnection {
   }
 
   private turnError(params: Record<string, unknown>): void {
-    if (params.willRetry === true) return
     const threadId = typeof params.threadId === 'string' ? params.threadId : null
     const running = threadId ? this.threads.get(threadId)?.running : null
-    if (running && (!params.turnId || params.turnId === running.id)) {
-      running.error = params.error as TurnError
+    if (!threadId || !running || (params.turnId && params.turnId !== running.id)) return
+    const error = params.error as TurnError
+    if (params.willRetry !== true) {
+      running.error = error
+      return
     }
+    const target = this.targets.get(threadId)
+    target?.apply({ patches: [], effects: [streamRetryEffect(error, target.context().now)] })
   }
 
   private turnCompleted(threadId: string, turn: Turn): void {
@@ -4005,6 +4200,8 @@ export class CodexConnection implements AgentConnection {
       ...(turn.id ? { turnId: turn.id } : {}),
       ...(markerSuggestion ? { markerSuggestion } : {}),
     }
+    const userCancelled =
+      matchesPrompt && (prompting.cancel || prompting.interruptedTurnId !== null)
     if (matchesPrompt) {
       record.prompting = null
       if (turn.status === 'failed') {
@@ -4027,9 +4224,18 @@ export class CodexConnection implements AgentConnection {
         target.apply({ patches: [], effects: [effect] })
       }
     }
-    if (plan && turn.status === 'completed' && record.settings.collaboration === 'plan') {
+    if (
+      plan &&
+      !userCancelled &&
+      turn.status === 'completed' &&
+      record.settings.collaboration === 'plan'
+    ) {
       // The host ends the turn, and with it the turn's requests, once the prompt has answered.
-      setTimeout(() => void this.proposePlan(record, plan), 0)
+      this.clearPlanProposeTimer(record)
+      record.planProposeTimer = setTimeout(() => {
+        record.planProposeTimer = null
+        void this.proposePlan(record, plan)
+      }, 0)
     }
   }
 
@@ -4331,10 +4537,21 @@ export class CodexConnection implements AgentConnection {
       throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
     }
     const command = options?.interSession ? null : parseCommand(prompt)
-    if (command) return this.runCommand(record, command)
+    if (command) return this.runCommand(record, command, prompt, sent, options)
+    return this.promptTurn(record, prompt, sent, options)
+  }
+
+  private promptTurn(
+    record: ThreadRecord,
+    prompt: readonly PromptBlock[],
+    sent?: (ref: string) => void,
+    options?: PromptOptions,
+    beforeTurn?: (models: readonly Model[]) => void,
+  ): Promise<PromptResult> {
     return this.runTurn(record, async (prompting) => {
-      await this.listModels()
+      const models = await this.listModels()
       if (this.cancelPendingTurn(record, prompting)) return null
+      beforeTurn?.(models)
       const mode = modeOf(record.settings.mode) ?? modeOf(DEFAULT_MODE)!
       const turnSandbox = record.followConfigPolicy
         ? (record.nativePolicy?.sandbox.type ?? mode.sandbox.type)
@@ -4499,10 +4716,14 @@ export class CodexConnection implements AgentConnection {
   async injectHistory(sessionId: string, messages: readonly HistoryMessage[]): Promise<boolean> {
     const record = this.thread(sessionId)
     try {
-      await this.rpc.request('thread/inject_items', {
-        threadId: record.id,
-        items: historyItems(messages),
-      })
+      await this.rpcRequest(
+        'thread/inject_items',
+        {
+          threadId: record.id,
+          items: historyItems(messages),
+        },
+        { watchStall: true },
+      )
       return true
     } catch (error) {
       if (error instanceof RpcError && error.code === METHOD_NOT_FOUND) return false
@@ -4522,11 +4743,15 @@ export class CodexConnection implements AgentConnection {
     const turnId = record?.running?.id ?? record?.prompting?.turnId ?? record?.agentTurnId ?? null
     if (!turnId) return 'promptRequired'
     try {
-      await this.rpc.request('turn/steer', {
-        threadId: sessionId,
-        input: userInputs(prompt, options),
-        expectedTurnId: turnId,
-      })
+      await this.rpcRequest(
+        'turn/steer',
+        {
+          threadId: sessionId,
+          input: userInputs(prompt, options),
+          expectedTurnId: turnId,
+        },
+        { watchStall: true },
+      )
       this.flushCodexSuggestionBoundary(sessionId, this.targets.get(sessionId), false)
       return 'injected'
     } catch (error) {
@@ -4544,6 +4769,7 @@ export class CodexConnection implements AgentConnection {
   async cancel(sessionId: string): Promise<void> {
     const record = this.threads.get(sessionId)
     if (!record) return
+    this.clearPlanProposeTimer(record)
     if (record.command) {
       record.command.abort()
       return
@@ -4570,7 +4796,7 @@ export class CodexConnection implements AgentConnection {
 
   private async interrupt(threadId: string, turnId: string): Promise<void> {
     try {
-      await this.rpc.request('turn/interrupt', { threadId, turnId })
+      await this.rpcRequest('turn/interrupt', { threadId, turnId }, { watchStall: true })
     } catch (error) {
       // The turn ended meanwhile.
       if (error instanceof RpcError && /no active turn/i.test(error.message)) return
@@ -4622,6 +4848,22 @@ export class CodexConnection implements AgentConnection {
             this.hooks.log(
               'warn',
               `Could not sync Codex mode update for ${record.id}: ${(error as Error).message}`,
+            )
+          }
+        })
+      } else {
+        await syncing
+      }
+    } else if (optionId === MODEL_ID && record.settings.model !== previousModel) {
+      // Push model switches immediately so app-server thread settings stay in sync before the
+      // next compaction, sample, or turn; defer when approvals are open to avoid RPC deadlock.
+      const syncing = this.syncThreadSettings(record)
+      if (this.hasOpenApprovals(record.id)) {
+        void syncing.catch((error: unknown) => {
+          if (!this.isClosed) {
+            this.hooks.log(
+              'warn',
+              `Could not sync Codex model update for ${record.id}: ${(error as Error).message}`,
             )
           }
         })
@@ -4695,11 +4937,17 @@ export class CodexConnection implements AgentConnection {
     }
   }
 
-  private runCommand(record: ThreadRecord, { name, rest }: ParsedCommand): Promise<PromptResult> {
+  private runCommand(
+    record: ThreadRecord,
+    { name, rest }: ParsedCommand,
+    prompt: readonly PromptBlock[],
+    sent?: (ref: string) => void,
+    options?: PromptOptions,
+  ): Promise<PromptResult> {
     const usage = async () => usageMessage(name)
     switch (name) {
       case 'plan':
-        return rest ? this.answer(record, usage) : this.togglePlan(record)
+        return this.planCommand(record, rest, prompt, sent, options)
       case 'fast':
         return this.answer(record, () => this.speedAnswer(record, 'fast', rest))
       case 'ultrafast':
@@ -4858,13 +5106,51 @@ export class CodexConnection implements AgentConnection {
     })
   }
 
-  /** `/plan` turns plan mode on, and off again. */
-  private async togglePlan(record: ThreadRecord): Promise<PromptResult> {
-    await this.setCollaboration(
-      record,
-      record.settings.collaboration === 'plan' ? 'default' : 'plan',
+  /**
+   * `/plan`: toggles plan mode when used alone, sets it explicitly on `on`/`off`, or switches into
+   * plan mode and runs the accompanying prompt (and any attachments) in the same turn.
+   */
+  private planCommand(
+    record: ThreadRecord,
+    rest: string,
+    prompt: readonly PromptBlock[],
+    sent?: (ref: string) => void,
+    options?: PromptOptions,
+  ): Promise<PromptResult> {
+    const trailing = prompt.slice(1)
+    const hasTrailingContent = trailing.some(
+      (block) => block.type !== 'text' || block.text.trim() !== '',
     )
-    return stopped('end_turn')
+    if (!hasTrailingContent) {
+      if (!rest) return this.togglePlan(record)
+      const lowered = rest.toLowerCase()
+      if (lowered === 'on' || lowered === 'off') {
+        return this.setPlan(record, lowered === 'on' ? 'plan' : 'default')
+      }
+    }
+    const turnPrompt: PromptBlock[] = rest
+      ? [{ type: 'text', text: rest }, ...trailing]
+      : [...trailing]
+    return this.promptTurn(record, turnPrompt, sent, options, (models) => {
+      record.settings = applyOption(record.settings, models, COLLABORATION_ID, 'plan')
+      this.publishConfig(record, models)
+    })
+  }
+
+  /** `/plan` turns plan mode on, and off again. */
+  private togglePlan(record: ThreadRecord): Promise<PromptResult> {
+    return this.setPlan(record, record.settings.collaboration === 'plan' ? 'default' : 'plan')
+  }
+
+  /** Sets plan collaboration mode for subsequent turns without starting a model turn. */
+  private setPlan(record: ThreadRecord, value: 'default' | 'plan'): Promise<PromptResult> {
+    return this.answer(record, async (signal) => {
+      const models = await this.listModels()
+      if (signal.aborted) return null
+      record.settings = applyOption(record.settings, models, COLLABORATION_ID, value)
+      this.publishConfig(record, models)
+      return null
+    })
   }
 
   /** `/fast` or `/ultrafast [on|off|status]`: toggles or inspects a speed tier for the current model. */

@@ -86,7 +86,13 @@ impl Workbench {
                 .as_ref()
                 .is_some_and(|s| !s.approvals.is_empty()),
             DialogKind::Transfer => snapshot.has_key && snapshot.relay_available,
-            DialogKind::Receive => !snapshot.has_key,
+            DialogKind::Receive => {
+                !snapshot.has_key
+                    || matches!(
+                        snapshot.problem,
+                        Some(super::SyncProblem::Key | super::SyncProblem::Generation)
+                    )
+            }
             DialogKind::Conflicts => {
                 snapshot.backup_count.is_some()
                     || snapshot

@@ -89,6 +89,7 @@ pub struct NativeUsageRow {
     pub cache_write_hour: f64,
     pub turn: u32,
     pub cost: Option<f64>,
+    pub copied: Option<bool>,
 }
 
 pub(crate) fn io_code_description(code: &'static str) -> &'static str {
@@ -290,6 +291,45 @@ fn strip_dashed_date_suffix(s: &str) -> &str {
     s
 }
 
+const HELIUM_SUFFIXES: &[&str] = &[
+    "extra-high",
+    "persistent",
+    "thinking",
+    "minimal",
+    "medium",
+    "tiered",
+    "x-high",
+    "xhigh",
+    "high",
+    "none",
+    "low",
+    "max",
+    "off",
+];
+
+/// The one name a stored model counts under, for rows written before its aliases were merged.
+/// Matches `^gemini-4-helium(?=(?:[-:](?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off))*$)`.
+pub(crate) fn canonical_model(model: &str) -> String {
+    let Some(rest) = model.strip_prefix("gemini-4-helium") else {
+        return model.to_string();
+    };
+    let mut rem = rest;
+    while !rem.is_empty() {
+        let Some(after_sep) = rem.strip_prefix('-').or_else(|| rem.strip_prefix(':')) else {
+            return model.to_string();
+        };
+        let Some(matched) = HELIUM_SUFFIXES.iter().copied().find(|suffix| {
+            after_sep.strip_prefix(suffix).is_some_and(|tail| {
+                tail.is_empty() || tail.starts_with('-') || tail.starts_with(':')
+            })
+        }) else {
+            return model.to_string();
+        };
+        rem = &after_sep[matched.len()..];
+    }
+    format!("gemini-helium{rest}")
+}
+
 /// Exact Rust equivalent of `normalizeModel` in `src/agent-host/usage/model.ts`.
 pub(crate) fn normalize_model(name: Option<&str>) -> String {
     let Some(raw) = name else {
@@ -326,7 +366,7 @@ pub(crate) fn normalize_model(name: Option<&str>) -> String {
             model
         }
     };
-    strip_dashed_date_suffix(after_compact).to_string()
+    canonical_model(strip_dashed_date_suffix(after_compact))
 }
 
 // ---------------------------------------------------------------------------

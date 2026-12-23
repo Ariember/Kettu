@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
 import { browserExtensionDismissId } from './browser-extension-updates'
-import { updateOffer } from './agent-update-offer'
+import { skippedAgentVersion, updateOffer } from './agent-update-offer'
 import {
   collectCancellableHarnessTargets,
   collectFleetProgramCommands,
@@ -1136,8 +1136,10 @@ describe('deriveFleetCombinedView & self restart holding', () => {
       checkingAll: false,
       batchActive: true,
       extraRemoteBlocking: true,
+      extraRemoteBlockingHosts: ['Linux Box'],
     })
     expect(heldClients.shouldHoldSelfRestart).toBe(true)
+    expect(heldClients.selfRestartHoldHosts).toEqual(['Linux Box'])
     expect(heldClients.overallPhase).toBe('running')
 
     const settledClients = deriveFleetSummary([selfReadyNode], {
@@ -1146,7 +1148,61 @@ describe('deriveFleetCombinedView & self restart holding', () => {
       extraRemoteBlocking: false,
     })
     expect(settledClients.shouldHoldSelfRestart).toBe(false)
+    expect(settledClients.selfRestartHoldHosts).toEqual([])
     expect(settledClients.overallPhase).toBe('self_ready')
+
+    // A batch-participating ready remote host holds local restart while surfacing attention
+    // instead of an infinite running spinner.
+    const remoteReadyInBatch = deriveFleetNode({
+      id: 'h-win',
+      name: 'Windows-B',
+      platform: 'win32',
+      isSelf: false,
+      currentVersion: '0.1.60',
+      connection: { state: 'online', relay: 'self' },
+      hasSsh: false,
+      hostInfo: null,
+      status: {
+        current: '0.1.60',
+        mode: 'install',
+        readOnly: false,
+        dismissed: null,
+        updatedFrom: null,
+        restartWhenIdle: null,
+        phase: 'ready',
+        state: { kind: 'ready', version: '0.1.61' },
+      },
+      sshUpdate: null,
+      restartSession: null,
+      completedFromVersion: null,
+      completedToVersion: null,
+      localError: null,
+      busySessions: 0,
+      fleetLatestVersion: '0.1.61',
+      inBatch: true,
+      batchSkipped: false,
+      now: 1_700_000_000_000,
+    })
+    const batchReadyClients = deriveFleetSummary([selfReadyNode, remoteReadyInBatch], {
+      checkingAll: false,
+      batchActive: true,
+    })
+    const emptyHarnesses = deriveFleetHarnessSummary({
+      hosts: [],
+      waiting: [],
+      queued: [],
+      installing: [],
+      batch: [],
+    })
+    const batchReadyView = deriveFleetCombinedView(batchReadyClients, emptyHarnesses, {
+      dismissedKey: null,
+      batchActive: true,
+    })
+    expect(batchReadyClients.shouldHoldSelfRestart).toBe(true)
+    expect(batchReadyClients.selfRestartHoldHosts).toEqual(['Windows-B'])
+    expect(batchReadyClients.overallPhase).toBe('attention')
+    expect(batchReadyView.overallPhase).toBe('attention')
+    expect(batchReadyView.shouldShowSidebar).toBe(true)
   })
 
   it('excludes non-participating available/ready Kettu clients from totalScope and progressPercent when retrying a single failed harness (#6131)', () => {
@@ -1894,6 +1950,90 @@ describe('pendingConfirmKeys dismissibility (#6499)', () => {
       batchActive: true,
     })
     expect(hidden.shouldShowSidebar).toBe(false)
+  })
+})
+
+describe('skipped harness versions (#9397)', () => {
+  const agy = (to: string, updateSkipped: boolean, overrides: Partial<AgentStatus> = {}) =>
+    makeAgent('antigravity', {
+      harnessName: 'Google Antigravity',
+      cli: {
+        command: 'agy',
+        installed: { path: '/usr/bin/agy', version: '1.6.1', variable: null, problem: null },
+        method: 'script',
+        update: { version: to, command: 'agy update' },
+      },
+      updateSkipped,
+      ...overrides,
+    })
+  const clients = deriveFleetSummary([], { checkingAll: false, batchActive: false })
+  const viewOf = (local: AgentStatus[], remote: AgentStatus[] = []) => {
+    const harnesses = deriveFleetHarnessSummary({
+      hosts: [
+        makeHostInput({ hostId: null, hostName: 'Mac', statuses: local }),
+        makeHostInput({ hostId: 'h1', hostName: 'Ubuntu', statuses: remote }),
+      ],
+      waiting: [],
+      queued: [],
+      installing: [],
+      batch: [],
+    })
+    const combined = deriveFleetCombinedView(clients, harnesses, {
+      dismissedKey: null,
+      batchActive: false,
+    })
+    const groups = deriveFleetCardGroups(clients, harnesses, {
+      cardState: 'available',
+      canUpdateAll: combined.totalTriggerable > 0,
+    })
+    return {
+      offered: groups.harnessItems.map((item) => [item.hostId, item.to]),
+      skipped: groups.skippedHarnessItems.map((item) => [item.hostId, item.to]),
+      triggerable: combined.totalTriggerable,
+      attention: combined.totalAttention + harnesses.counts.manual,
+      sidebar: combined.shouldShowSidebar,
+    }
+  }
+
+  it('lists a skipped version apart and counts it nowhere, until the skip is stopped', () => {
+    expect(skippedAgentVersion(agy('1.6.2', true))).toBe('1.6.2')
+    expect(viewOf([agy('1.6.2', true)])).toEqual({
+      offered: [],
+      skipped: [[null, '1.6.2']],
+      triggerable: 0,
+      attention: 0,
+      sidebar: false,
+    })
+    expect(skippedAgentVersion(agy('1.6.2', false))).toBeNull()
+    expect(viewOf([agy('1.6.2', false)])).toMatchObject({
+      offered: [[null, '1.6.2']],
+      skipped: [],
+      triggerable: 1,
+    })
+  })
+
+  it('goes by the skip of each computer', () => {
+    expect(viewOf([agy('1.6.2', true)], [agy('1.6.2', false)])).toMatchObject({
+      offered: [['h1', '1.6.2']],
+      skipped: [[null, '1.6.2']],
+      triggerable: 1,
+    })
+    expect(viewOf([agy('1.6.3', false)], [agy('1.6.2', true)])).toMatchObject({
+      offered: [[null, '1.6.3']],
+      skipped: [['h1', '1.6.2']],
+      triggerable: 1,
+    })
+  })
+
+  it('names a skipped version no command installs, and none with the checks off', () => {
+    const manual = agy('1.6.2', true)
+    manual.cli = { ...manual.cli!, update: null, newerVersion: '1.6.2' }
+    expect(skippedAgentVersion(manual)).toBe('1.6.2')
+    expect(viewOf([manual])).toMatchObject({ skipped: [[null, '1.6.2']], attention: 0 })
+
+    const off = agy('1.6.2', true, { updateChecksOff: true })
+    expect(skippedAgentVersion(off)).toBeNull()
+    expect(viewOf([off])).toMatchObject({ offered: [], skipped: [], triggerable: 0 })
   })
 })
 

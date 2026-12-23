@@ -5,15 +5,15 @@ use super::{
     agents_page::{agent_tile, render_agent_task_confirm_card, render_host_cli_toolbar},
     controls::{
         PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
-        nav_row, page_header, primary_btn, secondary_btn, setting_row, status_pill, subpage_header,
-        switch_btn,
+        nav_row, page_header, primary_btn, secondary_btn, setting_block_row, setting_row,
+        status_pill, subpage_header, switch_btn,
     },
 };
 use crate::{
     Workbench,
     ui::{Theme, col, icon, row},
 };
-use gpui::{AnyElement, Context, Div, FontWeight, Role, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, div, prelude::*, px};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -31,7 +31,19 @@ pub(crate) struct Harness {
     sdk: bool,
     command: Option<String>,
     on_path: bool,
-    custom_program: bool,
+    pub(super) custom_program: bool,
+    #[serde(default)]
+    pub(super) can_choose_program: bool,
+    #[serde(default)]
+    kettu_copy: bool,
+    #[serde(default)]
+    program_method: Option<String>,
+    #[serde(default)]
+    has_unused_program: bool,
+    #[serde(default)]
+    pub(super) missing_custom_program: bool,
+    #[serde(default)]
+    pub(super) has_found_program: bool,
     can_remove_program: bool,
     managed: bool,
     auto_update: Option<bool>,
@@ -115,6 +127,7 @@ pub(super) fn programs(settings: &super::Settings) -> Vec<Harness> {
                     .then(|| state.preview_automatic.get(id).copied().unwrap_or(true)),
                 command: Some(id.into()),
                 on_path: installed,
+                can_choose_program: true,
                 can_install: !installed,
                 checked: installed,
                 ..Default::default()
@@ -421,9 +434,108 @@ fn feedback(this: &Workbench, rows: &[Harness], cx: &mut Context<Workbench>) -> 
     out
 }
 
+fn program_method_label(method: &str, t: Theme) -> &str {
+    match method {
+        "brew" => "Homebrew",
+        "winget" => "WinGet",
+        "npm" => "npm",
+        "pnpm" => "pnpm",
+        "bun" => "bun",
+        "yarn" => "yarn",
+        "cargo" => "Cargo",
+        "pip" => "pip",
+        "uv" => "uv",
+        "scoop" => "Scoop",
+        "choco" => "Chocolatey",
+        "native" => t.tr("Native installer", "原生安装器"),
+        "script" => t.tr("Install script", "安装脚本"),
+        other => other,
+    }
+}
+
+fn program_description(
+    t: Theme,
+    h: &Harness,
+    custom_program: bool,
+    method: Option<&str>,
+    kettu_copy: bool,
+    has_unused: bool,
+) -> String {
+    if custom_program {
+        t.setting("harnesses.programChosen").to_owned()
+    } else if let Some(method) = method {
+        t.setting("harnesses.installedWith")
+            .replace("{{method}}", program_method_label(method, t))
+    } else if h.sdk {
+        t.setting("harnesses.programSdk").to_owned()
+    } else if kettu_copy {
+        t.setting(if has_unused {
+            "harnesses.programUnused"
+        } else {
+            "harnesses.programKettuCopy"
+        })
+        .to_owned()
+    } else if h.managed {
+        t.setting("harnesses.programKettu").to_owned()
+    } else {
+        t.setting("harnesses.programOwn").to_owned()
+    }
+}
+
 fn detail(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let state = this.settings.row_state();
+    this.queue_live_agent_program_load(&h.id, cx);
+    let controls = &this.live_settings.agents_extra.controls;
+    let live_program = controls.agent_programs.get(&h.id);
+    let preview_override = (this.live.is_none())
+        .then(|| controls.preview_custom_programs.get(&h.id))
+        .flatten();
+    let custom_program = if this.live.is_some() {
+        live_program.map_or(h.custom_program, |p| p.custom_program)
+    } else {
+        preview_override.is_some()
+    };
+    let can_choose = if this.live.is_some() {
+        live_program.map_or(h.can_choose_program, |p| p.can_choose)
+    } else {
+        h.can_choose_program
+    };
+    let kettu_copy = if this.live.is_some() {
+        live_program.map_or(h.kettu_copy, |p| p.kettu_copy)
+    } else {
+        h.kettu_copy
+    };
+    let method = if this.live.is_some() {
+        live_program
+            .and_then(|p| p.method.as_deref())
+            .or(h.program_method.as_deref())
+    } else {
+        h.program_method.as_deref()
+    };
+    let has_unused = if this.live.is_some() {
+        live_program.map_or(h.has_unused_program, |p| p.unused_command.is_some())
+    } else {
+        h.has_unused_program
+    };
+    let resolved_path = if this.live.is_some() {
+        live_program.and_then(|p| p.path.as_deref())
+    } else {
+        preview_override.map(String::as_str)
+    };
+    let found_path = if this.live.is_some() {
+        live_program.and_then(|p| p.found_path.as_deref())
+    } else {
+        None
+    };
+    let missing_path = if this.live.is_some() {
+        live_program.and_then(|p| p.missing_path.as_deref())
+    } else {
+        None
+    };
+    let binary_busy = controls.binary_busy_for(&h.id);
+    let binary_err = controls.agent_binary_error.get(&h.id).cloned();
+
     let accounts = account_names(this, &h.id);
     let mut page = col()
         .child(subpage_header(
@@ -439,17 +551,127 @@ fn detail(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
             },
         ))
         .child(feedback(this, std::slice::from_ref(h), cx));
-    let program_desc = if h.custom_program {
-        t.setting("harnesses.programChosen")
-    } else if h.on_path && h.sdk {
-        t.setting("harnesses.programSdk")
-    } else if h.on_path {
-        t.setting("harnesses.programOwn")
-    } else if h.managed {
-        t.setting("harnesses.programKettu")
-    } else {
-        ""
-    };
+
+    if missing_path.is_some() || h.missing_custom_program || found_path.is_some() {
+        let missing_note = match missing_path {
+            Some(path) => {
+                if t.zh {
+                    format!("之前选择的程序已不在该位置：{path}")
+                } else {
+                    format!("The previously chosen program is no longer at {path}.")
+                }
+            }
+            None => t
+                .tr(
+                    "The previously chosen program could not be found.",
+                    "之前选择的程序已找不到。",
+                )
+                .to_owned(),
+        };
+        let mut notice = card(t, false)
+            .p(px(14.))
+            .gap(px(8.))
+            .border_1()
+            .border_color(t.c("warning"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("shell-strong"))
+                    .child(t.tr("Selected program not found", "找不到所选程序")),
+            )
+            .child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .line_height(px(18.))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(missing_note)),
+            );
+        if let Some(found) = found_path {
+            let found_label = if t.zh {
+                format!("在 PATH 中找到：{found}")
+            } else {
+                format!("Found on PATH: {found}")
+            };
+            notice = notice.child(
+                div()
+                    .font_family(this.settings.code_family())
+                    .text_size(px(t.ui - 1.5))
+                    .line_height(px(17.))
+                    .text_color(t.c("shell-ink"))
+                    .child(SharedString::from(found_label)),
+            );
+        }
+        let mut actions = row().flex_wrap().justify_end().gap(px(8.));
+        if custom_program {
+            let reset_target = h.id.clone();
+            actions = actions.child(ghost_btn(
+                t,
+                "harness-missing-reset",
+                t.setting("agents.reset"),
+                cx,
+                move |this, _, cx| {
+                    if !binary_busy {
+                        this.reset_live_agent_binary(&reset_target, cx);
+                    }
+                },
+            ));
+        }
+        if can_choose {
+            let choose_target = h.id.clone();
+            let choose_label = if binary_busy {
+                t.tr("Choosing…", "处理中…")
+            } else {
+                t.setting("agents.chooseBinary")
+            };
+            actions = actions.child(if found_path.is_some() {
+                secondary_btn(
+                    t,
+                    "harness-missing-choose",
+                    choose_label,
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        if !binary_busy {
+                            this.pick_live_agent_binary(&choose_target, cx);
+                        }
+                    },
+                )
+            } else {
+                primary_btn(
+                    t,
+                    "harness-missing-choose",
+                    choose_label,
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        if !binary_busy {
+                            this.pick_live_agent_binary(&choose_target, cx);
+                        }
+                    },
+                )
+            });
+        }
+        if let Some(found) = found_path {
+            let use_target = h.id.clone();
+            let found_owned = found.to_owned();
+            actions = actions.child(primary_btn(
+                t,
+                "harness-use-found",
+                t.tr("Use the one on PATH", "改用 PATH 中的"),
+                None,
+                cx,
+                move |this, _, cx| {
+                    if !binary_busy {
+                        this.use_found_live_agent_binary(&use_target, &found_owned, cx);
+                    }
+                },
+            ));
+        }
+        notice = notice.child(actions);
+        page = page.child(notice);
+    }
+
+    let program_desc = program_description(t, h, custom_program, method, kettu_copy, has_unused);
     let id = h.id.clone();
     let mut version = card(t, false).child(setting_row(
         t,
@@ -457,9 +679,44 @@ fn detail(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
         state,
         true,
         h.command.as_deref().unwrap_or(&h.name),
-        Some(program_desc),
+        Some(&program_desc),
         action(this, h, 0, cx),
     ));
+    if !h.installed && can_choose {
+        let elsewhere_id = id.clone();
+        version = version.child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(10.))
+                .border_t(px(0.5))
+                .border_color(t.c("border-subtle"))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("agents.install.elsewhere")),
+                )
+                .child(secondary_btn(
+                    t,
+                    "harness-install-elsewhere",
+                    if binary_busy {
+                        t.tr("Choosing…", "处理中…")
+                    } else {
+                        t.setting("agents.chooseBinary")
+                    },
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        if !binary_busy {
+                            this.pick_live_agent_binary(&elsewhere_id, cx);
+                        }
+                    },
+                )),
+        );
+    }
     if h.state == "failed" {
         let name = h.title(t, "harnesses.startFailedTitle");
         let target = id.clone();
@@ -543,6 +800,171 @@ fn detail(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
             None,
         ))
         .child(version);
+
+    if can_choose || h.command.is_some() || resolved_path.is_some() {
+        let cmd_name = live_program
+            .and_then(|p| p.command.as_deref())
+            .or(h.command.as_deref())
+            .unwrap_or(&h.name);
+        let program_title = t
+            .setting("harnesses.programName")
+            .replace("{{command}}", cmd_name);
+        let mut program_controls = row().flex_wrap().gap(px(6.));
+        if custom_program {
+            let reset_target = h.id.clone();
+            program_controls = program_controls.child(ghost_btn(
+                t,
+                "harness-program-reset",
+                t.setting("agents.reset"),
+                cx,
+                move |this, _, cx| {
+                    if !binary_busy {
+                        this.reset_live_agent_binary(&reset_target, cx);
+                    }
+                },
+            ));
+        }
+        if can_choose {
+            let choose_target = h.id.clone();
+            program_controls = program_controls.child(secondary_btn(
+                t,
+                "harness-program-choose",
+                if binary_busy {
+                    t.tr("Choosing…", "处理中…")
+                } else {
+                    t.setting("agents.chooseBinary")
+                },
+                None,
+                cx,
+                move |this, _, cx| {
+                    if !binary_busy {
+                        this.pick_live_agent_binary(&choose_target, cx);
+                    }
+                },
+            ));
+        }
+
+        let mut program_card = card(t, false).child(setting_row(
+            t,
+            "harness-program",
+            state,
+            true,
+            &program_title,
+            Some(&program_desc),
+            program_controls,
+        ));
+
+        let path_line = if let Some(path) = resolved_path {
+            let ver = live_program
+                .and_then(|p| p.version.as_deref())
+                .or(h.version.as_deref());
+            Some(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .border_t(px(0.5))
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(this.settings.code_family())
+                            .text_size(px(t.ui - 1.5))
+                            .line_height(px(17.))
+                            .text_color(t.c("shell-ink"))
+                            .child(SharedString::from(path.to_owned())),
+                    )
+                    .when_some(ver, |el, v| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(this.settings.code_family())
+                                .text_size(px(t.ui - 1.5))
+                                .text_color(t.c("shell-muted"))
+                                .child(SharedString::from(v.to_owned())),
+                        )
+                    }),
+            )
+        } else if h.on_path && !kettu_copy {
+            let label = t
+                .setting("agents.programOnPath")
+                .replace("{{command}}", cmd_name);
+            Some(
+                row()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .border_t(px(0.5))
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(SharedString::from(label)),
+                    ),
+            )
+        } else {
+            None
+        };
+        if let Some(line) = path_line {
+            program_card = program_card.child(line);
+        }
+
+        let program_note = live_program.and_then(|p| {
+            if let Some(env) = p.env_variable.as_deref() {
+                return Some(t.setting("agents.setBy").replace("{{env}}", env));
+            }
+            match p.problem_kind.as_deref() {
+                Some("unsupported") => Some(
+                    t.setting(if p.problem_reason.as_deref() == Some("windows-shim") {
+                        "agents.cli.unsupportedWindowsShim"
+                    } else {
+                        "agents.cli.unsupported"
+                    })
+                    .replace("{{command}}", cmd_name),
+                ),
+                Some("failed") => p.problem_reason.clone(),
+                _ => {
+                    if p.path.is_none() && p.on_path && !p.kettu_copy {
+                        Some(
+                            t.setting("agents.cli.notFound")
+                                .replace("{{command}}", cmd_name),
+                        )
+                    } else {
+                        None
+                    }
+                }
+            }
+        });
+        if let Some(note) = program_note {
+            program_card = program_card.child(
+                div()
+                    .px(px(16.))
+                    .pb(px(10.))
+                    .text_size(px(t.ui - 1.))
+                    .line_height(px(17.))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(note)),
+            );
+        }
+        if let Some(err) = binary_err {
+            program_card = program_card.child(
+                div()
+                    .px(px(16.))
+                    .pb(px(10.))
+                    .text_size(px(t.ui - 1.))
+                    .line_height(px(17.))
+                    .text_color(t.c("danger"))
+                    .child(SharedString::from(err)),
+            );
+        }
+
+        page = page
+            .child(group_head(t, t.setting("agents.program"), None, None, None))
+            .child(program_card);
+    }
     if let Some(name) = &h.package_name {
         let detail = if !h.package_installed {
             t.setting("agents.installsOnFirstUse").to_owned()
@@ -737,6 +1159,91 @@ pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Wor
         ));
     }
     page = page.child(feedback(this, rows, cx));
+    let checking_updates = this.live_settings.active_agent_action() == Some("checkUpdates");
+    let update_count = rows.iter().filter(|h| h.update_version.is_some()).count();
+    let check_updates_status = this
+        .live_settings
+        .agents_extra
+        .last_updates_note
+        .clone()
+        .or_else(|| {
+            if update_count > 0 {
+                Some(if t.zh {
+                    format!("发现 {update_count} 个可用更新")
+                } else if update_count == 1 {
+                    "1 update available".to_owned()
+                } else {
+                    format!("{update_count} updates available")
+                })
+            } else if rows.iter().any(|h| h.checked) {
+                Some(t.setting("agents.update.allCurrent").to_owned())
+            } else {
+                None
+            }
+        });
+    let check_updates_body = row()
+        .flex_wrap()
+        .gap(px(10.))
+        .child(secondary_btn(
+            t,
+            "btn-harnesses-check-updates",
+            if checking_updates {
+                t.tr("Checking…", "检查中…")
+            } else {
+                t.setting("agents.update.check")
+            },
+            Some("RefreshIcon"),
+            cx,
+            move |this, _, cx| {
+                if this.live.is_some() && !checking_updates {
+                    this.run_live_agent_action(
+                        "checkUpdates",
+                        json!({ "action": "agentCheckUpdates" }),
+                        cx,
+                    );
+                }
+            },
+        ))
+        .when_some(check_updates_status, |el, note| {
+            el.child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(note)),
+            )
+        });
+    let check_updates_card = card(t, false).child(setting_block_row(
+        t,
+        ("harnesses-check-updates", this.settings.row_state(), true),
+        (
+            t.setting("harnesses.checkUpdates.name"),
+            Some(t.setting("harnesses.checkUpdates.description")),
+        ),
+        Some(
+            switch_btn(
+                t,
+                "sw-harnesses-check-updates",
+                this.settings.check_agents,
+                false,
+                cx,
+                |this, _, cx| {
+                    this.settings.check_agents = !this.settings.check_agents;
+                    cx.notify();
+                },
+            )
+            .into_any_element(),
+        ),
+        check_updates_body,
+    ));
+    page = page
+        .child(first_group_head(
+            t,
+            t.setting("harnesses.checkUpdates.group"),
+            None,
+            None,
+            None,
+        ))
+        .child(check_updates_card);
     for installed in [true, false] {
         let items = rows
             .iter()
@@ -752,14 +1259,9 @@ pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Wor
         } else {
             "harnesses-missing"
         };
-        let heading = if installed {
-            first_group_head
-        } else {
-            group_head
-        };
         let mut group = col()
             .id(row_id)
-            .child(heading(t, label, Some(items.len()), None, None));
+            .child(group_head(t, label, Some(items.len()), None, None));
         let columns = grid_columns(this.settings.body_width, items.len());
         let mut list = col().mt(px(12.)).gap(px(12.)).min_w_0().w_full();
         for (row_index, cells) in items.chunks(columns).enumerate() {
@@ -787,6 +1289,7 @@ pub(crate) fn render(this: &Workbench, detected: &[String], cx: &mut Context<Wor
                         this.settings.harness.clear_detail();
                         this.settings.subpage = Some(SubPage::HarnessDetail(id.clone()));
                         this.settings.scroll_epoch += 1;
+                        this.load_live_agent_program(&id, cx);
                         cx.notify();
                     }))
                     .child(agent_tile(&item.id, 32., None, false, t))
@@ -896,5 +1399,72 @@ mod tests {
         state.clear_detail();
         assert!(!state.advanced);
         assert!(state.confirmation.is_none());
+    }
+    #[test]
+    fn harness_wire_parses_program_selection_metadata_with_safe_defaults() {
+        let minimal: Harness = serde_json::from_value(json!({
+            "id": "codex",
+            "name": "Codex",
+            "state": "ready",
+            "installed": true,
+            "version": "1.0.0",
+            "packageName": null,
+            "packageInstalled": false,
+            "sdk": false,
+            "command": "codex",
+            "onPath": true,
+            "customProgram": false,
+            "canRemoveProgram": false,
+            "managed": false,
+            "autoUpdate": null,
+            "canInstall": false,
+            "canUpdate": false,
+            "canUpdateCli": false,
+            "updateVersion": null,
+            "checked": true,
+            "taskState": null,
+            "updating": false,
+            "warning": null
+        }))
+        .unwrap();
+        assert!(!minimal.can_choose_program);
+        assert!(!minimal.missing_custom_program);
+        assert!(!minimal.has_found_program);
+
+        let full: Harness = serde_json::from_value(json!({
+            "id": "zcode",
+            "name": "ZCode",
+            "state": "missing",
+            "installed": false,
+            "version": null,
+            "packageName": null,
+            "packageInstalled": false,
+            "sdk": false,
+            "command": "zcode",
+            "onPath": true,
+            "customProgram": true,
+            "canChooseProgram": true,
+            "kettuCopy": false,
+            "programMethod": "npm",
+            "hasUnusedProgram": false,
+            "missingCustomProgram": true,
+            "hasFoundProgram": true,
+            "canRemoveProgram": false,
+            "managed": false,
+            "autoUpdate": null,
+            "canInstall": false,
+            "canUpdate": false,
+            "canUpdateCli": false,
+            "updateVersion": null,
+            "checked": false,
+            "taskState": null,
+            "updating": false,
+            "warning": null
+        }))
+        .unwrap();
+        assert!(full.can_choose_program);
+        assert!(full.missing_custom_program);
+        assert!(full.has_found_program);
+        assert_eq!(full.program_method.as_deref(), Some("npm"));
     }
 }

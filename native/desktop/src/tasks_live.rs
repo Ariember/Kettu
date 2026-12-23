@@ -3,20 +3,73 @@ mod drafts;
 mod model;
 mod view;
 
-use gpui::{AnyElement, App, AppContext as _, Context, Entity, Window};
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, MouseButton, PathPromptOptions,
+    Role, Window, div, prelude::*, px,
+};
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value, json};
 
-use crate::{Page, Workbench};
+use crate::{
+    Page, Workbench,
+    settings::{SectionId, SubPage as SettingsSubPage},
+    ui::{icon, row},
+};
 
-use drafts::{InputSnapshot, PersonDraft};
+use drafts::{InputSnapshot, PersonDraft, StepAttachmentDraft};
 use model::{
-    ActionKind, ConfirmAction, ConfirmKind, DetailTab, NoticeKind, PendingAction, PendingDetail,
-    PendingList, PendingSessions, ReceiveOutcome, RoundState, StepBy, StepMode, StuckReason,
-    TaskNeed, TaskStatus, error_label, is_live_round_state, is_reopenable_round_state,
-    latest_round_for_step, step_mode_label,
+    ActionKind, AutoModelCandidate, ConfirmAction, ConfirmKind, DetailTab, NoticeKind,
+    PendingAction, PendingDetail, PendingList, PendingSessions, PendingStepSession, ReceiveOutcome,
+    RoundState, StepBy, StepMode, StepSessionRequestKind, StepSubPane, StuckReason, TaskNeed,
+    TaskStatus, error_label, is_live_round_state, latest_round_for_step,
 };
 pub(crate) use model::{SidebarTask, State};
+
+const TASK_ARCHIVE_UNDO_DURATION: Duration = Duration::from_secs(6);
+
+struct TaskActionRequest {
+    task_id: String,
+    step_id: Option<String>,
+    round_id: Option<String>,
+    from_retry_input: bool,
+    kind: ActionKind,
+    payload: Value,
+}
+
+impl TaskActionRequest {
+    fn new(task_id: String, kind: ActionKind, payload: Value) -> Self {
+        Self {
+            task_id,
+            step_id: None,
+            round_id: None,
+            from_retry_input: false,
+            kind,
+            payload,
+        }
+    }
+
+    fn step(mut self, step_id: String) -> Self {
+        self.step_id = Some(step_id);
+        self
+    }
+
+    fn round(mut self, round_id: String) -> Self {
+        self.round_id = Some(round_id);
+        self
+    }
+
+    fn opt_round(mut self, round_id: Option<String>) -> Self {
+        self.round_id = round_id;
+        self
+    }
+
+    fn with_retry_input(mut self, value: bool) -> Self {
+        self.from_retry_input = value;
+        self
+    }
+}
 
 impl Workbench {
     pub(crate) fn live_tasks_history_detail_id(&self) -> Option<&str> {
@@ -96,7 +149,10 @@ impl Workbench {
                         .is_none_or(|d| d.summary.id != task_id);
                     if needs_detail && self.services_ready() {
                         self.request_live_task_detail(task_id.to_owned(), cx);
+                    } else {
+                        self.maybe_load_active_step_session(cx);
                     }
+                    self.mark_live_task_read_if_unread(task_id, cx);
                 } else {
                     self.apply_live_task_selection(task_id.to_owned(), window, cx);
                 }
@@ -220,52 +276,140 @@ impl Workbench {
 
         if let Some(kind) = notice {
             let t = self.theme;
-            let text = match kind {
-                NoticeKind::Refreshed => t.tr("Tasks refreshed.", "任务列表已刷新。"),
-                NoticeKind::ReviewApproved => t.tr("Step approved.", "步骤评审已通过。"),
-                NoticeKind::ReviewSentBack => t.tr("Sent back with note.", "已附备注打回重做。"),
-                NoticeKind::Answered => t.tr("Input submitted.", "人工输入已提交。"),
-                NoticeKind::Retried => t.tr("Step retry started.", "已触发步骤重试。"),
-                NoticeKind::Cancelled => t.tr("Task cancelled.", "任务已取消。"),
-                NoticeKind::PinSaved => t.tr("Step pin updated.", "步骤模型固定已更新。"),
-                NoticeKind::NoteAdded => t.tr("Note sent to task.", "任务备注已添加。"),
-                NoticeKind::Updated => t.tr("Task updated.", "任务状态已更新。"),
-                NoticeKind::StepCompleted => {
-                    t.tr("Step completed and advanced.", "步骤已手动完成并推进。")
+            match kind {
+                NoticeKind::Archived => {
+                    if let Some((tid, title)) = self.live_tasks.pending_archive_undo.take() {
+                        self.show_task_archive_undo_toast(tid, title, cx);
+                    }
+                    self.refresh_settings_archived_tasks_if_open(cx);
                 }
-                NoticeKind::StepRetriggered => {
-                    t.tr("Step re-run started.", "已从此步骤重新触发执行。")
-                }
-                NoticeKind::AskingCleared => t.tr(
-                    "Stale prompt cleared; step resumed.",
-                    "已清除卡死提问并唤醒步骤。",
-                ),
-                NoticeKind::RoundReopened => t.tr("Round reopened.", "已原地重开当前轮次。"),
-                NoticeKind::WorkflowSavedApproved => t.tr(
-                    "Saved and approved as a reusable workflow in your local library (not started or published).",
-                    "已保存并批准为本地可复用工作流（未自动运行或发布）。",
-                ),
-                NoticeKind::WorkflowSavedUnapproved => t.tr(
-                    "Workflow saved to your local library, but it is not approved/usable yet. Review it in Workflows.",
-                    "工作流已保存到本地库，但尚未处于批准可用状态，请前往「工作流」页面核对。",
-                ),
-                NoticeKind::Conflict => error_label("conflict", t),
-                NoticeKind::ActionFailed => {
-                    let code = self
+                NoticeKind::Restored => {
+                    let project = self
                         .live_tasks
-                        .action_error
-                        .as_deref()
-                        .unwrap_or("request_failed");
-                    error_label(code, t)
+                        .last_restored_project
+                        .take()
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or_else(|| t.tr("Tasks", "任务列表").to_owned());
+                    let msg = if t.zh {
+                        format!("已恢复任务到「{project}」")
+                    } else {
+                        format!("Restored task to {project}")
+                    };
+                    self.notice(msg, cx);
+                    self.refresh_settings_archived_tasks_if_open(cx);
                 }
-            };
-            self.notice(text, cx);
+                other => {
+                    let text = match other {
+                        NoticeKind::Refreshed => t.tr("Tasks refreshed.", "任务列表已刷新。"),
+                        NoticeKind::ReviewApproved => t.tr("Step approved.", "步骤评审已通过。"),
+                        NoticeKind::ReviewSentBack => {
+                            t.tr("Sent back with note.", "已附备注打回重做。")
+                        }
+                        NoticeKind::Answered => t.tr("Input submitted.", "人工输入已提交。"),
+                        NoticeKind::Retried => t.tr("Step retry started.", "已触发步骤重试。"),
+                        NoticeKind::Cancelled => t.tr("Task cancelled.", "任务已取消。"),
+                        NoticeKind::Deleted => t.tr("Task deleted.", "任务已删除。"),
+                        NoticeKind::PinSaved => {
+                            t.tr("Step pin updated.", "步骤模型固定已更新。")
+                        }
+                        NoticeKind::NoteAdded => t.tr("Note sent to task.", "任务备注已添加。"),
+                        NoticeKind::Updated => t.tr("Task updated.", "任务状态已更新。"),
+                        NoticeKind::StepCompleted => {
+                            t.tr("Step completed and advanced.", "步骤已手动完成并推进。")
+                        }
+                        NoticeKind::StepRetriggered => {
+                            t.tr("Step re-run started.", "已从此步骤重新触发执行。")
+                        }
+                        NoticeKind::AskingCleared => t.tr(
+                            "Stale prompt cleared; step resumed.",
+                            "已清除卡死提问并唤醒步骤。",
+                        ),
+                        NoticeKind::RoundReopened => {
+                            t.tr("Round reopened.", "已原地重开当前轮次。")
+                        }
+                        NoticeKind::RunLocalStarted => t.tr(
+                            "Step switched to run on this computer.",
+                            "已切换该步骤在本机继续执行。",
+                        ),
+                        NoticeKind::SendBackExtended => t.tr(
+                            "Extended send-back limit by 1 and resumed.",
+                            "已追加 1 次退回上限并恢复推进。",
+                        ),
+                        NoticeKind::CircuitBreakerExtended => t.tr(
+                            "Circuit breaker limit updated; task resumed.",
+                            "已更新全局熔断上限并恢复执行。",
+                        ),
+                        NoticeKind::PlanLimitsIgnored => t.tr(
+                            "Ignoring plan limits for this task; step resumed.",
+                            "已为本次任务忽略套餐限额并恢复该步骤。",
+                        ),
+                        NoticeKind::AutoPoolUpdated => t.tr(
+                            "Task Auto model pool updated.",
+                            "已更新本次任务的自动选模候选池。",
+                        ),
+                        NoticeKind::SharedReviewAllowed => t.tr(
+                            "Allowed same-model review for this step.",
+                            "已允许该步骤使用同模型复核并继续。",
+                        ),
+                        NoticeKind::WorkflowSavedApproved => t.tr(
+                            "Saved as a reusable workflow in your local library.",
+                            "已保存为本地可复用工作流。",
+                        ),
+                        NoticeKind::WorkflowSavedUnapproved => t.tr(
+                            "Workflow saved to your local library, pending approval in Workflows.",
+                            "工作流已保存到本地库，请前往「工作流」页面查看批准状态。",
+                        ),
+                        NoticeKind::WorkflowPublishAsked => t.tr(
+                            "Asked the originating session agent to prepare Marketplace publication.",
+                            "已请源会话智能体准备发布到市场。",
+                        ),
+                        NoticeKind::StepSessionStopped => t.tr(
+                            "Stopped current step session turn.",
+                            "已停止当前步骤会话的执行。",
+                        ),
+                        NoticeKind::Conflict => error_label("conflict", t),
+                        NoticeKind::ActionFailed => {
+                            let code = self
+                                .live_tasks
+                                .action_error
+                                .as_deref()
+                                .unwrap_or("request_failed");
+                            error_label(code, t)
+                        }
+                        NoticeKind::Archived | NoticeKind::Restored => "",
+                    };
+                    if !text.is_empty() {
+                        self.notice(text, cx);
+                    }
+                }
+            }
         }
 
         if let Some(task_id) = reload_detail
             && self.services_ready()
         {
             self.request_live_task_detail(task_id, cx);
+        }
+        if token == 0 {
+            if let Some(session_id) = self.live_tasks_conversation_session_id().map(str::to_owned)
+                && let Some(task_id) = self
+                    .live_tasks
+                    .detail
+                    .as_ref()
+                    .map(|d| d.summary.id.clone())
+                && self.live_tasks.pending_step_session.is_none()
+            {
+                let live_synced = self.sessions.iter().any(|s| {
+                    !s.archived
+                        && s.live.session_key() == Some(session_id.as_str())
+                        && s.live.current()
+                });
+                if !live_synced {
+                    self.request_live_task_step_session(task_id, session_id, cx);
+                }
+            }
+        } else {
+            self.maybe_load_active_step_session(cx);
         }
 
         cx.notify();
@@ -298,7 +442,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn request_live_tasks_list(&mut self, manual: bool, cx: &mut Context<Self>) {
+    pub(crate) fn request_live_tasks_list(&mut self, manual: bool, cx: &mut Context<Self>) {
         let id = self.active;
         if let Some(token) = self.send_service("tasks", id, json!({ "action": "list" }), cx) {
             self.live_tasks.list_attempted = true;
@@ -345,12 +489,17 @@ impl Workbench {
             self.live_tasks.detail_error = None;
             self.live_tasks.detail = None;
             self.live_tasks.sessions.clear();
+            self.live_tasks.step_session = None;
+            self.live_tasks.step_session_error = None;
+            self.live_tasks.pending_step_session = None;
             self.live_tasks.selected_step_id = self
                 .live_tasks
                 .drafts
                 .saved_step(&task_id)
                 .map(str::to_owned);
             self.live_tasks.detail_tab = DetailTab::Steps;
+            self.live_tasks.step_sub_pane = StepSubPane::Conversation;
+            self.live_tasks.renaming_task_id = None;
             self.live_tasks.pin_step_id = None;
             self.live_tasks.pin_agent_id = None;
             self.live_tasks.reset_step_drafts();
@@ -364,9 +513,88 @@ impl Workbench {
             self.sync_live_tasks_inputs(false, window, cx);
         }
         if self.services_ready() {
+            self.mark_live_task_read_if_unread(&task_id, cx);
             self.request_live_task_detail(task_id, cx);
         }
         cx.notify();
+    }
+
+    fn mark_live_task_read_if_unread(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || !self.live_tasks.task_should_auto_mark_read(task_id)
+        {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "update",
+            "taskId": task_id,
+            "unread": false,
+        });
+        let _ = self.send_service("tasks", id, payload, cx);
+    }
+
+    pub(super) fn start_live_task_rename(
+        &mut self,
+        task_id: String,
+        current_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_live_tasks_inputs(window, cx);
+        self.live_tasks.renaming_task_id = Some(task_id);
+        set_input_if_changed(&self.live_tasks.rename_input, current_title, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_live_task_rename(&mut self, cx: &mut Context<Self>) {
+        self.live_tasks.renaming_task_id = None;
+        cx.notify();
+    }
+
+    pub(super) fn commit_live_task_rename(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let title = self
+            .live_tasks
+            .rename_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        self.live_tasks.renaming_task_id = None;
+        if title.is_empty() {
+            cx.notify();
+            return;
+        }
+        if self.live_tasks.task_title(&task_id) == Some(title.as_str()) {
+            cx.notify();
+            return;
+        }
+        let payload = json!({
+            "action": "update",
+            "taskId": task_id,
+            "title": title,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Update, payload),
+            cx,
+        );
+    }
+
+    pub(super) fn toggle_live_task_unread(
+        &mut self,
+        task_id: String,
+        unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = json!({
+            "action": "update",
+            "taskId": task_id,
+            "unread": unread,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Update, payload),
+            cx,
+        );
     }
 
     fn select_live_task_step(
@@ -386,11 +614,188 @@ impl Workbench {
         }
         self.live_tasks.confirm_action = None;
         self.live_tasks.action_error = None;
+        self.live_tasks.step_session_error = None;
         if self.live_tasks.detail_tab == DetailTab::Pin {
             self.prepare_pin_editor(step_id, window, cx);
         }
         self.sync_live_tasks_inputs(false, window, cx);
+        self.maybe_load_active_step_session(cx);
         cx.notify();
+    }
+
+    fn set_live_task_step_sub_pane(&mut self, pane: StepSubPane, cx: &mut Context<Self>) {
+        self.live_tasks.step_sub_pane = pane;
+        if pane == StepSubPane::Conversation {
+            self.live_tasks.step_session_error = None;
+            self.maybe_load_active_step_session(cx);
+        }
+        cx.notify();
+    }
+
+    /// Returns the host session ID currently shown in the Tasks embedded conversation pane
+    /// (for non-archived sessions) so `sync_live_sessions` can keep its live stream subscribed.
+    pub(crate) fn live_tasks_conversation_session_id(&self) -> Option<&str> {
+        if self.page != Page::Overview
+            || !self.live_tasks.visible
+            || self.live_tasks.detail_tab != DetailTab::Steps
+            || self.live_tasks.step_sub_pane != StepSubPane::Conversation
+        {
+            return None;
+        }
+        let detail = self.live_tasks.detail.as_ref()?;
+        let step_id = self.live_tasks.effective_step_id(detail)?;
+        let session_id = latest_round_for_step(detail, step_id)?
+            .session_id
+            .as_deref()?;
+        if self
+            .live_tasks
+            .step_session
+            .as_ref()
+            .is_some_and(|s| s.session_id == session_id && s.archived)
+        {
+            return None;
+        }
+        Some(session_id)
+    }
+
+    fn maybe_load_active_step_session(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_tasks.detail_tab != DetailTab::Steps
+            || self.live_tasks.step_sub_pane != StepSubPane::Conversation
+            || self.live_tasks.pending_step_session.is_some()
+        {
+            return;
+        }
+        let session_id = self
+            .live_tasks_conversation_session_id()
+            .map(str::to_owned)
+            .or_else(|| {
+                let detail = self.live_tasks.detail.as_ref()?;
+                let step_id = self.live_tasks.effective_step_id(detail)?;
+                latest_round_for_step(detail, step_id).and_then(|r| r.session_id.clone())
+            });
+        let Some(session_id) = session_id else {
+            return;
+        };
+        let Some(task_id) = self
+            .live_tasks
+            .detail
+            .as_ref()
+            .map(|d| d.summary.id.clone())
+        else {
+            return;
+        };
+        let already_loaded = self
+            .live_tasks
+            .step_session
+            .as_ref()
+            .is_some_and(|s| s.task_id == task_id && s.session_id == session_id);
+        if !already_loaded && self.live_tasks.step_session_error.is_none() {
+            self.request_live_task_step_session(task_id, session_id, cx);
+        }
+    }
+
+    pub(super) fn request_live_task_step_session(
+        &mut self,
+        task_id: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "readStepSession",
+            "taskId": task_id,
+            "sessionId": session_id,
+        });
+        if let Some(token) = self.send_service("tasks", id, payload, cx) {
+            self.live_tasks.step_session_error = None;
+            self.live_tasks.pending_step_session = Some(PendingStepSession {
+                id,
+                token,
+                task_id,
+                session_id,
+                kind: StepSessionRequestKind::Read,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn send_live_task_step_prompt(
+        &mut self,
+        task_id: String,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_tasks.pending_step_session.is_some()
+        {
+            return;
+        }
+        let Some(input) = self.live_tasks.step_chat_input.clone() else {
+            return;
+        };
+        let text = input.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "promptStepSession",
+            "taskId": task_id,
+            "sessionId": session_id,
+            "text": text,
+        });
+        if let Some(token) = self.send_service("tasks", id, payload, cx) {
+            self.live_tasks.syncing_inputs = true;
+            input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.live_tasks.syncing_inputs = false;
+            self.live_tasks.step_session_error = None;
+            self.live_tasks.pending_step_session = Some(PendingStepSession {
+                id,
+                token,
+                task_id,
+                session_id,
+                kind: StepSessionRequestKind::Prompt,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_live_task_step_session(
+        &mut self,
+        task_id: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_tasks.pending_step_session.is_some()
+        {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "cancelStepSession",
+            "taskId": task_id,
+            "sessionId": session_id,
+        });
+        if let Some(token) = self.send_service("tasks", id, payload, cx) {
+            self.live_tasks.step_session_error = None;
+            self.live_tasks.pending_step_session = Some(PendingStepSession {
+                id,
+                token,
+                task_id,
+                session_id,
+                kind: StepSessionRequestKind::Cancel,
+            });
+            cx.notify();
+        }
     }
 
     fn select_live_task_tab(
@@ -420,6 +825,9 @@ impl Workbench {
             }
         }
         self.sync_live_tasks_inputs(false, window, cx);
+        if tab == DetailTab::Steps {
+            self.maybe_load_active_step_session(cx);
+        }
         cx.notify();
     }
 
@@ -473,6 +881,9 @@ impl Workbench {
         self.live_tasks.selected_task_id = None;
         self.live_tasks.detail = None;
         self.live_tasks.sessions.clear();
+        self.live_tasks.step_session = None;
+        self.live_tasks.step_session_error = None;
+        self.live_tasks.pending_step_session = None;
         self.live_tasks.detail_error = None;
         self.live_tasks.selected_step_id = None;
         self.live_tasks.pin_step_id = None;
@@ -534,24 +945,20 @@ impl Workbench {
             payload.insert("note".into(), json!(note));
         }
 
-        let id = self.active;
-        if let Some(token) = self.send_service("tasks", id, Value::Object(payload), cx) {
-            self.live_tasks.action_error = None;
-            self.live_tasks.pending_action = Some(PendingAction {
-                id,
-                token,
+        self.send_live_task_action(
+            TaskActionRequest::new(
                 task_id,
-                step_id: Some(step_id),
-                round_id: Some(round_id),
-                from_retry_input: false,
-                kind: if approve {
+                if approve {
                     ActionKind::ReviewApprove
                 } else {
                     ActionKind::ReviewSendBack
                 },
-            });
-            cx.notify();
-        }
+                Value::Object(payload),
+            )
+            .step(step_id)
+            .round(round_id),
+            cx,
+        );
     }
 
     pub(super) fn submit_live_task_person(
@@ -598,9 +1005,21 @@ impl Workbench {
         let person_draft = self.current_person_draft(&task_id, &step_id, &round_id, cx);
         let text = person_draft.text.trim().to_owned();
         let choice = person_draft.choice;
+        let attachments = self
+            .live_tasks
+            .drafts
+            .attachments(&task_id, &step_id)
+            .to_vec();
+        let has_attachments = !attachments.is_empty();
 
-        let use_trigger_input = has_input_cfg || choice.is_some() || outcome_count <= 1;
-        if use_trigger_input && input_required && text.is_empty() && choice.is_none() {
+        let use_trigger_input =
+            has_input_cfg || choice.is_some() || has_attachments || outcome_count <= 1;
+        if use_trigger_input
+            && input_required
+            && text.is_empty()
+            && choice.is_none()
+            && !has_attachments
+        {
             self.live_tasks.action_error = Some("empty_text".into());
             self.notice(error_label("empty_text", self.theme), cx);
             cx.notify();
@@ -630,6 +1049,9 @@ impl Workbench {
             if let Some(c) = choice {
                 payload.insert("choice".into(), json!(c));
             }
+            if has_attachments {
+                payload.insert("attachments".into(), step_attachments_to_json(&attachments));
+            }
             ActionKind::TriggerInput
         } else {
             payload.insert("action".into(), json!("answer"));
@@ -643,20 +1065,12 @@ impl Workbench {
             ActionKind::Answer
         };
 
-        let id = self.active;
-        if let Some(token) = self.send_service("tasks", id, Value::Object(payload), cx) {
-            self.live_tasks.action_error = None;
-            self.live_tasks.pending_action = Some(PendingAction {
-                id,
-                token,
-                task_id,
-                step_id: Some(step_id),
-                round_id: Some(round_id),
-                from_retry_input: false,
-                kind,
-            });
-            cx.notify();
-        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, kind, Value::Object(payload))
+                .step(step_id)
+                .round(round_id),
+            cx,
+        );
     }
 
     pub(super) fn submit_live_task_retry(
@@ -736,20 +1150,13 @@ impl Workbench {
             payload.insert("note".into(), json!(note));
         }
 
-        let id = self.active;
-        if let Some(token) = self.send_service("tasks", id, Value::Object(payload), cx) {
-            self.live_tasks.action_error = None;
-            self.live_tasks.pending_action = Some(PendingAction {
-                id,
-                token,
-                task_id,
-                step_id: Some(step_id),
-                round_id: bound_round,
-                from_retry_input: true,
-                kind: ActionKind::Retry,
-            });
-            cx.notify();
-        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Retry, Value::Object(payload))
+                .step(step_id)
+                .opt_round(bound_round)
+                .with_retry_input(true),
+            cx,
+        );
     }
 
     pub(super) fn stage_cancel_task(&mut self, task_id: String, cx: &mut Context<Self>) {
@@ -759,123 +1166,202 @@ impl Workbench {
         self.live_tasks.confirm_action = Some(ConfirmAction {
             kind: ConfirmKind::Cancel,
             task_id,
-            step_id: None,
-            round_id: None,
-            round_n: None,
-            outcome: None,
-            outcome_label: None,
-            text: None,
-            workflow_hash: None,
-            restarts_ended: false,
-            from_retry_input: false,
         });
         cx.notify();
     }
 
-    pub(super) fn stage_save_workflow(&mut self, task_id: String, cx: &mut Context<Self>) {
+    pub(super) fn stage_delete_task(&mut self, task_id: String, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
             return;
         }
-        enum SaveCheck {
-            Ready { hash: String, desc: Option<String> },
-            AlreadySaved,
-            Conflict,
+        self.live_tasks.confirm_action = Some(ConfirmAction {
+            kind: ConfirmKind::Delete,
+            task_id,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn confirm_live_task_action(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
         }
-        let t = self.theme;
-        let check = match self.live_tasks.detail.as_ref() {
-            Some(view) if view.summary.id == task_id => {
-                if view.save_workflow.saved.is_some() {
-                    SaveCheck::AlreadySaved
-                } else if view.summary.status == TaskStatus::Done
-                    && view.save_workflow.eligible
-                    && !view.workflow_steps.is_empty()
-                    && !view.summary.workflow_name.trim().is_empty()
-                    && let Some(hash) = view.save_workflow.workflow_hash.clone()
-                {
-                    let steps_preview = view
-                        .workflow_steps
-                        .iter()
-                        .take(5)
-                        .enumerate()
-                        .map(|(idx, step)| {
-                            format!(
-                                "{:02} {} ({})",
-                                idx + 1,
-                                step.name,
-                                step_mode_label(step.mode, t)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" → ");
-                    let steps_line = if view.workflow_steps.len() > 5 {
-                        if t.zh {
-                            format!("{steps_preview} 等 {} 步", view.workflow_steps.len())
-                        } else {
-                            format!("{steps_preview} (+{} more)", view.workflow_steps.len() - 5)
-                        }
-                    } else {
-                        steps_preview
-                    };
-                    let mut parts = Vec::new();
-                    if let Some(desc) = view
-                        .save_workflow
-                        .workflow_description
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        parts.push(desc.trim().to_owned());
-                    }
-                    parts.push(if t.zh {
-                        format!("步骤：{steps_line}")
-                    } else {
-                        format!("Steps: {steps_line}")
-                    });
-                    SaveCheck::Ready {
-                        hash,
-                        desc: Some(parts.join(" · ")),
-                    }
-                } else {
-                    SaveCheck::Conflict
-                }
-            }
-            _ => SaveCheck::Conflict,
+        let Some(action) = self.live_tasks.confirm_action.clone() else {
+            return;
         };
-        match check {
-            SaveCheck::Ready { hash, desc } => {
-                self.live_tasks.confirm_action = Some(ConfirmAction {
-                    kind: ConfirmKind::SaveWorkflow,
-                    task_id,
-                    step_id: None,
-                    round_id: None,
-                    round_n: None,
-                    outcome: None,
-                    outcome_label: None,
-                    text: desc,
-                    workflow_hash: Some(hash),
-                    restarts_ended: false,
-                    from_retry_input: false,
-                });
-                self.live_tasks.action_error = None;
-                cx.notify();
-            }
-            SaveCheck::AlreadySaved => {
-                self.notice(
-                    self.theme.tr(
-                        "This workflow is already saved in your local library.",
-                        "该工作流已保存在本地工作流库中，无需重复保存。",
-                    ),
-                    cx,
-                );
-            }
-            SaveCheck::Conflict => {
-                self.live_tasks.action_error = Some("conflict".into());
-                self.notice(error_label("conflict", self.theme), cx);
-                self.request_live_task_detail(task_id, cx);
-            }
+        let (payload, kind) = match action.kind {
+            ConfirmKind::Cancel => (
+                json!({
+                    "action": "cancel",
+                    "taskId": action.task_id,
+                    "confirmed": true,
+                }),
+                ActionKind::Cancel,
+            ),
+            ConfirmKind::Delete => (
+                json!({
+                    "action": "delete",
+                    "taskId": action.task_id,
+                    "confirmed": true,
+                }),
+                ActionKind::Delete,
+            ),
+        };
+        self.send_live_task_action(TaskActionRequest::new(action.task_id, kind, payload), cx);
+    }
+
+    fn send_live_task_action(&mut self, req: TaskActionRequest, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("tasks", id, req.payload, cx) {
+            self.live_tasks.action_error = None;
+            self.live_tasks.confirm_action = None;
+            self.live_tasks.pending_action = Some(PendingAction {
+                id,
+                token,
+                task_id: req.task_id,
+                step_id: req.step_id,
+                round_id: req.round_id,
+                from_retry_input: req.from_retry_input,
+                kind: req.kind,
+            });
+            cx.notify();
         }
     }
 
-    pub(super) fn stage_complete_step(
+    pub(super) fn submit_live_task_save_workflow(
+        &mut self,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        let Some(view) = self
+            .live_tasks
+            .detail
+            .as_ref()
+            .filter(|v| v.summary.id == task_id)
+        else {
+            self.live_tasks.action_error = Some("conflict".into());
+            self.notice(error_label("conflict", self.theme), cx);
+            self.request_live_task_detail(task_id, cx);
+            return;
+        };
+        if view.save_workflow.saved.is_some() {
+            self.notice(
+                self.theme.tr(
+                    "This workflow is already saved in your local library.",
+                    "该工作流已保存在本地工作流库中，无需重复保存。",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(hash) = view.save_workflow.workflow_hash.clone() else {
+            self.live_tasks.action_error = Some("conflict".into());
+            self.notice(error_label("conflict", self.theme), cx);
+            self.request_live_task_detail(task_id, cx);
+            return;
+        };
+        let payload = json!({
+            "action": "saveWorkflow",
+            "taskId": task_id,
+            "expectedWorkflowHash": hash,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::SaveWorkflow, payload),
+            cx,
+        );
+    }
+
+    pub(super) fn prompt_live_task_attachments(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    let items: Vec<StepAttachmentDraft> = paths
+                        .into_iter()
+                        .filter_map(|p| {
+                            let path_str = p.to_string_lossy().trim().to_owned();
+                            if path_str.is_empty() {
+                                return None;
+                            }
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().trim().to_owned())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| path_str.clone());
+                            let (kind, mime_type) = infer_step_attachment_kind_and_mime(&p);
+                            Some(StepAttachmentDraft {
+                                kind: kind.to_owned(),
+                                name,
+                                path: path_str,
+                                mime_type: mime_type.map(str::to_owned),
+                            })
+                        })
+                        .collect();
+                    this.live_tasks
+                        .drafts
+                        .add_attachments(&task_id, &step_id, items);
+                    cx.notify();
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    this.notice(
+                        this.theme.tr(
+                            "Could not open the attachment picker.",
+                            "无法打开附件选择器。",
+                        ),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn remove_live_task_attachment(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_tasks
+            .drafts
+            .remove_attachment(&task_id, &step_id, idx);
+        cx.notify();
+    }
+
+    pub(super) fn submit_live_task_publish_workflow(
+        &mut self,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = json!({
+            "action": "publishWorkflow",
+            "taskId": task_id,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::PublishWorkflow, payload),
+            cx,
+        );
+    }
+
+    pub(super) fn submit_live_task_complete_step(
         &mut self,
         task_id: String,
         step_id: String,
@@ -886,7 +1372,7 @@ impl Workbench {
         if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
             return;
         }
-        let info = self.live_tasks.detail.as_ref().and_then(|view| {
+        let chosen = self.live_tasks.detail.as_ref().and_then(|view| {
             if view.summary.id != task_id
                 || view.summary.status != TaskStatus::Running
                 || view.circuit_breaker_tripped
@@ -901,16 +1387,16 @@ impl Workbench {
             if round.id != round_id || !is_live_round_state(round.state) {
                 return None;
             }
-            let chosen = if let Some(ref name) = outcome {
+            if let Some(ref name) = outcome {
                 step.outcomes.iter().find(|o| &o.name == name)
             } else if step.outcomes.len() == 1 {
                 step.outcomes.first()
             } else {
                 None
-            }?;
-            Some((round.n, chosen.name.clone(), chosen.label.clone()))
+            }
+            .map(|o| o.name.clone())
         });
-        let Some((round_n, outcome_name, outcome_label)) = info else {
+        let Some(outcome_name) = chosen else {
             self.live_tasks.action_error = Some("conflict".into());
             self.notice(error_label("conflict", self.theme), cx);
             self.request_live_task_detail(task_id, cx);
@@ -920,25 +1406,24 @@ impl Workbench {
             .current_step_action(&task_id, &step_id, Some(round_id.as_str()), cx)
             .trim()
             .to_owned();
-        let note = (!note.is_empty()).then_some(note);
-        self.live_tasks.confirm_action = Some(ConfirmAction {
-            kind: ConfirmKind::CompleteStep,
-            task_id,
-            step_id: Some(step_id),
-            round_id: Some(round_id),
-            round_n: Some(round_n),
-            outcome: Some(outcome_name),
-            outcome_label: Some(outcome_label),
-            text: note,
-            workflow_hash: None,
-            restarts_ended: false,
-            from_retry_input: false,
-        });
-        self.live_tasks.action_error = None;
-        cx.notify();
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("completeStep"));
+        payload.insert("taskId".into(), json!(task_id));
+        payload.insert("stepId".into(), json!(step_id));
+        payload.insert("roundId".into(), json!(round_id));
+        payload.insert("outcome".into(), json!(outcome_name));
+        if !note.is_empty() {
+            payload.insert("note".into(), json!(note));
+        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::CompleteStep, Value::Object(payload))
+                .step(step_id)
+                .round(round_id),
+            cx,
+        );
     }
 
-    pub(super) fn stage_retrigger_step(
+    pub(super) fn submit_live_task_retrigger_step(
         &mut self,
         task_id: String,
         step_id: String,
@@ -957,11 +1442,9 @@ impl Workbench {
                 step.by,
                 step.input.as_ref().is_some_and(|cfg| cfg.required),
                 latest.map(|r| r.id.clone()),
-                latest.map(|r| r.n),
-                view.summary.status != TaskStatus::Running,
             ))
         });
-        let Some((by, input_required, expected_round_id, round_n, restarts_ended)) = info else {
+        let Some((by, input_required, expected_round_id)) = info else {
             self.live_tasks.action_error = Some("conflict".into());
             self.notice(error_label("conflict", self.theme), cx);
             self.request_live_task_detail(task_id, cx);
@@ -971,82 +1454,65 @@ impl Workbench {
             .current_step_action(&task_id, &step_id, expected_round_id.as_deref(), cx)
             .trim()
             .to_owned();
-        if (by == StepBy::Agent || input_required) && text.is_empty() {
+        let attachments = self
+            .live_tasks
+            .drafts
+            .attachments(&task_id, &step_id)
+            .to_vec();
+        let has_attachments = !attachments.is_empty();
+        if (by == StepBy::Agent || input_required) && text.is_empty() && !has_attachments {
             self.live_tasks.action_error = Some("empty_text".into());
             self.notice(
                 self.theme.tr(
-                    "Enter new instructions before re-running from this step.",
-                    "重新触发此步骤前请先输入新的指示或说明。",
+                    "Enter new instructions or attach a file before re-running from this step.",
+                    "重新触发此步骤前请先输入新的指示或添加附件。",
                 ),
                 cx,
             );
             cx.notify();
             return;
         }
-        self.live_tasks.confirm_action = Some(ConfirmAction {
-            kind: ConfirmKind::RetriggerStep,
-            task_id,
-            step_id: Some(step_id),
-            round_id: expected_round_id,
-            round_n,
-            outcome: None,
-            outcome_label: None,
-            text: (!text.is_empty()).then_some(text),
-            workflow_hash: None,
-            restarts_ended,
-            from_retry_input: false,
-        });
-        self.live_tasks.action_error = None;
-        cx.notify();
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("retriggerStep"));
+        payload.insert("taskId".into(), json!(task_id));
+        payload.insert("stepId".into(), json!(step_id));
+        payload.insert("expectedRoundId".into(), json!(expected_round_id));
+        if !text.is_empty() {
+            payload.insert("text".into(), json!(text));
+        }
+        if has_attachments {
+            payload.insert("attachments".into(), step_attachments_to_json(&attachments));
+        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::RetriggerStep, Value::Object(payload))
+                .step(step_id)
+                .opt_round(expected_round_id),
+            cx,
+        );
     }
 
-    pub(super) fn stage_clear_asking(
+    pub(super) fn submit_live_task_clear_asking(
         &mut self,
         task_id: String,
         step_id: String,
         round_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
-            return;
-        }
-        let round_n = self.live_tasks.detail.as_ref().and_then(|view| {
-            if view.summary.id != task_id
-                || view.summary.status != TaskStatus::Running
-                || view.circuit_breaker_tripped
-            {
-                return None;
-            }
-            let latest = latest_round_for_step(view, &step_id)?;
-            if latest.id != round_id {
-                return None;
-            }
-            Some(latest.n)
+        let payload = json!({
+            "action": "clearAsking",
+            "taskId": task_id,
+            "stepId": step_id,
+            "roundId": round_id,
         });
-        let Some(round_n) = round_n else {
-            self.live_tasks.action_error = Some("conflict".into());
-            self.notice(error_label("conflict", self.theme), cx);
-            self.request_live_task_detail(task_id, cx);
-            return;
-        };
-        self.live_tasks.confirm_action = Some(ConfirmAction {
-            kind: ConfirmKind::ClearAsking,
-            task_id,
-            step_id: Some(step_id),
-            round_id: Some(round_id),
-            round_n: Some(round_n),
-            outcome: None,
-            outcome_label: None,
-            text: None,
-            workflow_hash: None,
-            restarts_ended: false,
-            from_retry_input: false,
-        });
-        self.live_tasks.action_error = None;
-        cx.notify();
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::ClearAsking, payload)
+                .step(step_id)
+                .round(round_id),
+            cx,
+        );
     }
 
-    pub(super) fn stage_reopen_round(
+    pub(super) fn submit_live_task_reopen_round(
         &mut self,
         task_id: String,
         step_id: String,
@@ -1057,182 +1523,441 @@ impl Workbench {
         if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
             return;
         }
-        let check = self.live_tasks.detail.as_ref().and_then(|view| {
-            if view.summary.id != task_id
-                || view.summary.status != TaskStatus::Running
-                || view.circuit_breaker_tripped
-            {
-                return None;
-            }
-            let latest = latest_round_for_step(view, &step_id)?;
-            if latest.id != round_id || !is_reopenable_round_state(latest.state) {
-                return None;
-            }
-            if latest
-                .stuck
-                .as_ref()
-                .is_some_and(|s| s.reason == StuckReason::SendBackLimit)
-            {
-                return Some(Err("operation_restricted"));
-            }
-            Some(Ok(latest.n))
-        });
-        let round_n = match check {
-            Some(Ok(n)) => n,
-            Some(Err(code)) => {
-                self.live_tasks.action_error = Some(code.into());
-                self.notice(error_label(code, self.theme), cx);
-                cx.notify();
-                return;
-            }
-            None => {
-                self.live_tasks.action_error = Some("conflict".into());
-                self.notice(error_label("conflict", self.theme), cx);
-                self.request_live_task_detail(task_id, cx);
-                return;
-            }
-        };
         let raw = if from_retry_input {
             self.current_retry_note(&task_id, &step_id, Some(round_id.as_str()), cx)
         } else {
             self.current_step_action(&task_id, &step_id, Some(round_id.as_str()), cx)
         };
         let trimmed = raw.trim().to_owned();
-        let note = (!trimmed.is_empty()).then_some(trimmed);
-        self.live_tasks.confirm_action = Some(ConfirmAction {
-            kind: ConfirmKind::ReopenRound,
-            task_id,
-            step_id: Some(step_id),
-            round_id: Some(round_id),
-            round_n: Some(round_n),
-            outcome: None,
-            outcome_label: None,
-            text: note,
-            workflow_hash: None,
-            restarts_ended: false,
-            from_retry_input,
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("reopenRound"));
+        payload.insert("taskId".into(), json!(task_id));
+        payload.insert("stepId".into(), json!(step_id));
+        payload.insert("roundId".into(), json!(round_id));
+        if !trimmed.is_empty() {
+            payload.insert("note".into(), json!(trimmed));
+        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::ReopenRound, Value::Object(payload))
+                .step(step_id)
+                .round(round_id)
+                .with_retry_input(from_retry_input),
+            cx,
+        );
+    }
+
+    pub(super) fn submit_live_task_run_local(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = json!({
+            "action": "runLocal",
+            "taskId": task_id,
+            "stepId": step_id,
         });
-        self.live_tasks.action_error = None;
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::RunLocal, payload).step(step_id),
+            cx,
+        );
+    }
+
+    pub(super) fn submit_live_task_extend_send_back_limit(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = json!({
+            "action": "extendSendBackLimit",
+            "taskId": task_id,
+            "stepId": step_id,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::ExtendSendBackLimit, payload).step(step_id),
+            cx,
+        );
+    }
+
+    pub(super) fn submit_live_task_extend_circuit_breaker(
+        &mut self,
+        task_id: String,
+        add_rounds: Option<u32>,
+        add_duration_minutes: Option<u32>,
+        unlimited: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let note = self
+            .live_tasks
+            .cb_note_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("extendCircuitBreaker"));
+        payload.insert("taskId".into(), json!(task_id));
+        if let Some(r) = add_rounds {
+            payload.insert("addRounds".into(), json!(r));
+        }
+        if let Some(m) = add_duration_minutes {
+            payload.insert("addDurationMinutes".into(), json!(m));
+        }
+        if unlimited {
+            payload.insert("unlimited".into(), json!(true));
+        }
+        if let Some(n) = note {
+            payload.insert("note".into(), json!(n));
+        }
+        self.send_live_task_action(
+            TaskActionRequest::new(
+                task_id,
+                ActionKind::ExtendCircuitBreaker,
+                Value::Object(payload),
+            ),
+            cx,
+        );
+    }
+
+    pub(super) fn submit_live_task_ignore_plan_limits(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let note = self
+            .current_retry_note(&task_id, &step_id, None, cx)
+            .trim()
+            .to_owned();
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("ignorePlanLimits"));
+        payload.insert("taskId".into(), json!(task_id));
+        payload.insert("stepId".into(), json!(step_id));
+        if !note.is_empty() {
+            payload.insert("note".into(), json!(note));
+        }
+        self.send_live_task_action(
+            TaskActionRequest::new(
+                task_id,
+                ActionKind::IgnorePlanLimits,
+                Value::Object(payload),
+            )
+            .step(step_id)
+            .with_retry_input(true),
+            cx,
+        );
+    }
+
+    pub(super) fn submit_live_task_reset_auto_pool(
+        &mut self,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_live_task_set_auto_pool(task_id, None, cx);
+    }
+
+    fn submit_live_task_set_auto_pool(
+        &mut self,
+        task_id: String,
+        pool: Option<Vec<AutoModelCandidate>>,
+        cx: &mut Context<Self>,
+    ) {
+        let pool_val = match pool {
+            None => Value::Null,
+            Some(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "agentId": c.agent_id,
+                            "model": c.model,
+                        })
+                    })
+                    .collect(),
+            ),
+        };
+        let payload = json!({
+            "action": "setAutoPool",
+            "taskId": task_id,
+            "pool": pool_val,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::SetAutoPool, payload),
+            cx,
+        );
+    }
+
+    pub(super) fn add_live_task_auto_pool_candidate(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent_id) = self.live_tasks.pool_add_agent_id.clone().or_else(|| {
+            self.live
+                .as_ref()
+                .and_then(|live| live.agents().first().map(|a| a.id.clone()))
+        }) else {
+            return;
+        };
+        let model = self
+            .live_tasks
+            .pool_model_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        if model.is_empty() {
+            self.notice(
+                self.theme.tr(
+                    "Enter a model ID to add to the Auto pool.",
+                    "请输入要加入自动候选池的模型 ID。",
+                ),
+                cx,
+            );
+            return;
+        }
+        let mut next = self
+            .live_tasks
+            .detail
+            .as_ref()
+            .filter(|d| d.summary.id == task_id)
+            .and_then(|d| d.auto_pool.clone())
+            .unwrap_or_default();
+        if !next
+            .iter()
+            .any(|c| c.agent_id == agent_id && c.model == model)
+        {
+            next.push(AutoModelCandidate { agent_id, model });
+        }
+        set_input_if_changed(&self.live_tasks.pool_model_input, String::new(), window, cx);
+        self.submit_live_task_set_auto_pool(task_id, Some(next), cx);
+    }
+
+    pub(super) fn remove_live_task_auto_pool_candidate(
+        &mut self,
+        task_id: String,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut next) = self
+            .live_tasks
+            .detail
+            .as_ref()
+            .filter(|d| d.summary.id == task_id)
+            .and_then(|d| d.auto_pool.clone())
+        else {
+            return;
+        };
+        if idx >= next.len() {
+            return;
+        }
+        next.remove(idx);
+        self.submit_live_task_set_auto_pool(task_id, Some(next), cx);
+    }
+
+    pub(super) fn submit_live_task_allow_shared_review(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = json!({
+            "action": "allowSharedReview",
+            "taskId": task_id,
+            "stepId": step_id,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::AllowSharedReview, payload).step(step_id),
+            cx,
+        );
+    }
+
+    pub(crate) fn archive_live_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let payload = json!({
+            "action": "update",
+            "taskId": task_id,
+            "archived": true,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Archive, payload),
+            cx,
+        );
+    }
+
+    pub(crate) fn restore_live_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let payload = json!({
+            "action": "update",
+            "taskId": task_id,
+            "archived": false,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Restore, payload),
+            cx,
+        );
+    }
+
+    pub(crate) fn show_task_archive_undo_toast(
+        &mut self,
+        task_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast = None;
+        self.toast_timer = None;
+        let serial = self.live_tasks.archive_undo.push(task_id, title);
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(TASK_ARCHIVE_UNDO_DURATION)
+                .await;
+            if let Some(view) = view.upgrade() {
+                let _ = view.update(cx, |this, cx| {
+                    if this.live_tasks.archive_undo.dismiss_serial(serial) {
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self.live_tasks.archive_undo.set_timer(task);
         cx.notify();
     }
 
-    pub(super) fn confirm_live_task_action(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
-            return;
-        }
-        let Some(action) = self.live_tasks.confirm_action.clone() else {
+    pub(crate) fn undo_archived_task(&mut self, cx: &mut Context<Self>) {
+        let Some(toast) = self.live_tasks.archive_undo.take() else {
             return;
         };
-        let pending_step = action.step_id.clone();
-        let pending_round = action.round_id.clone();
-        let from_retry_input = action.from_retry_input;
-        let mut payload = serde_json::Map::new();
-        let kind = match action.kind {
-            ConfirmKind::Cancel => {
-                payload.insert("action".into(), json!("cancel"));
-                payload.insert("taskId".into(), json!(action.task_id));
-                payload.insert("confirmed".into(), json!(true));
-                ActionKind::Cancel
-            }
-            ConfirmKind::CompleteStep => {
-                let (Some(step_id), Some(round_id)) = (action.step_id, action.round_id) else {
-                    return;
-                };
-                payload.insert("action".into(), json!("completeStep"));
-                payload.insert("taskId".into(), json!(action.task_id));
-                payload.insert("stepId".into(), json!(step_id));
-                payload.insert("roundId".into(), json!(round_id));
-                if let Some(outcome) = action.outcome {
-                    payload.insert("outcome".into(), json!(outcome));
-                }
-                if let Some(note) = action.text {
-                    payload.insert("note".into(), json!(note));
-                }
-                payload.insert("confirmed".into(), json!(true));
-                ActionKind::CompleteStep
-            }
-            ConfirmKind::RetriggerStep => {
-                let Some(step_id) = action.step_id else {
-                    return;
-                };
-                payload.insert("action".into(), json!("retriggerStep"));
-                payload.insert("taskId".into(), json!(action.task_id));
-                payload.insert("stepId".into(), json!(step_id));
-                payload.insert("expectedRoundId".into(), json!(action.round_id));
-                if let Some(text) = action.text {
-                    payload.insert("text".into(), json!(text));
-                }
-                payload.insert("confirmed".into(), json!(true));
-                ActionKind::RetriggerStep
-            }
-            ConfirmKind::ClearAsking => {
-                let (Some(step_id), Some(round_id)) = (action.step_id, action.round_id) else {
-                    return;
-                };
-                payload.insert("action".into(), json!("clearAsking"));
-                payload.insert("taskId".into(), json!(action.task_id));
-                payload.insert("stepId".into(), json!(step_id));
-                payload.insert("roundId".into(), json!(round_id));
-                payload.insert("confirmed".into(), json!(true));
-                ActionKind::ClearAsking
-            }
-            ConfirmKind::ReopenRound => {
-                let (Some(step_id), Some(round_id)) = (action.step_id, action.round_id) else {
-                    return;
-                };
-                payload.insert("action".into(), json!("reopenRound"));
-                payload.insert("taskId".into(), json!(action.task_id));
-                payload.insert("stepId".into(), json!(step_id));
-                payload.insert("roundId".into(), json!(round_id));
-                if let Some(note) = action.text {
-                    payload.insert("note".into(), json!(note));
-                }
-                payload.insert("confirmed".into(), json!(true));
-                ActionKind::ReopenRound
-            }
-            ConfirmKind::SaveWorkflow => {
-                let Some(expected_hash) = action.workflow_hash else {
-                    return;
-                };
-                let valid = self.live_tasks.detail.as_ref().is_some_and(|view| {
-                    view.summary.id == action.task_id
-                        && view.summary.status == TaskStatus::Done
-                        && view.save_workflow.eligible
-                        && !view.workflow_steps.is_empty()
-                        && !view.summary.workflow_name.trim().is_empty()
-                        && view.save_workflow.saved.is_none()
-                        && view.save_workflow.workflow_hash.as_deref()
-                            == Some(expected_hash.as_str())
-                });
-                if !valid {
-                    self.live_tasks.confirm_action = None;
-                    self.live_tasks.action_error = Some("conflict".into());
-                    self.notice(error_label("conflict", self.theme), cx);
-                    self.request_live_task_detail(action.task_id, cx);
-                    return;
-                }
-                payload.insert("action".into(), json!("saveWorkflow"));
-                payload.insert("taskId".into(), json!(action.task_id));
-                payload.insert("expectedWorkflowHash".into(), json!(expected_hash));
-                payload.insert("confirmed".into(), json!(true));
-                ActionKind::SaveWorkflow
-            }
-        };
+        self.restore_live_task(toast.task_id, cx);
+    }
 
-        let id = self.active;
-        if let Some(token) = self.send_service("tasks", id, Value::Object(payload), cx) {
-            self.live_tasks.action_error = None;
-            self.live_tasks.pending_action = Some(PendingAction {
-                id,
-                token,
-                task_id: action.task_id,
-                step_id: pending_step,
-                round_id: pending_round,
-                from_retry_input,
-                kind,
-            });
+    pub(crate) fn dismiss_task_archive_undo_toast(&mut self, cx: &mut Context<Self>) {
+        if self.live_tasks.archive_undo.clear() {
             cx.notify();
         }
+    }
+
+    /// Renders the 6-second undoable task-archive toast (matching upstream `archiveTask`).
+    /// Wire this in `shell.rs` alongside `self.toast` to show it globally across pages.
+    pub(crate) fn render_task_archive_undo_toast(
+        &self,
+        w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let toast = self.live_tasks.archive_undo.active()?;
+        let t = self.theme;
+        let max_w = (w - 48.0).clamp(240.0, 480.0);
+        let msg = if t.zh {
+            format!("已归档任务“{}”", toast.title)
+        } else {
+            format!("Archived “{}”", toast.title)
+        };
+        let undo_label = t.tr("Undo", "撤销");
+        let close_label = t.tr("Close", "关闭");
+
+        let undo_btn = row()
+            .id("task-archive-undo-action")
+            .role(Role::Button)
+            .aria_label(undo_label)
+            .flex_shrink_0()
+            .h(px(26.0))
+            .px(px(9.0))
+            .gap(px(5.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .bg(t.c("bg-subtle"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.c("text-primary"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.undo_archived_task(cx);
+            }))
+            .child(icon("Undo02Icon", 12.5, t.c("text-primary")))
+            .child(undo_label);
+
+        let close_btn = row()
+            .id("task-archive-undo-close")
+            .role(Role::Button)
+            .aria_label(close_label)
+            .flex_shrink_0()
+            .size(px(22.0))
+            .justify_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dismiss_task_archive_undo_toast(cx);
+            }))
+            .child(icon("Cancel01Icon", 12.0, t.c("text-tertiary")));
+
+        Some(
+            row()
+                .absolute()
+                .bottom(px(24.0))
+                .left_0()
+                .right_0()
+                .justify_center()
+                .child(
+                    row()
+                        .max_w(px(max_w))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .gap(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .shadow_lg()
+                        .child(icon("Archive01Icon", 15.0, t.c("icon-default")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(t.c("text-primary"))
+                                .child(msg),
+                        )
+                        .child(undo_btn)
+                        .child(close_btn),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn open_settings_archived_tasks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_settings_host(window, cx);
+        self.settings.open_section(SectionId::Storage);
+        self.settings.subpage = Some(SettingsSubPage::ArchivedSessions);
+        self.settings.scroll_epoch += 1;
+        self.navigate(Page::Settings, window, cx);
+        self.refresh_settings_archived_tasks_if_open(cx);
+        cx.notify();
+    }
+
+    pub(super) fn update_live_task_permission_mode(
+        &mut self,
+        task_id: String,
+        permission_mode: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = json!({
+            "action": "update",
+            "taskId": task_id,
+            "permissionMode": permission_mode,
+        });
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Update, payload),
+            cx,
+        );
     }
 
     pub(super) fn submit_live_task_pin(
@@ -1293,26 +2018,16 @@ impl Workbench {
             })
         };
 
-        let id = self.active;
         let payload = json!({
             "action": "pin",
             "taskId": task_id,
             "stepId": step_id,
             "pick": pick,
         });
-        if let Some(token) = self.send_service("tasks", id, payload, cx) {
-            self.live_tasks.action_error = None;
-            self.live_tasks.pending_action = Some(PendingAction {
-                id,
-                token,
-                task_id,
-                step_id: Some(step_id),
-                round_id: None,
-                from_retry_input: false,
-                kind: ActionKind::Pin,
-            });
-            cx.notify();
-        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Pin, payload).step(step_id),
+            cx,
+        );
     }
 
     pub(super) fn submit_live_task_note(&mut self, task_id: String, cx: &mut Context<Self>) {
@@ -1326,25 +2041,15 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let id = self.active;
         let payload = json!({
             "action": "note",
             "taskId": task_id,
             "text": text,
         });
-        if let Some(token) = self.send_service("tasks", id, payload, cx) {
-            self.live_tasks.action_error = None;
-            self.live_tasks.pending_action = Some(PendingAction {
-                id,
-                token,
-                task_id,
-                step_id: None,
-                round_id: None,
-                from_retry_input: false,
-                kind: ActionKind::Note,
-            });
-            cx.notify();
-        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Note, payload),
+            cx,
+        );
     }
 
     pub(super) fn toggle_live_task_pinned(
@@ -1353,28 +2058,15 @@ impl Workbench {
         pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
-            return;
-        }
-        let id = self.active;
         let payload = json!({
             "action": "update",
             "taskId": task_id,
             "pinned": pinned,
         });
-        if let Some(token) = self.send_service("tasks", id, payload, cx) {
-            self.live_tasks.action_error = None;
-            self.live_tasks.pending_action = Some(PendingAction {
-                id,
-                token,
-                task_id,
-                step_id: None,
-                round_id: None,
-                from_retry_input: false,
-                kind: ActionKind::Update,
-            });
-            cx.notify();
-        }
+        self.send_live_task_action(
+            TaskActionRequest::new(task_id, ActionKind::Update, payload),
+            cx,
+        );
     }
 
     pub(super) fn open_live_task_session(
@@ -1385,19 +2077,31 @@ impl Workbench {
     ) {
         self.flush_live_tasks_inputs(cx);
         self.live_tasks.confirm_action = None;
-        if let Some(index) = self
+        let known_archived = self
             .sessions
             .iter()
-            .position(|s| !s.archived && s.live.session_key() == Some(session_id))
-        {
-            self.open_session(index, window, cx);
+            .any(|s| s.archived && s.live.session_key() == Some(session_id))
+            || self
+                .live_tasks
+                .step_session
+                .as_ref()
+                .is_some_and(|s| s.session_id == session_id && s.archived);
+        if known_archived {
+            // Match upstream: browse archived session history read-only without unarchiving.
+            self.live_tasks.detail_tab = DetailTab::Steps;
+            self.live_tasks.step_sub_pane = StepSubPane::Conversation;
+            if let Some(task_id) = self.live_tasks.selected_task_id.clone() {
+                self.request_live_task_step_session(task_id, session_id.to_owned(), cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.open_linked_session(session_id, window, cx) {
             return;
         }
         self.notice(
-            self.theme.tr(
-                "This step session is archived or not loaded in the sidebar.",
-                "该步骤会话已归档或尚未加载到侧栏中。",
-            ),
+            self.theme
+                .tr("Could not open this step session.", "无法打开该步骤会话。"),
             cx,
         );
     }
@@ -1523,6 +2227,65 @@ impl Workbench {
             );
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.pin_effort_input = Some(entity);
+            created = true;
+        }
+        if self.live_tasks.rename_input.is_none() {
+            let ph = t.tr("Task title…", "输入任务标题…");
+            let entity = self.make_task_input(ph, window, cx);
+            self.live_tasks.rename_input = Some(entity);
+            created = true;
+        }
+        if self.live_tasks.cb_note_input.is_none() {
+            let ph = t.tr(
+                "Optional note when extending circuit breaker…",
+                "解除或追加熔断上限时的可选备注…",
+            );
+            let entity = self.make_task_input(ph, window, cx);
+            self.live_tasks.cb_note_input = Some(entity);
+            created = true;
+        }
+        if self.live_tasks.pool_model_input.is_none() {
+            let ph = t.tr(
+                "Model ID to add to Auto pool (e.g. gpt-5.4)",
+                "要加入候选池的模型 ID（如 gpt-5.4）",
+            );
+            let entity = self.make_task_input(ph, window, cx);
+            self.live_tasks.pool_model_input = Some(entity);
+            created = true;
+        }
+        if self.live_tasks.step_chat_input.is_none() {
+            let ph = t.tr(
+                "Send a message to this step's session…",
+                "向当前步骤会话发送消息…",
+            );
+            let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+            let sub = cx.subscribe_in(
+                &entity,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change if !this.live_tasks.syncing_inputs => {
+                        this.flush_live_tasks_inputs(cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter {
+                        secondary: false, ..
+                    } if !state.read(cx).is_composing() => {
+                        if let Some(session_id) =
+                            this.live_tasks_conversation_session_id().map(str::to_owned)
+                            && let Some(task_id) = this
+                                .live_tasks
+                                .detail
+                                .as_ref()
+                                .map(|d| d.summary.id.clone())
+                        {
+                            this.send_live_task_step_prompt(task_id, session_id, window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            );
+            self.live_tasks.subscriptions.push(sub);
+            self.live_tasks.step_chat_input = Some(entity);
             created = true;
         }
         created
@@ -1739,6 +2502,48 @@ impl Workbench {
     }
 }
 
+fn infer_step_attachment_kind_and_mime(
+    path: &std::path::Path,
+) -> (&'static str, Option<&'static str>) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => ("image", Some("image/png")),
+        Some("jpg" | "jpeg") => ("image", Some("image/jpeg")),
+        Some("webp") => ("image", Some("image/webp")),
+        Some("gif") => ("image", Some("image/gif")),
+        Some("svg") => ("image", Some("image/svg+xml")),
+        Some("bmp") => ("image", Some("image/bmp")),
+        Some("pdf") => ("file", Some("application/pdf")),
+        Some("json") => ("file", Some("application/json")),
+        Some("yaml" | "yml") => ("file", Some("application/yaml")),
+        Some("md" | "markdown") => ("file", Some("text/markdown")),
+        Some("txt" | "log") => ("file", Some("text/plain")),
+        Some("csv") => ("file", Some("text/csv")),
+        _ => ("file", None),
+    }
+}
+
+fn step_attachments_to_json(items: &[StepAttachmentDraft]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|a| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("kind".into(), json!(a.kind));
+                obj.insert("name".into(), json!(a.name));
+                obj.insert("path".into(), json!(a.path));
+                if let Some(mime) = &a.mime_type {
+                    obj.insert("mimeType".into(), json!(mime));
+                }
+                Value::Object(obj)
+            })
+            .collect(),
+    )
+}
+
 fn set_input_if_changed(
     slot: &Option<Entity<InputState>>,
     next: String,
@@ -1749,5 +2554,282 @@ fn set_input_if_changed(
         && inp.read(cx).value().as_str() != next.as_str()
     {
         inp.update(cx, |state, cx| state.set_value(next, window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::{
+        ActionKind, PendingStepSession, ReceiveOutcome, State, StepAttachmentDraft, StepBy,
+        StepMode, StepSessionRequestKind, TaskActionRequest, infer_step_attachment_kind_and_mime,
+        model, step_attachments_to_json,
+    };
+
+    #[test]
+    fn task_action_request_builder_populates_target_metadata() {
+        let req = TaskActionRequest::new(
+            "t-1".into(),
+            ActionKind::ReopenRound,
+            json!({ "action": "reopenRound", "taskId": "t-1" }),
+        )
+        .step("review".into())
+        .round("r-2".into())
+        .with_retry_input(true);
+
+        assert_eq!(req.task_id, "t-1");
+        assert_eq!(req.step_id.as_deref(), Some("review"));
+        assert_eq!(req.round_id.as_deref(), Some("r-2"));
+        assert!(req.from_retry_input);
+        assert_eq!(req.kind, ActionKind::ReopenRound);
+
+        let cleared = TaskActionRequest::new(
+            "t-2".into(),
+            ActionKind::RetriggerStep,
+            json!({ "action": "retriggerStep", "taskId": "t-2" }),
+        )
+        .step("plan".into())
+        .opt_round(None);
+        assert_eq!(cleared.round_id, None);
+        assert!(!cleared.from_retry_input);
+    }
+
+    #[test]
+    fn step_attachments_infer_mime_and_serialize_cleanly() {
+        assert_eq!(
+            infer_step_attachment_kind_and_mime(Path::new("shot.PNG")),
+            ("image", Some("image/png"))
+        );
+        assert_eq!(
+            infer_step_attachment_kind_and_mime(Path::new("spec.yaml")),
+            ("file", Some("application/yaml"))
+        );
+        assert_eq!(
+            infer_step_attachment_kind_and_mime(Path::new("blob.bin")),
+            ("file", None)
+        );
+
+        let serialized = step_attachments_to_json(&[
+            StepAttachmentDraft {
+                kind: "image".into(),
+                name: "shot.png".into(),
+                path: "/tmp/shot.png".into(),
+                mime_type: Some("image/png".into()),
+            },
+            StepAttachmentDraft {
+                kind: "file".into(),
+                name: "blob.bin".into(),
+                path: "/tmp/blob.bin".into(),
+                mime_type: None,
+            },
+        ]);
+        assert_eq!(
+            serialized,
+            json!([
+                {
+                    "kind": "image",
+                    "name": "shot.png",
+                    "path": "/tmp/shot.png",
+                    "mimeType": "image/png"
+                },
+                {
+                    "kind": "file",
+                    "name": "blob.bin",
+                    "path": "/tmp/blob.bin"
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn workflow_parallel_stages_groups_fanout_and_ignores_back_edges() {
+        let make_step = |id: &str, to: Vec<&str>| model::WorkflowStep {
+            id: id.into(),
+            name: id.into(),
+            prefix: None,
+            mode: StepMode::Auto,
+            by: StepBy::Agent,
+            prompt: String::new(),
+            outcomes: vec![model::WorkflowOutcome {
+                name: "done".into(),
+                label: "Done".into(),
+                to: to.into_iter().map(str::to_owned).collect(),
+                end: None,
+            }],
+            input: None,
+            host: None,
+        };
+        let steps = vec![
+            make_step("plan", vec!["code", "docs"]),
+            make_step("code", vec!["review"]),
+            make_step("docs", vec!["review"]),
+            make_step("review", vec!["plan"]),
+        ];
+        let stages = model::workflow_parallel_stages(&steps);
+        assert_eq!(stages, vec![vec![0], vec![1, 2], vec![3]]);
+
+        let mut state = State {
+            selected_task_id: Some("task-1".into()),
+            pending_step_session: Some(PendingStepSession {
+                id: 0,
+                token: 77,
+                task_id: "task-1".into(),
+                session_id: "sess-1".into(),
+                kind: StepSessionRequestKind::Read,
+            }),
+            ..State::default()
+        };
+        let outcome = state.apply_response(
+            0,
+            77,
+            0,
+            Ok(json!({
+                "action": "readStepSession",
+                "revision": 5,
+                "taskId": "task-1",
+                "sessionId": "sess-1",
+                "title": "01 Plan",
+                "status": "working",
+                "totalEntries": 2,
+                "entries": [
+                    { "id": "m1", "role": "kettu", "text": "Start step" },
+                    { "id": "m2", "role": "assistant", "text": "Drafting plan", "streaming": true }
+                ]
+            })),
+        );
+        assert!(matches!(outcome, ReceiveOutcome::Updated { .. }));
+        let snap = state.step_session.as_ref().expect("step session loaded");
+        assert_eq!(snap.session_id, "sess-1");
+        assert!(!snap.archived);
+        assert_eq!(snap.entries.len(), 2);
+        assert!(snap.entries[1].streaming);
+
+        // Archived step session snapshot preserves read-only flag.
+        state.pending_step_session = Some(PendingStepSession {
+            id: 0,
+            token: 78,
+            task_id: "task-1".into(),
+            session_id: "sess-arch".into(),
+            kind: StepSessionRequestKind::Read,
+        });
+        let archived_outcome = state.apply_response(
+            0,
+            78,
+            0,
+            Ok(json!({
+                "action": "readStepSession",
+                "revision": 6,
+                "taskId": "task-1",
+                "sessionId": "sess-arch",
+                "title": "01 Plan (Archived)",
+                "status": "ready",
+                "archived": true,
+                "totalEntries": 1,
+                "entries": [
+                    { "id": "m1", "role": "assistant", "text": "Historical result" }
+                ]
+            })),
+        );
+        assert!(matches!(archived_outcome, ReceiveOutcome::Updated { .. }));
+        let arch_snap = state.step_session.as_ref().expect("archived snap loaded");
+        assert!(arch_snap.archived);
+
+        // Archive action verifies host archived==true, clears open selection, and queues undo toast;
+        // a spoofed/unarchived response must be treated as failure (never fake success).
+        let mut arch_state = State {
+            selected_task_id: Some("task-1".into()),
+            pending_action: Some(model::PendingAction {
+                id: 0,
+                token: 81,
+                task_id: "task-1".into(),
+                step_id: None,
+                round_id: None,
+                from_retry_input: false,
+                kind: ActionKind::Archive,
+            }),
+            ..State::default()
+        };
+        let fail_outcome = arch_state.apply_response(
+            0,
+            81,
+            0,
+            Ok(json!({
+                "action": "update",
+                "revision": 7,
+                "task": {
+                    "id": "task-1",
+                    "projectName": "Orbit",
+                    "title": "Ship feature",
+                    "workflowName": "Delivery",
+                    "status": "done",
+                    "stepTotal": 1,
+                    "stepDone": 1,
+                    "needsYou": false,
+                    "error": false,
+                    "pinned": false,
+                    "archived": false,
+                    "unread": false,
+                    "updatedAt": 100
+                }
+            })),
+        );
+        assert!(matches!(
+            fail_outcome,
+            ReceiveOutcome::Updated {
+                notice: Some(model::NoticeKind::ActionFailed),
+                ..
+            }
+        ));
+        assert!(arch_state.pending_archive_undo.is_none());
+
+        arch_state.pending_action = Some(model::PendingAction {
+            id: 0,
+            token: 82,
+            task_id: "task-1".into(),
+            step_id: None,
+            round_id: None,
+            from_retry_input: false,
+            kind: ActionKind::Archive,
+        });
+        let ok_outcome = arch_state.apply_response(
+            0,
+            82,
+            0,
+            Ok(json!({
+                "action": "update",
+                "revision": 8,
+                "task": {
+                    "id": "task-1",
+                    "projectName": "Orbit",
+                    "title": "Ship feature",
+                    "workflowName": "Delivery",
+                    "status": "done",
+                    "stepTotal": 1,
+                    "stepDone": 1,
+                    "needsYou": false,
+                    "error": false,
+                    "pinned": false,
+                    "archived": true,
+                    "archivedAt": 200,
+                    "unread": false,
+                    "updatedAt": 200
+                }
+            })),
+        );
+        assert!(matches!(
+            ok_outcome,
+            ReceiveOutcome::Updated {
+                notice: Some(model::NoticeKind::Archived),
+                ..
+            }
+        ));
+        assert!(arch_state.selected_task_id.is_none());
+        assert_eq!(
+            arch_state.pending_archive_undo,
+            Some(("task-1".into(), "Ship feature".into()))
+        );
     }
 }

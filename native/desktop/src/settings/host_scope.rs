@@ -3,16 +3,21 @@
 use super::{
     SectionId, catalog,
     controls::{
-        card, first_group_head, group_head, inline_select_menu, page_header, row_label,
-        secondary_btn, select_trigger, setting_content, switch_btn,
+        PillTone, card, first_group_head, ghost_btn, group_head, inline_select_menu, page_header,
+        primary_btn, row_label, secondary_btn, select_trigger, setting_content, status_pill,
+        switch_btn,
     },
 };
 use crate::{
     Workbench,
     hosts_live::{HostConnState, HostItem, platform_icon},
+    settings_live::{LiveHarnessProgram, localize_agent_error},
     ui::{col, row},
 };
-use gpui::{Context, Div, Window, div, prelude::*, px};
+use gpui::{
+    AppContext as _, Context, Div, Entity, FontWeight, SharedString, Window, div, prelude::*, px,
+};
+use gpui_component::input::{Input, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,6 +40,7 @@ impl Choice {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Field {
     key: String,
     item: Option<String>,
@@ -48,6 +54,14 @@ struct Field {
     label: Option<String>,
     #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    custom_program: bool,
+    #[serde(default)]
+    can_choose_program: bool,
+    #[serde(default)]
+    missing_custom_program: bool,
+    #[serde(default)]
+    has_found_program: bool,
 }
 
 impl Field {
@@ -77,6 +91,11 @@ impl Field {
             ("terminal.shell", "windows") => return "pwsh / Windows PowerShell".into(),
             ("terminal.shell" | "git.git" | "git.gh", "unavailable") => {
                 return t.tr("Unavailable", "不可用").into();
+            }
+            ("remote.direct-port", "unset") => return t.setting("remote.direct.port.unset").into(),
+            ("remote.direct-listen", "all") => return t.setting("remote.direct.listen.all").into(),
+            ("remote.direct-listen", "none") => {
+                return t.setting("remote.direct.listen.none").into();
             }
             ("remote.inbox-min-free", _) if let Some(bytes) = self.value.as_u64() => {
                 return crate::artifacts_live::format_bytes_short(bytes);
@@ -113,6 +132,8 @@ struct Snapshot {
     section: String,
     fields: Vec<Field>,
     confirm_disable: Option<ConfirmDisable>,
+    #[serde(default)]
+    program: Option<LiveHarnessProgram>,
 }
 
 pub(crate) struct Scope {
@@ -124,6 +145,12 @@ pub(crate) struct Scope {
     pending: Option<u32>,
     snapshot: Option<Snapshot>,
     failed: bool,
+    program_harness: Option<String>,
+    program: Option<LiveHarnessProgram>,
+    pending_program_op: Option<(String, &'static str)>,
+    program_input: Option<Entity<InputState>>,
+    program_input_synced: Option<String>,
+    program_error_code: Option<(String, &'static str)>,
 }
 
 impl Scope {
@@ -137,6 +164,12 @@ impl Scope {
             pending: None,
             snapshot: None,
             failed: false,
+            program_harness: None,
+            program: None,
+            pending_program_op: None,
+            program_input: None,
+            program_input_synced: None,
+            program_error_code: None,
         }
     }
 
@@ -146,6 +179,36 @@ impl Scope {
 
     pub(crate) fn receive(&mut self, result: Result<Value, String>) {
         self.pending = None;
+        let pending_op = self.pending_program_op.take();
+        if let Some((_harness_id, op)) = pending_op {
+            match result {
+                Ok(v) => {
+                    let snapshot = serde_json::from_value::<Snapshot>(v).ok().filter(|s| {
+                        s.host_id == self.id
+                            && s.generation > 0
+                            && self.generation == Some(s.generation)
+                            && self
+                                .requested
+                                .is_some_and(|section| section_code(section) == s.section)
+                    });
+                    if let Some(s) = snapshot {
+                        self.program = s.program.clone();
+                        self.snapshot = Some(s);
+                        self.failed = false;
+                        self.program_error_code = None;
+                        if op != "read" {
+                            self.program_input_synced = None;
+                        }
+                    } else {
+                        self.program_error_code = Some(("request_failed".to_owned(), op));
+                    }
+                }
+                Err(code) => {
+                    self.program_error_code = Some((code, op));
+                }
+            }
+            return;
+        }
         let snapshot = result
             .ok()
             .and_then(|v| serde_json::from_value::<Snapshot>(v).ok())
@@ -158,7 +221,19 @@ impl Scope {
                         .is_some_and(|section| section_code(section) == s.section)
             });
         self.failed = snapshot.is_none();
+        if self.requested != Some(SectionId::Harnesses) {
+            self.clear_program_state();
+        }
         self.snapshot = snapshot;
+    }
+
+    fn clear_program_state(&mut self) {
+        self.program_harness = None;
+        self.program = None;
+        self.pending_program_op = None;
+        self.program_input = None;
+        self.program_input_synced = None;
+        self.program_error_code = None;
     }
 
     pub(crate) fn disconnected(&mut self) {
@@ -167,6 +242,7 @@ impl Scope {
         self.failed = true;
         self.pending = None;
         self.snapshot = None;
+        self.clear_program_state();
     }
 
     fn sync_generation(&mut self, generation: Option<u64>) -> bool {
@@ -280,6 +356,63 @@ impl Scope {
         }
         Some(request)
     }
+
+    fn harness_program_data(
+        &self,
+        harness_id: &str,
+        op: &'static str,
+        path: Option<&str>,
+    ) -> Option<Value> {
+        let generation = self.generation?;
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.section != "harnesses"
+            || self.requested != Some(SectionId::Harnesses)
+            || self.generation != Some(snapshot.generation)
+            || self.failed
+            || self.pending.is_some()
+        {
+            return None;
+        }
+        if !snapshot
+            .fields
+            .iter()
+            .any(|f| f.key == "harnesses.installed" && f.item.as_deref() == Some(harness_id))
+        {
+            return None;
+        }
+        let mut edit = json!({
+            "generation": generation,
+            "key": "harnesses.program",
+            "item": harness_id,
+            "op": op,
+        });
+        if let Some(file) = path {
+            let trimmed = file.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            edit["path"] = json!(trimmed);
+        } else if matches!(op, "set" | "useFound") {
+            return None;
+        }
+        Some(json!({
+            "action": "hostSettings",
+            "hostId": self.id,
+            "section": "harnesses",
+            "edit": edit,
+        }))
+    }
+}
+
+fn localize_remote_program_error(code: &str, op: &str, t: crate::ui::Theme) -> String {
+    let kind = match op {
+        "read" => "agentProgram",
+        "set" => "setBinary",
+        "reset" => "resetBinary",
+        "useFound" => "useFoundBinary",
+        _ => "setBinary",
+    };
+    localize_agent_error(code, Some(kind), t)
 }
 
 fn section_code(section: SectionId) -> String {
@@ -399,9 +532,47 @@ impl Workbench {
         cx.notify();
     }
 
+    fn request_host_harness_program(
+        &mut self,
+        harness_id: &str,
+        op: &'static str,
+        path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data) = self
+            .settings
+            .host_scope
+            .as_ref()
+            .and_then(|s| s.harness_program_data(harness_id, op, path))
+        else {
+            if matches!(op, "set" | "useFound")
+                && let Some(scope) = self.settings.host_scope.as_mut()
+            {
+                scope.program_error_code = Some(("invalid_path".to_owned(), op));
+                cx.notify();
+            }
+            return;
+        };
+        let token = self.send_service("hosts", 0, data, cx);
+        let scope = self
+            .settings
+            .host_scope
+            .as_mut()
+            .expect("host selection checked");
+        scope.requested = Some(SectionId::Harnesses);
+        scope.pending = token;
+        if token.is_some() {
+            scope.pending_program_op = Some((harness_id.to_owned(), op));
+            scope.program_error_code = None;
+        } else {
+            scope.program_error_code = Some(("request_failed".to_owned(), op));
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_scoped_settings(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -415,6 +586,7 @@ impl Workbench {
         let online =
             host.is_some_and(|h| h.state == HostConnState::Online && h.generation.is_some());
         let connecting = host.is_some_and(|h| h.state == HostConnState::Connecting);
+        let host_id = scope.id.clone();
         let name = host.map_or_else(|| scope.name.clone(), |h| h.name.clone());
         let mut page = col().child(page_header(
             t,
@@ -424,6 +596,7 @@ impl Workbench {
         if !online {
             let scope = self.settings.host_scope.as_mut().expect("scoped section");
             scope.disconnected();
+            self.live_hosts.incoming.tunnels.disconnected();
             let status = if connecting {
                 t.setting("hosts.state.connecting")
             } else if host.is_some() {
@@ -485,6 +658,56 @@ impl Workbench {
                 ),
             );
         }
+        if current == SectionId::Harnesses {
+            let needs_input = self
+                .settings
+                .host_scope
+                .as_ref()
+                .is_some_and(|s| s.program_harness.is_some() && s.program_input.is_none());
+            if needs_input {
+                let placeholder = if self
+                    .settings
+                    .host_scope
+                    .as_ref()
+                    .is_some_and(|s| s.mark == "WindowsMark")
+                {
+                    t.tr(
+                        r"C:\path\to\agent.exe or script.cjs",
+                        r"C:\path\to\agent.exe 或 script.cjs",
+                    )
+                } else {
+                    t.tr(
+                        "/usr/local/bin/agent or /path/to/script.cjs",
+                        "/usr/local/bin/agent 或 /path/to/script.cjs",
+                    )
+                };
+                let inp = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .validate(|val, _| val.len() <= 32_767)
+                });
+                if let Some(scope) = self.settings.host_scope.as_mut() {
+                    scope.program_input = Some(inp);
+                }
+            }
+            if let Some(scope) = self.settings.host_scope.as_mut()
+                && let (Some(hid), Some(prog), Some(inp)) = (
+                    scope.program_harness.as_deref(),
+                    scope.program.as_ref(),
+                    scope.program_input.clone(),
+                )
+                && prog.harness_id == hid
+            {
+                let initial = prog.override_path.clone().unwrap_or_default();
+                let sync_key = format!("{hid}:{initial}");
+                if scope.program_input_synced.as_deref() != Some(sync_key.as_str()) {
+                    inp.update(cx, |state, cx| state.set_value(initial, window, cx));
+                    scope.program_input_synced = Some(sync_key);
+                }
+            }
+        }
+        let scope = self.settings.host_scope.as_ref().expect("scoped section");
+        let snapshot = scope.snapshot.as_ref().expect("snapshot checked");
         let rows = self.settings.row_state();
         let mut list = card(t, true);
         let mut group = None;
@@ -511,6 +734,7 @@ impl Workbench {
             }
             let id = meta.id;
             let is_app = field.key == "computer-use.allowed-apps";
+            let is_harness = current == SectionId::Harnesses && field.key == "harnesses.installed";
             let label = if is_app && field.item.is_none() {
                 t.setting("computer.allowedApps.none")
             } else {
@@ -530,7 +754,67 @@ impl Workbench {
             } else {
                 (!meta.description.is_empty()).then_some(meta.description.as_str())
             };
-            let control = if is_app {
+            let control = if is_harness {
+                let mut right = row().flex_wrap().gap(px(6.));
+                let ver = field.display_text(t);
+                if ver != "—" {
+                    right = right.child(
+                        div()
+                            .max_w(px(140.))
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .truncate()
+                            .child(ver),
+                    );
+                }
+                if field.missing_custom_program {
+                    right =
+                        right.child(status_pill(t, PillTone::Warning, t.tr("Missing", "未找到")));
+                } else if field.custom_program {
+                    right = right.child(status_pill(t, PillTone::Accent, t.tr("Custom", "自定义")));
+                }
+                if field.editable
+                    && let Some(hid) = field.item.clone()
+                {
+                    let expanded = scope.program_harness.as_deref() == Some(hid.as_str());
+                    let btn_label = if expanded {
+                        t.tr("Close", "收起")
+                    } else if field.missing_custom_program || field.has_found_program {
+                        t.setting("agents.chooseBinary")
+                    } else {
+                        t.setting("agents.program")
+                    };
+                    right = right.child(secondary_btn(
+                        t,
+                        ("scoped-harness-program", i),
+                        btn_label,
+                        None,
+                        cx,
+                        move |app, _, cx| {
+                            let opening =
+                                app.settings.host_scope.as_ref().is_none_or(|s| {
+                                    s.program_harness.as_deref() != Some(hid.as_str())
+                                });
+                            if let Some(scope) = app.settings.host_scope.as_mut() {
+                                if opening {
+                                    scope.program_harness = Some(hid.clone());
+                                    scope.program = None;
+                                    scope.program_input_synced = None;
+                                    scope.program_error_code = None;
+                                } else {
+                                    scope.clear_program_state();
+                                }
+                            }
+                            if opening {
+                                app.request_host_harness_program(&hid, "read", None, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        },
+                    ));
+                }
+                right.into_any_element()
+            } else if is_app {
                 if field.item.is_some() && field.editable && !pending {
                     let expected = scope.data(current, Some((i, json!(false))));
                     secondary_btn(
@@ -622,6 +906,231 @@ impl Workbench {
             } else {
                 rows.apply(item, id, t, count == 0, label)
             });
+            if is_harness
+                && let Some(hid) = field.item.as_deref()
+                && scope.program_harness.as_deref() == Some(hid)
+            {
+                let loaded = scope.program.as_ref().filter(|p| p.harness_id == hid);
+                let busy = pending || scope.pending_program_op.is_some();
+                let mut panel = col()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .gap(px(8.))
+                    .bg(t.c("bg-app"))
+                    .border_t(px(0.5))
+                    .border_color(t.c("border-subtle"));
+                if let Some(prog) = loaded {
+                    if let Some(path) = prog.path.as_deref() {
+                        panel = panel.child(
+                            div()
+                                .font_family(self.settings.code_family())
+                                .text_size(px(t.ui - 1.5))
+                                .line_height(px(17.))
+                                .text_color(t.c("shell-ink"))
+                                .child(SharedString::from(path.to_owned())),
+                        );
+                    } else if let Some(cmd) = prog.command.as_deref() {
+                        panel = panel.child(
+                            div()
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("shell-muted"))
+                                .child(
+                                    t.setting("agents.programOnPath")
+                                        .replace("{{command}}", cmd),
+                                ),
+                        );
+                    }
+                    if prog.missing_path.is_some() || prog.found_path.is_some() {
+                        let missing_note = match prog.missing_path.as_deref() {
+                            Some(path) => {
+                                if t.zh {
+                                    format!("之前选择的程序已不在该位置：{path}")
+                                } else {
+                                    format!("The previously chosen program is no longer at {path}.")
+                                }
+                            }
+                            None => t
+                                .tr(
+                                    "The previously chosen program could not be found.",
+                                    "之前选择的程序已找不到。",
+                                )
+                                .to_owned(),
+                        };
+                        let mut warn_box = col()
+                            .p(px(10.))
+                            .gap(px(6.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.c("warning"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(t.ui - 0.5))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(t.tr("Selected program not found", "找不到所选程序")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(t.ui - 1.))
+                                    .line_height(px(17.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(SharedString::from(missing_note)),
+                            );
+                        if let Some(found) = prog.found_path.as_deref() {
+                            let found_label = if t.zh {
+                                format!("在 PATH 中找到：{found}")
+                            } else {
+                                format!("Found on PATH: {found}")
+                            };
+                            let use_hid = hid.to_owned();
+                            let found_owned = found.to_owned();
+                            warn_box = warn_box
+                                .child(
+                                    div()
+                                        .font_family(self.settings.code_family())
+                                        .text_size(px(t.ui - 1.5))
+                                        .line_height(px(17.))
+                                        .text_color(t.c("shell-ink"))
+                                        .child(SharedString::from(found_label)),
+                                )
+                                .child(row().justify_end().child(primary_btn(
+                                    t,
+                                    ("scoped-harness-use-found", i),
+                                    t.tr("Use the one on PATH", "改用 PATH 中的"),
+                                    None,
+                                    cx,
+                                    move |app, _, cx| {
+                                        if app
+                                            .settings
+                                            .host_scope
+                                            .as_ref()
+                                            .is_some_and(|s| s.pending.is_none())
+                                        {
+                                            app.request_host_harness_program(
+                                                &use_hid,
+                                                "useFound",
+                                                Some(&found_owned),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )));
+                        }
+                        panel = panel.child(warn_box);
+                    }
+                } else {
+                    panel = panel.child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.tr("Reading program path…", "正在读取程序路径…")),
+                    );
+                }
+                let can_choose = loaded.map_or(field.can_choose_program, |p| p.can_choose);
+                let can_reset = loaded.map_or(field.custom_program, |p| p.custom_program);
+                if can_choose || can_reset {
+                    let save_hid = hid.to_owned();
+                    let reset_hid = hid.to_owned();
+                    let mut controls_row = row().flex_wrap().gap(px(8.));
+                    if can_choose && let Some(inp) = scope.program_input.as_ref() {
+                        controls_row = controls_row.child(
+                            row()
+                                .flex_1()
+                                .min_w(px(200.))
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .bg(t.c("shell-card"))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .child(
+                                    Input::new(inp)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .px_0()
+                                        .py_0()
+                                        .w_full()
+                                        .text_size(px(t.ui - 0.5))
+                                        .text_color(t.c("shell-ink")),
+                                ),
+                        );
+                    }
+                    if can_reset {
+                        controls_row = controls_row.child(ghost_btn(
+                            t,
+                            ("scoped-harness-reset", i),
+                            t.setting("agents.reset"),
+                            cx,
+                            move |app, _, cx| {
+                                if !busy {
+                                    app.request_host_harness_program(&reset_hid, "reset", None, cx);
+                                }
+                            },
+                        ));
+                    }
+                    if can_choose {
+                        controls_row = controls_row.child(primary_btn(
+                            t,
+                            ("scoped-harness-save", i),
+                            if busy {
+                                t.tr("Saving…", "保存中…")
+                            } else {
+                                t.tr("Save", "保存")
+                            },
+                            None,
+                            cx,
+                            move |app, _, cx| {
+                                if busy {
+                                    return;
+                                }
+                                let typed = app
+                                    .settings
+                                    .host_scope
+                                    .as_ref()
+                                    .and_then(|s| s.program_input.as_ref())
+                                    .map(|input| input.read(cx).value().trim().to_owned())
+                                    .unwrap_or_default();
+                                app.request_host_harness_program(
+                                    &save_hid,
+                                    "set",
+                                    Some(&typed),
+                                    cx,
+                                );
+                            },
+                        ));
+                    }
+                    panel = panel.child(controls_row);
+                }
+                let host_note = if t.zh {
+                    format!(
+                        "路径会在 {name} 上校验并保存（支持可执行程序及 .cjs / .js / .mjs 脚本）。"
+                    )
+                } else {
+                    format!(
+                        "Validated and saved on {name} (supports native executables and .cjs / .js / .mjs scripts)."
+                    )
+                };
+                panel = panel.child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .line_height(px(16.))
+                        .text_color(t.c("shell-faint"))
+                        .child(SharedString::from(host_note)),
+                );
+                if let Some((code, op)) = scope.program_error_code.as_ref() {
+                    panel = panel.child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .line_height(px(17.))
+                            .text_color(t.c("danger"))
+                            .child(SharedString::from(localize_remote_program_error(
+                                code, op, t,
+                            ))),
+                    );
+                }
+                list = list.child(panel);
+            }
             count += 1;
         }
         if count == 0 {
@@ -633,6 +1142,9 @@ impl Workbench {
             );
         }
         page = page.child(list);
+        if current == SectionId::Remote {
+            page = page.child(self.render_scoped_remote_tunnels(&host_id, &name, window, cx));
+        }
         if matches!(current, SectionId::Remote | SectionId::Permissions) {
             let note = if current == SectionId::Remote {
                 t.setting("remote.readOnly.note")
@@ -664,6 +1176,12 @@ mod tests {
             pending: Some(2),
             snapshot: None,
             failed: false,
+            program_harness: None,
+            program: None,
+            pending_program_op: None,
+            program_input: None,
+            program_input_synced: None,
+            program_error_code: None,
         }
     }
     #[test]
@@ -789,5 +1307,204 @@ mod tests {
             s.data(SectionId::Workflows, Some((0, json!(false))))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn remote_direct_fields_format_localized_values_and_match_search() {
+        let mut s = scope();
+        s.requested = Some(SectionId::Remote);
+        s.receive(Ok(json!({
+            "hostId": "A",
+            "generation": 3,
+            "section": "remote",
+            "fields": [
+                {"key": "remote.direct", "value": true, "editable": false},
+                {"key": "remote.direct-web", "value": true, "editable": false},
+                {"key": "remote.direct-port", "value": "unset", "editable": false},
+                {"key": "remote.direct-listen", "value": "all", "editable": false}
+            ]
+        })));
+        let en = crate::ui::Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = crate::ui::Theme { zh: true, ..en };
+        let fields = &s.snapshot.as_ref().unwrap().fields;
+        assert_eq!(
+            fields[2].display_text(en),
+            en.setting("remote.direct.port.unset")
+        );
+        assert_eq!(
+            fields[2].display_text(zh),
+            zh.setting("remote.direct.port.unset")
+        );
+        assert_eq!(
+            fields[3].display_text(en),
+            en.setting("remote.direct.listen.all")
+        );
+        assert_eq!(
+            fields[3].display_text(zh),
+            zh.setting("remote.direct.listen.all")
+        );
+
+        let none_field: Field = serde_json::from_value(json!({
+            "key": "remote.direct-listen",
+            "value": "none",
+            "editable": false
+        }))
+        .unwrap();
+        assert_eq!(
+            none_field.display_text(en),
+            en.setting("remote.direct.listen.none")
+        );
+        let picked_field: Field = serde_json::from_value(json!({
+            "key": "remote.direct-listen",
+            "value": "picked",
+            "display": "en0, 10.0.0.5",
+            "editable": false
+        }))
+        .unwrap();
+        assert_eq!(picked_field.display_text(en), "en0, 10.0.0.5");
+
+        let mut results = super::super::SearchResults::default();
+        s.search(&["listen"], &mut results, en);
+        assert!(
+            results
+                .hits
+                .iter()
+                .any(|hit| hit.section == SectionId::Remote && hit.key == "remote.direct-listen")
+        );
+        let mut web_results = super::super::SearchResults::default();
+        s.search(&["lan", "http"], &mut web_results, en);
+        assert!(
+            web_results
+                .hits
+                .iter()
+                .any(|hit| hit.section == SectionId::Remote && hit.key == "remote.direct-web")
+        );
+    }
+
+    #[test]
+    fn remote_harness_program_requests_are_bound_and_errors_stay_inline() {
+        let mut s = scope();
+        s.requested = Some(SectionId::Harnesses);
+        s.receive(Ok(json!({
+            "hostId": "A",
+            "generation": 3,
+            "section": "harnesses",
+            "fields": [{
+                "key": "harnesses.installed",
+                "item": "zcode",
+                "label": "ZCode",
+                "value": "1.2.0",
+                "editable": true,
+                "canChooseProgram": true,
+                "missingCustomProgram": true,
+                "hasFoundProgram": true
+            }]
+        })));
+        let field = &s.snapshot.as_ref().unwrap().fields[0];
+        assert!(field.can_choose_program);
+        assert!(field.missing_custom_program);
+        assert!(field.has_found_program);
+        assert_eq!(
+            s.harness_program_data("zcode", "read", None),
+            Some(json!({
+                "action": "hostSettings",
+                "hostId": "A",
+                "section": "harnesses",
+                "edit": {
+                    "generation": 3,
+                    "key": "harnesses.program",
+                    "item": "zcode",
+                    "op": "read"
+                }
+            }))
+        );
+        assert!(s.harness_program_data("unknown", "read", None).is_none());
+        assert!(
+            s.harness_program_data("zcode", "set", Some("   "))
+                .is_none()
+        );
+        assert_eq!(
+            s.harness_program_data("zcode", "set", Some(" /opt/zcode.cjs ")),
+            Some(json!({
+                "action": "hostSettings",
+                "hostId": "A",
+                "section": "harnesses",
+                "edit": {
+                    "generation": 3,
+                    "key": "harnesses.program",
+                    "item": "zcode",
+                    "op": "set",
+                    "path": "/opt/zcode.cjs"
+                }
+            }))
+        );
+
+        // Inline error preserves snapshot and surfaces localized message without wiping page.
+        s.program_harness = Some("zcode".into());
+        s.pending_program_op = Some(("zcode".into(), "set"));
+        s.receive(Err("invalid_path".into()));
+        assert!(!s.failed);
+        assert!(s.snapshot.is_some());
+        assert_eq!(
+            s.program_error_code,
+            Some(("invalid_path".to_owned(), "set"))
+        );
+
+        // Successful program read populates program details and clears error.
+        s.pending_program_op = Some(("zcode".into(), "read"));
+        s.receive(Ok(json!({
+            "hostId": "A",
+            "generation": 3,
+            "section": "harnesses",
+            "fields": [{
+                "key": "harnesses.installed",
+                "item": "zcode",
+                "label": "ZCode",
+                "value": "1.2.0",
+                "editable": true,
+                "canChooseProgram": true,
+                "customProgram": true
+            }],
+            "program": {
+                "harnessId": "zcode",
+                "command": "zcode",
+                "onPath": true,
+                "canChoose": true,
+                "customProgram": true,
+                "kettuCopy": false,
+                "path": "/opt/zcode.cjs",
+                "overridePath": "/opt/zcode.cjs",
+                "movedTo": null,
+                "foundPath": "/usr/local/bin/zcode",
+                "missingPath": "/opt/old/zcode.cjs",
+                "version": "1.2.0",
+                "method": "npm",
+                "envVariable": null,
+                "problemKind": null,
+                "problemReason": null,
+                "unusedCommand": null,
+                "unusedVersion": null,
+                "unusedWhyKind": null,
+                "unusedWhyDetail": null
+            }
+        })));
+        assert!(s.program_error_code.is_none());
+        assert_eq!(
+            s.program.as_ref().and_then(|p| p.found_path.as_deref()),
+            Some("/usr/local/bin/zcode")
+        );
+
+        // Disconnecting discards remote program state.
+        s.disconnected();
+        assert!(s.program_harness.is_none());
+        assert!(s.program.is_none());
+        assert!(s.program_error_code.is_none());
     }
 }

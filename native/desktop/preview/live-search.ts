@@ -1,5 +1,6 @@
 import type { ConversationHit, HostEvent } from '@shared/agent-host'
 import { redactLogText } from '@shared/log/process-log'
+import { PortRequestError } from '@shared/port-rpc'
 import { longEnough, queryWords } from '@shared/search-fold'
 import {
   LEGACY_OFFICIAL,
@@ -41,6 +42,43 @@ const MAX_WORKFLOW_STEPS = 64
 
 const WORKFLOW_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const TASK_STATUSES = new Set<TaskStatus>(['running', 'done', 'dropped', 'cancelled'])
+const SEARCH_HOST_ERROR_CODES: Readonly<Record<string, SafeErrorCode>> = {
+  unknown_method: 'unsupported_op',
+  not_found: 'not_found',
+  restricted: 'operation_restricted',
+  forbidden: 'operation_restricted',
+  busy: 'session_busy',
+  invalid_params: 'invalid_request',
+  auth_required: 'auth_required',
+  agent_unavailable: 'agent_unavailable',
+  conflict: 'conflict',
+}
+
+function isPreviewErrorLike(error: unknown): error is { code: SafeErrorCode } {
+  if (error instanceof PreviewError) return true
+  return (
+    error instanceof Error &&
+    error.name === 'PreviewError' &&
+    typeof (error as { code?: unknown }).code === 'string'
+  )
+}
+
+function isPortRequestErrorLike(error: unknown): error is { code: string } {
+  if (error instanceof PortRequestError) return true
+  return (
+    error instanceof Error &&
+    error.name === 'PortRequestError' &&
+    typeof (error as { code?: unknown }).code === 'string'
+  )
+}
+
+function mapSearchErrorCode(error: unknown): SafeErrorCode {
+  if (isPreviewErrorLike(error)) return error.code
+  if (isPortRequestErrorLike(error) && Object.hasOwn(SEARCH_HOST_ERROR_CODES, error.code)) {
+    return SEARCH_HOST_ERROR_CODES[error.code]!
+  }
+  return toSafeErrorCode(error, 'request_failed')
+}
 const VALID_WORKFLOW_SOURCES: ReadonlySet<string> = new Set<string>([
   ...WORKFLOW_SOURCES,
   LEGACY_OFFICIAL,
@@ -222,11 +260,15 @@ function projectWorkflow(raw: unknown, locale: string): SearchWorkflowItem | nul
     enabled,
   })
   const localized =
-    rawWorkflow &&
-    typeof rawWorkflow.name === 'string' &&
-    typeof rawWorkflow.description === 'string' &&
-    isRecord(rawWorkflow.locales)
-      ? workflowText(rawWorkflow as unknown as Workflow, locale)
+    rawWorkflow && typeof rawWorkflow.name === 'string' && isRecord(rawWorkflow.locales)
+      ? workflowText(
+          {
+            name: rawWorkflow.name,
+            description: typeof rawWorkflow.description === 'string' ? rawWorkflow.description : '',
+            locales: rawWorkflow.locales as Workflow['locales'],
+          },
+          locale,
+        )
       : null
   const name =
     safeLine(localized?.name ?? rawWorkflow?.name, MAX_TITLE_UNITS) ||
@@ -308,7 +350,7 @@ export class SearchService {
       }
       return { items, truncated, error: null }
     } catch (error) {
-      return { items: [], truncated: false, error: toSafeErrorCode(error, 'request_failed') }
+      return { items: [], truncated: false, error: mapSearchErrorCode(error) }
     }
   }
 
@@ -334,7 +376,7 @@ export class SearchService {
       }
       return { items, truncated, error: null }
     } catch (error) {
-      return { items: [], truncated: false, error: toSafeErrorCode(error, 'request_failed') }
+      return { items: [], truncated: false, error: mapSearchErrorCode(error) }
     }
   }
 
@@ -397,7 +439,7 @@ export class SearchService {
         ...(archived ? { archives: archived.archives } : {}),
       }
     } catch (error) {
-      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      throw new PreviewError(mapSearchErrorCode(error))
     }
   }
 

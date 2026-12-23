@@ -14,7 +14,6 @@ pub(super) struct CredentialDraft {
     pub(super) editing: Option<SshCredential>,
     pub(super) kind: SshAuthType,
     pub(super) agent_preset: SshAgentProvider,
-    pub(super) confirming: bool,
     pub(super) name: Entity<InputState>,
     pub(super) secret: Entity<InputState>,
     pub(super) path: Entity<InputState>,
@@ -72,7 +71,8 @@ impl Fields<'_> {
         if self.secret.len() > 4096 || self.secret.contains(['\0', '\r', '\n']) {
             return Err("invalid_secret");
         }
-        let mut payload = json!({"action":"upsertCredential","name":name,"expectedRevision":revision,"confirmed":true});
+        let mut payload =
+            json!({"action":"upsertCredential","name":name,"expectedRevision":revision});
         if let Some(existing) = self.editing {
             payload["id"] = json!(existing.id);
         }
@@ -90,13 +90,12 @@ impl Fields<'_> {
                     payload["privateKey"] = json!(pem);
                 } else if !path.is_empty() {
                     payload["keyFilePath"] = json!(path);
-                } else if retained.is_none() || (self.kind == ManagedKey && !self.secret.is_empty())
-                {
+                } else if retained.is_none() {
                     return Err("invalid_key");
                 }
                 if !self.secret.is_empty() {
                     payload["passphrase"] = json!(self.secret);
-                } else if self.kind == KeyFile && self.clear_passphrase && retained.is_some() {
+                } else if self.clear_passphrase && retained.is_some() {
                     payload["clearPassphrase"] = json!(true);
                 }
             }
@@ -299,7 +298,6 @@ impl Workbench {
                         return;
                     };
                     if matches!(event, InputEvent::Change) {
-                        draft.confirming = false;
                         if draft.path.entity_id() == state.entity_id() {
                             draft.inspected = None;
                             draft.inspecting = None;
@@ -328,7 +326,6 @@ impl Workbench {
             editing,
             kind,
             agent_preset,
-            confirming: false,
             name,
             secret,
             path,
@@ -341,6 +338,17 @@ impl Workbench {
             clear_passphrase: false,
             _subscriptions: subscriptions,
         });
+        match kind {
+            SshAuthType::KeyFile | SshAuthType::ManagedKey => {
+                if self.live_ssh.key_files.is_none() {
+                    self.list_ssh_key_files(cx);
+                }
+            }
+            SshAuthType::SshAgent => {
+                self.list_ssh_agent_keys(agent_preset, None, cx);
+            }
+            SshAuthType::ManagedPassword => {}
+        }
         cx.notify();
     }
 
@@ -389,7 +397,6 @@ impl Workbench {
                         #[cfg(windows)]
                         let file = file.strip_prefix(r"\\?\").unwrap_or(&file).to_owned();
                         draft.pasted = None;
-                        draft.confirming = false;
                         draft.inspected = None;
                         draft.path.update(cx, |s, cx| s.set_value(file, window, cx));
                         this.live_ssh.form_error = None;
@@ -422,7 +429,6 @@ impl Workbench {
                 .update(cx, |s, cx| s.set_value(String::new(), window, cx));
             draft.pasted = Some(pem.to_owned());
             draft.inspected = None;
-            draft.confirming = false;
             self.live_ssh.form_error = None;
         } else {
             self.live_ssh.form_error = Some("invalid_key".to_owned());
@@ -450,9 +456,9 @@ impl Workbench {
             return;
         }
         draft.inspected = None;
-        draft.confirming = false;
         draft.inspecting = Some(path.clone());
-        let data = json!({"action":"inspectKeyFile","expectedRevision":snap.revision,"confirmed":true,"keyFilePath":path});
+        let data =
+            json!({"action":"inspectKeyFile","expectedRevision":snap.revision,"keyFilePath":path});
         if let Some(token) = self.send_service("ssh", 0, data, cx) {
             self.live_ssh.pending_token = Some((token, PendingKind::InspectKey));
         } else {
@@ -491,17 +497,10 @@ impl Workbench {
             Ok(payload) => payload,
             Err(code) => {
                 self.live_ssh.form_error = Some(code.to_owned());
-                draft.confirming = false;
                 cx.notify();
                 return;
             }
         };
-        if !draft.confirming {
-            draft.confirming = true;
-            self.live_ssh.form_error = None;
-            cx.notify();
-            return;
-        }
         self.dispatch_ssh_mutation(payload, cx);
         if self.live_ssh.pending_token.is_some() {
             // Drop all inputs, subscriptions and undo history as soon as queued.
