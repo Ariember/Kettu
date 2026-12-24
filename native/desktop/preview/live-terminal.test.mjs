@@ -1363,10 +1363,10 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
     }
 
     async loadPty() {
-      return (_file, _args, { cols, rows, cwd }) => {
+      return (file, _args, { cols, rows, cwd }) => {
         const pty = {
           pid: 0,
-          process: 'shell',
+          process: path.basename(file),
           cols,
           rows,
           cwd,

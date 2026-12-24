@@ -487,6 +487,10 @@ describe('BotMentionsService -> real Attachments + SessionManager + BotManager E
       current: null,
     }
 
+    let resolveMainDispatched!: () => void
+    const mainDispatched = new Promise<void>((resolve) => {
+      resolveMainDispatched = resolve
+    })
     const stack = await createRealStack({
       onPrompt: async (acpSessionId, blocks, target) => {
         const current = stackRef.current!
@@ -495,9 +499,10 @@ describe('BotMentionsService -> real Attachments + SessionManager + BotManager E
           .join('\n')
         if (joinedText.includes('Execute handed-off audit:')) {
           workSessionPrompted = true
-          // Yield briefly so the main initial turn settles into `waiting_requests` before
-          // `bot_work` completes, deterministically exercising main -> bot_work -> summary.
-          await new Promise((resolve) => setTimeout(resolve, 30))
+          // Wait until the main initial turn has emitted its reply and yield briefly so it
+          // settles into `waiting_requests` before `bot_work` completes.
+          await mainDispatched
+          await new Promise((resolve) => setTimeout(resolve, 60))
           emitAgentReply(
             target,
             'Audit complete: src/app.ts, shot.png, paste.txt, and clip.png verified.',
@@ -517,6 +522,7 @@ describe('BotMentionsService -> real Attachments + SessionManager + BotManager E
             source: { kind: 'main' },
           })
           emitAgentReply(target, 'Dispatched audit work session.')
+          resolveMainDispatched()
         } else if (acpSessionId) {
           // Summary turn after bot_work finishes.
           emitAgentReply(target, 'Final handoff summary: all files and screenshots checked.')
