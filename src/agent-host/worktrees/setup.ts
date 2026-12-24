@@ -21,6 +21,25 @@ export const SETUP_STOP_GRACE_MS = 3_000
 const DRAIN_MS = 1_000
 /** Upper bound before calling `handle.cancel()` if POSIX `ps` listing is slow. */
 const TREE_LIST_CANCEL_DELAY_MS = 250
+const GONE_POLL_MS = 50
+const GONE_WAIT_MS = 5_000
+
+async function waitForExit(
+  control: ProcessControl,
+  members: readonly { pid: number }[],
+): Promise<void> {
+  const alive = ({ pid }: { pid: number }): boolean => {
+    try {
+      control.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  for (let waited = 0; waited < GONE_WAIT_MS && members.some(alive); waited += GONE_POLL_MS) {
+    await control.delay(GONE_POLL_MS)
+  }
+}
 
 export interface ShellCommand {
   file: string
@@ -88,7 +107,9 @@ export async function runSetup(
         cwd: options.cwd,
         env,
         windowsVerbatimArguments: shell.verbatim,
-        timeoutMs,
+        // Allow the POSIX timer to snapshot escaped descendants before native group teardown.
+        timeoutMs:
+          deps.platform === 'win32' ? timeoutMs : clampMs(timeoutMs + TREE_LIST_CANCEL_DELAY_MS),
         stopGraceMs: SETUP_STOP_GRACE_MS,
         drainMs: DRAIN_MS,
         tailLimitBytes: LOG_LIMIT,
@@ -135,11 +156,12 @@ export async function runSetup(
           if (terminated.members.length === 0) return
           // Re-verify process start times after grace before SIGKILLing survivors so a recycled
           // PID is never signalled.
-          void deps.control
+          return deps.control
             .delay(SETUP_STOP_GRACE_MS)
             .then(async () => {
               if (deps.control.signalUnixTree) {
                 await killSurvivors(deps.control, terminated)
+                await waitForExit(deps.control, terminated.members)
                 return
               }
               const after = await deps.control.list().catch(() => null)
@@ -152,6 +174,7 @@ export async function runSetup(
               )
               if (verified.length === 0) return
               await killSurvivors(deps.control, { ...terminated, members: verified })
+              await waitForExit(deps.control, verified)
             })
             .catch(() => undefined)
         })
@@ -166,11 +189,17 @@ export async function runSetup(
 
   const onAbort = (): void => stop(!state.waitSettled)
   options.signal?.addEventListener('abort', onAbort, { once: true })
-  const timer = setTimeout(() => {
-    state.timedOutByTimer = true
-    stop(!state.waitSettled)
-  }, timeoutMs)
-  timer.unref?.()
+  // The Windows job has its own deadline. On POSIX a shell that exited on
+  // time may still have open pipes while its background children run.
+  const timer =
+    deps.platform === 'win32'
+      ? undefined
+      : setTimeout(() => {
+          if (state.waitSettled || state.stopped || handle.exited) return
+          state.timedOutByTimer = true
+          stop(true)
+        }, timeoutMs)
+  timer?.unref?.()
   if (options.signal?.aborted) stop(true)
 
   const drainOutput: Promise<{ error: unknown | null }> = options.onOutput

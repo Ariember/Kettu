@@ -491,6 +491,10 @@ export async function startLiveService(
           showKettu()
           return
         }
+        if (message.type === 'host:sync-local-changed') {
+          emitSyncedDataChanged()
+          return
+        }
         if (message.type === 'host:plugin-recalls') {
           if (!closing)
             void native
@@ -694,6 +698,7 @@ export async function startLiveService(
       grantUploadPath,
       editors,
       hostId: resolveLocalHostId,
+      flushSyncedChanges: () => local.syncedChanges.flush(),
       hostReady: () => hostAlive && !closing,
       bringToFront: showKettu,
       onShowWindow(listener) {

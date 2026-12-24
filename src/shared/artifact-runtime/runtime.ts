@@ -13,6 +13,7 @@ import {
   type PageParam,
 } from '../artifact-params'
 import { capabilityNamespace, type CapabilityTransport } from './capabilities'
+import { isContentWrite } from './content'
 import { DECK_REPORT_EVENT } from './deck-sheet'
 import { BOOK_REPORT_EVENT } from './workbook-sheet'
 import { DOC_REPORT_EVENT } from './document-sheet'
@@ -27,6 +28,7 @@ import {
   type PageBox,
   type PageSelection,
   PAGE_ERRORS,
+  MODE_KEYS,
   PAGE_KEYS,
   type Pin,
   type RuntimeConfig,
@@ -122,9 +124,7 @@ export function start(config: RuntimeConfig): void {
     }
     const body = stringify(message)
     const keepalive =
-      (forceKeepalive ||
-        (message.kind === 'call' && message.cap === 'content' && message.op === 'write')) &&
-      utf8Length(body) <= KEEPALIVE_MAX_BYTES
+      (forceKeepalive || isContentWrite(message)) && utf8Length(body) <= KEEPALIVE_MAX_BYTES
     const send = (useKeepalive: boolean): Promise<Answer> =>
       fetch(RUNTIME_PATH, {
         method: 'POST',
@@ -380,6 +380,7 @@ export function start(config: RuntimeConfig): void {
   let marqueeHits: Element[] = []
   let keepScroll = false
   let passKeys = false
+  let passModes = false
   let scrollTrackOn = false
   let scrollChannel = ''
   let scrollListening = false
@@ -1566,6 +1567,7 @@ export function start(config: RuntimeConfig): void {
       case 'select-keys':
         if (typeof message.channel === 'string' && message.channel !== '') channel = message.channel
         passKeys = message.on === true
+        passModes = message.modes === true
         return
       case 'select-doc':
       case 'select-deck':
@@ -1597,20 +1599,28 @@ export function start(config: RuntimeConfig): void {
   window.addEventListener(BOOK_REPORT_EVENT, passReport('book'))
 
   // Keys the viewer steps with, once the user clicked into the page; typing in a field keeps them,
-  // as does an element of the page marked data-kettu-keys, such as a selection it moves by keys.
+  // as does an element of the page marked data-kettu-keys, such as a selection it moves by keys. A
+  // page marked data-kettu-mode-keys takes no typing though its focus rests in an editable element,
+  // as in a sheet that is only looked at, so the mode keys go on from there.
   window.addEventListener(
     'keydown',
     (event) => {
-      if (!passKeys || !channel || event.metaKey || event.ctrlKey || event.altKey) return
-      const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
-      if (!(PAGE_KEYS as readonly string[]).includes(key)) return
+      if (!channel || event.metaKey || event.ctrlKey || event.altKey) return
+      const pressed = event.key.length === 1 ? event.key.toLowerCase() : event.key
+      // By the key's place, as the viewer reads them; only a real press counts, none a script made.
+      const mode =
+        passModes && event.isTrusted && !event.shiftKey && !event.isComposing && !event.repeat
+          ? MODE_KEYS.find((k) => event.code === `Key${k.toUpperCase()}`)
+          : undefined
+      const key = mode ?? (passKeys ? PAGE_KEYS.find((k) => k === pressed) : undefined)
+      if (!key) return
       const target = event.target as HTMLElement | null
-      if (
-        target?.closest?.(
-          'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [data-kettu-keys]',
-        )
-      ) {
-        return
+      if (target?.closest?.('input, textarea, select, [data-kettu-keys]')) return
+      if (target?.closest?.('[contenteditable]:not([contenteditable="false"])')) {
+        if (!mode || !target.closest('[data-kettu-mode-keys]')) return
+        // Or the element would take the letter as well.
+        event.preventDefault()
+        event.stopImmediatePropagation()
       }
       const message: Message = {
         v: RUNTIME_VERSION,

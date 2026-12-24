@@ -18,6 +18,7 @@ import {
   type NativeWatchTarget,
 } from './native-watch'
 import { canonicalizePath, folderName, isAbsolutePath, isInside, pathKey } from './paths'
+import { whenBack } from './watch-until-gone'
 
 export const MAX_DISCOVERED_REPOSITORIES = 64
 export const MAX_IGNORED_REPOSITORIES = 200
@@ -909,6 +910,15 @@ export class ProjectRepositoryIndex {
       kernel,
       watch: { targets, filter: { entriesOnly: true } },
       onTargetsUpdated: reconcile,
+      onRootChange: (exists) => {
+        if (exists || !this.isCurrent(entry) || entry.nativeSession !== session) return
+        this.close(entry)
+        whenBack(
+          entry.projectPath,
+          () => this.isCurrent(entry) && !entry.nativeSession,
+          () => this.schedule(entry),
+        )
+      },
       onEvent: (event) => {
         if (!this.isCurrent(entry) || entry.nativeSession !== session) return
         if (event.kind === 'error') {

@@ -98,15 +98,17 @@
     "staleSince": "The MCP Registry couldn’t be reached, so this is the catalog from {{ago}}."
   },
   "search": {
-    "noneTitle": "Nothing found",
-    "none": "Nothing matches “{{query}}”.",
-    "searchedRegistry": "Nothing matches “{{query}}”. Searched the Marketplace and the MCP Registry.",
-    "searchedShort": "Nothing matches “{{query}}”. Searched the Marketplace only. The MCP Registry takes at least 3 characters.",
-    "searchedFailed": "Nothing matches “{{query}}”. Searched the Marketplace only. The MCP Registry did not answer.",
+    "noneTitle": "Nothing found for “{{query}}”",
+    "searchedRegistry": "Searched the Marketplace and the MCP Registry.",
+    "searchedShort": "Searched the Marketplace only. The MCP Registry takes at least 3 characters.",
+    "searchedFailed": "Searched the Marketplace only. The MCP Registry did not answer.",
     "noneLoadedYetTitle": "None in loaded results yet",
     "noneLoadedYet": "No {{kind}} matched “{{query}}” in the results loaded so far. Load more to check the rest.",
     "noneLoadedYetAll": "No items matched “{{query}}” in the results loaded so far. Load more to check the rest.",
-    "failedTitle": "Couldn’t search the MCP Registry",
+    "searchedMarketplace": "Searched the Marketplace.",
+    "clear": "Clear search",
+    "failedText": "There may still be matches for “{{query}}”. {{reason}}",
+    "failedTitle": "Couldn’t finish the search",
     "bestMatches": "Best matches",
     "registryNote": "From the official MCP Registry · published by individuals, not reviewed by Kettu",
     "showAllCount": "Show all {{count}}",
@@ -751,6 +753,7 @@
       "title": "Install {{name}}",
       "replaceTitle": "Replace {{name}}",
       "fromFolder": "A folder on this computer",
+      "fromZip": "A .zip file on this computer",
       "dev": "Dev",
       "failed": "Couldn’t install it: {{error}}",
       "skipsSkill": "Skips the skill {{name}}: a skill of that name is already added, from {{from}}."
@@ -864,6 +867,10 @@
         "search": {
           "source_one": "{{count}} source for Search",
           "source_other": "{{count}} sources for Search"
+        },
+        "notice": {
+          "kind_one": "{{count}} kind of notification",
+          "kind_other": "{{count}} kinds of notifications"
         }
       },
       "slotNote": {
@@ -920,6 +927,9 @@
         },
         "search": {
           "source": "Gets what you type in Search"
+        },
+        "notice": {
+          "kind": "You can turn each off"
         }
       },
       "syncBackend": "Cloud sync backend: {{title}}",
@@ -947,6 +957,11 @@
     "risk": {
       "caution": "Caution",
       "high": "High"
+    },
+    "allows": {
+      "in": "In {{items}}",
+      "addedIn": "Agents may use it without asking, in {{items}}",
+      "unknown": "Lets an agent do something Kettu can’t tell"
     },
     "note": {
       "script": "A script can’t read your files, run commands or reach other sites than those listed. An update that asks for more waits for your answer.",
@@ -1030,7 +1045,8 @@
       "templateType": {
         "document": "Document",
         "slides": "Slides",
-        "sheet": "Sheet"
+        "sheet": "Sheet",
+        "diagram": "Diagram"
       },
       "templateFiles_one": "{{count}} starter file",
       "templateFiles_other": "{{count}} starter files",
@@ -1188,6 +1204,9 @@
         },
         "search": {
           "source": "Search"
+        },
+        "notice": {
+          "kind": "Notifications"
         }
       },
       "openPage": "Open",
@@ -1219,7 +1238,8 @@
       "memoryProviderNote": "{{title}} · {{layers}}",
       "openMemory": "Settings › Memory",
       "switch": "Show {{title}}",
-      "macOnly": "Mac app only"
+      "macOnly": "Mac app only",
+      "itsComputer": "Set on its computer"
     },
     "field": {
       "notSet": "Not set",
@@ -1330,6 +1350,11 @@
     }
   },
   "skill": {
+    "blocked": "This skill can’t be installed. {{reason}}.",
+    "large_one": "{{size}} in {{count}} file. Downloading it may take a few minutes.",
+    "large_other": "{{size}} in {{count}} files. Downloading it may take a few minutes.",
+    "updateBlocked": "The newest version of this skill can’t be installed, so you keep the one you have. {{reason}}.",
+    "filesRead": "{{done}} of {{total}} files",
     "installNote": "Kettu keeps it on this computer and hands it to these agents when a session starts.",
     "source": {
       "catalog": "Skills catalog",
@@ -2520,23 +2545,93 @@
     "review": "Review",
     "changes": {
       "title": "Tool changes in {{name}}",
-      "descriptionHold": "Agents get the tools you check once you accept them; the rest stay held back.",
-      "descriptionNote": "Accepting a change stops the notice; agents have these tools either way.",
-      "loading": "Reading the changes…",
-      "none": "Nothing waits to be accepted any more.",
-      "kind": {
-        "added": "New",
+      "titleCount_one": "{{count}} tool changed in {{name}}",
+      "titleCount_other": "{{count}} tools changed in {{name}}",
+      "tally": {
+        "changed": "{{count}} changed",
+        "added": "{{count}} new",
+        "removed": "{{count}} removed"
+      },
+      "tallySeparator": ", ",
+      "guard": {
+        "hold": "{{tally}}. Agents do not get them until you accept them.",
+        "note": "{{tally}}. The source is trusted, so agents have them already; accepting stops the notice.",
+        "by-agent": "{{tally}}. Each agent runs this server itself, so Kettu cannot hold them back; accepting stops the notice."
+      },
+      "group": {
         "changed": "Changed",
+        "added": "New",
         "removed": "Removed"
       },
-      "removedNote": "Gone from the server; nothing to accept.",
-      "description": "Description",
+      "loading": "Reading the changes…",
+      "none": "Nothing waits to be accepted any more.",
+      "note": {
+        "addedRequired": "New parameter {{param}}, required",
+        "addedOptional": "New parameter {{param}}, optional",
+        "param-removed": "Parameter {{param}} is gone",
+        "required": "{{param}} is now required",
+        "optional": "{{param}} is now optional",
+        "type": "{{param}} changed from {{from}} to {{to}}",
+        "choices-added": "{{param}} has new choices: {{choices}}",
+        "choices-added-one": "{{param}} has a new choice: {{choices}}",
+        "choices-removed": "{{param}} no longer has the choices {{choices}}",
+        "choices-removed-one": "{{param}} no longer has the choice {{choices}}",
+        "choices-set": "{{param}} now takes only {{choices}}",
+        "choices-lifted": "{{param}} is no longer limited to its choices",
+        "default-set": "{{param}} now defaults to {{to}}",
+        "default-gone": "{{param}} has no default any more",
+        "default": "The default of {{param}} changed from {{from}} to {{to}}",
+        "param": "The definition of {{param}} changed",
+        "definition": "The definition of the parameters changed"
+      },
+      "choiceSeparator": ", ",
+      "text": {
+        "added": "The description now says “{{text}}”",
+        "removed": "The description no longer says “{{text}}”",
+        "replaced": "The description says “{{to}}” instead of “{{from}}”",
+        "places_one": "The description changed in {{count}} place",
+        "places_other": "The description changed in {{count}} places",
+        "rewritten": "The description was rewritten",
+        "edited": "A few characters of the description changed"
+      },
+      "paramText": {
+        "added": "The description of {{param}} now says “{{text}}”",
+        "removed": "The description of {{param}} no longer says “{{text}}”",
+        "replaced": "The description of {{param}} says “{{to}}” instead of “{{from}}”",
+        "places_one": "The description of {{param}} changed in {{count}} place",
+        "places_other": "The description of {{param}} changed in {{count}} places",
+        "rewritten": "The description of {{param}} was rewritten",
+        "edited": "A few characters of the description of {{param}} changed"
+      },
+      "more_one": "{{count}} more change",
+      "more_other": "{{count}} more changes",
+      "description": "Description now",
       "parameters": "Parameters",
       "noDescription": "No description",
-      "select": "Accept {{name}}",
-      "keepAll": "Keep all held",
-      "accept_one": "Accept {{count}}",
-      "accept_other": "Accept {{count}}",
+      "noParameters": "No parameters",
+      "required": "Required",
+      "optional": "Optional",
+      "choices": "Choices: {{list}}",
+      "default": "Default: {{value}}",
+      "type": {
+        "string": "text",
+        "number": "number",
+        "integer": "whole number",
+        "boolean": "yes or no",
+        "array": "list",
+        "object": "object",
+        "null": "null",
+        "any": "anything",
+        "listOf": "list of {{type}}"
+      },
+      "accept": "Accept",
+      "acceptOne": "Accept {{name}}",
+      "accepted": "Accepted",
+      "acceptAll": "Accept all",
+      "acceptRest_one": "Accept the other {{count}}",
+      "acceptRest_other": "Accept the other {{count}}",
+      "later": "Later",
+      "done": "Done",
       "failed": "Could not accept the changes: {{error}}",
       "readFailed": "Could not read the changes: {{error}}"
     },
@@ -2782,7 +2877,6 @@
     },
     "uninstall": "Uninstall",
     "uninstallHint": "Uninstalling removes {{size}} of plugin files and automatically re-enables system notifications.",
-    "uninstallHintRemoteDesktop": "Uninstalling stops active sessions, removes {{size}} of helper files, and turns off remote desktop access.",
     "uninstallHintGeneric": "Uninstalling stops the plugin and removes {{size}} of plugin files.",
     "state": {
       "running": "Running on Built-in Display",
@@ -2819,35 +2913,6 @@
       "sha256Verified": "SHA-256 Verified",
       "builtin": "Built-in",
       "highRisk": "High risk"
-    },
-    "remoteDesktop": {
-      "enableLabel": "Allow paired owner devices to control this computer",
-      "enableDesc": "Paired desktop, web, and mobile devices on your account can view or control this screen while Kettu is running.",
-      "enableLocalOnly": "Remote desktop can only be turned on directly from this computer.",
-      "permissionsCardTitle": "macOS system permissions",
-      "permissionsCardDesc": "Grant both permissions to the isolated Kettu Remote Desktop helper so screen capture and input work reliably.",
-      "stepScreenTitle": "1. Screen Recording",
-      "stepScreenDesc": "Required to capture and hardware-encode your displays.",
-      "stepAccessibilityTitle": "2. Accessibility",
-      "stepAccessibilityDesc": "Required to inject remote mouse clicks, scrolling, and keyboard input.",
-      "permissionGranted": "Granted",
-      "permissionPending": "Not granted",
-      "openSystemSettings": "Open System Settings",
-      "pollingHint": "Checking permissions automatically while System Settings is open…",
-      "defaultQuality": "Default encoding quality",
-      "defaultQualityDesc": "Balance smoothness and sharpness for new viewer sessions; viewers can still override per session.",
-      "qualityOptions": {
-        "smooth": "Smooth",
-        "auto": "Auto",
-        "crisp": "Crisp",
-        "native": "Native"
-      },
-      "emergencyShortcut": "Emergency disconnect shortcut",
-      "emergencyShortcutDesc": "Immediately disconnects every active viewer from anywhere on this computer.",
-      "autoLock": "Lock screen automatically on disconnect",
-      "autoLockDesc": "Locks this computer as soon as an active remote control session ends.",
-      "smartModifiers": "Smart modifier mapping",
-      "smartModifiersDesc": "Automatically maps primary shortcut keys between macOS and Windows/Linux keyboards."
     },
     "islandSettings": {
       "cutoutStyle": "Display cutout style",
@@ -2887,11 +2952,9 @@
     "remove": {
       "title": "Uninstall {{name}}?",
       "bodyIsland": "Dynamic Island stops immediately, {{size}} of plugin files are deleted, and system notifications are restored.",
-      "bodyRemoteDesktop": "Active remote connections disconnect immediately, and {{size}} of helper files and the isolated app bundle are deleted.",
       "bodyGeneric": "It stops immediately, and {{size}} of plugin files are deleted.",
       "confirm": "Uninstall",
-      "titleSpaced": "Uninstall {{name}}?",
-      "subRemoteDesktop": "The Remote Desktop toggle turns off automatically."
+      "titleSpaced": "Uninstall {{name}}?"
     },
     "toast": {
       "installed": "{{name}} installed and ready",
@@ -3085,6 +3148,8 @@
       "signInNote": "Agents can't use {{name}} until you sign in again",
       "connError": "Connection error",
       "connErrorNote": "Kettu could not reach this server",
+      "waitingFor": "Waiting for {{what}}",
+      "waitingNote": "Agents can’t use {{name}} until you fill in {{what}} in the settings of {{plugin}}",
       "toolsChanged_one": "{{count}} tool changed",
       "toolsChanged_other": "{{count}} tools changed",
       "toolsChangedNote": "Agents won't see them until you review",
@@ -3210,8 +3275,6 @@
       "doneLiveTitle": "{{name}} is published",
       "doneLiveBody": "Version {{version}} is now available.",
       "viewListing": "View listing",
-      "copyLink": "Copy Marketplace link",
-      "linkCopied": "Copied Marketplace link",
       "calloutTitle": "Publish to the Kettu Marketplace",
       "calloutBody": "Sign in to publish plugins, themes, Skills, workflows, or MCP servers for everyone, or keep them private across your computers. Supports local folders, .zip archives, and GitHub repositories.",
       "calloutNotNow": "Not now",
@@ -3256,6 +3319,7 @@
         "optionsCount_one": "{{count}} declarative option · desktop & mobile verified",
         "optionsCount_other": "{{count}} declarative options · desktop & mobile verified",
         "optionsNone": "No custom options declared",
+        "hintsTitle": "Worth a look",
         "channelTitle": "Release channel",
         "channelDirect": "Style-only content · goes live immediately after automated checks"
       }
@@ -3309,7 +3373,7 @@
       "authorBanner": "Are you the author of this repository? Publish it directly to the Marketplace so everyone can install it in one click.",
       "switchToPublish": "Publish to Marketplace →",
       "localTitle": "Choose a local folder or archive to detect automatically",
-      "localHint": "Supports plugin folders (plugin.json, auto Dev mode with 1-click reload), theme packages (folder / .zip / .json), Skill folders, .yaml workflows, and .mcpb bundles.",
+      "localHint": "Supports plugins (a folder with plugin.json, in Dev mode with 1-click reload, or a .zip), theme packages (folder / .zip / .json), Skill folders, .yaml workflows, and .mcpb bundles.",
       "chooseFolder": "Choose folder…",
       "chooseFile": "Choose file (.zip / .json / .yaml / .mcpb)…",
       "scanningLocal": "Inspecting path…",
@@ -3333,6 +3397,13 @@
   },
   "themes": {
     "inUse": "In use",
+    "useHere": "Use on this device",
+    "inUseHere": "In use on this device",
+    "installOnHost": "Install on {{host}}",
+    "installedOnHost": "Installed on {{host}}",
+    "listOnHost": "These themes are installed on {{host}}. A theme changes only the device in front of you, so using one also installs it on this device.",
+    "listHere": "These are the themes on this device, {{host}}. The one you use changes only this device.",
+    "listServed": "These are the themes on {{host}}. The one you use changes only the device in front of you.",
     "gallery": {
       "modeFilterLabel": "Filter themes by appearance mode",
       "filterBoth": "Light and dark",
@@ -4738,6 +4809,9 @@
       "waits": "It waits for your OK here.",
       "checkFailed": "Couldn't check {{source}}",
       "refused": "Version {{version}} wasn't approved",
+      "refusedTitle_one": "The Marketplace found 1 thing to fix",
+      "refusedTitle_other": "The Marketplace found {{count}} things to fix",
+      "refusedText": "This list stays here until a version from this folder passes.",
       "problemsTitle_one": "1 thing to fix before it can be published",
       "problemsTitle_other": "{{count}} things to fix before it can be published",
       "problemsText_one": "Kettu checked the package and found an issue in {{where}}. Nothing was uploaded.",
@@ -4816,7 +4890,10 @@
       "privateBody": "Version {{version}} is ready on computers signed in to your account.",
       "heldTitle": "{{name}} is in review",
       "heldBody": "Version {{version}} was flagged by the safety scan and waits for review, usually within a day.",
-      "next": "Next item"
+      "next": "Next item",
+      "linkTitle": "{{name}} is ready",
+      "linkBody": "Version {{version}} stays out of the directory and search. Anyone with the link can see and install it.",
+      "heldLinkBody": "Version {{version}} waits for review, usually within a day. Once it’s approved, you can copy its link from the listing’s page."
     }
   },
   "appearance": {
@@ -5190,6 +5267,8 @@
       "withLink": "Anyone with the link",
       "onlyYou": "Only you",
       "refused": "{{kind}} · {{version}} · refused {{date}}",
+      "reasons_one": "Reason: {{reason}} (and 1 more)",
+      "reasons_other": "Reason: {{reason}} (and {{count}} more)",
       "reason": "Reason: {{reason}}",
       "reviewWait": "usually reviewed within a day",
       "withdraw": "Withdraw",
@@ -5279,7 +5358,8 @@
     },
     "toast": {
       "sent": "{{name}} is on its way. Its card in the session shows how it went.",
-      "textKept": "{{name}} is published, but your changes to its text aren’t on it yet: {{reason}}"
+      "textKept": "{{name}} is published, but your changes to its text aren’t on it yet: {{reason}}",
+      "shotsKept": "{{name}} is published, but not every screenshot is on it: {{reason}}"
     },
     "bar": {
       "first": "First publish",
@@ -5415,6 +5495,8 @@
     },
     "shots": {
       "remove": "Remove screenshot",
+      "nth": "Screenshot {{n}} of {{count}}",
+      "move": "Drag to reorder",
       "none": "No screenshots",
       "add": "Add screenshot",
       "fromFolder": "Add screenshots once the listing is published, or name them in .kettu/listing.json",
@@ -5547,6 +5629,7 @@
     "title": "Kettu recalled this plugin",
     "titleOn": "Kettu recalled this plugin, and you turned it back on",
     "stopped": "It’s off, with everything it added. Nothing was deleted.",
+    "stopFailed": "Kettu couldn’t stop it, so it may still be running. Kettu will try again.",
     "running": "It’s running again. This recall won’t turn it off a second time.",
     "why": "Why",
     "access": "It had access to",
@@ -5556,6 +5639,7 @@
     "advice": "Uninstall it. If you gave it a key or a password, change that too.",
     "adviceKeys": "Uninstall it, then replace what you gave it: {{keys}}.",
     "adviceAndKeys": "{{advice}} You gave it: {{keys}}.",
+    "leftover": "A program it started may have hidden from Kettu. Restart the computer, and check what opens at login.",
     "seeActivity": "See what it did",
     "view": "See why",
     "turnOn": "Turn on anyway",
@@ -5650,5 +5734,25 @@
       "plugin": "Plugin",
       "system": "System"
     }
+  },
+  "share": {
+    "copy": "Copy link",
+    "copied": "Copied",
+    "copiedToast": "Link copied",
+    "installed": "{{version}} installed.",
+    "installedUpdate": "{{version}} installed, {{update}} available.",
+    "needsKettu": "Needs Kettu {{needed}} or later. This is {{current}}.",
+    "needsNewer": "This kind of item needs a newer Kettu.",
+    "updateKettu": "Update Kettu",
+    "askTitle": "To see this listing, turn on the Marketplace",
+    "askText": "You turned the Marketplace off in Settings. Once it’s on, Kettu connects to kettu.sh.",
+    "openInBrowser": "View in browser",
+    "turnOn": "Turn on Marketplace",
+    "backToMarket": "Back to Marketplace",
+    "takenDownTitle": "Taken down",
+    "takenDown": "It was taken down from the Kettu Marketplace. If you already installed it, it keeps working.",
+    "goneTitle": "Listing not found",
+    "gone": "The link may be incomplete, or its author no longer shares it.",
+    "waitsForDialog": "The Marketplace listing opens once you close this dialog"
   }
 }

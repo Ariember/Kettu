@@ -497,7 +497,8 @@ pub(crate) fn parse_worktree_list(
         } else if let Some(current) = listed.last_mut() {
             if let Some(oid_raw) = field.strip_prefix("HEAD ") {
                 let oid = trim_js(oid_raw);
-                current.head = is_commit_oid(oid).then(|| oid.to_owned());
+                current.head =
+                    (is_commit_oid(oid) && !oid.bytes().all(|b| b == b'0')).then(|| oid.to_owned());
             } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
                 current.branch = Some(branch.to_owned());
             } else if field == "bare" {

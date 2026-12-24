@@ -18,7 +18,9 @@ import {
   type HostSyncInstalledPlugin,
   type HostSyncMemoryEntry,
   type HostSyncDeletedMemory,
+  type HostSyncMemoryProject,
   type HostSyncProjectMetaItem,
+  type SyncedModelEdits,
   type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
 import {
@@ -28,7 +30,9 @@ import {
   type ConfigSyncDomain,
   type SyncOptionalDomains,
 } from '@shared/config-sync'
+import { syncedModelEdits } from '@shared/model-edits'
 import type { KettuBuiltinGroup } from '@shared/kettu-builtin'
+import { syncedKeptRuns } from '@shared/kept-runs'
 import { HANDLE, LISTING_ID, VERSION } from '@shared/market-publish'
 import type { MarketServer, MarketSkill, McpRun, McpSpec, McpValue } from '@shared/marketplace'
 import type { McpProjects } from '@shared/mcp-insight'
@@ -57,6 +61,7 @@ import type {
   Schedule,
   TimeLimitMinutes,
 } from '@shared/routines'
+import { routineHoldOf } from '@shared/routine-hold'
 import type { HostRelayRoute } from '@shared/remote/hosts'
 import { isOwnRelayId } from '@shared/remote/relay'
 import type { OwnRelayConfig, RelayRoutingMode, SettingsFile } from '@shared/settings'
@@ -64,7 +69,6 @@ import type {
   ManagedSshServer,
   SshCredentialMeta,
   SshCredentialSecret,
-  SshHostKey,
   SshServerTier,
   SshSignInMode,
 } from '@shared/ssh-vault'
@@ -97,6 +101,7 @@ import {
 } from '@shared/theme-tweaks'
 import type { WorkflowDefaultStepAgent } from '@shared/workflow'
 import { keepSplitParts, splitSetting, withoutSplitParts } from './split-settings'
+import { portableHostKey, type PortableHostKey } from './ssh-bookmarks'
 
 /** 单个自定义 Skill 文件的体积上限（128 KB）。 */
 export const MAX_SKILL_FILE_BYTES = 128 * 1024
@@ -125,6 +130,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.newSessionList',
   'general.confirmQuitWhileRunning',
   'general.background',
+  'general.minimizeOnClose',
   'general.trayIcon',
   'general.sessionTitles',
   'general.promptSuggestions',
@@ -155,6 +161,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   // Note: appearance.uiSize stays local-only: it depends on each computer's screen.
   'appearance.effortStyle',
   'appearance.effortGlow',
+  'appearance.effortTranslated',
   'appearance.textSize',
   'appearance.codeSize',
   'appearance.codeLigatures',
@@ -201,6 +208,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'notifications.updates',
   'notifications.planLimits',
   'notifications.plugins',
+  'notifications.pluginKinds',
   'notifications.sound',
   'notifications.soundTiming',
   'notifications.sounds',
@@ -579,6 +587,9 @@ export interface PortableRoutineItem {
   reportPolicy?: Routine['reportPolicy']
   timeLimitMinutes: TimeLimitMinutes
   keptRunSessions: Routine['keptRunSessions']
+  keepAllRunSessions?: boolean
+  /** The turn that made or changed it, null for the owner's own; an older Kettu omits it. */
+  hold?: Routine['hold'] | null
   /** 远端模板恒为 false，跨机应用时绝不允许自动激活重复触发。 */
   enabled: false
 }
@@ -596,7 +607,7 @@ export interface PortableSshBookmarkItem {
   signIn?: SshSignInMode
   credentialId?: string
   jumpServerId?: string
-  hostKey?: SshHostKey
+  hostKey?: PortableHostKey
 }
 
 export interface PortableSshCredentialItem {
@@ -627,6 +638,8 @@ export interface PortableProviderModel {
   reasoningLevels?: readonly NonNullable<ProviderModel['reasoningLevels']>[number][]
   protocols?: readonly ProviderProtocol[]
   price: ModelPrice | null
+  /** The user took the price out (see `ProviderModel.priceCleared`). */
+  priceCleared?: boolean
   enabled: boolean
   recommended?: boolean
   source: ProviderModel['source']
@@ -652,6 +665,8 @@ export interface PortableModelProviderItem {
   models: PortableProviderModel[]
   /** True once the user has ticked or unticked a model (see `ModelProvider.modelsPicked`). */
   modelsPicked?: boolean
+  /** What the user edited of the models (see `ProviderModel`); 0.1.99 and earlier omit it. */
+  modelEdits?: SyncedModelEdits[]
   needsCredentials: boolean
 }
 
@@ -826,6 +841,8 @@ export interface LocalSyncInput {
   memories?: HostSyncMemoryEntry[]
   /** The memories that are gone because they were deleted. */
   deletedMemories?: HostSyncDeletedMemory[]
+  /** The open projects, by which a memory from another computer finds its own. */
+  memoryProjects?: HostSyncMemoryProject[]
   /** Memory backend routing config (`defaultBackend` + `layerOverrides`), exported under `settings`. */
   memoryProviders?: MemoryProvidersConfig
   /** 结构化 E2EE 凭据库输入，仅导出至独立 HKDF 子密钥加密的 `secrets` 域。 */
@@ -1747,7 +1764,8 @@ export function sanitizeRoutineTemplate(routine: Routine): PortableRoutineItem {
       : {}),
     ...(routine.reportPolicy !== undefined ? { reportPolicy: routine.reportPolicy } : {}),
     timeLimitMinutes: routine.timeLimitMinutes,
-    keptRunSessions: routine.keptRunSessions,
+    ...syncedKeptRuns(routine),
+    hold: routineHoldOf(routine),
     enabled: false,
   }
 }
@@ -1800,8 +1818,9 @@ export function sanitizeSshCredential(cred: SshCredentialMeta): PortableSshCrede
 }
 
 /**
- * Exports SSH bookmark metadata (host/port/user/alias/hostKey plus portable `signIn` and
- * `credentialId` references), stripping private keys, passwords, and local config paths.
+ * Exports SSH bookmark metadata (host/port/user/alias/host key plus portable `signIn` and
+ * `credentialId` references), stripping private keys, passwords, local config paths, and when and
+ * where this computer verified the host key.
  */
 export function sanitizeSshBookmark(
   server: ManagedSshServer,
@@ -1822,6 +1841,7 @@ export function sanitizeSshBookmark(
       options.portableCredentialIds.has(rawCredentialId))
       ? rawCredentialId
       : undefined
+  const hostKey = portableHostKey(server.hostKey)
   return {
     kind: 'ssh_bookmark',
     id: server.id,
@@ -1835,7 +1855,7 @@ export function sanitizeSshBookmark(
     ...(signIn ? { signIn } : {}),
     ...(credentialId ? { credentialId } : {}),
     ...(server.jumpServerId ? { jumpServerId: server.jumpServerId } : {}),
-    ...(server.hostKey ? { hostKey: cloneJson(server.hostKey) } : {}),
+    ...(hostKey ? { hostKey } : {}),
   }
 }
 
@@ -1897,6 +1917,7 @@ export function sanitizeModelProviderStructure(provider: ModelProvider): Portabl
     ...(model.reasoningLevels !== undefined ? { reasoningLevels: [...model.reasoningLevels] } : {}),
     ...(model.protocols !== undefined ? { protocols: [...model.protocols] } : {}),
     price: model.price ? cloneJson(model.price) : null,
+    ...(model.priceCleared && !model.price ? { priceCleared: true } : {}),
     enabled: Boolean(model.enabled),
     ...(model.recommended !== undefined ? { recommended: model.recommended } : {}),
     source: model.source,
@@ -1919,6 +1940,7 @@ export function sanitizeModelProviderStructure(provider: ModelProvider): Portabl
     budget: provider.budget ? cloneJson(provider.budget) : null,
     models,
     ...(provider.modelsPicked ? { modelsPicked: true } : {}),
+    modelEdits: syncedModelEdits(provider.models),
     needsCredentials: provider.authKind !== 'none',
   }
 }

@@ -11,11 +11,13 @@ import {
   type BotChat,
   type BotNotify,
   type BotRequest,
+  type BotRequestSource,
   type BotView,
 } from '@shared/bots'
 import type { Platform } from '@shared/platform'
 import type { BotChannelReplyLength, BotChannelReplySend } from '@shared/plugin-bot-channels'
 import type { BotChannelReplyEntry, StopReason } from '@shared/thread'
+import { cutText } from '@shared/whole-text'
 import { HostError, notFound } from '../errors'
 import { t } from '../i18n'
 import type { LogFn } from '../storage'
@@ -29,10 +31,10 @@ import {
 import type { BotChannelManager } from './channels/manager'
 import type { FilePlace, LocalFile } from './channels/local-files'
 import type { ChannelInboundMessage, ChannelReplyTarget } from './channels/types'
-import { formatExternalReply, makeId } from './chat-text'
+import { formatExternalReply, makeId, wordlessReply } from './chat-text'
 import type { BotSessionBridge } from './manager-deps'
 import { WatchedMap, WatchedSet } from './manager-state'
-import { outsideWorkError, workErrorCause } from './outside-reasons'
+import { outsideWorkError } from './outside-reasons'
 import type { RequestLedger } from './request-ledger'
 import { ReplyFiles, type ReadFiles, type SessionReplyRoute } from './reply-files'
 import type { BotRuntimeState, BotStoredChannelReply } from './storage'
@@ -42,6 +44,25 @@ type ReplyDraft = Omit<BotChannelReplyEntry, 'id' | 'after' | 'kind'>
 
 /** How often the owner hears that messages of one channel go unanswered for the same reason. */
 const UNANSWERED_TOLD_MS = 30 * 60_000
+
+/** The message an answer is for, as its reply target names it. */
+export type AnsweredMessage = Pick<ChannelReplyTarget, 'messageId' | 'deliveryId'>
+
+function answeredBy(source: BotRequestSource): Required<AnsweredMessage> {
+  const messageId = source.messageId ?? null
+  return { messageId, deliveryId: source.deliveryId ?? messageId }
+}
+
+/** Whether work still answers that message: by now it may have gone on with a later one. */
+export function stillAnswers(source: BotRequestSource, to: AnsweredMessage): boolean {
+  const now = answeredBy(source)
+  return now.messageId === (to.messageId ?? null) && now.deliveryId === (to.deliveryId ?? null)
+}
+
+/** Whether a report is of work the owner asked for in Kettu: answered there, whoever is in the chat. */
+function isOwnersWork(origin: AskedOrigin): boolean {
+  return origin.kind === 'report' && !origin.access && !origin.role
+}
 
 /** What it needs of the Bot manager. */
 export interface ChannelRepliesHost {
@@ -58,6 +79,8 @@ export interface ChannelRepliesHost {
   chatOf(sessionId: string): { bot: Bot; chat: BotChat } | null
   /** The work whose session this is. */
   workOf(sessionId: string): BotRequest | undefined
+  /** Whether the agent gave nothing in the turn that ended the work, no words and no work. */
+  workEmpty(request: BotRequest): Promise<boolean>
   /** The session a notice about work goes to: the chat that asked for it, else the main one. */
   noticeSession(bot: Bot, request: BotRequest): Promise<string | null>
   /** Where the files a session sends may come from; null when the session is gone. */
@@ -71,7 +94,7 @@ export interface ChannelRepliesHost {
   ): void
   changed(bot: Bot): Promise<BotView>
   /** Saves and shows work whose answer went out. */
-  replied(bot: Bot, request: BotRequest): Promise<void>
+  replied(bot: Bot, request: BotRequest, to: AnsweredMessage): Promise<void>
 }
 
 export class ChannelReplies {
@@ -204,8 +227,7 @@ export class ChannelReplies {
   private chatSend(bot: Bot, chat: BotChat, origin: ChatTurnOrigin | null): BotChannelReplySend {
     if (!origin || origin.kind === 'kettu') return 'kettu_only'
     if (!isBotOutsideChat(chat)) return 'auto'
-    // Work the owner asked for in Kettu is answered there, whoever else is in the chat.
-    if (origin.kind === 'report' && !origin.access && !origin.role) return 'kettu_only'
+    if (isOwnersWork(origin)) return 'kettu_only'
     return this.sendOf(
       bot,
       chat.channel!.channelKey,
@@ -257,6 +279,7 @@ export class ChannelReplies {
       failed: status === 'failed' || update.lastTurnReason === 'failed' || Boolean(update.error),
       error: update.error ?? null,
       text: text || (files.length > 0 ? t('bot.channel.reply.done') : ''),
+      empty: turn.empty === true,
       files,
     })
   }
@@ -297,12 +320,21 @@ export class ChannelReplies {
     chat: BotChat,
     sessionId: string,
     origin: AskedOrigin,
-    result: { failed: boolean; error: string | null; text: string; files: readonly LocalFile[] },
+    result: {
+      failed: boolean
+      error: string | null
+      text: string
+      /** Whether the agent gave nothing, rather than working without a word at the end. */
+      empty: boolean
+      files: readonly LocalFile[]
+    },
   ): Promise<void> {
     const channel = chat.channel!
     const outside = isBotOutsideChat(chat)
     const send = this.chatSend(bot, chat, origin)
-    if (send === 'kettu_only') return
+    // The thread itself shows a failure, and an answer to the owner's own work was never to leave.
+    const stays = send === 'kettu_only'
+    if (stays && (result.failed || isOwnersWork(origin))) return
     const length: BotChannelReplyLength = outside
       ? (bot.channels?.[channel.channelKey]?.replyLength ?? 'summary')
       : 'full'
@@ -315,19 +347,19 @@ export class ChannelReplies {
       if (!sent) this.logUnsent('turn status notice', target, sessionId)
       if (!mine) {
         const title = t('bot.channel.reply.failedTitle', { chat: chat.title })
-        this.host.notify(bot, 'failed', title, (result.error ?? '').slice(0, 200), sessionId)
+        this.host.notify(bot, 'failed', title, cutText(result.error ?? '', 200), sessionId)
       }
       return
     }
-    if (!result.text) {
-      if (send !== 'auto') return
-      const body = t('bot.channel.reply.done')
+    if (!result.text && send === 'auto') {
+      const body = wordlessReply(result.empty)
       const sent = await this.host.channels.sendReply(target, { body, status: 'done' })
       if (!sent) this.logUnsent('turn status notice', target, sessionId)
       return
     }
     const now = this.host.now()
-    const body = channelReplyText(result.text, length, t('bot.channel.reply.more'))
+    const text = result.text || wordlessReply(result.empty)
+    const body = channelReplyText(text, length, t('bot.channel.reply.more'))
     const draft: ReplyDraft = {
       botId: bot.id,
       replyId: makeId('reply'),
@@ -338,12 +370,16 @@ export class ChannelReplies {
       sendAs: this.host.channels.connectionLabel(bot.id, channel.channelKey),
       ask:
         origin.kind === 'channel'
-          ? { senderLabel: origin.channel.senderLabel ?? null, text: origin.text.slice(0, 2_000) }
+          ? { senderLabel: origin.channel.senderLabel ?? null, text: cutText(origin.text, 2_000) }
           : null,
       body,
       state: 'waiting',
       ...(origin.kind === 'report' ? { report: true as const } : {}),
       ...(origin.at !== null ? { tookMs: Math.max(0, now - origin.at) } : {}),
+    }
+    if (stays || !result.text) {
+      await this.noteStayed(sessionId, draft, !result.text && result.empty)
+      return
     }
     const route = { sessionId, botId: bot.id, channelKey: channel.channelKey }
     if (send === 'auto') {
@@ -383,7 +419,9 @@ export class ChannelReplies {
   }
 
   /** Answers a shared app's thread with how its work ended. */
-  async answerWork(bot: Bot, request: BotRequest): Promise<void> {
+  async answerWork(bot: Bot, work: BotRequest): Promise<void> {
+    // The next message may take the work over before this answer is out.
+    const request = { ...work }
     const src = request.source
     if (src.kind !== 'channel' || !src.channelKey || !src.chatId) return
     const { channelKey, chatId } = src
@@ -391,18 +429,25 @@ export class ChannelReplies {
     const attached = request.sessionId ? this.files.take(request.sessionId) : []
     const files = failed ? [] : attached
     const send = this.sendOf(bot, channelKey, src)
-    if (send === 'kettu_only') return
+    if (send === 'kettu_only' && failed) return
     const length: BotChannelReplyLength = bot.channels?.[channelKey]?.replyLength ?? 'summary'
+    const wordless = !failed && !request.summary?.trim()
+    const empty = wordless && files.length === 0 && (await this.host.workEmpty(request))
+    if (this.host.disposed()) return
+    if (send === 'kettu_only' || (send === 'review_first' && wordless && files.length === 0)) {
+      const sessionId = await this.host.noticeSession(bot, request)
+      if (!sessionId) return
+      const text = formatExternalReply(request.summary, length, empty)
+      await this.noteStayed(sessionId, this.workDraft(bot, request, channelKey, text), empty)
+      return
+    }
     if (send === 'review_first' && !failed) {
-      if (request.summary?.trim() || files.length > 0) {
-        await this.holdWork(bot, request, { channelKey, chatId, length, files })
-      }
+      await this.holdWork(bot, request, { channelKey, chatId, length, files })
       return
     }
     const body = failed
-      ? (workErrorCause(request) === 'host_outdated' && outsideWorkError(request)) ||
-        `Task failed: ${outsideWorkError(request) ?? 'Unknown error'}`
-      : formatExternalReply(request.summary, length)
+      ? (outsideWorkError(request) ?? t('bot.channel.reply.failedOutside'))
+      : formatExternalReply(request.summary, length, empty)
     const workSessionId = request.sessionId ?? ''
     const read = await this.files.read(
       { sessionId: workSessionId, botId: bot.id, channelKey },
@@ -413,18 +458,15 @@ export class ChannelReplies {
       channelKey,
       chatId,
       threadId: src.threadId ?? null,
-      messageId: src.messageId ?? null,
-      deliveryId: src.deliveryId ?? src.messageId ?? null,
+      ...answeredBy(src),
       replyMode: length,
     }
-    const where = `${request.targetHostName}${request.branch ? ` · ${request.branch}` : ''}`
     const sent = await this.host.channels.sendReply(
       target,
       {
-        title: `${request.title} · ${request.projectName}`,
+        title: request.title,
         body,
         status: failed ? 'failed' : 'done',
-        ...(workErrorCause(request) ? {} : { meta: where }),
       },
       read?.message,
     )
@@ -441,7 +483,7 @@ export class ChannelReplies {
         ...(sent ? {} : { error: this.unsentText(channelKey, bot.id) }),
       })
     }
-    if (sent) await this.host.replied(bot, request)
+    if (sent) await this.host.replied(bot, work, target)
   }
 
   /**
@@ -460,7 +502,8 @@ export class ChannelReplies {
   ): Promise<void> {
     const { channelKey, length } = to
     const src = request.source
-    if ((this.waiting.get(bot.id) ?? []).some((item) => item.requestId === request.id)) return
+    const kin = (this.waiting.get(bot.id) ?? []).filter((item) => item.requestId === request.id)
+    if (kin.some((item) => stillAnswers(src, item))) return
     const sessionId = await this.host.noticeSession(bot, request)
     if (!sessionId) return
     const latest = this.host.bots.get(bot.id) ?? bot
@@ -484,8 +527,7 @@ export class ChannelReplies {
       chatTitle: draft.chatTitle,
       platformChatId: to.chatId,
       topicId: src.threadId ?? null,
-      messageId: src.messageId ?? null,
-      deliveryId: src.deliveryId ?? src.messageId ?? null,
+      ...answeredBy(src),
       length,
       requestId: request.id,
       ...(kept ? { files: kept.held } : {}),
@@ -512,6 +554,20 @@ export class ChannelReplies {
       state: 'waiting',
       tookMs: Math.max(0, this.host.now() - request.createdAt),
     }
+  }
+
+  /**
+   * Tells the owner, in the thread alone, that a reply did not go to its chat. Nothing of it may
+   * reach the channel: the people there are not to learn that a reply was held.
+   */
+  private async noteStayed(sessionId: string, draft: ReplyDraft, empty: boolean): Promise<void> {
+    await this.host.sessions.addChannelReplyEntry?.(sessionId, {
+      ...draft,
+      ...(empty ? { empty: true as const } : {}),
+      state: 'kept',
+      by: 'auto',
+      at: this.host.now(),
+    })
   }
 
   /** Shows the owner a reply on a card in `sessionId` and keeps it until they answer. */
@@ -541,7 +597,7 @@ export class ChannelReplies {
       latest,
       'waiting',
       t('bot.channel.reply.waitingTitle', { chat: stored.chatTitle }),
-      stored.body.slice(0, 200),
+      cutText(stored.body, 200),
       sessionId,
     )
     await this.host.changed(latest)
@@ -620,7 +676,9 @@ export class ChannelReplies {
       ...(edited ? { body, edited: true } : {}),
     })
     const request = stored.requestId ? host.requests.get(stored.requestId) : undefined
-    if (request?.botId === bot.id) await host.replied(host.bots.get(bot.id) ?? bot, request)
+    if (request?.botId === bot.id) {
+      await host.replied(host.bots.get(bot.id) ?? bot, request, target)
+    }
     return host.changed(host.bots.get(bot.id) ?? bot)
   }
 
@@ -674,7 +732,7 @@ export class ChannelReplies {
     for (const [other, at] of this.told) if (now - at >= UNANSWERED_TOLD_MS) this.told.delete(other)
     this.told.set(key, now)
     const title = t('bot.channel.reply.unansweredTitle', { channel: message.channelTitle })
-    this.host.notify(bot, 'failed', title, reason.slice(0, 200))
+    this.host.notify(bot, 'failed', title, cutText(reason, 200))
   }
 
   private askedByOwner(origin: AskedOrigin): boolean {

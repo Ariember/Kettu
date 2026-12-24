@@ -3,6 +3,7 @@
 // on Tokio's blocking pool with bounded ~64 KiB chunks, pull-based backpressure, and
 // immediate cancellation/handle cleanup.
 
+import { t } from '@shared/hosts-text'
 import { hostKernel } from '../agent-host/native-kernel'
 
 const ZIP_STREAM_CANCELLED_PREFIX = 'ZIP_STREAM_CANCELLED:'
@@ -22,12 +23,14 @@ export interface NativeZipResolvedEntry {
   archivePath: string
   fsPath: string | null
   mtimeMs: number
+  size: number
 }
 
 export interface NativeZipStreamEntryInput {
   archivePath: string
   fsPath?: string | null
   mtimeMs: number
+  size: number
 }
 
 export type NativeZipCollectStepKind = 'stat' | 'lstat' | 'readdir' | 'done'
@@ -54,6 +57,7 @@ export interface NativeZipCentralRecordInput {
   size: number
   localHeaderOffset: number
   isDir: boolean
+  zip64?: boolean
 }
 
 export interface NativeZipCollectCancelHandle {
@@ -63,7 +67,7 @@ export interface NativeZipCollectCancelHandle {
 
 export interface NativeZipCollectSessionHandle {
   nextStep(): NativeZipCollectStep
-  provideStat(kind: NativeZipStatKind, mtimeMs: number): void
+  provideStat(kind: NativeZipStatKind, mtimeMs: number, size: number): void
   provideStatError(code: string): void
   provideReaddir(children: NativeZipDirChild[]): void
   provideReaddirError(code: string): void
@@ -87,8 +91,11 @@ export interface NativeZipStreamKernel {
     targets: NativeZipInputTarget[],
     isWindows?: boolean,
   ): NativeZipCollectSessionHandle
-  createZipStreamWriter(entries: NativeZipStreamEntryInput[]): NativeZipStreamWriterHandle
-  zipStreamBuildDataDescriptor(crc32: number, size: number): Buffer
+  createZipStreamWriter(
+    entries: NativeZipStreamEntryInput[],
+    sizeLimit?: number,
+  ): NativeZipStreamWriterHandle
+  zipStreamBuildDataDescriptor(crc32: number, size: number, zip64: boolean): Buffer
   zipStreamBuildCentralHeader(record: NativeZipCentralRecordInput): Buffer
   zipStreamBuildEndRecords(
     entryCount: number,
@@ -128,6 +135,10 @@ export function isZipLimitError(error: unknown): boolean {
   return error.code === 'DEPTH_LIMIT' || error.code === 'ENTRY_LIMIT'
 }
 
+export function isZipGrownError(error: unknown): boolean {
+  return error instanceof ZipArchiveError && error.code === 'FILE_GREW'
+}
+
 export function normalizeNativeZipStreamError(error: unknown, cause?: unknown): Error {
   if (error instanceof ZipArchiveError) return error
   const err = error instanceof Error ? error : new Error(String(error))
@@ -148,7 +159,8 @@ export function normalizeNativeZipStreamError(error: unknown, cause?: unknown): 
         typeof parsed.archivePath === 'string' &&
         typeof parsed.message === 'string'
       ) {
-        return new ZipArchiveError(parsed.message, {
+        const message = parsed.code === 'FILE_GREW' ? t('remote.archiveFileGrew') : parsed.message
+        return new ZipArchiveError(message, {
           code: parsed.code,
           archivePath: parsed.archivePath,
           cause: cause ?? err,
@@ -237,11 +249,12 @@ export async function collectNativeZipEntries(
 export function buildNativeDataDescriptor(
   crc32: number,
   size: number,
+  zip64: boolean,
   kernel?: NativeZipStreamKernel,
 ): Uint8Array {
   const binding = kernel ?? hostKernel()
   try {
-    return toUint8Array(binding.zipStreamBuildDataDescriptor(crc32 >>> 0, size))
+    return toUint8Array(binding.zipStreamBuildDataDescriptor(crc32 >>> 0, size, zip64))
   } catch (error) {
     throw normalizeNativeZipStreamError(error)
   }
@@ -257,6 +270,7 @@ export function buildNativeCentralHeader(
     size: number
     localHeaderOffset: number
     isDir: boolean
+    zip64?: boolean
   },
   kernel?: NativeZipStreamKernel,
 ): Uint8Array {
@@ -272,6 +286,7 @@ export function buildNativeCentralHeader(
         size: record.size,
         localHeaderOffset: record.localHeaderOffset,
         isDir: record.isDir,
+        zip64: record.zip64,
       }),
     )
   } catch (error) {
@@ -299,6 +314,7 @@ export function buildNativeZipEndRecords(
 export async function* streamNativeZipEntries(
   entries: readonly NativeZipResolvedEntry[],
   signal?: AbortSignal,
+  sizeLimit?: number,
   kernel?: NativeZipStreamKernel,
 ): AsyncGenerator<Uint8Array> {
   if (signal?.aborted) throw new Error('Archive cancelled')
@@ -310,7 +326,9 @@ export async function* streamNativeZipEntries(
         archivePath: entry.archivePath,
         ...(entry.fsPath !== null ? { fsPath: entry.fsPath } : {}),
         mtimeMs: entry.mtimeMs,
+        size: entry.size,
       })),
+      sizeLimit,
     )
   } catch (error) {
     throw normalizeNativeZipStreamError(error)

@@ -92,6 +92,7 @@ pub(crate) enum WorktreeOpError {
         max: usize,
     },
     ChangedSinceInspected,
+    UnsavedCommits,
     NotOfProject,
     NotTaskFolder,
     TargetExists {
@@ -256,6 +257,7 @@ pub(crate) struct HostBridge {
     pub(crate) add_retry_delays_ms: Vec<u64>,
     pub(crate) remove_retry_delays_ms: Vec<u64>,
     pub(crate) git_executor: GitExecutor,
+    pub(crate) retention: super::saved_commits::Retention,
     pub(crate) has_taken_by_pr: bool,
     pub(crate) has_still_wanted: bool,
     pub(crate) has_custom_realpath: bool,
@@ -302,6 +304,7 @@ impl HostBridge {
         add_retry_delays_ms: Vec<u64>,
         remove_retry_delays_ms: Vec<u64>,
         git_executor: GitExecutor,
+        retention: super::saved_commits::Retention,
         has_taken_by_pr: bool,
         has_still_wanted: bool,
         has_custom_realpath: bool,
@@ -316,6 +319,7 @@ impl HostBridge {
             add_retry_delays_ms,
             remove_retry_delays_ms,
             git_executor,
+            retention,
             has_taken_by_pr,
             has_still_wanted,
             has_custom_realpath,
@@ -819,12 +823,20 @@ impl HostBridge {
             .unwrap_or(false)
     }
 
-    pub(crate) async fn prune_repo(&self, repo_path: &str) -> Result<(), WorktreeOpError> {
-        let result = self.git_default(repo_path, &["worktree", "prune"]).await?;
-        if !result.ok() {
-            return Err(WorktreeOpError::git_error("git worktree prune", result));
-        }
-        Ok(())
+    pub(crate) async fn entry_of(
+        &self,
+        repo: &str,
+        target: &str,
+    ) -> Result<Option<ListedWorktree>, WorktreeOpError> {
+        let real = self.canonical_or_resolved(target).await;
+        Ok(self
+            .list_worktrees(repo)
+            .await?
+            .into_iter()
+            .skip(1)
+            .find(|entry| {
+                self.same_path(&entry.path, &real) || self.same_path(&entry.path, target)
+            }))
     }
 
     /// Resolves the shared Git common directory for `repo`, using a fast `.git` metadata read for

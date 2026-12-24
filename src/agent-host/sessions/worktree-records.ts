@@ -80,6 +80,9 @@ export function cloneWorktreeRecord(worktree: WorktreeRecord): WorktreeRecord {
     ...(worktree.repositories
       ? { repositories: worktree.repositories.map((entry) => ({ ...entry })) }
       : {}),
+    ...(worktree.agentCopies
+      ? { agentCopies: worktree.agentCopies.map((copy) => ({ ...copy })) }
+      : {}),
   }
 }
 
@@ -155,4 +158,16 @@ export async function isFolder(value: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/** The repositories sessions had worktrees of, for housekeeping in them. */
+export function worktreeRepositories(records: Iterable<SessionRecord>): string[] {
+  const repositories = new Set<string>()
+  for (const { worktree, projectPath, externalWorktree } of records) {
+    if (!worktree || externalWorktree || worktree.externalWorktree) continue
+    const several = worktree.repositories ?? []
+    for (const { repo } of several) repositories.add(repo)
+    if (several.length === 0) repositories.add(projectPath)
+  }
+  return [...repositories]
 }

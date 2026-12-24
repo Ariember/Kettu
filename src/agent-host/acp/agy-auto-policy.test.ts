@@ -21,9 +21,9 @@ import {
   matchesCommandGrant,
   normalizePath,
   parseAgyRule,
-  parseShellCommand,
   type AgyEvalContext,
 } from './agy-auto-policy'
+import { parseShellCommand } from './shell-command'
 
 const CWD = '/Users/dev/project'
 const HOME = '/Users/dev'
@@ -799,6 +799,34 @@ describe('agy-auto-policy: shell parser and evaluator hardening (#6373)', () => 
     expect(evaluateAgyCommand('echo $(( 1 + 2 ))', ctx).safe).toBe(true)
     expect(evaluateAgyCommand('echo $(( (1 + 2) * 3 ))', ctx).safe).toBe(true)
     expect(evaluateAgyCommand('echo "$(( 10 - 4 ))"', ctx).safe).toBe(true)
+  })
+
+  it('asks past a session grant for options that force a write, write a file or load code', () => {
+    const grants = new AgySessionGrants('darwin')
+    for (const prefix of [['git', 'diff'], ['git', 'stash'], ['git', 'add'], ['awk']]) {
+      grants.add({ kind: 'command_prefix', prefix, display: prefix.join(' ') })
+    }
+    for (const cmd of [
+      'git diff --output=out.txt',
+      'git diff --output out.txt',
+      'git stash show -p --output=out.txt',
+      'git add -vf .env',
+      'awk -f script.awk a.txt',
+      'awk \'{ print > "out.txt" }\' a.txt',
+      'awk \'@load "ext"; { print }\' a.txt',
+    ]) {
+      expect(evaluateAgyCommand(cmd, makeCtx()).safe, cmd).toBe(false)
+      expect(matchesCommandGrant(cmd, 'posix', grants), cmd).toBe(false)
+    }
+    for (const cmd of [
+      'git diff --stat',
+      'git stash show -p',
+      'git add .',
+      "awk '{ print $1 }' a",
+    ]) {
+      expect(evaluateAgyCommand(cmd, makeCtx()).safe, cmd).toBe(true)
+      expect(matchesCommandGrant(cmd, 'posix', grants), cmd).toBe(true)
+    }
   })
 
   it('parses attached redirections and rejects attached process substitutions outside quotes', () => {
@@ -1884,7 +1912,6 @@ describe('agy-auto-policy: network commands and folder changes (#7031, #8481)', 
   it('keeps asking for assignments and for loops', () => {
     expectVerdicts(
       [
-        'f=src/a.ts; cat "$f"',
         `f=~/.zshrc; curl -o "$f" ${URL}`,
         'for f in a.md b.md; do nl -ba "$f"; done',
         'cd src && for f in a.md; do cat "$f"; done',

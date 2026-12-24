@@ -174,11 +174,21 @@
     },
     "background": {
       "name": "在后台运行",
-      "descriptionMac": "关闭窗口后，会话和定时任务在菜单栏中继续运行。",
-      "descriptionWindows": "关闭窗口后，会话和定时任务在通知区域中继续运行。",
-      "descriptionLinux": "关闭窗口后，会话和定时任务在系统托盘中继续运行。",
-      "keywords": "后台 托盘 菜单栏 通知区域 关闭 窗口 继续运行 background tray menu bar close window",
+      "description": "关闭窗口后，会话和定时任务在菜单栏中继续运行。",
+      "keywords": "后台 托盘 菜单栏 关闭 窗口 继续运行 background tray menu bar close window",
       "lockedByRemote": "远程访问开启时保持开启。"
+    },
+    "closeWindow": {
+      "name": "关闭窗口时",
+      "description": "只要不退出 Kettu，会话和定时任务就会继续运行。",
+      "quit": "退出 Kettu",
+      "hide": "隐藏到通知区域",
+      "hideLinux": "隐藏到系统托盘",
+      "minimize": "最小化到任务栏",
+      "remoteNote": "远程访问开启时，关闭窗口不能退出 Kettu，因为只有 Kettu 运行时，你的设备才能连接这台电脑。",
+      "trayNote": "在“外观”中打开通知区域图标后，才能隐藏到通知区域。",
+      "trayNoteLinux": "在“外观”中打开系统托盘图标后，才能隐藏到系统托盘。",
+      "keywords": "关闭 窗口 退出 隐藏 最小化 任务栏 托盘 通知区域 后台 继续运行 close window quit minimize taskbar tray background"
     },
     "openAtLogin": {
       "name": "开机自启动",
@@ -192,8 +202,8 @@
       "nameWindows": "显示通知区域图标",
       "nameLinux": "显示系统托盘图标",
       "descriptionMac": "在系统菜单栏中显示 Kettu 图标和快捷面板。关闭后会移除图标，仍可从程序坞打开 Kettu。",
-      "descriptionWindows": "在通知区域中显示 Kettu 图标。关闭后会移除图标；在后台运行时，再次打开 Kettu 即可恢复窗口。",
-      "descriptionLinux": "在系统托盘中显示 Kettu 图标。关闭后会移除图标；在后台运行时，再次打开 Kettu 即可恢复窗口。",
+      "descriptionWindows": "在通知区域中显示 Kettu 图标。关闭后会移除图标；关闭窗口时原本会隐藏到这里的，改为最小化到任务栏。",
+      "descriptionLinux": "在系统托盘中显示 Kettu 图标。关闭后会移除图标；关闭窗口时原本会隐藏到这里的，改为最小化到任务栏。",
       "keywords": "菜单栏 托盘 系统托盘 通知区域 状态栏 图标 隐藏 移除 显示 menu bar tray icon"
     },
     "outlineSummaries": {
@@ -379,7 +389,7 @@
     },
     "autoArchiveFinishedSessions": {
       "name": "允许智能体归档会话",
-      "description": "默认开启。授予智能体按需归档已完成会话的权限，并非做完就全部直接归档；关闭后禁止智能体归档普通会话。",
+      "description": "默认开启。授予智能体按需归档已完成会话的权限，并非做完就全部直接归档；关闭后禁止智能体归档普通会话；智能体自己派出的子会话不受影响。",
       "keywords": "归档 权限 智能体 会话 侧栏 保留 手动 自动归档 archive agent session permission"
     },
     "archiveInactive": {
@@ -617,6 +627,11 @@
       "description": "随思考强度升高在模型选择器底部投射克制的冷蓝至蓝紫氛围光。",
       "keywords": "氛围光 底光 光效 思考强度 模型选择器 glow"
     },
+    "effortTranslated": {
+      "name": "思考强度档位显示中文",
+      "description": "默认显示智能体自己的档位名，如 Low、High、Max。打开后显示为低、高、最高，Kettu 不认识的档位仍用原名。",
+      "keywords": "思考强度 推理强度 档位 名称 中文 英文 原名 翻译 语言 effort level Low High Xhigh Max"
+    },
     "uiSize": {
       "name": "界面字号",
       "description": "侧边栏、标题栏、设置、菜单、弹窗、提示和按钮的文字大小。回复、代码和终端各有自己的字号。",
@@ -761,7 +776,7 @@
       "leftNote": "跟着红绿灯，收起侧边栏时也显示",
       "leftNoteBand": "靠左边，收起侧边栏时也显示",
       "right": "右侧",
-      "rightNote": "贴着侧边栏右缘，随侧边栏收起",
+      "rightNote": "贴着侧边栏右缘，收起侧边栏时靠到左侧按钮旁",
       "alwaysShown": "始终显示",
       "alwaysShownDescription": "始终显示在工具栏中。",
       "rowDescription": "显示在工具栏中。可在设置里拖动调整顺序和左右。",
@@ -979,6 +994,21 @@
       "name": "插件",
       "description": "插件发出的通知，标题里会写明是哪个插件。",
       "keywords": "插件 扩展 通知 提醒 plugin"
+    },
+    "pluginKinds": {
+      "name": "插件的各类通知",
+      "description": "每个插件会通知你哪些事。可以关掉某一类，或选择它的提示音和显示时机。",
+      "keywords": "插件 扩展 通知 类别 提示音 静音 后台 plugin",
+      "badge": "插件",
+      "how": "“{{kind}}”怎么显示",
+      "when": {
+        "always": "始终",
+        "alwaysHint": "Kettu 窗口位于前台时也显示。",
+        "background": "仅后台",
+        "backgroundHint": "仅在没有 Kettu 窗口位于前台时显示。"
+      },
+      "sound": "提示音",
+      "sameSound": "与“回合完成”相同"
     },
     "sound": {
       "name": "播放提示音",
@@ -1281,7 +1311,7 @@
       "allowedSites": "始终允许的站点"
     },
     "proxy": {
-      "name": "代理",
+      "name": "内置浏览器代理",
       "description": "仅作用于 Kettu 内置浏览器，不影响智能体、npx 和更新。",
       "catalogDescription": "独立设置 Kettu 内置浏览器代理，不影响智能体、npx 与更新。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://127.0.0.1:8899）。",
       "keywords": "代理 网络 浏览器 内置浏览器 抓包 直连 whistle charles mitmproxy proxy http https socks5 network direct bypass",
@@ -1513,18 +1543,19 @@
       "custom": "自定义",
       "url": "URL",
       "noProxyFor": "不使用代理的地址",
+      "wrongRanges": "以下网段写法有误，不会生效：{{entries}}",
       "applyToBrowser": {
         "name": "应用到内置浏览器",
-        "description": "让 Kettu 内置浏览器也使用此代理及绕过规则，本地开发服务器仍保持直连。如需单独配置，请前往<link>浏览器 › 代理</link>。",
-        "overriddenDirect": "内置浏览器当前已单独设为「不使用代理」，此开关暂不生效。前往<link>浏览器 › 代理</link>调整。",
-        "overriddenCustom": "内置浏览器当前已使用独立自定义代理（{{url}}），此开关暂不生效。前往<link>浏览器 › 代理</link>调整。"
+        "description": "让 Kettu 内置浏览器也使用此代理及绕过规则，本地开发服务器仍保持直连。如需单独配置，请使用下方的<link>内置浏览器代理</link>。",
+        "overriddenDirect": "内置浏览器当前已单独设为「不使用代理」，此开关暂不生效。可在下方的<link>内置浏览器代理</link>中调整。",
+        "overriddenCustom": "内置浏览器当前已使用独立自定义代理（{{url}}），此开关暂不生效。可在下方的<link>内置浏览器代理</link>中调整。"
       },
       "invalid": "请输入 URL，例如 http://proxy.example.com:8080",
       "socksCredentials": "不支持带用户名密码的 SOCKS 代理，会导致账号登录态刷新失败与手机远程中继断连。请改用「跟随环境与系统」、HTTP/HTTPS 代理，或本地无认证 SOCKS 桥接。",
       "environmentNote": "填入 URL 前，将优先使用环境变量代理，未设置时跟随系统代理。",
-      "browserFollowNote": "内置浏览器默认跟随系统代理；如需单独指定或关闭浏览器代理，请前往<link>浏览器 › 代理</link>。",
-      "browserOverriddenDirectNote": "内置浏览器当前已单独设为「不使用代理」，不受此处设置与系统代理影响。前往<link>浏览器 › 代理</link>调整。",
-      "browserOverriddenCustomNote": "内置浏览器当前已使用独立自定义代理（{{url}}），不受此处设置与系统代理影响。前往<link>浏览器 › 代理</link>调整。",
+      "browserFollowNote": "内置浏览器默认跟随系统代理；如需单独指定或关闭浏览器代理，请使用下方的<link>内置浏览器代理</link>。",
+      "browserOverriddenDirectNote": "内置浏览器当前已单独设为「不使用代理」，不受此处设置与系统代理影响。可在下方的<link>内置浏览器代理</link>中调整。",
+      "browserOverriddenCustomNote": "内置浏览器当前已使用独立自定义代理（{{url}}），不受此处设置与系统代理影响。可在下方的<link>内置浏览器代理</link>中调整。",
       "test": {
         "button": "测试连接",
         "testing": "正在测试代理连接…",
@@ -1567,6 +1598,12 @@
       "left_other": "还剩 {{count}} 小时",
       "delete": "删除记录",
       "deleted": "已删除详细记录"
+    },
+    "hardwareAcceleration": {
+      "name": "硬件加速",
+      "description": "用显卡绘制 Kettu 的界面。如果窗口闪烁、变成空白，或 Kettu 自己退出，可以关闭它。重启后生效。",
+      "keywords": "gpu 显卡 图形 硬件加速 闪烁 白屏 黑屏 崩溃 渲染 hardware acceleration graphics",
+      "restart": "重启"
     },
     "debugMode": {
       "name": "调试模式",
@@ -1674,6 +1711,7 @@
     },
     "groups": {
       "network": "网络",
+      "graphics": "图形",
       "data": "诊断与数据",
       "storage": "存储空间",
       "danger": "危险操作"
@@ -1705,6 +1743,7 @@
       "inherited": "继承自 Kettu 的启动方式。",
       "fallback": "正在使用备用 PATH。",
       "reload": "重新加载环境",
+      "reloaded": "已重新加载环境",
       "keywords": "环境 环境变量 PATH shell node npm"
     },
     "cli": {
@@ -1813,8 +1852,8 @@
     },
     "proxy": {
       "name": "代理",
-      "description": "仅作用于这个智能体，不影响 Kettu、其他智能体、npx 和更新。",
-      "catalogDescription": "单独设置这个智能体的代理，不影响 Kettu、其他智能体、npx 与更新。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://proxy.example.com:8080）。",
+      "description": "仅作用于这个智能体，包括它的安装和更新，不影响 Kettu、其他智能体和 npx。",
+      "catalogDescription": "单独设置这个智能体的代理，包括它的安装和更新，不影响 Kettu、其他智能体与 npx。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://proxy.example.com:8080）。",
       "keywords": "代理 网络 智能体 直连 绕过 proxy http https socks5 network direct bypass",
       "follow": "跟随全局",
       "direct": "不使用代理",
@@ -1942,11 +1981,14 @@
       "progressBody": "正在运行的会话不受影响。",
       "failedTitle": "更新失败",
       "failedBody": "现在的版本照常可用。如果是网络问题，可以先看看 高级 › 代理，再重试。",
+      "failedBroken": "更新没有完成，{{name}} 现在无法运行。可以按页面上的办法重新安装，或重试更新。",
       "doneTitle": "{{name}} 已更新",
       "doneBody": "{{name}} 下次启动时使用新版本。"
     },
     "task": {
-      "dismiss": "关闭"
+      "dismiss": "关闭",
+      "tryAgain": "重试",
+      "proxySettings": "代理设置"
     },
     "install": {
       "button": "安装",
@@ -1972,6 +2014,11 @@
     "onHarness": "运行于 {{harness}}",
     "openHarness": "到 Harness 里打开 {{harness}}",
     "mcpServers": {
+      "limit": {
+        "copy": "{{agent}} 可能还会运行自己配置里的服务器，Kettu 关不掉：如果那里也有同一个服务器，你在市场里关掉的工具仍能从那一份用到。",
+        "alias": "如果 {{agent}} 自己的配置里用别的名字也配了同一个服务器，Kettu 关不掉那一份，你在市场里关掉的工具仍能从那里用到。",
+        "extension": "如果 {{agent}} 装了别的 MCP 扩展，Kettu 关不掉它自己配置里的服务器，你在市场里关掉的工具仍能从那一份用到。"
+      },
       "name": "MCP 服务器",
       "description": "Kettu 自带的服务器，以及你安装的服务器。在市场中管理。",
       "open": "打开市场"
@@ -2258,10 +2305,10 @@
     },
     "idle": {
       "group": "空闲会话",
-      "keywords": "空闲 释放 内存 进程 prompt cache Claude Code",
+      "keywords": "空闲 释放 内存 进程 上限 prompt cache Claude Code Google Antigravity Codebuddy Pi DeepSeek",
       "release": {
         "name": "释放空闲会话的智能体",
-        "description": "释放会结束空闲会话的智能体进程来省内存，下次发消息时接回，第一句回复会晚几秒。在跑工作的会话不受影响。现在用于 Claude Code。",
+        "description": "释放会结束空闲会话的智能体进程来省内存，下次发消息时接回，第一句回复会晚几秒。在跑工作的会话不受影响。释放时间对所有智能体生效；空闲进程的上限只计 Claude Code、Google Antigravity、Codebuddy Code、Pi 和 DeepSeek Harness。",
         "auto": "自动",
         "custom": "自定义",
         "never": "不释放"
@@ -2273,7 +2320,7 @@
         "tightLimit": "现在内存偏紧：离开前台 {{outOfView}}、在前台空闲 {{inView}}后释放，空闲进程最多 {{limit}} 个。",
         "unknown": "读不到内存状态：离开前台 {{outOfView}}、在前台空闲 {{inView}}后释放。",
         "critical": "现在内存紧张：空闲的会话立刻释放。",
-        "noneKept": "这台电脑内存少：空闲的会话立刻释放。"
+        "noneKept": "这台电脑内存少：计入空闲进程上限的智能体一空闲就释放，其他的离开前台 {{outOfView}}、在前台空闲 {{inView}}后释放。"
       },
       "outOfView": {
         "name": "离开前台后",
@@ -2288,7 +2335,7 @@
         "description": "超过时先释放最久没用的会话。",
         "none": "不限"
       },
-      "cacheNote": "两个时长都不超过会话的 prompt cache 过期：过期后下一轮本来就要重新写入缓存。",
+      "cacheNote": "使用 Claude Code 时，两个时长都不超过会话的 prompt cache 过期：过期后下一轮本来就要重新写入缓存。其他智能体不提供缓存时长，按设置的时长释放。",
       "never": "空闲的会话一直留着智能体，只在归档、删除、换智能体和退出时结束。",
       "compact": {
         "name": "会话空闲时压缩上下文",
@@ -2438,7 +2485,7 @@
       "unread": "{{name}} 启动过一次后显示。",
       "hint": "{{name}} 自己登录每个厂商：点添加厂商会在终端里打开 {{name}}，在里面用 /login 登录订阅或设好 API key。Kettu 看不到这些凭据。",
       "title": "模型服务商",
-      "sectionSubtitle": "默认都开着，不想在 {{agent}} 里用的关掉",
+      "sectionSubtitle": "打开后，它的模型就出现在 {{agent}} 的模型菜单里",
       "pickButton": "选 API",
       "emptyTitle": "还没选模型服务商",
       "emptyCatalogLead": "还没有添加模型服务商。选一个直接添加并在这里打开：",
@@ -2772,8 +2819,8 @@
     "remote_web": "让手机和其他电脑连到 {{host}}：设备、中继、直连、端口隧道和文件收件箱。",
     "browser": "内置浏览器、桌面浏览器连接、登录状态、链接怎么打开和网站数据。",
     "harnesses": "智能体跑在上面的程序：Claude Code、Codex 等。Kettu 先用你电脑上装好的，没有时再替你装一份。",
-    "providers": "加好就能用：开着的服务商，模型自动出现在每个智能体的模型菜单里。",
-    "providers_web": "{{host}} 上的服务商加好就能用：开着的，模型自动出现在那台电脑每个智能体的模型菜单里。API key 加密保存在 {{host}} 上。",
+    "providers": "第三方 API 和本机反代都在这里。选好用在哪些智能体里，它的模型就出现在它们的模型菜单里。",
+    "providers_web": "{{host}} 上的第三方 API 和本机反代。选好用在哪些智能体里，它的模型就出现在它们的模型菜单里。API key 加密保存在 {{host}} 上。",
     "memory": "智能体记下的关于你和各个项目的事，存在这台电脑上，交给每个智能体。",
     "memory_web": "智能体记下的关于你和各个项目的事，存在 {{host}} 上，交给那里的每个智能体。",
     "hosts": "这台电脑连接的、运行 Kettu 的其他电脑。它们的会话会显示在侧边栏中。",
@@ -2835,6 +2882,8 @@
     "selectAllInGroup": "全选“{{group}}”的 {{count}} 个",
     "selectAll": "全选 {{count}} 个",
     "clearSelection": "取消选择",
+    "botMoved": "已移走",
+    "botMovedHint": "这个 Bot 现在在另一台电脑上。这段对话留在这里，可以查看、导出或删除。",
     "restore": "恢复",
     "restored": "已恢复到 {{project}}",
     "restoredUnder": "已恢复到“{{title}}”下",
@@ -3009,11 +3058,20 @@
       "otherKettuUnnamed": "用另一个 Kettu 账号发布。用该账号登录后才能修改。",
       "signedOut": "用发布它的 Kettu 账号登录后才能修改。",
       "cloudOff": "这台电脑关闭了 Kettu 云服务，到 kettu.sh 取消发布这个页面。",
-      "otherAccountBadge": "其他账号"
+      "otherAccountBadge": "其他账号",
+      "unanswered": "还没有确认发布成功的页面。有一次发布没有得到回应，请在那个产物的分享面板里检查。"
     },
     "none": {
       "title": "分享要用桌面应用",
       "body": "发布产物由 Kettu 桌面应用来做，而 {{host}} 上运行的 Kettu 不带桌面应用。"
+    },
+    "unlinked": {
+      "title": "没有关联到产物",
+      "description": "你的 Kettu 账号里，不属于这台电脑上任何产物的页面。可能来自别的电脑，或以前的版本。",
+      "description_web": "你的 Kettu 账号里，不属于 {{host}} 上任何产物的页面。可能来自别的电脑，或以前的版本。",
+      "published": "发布于{{ago}}",
+      "open": "打开",
+      "stopBody": "所有人都将无法再打开这个链接，即使页面是从别的电脑发布的。此操作无法撤销。"
     }
   },
   "hosts": {
@@ -3827,19 +3885,47 @@
       "description": "你的设备上显示的这台电脑的名字。"
     },
     "remoteDesktop": {
-      "name": "远程桌面",
-      "description": "让已配对设备通过端到端加密通道查看并操控这台电脑的桌面画面。",
-      "keywords": "远程桌面 远控 投屏 屏幕 共享 控制 remote desktop screen marketplace 插件",
-      "manage": "在市场中管理",
-      "install": "前往市场安装",
-      "openAria": "在 Marketplace 中管理远程桌面",
-      "installAria": "前往 Marketplace 安装远程桌面",
-      "status": {
-        "notInstalled": "未安装 · 可前往 Marketplace › 发现 › 插件 按需安装",
-        "permissionsRequired": "需要授权 · 前往市场授予屏幕录制与辅助功能权限",
-        "off": "已关闭 · 前往市场开启后允许已配对设备查看或控制桌面",
-        "ready": "已就绪 · 已配对设备可查看并控制此桌面",
-        "connected_other": "连接中 · 当前 {{count}} 台设备正在查看"
+      "group": "远程桌面",
+      "name": "允许远程控制这台电脑",
+      "description": "已配对的设备可以查看并操控这台电脑的屏幕。只能由你在这台电脑上打开。",
+      "keywords": "远程桌面 远控 投屏 屏幕 共享 控制 手机 remote desktop screen",
+      "connected_other": "现在有 {{count}} 台设备连着。",
+      "stop": "在任何地方停止：",
+      "noProgram": "这个版本的 Kettu 不能共享这台电脑的屏幕。",
+      "needsRemote": "远程访问还没打开，你的设备暂时连不上这台电脑。",
+      "screenRecording": {
+        "name": "屏幕录制",
+        "description": "让你的设备看到这台电脑的屏幕，由 macOS 授予 Kettu。",
+        "keywords": "远程桌面 权限 屏幕录制 隐私 macos"
+      },
+      "accessibility": {
+        "name": "辅助功能",
+        "description": "让你的设备移动指针和输入文字，由 macOS 授予 Kettu。",
+        "keywords": "远程桌面 权限 辅助功能 隐私 键盘 鼠标 macos"
+      },
+      "quality": {
+        "name": "画质",
+        "description": "新连接一开始用的画质，连上后随时可以改。",
+        "keywords": "远程桌面 画质 流畅 高清 清晰度",
+        "smooth": "流畅",
+        "auto": "自动",
+        "crisp": "高清",
+        "native": "原画"
+      },
+      "lock": {
+        "name": "断开后锁定屏幕",
+        "description": "最后一台操控它的设备断开后，锁定这台电脑。",
+        "keywords": "远程桌面 锁屏 断开"
+      },
+      "clipboard": {
+        "name": "共享剪贴板",
+        "description": "在这台电脑或操控它的设备上复制的文字，可以在另一边粘贴。密码管理器标记为私密的内容不会带过去。",
+        "keywords": "远程桌面 剪贴板 复制 粘贴 文字 同步 clipboard"
+      },
+      "modifiers": {
+        "name": "按系统对应快捷键",
+        "description": "Mac 上的 Command 在 Windows 上当 Ctrl 用，反过来也一样。",
+        "keywords": "远程桌面 修饰键 快捷键 command ctrl"
       }
     },
     "devices": {
@@ -4349,6 +4435,11 @@
       "check": "确认 {{name}} 上显示的是同一个验证码。",
       "reject": "不添加",
       "waiting": "等 {{name}} 确认验证码…",
+      "adding": "正在添加 {{name}}…",
+      "addedAnyway": "撤回晚了，{{name}} 已经添加",
+      "lost": "和 {{host}} 的连接断开了，它可能还会添加 {{name}}",
+      "mayAdd": "没能撤回，这台电脑可能还会添加 {{name}}",
+      "mayAddOn": "没能撤回，{{host}} 可能还会添加 {{name}}",
       "ended": {
         "cancelled": "{{name}} 取消了连接请求",
         "expired": "{{name}} 的连接请求已过期",
@@ -4390,9 +4481,9 @@
       "idleRelays_other": "{{count}} 个中继待命",
       "twoRelays": "{{first}}、{{second}}",
       "relaysAndMore_other": "{{name}} 和另外 {{count}} 个",
-      "zoneIn": "连到本机的设备",
-      "zoneInOther": "连到 <name>{{name}}</name> 的设备",
-      "zoneOut": "你的其他电脑",
+      "zoneIn": "连入这台电脑",
+      "zoneInOther": "连入 <name>{{name}}</name>",
+      "zoneOut": "从这台电脑连出",
       "accountComputer": "同一个账号的电脑",
       "account": {
         "available": "还没连接",
@@ -4486,6 +4577,8 @@
         "in": "连到本机",
         "to": "连到 {{name}}",
         "both": "互相连着",
+        "alsoIn": "也连入这台电脑",
+        "alsoOut": "也从这台电脑连出",
         "e2e": "端到端加密",
         "relayLinks_other": "经它的连接 {{count}} 条",
         "hostOn": "远程访问已打开",
@@ -4606,6 +4699,14 @@
     "cleared": "已清除 Kettu 的记录"
   },
   "harnesses": {
+    "broken": {
+      "reinstall": "重新安装",
+      "tryAgain": "再试一次",
+      "output": "完整输出",
+      "copyOutput": "复制完整输出",
+      "incomplete": "这份 {{name}} 没有装完整，缺少文件。重新安装后再试一次。",
+      "node": "当前的 Node.js 版本可能不适合 {{name}}。换成它要求的版本，或重新安装 {{name}}，再试一次。"
+    },
     "groups": {
       "installed": "已安装",
       "notInstalled": "未安装"
@@ -4762,9 +4863,8 @@
     "updateAvailable": "有新版本 {{version}}",
     "updateAvailableGeneric": "有新版本",
     "checkUpdates": {
-      "group": "更新",
       "name": "检查智能体的更新",
-      "description": "Kettu 每天查一次智能体有没有新版本，有就提醒你。关掉后不检查、不提醒、不显示角标，Kettu 自己装的那几份也停在当前版本。你仍然可以在这里手动检查。",
+      "description": "Kettu 每天查一次智能体有没有新版本，有就提醒你。关掉后不检查、不提醒、不显示角标，Kettu 自己装的那几份也停在当前版本。仍可在 Harness 页手动检查。",
       "keywords": "更新 版本 检查 提醒 角标 红点 harness 智能体"
     }
   },
@@ -4865,6 +4965,7 @@
       "all": "全部项目",
       "addTarget": "添加到项目",
       "filterBy": "仅显示 {{project}}",
+      "failed_other": "{{count}} 个项目的最新记忆没能读取",
       "count_other": "{{count}} 条"
     },
     "you": "你",
@@ -5075,6 +5176,12 @@
       "copyBoth": "复制两者",
       "changePassword": "改密码…",
       "changeSignIn": "换登录方式…"
+    },
+    "syncedKey": {
+      "title": "另一台电脑上的主机密钥不一样",
+      "body": "本机信任 <code1>{{here}}</code1>，{{device}} 信任 <code2>{{there}}</code2>。两边都保持原样，在你选择之前这台服务器不会同步。请先向服务器核对哪个是对的。",
+      "keep": "保留本机的",
+      "take": "改用另一个"
     },
     "edit": {
       "hostKeyUnchecked": "尚未检测。",
@@ -5325,6 +5432,8 @@
       "selectNone": "全不选",
       "added": "已添加",
       "gitOnly": "只能用于 Git",
+      "nonAscii_other": "有 {{count}} 台没有列出：{{names}}。它们在 ~/.ssh/config 里的 Host 名含有中文等非英文字符。在 Host 那一行最前面加一个英文名，或者手动添加。",
+      "nameSeparator": "、",
       "group": "放进分组",
       "production": "标记为生产环境",
       "foot": "照终端里 ssh 的方式登录，不用填密码。加好后每台检测一次。",
@@ -5377,15 +5486,13 @@
       "notConnected": "还没有智能体使用",
       "localStopped": "未在运行",
       "noBalance": "—",
-      "turnedOn_other": "{{names}} 之前没有智能体在用，现在都能在模型菜单里选到。",
-      "turnedOnRead": "知道了",
       "switchedOff": "已关闭",
       "noneInMenu": "没放模型",
       "modelsNamed_other": "{{model}} 等 {{count}} 个",
       "goneCount_other": "{{count}} 个已下架",
       "newCount_other": "{{count}} 个新",
       "colInMenu": "菜单里的模型",
-      "emptySubtitle": "用自己的 API key 或本机反代，加好后模型自动出现在每个智能体的模型菜单里。"
+      "emptySubtitle": "用自己的 API key 或本机反代。选好用在哪些智能体里，它的模型就出现在它们的模型菜单里。"
     },
     "catalog": {
       "searchPlaceholder": "搜索 {{count}} 个服务商或模型名（如 deepseek、claude、gemini）",
@@ -5597,12 +5704,6 @@
         "sourceCustom": "自定义",
         "reasoning": "推理"
       },
-      "usedBy": {
-        "group": "用在",
-        "description": "哪个智能体用它，在那个智能体的页里选；点一行过去。",
-        "empty": "还没有智能体选用这个 API。",
-        "allEnabledModels": "打开的模型都能用"
-      },
       "remove": {
         "group": "移除",
         "label": "移除这个 API",
@@ -5614,6 +5715,16 @@
       "offEverywhere": "已关闭，不在任何菜单里",
       "rename": "改名",
       "pluginNote": "密钥和地址在插件里设置。在某个智能体里打开后，那个智能体才会用它。"
+    },
+    "agents": {
+      "title": "用在",
+      "count_other": "{{selected}} / {{count}} 个智能体",
+      "turnOnAll": "全部打开",
+      "turnOffAll": "全部关闭",
+      "none": "这里还没有能用它的智能体。",
+      "addHint": "可以不选，之后随时能改",
+      "turnOnFailed": "没能在 {{agents}} 里打开：{{error}}",
+      "turnOffFailed": "没能在 {{agents}} 里关闭：{{error}}"
     },
     "add": {
       "title": "添加服务商",
@@ -5783,6 +5894,8 @@
       "baseAddressHint": "修改主机或端口会同步更新下方所有协议端点。",
       "modelIdLabel": "模型 ID",
       "modelIdPlaceholder": "deepseek-chat",
+      "modelIdTaken": "“{{name}}”已在使用这个 ID。",
+      "editTakenModel": "编辑该模型",
       "contextLengthLabel": "上下文长度",
       "reasoningLabel": "支持推理",
       "reasoningLevelsLabel": "支持的推理强度",
@@ -5811,7 +5924,10 @@
     "toast": {
       "providerRemoved": "{{name}} 已移除",
       "providerAdded_other": "{{name}} 已添加，{{count}} 个模型已在菜单里",
-      "chooseModel": "去选模型"
+      "chooseModel": "去选模型",
+      "addedOff": "{{name}} 已添加，选好用在哪些智能体里就能用",
+      "addedNotOn": "{{name}} 已添加，但没能在 {{agents}} 里打开：{{error}}",
+      "chooseAgent": "选智能体"
     },
     "newModels": {
       "title": "上游出新模型时",
@@ -5893,7 +6009,11 @@
       "conflictTitle": "{{count}} 处文本并发冲突",
       "badgeDualCopy": "已保留双副本",
       "conflictSummary": "{{title}} 在本机与“{{remote}}”同时被修改",
+      "unnamedComputer": "另一台电脑",
       "compareConflicts": "对比处理",
+      "pausedTitle_other": "{{count}} 项内容已暂停自动同步：{{names}}",
+      "badgePaused": "已暂停",
+      "pausedDesc": "它在几台电脑之间反复来回改动。请先在其中一台上改成想要的样子，再点“立即同步”。其他内容照常同步。",
       "handoffTitle": "收到新设备的同步主密钥转交请求",
       "handoffSummary": "来自 {{device}} · 安全核对码 {{code}}",
       "verifyHandoff": "核对安全码"
@@ -6137,12 +6257,28 @@
         "title": "冲突处理与本地快照回滚",
         "description": "并发修改同一文本条目时自动保留两份副本，绝不静默覆盖；同步要覆盖或删除本机内容前先建本地快照。",
         "noConflicts": "当前没有未处理的文本并发冲突。",
-        "badgeCommand": "斜杠命令并发修改",
-        "badgeSetting": "设置并发修改",
-        "badgeWorkflow": "Workflow 并发修改",
+        "badge": {
+          "setting": "设置冲突",
+          "theme": "主题冲突",
+          "skill": "技能冲突",
+          "mcp": "MCP 服务器冲突",
+          "workflow": "Workflow 冲突",
+          "command": "斜杠命令冲突",
+          "role": "角色冲突",
+          "plugin": "插件冲突",
+          "memory": "记忆冲突",
+          "secret": "凭据冲突",
+          "project": "项目冲突",
+          "bot": "Bot 冲突",
+          "routine": "Routine 冲突",
+          "provider": "模型服务商冲突",
+          "ssh": "SSH 服务器冲突",
+          "network": "主机与网络冲突"
+        },
         "occurredAt": "冲突发生于 {{age}}",
         "localVersion": "本机版本（{{device}}）",
         "remoteVersion": "远端版本（{{device}}）",
+        "remoteVersionUnnamed": "远端版本（另一台电脑）",
         "keepLocal": "保留本机",
         "useRemote": "采用远端",
         "keepBoth": "两份都保留",
@@ -6386,6 +6522,14 @@
     "notDetected": "未检测到",
     "migrateButton": "迁移…",
     "chooseFolderButton": "指定目录…",
+    "checkFailed": "无法确认迁移功能是否可用。",
+    "unavailable": {
+      "pill": "暂未开放",
+      "source": "这个版本的 Kettu 还不能从 {{tool}} 迁移。",
+      "source_web": "{{host}} 上的 Kettu 版本还不能从 {{tool}} 迁移。",
+      "instead": "从其他工具迁移的功能暂未开放。现在可以从侧边栏打开项目文件夹，或在这里导入标准迁移目录、Bot 导出包和本机 CLI 会话。",
+      "instead_web": "{{host}} 上从其他工具迁移的功能暂未开放。现在可以从侧边栏打开项目文件夹，或在这里导入标准迁移目录、Bot 导出包和 CLI 会话。"
+    },
     "sources": {
       "orca": {
         "name": "Orca",
@@ -6424,6 +6568,7 @@
       "cachedDescription": "按需下载并在执行前经 SHA-256 严格校验，迁移完成后自动清理。",
       "emptyTitle": "暂无本地缓存",
       "emptyDescription": "仅在点击迁移时按需下载（~30 KB），迁移完成后会自动清理。",
+      "unavailableDescription": "迁移功能开放前不会下载任何内容。",
       "clearButton": "清理缓存",
       "clearedToast": "已清理迁移器缓存"
     },

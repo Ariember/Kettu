@@ -142,6 +142,8 @@ export interface CreateExecOptions {
   kernel?: NativeExecKernel
   /** Single shared concurrency limit; falls back to per-kind pools when omitted or <= 0. */
   maxConcurrency?: number
+  /** Waited for before a command that reaches the network, so it gets the environment of now. */
+  ready?: () => Promise<void>
 }
 
 interface ActiveNativeExecution {
@@ -161,6 +163,7 @@ export function createExec(
     find = findWindowsExecutable,
     kernel,
     maxConcurrency,
+    ready,
   }: CreateExecOptions = {},
 ): ExecRunner {
   const explicitLimit =
@@ -396,6 +399,8 @@ export function createExec(
   const exec: Exec = async (file, args, options) => {
     const earlyCancel = cancelledResult(options.signal)
     if (earlyCancel) return earlyCancel
+    const poolKind = classifyExecPool(file, args)
+    if (ready && (poolKind === 'network' || poolKind === 'gh')) await ready()
     const startedAt = Date.now()
     const env = mergeExecEnv([getEnv(), CHILD_ENV, options.env], platform)
     let command: string | null
@@ -408,7 +413,6 @@ export function createExec(
     if (afterLookupCancel) return afterLookupCancel
     if (command === null) return failed('not-found', 'Command was not found on PATH')
 
-    const poolKind = classifyExecPool(file, args)
     // Separate queue wait from per-command execution timeout for `gh` and `git status`
     // (or explicit `queueTimeoutMs`) so queued bursts do not consume their execution budget.
     const separateQueueTimeout =

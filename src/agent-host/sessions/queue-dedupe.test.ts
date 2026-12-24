@@ -8,6 +8,7 @@ import type { AgentConnection, PromptBlock, PromptResult, SessionTarget } from '
 import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
+import { sendsFile } from '../sends'
 import { SessionManager } from '../sessions'
 import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
@@ -138,6 +139,7 @@ async function createQueueDedupeHarness(existing?: { dir: string; repoDir: strin
     } as unknown as ScratchFolders,
     file: sessionsFile(dir, () => {}),
     returned: returnedFile(dir, () => {}),
+    sends: sendsFile(dir, () => {}),
     portOpen: () => true,
     threads: null,
     reportsDir: path.join(dir, 'reports'),

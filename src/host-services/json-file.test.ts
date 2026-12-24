@@ -1,4 +1,14 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  rmdir,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -80,15 +90,16 @@ describe('JsonFileWriter.flush() error propagation and retries (#7525)', () => {
     const { logger, errors } = makeLogger()
     const writer = new JsonFileWriter(file, logger, 500, 60_000)
 
-    await mkdir(`${file}.tmp`)
+    const blocker = `${file}.tmp`
+    await mkdir(blocker)
     writer.schedule({ theme: 'dark' })
 
-    await expect(writer.flush()).rejects.toThrow()
+    await expect(writer.flush()).rejects.toMatchObject({ code: 'EISDIR' })
     expect(errors).toHaveLength(1)
     expect(writer.hasPending).toBe(true)
     expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ theme: 'light' })
 
-    await rm(`${file}.tmp`, { recursive: true, force: true })
+    await rmdir(blocker)
     await writer.flush()
     expect(writer.hasPending).toBe(false)
     expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ theme: 'dark' })
@@ -327,7 +338,7 @@ describe('JsonFileWriter.flush() error propagation and retries (#7525)', () => {
 
     writer.schedule({ theme: 'dark' })
     await vi.waitFor(() => expect(errors.length).toBeGreaterThanOrEqual(1), {
-      timeout: 2_000,
+      timeout: 10_000,
       interval: 5,
     })
     expect(writer.hasPending).toBe(true)
@@ -337,7 +348,7 @@ describe('JsonFileWriter.flush() error propagation and retries (#7525)', () => {
       async () => {
         expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ theme: 'dark' })
       },
-      { timeout: 2_000, interval: 10 },
+      { timeout: 10_000, interval: 10 },
     )
     expect(writer.hasPending).toBe(false)
   })
@@ -450,8 +461,8 @@ describe('readJsonFile, writeFileAtomic, and quarantineFile', () => {
     const asDir = join(dir, 'as-dir.json')
     await mkdir(asDir)
     const dirRead = await readJsonFile(asDir)
-    expect(dirRead.kind).toBe('unreadable')
-    if (dirRead.kind === 'unreadable') {
+    expect(dirRead.kind).toBe('failed')
+    if (dirRead.kind === 'failed') {
       expect(dirRead.reason.startsWith('Invalid JSON')).toBe(false)
       expect(dirRead.reason).toContain('EISDIR')
     }

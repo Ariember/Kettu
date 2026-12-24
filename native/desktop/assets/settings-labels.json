@@ -554,5 +554,53 @@
   },
   "agents.commandsAndRoles.commandsCount_one": {
     "zh-CN": "{{count}} 条命令"
+  },
+  "general.background.descriptionLinux": {
+    "en": "Keeps sessions and routines running in the system tray after you close the window.",
+    "zh-CN": "关闭窗口后，会话和定时任务在系统托盘中继续运行。"
+  },
+  "general.background.descriptionMac": {
+    "en": "Keeps sessions and routines running in the menu bar after you close the window.",
+    "zh-CN": "关闭窗口后，会话和定时任务在菜单栏中继续运行。"
+  },
+  "general.background.descriptionWindows": {
+    "en": "Keeps sessions and routines running in the notification area after you close the window.",
+    "zh-CN": "关闭窗口后，会话和定时任务在通知区域中继续运行。"
+  },
+  "harnesses.checkUpdates.group": {
+    "en": "Updates",
+    "zh-CN": "更新"
+  },
+  "remote.remoteDesktop.install": {
+    "en": "Install in Marketplace",
+    "zh-CN": "前往市场安装"
+  },
+  "remote.remoteDesktop.manage": {
+    "en": "Manage in Marketplace",
+    "zh-CN": "在市场中管理"
+  },
+  "remote.remoteDesktop.status.notInstalled": {
+    "en": "Not installed · Available in Marketplace › Discover › Plugins",
+    "zh-CN": "未安装 · 可前往 Marketplace › 发现 › 插件 按需安装"
+  },
+  "remote.remoteDesktop.status.off": {
+    "en": "Off · Enable in Marketplace to allow paired devices to view or control this screen",
+    "zh-CN": "已关闭 · 前往市场开启后允许已配对设备查看或控制桌面"
+  },
+  "remote.remoteDesktop.status.permissionsRequired": {
+    "en": "Permissions required · Grant Screen Recording & Accessibility in Marketplace",
+    "zh-CN": "需要授权 · 前往市场授予屏幕录制与辅助功能权限"
+  },
+  "remote.remoteDesktop.status.ready": {
+    "en": "Ready · Paired devices can view and control this screen",
+    "zh-CN": "已就绪 · 已配对设备可查看并控制此桌面"
+  },
+  "sync.dialogs.conflict.badgeCommand": {
+    "en": "Slash command conflict",
+    "zh-CN": "斜杠命令并发修改"
+  },
+  "sync.dialogs.conflict.badgeWorkflow": {
+    "en": "Workflow conflict",
+    "zh-CN": "Workflow 并发修改"
   }
 }

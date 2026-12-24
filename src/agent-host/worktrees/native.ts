@@ -2,9 +2,11 @@
 // multi-repository task-folder operations, and managed setup command execution.
 
 import type { BranchProblem } from '@shared/branch-name'
+import type { WorktreeSavedCommits } from '@shared/git'
 import type { Platform } from '@shared/platform'
 import { GIT_TIMEOUT_MS, type Exec, type ExecResult } from '../git/exec'
 import { hostKernel, nativeTask } from '../native-kernel'
+import type { AgentDirCopy } from './agent-copies'
 import type { CopyResult } from './api'
 
 export interface NativeWorktreeSetupRequest {
@@ -29,6 +31,7 @@ export interface NativeWorktreeSetupOutput {
 
 export interface NativeWorktreeSetupHandle {
   readonly pid: number
+  readonly exited?: boolean
   nextChunk(): Promise<string | null>
   wait(): Promise<NativeWorktreeSetupOutput>
   cancel(): void
@@ -82,6 +85,7 @@ export type NativeWorktreeOpError =
   | { kind: 'ambiguousRepo'; input: string; candidates: string[] }
   | { kind: 'unusableBranch'; name: string; reason: BranchProblem }
   | { kind: 'invalidBase'; field: string; reason: string; max: number }
+  | { kind: 'unsavedCommits' }
   | { kind: 'changedSinceInspected' }
   | { kind: 'notOfProject' }
   | { kind: 'notTaskFolder' }
@@ -104,6 +108,7 @@ export interface NativeKeptRepository {
 export interface NativeRemoveWorktreeOutput {
   branchDeleted: boolean
   kept?: NativeKeptRepository[]
+  saved?: WorktreeSavedCommits[]
 }
 
 export type NativeVerifyDotGitResult = { ok: true; gitDir: string } | { ok: false; reason: string }
@@ -135,6 +140,7 @@ export interface NativeSharePlainEntriesResult {
   linked: string[]
   copied: string[]
   failed: string[]
+  agentCopies: AgentDirCopy[]
   warnings: string[]
 }
 
@@ -387,6 +393,7 @@ export async function nativeCountContainerExtraFiles(input: {
   containerRoot: string
   repositoryPaths: string[]
   platform: Platform
+  agentCopies?: readonly AgentDirCopy[]
   sharedRoot?: { sourceDir: string; targetDir: string }
   shareMode?: 'posix' | 'win32'
 }): Promise<number> {

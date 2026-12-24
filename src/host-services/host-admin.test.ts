@@ -672,6 +672,23 @@ describe('host-admin-remote', () => {
     return { admin, remote, events, status }
   }
 
+  it('tells devices what a turn that ended leaves running and changed (#10657)', async () => {
+    const { admin, events } = createAdmin(await SettingsStore.load(dir))
+    const ended = {
+      kind: 'turn-ended',
+      sessionId: 's1',
+      title: 'Fix the build',
+      body: 'Done',
+    } as const
+    const told = { agentId: 'claude-code', changedFiles: 3, backgroundTasks: 2 } as const
+    admin.attention({ type: 'host:attention', ...ended, ...told })
+    admin.attention({ type: 'host:attention', ...ended })
+    expect(events).toEqual([
+      { event: { type: 'attention', attention: { ...ended, ...told } }, deviceId: null },
+      { event: { type: 'attention', attention: ended }, deviceId: null },
+    ])
+  })
+
   describe('HostAdmin remote trust boundary', () => {
     it("answers the device sessions to the host's own devices alone", async () => {
       const settings = await SettingsStore.load(dir)
@@ -869,7 +886,10 @@ describe('host-admin-remote', () => {
           name: 'My iPhone',
         }),
       ).toEqual({ result: null })
-      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, true, 'My iPhone', 'Workstation')
+      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, true, 'My iPhone', {
+        id: DESKTOP_ID,
+        name: 'Workstation',
+      })
 
       expect(await admin.answer(OTHER_ID, 'remote.pendingDiscovery', undefined)).toEqual({
         result: pending,
@@ -881,7 +901,10 @@ describe('host-admin-remote', () => {
           name: 'Home MacBook',
         }),
       ).toEqual({ result: null })
-      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, true, 'Home MacBook', 'Phone')
+      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, true, 'Home MacBook', {
+        id: OTHER_ID,
+        name: 'Phone',
+      })
 
       // Rejecting requires no non-empty name and forwards the approver name.
       expect(
@@ -891,7 +914,10 @@ describe('host-admin-remote', () => {
           name: '',
         }),
       ).toEqual({ result: null })
-      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, false, '', 'Pixel')
+      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, false, '', {
+        id: ANDROID_ID,
+        name: 'Pixel',
+      })
 
       // Returns 'gone' when the request was already answered elsewhere.
       vi.mocked(remote.answerDiscovery).mockResolvedValueOnce(false)
@@ -902,7 +928,10 @@ describe('host-admin-remote', () => {
           name: 'Phone',
         }),
       ).toEqual({ result: 'gone' })
-      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, true, 'Phone', 'Mate')
+      expect(remote.answerDiscovery).toHaveBeenCalledWith(7, true, 'Phone', {
+        id: HARMONY_ID,
+        name: 'Mate',
+      })
 
       // Host-only lifecycle RPCs remain forbidden on non-daemon hosts even for native clients.
       expect(await admin.answer(OTHER_ID, 'remote.pair', undefined)).toEqual({
@@ -2325,6 +2354,20 @@ describe('host-admin-remote', () => {
       expect(
         await fallback.admin.answer(CALLER_ID, 'themes.components', { id: 'custom-theme' }),
       ).toEqual({ result: [] })
+    })
+
+    it("sends devices what a notification's text is made of beside the text", async () => {
+      const settings = await SettingsStore.load(dir)
+      const { admin, events } = createAdmin(settings)
+      const attention = {
+        kind: 'permission' as const,
+        sessionId: 's1',
+        title: 'Build',
+        body: 'Wants to run ls',
+        parts: { kind: 'run' as const, command: 'ls' },
+      }
+      admin.attention({ type: 'host:attention', ...attention })
+      expect(events).toEqual([{ event: { type: 'attention', attention }, deviceId: null }])
     })
 
     it('forwards custom access codes through sharing.publish, sharing.setAccess, and sharing.setCode', async () => {

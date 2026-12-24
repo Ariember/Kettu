@@ -894,7 +894,6 @@ function summarizeContentRef(ref: ContentRef | undefined): string {
     case 'terminal':
     case 'page':
     case 'device':
-    case 'plugin':
       return safeLine(ref.name, MAX_TITLE_CHARS) || ref.kind
     case 'unsupported':
       return safeLine(ref.label, MAX_TITLE_CHARS) || 'unsupported'

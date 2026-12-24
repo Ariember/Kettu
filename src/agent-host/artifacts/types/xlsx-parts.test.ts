@@ -80,11 +80,11 @@ describe('addXlsxParts', () => {
     expect(readBackParts.get('Q4')?.charts?.[0]?.title).toBe('Revenue vs Target')
 
     const roundTripped = await xlsxWorkbook(bytes)
-    expect(roundTripped.sheets[0]?.filter).toEqual({
+    expect(roundTripped.book.sheets[0]?.filter).toEqual({
       range: 'A1:C3',
       columns: { A: { values: ['North'] } },
     })
-    expect(roundTripped.sheets[0]?.charts).toHaveLength(1)
+    expect(roundTripped.book.sheets[0]?.charts).toHaveLength(1)
   })
 
   it('rejects corrupt archives when parts need to be added', async () => {

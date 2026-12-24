@@ -453,6 +453,161 @@ test('files, programs and Git work on a computer the test makes up', async () =>
   await assert.rejects(reader.call('process.run', { command: 'ls' }), /"process.run"/)
 })
 
+test('a part of a file too short for its next character is refused', async () => {
+  const permissions = ['files.read']
+  const plugin = loadPluginFromSource(
+    { manifest: { name: 'parts', extensions: { 'sh.kettu': { permissions } } }, source: '' },
+    { files: { projects: { app: { 'smile.txt': '\u{1f642}abc' } } } },
+  )
+  /** @param {number} offset @param {number} length @returns {Promise<any>} */
+  const read = async (offset, length) => {
+    const options = { project: 'app', path: 'smile.txt', offset, length }
+    const part = /** @type {any} */ (await plugin.call('files.read', options))
+    return [part.text, part.nextOffset]
+  }
+  for (const length of [1, 2, 3]) {
+    await assert.rejects(read(0, length), /length is too short.*4 or more/)
+  }
+  await assert.rejects(read(1, 1), /middle of a character/)
+  assert.deepEqual(await read(0, 4), ['\u{1f642}', 4])
+  assert.deepEqual(await read(4, 1), ['a', 5])
+  assert.deepEqual(await read(6, 1), ['c', null])
+  assert.deepEqual(await read(7, 1), ['', null])
+})
+
+test('options Kettu refuses are refused with its words', async () => {
+  const { calls } = JSON.parse(
+    readFileSync(path.join(import.meta.dirname, 'capabilities.json'), 'utf8'),
+  )
+  const permissions = [
+    'files.read',
+    'files.write',
+    'process.run',
+    'git.read',
+    'git.write',
+    'sessions.summary',
+    'sessions.content',
+    'sessions.start',
+    'sessions.control',
+    'workspace.read',
+    'usage.read',
+  ]
+  const plugin = loadPluginFromSource(
+    {
+      manifest: { name: 'strict', extensions: { 'sh.kettu': { permissions } } },
+      source: '',
+    },
+    { files: { projects: { app: { 'a.txt': 'one', 'b.txt': 'two' } } } },
+  )
+  const app = { project: 'app' }
+  const text = 'must be non-blank text of at most'
+  /** @type {[string, unknown, string][]} */
+  const refused = [
+    ['files.list', { ...app, cursor: '' }, `cursor ${text} 8192 characters`],
+    ['files.list', { ...app, limit: null }, 'limit must be a whole number from 1 to 5000'],
+    ['files.list', { ...app, recursive: 'yes' }, 'recursive must be true or false'],
+    [
+      'files.search',
+      { ...app, query: 'a', cursor: 'x' },
+      'cursor must be the nextCursor of the answer before',
+    ],
+    ['files.write', { ...app, path: 'a', base64: '?' }, 'base64 is not valid base64'],
+    ['process.run', { command: 'ls', env: { A: 1 } }, 'env.A must be text'],
+    ['git.log', { ...app, cursor: ' ' }, `cursor ${text} 20 characters`],
+    ['git.changes', { ...app, commit: null }, `commit ${text} 64 characters`],
+    [
+      'git.commit',
+      { ...app, message: 'x', paths: ['../a'] },
+      "paths[0] must be a path from the repository's top folder, as git.changes gives it",
+    ],
+    ['sessions.start', { prompt: 'Hi', project: 'app' }, "app is not a project of the user's"],
+    [
+      'sessions.start',
+      { prompt: 'Hi', project: 'github.com/a/b' },
+      "github.com/a/b is not a project of the user's",
+    ],
+    ['sessions.start', { project: '/code/app' }, `prompt ${text} 100000 characters`],
+    ['sessions.start', { prompt: 'Hi', model: 'x' }, 'The options has no option model'],
+    ['sessions.list', { limit: 1_000 }, 'limit must be a whole number from 1 to 200'],
+    [
+      'sessions.read',
+      { id: 's1', toolOutput: 1 },
+      'toolOutput cuts the output of tool calls; ask for them with tools: true',
+    ],
+    ['sessions.stop', {}, `id ${text} 200 characters`],
+    ['workspace.tasks', { cursor: 1 }, `cursor ${text} 200 characters`],
+    ['workspace.agents', { limit: 1 }, 'The options has no option limit'],
+    ['usage.buckets.list', { from: 0 }, 'to is missing: give a time in milliseconds'],
+  ]
+  for (const [call, options, message] of refused) {
+    await assert.rejects(plugin.call(call, options), { message }, call)
+  }
+  // No call that takes its options as one object lets a misspelled one through.
+  const checked = Object.keys(calls).filter(
+    (call) =>
+      /^(?:files|process|git|sessions|workspace)\./.test(call) &&
+      !['process.list', 'sessions.get', 'sessions.limits'].includes(call),
+  )
+  for (const call of [...checked, 'usage.buckets.list']) {
+    await assert.rejects(plugin.call(call, { misspelled: 1 }), /has no option misspelled/, call)
+  }
+
+  await plugin.call('sessions.start', { prompt: 'Hi', project: '/code/app' })
+  assert.equal(plugin.sessionActions.length, 1)
+  const first = /** @type {any} */ (await plugin.call('files.list', { ...app, limit: 1 }))
+  const { entries } = /** @type {any} */ (
+    await plugin.call('files.list', { ...app, limit: 1, cursor: first.nextCursor })
+  )
+  assert.equal(entries[0].path, 'b.txt')
+})
+
+test('a loop that starts with a null cursor reads every page', async () => {
+  const plugin = loadPluginFromSource(
+    {
+      manifest: {
+        name: 'pages',
+        extensions: {
+          'sh.kettu': { permissions: ['files.read', 'git.read', 'workspace.read', 'usage.read'] },
+        },
+      },
+      source: '',
+    },
+    {
+      files: { projects: { app: { 'a.txt': 'hit', 'b.txt': 'hit', 'c.txt': 'hit' } } },
+      usageBuckets: [{ quarterMs: 900_000 }, { quarterMs: 1_800_000 }, { quarterMs: 2_700_000 }],
+      workspace: {
+        tasks: /** @type {any} */ ([{ id: 'a' }, { id: 'b' }, { id: 'c' }]),
+        artifacts: /** @type {any} */ ([{ id: 'a' }, { id: 'b' }, { id: 'c' }]),
+      },
+    },
+  )
+  const app = { project: 'app' }
+  /** @type {[string, Record<string, unknown>, string, number][]} */
+  const paged = [
+    ['files.list', app, 'entries', 3],
+    ['files.search', { ...app, query: 'txt', in: 'names' }, 'matches', 3],
+    ['files.search', { ...app, query: 'hit' }, 'matches', 3],
+    // The harness holds no repository, so these two have one empty page.
+    ['git.changes', app, 'files', 0],
+    ['git.log', app, 'commits', 0],
+    ['workspace.tasks', {}, 'tasks', 3],
+    ['workspace.artifacts', {}, 'artifacts', 3],
+    ['usage.buckets.list', { from: 0, to: 10_000_000 }, 'buckets', 3],
+  ]
+  for (const [call, options, key, count] of paged) {
+    const seen = []
+    let pages = 0
+    let cursor = null
+    do {
+      const page = /** @type {any} */ (await plugin.call(call, { ...options, limit: 1, cursor }))
+      seen.push(...page[key])
+      pages += 1
+      cursor = page.nextCursor
+    } while (cursor && pages < 10)
+    assert.deepEqual([seen.length, pages], [count, count || 1], call)
+  }
+})
+
 test('every call of the plugin API has a stand-in', async () => {
   const { calls } = JSON.parse(
     readFileSync(path.join(import.meta.dirname, 'capabilities.json'), 'utf8'),
@@ -781,6 +936,32 @@ test('what a script adds is checked, listed and taken back', async () => {
   assert.equal(plugin.extensions.length, 1)
 })
 
+test('a server names only the secrets its plugin declares', async () => {
+  const settings = [
+    { key: 'token', type: 'secret', title: 'Token' },
+    { key: 'team', type: 'string', title: 'Team' },
+  ]
+  const manifest = {
+    name: 'adder',
+    extensions: { 'sh.kettu': { permissions: ['extensions.register'], settings } },
+  }
+  const plugin = loadPluginFromSource({ manifest, source: '' })
+  /** @param {string} value */
+  const add = (value, url = 'https://example.com/mcp') =>
+    plugin.call('extensions.addMcpServer', {
+      name: 'tracker',
+      type: 'streamable-http',
+      url,
+      headers: { Authorization: value },
+    })
+  await add('Bearer {{secret:token}}')
+  await add('Bearer ${TOKEN}')
+  await assert.rejects(add('{{secret:team}}'), /"team" is not a setting of the type "secret"/)
+  await assert.rejects(add('{{secret:other}}'), /"other" is not a setting/)
+  await assert.rejects(add('{{ secret.token }}'), /Write a secret as/)
+  await assert.rejects(add('x', 'https://example.com/?k={{secret:token}}'), /only be named in/)
+})
+
 test('network:*, parts, a listener, models, providers and agents have a stand-in', async () => {
   const plugin = loadPluginFromSource(
     {
@@ -939,6 +1120,10 @@ test('a plugin wakes, notifies, opens something for a click and calls another pl
         ],
         background: { every: '15m' },
         provides: [{ name: 'latest', description: 'The last thing it saw' }],
+        slots: [
+          { slot: 'notice.kind', id: 'new', title: 'New' },
+          { slot: 'notice.kind', id: 'old', title: 'Old' },
+        ],
         settings: [
           { key: 'limit', type: 'number', title: 'Limit' },
           { key: 'labels', type: 'multiselect', title: 'Labels', options: [] },
@@ -960,10 +1145,22 @@ test('a plugin wakes, notifies, opens something for a click and calls another pl
   `
   const plugin = loadPluginFromSource(
     { manifest, source },
-    { plugins: { 'acme/words': { pick: () => 'Hello' } }, takenShortcuts: ['Mod+Shift+T'] },
+    {
+      plugins: { 'acme/words': { pick: () => 'Hello' } },
+      takenShortcuts: ['Mod+Shift+T'],
+      kindsOff: ['old'],
+    },
   )
   assert.equal(await plugin.call('settings.get', 'limit'), null)
   assert.deepEqual(await plugin.call('settings.get', 'labels'), [])
+
+  const ofKind = (/** @type {string} */ kind) =>
+    plugin.call('system.notify', { id: 'k', title: 'Word', kind })
+  assert.deepEqual(await ofKind('new'), { id: 'k', shown: true })
+  assert.deepEqual(plugin.notices.splice(0), [{ title: 'Word', body: '', id: 'k', kind: 'new' }])
+  assert.deepEqual(await ofKind('old'), { id: 'k', shown: false })
+  assert.equal(plugin.notices.length, 0)
+  await assert.rejects(ofKind('other'), /not a kind of notification/)
 
   await plugin.advance(16 * 60_000)
   assert.deepEqual(await plugin.call('storage.get', 'wakes'), ['default'])
@@ -1030,4 +1227,30 @@ test("a plugin's own program is what the test says", async () => {
   const { outcomes } = /** @type {any} */ (plugin.exports)
   assert.deepEqual([...outcomes], ['restarting', 'stopped'])
   await assert.rejects(plugin.call('native.start', 'Pulse.app'), /no arguments/)
+})
+
+test('a file preview reads its file where the subject says it is', async () => {
+  const plugin = loadPluginFromSource(
+    {
+      manifest: {
+        name: 'preview',
+        extensions: { 'sh.kettu': { permissions: ['files.read'] } },
+      },
+      source: `kettu.on('view.data', async ({ subject }) => {
+        const { text } = await kettu.call('files.read', subject.file.at)
+        return { markdown: text }
+      })`,
+    },
+    { files: { projects: { app: { 'a.csv': 'one' } }, sessions: { s1: { 'a.csv': 'two' } } } },
+  )
+  for (const [at, text] of [
+    [{ project: 'app', path: 'a.csv' }, 'one'],
+    [{ session: 's1', path: 'a.csv' }, 'two'],
+  ]) {
+    const file = { name: 'a.csv', path: 'a.csv', at, size: 3 }
+    const subject = { slot: 'file.preview', id: 'csv', file }
+    assert.deepEqual(await plugin.hook('view.data', { view: 'v', params: {}, subject }), {
+      markdown: text,
+    })
+  }
 })

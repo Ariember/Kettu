@@ -1,4 +1,5 @@
 import type { ActiveControl, SurfaceControl } from './control'
+import { cutText } from './whole-text'
 
 /** Where the page sits in the window, in device-independent pixels. */
 export interface BrowserBounds {
@@ -463,7 +464,7 @@ export function sessionBrowserTabsOf(
     url: normalizeSessionTabUrl(tab.url),
     title:
       typeof tab.title === 'string' && tab.title.length > 0
-        ? tab.title.slice(0, SESSION_BROWSER_TAB_LIMITS.title)
+        ? cutText(tab.title, SESSION_BROWSER_TAB_LIMITS.title)
         : null,
     active: tab.id === state.selected,
     by: tab.by === 'agent' ? 'agent' : 'user',

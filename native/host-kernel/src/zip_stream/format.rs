@@ -1,9 +1,8 @@
 //! ZIP and ZIP64 wire-format encoding helpers for streaming archives.
 //!
 //! Emits STORE + UTF-8 (0x0800) + Data Descriptor (0x0008 for regular files) records,
-//! automatically promoting descriptors, central directory extra fields (0x0001), and
-//! end-of-central-directory records to ZIP64 when counts, sizes, or offsets reach
-//! ZIP64 thresholds.
+//! with descriptor widths fixed by the local header and central directory records
+//! based on the actual sizes and offsets.
 
 use time::{OffsetDateTime, UtcOffset};
 
@@ -38,6 +37,7 @@ pub(super) struct CentralDirRecord {
     pub size: u64,
     pub local_header_offset: u64,
     pub is_dir: bool,
+    pub zip64: bool,
 }
 
 // ZIP stores local wall-clock fields, including the UTC offset in effect at
@@ -71,6 +71,7 @@ pub(super) fn write_local_header(
     dos_time: u16,
     dos_date: u16,
     archive_path: &str,
+    zip64: bool,
 ) -> Result<usize, ZipStreamError> {
     let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
         ZipStreamError::archive(
@@ -79,25 +80,43 @@ pub(super) fn write_local_header(
             format!("Archive entry path exceeds 65,535 UTF-8 bytes at \"{archive_path}\""),
         )
     })?;
-    let total = 30 + name_bytes.len();
+    let version = if zip64 {
+        ZIP_VERSION_64
+    } else {
+        ZIP_VERSION_CLASSIC
+    };
+    let size_field = if zip64 { u32::MAX } else { 0 };
+    let extra_len: u16 = if zip64 { 20 } else { 0 };
+    let total = 30 + name_bytes.len() + usize::from(extra_len);
     out.reserve(total);
     out.extend_from_slice(&ZIP_LOCAL_SIGNATURE.to_le_bytes());
-    out.extend_from_slice(&ZIP_VERSION_CLASSIC.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&ZIP_METHOD_STORE.to_le_bytes());
     out.extend_from_slice(&dos_time.to_le_bytes());
     out.extend_from_slice(&dos_date.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // crc32 in data descriptor
-    out.extend_from_slice(&0u32.to_le_bytes()); // compressed size in data descriptor
-    out.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size in data descriptor
+    out.extend_from_slice(&size_field.to_le_bytes()); // compressed size
+    out.extend_from_slice(&size_field.to_le_bytes()); // uncompressed size
     out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+    out.extend_from_slice(&extra_len.to_le_bytes());
     out.extend_from_slice(name_bytes);
+    if zip64 {
+        // Sequential readers use this field to choose the descriptor width before seeing its sizes.
+        out.extend_from_slice(&ZIP64_EXTRA_HEADER_ID.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&[0; 16]);
+    }
     Ok(total)
 }
 
-pub(super) fn write_data_descriptor(out: &mut Vec<u8>, crc32: u32, size: u64) -> usize {
-    if size >= ZIP64_SIZE_LIMIT {
+pub(super) fn write_data_descriptor(
+    out: &mut Vec<u8>,
+    crc32: u32,
+    size: u64,
+    zip64: bool,
+) -> usize {
+    if zip64 {
         out.reserve(24);
         out.extend_from_slice(&ZIP_DATA_DESCRIPTOR_SIGNATURE.to_le_bytes());
         out.extend_from_slice(&crc32.to_le_bytes());
@@ -127,7 +146,7 @@ pub(super) fn write_central_header(
     let extra_data_len: u16 =
         (if need_size_64 { 16 } else { 0 }) + (if need_offset_64 { 8 } else { 0 });
     let extra_len: u16 = if need_zip64 { 4 + extra_data_len } else { 0 };
-    let version = if need_zip64 {
+    let version = if need_zip64 || rec.zip64 {
         ZIP_VERSION_64
     } else {
         ZIP_VERSION_CLASSIC
@@ -273,7 +292,7 @@ mod tests {
     fn encodes_data_descriptors_across_zip64_threshold() {
         let mut small = Vec::new();
         assert_eq!(
-            write_data_descriptor(&mut small, 0x1122_3344, 0xffff_fffe),
+            write_data_descriptor(&mut small, 0x1122_3344, 0xffff_fffe, false),
             16
         );
         assert_eq!(small.len(), 16);
@@ -284,7 +303,10 @@ mod tests {
 
         let big_size = 0x1_0000_0005u64;
         let mut big = Vec::new();
-        assert_eq!(write_data_descriptor(&mut big, 0x1122_3344, big_size), 24);
+        assert_eq!(
+            write_data_descriptor(&mut big, 0x1122_3344, big_size, true),
+            24
+        );
         assert_eq!(big.len(), 24);
         assert_eq!(read_u32(&big, 0), ZIP_DATA_DESCRIPTOR_SIGNATURE);
         assert_eq!(read_u32(&big, 4), 0x1122_3344);
@@ -310,6 +332,7 @@ mod tests {
                 size: big_size,
                 local_header_offset: big_offset,
                 is_dir: false,
+                zip64: true,
             },
         )
         .unwrap();
@@ -338,6 +361,7 @@ mod tests {
                 size: 128,
                 local_header_offset: big_offset,
                 is_dir: false,
+                zip64: false,
             },
         )
         .unwrap();

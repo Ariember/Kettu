@@ -2,6 +2,9 @@
 // tarball to fetch, the tarball read in memory with the commit it was made from, and its entries
 // checked before any is written: no link, nothing outside its folder, and bounded in count and size.
 
+import { hostFetch } from '../network'
+import type { HostMessage } from '../i18n'
+import { downloadFailure } from '../download-failure'
 import { LocalizedError } from '../localized-error'
 import { NativeArchiveError, openTarBuffer, type NativeTarReaderHandle } from '../native-archive'
 
@@ -73,7 +76,7 @@ const HEAD_TIMEOUT_MS = 15_000
  */
 export async function branchHead(
   source: { owner: string; repo: string; branch: string },
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<BranchHead> {
   const url = `https://api.github.com/repos/${source.owner}/${source.repo}/commits/${encodeURIComponent(source.branch)}`
   let response: Response
@@ -123,11 +126,20 @@ export interface Tarball {
 // An entity tag as HTTP writes one, short enough to keep.
 const ETAG = /^(W\/)?"[\x21\x23-\x7e]{1,256}"$/
 
+/** The error for a request to GitHub that nothing, or not everything, came back for. */
+export function unreachable(error: unknown, url: string, answer?: Response): LocalizedError {
+  const { message, log } = downloadFailure(error, url, answer)
+  return new LocalizedError(
+    { key: 'marketSkills.github.unreachable', params: { reason: message } },
+    { cause: error, logParams: { reason: log } },
+  )
+}
+
 /** Downloads a tarball, refusing one larger than the limit. */
 export async function downloadTarball(
   url: string,
   limits: TarLimits,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<Buffer> {
   return (await fetchTarball(url, limits, null, fetcher))!.gz
 }
@@ -140,7 +152,7 @@ export async function fetchTarball(
   url: string,
   limits: TarLimits,
   etag: string | null,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<{ gz: Buffer; etag: string | null } | null> {
   const known = etag !== null && ETAG.test(etag) ? etag : null
   const signal = AbortSignal.timeout(limits.timeoutMs)
@@ -158,10 +170,7 @@ export async function fetchTarball(
         { cause: error },
       )
     }
-    throw new LocalizedError(
-      { key: 'marketSkills.github.unreachable', params: { reason: (error as Error).message } },
-      { cause: error },
-    )
+    throw unreachable(error, url)
   }
   if (known && response.status === 304) return null
   if (response.status === 404) {
@@ -199,7 +208,8 @@ export async function fetchTarball(
         { cause: error },
       )
     }
-    throw error
+    if (error instanceof LocalizedError) throw error
+    throw unreachable(error, url, response)
   }
   const given = response.headers.get('etag')
   return { gz: Buffer.concat(chunks), etag: given !== null && ETAG.test(given) ? given : null }
@@ -320,15 +330,39 @@ export interface FolderLimits {
  * The files of one folder of the archive, by their paths inside it. Throws when the folder holds a
  * link or is past the limits.
  */
-export function folderFiles(tarball: Tarball, folder: string, limits: FolderLimits): TarFile[] {
+export function folderFiles(
+  tarball: Tarball,
+  folder: string,
+  limits: FolderLimits | null,
+): TarFile[] {
   return folderEntries(tarball, folder, limits, (file) => file.data.length)
 }
 
-/** As `folderFiles`, for any list of a repository's files that knows how large each is. */
+/** Which of the limits the files of a folder are over; null for neither. */
+export type OverLimit = keyof FolderLimits
+
+export function overLimit<F>(
+  files: readonly F[],
+  limits: FolderLimits,
+  size: (file: F) => number,
+): OverLimit | null {
+  if (files.length > limits.files) return 'files'
+  return files.reduce((sum, file) => sum + size(file), 0) > limits.bytes ? 'bytes' : null
+}
+
+export const limitMessage = (over: OverLimit, limits: FolderLimits): HostMessage =>
+  over === 'files'
+    ? { key: 'marketSkills.tooManyFiles', params: { count: limits.files } }
+    : { key: 'marketSkills.tooLarge', params: { mb: mb(limits.bytes) } }
+
+/**
+ * As `folderFiles`, for any list of a repository's files that knows how large each is; without
+ * limits, a folder of any size.
+ */
 export function folderEntries<F extends { path: string }>(
   archive: { files: readonly F[]; links: readonly string[] },
   folder: string,
-  limits: FolderLimits,
+  limits: FolderLimits | null,
   size: (file: F) => number,
 ): F[] {
   const prefix = folder === '' ? '' : `${folder}/`
@@ -339,12 +373,7 @@ export function folderEntries<F extends { path: string }>(
   const files = archive.files
     .filter((file) => file.path.startsWith(prefix))
     .map((file) => ({ ...file, path: file.path.slice(prefix.length) }))
-  if (files.length > limits.files) {
-    throw new LocalizedError({ key: 'marketSkills.tooManyFiles', params: { count: limits.files } })
-  }
-  const bytes = files.reduce((sum, file) => sum + size(file), 0)
-  if (bytes > limits.bytes) {
-    throw new LocalizedError({ key: 'marketSkills.tooLarge', params: { mb: mb(limits.bytes) } })
-  }
+  const over = limits && overLimit(files, limits, size)
+  if (limits && over) throw new LocalizedError(limitMessage(over, limits))
   return files
 }

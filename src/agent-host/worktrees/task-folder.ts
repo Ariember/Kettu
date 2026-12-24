@@ -6,6 +6,7 @@ import { WORKTREE_DEFAULT_REPO_LIMIT } from '@shared/git'
 import type { HostTargetProject } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
 import { folderName, isInside, pathKey, samePath } from '../paths'
+import { AGENT_DIR_MAX_BYTES, AGENT_DIR_MAX_FILES, type AgentDirCopy } from './agent-copies'
 import { insideRoot } from './names'
 import {
   nativeCountContainerExtraFiles,
@@ -573,6 +574,7 @@ export interface ShareEntriesResult {
   linked: string[]
   copied: string[]
   failed: string[]
+  agentCopies: AgentDirCopy[]
 }
 
 /**
@@ -615,13 +617,13 @@ export interface AgentDirCopyLimits {
   maxDepth?: number
 }
 
-export const DEFAULT_AGENT_DIR_MAX_BYTES = 10 * 1024 * 1024
-export const DEFAULT_AGENT_DIR_MAX_FILES = 500
+export const DEFAULT_AGENT_DIR_MAX_BYTES = AGENT_DIR_MAX_BYTES
+export const DEFAULT_AGENT_DIR_MAX_FILES = AGENT_DIR_MAX_FILES
 export const DEFAULT_AGENT_DIR_MAX_DEPTH = 16
 
 /**
  * Shares non-repository top-level files and folders from a plain project directory into its
- * mapped location inside a task folder. Uses symlinks on POSIX; on Windows, materializes known
+ * mapped location inside a task folder. Links entries except .agents on POSIX. Windows copies known
  * lightweight agent config/skill directories (within size/file-count/depth guardrails, falling
  * back to directory junctions if exceeded) and uses directory junctions + file copies for the
  * rest. Failures are logged and never abort worktree creation.
@@ -657,6 +659,7 @@ export async function sharePlainProjectEntries(input: {
     linked: res.linked,
     copied: res.copied,
     failed: res.failed,
+    agentCopies: res.agentCopies,
   }
 }
 
@@ -719,6 +722,7 @@ export function countContainerExtraFiles(input: {
   containerRoot: string
   repositoryPaths: readonly string[]
   platform: Platform
+  agentCopies?: readonly AgentDirCopy[]
   sharedRoot?: { sourceDir: string; targetDir: string }
   shareMode?: 'posix' | 'win32'
 }): Promise<number> {
@@ -726,6 +730,7 @@ export function countContainerExtraFiles(input: {
     containerRoot: input.containerRoot,
     repositoryPaths: [...input.repositoryPaths],
     platform: input.platform,
+    ...(input.agentCopies === undefined ? {} : { agentCopies: input.agentCopies }),
     ...(input.sharedRoot === undefined ? {} : { sharedRoot: input.sharedRoot }),
     ...(input.shareMode === undefined ? {} : { shareMode: input.shareMode }),
   })

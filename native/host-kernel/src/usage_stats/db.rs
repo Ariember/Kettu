@@ -1,5 +1,5 @@
 //! Native SQLite usage database owned by the usage worker thread.
-//! Handles schema v1..v9 migrations, corruption recovery, embedded model pricing,
+//! Handles schema v1..v10 migrations, corruption recovery, embedded model pricing,
 //! transactional row upserts with `keeps_newer` deduplication and quarter-hour
 //! bucket accounting, gap settling, bucket paging, WAL folding, time-window/clock-zone/
 //! drill-down summaries, per-turn usage lookups, and bounded incremental freelist reclamation.
@@ -24,7 +24,7 @@ use crate::usage_stats::pricing::{
     resolve_static_agy_placeholder,
 };
 
-pub(crate) const SCHEMA_VERSION: i64 = 9;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 pub(crate) const QUARTER_MS: i64 = 900_000;
 const GAP_PREFIX: &str = "claude-gap:";
 const HIDDEN_PREFIX: &str = "hidden-gap:";
@@ -80,7 +80,8 @@ const SCHEMA_SQL: &str = "
     cache_write INTEGER NOT NULL,
     cache_write_1h INTEGER NOT NULL,
     turn        INTEGER NOT NULL,
-    cost        REAL
+    cost        REAL,
+    model_turn  INTEGER NOT NULL DEFAULT 0
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX usage_by_agent ON usage (source, agent_id);
   CREATE TABLE buckets (
@@ -99,6 +100,7 @@ const SCHEMA_SQL: &str = "
     cache_write_1h INTEGER NOT NULL,
     turns       INTEGER NOT NULL,
     cost        REAL NOT NULL DEFAULT 0,
+    model_turns INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (quarter, source, agent_id, model, project, reported)
   ) STRICT, WITHOUT ROWID;
   CREATE TABLE cursors (
@@ -344,7 +346,8 @@ const SUMS_SQL: &str = "
     ELSE b.input + b.output + b.reasoning + b.cache_read + b.cache_write END) AS unpriced_tokens,
   SUM(CASE WHEN COALESCE(p.model, pd.model) IS NOT NULL
     THEN b.cache_read * (COALESCE(p.input, pd.input) - COALESCE(p.cache_read, pd.cache_read))
-    ELSE 0 END) AS cache_saved
+    ELSE 0 END) AS cache_saved,
+  SUM(b.model_turns) AS model_turns
 ";
 
 const FILTER_WHERE_SQL: &str = "
@@ -480,10 +483,10 @@ struct Parts {
 }
 
 impl Parts {
-    fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> Self {
+    fn from_row(row: &rusqlite::Row<'_>, offset: usize, by_model: bool) -> Self {
         Self {
             requests: read_f64(row, offset),
-            turns: read_f64(row, offset + 1),
+            turns: read_f64(row, offset + if by_model { 10 } else { 1 }),
             input: read_f64(row, offset + 2),
             output: read_f64(row, offset + 3),
             reasoning: read_f64(row, offset + 4),
@@ -527,11 +530,12 @@ struct StoredUsageRow {
     cache_write: i64,
     cache_write_1h: i64,
     turn: i64,
+    model_turn: i64,
     cost: Option<f64>,
 }
 
 const SELECT_USAGE_COLS: &str = "key, source, agent_id, session_id, project, model, at, input, \
-    output, reasoning, cache_read, cache_write, cache_write_1h, turn, cost";
+    output, reasoning, cache_read, cache_write, cache_write_1h, turn, cost, model_turn";
 
 impl StoredUsageRow {
     fn from_row(r: &rusqlite::Row<'_>) -> Self {
@@ -551,6 +555,7 @@ impl StoredUsageRow {
             cache_write_1h: r.get::<_, i64>(12).unwrap_or(0),
             turn: r.get::<_, i64>(13).unwrap_or(0),
             cost: read_opt_f64(r, 14),
+            model_turn: r.get::<_, i64>(15).unwrap_or(0),
         }
     }
 }
@@ -791,6 +796,7 @@ fn gap_rows_of(
             cache_write: p.cache_write,
             cache_write_1h: p.cache_write_1h,
             turn: 0,
+            model_turn: 0,
             cost: None,
         })
         .collect()
@@ -1220,6 +1226,65 @@ fn upgrade_to_v9(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+// A recorded turn shares a key prefix across models. Keep old bucket totals when the
+// originating rows were pruned or their keys no longer identify the turn.
+fn upgrade_to_v10(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "usage", "model_turn")? {
+        conn.execute_batch("ALTER TABLE usage ADD COLUMN model_turn INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !has_column(conn, "buckets", "model_turns")? {
+        conn.execute_batch(
+            "ALTER TABLE buckets ADD COLUMN model_turns INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    conn.execute_batch(
+        "UPDATE usage SET model_turn = turn WHERE turn <> 0;
+         UPDATE buckets SET model_turns = turns WHERE turns <> 0;",
+    )?;
+    let mut recorded = conn.prepare(
+        "WITH recorded AS (
+           SELECT *, substr(key, 1, length(key) - length(model)) AS turn_key FROM usage
+           WHERE source = 'kettu' AND key GLOB 'ob:*'
+             AND substr(key, length(key) - length(model)) = ':' || model
+         )
+         SELECT key, turn_key, model, agent_id, COALESCE(project, ''), at, cost IS NOT NULL
+         FROM recorded
+         WHERE turn_key IN (
+           SELECT turn_key FROM recorded GROUP BY turn_key HAVING COUNT(*) > 1 AND SUM(turn) = 1
+         )
+         ORDER BY turn_key, turn DESC, key",
+    )?;
+    let mut mark = conn.prepare("UPDATE usage SET model_turn = 1 WHERE key = ?")?;
+    let mut count = conn.prepare(
+        "UPDATE buckets SET model_turns = model_turns + 1
+         WHERE quarter = ? AND source = 'kettu' AND agent_id = ? AND model = ? AND project = ?
+           AND reported = ?",
+    )?;
+    let mut rows = recorded.query([])?;
+    let mut turn = String::new();
+    let mut models = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(1)?;
+        if key != turn {
+            models.clear();
+            turn = key;
+        }
+        // The first row already counts. Older aliases of its model count only once.
+        let model: String = row.get(2)?;
+        if models.insert(canonical_model(&model)) && models.len() > 1 {
+            mark.execute([row.get::<_, String>(0)?])?;
+            count.execute(params![
+                quarter_of(row.get::<_, f64>(5)?),
+                row.get::<_, String>(3)?,
+                model,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(6)?,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 fn reclaim_conn(conn: &Connection, pages: i64) -> rusqlite::Result<NativeUsageReclaimResult> {
     let auto_vacuum = pragma_i64(conn, "auto_vacuum")?;
     let before = pragma_i64(conn, "freelist_count")?;
@@ -1254,6 +1319,7 @@ struct BucketDelta<'a> {
     cache_write: i64,
     cache_write_1h: i64,
     turn: i64,
+    model_turn: i64,
     cost: Option<f64>,
 }
 
@@ -1267,8 +1333,8 @@ fn apply_bucket(conn: &Connection, delta: &BucketDelta<'_>, sign: i64) -> rusqli
     };
     let mut add_stmt = conn.prepare_cached(
         "INSERT INTO buckets (quarter, source, agent_id, model, project, reported, rows, input, output, \
-           reasoning, cache_read, cache_write, cache_write_1h, turns, cost) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+           reasoning, cache_read, cache_write, cache_write_1h, turns, cost, model_turns) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (quarter, source, agent_id, model, project, reported) DO UPDATE SET \
            rows = rows + excluded.rows, \
            input = input + excluded.input, \
@@ -1278,6 +1344,7 @@ fn apply_bucket(conn: &Connection, delta: &BucketDelta<'_>, sign: i64) -> rusqli
            cache_write = cache_write + excluded.cache_write, \
            cache_write_1h = cache_write_1h + excluded.cache_write_1h, \
            turns = turns + excluded.turns, \
+           model_turns = model_turns + excluded.model_turns, \
            cost = cost + excluded.cost",
     )?;
     add_stmt.execute(params![
@@ -1296,6 +1363,7 @@ fn apply_bucket(conn: &Connection, delta: &BucketDelta<'_>, sign: i64) -> rusqli
         sign * delta.cache_write_1h,
         sign * delta.turn,
         cost_val,
+        sign * delta.model_turn,
     ])?;
     if sign < 0 {
         let mut drop_stmt = conn.prepare_cached(
@@ -1343,6 +1411,7 @@ pub struct NativeUsageRowInput {
     pub cache_write: f64,
     pub cache_write_hour: f64,
     pub turn: u32,
+    pub model_turn: Option<u32>,
     pub cost: Option<f64>,
     pub copied: Option<bool>,
 }
@@ -1724,6 +1793,9 @@ impl NativeUsageDb {
             if from <= 8 {
                 upgrade_to_v9(conn)?;
             }
+            if from <= 9 {
+                upgrade_to_v10(conn)?;
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             Ok(())
         })();
@@ -1847,8 +1919,8 @@ impl NativeUsageDb {
         let cost = sanitize_row_cost(row.cost);
         let mut ins = conn.prepare_cached(
             "INSERT INTO usage (key, source, agent_id, session_id, project, model, at, input, output, \
-               reasoning, cache_read, cache_write, cache_write_1h, turn, cost) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               reasoning, cache_read, cache_write, cache_write_1h, turn, cost, model_turn) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?;
         ins.execute(params![
             &row.key,
@@ -1866,6 +1938,7 @@ impl NativeUsageDb {
             row.cache_write_1h,
             row.turn,
             cost,
+            row.model_turn,
         ])?;
         apply_bucket(
             conn,
@@ -1882,6 +1955,7 @@ impl NativeUsageDb {
                 cache_write: row.cache_write,
                 cache_write_1h: row.cache_write_1h,
                 turn: row.turn,
+                model_turn: row.model_turn,
                 cost,
             },
             1,
@@ -1906,6 +1980,7 @@ impl NativeUsageDb {
                 cache_write: row.cache_write,
                 cache_write_1h: row.cache_write_1h,
                 turn: row.turn,
+                model_turn: row.model_turn,
                 cost: row.cost,
             },
             -1,
@@ -2161,6 +2236,7 @@ impl NativeUsageDb {
                 let cache_write = row.cache_write.trunc() as i64;
                 let cache_write_1h = row.cache_write_hour.trunc() as i64;
                 let turn = i64::from(row.turn);
+                let model_turn = i64::from(row.model_turn.unwrap_or(row.turn));
 
                 let existing: Option<StoredUsageRow> = {
                     let sql = format!("SELECT {SELECT_USAGE_COLS} FROM usage WHERE key = ?");
@@ -2185,6 +2261,7 @@ impl NativeUsageDb {
                         cache_write,
                         cache_write_1h,
                         turn,
+                        model_turn,
                         cost,
                     };
                     Self::insert_stored_row(conn, &mut self.known_models, &inserted)?;
@@ -2234,7 +2311,7 @@ impl NativeUsageDb {
                 let mut upd = conn.prepare_cached(
                     "UPDATE usage SET agent_id = ?, session_id = ?, project = ?, model = ?, at = ?, \
                        input = ?, output = ?, reasoning = ?, cache_read = ?, cache_write = ?, \
-                       cache_write_1h = ?, turn = ?, cost = ? \
+                       cache_write_1h = ?, turn = ?, cost = ?, model_turn = ? \
                      WHERE key = ?",
                 )?;
                 upd.execute(params![
@@ -2251,6 +2328,7 @@ impl NativeUsageDb {
                     cache_write_1h,
                     turn,
                     cost,
+                    model_turn,
                     &row.key,
                 ])?;
                 apply_bucket(
@@ -2268,6 +2346,7 @@ impl NativeUsageDb {
                         cache_write: previous.cache_write,
                         cache_write_1h: previous.cache_write_1h,
                         turn: previous.turn,
+                        model_turn: previous.model_turn,
                         cost: previous.cost,
                     },
                     -1,
@@ -2287,6 +2366,7 @@ impl NativeUsageDb {
                         cache_write,
                         cache_write_1h,
                         turn,
+                        model_turn,
                         cost,
                     },
                     1,
@@ -2451,7 +2531,7 @@ impl NativeUsageDb {
                 ])?;
                 let mut out = Vec::new();
                 while let Some(r) = rows.next()? {
-                    let p = Parts::from_row(r, 6);
+                    let p = Parts::from_row(r, 6, false);
                     out.push(NativeBucketRow {
                         quarter: r.get::<_, i64>(0).unwrap_or(0) as f64,
                         source: if read_str(r, 1) == "log" {
@@ -2589,7 +2669,11 @@ impl NativeUsageDb {
                             continue;
                         }
                         let quarter = row.get::<_, i64>(0).unwrap_or(0);
-                        raw_rows.push((quarter, agent_id, Parts::from_row(row, 3)));
+                        raw_rows.push((
+                            quarter,
+                            agent_id,
+                            Parts::from_row(row, 3, model_flag.is_some()),
+                        ));
                     }
                 } else {
                     let sql = format!(
@@ -2607,7 +2691,11 @@ impl NativeUsageDb {
                             continue;
                         }
                         let quarter = row.get::<_, i64>(0).unwrap_or(0);
-                        raw_rows.push((quarter, agent_id, Parts::from_row(row, 3)));
+                        raw_rows.push((
+                            quarter,
+                            agent_id,
+                            Parts::from_row(row, 3, model_flag.is_some()),
+                        ));
                     }
                 }
 
@@ -2668,7 +2756,7 @@ impl NativeUsageDb {
                         return;
                     }
                     let model = canonical_model(&read_str(row, 2));
-                    let p = Parts::from_row(row, 3);
+                    let p = Parts::from_row(row, 3, true);
                     let key = (agent_id.clone(), model.clone());
                     if let Some(&idx) = model_map.get(&key) {
                         let existing = &mut models[idx];
@@ -2752,7 +2840,7 @@ impl NativeUsageDb {
                     } else {
                         Some(raw_proj)
                     };
-                    let p = Parts::from_row(row, 3);
+                    let p = Parts::from_row(row, 3, model_flag.is_some());
                     let key = format!("{agent_id}\n{}", project.as_deref().unwrap_or(""));
                     if let Some(&idx) = proj_map.get(&key) {
                         let existing = &mut projects[idx];
@@ -2843,7 +2931,7 @@ impl NativeUsageDb {
                             return;
                         }
                         let hour = row.get::<_, i64>(0).unwrap_or(0) as u32;
-                        let p = Parts::from_row(row, 3);
+                        let p = Parts::from_row(row, 3, model_flag.is_some());
                         let key = (hour, agent_id.clone());
                         if let Some(&idx) = hour_map.get(&key) {
                             let existing = &mut hours[idx];
@@ -2958,7 +3046,7 @@ impl NativeUsageDb {
                 if sources.get(&agent_id).is_none_or(|s| s != &source) {
                     continue;
                 }
-                let p = Parts::from_row(row, 2);
+                let p = Parts::from_row(row, 2, false);
                 if let Some(&idx) = index.get(&agent_id) {
                     agents[idx].1.add(&p);
                 } else {
@@ -3307,6 +3395,7 @@ impl NativeUsageDb {
                         key,
                         source: "log".to_string(),
                         turn: 0,
+                        model_turn: 0,
                         ..row
                     };
                     Self::insert_stored_row(conn, &mut self.known_models, &inserted)?;
@@ -3689,6 +3778,7 @@ mod tests {
                         cache_write: 0.0,
                         cache_write_hour: 0.0,
                         turn: 0,
+                        model_turn: None,
                         cost: None,
                         copied: None,
                     },
@@ -3707,6 +3797,7 @@ mod tests {
                         cache_write: 0.0,
                         cache_write_hour: 0.0,
                         turn: 0,
+                        model_turn: None,
                         cost: Some(0.05),
                         copied: None,
                     },

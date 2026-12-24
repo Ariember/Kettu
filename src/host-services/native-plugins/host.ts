@@ -11,13 +11,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   compareNativePluginVersions,
+  REMOTE_DESKTOP_PLUGIN_ID,
   DYNAMIC_ISLAND_PLUGIN_ID,
   isNativePluginCompatible,
   isNativePluginId,
   NATIVE_PLUGIN_HANDSHAKE_TYPE,
   nativePluginPlatformLabel,
   nativePluginUsesStreamBus,
-  REMOTE_DESKTOP_PLUGIN_ID,
   type NativePluginFailureReason,
   type NativePluginHandshakeFrame,
   type NativePluginId,
@@ -38,12 +38,12 @@ import {
   PLUGIN_STREAM_TOKEN_BYTES,
 } from '@shared/plugin-stream-bus'
 import type { PluginRecallList } from '@shared/plugin-recalls'
-import { REMOTE_DESKTOP_IPC_PROTOCOL_VERSION } from '@shared/remote-desktop'
 import { ISLAND_PROTOCOL, MAX_LINE_BYTES } from '../island/protocol'
 import { readJsonFile, quarantineFile, writeFileAtomic } from '../json-file'
 import type { Logger } from '../log'
+import { forgetUnread, isUnread, noteUnread } from '../unread-files'
+import { REMOTE_DESKTOP_IPC_PROTOCOL_VERSION } from '@shared/remote-desktop'
 import { DOWNLOADS_URL } from '../update-sources'
-import { materializeRemoteDesktopHelperApp } from './helper-app'
 import {
   canReadFile,
   fetchSignedChannelManifest,
@@ -53,13 +53,20 @@ import {
   NativePluginError,
   pluginBinaryPath,
   pluginRootDir,
+  recoverVersions,
   PLUGINS_GITHUB_RELEASES_URL,
   rollbackNativePluginVersion,
   selectCompatibleChannelRelease,
   type DownloadRouteOptions,
   type NativePluginFetcher,
 } from './manifest'
-import { nativeRecallFields, NativeRecalls, type NativeRecallFields } from './recalls'
+import {
+  nativeRecallFields,
+  NativeRecalls,
+  stopInTime,
+  type NativeRecallFields,
+  type NativeRecallPatch,
+} from './recalls'
 
 /** 受管持久化清单文件名。 */
 const REGISTRY_FILE = 'registry.json'
@@ -73,10 +80,6 @@ export const NATIVE_PLUGIN_MAX_BAD_LINES = 5
 
 /** 官方 Dynamic Island 原生二进制默认预估体积（实际安装后会更新为磁盘精确大小）。 */
 const DEFAULT_ISLAND_SIZE_BYTES = 1_363_149
-/** Estimated size for the Remote Desktop helper binary prior to download. */
-const DEFAULT_REMOTE_DESKTOP_SIZE_BYTES = 2_400_000
-/** Development environment override pointing to a local Remote Desktop helper binary. */
-export const REMOTE_DESKTOP_BIN_ENV = 'KETTU_REMOTE_DESKTOP_BIN'
 
 /** 受管子进程的最小抽象接口，便于通用守护和单测替换。 */
 export interface ManagedNativeProcess {
@@ -773,17 +776,9 @@ function emptyStoredEntry(): StoredNativePluginEntry {
   }
 }
 
-/** Default version for the independent Remote Desktop plugin channel. */
+/** Dynamic Island 独立发版通道的首个默认版本号（不再绑定 Kettu 主版本号）。 */
 export const DEFAULT_REMOTE_DESKTOP_VERSION = '1.0.0'
-
-/** Resolves the optional local dev override binary path from `KETTU_REMOTE_DESKTOP_BIN`. */
-export function resolveRemoteDesktopDevBinary(env: NodeJS.ProcessEnv = process.env): string | null {
-  const raw = env[REMOTE_DESKTOP_BIN_ENV]?.trim()
-  if (!raw) return null
-  return existsSync(raw) ? raw : null
-}
-
-/** Built-in catalog entry for the official Tier 3 Remote Desktop native plugin. */
+const DEFAULT_REMOTE_DESKTOP_SIZE_BYTES = 2_400_000
 export function createRemoteDesktopManifestEntry(
   pluginVersion: string = DEFAULT_REMOTE_DESKTOP_VERSION,
   platform: NodeJS.Platform = process.platform,
@@ -843,81 +838,6 @@ export function createRemoteDesktopManifestEntry(
   }
 }
 
-/** Default permissions & security metadata for Remote Desktop. */
-function remoteDesktopPermissions(
-  entry: NativePluginManifestEntry,
-  sha256Verified: boolean,
-  platform: NodeJS.Platform,
-): NativePluginPermissionInfo {
-  const tccPermissions = platform === 'darwin' ? ['Screen Recording', 'Accessibility'] : []
-  return {
-    transport: 'stdio-json',
-    tccPermissions,
-    notarized: entry.notarized ?? true,
-    sha256Verified,
-    signingIdentity: entry.signingIdentity ?? 'KettuAI · Team 5PY8L3B2PV',
-    summary:
-      'Streams your displays and injects mouse and keyboard input only when explicitly enabled on this computer. Isolated in its own helper bundle with an always-visible top indicator.',
-    locales: {
-      en: {
-        title: 'Screen capture & input control · Local opt-in required',
-        description:
-          'Captures displays and injects mouse and keyboard input only while enabled locally on this computer and authorized in system settings. Paired devices cannot turn it on remotely.',
-      },
-      'zh-CN': {
-        title: '屏幕采集与键鼠控制 · 仅限本机手动开启',
-        description:
-          '仅在你本机明确开启并授予系统权限后才采集屏幕与注入键鼠输入；远端已配对设备无法代为开启。',
-      },
-    },
-  }
-}
-
-/** Default "Where it shows up" rows for Remote Desktop. */
-function remoteDesktopWhere(
-  installed: boolean,
-  enabled: boolean,
-  runState: NativePluginRunState,
-): NativePluginWhereDescriptor[] {
-  const active = installed && enabled && runState.state === 'running'
-  return [
-    {
-      id: 'sidebar-host-menu',
-      icon: 'laptop',
-      title: 'Host menu & Remote access',
-      titles: {
-        en: 'Host menu & Remote access',
-        'zh-CN': '侧边栏主机菜单与远程访问',
-      },
-      description:
-        'Adds an "Open Remote Desktop" action on this host for your paired desktop, web, and mobile devices.',
-      descriptions: {
-        en: 'Adds an "Open Remote Desktop" action on this host for your paired desktop, web, and mobile devices.',
-        'zh-CN': '在已配对桌面、网页与移动设备的主机菜单和设置页中展示“打开远程桌面”入口。',
-      },
-      badge: installed && enabled ? 'active' : 'off',
-    },
-    {
-      id: 'top-indicator',
-      icon: 'bell',
-      title: 'Top-of-screen indicator',
-      titles: {
-        en: 'Top-of-screen indicator',
-        'zh-CN': '屏幕顶部常驻状态条',
-      },
-      description:
-        'Always visible while any paired device is viewing or controlling this screen, with one-click Read-only and Disconnect.',
-      descriptions: {
-        en: 'Always visible while any paired device is viewing or controlling this screen, with one-click Read-only and Disconnect.',
-        'zh-CN':
-          '只要有设备正在查看或控制此屏幕，顶部便始终显示不可隐藏的状态条，可一键切换只读或断开。',
-      },
-      badge: active ? 'active' : 'automatic',
-    },
-  ]
-}
-
-/** Dynamic Island 独立发版通道的首个默认版本号（不再绑定 Kettu 主版本号）。 */
 export const DEFAULT_DYNAMIC_ISLAND_VERSION = '1.0.0'
 
 /** 生成首个官方 Tier 3 插件：Dynamic Island（macOS 灵动岛）的默认内置目录条目。 */
@@ -1068,6 +988,8 @@ export interface ClientNativePluginHostDeps {
   hostProtocolVersion?: (id: NativePluginId) => number | null
   /** The latest recalls of malicious plugins, or the last ones after a moment. */
   recalls?: () => Promise<PluginRecallList | null>
+  /** The list this computer kept, which is read before the first component starts. */
+  keptRecalls?: () => Promise<PluginRecallList | null>
   /** 仅用于无自定义 driver 的通用原生插件子进程启动器（默认使用 child_process.spawn）。 */
   spawnProcess?: NativeProcessSpawner
   log?: NativePluginLogger | Logger
@@ -1140,24 +1062,14 @@ export class ClientNativePluginHost {
     this.log = deps.log ?? SILENT_LOGGER
     this.now = deps.now ?? (() => Date.now())
     this.registryPath = join(deps.baseDir, REGISTRY_FILE)
-    this.recalls = new NativeRecalls(deps.recalls)
+    this.recalls = new NativeRecalls((level, text) => this.log[level](text), deps.recalls)
     this.channelPluginIds = new Set(
-      deps.channelPluginIds ??
-        (this.headlessOnly ? [] : [DYNAMIC_ISLAND_PLUGIN_ID, REMOTE_DESKTOP_PLUGIN_ID]),
+      deps.channelPluginIds ?? (this.headlessOnly ? [] : [DYNAMIC_ISLAND_PLUGIN_ID]),
     )
 
     const defaults =
       deps.initialCatalog ??
-      (this.headlessOnly
-        ? []
-        : [
-            createDynamicIslandManifestEntry(DEFAULT_DYNAMIC_ISLAND_VERSION),
-            createRemoteDesktopManifestEntry(
-              DEFAULT_REMOTE_DESKTOP_VERSION,
-              this.platform,
-              this.arch,
-            ),
-          ])
+      (this.headlessOnly ? [] : [createDynamicIslandManifestEntry(DEFAULT_DYNAMIC_ISLAND_VERSION)])
     for (const entry of defaults) {
       this.catalog.set(entry.id, entry)
     }
@@ -1382,7 +1294,6 @@ export class ClientNativePluginHost {
   private hostProtocolVersionOf(id: NativePluginId): number | null {
     if (this.deps.hostProtocolVersion) return this.deps.hostProtocolVersion(id)
     if (id === DYNAMIC_ISLAND_PLUGIN_ID) return ISLAND_PROTOCOL
-    if (id === REMOTE_DESKTOP_PLUGIN_ID) return REMOTE_DESKTOP_IPC_PROTOCOL_VERSION
     return null
   }
 
@@ -1434,11 +1345,17 @@ export class ClientNativePluginHost {
 
   /** 初始化：加载持久化注册表、探测受管磁盘二进制，执行老用户灵动岛迁移与随包受管插件自动同步。 */
   async init(): Promise<void> {
+    const kept = await this.deps.keptRecalls?.()
+    if (kept) this.recalls.take(kept)
     await this.loadRegistry()
+    // Which plugins are installed is not known, so none starts, moves or updates until it is.
+    if (isUnread(this.registryPath)) return
+    await recoverVersions(this.deps.baseDir, this.stored)
     if (!this.headlessOnly) {
       await this.migrateLegacyDynamicIsland()
     }
     await this.syncBundledInstalledPlugins()
+    await this.settleRecalls()
     // 初始化时按已安装且启用的状态同步驱动或通用进程守护。
     for (const entry of this.catalog.values()) {
       if (!this.isEntryCompatible(entry)) continue
@@ -1446,13 +1363,10 @@ export class ClientNativePluginHost {
       if (!state) continue
       const binaryPath = this.getInstalledBinaryPath(entry.id)
       const driver = this.drivers.get(entry.id)
+      const enabled = this.isEnabled(entry.id)
       if (driver) {
-        await driver.sync({
-          installed: state.installed && binaryPath !== null,
-          enabled: state.installed && state.enabled && binaryPath !== null,
-          binaryPath,
-        })
-      } else if (state.installed && state.enabled && binaryPath) {
+        await driver.sync({ installed: binaryPath !== null, enabled, binaryPath })
+      } else if (enabled && binaryPath) {
         await this.ensureGuard(entry.id).start(binaryPath)
       }
     }
@@ -1488,7 +1402,8 @@ export class ClientNativePluginHost {
     const entry = this.catalog.get(id)
     if (!entry || !this.isEntryCompatible(entry)) return false
     const state = this.stored.get(id)
-    return Boolean(state?.installed && state.enabled && this.getInstalledBinaryPath(id) !== null)
+    if (!state?.installed || !state.enabled || this.recalls.stops(id, state)) return false
+    return this.getInstalledBinaryPath(id) !== null
   }
 
   /** 判断指定已启用原生插件是否在已验签/注册条目中声明了目标权限。 */
@@ -1533,23 +1448,42 @@ export class ClientNativePluginHost {
   /** Stops every component the recalls name, and turns on again those they no longer name. */
   async applyRecalls(list: PluginRecallList): Promise<void> {
     this.recalls.take(list)
-    for (const [id, state] of this.stored) {
-      if (state.installed) await this.settleRecall(id, state)
-    }
+    await this.settleRecalls()
   }
 
-  private async settleRecall(id: NativePluginId, state: StoredNativePluginEntry): Promise<void> {
-    const step = this.recalls.settle(id, state)
-    if (step === null) return
-    this.log.warn(`Recall of the native plugin ${id}: ${state.recall?.id ?? 'withdrawn'}`)
-    try {
-      if (step === 'kept') await this.saveRegistry()
-      else await this.turn(id, state, step === 'on')
-      if (step === 'off') await this.drivers.get(id)?.recalled?.()
-    } catch (error) {
-      this.log.error(`Could not apply the recall of the native plugin ${id}`, error)
+  private async settleRecalls(): Promise<void> {
+    // Side by side, so that one that fails or takes long holds up no other.
+    await Promise.all([...this.stored.keys()].map((id) => this.settleRecall(id)))
+  }
+
+  /** Takes the component's lock, so it is never called from inside it. */
+  private async settleRecall(id: NativePluginId, started = false): Promise<void> {
+    const entry = (): StoredNativePluginEntry | null => {
+      const state = this.stored.get(id)
+      return state?.installed && !this.inflightUninstalls.has(id) ? state : null
     }
-    this.emitChanged()
+    const steps = {
+      locked: <T>(settle: () => Promise<T>) => this.withPluginFsLock(id, settle),
+      entry,
+      save: (patch: NativeRecallPatch) => this.saveRegistry(entry(), patch),
+      stop: () => this.stopRecalled(id),
+      start: () => this.run(id),
+    }
+    if (await this.recalls.apply(id, steps, started)) this.emitChanged()
+  }
+
+  private async stopRecalled(id: NativePluginId): Promise<void> {
+    const driver = this.drivers.get(id)
+    if (!driver) return stopInTime(() => this.guards.get(id)?.stop())
+    try {
+      const binaryPath = this.getInstalledBinaryPath(id)
+      await stopInTime(() => driver.sync({ installed: true, enabled: false, binaryPath }))
+    } catch (error) {
+      this.log.warn(`Could not turn off the recalled native plugin ${id}, ending it`, error)
+      await stopInTime(() => driver.stop())
+    } finally {
+      await stopInTime(() => driver.recalled?.())
+    }
   }
 
   /**
@@ -1593,12 +1527,10 @@ export class ClientNativePluginHost {
 
     // 先停止驱动或通用子进程，确保卸载时不会残留孤儿进程或文件句柄。
     const driver = this.drivers.get(id)
-    if (driver) {
-      await driver.stop()
-    }
+    if (driver) await stopInTime(() => driver.stop())
     const guard = this.guards.get(id)
     if (guard) {
-      await guard.stop()
+      await stopInTime(() => guard.stop())
       if (this.guards.get(id) === guard) {
         this.guards.delete(id)
       }
@@ -1648,69 +1580,53 @@ export class ClientNativePluginHost {
       throw new NativePluginError('invalid', 'Expected a boolean plugin state')
     }
     const entry = this.requireCompatibleEntry(id)
-    const state = this.stored.get(id)
-    if (enabled && state?.installed) await this.recalls.agree(id, state, acceptRecall)
-    const binaryPath = this.getInstalledBinaryPath(id)
-    if (!state?.installed || !binaryPath) {
-      if (enabled) {
+    if (enabled && this.stored.get(id)?.installed) await this.recalls.fresh()
+    await this.withPluginFsLock(id, async () => {
+      const state = this.stored.get(id)
+      const agreed = enabled && state?.installed ? this.recalls.agree(id, state, acceptRecall) : {}
+      if (enabled && !this.getInstalledBinaryPath(id)) {
         throw new NativePluginError('not_found', `原生插件 ${id} 尚未安装，无法启用`)
       }
-      if (state) {
-        state.enabled = false
-        state.updatedAt = this.now()
-        await this.saveRegistry()
-      }
-      this.emitChanged()
-      return this.buildRecord(entry)
-    }
-
-    await this.turn(id, state, enabled)
+      if (state) await this.saveRegistry(state, { ...agreed, enabled })
+    })
+    if (this.getInstalledBinaryPath(id)) await this.run(id)
     this.emitChanged()
     return this.buildRecord(entry)
   }
 
-  private async turn(
-    id: NativePluginId,
-    state: StoredNativePluginEntry,
-    enabled: boolean,
-  ): Promise<void> {
-    state.enabled = enabled
-    state.updatedAt = this.now()
-    await this.saveRegistry()
-
+  /** Starts or stops the program as its entry says by now. */
+  private async run(id: NativePluginId): Promise<void> {
     const binaryPath = this.getInstalledBinaryPath(id)
+    const enabled = this.isEnabled(id) && !this.inflightUninstalls.has(id)
     const driver = this.drivers.get(id)
-    if (driver) {
-      await driver.sync({ installed: true, enabled, binaryPath })
-      return
-    }
-    const guard = this.ensureGuard(id)
-    if (enabled && binaryPath) await guard.start(binaryPath)
-    else await guard.stop()
+    if (driver) await driver.sync({ installed: binaryPath !== null, enabled, binaryPath })
+    else if (enabled && binaryPath) await this.ensureGuard(id).start(binaryPath)
+    else await this.guards.get(id)?.stop()
+    if (enabled) await this.settleRecall(id, true)
+    else this.recalls.stopped(id)
   }
 
   /** 手动重启已安装的客户端原生插件（清除崩溃熔断状态并重新拉起）。 */
   async restart(id: NativePluginId): Promise<NativePluginRecord> {
     const entry = this.requireCompatibleEntry(id)
-    const state = this.stored.get(id)
-    const binaryPath = this.getInstalledBinaryPath(id)
-    if (!state?.installed || !binaryPath) {
-      throw new NativePluginError('not_found', `原生插件 ${id} 尚未安装，无法重启`)
-    }
-    await this.recalls.agree(id, state)
+    if (this.stored.get(id)?.installed) await this.recalls.fresh()
+    const binaryPath = await this.withPluginFsLock(id, async () => {
+      const state = this.stored.get(id)
+      const installed = this.getInstalledBinaryPath(id)
+      if (!state?.installed || !installed) {
+        throw new NativePluginError('not_found', `原生插件 ${id} 尚未安装，无法重启`)
+      }
+      const agreed = this.recalls.agree(id, state)
+      if (!state.enabled) await this.saveRegistry(state, { ...agreed, enabled: true })
+      return installed
+    })
 
-    if (!state.enabled) {
-      state.enabled = true
-      state.updatedAt = this.now()
-      await this.saveRegistry()
+    if (this.isEnabled(id) && !this.inflightUninstalls.has(id)) {
+      const driver = this.drivers.get(id)
+      if (driver) await driver.restart({ installed: true, enabled: true, binaryPath })
+      else await this.ensureGuard(id).restart(binaryPath)
     }
-
-    const driver = this.drivers.get(id)
-    if (driver) {
-      await driver.restart({ installed: true, enabled: true, binaryPath })
-    } else {
-      await this.ensureGuard(id).restart(binaryPath)
-    }
+    await this.settleRecall(id, true)
     this.emitChanged()
     return this.buildRecord(entry)
   }
@@ -1781,7 +1697,7 @@ export class ClientNativePluginHost {
       throw createOperationAbortedError(id, '插件已卸载')
     }
 
-    if (shouldRestart) {
+    if (shouldRestart && this.isEnabled(id)) {
       if (driver) {
         await driver.restart({ installed: true, enabled: true, binaryPath: rolled.binaryPath })
       } else {
@@ -1792,6 +1708,8 @@ export class ClientNativePluginHost {
         throw createOperationAbortedError(id, '插件已卸载')
       }
     }
+    // The version before may be one the recall does not name.
+    await this.settleRecall(id, shouldRestart)
     this.emitChanged()
     return this.buildRecord(entry)
   }
@@ -2012,9 +1930,7 @@ export class ClientNativePluginHost {
 
     this.assertOperationCurrent(id, gen, signal)
 
-    const bundledSourcePath =
-      this.deps.bundledSource?.(id) ??
-      (id === REMOTE_DESKTOP_PLUGIN_ID ? resolveRemoteDesktopDevBinary() : null)
+    const bundledSourcePath = this.deps.bundledSource?.(id) ?? null
     const isPlaceholderDigest = !this.signedEntries.has(id) && entry.sha256 === PLACEHOLDER_SHA256
     const hasReadableBundled = Boolean(bundledSourcePath && (await canReadFile(bundledSourcePath)))
     this.assertOperationCurrent(id, gen, signal)
@@ -2101,17 +2017,19 @@ export class ClientNativePluginHost {
 
       this.assertOperationCurrent(id, gen, signal)
 
+      // A recall may have come during the download.
       const driver = this.drivers.get(id)
-      if (driver) {
-        await driver.sync({ installed: true, enabled: true, binaryPath: installed.binaryPath })
-      } else {
-        await this.ensureGuard(id).start(installed.binaryPath)
+      if (this.isEnabled(id)) {
+        const { binaryPath } = installed
+        if (driver) await driver.sync({ installed: true, enabled: true, binaryPath })
+        else await this.ensureGuard(id).start(binaryPath)
       }
 
       if (!this.isOperationCurrent(id, gen, signal)) {
         await this.cleanupSupersededActivation(id, driver)
         throw this.abortErrorForOperation(id, signal)
       }
+      await this.settleRecall(id, true)
 
       this.emitChanged()
       return this.buildRecord(entry)
@@ -2246,7 +2164,7 @@ export class ClientNativePluginHost {
 
       this.assertOperationCurrent(id, gen, signal)
 
-      if (nextEnabled) {
+      if (nextEnabled && this.isEnabled(id)) {
         try {
           if (driver) {
             await driver.restart({
@@ -2273,8 +2191,7 @@ export class ClientNativePluginHost {
         }
       }
       // A version the recall does not name lets go of a component the one before kept off.
-      const updated = this.stored.get(id)
-      if (updated?.recall) await this.settleRecall(id, updated)
+      await this.settleRecall(id, nextEnabled)
 
       this.emitChanged()
       return this.buildRecord(entry)
@@ -2454,22 +2371,10 @@ export class ClientNativePluginHost {
   private ensureGuard(id: NativePluginId): NativeProcessGuard {
     let guard = this.guards.get(id)
     if (!guard) {
-      const baseSpawn = this.deps.spawnProcess ?? spawnManagedNativeProcess
-      const spawnForPlugin: NativeProcessSpawner =
-        id === REMOTE_DESKTOP_PLUGIN_ID && this.platform === 'darwin'
-          ? async (binaryPath, env) => {
-              const version = this.stored.get(id)?.version ?? this.catalog.get(id)?.version
-              const helper = await materializeRemoteDesktopHelperApp(binaryPath, {
-                version,
-                platform: this.platform,
-              })
-              return baseSpawn(helper.executablePath, env)
-            }
-          : baseSpawn
       guard = new NativeProcessGuard({
         id,
         platform: this.platform,
-        spawnProcess: spawnForPlugin,
+        spawnProcess: this.deps.spawnProcess ?? spawnManagedNativeProcess,
         prepareLaunch: () => this.prepareGuardLaunch(id),
         log: this.log,
         now: this.now,
@@ -2608,6 +2513,7 @@ export class ClientNativePluginHost {
     const state = this.stored.get(entry.id)
     const installedPath = this.getInstalledBinaryPath(entry.id)
     const isInstalledOnDisk = Boolean(state?.installed && installedPath)
+    const enabled = this.isEnabled(entry.id)
     const transient = this.installStates.get(entry.id)
 
     let installState: NativePluginInstallState
@@ -2637,28 +2543,24 @@ export class ClientNativePluginHost {
       ? driver.getPermissions({ installed: isInstalledOnDisk, sha256Verified, entry })
       : entry.id === DYNAMIC_ISLAND_PLUGIN_ID
         ? dynamicIslandPermissions(entry, sha256Verified)
-        : entry.id === REMOTE_DESKTOP_PLUGIN_ID
-          ? remoteDesktopPermissions(entry, sha256Verified, this.platform)
-          : {
-              transport: 'stdio-json' as const,
-              tccPermissions: [],
-              notarized: Boolean(entry.notarized),
-              sha256Verified,
-              signingIdentity: entry.signingIdentity ?? null,
-              summary: 'Runs locally with restricted access.',
-            }
+        : {
+            transport: 'stdio-json' as const,
+            tccPermissions: [],
+            notarized: Boolean(entry.notarized),
+            sha256Verified,
+            signingIdentity: entry.signingIdentity ?? null,
+            summary: 'Runs locally with restricted access.',
+          }
 
     const where = driver?.getWhere
       ? driver.getWhere({
           installed: isInstalledOnDisk,
-          enabled: Boolean(state?.enabled),
+          enabled,
           runState,
         })
       : entry.id === DYNAMIC_ISLAND_PLUGIN_ID
-        ? dynamicIslandWhere(isInstalledOnDisk, Boolean(state?.enabled), runState)
-        : entry.id === REMOTE_DESKTOP_PLUGIN_ID
-          ? remoteDesktopWhere(isInstalledOnDisk, Boolean(state?.enabled), runState)
-          : []
+        ? dynamicIslandWhere(isInstalledOnDisk, enabled, runState)
+        : []
 
     const installedVersion = isInstalledOnDisk ? (state?.version ?? null) : null
     const latestVersion = this.signedEntries.has(entry.id) ? entry.version : null
@@ -2695,7 +2597,7 @@ export class ClientNativePluginHost {
       lastCheckedAt: this.lastCheckedAtMap.get(entry.id) ?? null,
       installedPath,
       diskBytes: isInstalledOnDisk ? (state?.sizeBytes ?? null) : null,
-      enabled: isInstalledOnDisk && Boolean(state?.enabled),
+      enabled,
       runState,
       runDetail,
       permissions,
@@ -2715,6 +2617,19 @@ export class ClientNativePluginHost {
     if (read.kind === 'unreadable') {
       this.log.warn(`无法读取原生插件注册表 ${this.registryPath}: ${read.reason}`)
       await quarantineFile(this.registryPath, this.now()).catch(() => {})
+      return
+    }
+    if (read.kind === 'failed') {
+      this.log.error(
+        `Could not read ${this.registryPath}: ${read.reason}; it stays as it is, and no native plugin runs until it reads`,
+      )
+      noteUnread(this.registryPath, async () => {
+        if ((await readJsonFile(this.registryPath)).kind === 'failed') return false
+        forgetUnread(this.registryPath)
+        await this.init()
+        this.emitChanged()
+        return !isUnread(this.registryPath)
+      })
       return
     }
     const raw = read.value
@@ -2757,13 +2672,23 @@ export class ClientNativePluginHost {
     }
   }
 
-  private saveRegistry(): Promise<void> {
+  /** Saves the registry, with `patch` on `state`, which has it only once the file does. */
+  private saveRegistry(
+    state?: StoredNativePluginEntry | null,
+    patch: NativeRecallPatch = {},
+  ): Promise<void> {
     const run = async (): Promise<void> => {
-      const file: NativePluginRegistryFile = {
-        version: 1,
-        plugins: Object.fromEntries(this.stored.entries()),
+      if (isUnread(this.registryPath)) {
+        throw new Error(`${this.registryPath} could not be read, so nothing is saved to it`)
       }
+      const change = 'enabled' in patch ? { ...patch, updatedAt: this.now() } : patch
+      const entries = [...this.stored].map(([id, item]) => [
+        id,
+        item === state ? { ...item, ...change } : item,
+      ])
+      const file = { version: 1, plugins: Object.fromEntries(entries) }
       await writeFileAtomic(this.registryPath, `${JSON.stringify(file, null, 2)}\n`, 0o600)
+      if (state) Object.assign(state, change)
     }
     const next = this.saveQueue.then(run, run)
     this.saveQueue = next.catch(() => {})

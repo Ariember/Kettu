@@ -11,11 +11,13 @@ import {
   AVATAR_PACK_MANIFEST,
   AVATAR_PACK_MAX_BYTES,
   AVATAR_PACK_MAX_FILES,
+  missingAvatarStates,
   validateAvatarPackFiles,
 } from '@shared/avatar-packs'
 import {
   HANDLE,
   LISTING_ABOUT_CHARS,
+  LISTING_SCREENSHOTS,
   PUBLISH_LIMITS,
   VERSION,
   toHandle,
@@ -45,6 +47,7 @@ import {
   type PluginLocaleEntry,
   type PluginLocales,
 } from '@shared/plugins'
+import type { ThemeComponentNote } from '@shared/theme-components/files'
 import { validateThemePackage } from '@shared/theme-package'
 import {
   contrastIssues,
@@ -737,6 +740,12 @@ function readPlugin(check: FolderCheck, appVersion: string): void {
   check.icon = iconNote(check.files)
 }
 
+const NOTE_KEYS = {
+  'each-attribute': 'marketPublish.check.themeEach',
+  'css-url': 'marketPublish.check.themeFilter',
+  'keyframes-keyword': 'marketPublish.check.themeKeyframes',
+} as const satisfies Record<ThemeComponentNote['code'], string>
+
 /** A Kettu theme package: checked by the theme validator, so it publishes as it installs. */
 function readTheme(check: FolderCheck): void {
   const checked = validateThemePackage(
@@ -769,10 +778,15 @@ function readTheme(check: FolderCheck): void {
     check.problems.push(problem(file, 'marketPublish.check.pluginRead', { reason }))
     return
   }
-  const { theme, format, cssText, assets, componentProblems } = checked.pkg
+  const { theme, format, cssText, assets, componentProblems, componentNotes } = checked.pkg
   for (const { file, line, code, detail } of componentProblems) {
     const reason = `${[code, detail].filter(Boolean).join(' ')}, line ${line}`
     check.problems.push(problem(file, 'marketPublish.check.pluginRead', { reason }))
+  }
+  const hints: MarketProblem[] = []
+  for (const { file, line, code, detail, hint } of componentNotes) {
+    const found = problem(file, NOTE_KEYS[code], { line, name: detail })
+    ;(hint ? hints : check.problems).push(found)
   }
   check.slug = toHandle(theme.name)
   check.name = theme.name
@@ -816,6 +830,7 @@ function readTheme(check: FolderCheck): void {
     imageCount,
     hasCss: cssText !== null,
     contrastIssues: issues.length,
+    ...(hints.length > 0 ? { hints } : {}),
     modes,
     ...(bg || fg ? { swatch: { ...(bg ? { bg } : {}), ...(fg ? { fg } : {}) } } : {}),
   }
@@ -1049,6 +1064,17 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
             items: validated.manifest.avatars.map((a) => a.name),
           },
         ]
+        for (const avatar of validated.manifest.avatars) {
+          const missing = missingAvatarStates(avatar)
+          if (missing.length === 0) continue
+          check.problems.push(
+            problem(AVATAR_PACK_MANIFEST, 'marketPublish.check.avatarStates', {
+              name: avatar.name,
+              id: avatar.id,
+              states: missing.join(', '),
+            }),
+          )
+        }
       }
     }
     return finish(check)
@@ -1076,6 +1102,21 @@ async function readSmall(
 }
 
 /**
+ * The screenshots a first publish shows, as the service finds them: those the listing file names,
+ * from the folder or from `.kettu`, else the images in `.kettu/screenshots`.
+ */
+function folderScreenshots(files: readonly CheckedFile[], named: string[] | undefined): string[] {
+  const paths = new Set(files.map((file) => file.path))
+  if (named) {
+    return named.map((at) => (!paths.has(at) && paths.has(`.kettu/${at}`) ? `.kettu/${at}` : at))
+  }
+  return [...paths]
+    .filter((at) => /^\.kettu\/screenshots\/[^/]+\.(?:png|jpe?g|webp)$/i.test(at))
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+    .slice(0, LISTING_SCREENSHOTS.max)
+}
+
+/**
  * The listing's text as `.kettu/listing.json` gives it over the manifest: its name, one line,
  * category, tags and languages, then what keeps that text from a first publish.
  */
@@ -1098,7 +1139,7 @@ function readListing(check: FolderCheck, file: CheckedFile | undefined): void {
   }
   check.listing = {
     examples: listing?.examples ?? null,
-    screenshots: listing?.screenshots ?? [],
+    screenshots: folderScreenshots(check.files, listing?.screenshots),
     icon: listing?.icon ?? null,
     homepage: listing?.homepage ?? null,
     license: listing?.license ?? null,

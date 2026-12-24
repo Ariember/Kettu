@@ -15,7 +15,7 @@ use crate::usage_records::common::{
     normalize_model, parse_iso_ms, parse_json_line,
 };
 use crate::usage_records::stream::{
-    StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
+    LogEnd, StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
 };
 
 const STATE_VERSION: u32 = 1;
@@ -357,7 +357,7 @@ pub(crate) fn scan_pi_log_sync(
         &request.path,
         cursor,
         max_inflated,
-        false,
+        LogEnd::CompleteLines,
         cancelled,
         |event| match event {
             StreamEvent::Start { meta, resumed } => {

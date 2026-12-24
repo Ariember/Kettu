@@ -47,6 +47,7 @@ import {
   type SidebarStyle,
 } from './sidebar-style'
 import type { AgentId, HarnessId } from './thread'
+import type { PluginNoticeChoices } from './plugin-notice-choices'
 import type { PluginSlotChoices } from './plugin-slot-key'
 import {
   DEFAULT_TOOLBAR_HIDDEN,
@@ -269,6 +270,8 @@ export type DefaultAgentUnset = (typeof DEFAULT_AGENT_UNSET)[number]
 
 export interface SettingsFile {
   version: 1
+  /** Never in the file: it is there but could not be read, and these stand in for its settings. */
+  unread?: true
   agentRegistrationVersion?: 1
   /** Set once direct connections were turned on for a host that already had remote access on. */
   remoteDirectVersion?: 1
@@ -276,6 +279,8 @@ export interface SettingsFile {
   startedSessionsLimitsVersion?: 1
   /** Set once Usage on this computer was turned on for a file from when it defaulted to off. */
   usageLogsVersion?: 1
+  /** The changes of a project's folder the settings have followed, by id. */
+  projectMoves?: string[]
   initialSetup: InitialSetup
   general: {
     language: LanguageSetting
@@ -296,7 +301,8 @@ export interface SettingsFile {
     newSessionList: NewSessionList // what New session lists under the input
     confirmQuitWhileRunning: boolean
     openAtLogin: boolean // start at login, so routines keep their schedule
-    background: boolean // keep running with the tray icon after the last window closes
+    background: boolean // keep running after the last window closes
+    minimizeOnClose: boolean // with `background`, minimize that window instead of hiding it; see close-behavior.ts
     trayIcon: boolean // show the icon in the menu bar, notification area or system tray
     sessionTitles: boolean // a small model titles a session its agent leaves untitled
     promptSuggestions: boolean // the agent guesses the next message after a turn, filled with Tab
@@ -367,6 +373,7 @@ export interface SettingsFile {
     trayIconColor: string // #RRGGBB hex tint used when trayIconStyle is 'color'
     effortStyle: EffortStyle // how the model picker draws adjustable effort levels
     effortGlow: boolean // ambient depth glow at the bottom of the model picker card
+    effortTranslated: boolean // effort levels in the interface's language, not as the agent names them
     uiSize: UiSize // interface text in px (12-16, default 13); every step and row follows it
     textSize: TextSize // the composer in px (12-22, default 15); thread prose a pixel less
     codeSize: CodeSize // code blocks, inline code, editor and diffs in px (10-20, default 12)
@@ -405,6 +412,7 @@ export interface SettingsFile {
     updates: boolean // Kettu's new version downloaded, or waiting for a step of the user's
     planLimits: boolean // a plan limit window at 90%, used up, or reset after it was used up
     plugins: boolean // what plugins say with the system.notify permission
+    pluginKinds: PluginNoticeChoices // how the kinds of notices plugins declare show, by entry; replaced whole
     sound: boolean
     soundTiming: NotificationSoundTiming // play only in background or always
     sounds: NotificationSoundMap // per-scenario preset; merged by scenario on update
@@ -1291,6 +1299,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     confirmQuitWhileRunning: true,
     openAtLogin: false,
     background: false,
+    minimizeOnClose: false,
     trayIcon: true,
     sessionTitles: true,
     promptSuggestions: true,
@@ -1348,6 +1357,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     trayIconColor: DEFAULT_TRAY_ICON_COLOR,
     effortStyle: 'morph',
     effortGlow: false,
+    effortTranslated: false,
     uiSize: DEFAULT_UI_SIZE,
     textSize: DEFAULT_TEXT_SIZE,
     codeSize: DEFAULT_CODE_SIZE,
@@ -1386,6 +1396,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     updates: true,
     planLimits: true,
     plugins: true,
+    pluginKinds: {},
     sound: false,
     soundTiming: DEFAULT_NOTIFICATION_SOUND_TIMING,
     sounds: { ...DEFAULT_NOTIFICATION_SOUNDS },
@@ -1634,6 +1645,8 @@ export interface HostWebhookRouteInfo {
 
 /** The part of the settings the agent host receives. */
 export interface HostSettings {
+  /** The settings could not be read and these stand in, so nothing is cleaned up by them. */
+  unread?: true
   locale: Locale // the language of the text the host writes for the user
   hostName?: string | null // custom name for this computer (`remote.name`); null falls back to OS hostname
   /** Resolved Bot webhook ingress summary (official connectors vs self-hosted relay). */

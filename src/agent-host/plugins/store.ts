@@ -43,6 +43,7 @@ import {
 } from '@shared/plugin-background'
 import { isAgentId, type AgentId } from '@shared/agents'
 import { SKILL_NAME } from '@shared/marketplace'
+import type { PluginAllowance } from '@shared/plugin-allowances'
 import type { ProgramFirstStart } from '@shared/plugin-native'
 import { isAbsolutePath } from '../paths'
 import { JsonFile, type LogFn, type Migration } from '../storage'
@@ -167,6 +168,11 @@ export interface PluginRecord {
   listenLan?: boolean
 }
 
+/** Whether the plugin is one its user develops, which Reload reads again from its folder. */
+function inDevelopment(source: PluginSource): boolean {
+  return source.kind === 'local' && source.zip === undefined
+}
+
 /** The record of a plugin that is installed now, before anything of its version is in place. */
 export function newRecord(
   id: string,
@@ -178,7 +184,7 @@ export function newRecord(
   return {
     id,
     source,
-    development: source.kind === 'local',
+    development: inDevelopment(source),
     enabled: true,
     installedAt: now,
     updatedAt: now,
@@ -281,7 +287,8 @@ const nullableText = (value: unknown): string | null => (text(value) ? value : n
 function sourceOf(value: unknown): PluginSource | null {
   if (!isRecord(value)) return null
   if (value.kind === 'local' && text(value.path) && isAbsolutePath(value.path, process.platform)) {
-    return { kind: 'local', path: value.path }
+    const zip = typeof value.zip === 'string' && PLUGIN_NAME.test(value.zip) ? value.zip : null
+    return { kind: 'local', path: value.path, ...(zip === null ? {} : { zip }) }
   }
   if (value.kind === 'github' && text(value.url) && value.url.startsWith('https://github.com/')) {
     return { kind: 'github', url: value.url }
@@ -349,7 +356,7 @@ function toolsOf(value: unknown): PluginTool[] {
     : []
 }
 
-/** The slot entries a stored package declares; none when they no longer read. */
+/** The slot entries a stored package declares; ones that no longer read are left out. */
 function slotsOf(value: unknown, own: SlotContext): NonNullable<PluginContents['slots']> {
   try {
     return parseSlots(value ?? undefined, 'slots', own, [], true)
@@ -387,6 +394,33 @@ function channelsOf(value: unknown): NonNullable<PluginContents['channels']> {
   }
 }
 
+/** A stored text by language, in the one field a manifest writes it in. */
+function manifestTexts(raw: Record<string, unknown>): Record<string, unknown> {
+  const { titles, descriptions, units, ...rest } = raw
+  return {
+    ...rest,
+    ...(titles === undefined ? {} : { title: titles }),
+    ...(descriptions === undefined ? {} : { description: descriptions }),
+    ...(units === undefined ? {} : { unit: units }),
+    ...(Array.isArray(raw.options)
+      ? {
+          options: raw.options.map((option: unknown) =>
+            isRecord(option) ? manifestTexts(option) : option,
+          ),
+        }
+      : {}),
+  }
+}
+
+/** A stored Bot channel as its manifest declared it, with every language of its fields. */
+function manifestBotChannel(raw: unknown): unknown {
+  if (!isRecord(raw) || !isRecord(raw.connection)) return raw
+  const { fields } = raw.connection
+  if (!Array.isArray(fields)) return raw
+  const declared = fields.map((field: unknown) => (isRecord(field) ? manifestTexts(field) : field))
+  return { ...raw, connection: { ...raw.connection, fields: declared } }
+}
+
 /** The Bot channels a stored package declares; ones that no longer read are left out. */
 function botChannelsOf(
   value: unknown,
@@ -394,7 +428,8 @@ function botChannelsOf(
 ): NonNullable<PluginContents['botChannels']> {
   if (!permissions.includes('bots.bridge')) return []
   try {
-    return parseBotChannels(value ?? undefined, 'botChannels', [])
+    const channels = Array.isArray(value) ? value.map(manifestBotChannel) : (value ?? undefined)
+    return parseBotChannels(channels, 'botChannels', [])
   } catch {
     return []
   }
@@ -543,6 +578,7 @@ function contentsOf(value: unknown): PluginContents | null {
   const tools = toolsOf(value.tools)
   const views = viewsOf(value.views)
   const programs = programsOf(value.programs)
+  const allows = allowsOf(value.allows)
   return {
     name: value.name,
     title: text(value.title, 200) && value.title !== '' ? value.title : value.name,
@@ -580,6 +616,7 @@ function contentsOf(value: unknown): PluginContents | null {
           )
       : [],
     ...folders,
+    ...(allows ? { allows } : {}),
     script,
     permissions,
     events: Array.isArray(value.events)
@@ -694,6 +731,20 @@ function heldServersOf(value: unknown): PluginHeldServer[] {
   })
 }
 
+/** What a stored package or update allows; undefined when any of it does not read. */
+function allowsOf(value: unknown): PluginAllowance[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const allows = value.flatMap((raw: unknown): PluginAllowance[] => {
+    if (!isRecord(raw)) return []
+    const { item, name, kind, what, high, digest } = raw
+    if ((item !== 'skill' && item !== 'command') || !text(name) || !text(what)) return []
+    if (kind !== 'tool' && kind !== 'field' && kind !== 'runs' && kind !== 'unknown') return []
+    if (digest !== undefined && !(text(digest) && SHA256_HEX.test(digest))) return []
+    return [{ item, name, kind, what, high: high !== false, ...(digest ? { digest } : {}) }]
+  })
+  return allows.length === value.length ? allows : undefined
+}
+
 function accessDigestsOf(value: unknown): PluginAccessDigests | undefined {
   if (!isRecord(value) || !isRecord(value.servers)) return undefined
   const servers: Record<string, string> = {}
@@ -714,6 +765,7 @@ function heldOf(value: unknown): PluginHeldUpdate | null {
   }
   const servers = heldServersOf(value.servers)
   const native = value.native === true
+  const allows = allowsOf(value.allows)
   const nativeDigest =
     typeof value.nativeDigest === 'string' && SHA256_HEX.test(value.nativeDigest)
       ? value.nativeDigest
@@ -737,6 +789,7 @@ function heldOf(value: unknown): PluginHeldUpdate | null {
     ...(servers.length > 0 ? { servers } : {}),
     ...(native ? { native: true } : {}),
     ...(native && nativeDigest ? { nativeDigest } : {}),
+    ...(allows && allows.length > 0 ? { allows } : {}),
     foundAt: value.foundAt,
   }
 }
@@ -809,7 +862,7 @@ export function parsePluginsFile(data: Record<string, unknown>): PluginsFile | s
     plugins[id] = {
       id,
       source,
-      development: source.kind === 'local',
+      development: inDevelopment(source),
       enabled: raw.enabled !== false,
       installedAt: raw.installedAt,
       updatedAt: raw.updatedAt,

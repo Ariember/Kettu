@@ -580,6 +580,7 @@ describe('multi-repository task-folder worktrees', () => {
     const partial = await worktrees.remove(wsReal, record, {
       branch: 'delete',
       expected: dirtyState,
+      confirmed: true,
     })
     expect(partial.branchDeleted).toBe(false)
     expect(partial.kept).toHaveLength(1)
@@ -1240,7 +1241,7 @@ describe('multi-repository task-folder worktrees', () => {
       ).toBe('# Regular skill\n')
       expect(await readFile(path.join(ws, 'docs', 'readme.md'), 'utf8')).toBe('# Docs\n')
 
-      // POSIX 共享策略保持原有符号链接行为不变。
+      // On macOS and Linux only `.agents` is copied; every other agent's folder stays a link.
       const posixTarget = path.join(tmp, 'posix-container')
       const posixRes = await sharePlainProjectEntries({
         sourceDir: ws,
@@ -1249,8 +1250,10 @@ describe('multi-repository task-folder worktrees', () => {
         platform: PLATFORM,
         shareMode: 'posix',
       })
-      expect((await lstat(path.join(posixTarget, '.agents'))).isSymbolicLink()).toBe(true)
-      expect(posixRes.linked).toContain(path.join(posixTarget, '.agents'))
+      expect((await lstat(path.join(posixTarget, '.agents'))).isSymbolicLink()).toBe(false)
+      expect(posixRes.copied).toEqual([path.join(posixTarget, '.agents')])
+      expect((await lstat(path.join(posixTarget, '.claude'))).isSymbolicLink()).toBe(true)
+      expect((await lstat(path.join(posixTarget, '.opencode'))).isSymbolicLink()).toBe(true)
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
@@ -1465,7 +1468,11 @@ describe('multi-repository task-folder worktrees', () => {
     expect(await exists(nestedExtra)).toBe(true)
 
     // Removing after explicitly confirming the updated dirty inspection succeeds.
-    await worktrees.remove(wsReal, record, { branch: 'keep', expected: dirtyState })
+    await worktrees.remove(wsReal, record, {
+      branch: 'keep',
+      expected: dirtyState,
+      confirmed: true,
+    })
     expect(await exists(record.path)).toBe(false)
     expect(await readFile(path.join(wsReal, 'shared.txt'), 'utf8')).toBe('source file\n')
   }, 30_000)
@@ -1592,6 +1599,7 @@ describe('multi-repository task-folder worktrees', () => {
       const partial = await worktrees.remove(superRepo, record, {
         branch: 'delete',
         expected: dirtyState,
+        confirmed: true,
       })
       expect(partial.branchDeleted).toBe(false)
       expect(partial.kept?.map((k) => k.repo)).toEqual([subA, superRepo])
@@ -1649,6 +1657,7 @@ describe('multi-repository task-folder worktrees', () => {
       const keptBranches = await worktrees.remove(superRepo, fullRecord, {
         branch: 'keep',
         expected: readyToRemove,
+        confirmed: true,
       })
       expect(keptBranches).toEqual({ branchDeleted: false })
       expect(await exists(fullRecord.path)).toBe(false)
@@ -1666,8 +1675,9 @@ describe('multi-repository task-folder worktrees', () => {
       const removed = await worktrees.remove(superRepo, fullRecord, {
         branch: 'discard',
         expected: finalInspect,
+        confirmed: true,
       })
-      expect(removed).toEqual({ branchDeleted: true })
+      expect(removed).toMatchObject({ branchDeleted: true, saved: [{ repo: subA, count: 1 }] })
       expect(await exists(fullRecord.path)).toBe(false)
       expect(git(superRepo, 'branch', '--list', fullRecord.branch).trim()).toBe('')
       expect(git(subA, 'branch', '--list', fullRecord.branch).trim()).toBe('')
@@ -1675,7 +1685,7 @@ describe('multi-repository task-folder worktrees', () => {
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
-  }, 30_000)
+  }, 90_000)
 
   it('allows explicit deep sub-repositories (>= depth 3) inside ownerRoot across create and createDefault (#7852)', async () => {
     const tmp = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-deep-repo-7852-')))

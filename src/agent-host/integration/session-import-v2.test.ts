@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
+import { zstdCompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { canonicalConfigDirKey } from '@shared/session-import'
 import type { AgentConnection, SessionOptions } from '../connection'
@@ -734,6 +735,83 @@ describe('Session Import 2.0 host engine (#8559 + #8300)', () => {
     })
   })
 
+  it('imports the end of a session too large to read whole, once however often (#10807)', async () => {
+    const testHost = await startTestHost({ fakeAs: ['claude-code'] })
+    hosts.push(testHost)
+    const port = testHost.connect()
+    const home = await realpath(testHost.dir)
+    const project = path.join(home, 'project')
+    await mkdir(project, { recursive: true })
+    const startedAt = Date.parse('2026-12-01T10:00:00.000Z')
+    const file = await seedClaudeSession(
+      path.join(home, '.claude'),
+      'large',
+      'claude-large-1',
+      project,
+      'The oldest prompt',
+      'The oldest reply',
+      startedAt,
+    )
+    const line = (type: string, content: unknown, model?: string): string =>
+      JSON.stringify({
+        type,
+        sessionId: 'claude-large-1',
+        timestamp: '2026-12-02T10:00:00.000Z',
+        message: { role: type, content, ...(model ? { model } : {}) },
+      })
+    const result = line('user', [
+      { type: 'tool_result', tool_use_id: 'cut-off', content: 'x'.repeat(1024 * 1024) },
+    ])
+    await writeFile(
+      file,
+      [
+        '',
+        ...Array.from({ length: 17 }, () => result),
+        line('user', 'The newest prompt'),
+        line('assistant', [{ type: 'text', text: 'The newest reply' }], 'claude-sonnet-4-6'),
+      ].join('\n'),
+      { flag: 'a' },
+    )
+    const params = {
+      agentId: 'claude-code',
+      acpSessionId: 'claude-large-1',
+      projectPath: project,
+      continueWithAgentId: 'fake-agent',
+    } as const
+    const imported = await port.request('sessions.import', params)
+    expect(imported).toMatchObject({
+      title: 'The oldest prompt',
+      projectPath: project,
+      createdAt: startedAt - 5_000,
+      importInfo: { tier: 'replica' },
+    })
+    const shown = async (id: string): Promise<string[]> =>
+      (await port.open(id)).entries.flatMap((entry) =>
+        entry.kind === 'notice'
+          ? [entry.title]
+          : entry.kind === 'user'
+            ? entry.content.flatMap((block) => (block.type === 'text' ? [block.text] : []))
+            : entry.kind === 'agent'
+              ? [entry.markdown]
+              : [],
+      )
+    const newest = [
+      expect.any(String),
+      'Earlier content was not imported',
+      'The newest prompt',
+      'The newest reply',
+    ]
+    expect(await shown(imported.id)).toEqual(newest)
+
+    // Bringing it again leaves the one there is; only after that one is deleted is it read anew.
+    expect((await port.request('sessions.import', params)).id).toBe(imported.id)
+    await port.request('sessions.delete', { sessionId: imported.id })
+    const again = await port.request('sessions.import', params)
+    expect(await shown(again.id)).toEqual(newest)
+    const listed = await port.request('sessions.list', {})
+    expect(listed.map((session) => session.id)).toEqual([again.id])
+  })
+
   it('imports natively when the agent to continue with is the one that owns the config directory', async () => {
     const { port, project, main, work, workAgent } = await startWithTwoProfiles('own-1')
     for (const [agentId, configDir] of [
@@ -921,6 +999,66 @@ describe('Session Import 2.0 host engine (#8559 + #8300)', () => {
     expect(await port.request('projects.list', undefined)).toEqual(projects)
   })
 
+  it('imports and continues compressed Codex sessions, but no too large or damaged one (#10105)', async () => {
+    const testHost = await startTestHost({ fakeAs: ['codex'] })
+    hosts.push(testHost)
+    const port = testHost.connect()
+    const home = await realpath(testHost.dir)
+    const rollouts = path.join(home, '.codex', 'sessions', '2026', '12', '20')
+    await mkdir(rollouts, { recursive: true })
+    const idOf = (n: number): string => `019b0000-0000-7000-8000-00000000000${n}`
+    const history = (n: number): Buffer =>
+      zstdCompressSync(
+        [
+          { type: 'session_meta', payload: { id: idOf(n), cwd: testHost.project } },
+          { type: 'event_msg', payload: { type: 'user_message', message: 'Hi Codex' } },
+          { type: 'event_msg', payload: { type: 'agent_message', message: 'Hi there' } },
+          { type: 'response_item', payload: { output: 'x '.repeat(200_000) } },
+        ]
+          .map((line) => `${JSON.stringify({ timestamp: '2026-12-20T10:00:00Z', ...line })}\n`)
+          .join(''),
+      )
+    const damaged = history(2)
+    damaged.fill(0xff, damaged.length - 12, damaged.length - 6)
+    // Seventeen frames of 64 MB, in kilobytes.
+    const bomb = zstdCompressSync(Buffer.alloc(64 * 1024 * 1024))
+    const huge = Buffer.concat([history(3), ...Array.from({ length: 17 }, () => bomb)])
+    for (const [n, bytes] of [history(1), damaged, huge].entries()) {
+      await writeFile(
+        path.join(rollouts, `rollout-2026-12-20T10-00-00-${idOf(n + 1)}.jsonl.zst`),
+        bytes,
+      )
+    }
+    const files = await readdir(rollouts)
+
+    const source = { agentId: 'codex' as const, projectPath: testHost.project }
+    const native = await port.request('sessions.import', { ...source, acpSessionId: idOf(1) })
+    expect(native).toMatchObject({ acpSessionId: idOf(1), importInfo: { tier: 'native' } })
+    // Codex opens the compressed history itself; Kettu only names the session.
+    await port.open(native.id)
+    const next = { ...source, continueWithAgentId: 'fake-agent' as const }
+    const copy = await port.request('sessions.import', { ...next, acpSessionId: idOf(1) })
+    const texts = (await port.open(copy.id)).entries.map((entry) =>
+      entry.kind === 'agent' ? entry.markdown : entry.kind,
+    )
+    expect(texts).toContain('Hi there')
+
+    const { importedCount, results } = await port.request('sessions.importBatch', {
+      items: [
+        { ...next, acpSessionId: idOf(2) },
+        { ...source, acpSessionId: idOf(3) },
+        { ...next, acpSessionId: idOf(3) },
+      ],
+    })
+    expect(importedCount).toBe(0)
+    expect(results.map((result) => result.error?.code)).toEqual([
+      'internal',
+      'invalid_params',
+      'invalid_params',
+    ])
+    expect(await readdir(rollouts)).toEqual(files)
+  }, 60_000)
+
   it('takes the folder of an Antigravity session from its index, else No project (#8908)', async () => {
     const testHost = await startTestHost({ fakeAs: ['antigravity'] })
     hosts.push(testHost)
@@ -965,4 +1103,54 @@ describe('Session Import 2.0 host engine (#8559 + #8300)', () => {
     })
     expect(imported).toMatchObject({ scratch: true, importInfo: { tier: 'native' } })
   })
+
+  it('leaves an import the app quit during whole or to be made again, never twice (#9815)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-import-quit-'))
+    try {
+      const project = path.join(dir, 'project')
+      await mkdir(project)
+      const ids = Array.from({ length: 4 }, (_, n) => `quit-${n}`)
+      for (const id of ids) {
+        await seedClaudeSession(path.join(dir, '.claude'), 'quit', id, project, `Ask ${id}`, 'Yes')
+      }
+      const items = ids.map((id, n) => ({
+        agentId: 'claude-code' as const,
+        acpSessionId: id,
+        // Two that Kettu copies, and two whose own session it goes on with.
+        ...(n % 2 ? { continueWithAgentId: 'fake-agent' as const } : {}),
+      }))
+      const start = async (): Promise<TestHost> => {
+        const host = await startTestHost({
+          fakeAs: ['claude-code'],
+          userDataPath: dir,
+          projectDir: project,
+        })
+        hosts.push(host)
+        return host
+      }
+      for (const wait of [0, 5, 25]) {
+        const host = await start()
+        void host
+          .connect()
+          .request('sessions.importBatch', { items })
+          .catch(() => undefined)
+        await new Promise((resolve) => setTimeout(resolve, wait))
+        await host.stop()
+      }
+
+      const port = (await start()).connect()
+      const again = await port.request('sessions.importBatch', { items })
+      expect(again.importedCount).toBe(4)
+      const list = await port.request('sessions.list', {})
+      expect(list).toHaveLength(4)
+      for (const n of [1, 3]) {
+        const { entries } = await port.open(again.results[n]!.session!.id)
+        expect(entries.some((e) => e.kind === 'agent' && e.markdown === 'Yes')).toBe(true)
+      }
+    } finally {
+      while (hosts.length > 0) await hosts.pop()!.stop()
+      // A copy the stop cut off may still write its last file.
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+  }, 60_000)
 })

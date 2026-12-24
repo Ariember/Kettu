@@ -6,6 +6,12 @@ import { defaultAgentChoice, defaultAgentPatch } from './agent-availability'
 import { isFullAccessMode, isUnrestrictedSandboxMode, takesOptionalPermissionModes } from './agents'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from './autofix'
 import { takesAutoCompact } from './auto-compact'
+import {
+  CLOSE_BEHAVIORS,
+  chooseCloseBehavior,
+  closeBehavior,
+  type CloseBehavior,
+} from './close-behavior'
 import { IDLE_ARCHIVE_DAYS } from './idle-archive'
 import { IDLE_RELEASE_MODES } from './idle-release'
 import { LOCALE_NAMES, LOCALES } from './locale'
@@ -19,6 +25,7 @@ import {
 import type { Platform } from './platform'
 import type { PluginSetting } from './plugin-settings'
 import { pluginSettingEntries } from './settings-catalog-plugins'
+import { remoteDesktopEntries } from './settings-catalog-remote-desktop'
 import {
   hasCredentials,
   normalizeBrowserProxyCatalogValue,
@@ -67,6 +74,8 @@ import {
   type SettingsPatch,
   type DefaultAgentUnset,
 } from './settings'
+import type { SettingsPart } from './settings-places'
+import { onSystem, type SettingSystem } from './settings-systems'
 import { NO_WIDER_THAN_AUTO, type PluginAccess } from './settings-plugins'
 import {
   CUSTOMIZABLE_SHORTCUT_MAP,
@@ -77,97 +86,7 @@ import { STARTED_LIMIT_MAX, STARTED_LIMIT_MIN, type StartedLimitKey } from './st
 import type { AgentId, HarnessId } from './thread'
 import { WORKING_STEP_LIMITS, type WorkingStepLimit } from './workflow'
 
-/** The sections Settings lists, in its order: this client's, then a host's, then Updates & About. */
-export const SETTINGS_SECTIONS = [
-  'general',
-  'appearance',
-  'layout',
-  'conversation',
-  'notifications',
-  'shortcuts',
-  'browser',
-  'account',
-  'hosts',
-  'agents',
-  'roles',
-  'harnesses',
-  'providers',
-  'memory',
-  'workflows',
-  'devtools',
-  'artifacts',
-  'remote',
-  'ssh-servers',
-  'permissions',
-  'storage',
-  'advanced',
-  'updates',
-  'about',
-] as const
-export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]
-
-/**
- * Sections Settings had before they were gathered into others, and the section each is part of
- * now. Links, catalog rows and saved places still name them, so they open that part of it.
- */
-export const SETTINGS_PARTS = {
-  bots: 'workflows',
-  usage: 'storage',
-  migration: 'storage',
-  devices: 'permissions',
-  sync: 'account',
-  sharing: 'artifacts',
-  archived: 'storage',
-  git: 'devtools',
-  terminal: 'devtools',
-  'computer-use': 'permissions',
-  'system-permissions': 'permissions',
-  'project-config': 'permissions',
-} as const satisfies Record<string, SettingsSection>
-
-export type SettingsPart = SettingsSection | keyof typeof SETTINGS_PARTS
-
-/** Parts that are a page of their own inside their section, opened from a row there. */
-const PART_PAGES: ReadonlySet<SettingsPart> = new Set(['sync', 'archived'])
-
-/** First row to focus when opening a former top-level section by its legacy alias. */
-const PART_DEFAULT_ROWS: Partial<Record<SettingsPart, string>> = {
-  bots: 'bots-manage',
-  usage: 'from-computer',
-  migration: 'migration-orca',
-}
-
-/** The default row to scroll to and flash when opening a folded section alias directly. */
-export function defaultRowOfPart(part: SettingsPart): string | null {
-  return PART_DEFAULT_ROWS[part] ?? null
-}
-
-export function isSettingsPart(value: string): value is SettingsPart {
-  return (
-    (SETTINGS_SECTIONS as readonly string[]).includes(value) || Object.hasOwn(SETTINGS_PARTS, value)
-  )
-}
-
-/** The section a part is in. */
-export function sectionOfPart(part: SettingsPart): SettingsSection {
-  return Object.hasOwn(SETTINGS_PARTS, part)
-    ? SETTINGS_PARTS[part as keyof typeof SETTINGS_PARTS]
-    : (part as SettingsSection)
-}
-
-/**
- * Where a part's page, or one of its items, is now: its section, and the item that section
- * knows it by, `part:item` for a part gathered into it, or the part for one that is a page there.
- */
-export function settingsPlace(
-  part: SettingsPart,
-  item: string | null,
-): { section: SettingsSection; item: string | null } {
-  const section = sectionOfPart(part)
-  if (section === part) return { section, item }
-  if (PART_PAGES.has(part)) return { section, item: part }
-  return { section, item: item === null ? null : `${part}:${item}` }
-}
+export * from './settings-places'
 
 /**
  * Where a row is: a section of Settings, or `marketplace` for a plugin's settings, which are on the
@@ -286,6 +205,8 @@ export interface CatalogEntry {
   target?(item: string | null): { item: string | null; row: string }
   /** The value lives in a plugin's own record or in MemoryService's settings, not in the settings file. */
   store?: 'plugin' | 'memory'
+  /** The only systems that have the row; `on` never asks for the system itself. */
+  systems?: readonly SettingSystem[]
   /** Whether the host has the row; always when absent. */
   on?(ctx: CatalogContext, item: string | null): boolean
   options?:
@@ -444,7 +365,6 @@ function toolbarButton(item: KettuToolbarItem | 'history'): CatalogEntry {
     access: 'change',
     kind: 'switch',
     options: ON_OFF,
-    ...(item === 'pin' ? { on: (ctx) => ctx.desktop && ctx.platform === 'darwin' } : {}),
     get: (file) => !file.appearance.toolbarHidden.includes(item),
     patch: (value, file) => {
       const others = file.appearance.toolbarHidden.filter((hidden) => hidden !== item)
@@ -775,15 +695,32 @@ const ENTRIES = {
     row: 'background',
     group: 'general.groups.window',
     name: 'general.background.name',
-    description: {
-      mac: 'general.background.descriptionMac',
-      windows: 'general.background.descriptionWindows',
-      other: 'general.background.descriptionLinux',
-    },
+    description: 'general.background.description',
     keywords: 'general.background.keywords',
     part: 'desktop',
     access: 'change',
+    systems: ['darwin'],
     ...flag('general', 'background', (file) => file.general.background),
+  },
+  'general.close-window': {
+    section: 'general',
+    row: 'close-window',
+    group: 'general.groups.window',
+    name: 'general.closeWindow.name',
+    description: 'general.closeWindow.description',
+    keywords: 'general.closeWindow.keywords',
+    part: 'desktop',
+    access: 'change',
+    systems: ['win32', 'linux'],
+    kind: 'choice',
+    options: (ctx) =>
+      choices(CLOSE_BEHAVIORS, (value) =>
+        value === 'hide' && ctx.platform !== 'win32'
+          ? 'general.closeWindow.hideLinux'
+          : `general.closeWindow.${value}`,
+      ),
+    get: (file) => closeBehavior(file),
+    patch: (value, file) => chooseCloseBehavior(value as CloseBehavior, file),
   },
   'general.outline-summaries': {
     section: 'conversation',
@@ -1146,7 +1083,7 @@ const ENTRIES = {
     keywords: 'appearance.appIcon.syncBundleKeywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     ...flag('appearance', 'macSyncAppBundleIcon', (file) => file.appearance.macSyncAppBundleIcon),
   },
   'appearance.tray-icon-style': {
@@ -1225,6 +1162,17 @@ const ENTRIES = {
     part: 'desktop',
     access: 'change',
     ...flag('appearance', 'effortGlow', (file) => file.appearance.effortGlow),
+  },
+  'appearance.effort-translated': {
+    section: 'appearance',
+    row: 'effort-translated',
+    group: 'appearance.groups.modelPicker',
+    name: 'appearance.effortTranslated.name',
+    description: 'appearance.effortTranslated.description',
+    keywords: 'appearance.effortTranslated.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'effortTranslated', (file) => file.appearance.effortTranslated),
   },
   'appearance.zoom': {
     section: 'appearance',
@@ -1544,7 +1492,7 @@ const ENTRIES = {
     keywords: 'notifications.island.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     ...flag('notifications', 'island', (file) => file.notifications.island),
   },
   'notifications.permission': {
@@ -1680,8 +1628,19 @@ const ENTRIES = {
     keywords: 'notifications.badge.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform !== 'linux',
+    systems: ['darwin', 'win32'], // Linux desktops differ in how they show a count.
     ...flag('notifications', 'badge', (file) => file.notifications.badge),
+  },
+  'notifications.plugin-kinds': {
+    section: 'notifications',
+    row: 'plugin-kinds',
+    group: 'notifications.groups.when',
+    name: 'notifications.pluginKinds.name',
+    description: 'notifications.pluginKinds.description',
+    keywords: 'notifications.pluginKinds.keywords',
+    part: 'desktop',
+    kind: 'list',
+    on: (ctx) => ctx.desktop && ctx.plugins.length > 0,
   },
   // Which notices a plugin's channel gets is set on the plugin's page, so the list only points there.
   'notifications.plugin-channels': {
@@ -2476,7 +2435,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'computer-use.screen-recording': {
     section: 'computer-use',
@@ -2487,7 +2446,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'computer-use.windows': {
     section: 'computer-use',
@@ -2497,7 +2456,7 @@ const ENTRIES = {
     description: 'computer.windows.description',
     part: 'desktop',
     kind: 'info',
-    on: (ctx) => ctx.desktop && ctx.platform === 'win32',
+    systems: ['win32'],
   },
   'computer-use.desktop': {
     section: 'computer-use',
@@ -2506,7 +2465,7 @@ const ENTRIES = {
     name: 'computer.desktop.name',
     part: 'desktop',
     kind: 'info',
-    on: (ctx) => ctx.desktop && ctx.platform === 'linux',
+    systems: ['linux'],
   },
   'system-permissions.full-disk-access': {
     section: 'system-permissions',
@@ -2517,7 +2476,7 @@ const ENTRIES = {
     keywords: 'systemPermissions.fullDiskAccess.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'system-permissions.accessibility': {
     section: 'system-permissions',
@@ -2528,7 +2487,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'system-permissions.screen-recording': {
     section: 'system-permissions',
@@ -2539,7 +2498,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'computer-use.allowed-apps': {
     section: 'permissions',
@@ -3012,17 +2971,6 @@ const ENTRIES = {
     keywords: 'harnesses.keywords',
     part: 'host',
     kind: 'list',
-  },
-  'harnesses.check-updates': {
-    section: 'harnesses',
-    row: 'check-updates',
-    group: 'harnesses.checkUpdates.group',
-    name: 'harnesses.checkUpdates.name',
-    description: 'harnesses.checkUpdates.description',
-    keywords: 'harnesses.checkUpdates.keywords',
-    part: 'host',
-    access: 'change',
-    ...flag('updates', 'checkAgents', (file) => file.updates.checkAgents !== false),
   },
   'harnesses.environment': {
     section: 'harnesses',
@@ -3571,7 +3519,7 @@ const ENTRIES = {
     keywords: 'terminal.ctrlCopyPaste.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform !== 'darwin',
+    systems: ['win32', 'linux'],
     ...flag('terminal', 'ctrlCopyPaste', (file) => file.terminal.ctrlCopyPaste),
   },
 
@@ -3627,16 +3575,7 @@ const ENTRIES = {
       choices(REMOTE_PREVENT_SLEEP_MODES, (mode) => `remote.preventSleep.${mode}`),
     ),
   },
-  'remote.remote-desktop': {
-    section: 'remote',
-    row: 'remote-desktop',
-    name: 'remote.remoteDesktop.name',
-    description: 'remote.remoteDesktop.description',
-    keywords: 'remote.remoteDesktop.keywords',
-    part: 'desktop',
-    kind: 'action',
-    on: (ctx) => ctx.desktop && (ctx.platform === 'darwin' || ctx.platform === 'win32'),
-  },
+  ...remoteDesktopEntries(ON_OFF),
   'remote.devices': {
     section: 'remote',
     row: 'add-device',
@@ -3958,6 +3897,16 @@ const ENTRIES = {
     kind: 'info',
     get: (file) => file.diagnostics.verboseUntil !== null,
   },
+  'advanced.hardware-acceleration': {
+    section: 'advanced',
+    row: 'hardware-acceleration',
+    group: 'advanced.groups.graphics',
+    name: 'advanced.hardwareAcceleration.name',
+    description: 'advanced.hardwareAcceleration.description',
+    keywords: 'advanced.hardwareAcceleration.keywords',
+    part: 'desktop',
+    kind: 'action',
+  },
   'advanced.debug-mode': {
     section: 'advanced',
     row: 'debug-mode',
@@ -4084,6 +4033,17 @@ const ENTRIES = {
       choices(['auto', 'github'], (source) => `about.source.${source}`),
     ),
   },
+  'harnesses.check-updates': {
+    section: 'updates',
+    row: 'check-updates',
+    group: 'about.groups.preferences',
+    name: 'harnesses.checkUpdates.name',
+    description: 'harnesses.checkUpdates.description',
+    keywords: 'harnesses.checkUpdates.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('updates', 'checkAgents', (file) => file.updates.checkAgents !== false),
+  },
   'about.auto-update-safe-extensions': {
     section: 'updates',
     row: 'auto-update-safe-extensions',
@@ -4202,7 +4162,7 @@ const ENTRIES = {
     keywords: 'shortcuts.items.captureArea.keywords',
     part: 'desktop',
     kind: 'info',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     get: (file) => file.shortcuts?.captureArea || null,
   },
   'shortcuts.captureAreaGlobal': {
@@ -4215,7 +4175,7 @@ const ENTRIES = {
     part: 'desktop',
     kind: 'switch',
     access: 'read',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     get: (file) => file.shortcuts?.captureAreaGlobal ?? false,
   },
   'shortcuts.newSession': customShortcut('newSession'),
@@ -4342,6 +4302,7 @@ export function parseToolId(value: string): { id: SettingId; item: string | null
 /** Whether the host has the row: its part applies there, and it is on for its system and item. */
 export function present(entry: CatalogEntry, ctx: CatalogContext, item: string | null): boolean {
   if (entry.part === 'desktop' && !ctx.desktop) return false
+  if (!onSystem(entry, ctx.platform)) return false
   return entry.on?.(ctx, item) ?? true
 }
 

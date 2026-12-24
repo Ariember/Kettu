@@ -31,6 +31,7 @@ import {
   type RemoteDispatchResult,
   type RemoteHistoryTurn,
   type RemoteSessionInspect,
+  type RemoteStoppedSession,
   type RemoteToolDelivery,
   type RemoteToolMarkReadResult,
   type RemoteToolStopResult,
@@ -40,9 +41,11 @@ import {
 } from '@shared/host-dispatch'
 import type { ModeRank, WorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
+import { mayHaveArrived } from '@shared/pending-send'
 import { formatPortErrorMessage, type PortErrorCode } from '@shared/port-rpc'
 import type { SessionEndedFailure, SessionFailureReason } from '@shared/session-failure'
 import type { FromBot, FromSession, SessionStatus, StopReason, UserContent } from '@shared/thread'
+import { cutText } from '@shared/whole-text'
 import { HostError, invalidParams } from './errors'
 import { isAbsolutePath, samePath } from './paths'
 import { classifyRemoteSessionFailure } from './session-failure'
@@ -55,6 +58,8 @@ const MAX_KEPT_DISPATCHES = 200
 const MAX_PREVIEW_CHARS = 200
 const MAX_SUMMARY_CHARS = 320
 const MAX_ERROR_CHARS = 320
+/** A dispatch that started its session, and the follow-ups to it, whose ids add a round. */
+const STARTED_ID_PREFIX = 'rdisp-'
 
 /** One cross-host dispatch in the ledger the host persists. */
 export interface PersistedRemoteDispatch {
@@ -143,6 +148,7 @@ export interface SessionDispatcherDeps {
     title?: string
     language?: string
     from?: FromSession
+    requestId?: string
   }): Promise<SessionSummary>
   log: LogFn
   now?(): number
@@ -151,7 +157,7 @@ export interface SessionDispatcherDeps {
 function clampLine(text: string, maxChars: number): string {
   const cleaned = text.replace(/\s+/g, ' ').trim()
   if (cleaned.length <= maxChars) return cleaned
-  return `${cleaned.slice(0, maxChars - 1).trimEnd()}…`
+  return `${cutText(cleaned, maxChars - 1).trimEnd()}…`
 }
 
 function localAgentStatus(status: AgentStatus): HostTargetAgent['status'] | null {
@@ -286,6 +292,29 @@ export class SessionDispatcher {
       if (!item.settled && item.originSessionId === originSessionId) return true
     }
     return false
+  }
+
+  /**
+   * The sessions these started on other computers whose work has not ended. One they only sent a
+   * message to, or that the user handed over there by hand, is someone else's and left out.
+   */
+  async openSessionsStartedBy(
+    originSessionIds: ReadonlySet<string>,
+  ): Promise<(RemoteStoppedSession & { originSessionId: string })[]> {
+    await this.load()
+    const open = new Map<string, RemoteStoppedSession & { originSessionId: string }>()
+    for (const item of this.dispatches.values()) {
+      if (item.settled || item.kind !== 'agent' || !item.id.startsWith(STARTED_ID_PREFIX)) continue
+      if (!originSessionIds.has(item.originSessionId)) continue
+      open.set(this.summaryCacheKey(item.targetHostId, item.targetSessionId), {
+        id: item.targetSessionId,
+        title: item.targetTitle,
+        hostId: item.targetHostId,
+        hostName: item.targetHostName,
+        originSessionId: item.originSessionId,
+      })
+    }
+    return [...open.values()]
   }
 
   private orderedUnsettledDispatches(hostId: string, sessionId: string): PersistedRemoteDispatch[] {
@@ -646,6 +675,24 @@ export class SessionDispatcher {
   }
 
   /** Turns a missing bridge or a failed answer into a HostError. */
+  /** `callBridge` for an agent's tool: a failure that may have run all the same says so. */
+  private async callForTool<T>(
+    call: Extract<HostBridgeCall, { kind: 'create_session' | 'send_session' }>,
+  ): Promise<T> {
+    try {
+      return await this.callBridge<T>(call)
+    } catch (error) {
+      if (!(error instanceof HostError) || !mayHaveArrived(error)) throw error
+      // Only a call that went names the code it failed with.
+      if ((error.data as { remoteCode?: string } | undefined)?.remoteCode === undefined) throw error
+      const check =
+        call.kind === 'send_session'
+          ? 'The message may still have arrived. Check with read_session_history before you send it again, or the session may get it twice.'
+          : 'The session may still have been started. Check with list_sessions before you start it again, or the work may run twice.'
+      throw new HostError(error.code, `${error.message} ${check}`, error.data)
+    }
+  }
+
   private async callBridge<T>(call: HostBridgeCall): Promise<T> {
     if (!this.deps.bridge) {
       throw new HostError(
@@ -842,7 +889,7 @@ export class SessionDispatcher {
           }),
     }
     if (detached) {
-      const created = await this.callBridge<SessionSummary>({
+      const created = await this.callForTool<SessionSummary>({
         kind: 'create_session',
         hostId: params.targetHost.hostId,
         params: createParams,
@@ -859,13 +906,13 @@ export class SessionDispatcher {
     let resolvedProjectName: string | null
     let entry: PersistedRemoteDispatch
     try {
-      created = await this.callBridge<SessionSummary>({
+      created = await this.callForTool<SessionSummary>({
         kind: 'create_session',
         hostId: params.targetHost.hostId,
         params: createParams,
       })
 
-      delegationId = `rdisp-${randomUUID()}`
+      delegationId = `${STARTED_ID_PREFIX}${randomUUID()}`
       now = this.now()
       // 远端若将未注册的 linked worktree 解析回其所属逻辑项目，以远端实际逻辑项目记录账本与卡片。
       resolvedProjectPath =
@@ -1029,7 +1076,7 @@ export class SessionDispatcher {
     }
     let delivery: RemoteToolDelivery
     try {
-      delivery = await this.callBridge<RemoteToolDelivery>({
+      delivery = await this.callForTool<RemoteToolDelivery>({
         kind: 'send_session',
         hostId: params.targetHost.hostId,
         sessionId: params.targetSessionId,
@@ -1531,6 +1578,7 @@ export class SessionDispatcher {
         ...(worktree ? { worktree } : {}),
         ...(params.language ? { language: params.language } : {}),
         from,
+        ...(params.requestId ? { requestId: params.requestId } : {}),
       })
       await this.deps.recordDelegation({
         sessionId: params.originSessionId,
@@ -1584,6 +1632,7 @@ export class SessionDispatcher {
           ...(params.language ? { language: params.language } : {}),
           from,
         },
+        ...(params.requestId ? { requestId: params.requestId } : {}),
       })
 
       targetHostName = params.targetHostName?.trim() || host.name
@@ -1615,7 +1664,8 @@ export class SessionDispatcher {
         sawActive:
           ACTIVE_DISPATCH_STATUSES.has(created.status) ||
           (cachedAfter?.lastActiveSeq ?? 0) > minSummarySeq,
-        baseLastTurnAt: created.lastTurn?.endedAt ?? null,
+        // Any turn it has is this task's: one sent again may find it over.
+        baseLastTurnAt: null,
         queueOrder: this.assignQueueOrder(host.hostId, created.id, 'tail'),
         settled: false,
         status: created.status,
@@ -1648,6 +1698,9 @@ export class SessionDispatcher {
     })
 
     this.replayCachedSummary(host.hostId, created.id, minSummarySeq)
+    if (!ACTIVE_DISPATCH_STATUSES.has(created.status)) {
+      void this.handleRemoteSessionSummary(host.hostId, created)
+    }
 
     return { delegationId, summary: created }
   }
@@ -1966,7 +2019,7 @@ export class SessionDispatcher {
     })
 
     // 1. Write or update the origin's completion or failure card, for manual and agent dispatches.
-    if (item.kind === 'manual' || item.id.startsWith('rdisp-')) {
+    if (item.kind === 'manual' || item.id.startsWith(STARTED_ID_PREFIX)) {
       await this.deps
         .recordDelegation({
           sessionId: item.originSessionId,

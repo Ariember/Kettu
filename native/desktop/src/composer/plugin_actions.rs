@@ -121,6 +121,7 @@ pub(crate) fn artifact_slot_type(kind: LiveKind) -> &'static str {
         LiveKind::Slides => "slides",
         LiveKind::Sheet => "sheet",
         LiveKind::Canvas => "canvas",
+        LiveKind::Diagram => "diagram",
         LiveKind::Web => "page",
     }
 }

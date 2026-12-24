@@ -96,15 +96,17 @@
     "staleSince": "无法连接 MCP Registry，这是{{ago}}的目录。"
   },
   "search": {
-    "noneTitle": "没有找到",
-    "none": "没有结果匹配“{{query}}”。",
-    "searchedRegistry": "没有结果匹配“{{query}}”。已搜索市场和 MCP Registry。",
-    "searchedShort": "没有结果匹配“{{query}}”。只搜索了市场，输入至少 3 个字符才会搜索 MCP Registry。",
-    "searchedFailed": "没有结果匹配“{{query}}”。只搜索了市场，MCP Registry 没有响应。",
+    "noneTitle": "没有找到“{{query}}”",
+    "searchedRegistry": "已搜索市场和 MCP Registry。",
+    "searchedShort": "只搜索了市场，输入至少 3 个字符才会搜索 MCP Registry。",
+    "searchedFailed": "只搜索了市场，MCP Registry 没有响应。",
     "noneLoadedYetTitle": "已加载结果中暂无匹配项",
     "noneLoadedYet": "目前已加载的结果中没有匹配“{{query}}”的{{kind}}，可继续加载后续结果。",
     "noneLoadedYetAll": "目前已加载的结果中没有匹配“{{query}}”的条目，可继续加载后续结果。",
-    "failedTitle": "无法搜索 MCP Registry",
+    "searchedMarketplace": "已搜索市场。",
+    "clear": "清空搜索",
+    "failedText": "“{{query}}”可能还有匹配的结果。{{reason}}",
+    "failedTitle": "搜索没有完成",
     "bestMatches": "最佳匹配",
     "registryNote": "来自官方 MCP Registry · 由个人发布，未经 Kettu 审核",
     "showAllCount": "查看全部 {{count}}",
@@ -743,6 +745,7 @@
       "title": "安装 {{name}}",
       "replaceTitle": "替换 {{name}}",
       "fromFolder": "这台电脑上的文件夹",
+      "fromZip": "这台电脑上的 .zip 文件",
       "dev": "开发中",
       "failed": "无法安装：{{error}}",
       "skipsSkill": "会跳过技能 {{name}}：已经添加过同名的技能，来自 {{from}}。"
@@ -825,6 +828,9 @@
         },
         "search": {
           "source_other": "{{count}} 个搜索来源"
+        },
+        "notice": {
+          "kind_other": "{{count}} 类通知"
         }
       },
       "slotNote": {
@@ -881,6 +887,9 @@
         },
         "search": {
           "source": "会拿到你在搜索中输入的内容"
+        },
+        "notice": {
+          "kind": "每一类都可以单独关掉"
         }
       },
       "syncBackend": "云同步存储后端：{{title}}",
@@ -908,6 +917,11 @@
     "risk": {
       "caution": "注意",
       "high": "高"
+    },
+    "allows": {
+      "in": "来自 {{items}}",
+      "addedIn": "智能体不经询问就能用，来自 {{items}}",
+      "unknown": "会让智能体做什么，Kettu 看不出来"
     },
     "note": {
       "script": "脚本不能读取你的文件、运行命令，也不能访问列出之外的网站。要求更多权限的更新会等你决定。",
@@ -983,7 +997,8 @@
       "templateType": {
         "document": "文档",
         "slides": "幻灯片",
-        "sheet": "表格"
+        "sheet": "表格",
+        "diagram": "图"
       },
       "templateFiles_other": "{{count}} 个起始文件",
       "templateSummaryFiles": "{{summary}} · {{files}}",
@@ -1138,6 +1153,9 @@
         },
         "search": {
           "source": "搜索"
+        },
+        "notice": {
+          "kind": "通知"
         }
       },
       "openPage": "打开",
@@ -1167,7 +1185,8 @@
       "memoryProviderNote": "{{title}} · {{layers}}",
       "openMemory": "打开记忆设置",
       "switch": "显示“{{title}}”",
-      "macOnly": "仅 Mac 版"
+      "macOnly": "仅 Mac 版",
+      "itsComputer": "在它所在的电脑上设置"
     },
     "field": {
       "notSet": "未设置",
@@ -1273,6 +1292,10 @@
     }
   },
   "skill": {
+    "blocked": "这个技能装不了：{{reason}}。",
+    "large_other": "共 {{size}}、{{count}} 个文件，下载可能要几分钟。",
+    "updateBlocked": "这个技能的最新版装不了，会继续用现在这一版：{{reason}}。",
+    "filesRead": "已下载 {{done}} / {{total}} 个文件",
     "installNote": "由 Kettu 保存在这台电脑上，在会话开始时交给这些智能体。",
     "source": {
       "catalog": "技能目录",
@@ -2437,22 +2460,88 @@
     "review": "查看",
     "changes": {
       "title": "{{name}} 的工具变化",
-      "descriptionHold": "勾上的接受以后交给智能体，没勾的照旧扣下。",
-      "descriptionNote": "接受以后不再提示；不管接不接受，智能体都照常能用这些工具。",
+      "titleCount": "{{name}} 有 {{count}} 个工具变了",
+      "tally": {
+        "changed": "{{count}} 个有改动",
+        "added": "{{count}} 个是新加的",
+        "removed": "{{count}} 个已经没有了"
+      },
+      "tallySeparator": "，",
+      "guard": {
+        "hold": "{{tally}}。接受之前不交给智能体。",
+        "note": "{{tally}}。来源可信，智能体照常在用，接受以后不再提示。",
+        "by-agent": "{{tally}}。这个服务器由各个智能体自己跑，Kettu 拦不住，接受以后不再提示。"
+      },
+      "group": {
+        "changed": "有改动",
+        "added": "新加的",
+        "removed": "已经没有了"
+      },
       "loading": "正在读取变化…",
       "none": "已经没有要接受的变化了。",
-      "kind": {
-        "added": "新的",
-        "changed": "变了",
-        "removed": "没了"
+      "note": {
+        "addedRequired": "多了参数 {{param}}，必填",
+        "addedOptional": "多了参数 {{param}}，可不填",
+        "param-removed": "去掉了参数 {{param}}",
+        "required": "{{param}} 改成了必填",
+        "optional": "{{param}} 改成了可不填",
+        "type": "{{param}} 从{{from}}改成了{{to}}",
+        "choices-added": "{{param}} 多了可选值 {{choices}}",
+        "choices-added-one": "{{param}} 多了一个可选值 {{choices}}",
+        "choices-removed": "{{param}} 少了可选值 {{choices}}",
+        "choices-removed-one": "{{param}} 少了一个可选值 {{choices}}",
+        "choices-set": "{{param}} 现在只能填 {{choices}}",
+        "choices-lifted": "{{param}} 不再限定可选值",
+        "default-set": "{{param}} 的默认值定为 {{to}}",
+        "default-gone": "{{param}} 没有默认值了",
+        "default": "{{param}} 的默认值从 {{from}} 改成 {{to}}",
+        "param": "{{param}} 的定义改了",
+        "definition": "参数的整体定义改了"
       },
-      "removedNote": "服务器上已经没有了，不用接受。",
-      "description": "说明",
+      "choiceSeparator": "、",
+      "text": {
+        "added": "说明里多了“{{text}}”",
+        "removed": "说明里去掉了“{{text}}”",
+        "replaced": "说明里的“{{from}}”改成了“{{to}}”",
+        "places": "说明改了 {{count}} 处",
+        "rewritten": "说明整段重写了",
+        "edited": "说明改了几个字符"
+      },
+      "paramText": {
+        "added": "{{param}} 的说明里多了“{{text}}”",
+        "removed": "{{param}} 的说明里去掉了“{{text}}”",
+        "replaced": "{{param}} 的说明里，“{{from}}”改成了“{{to}}”",
+        "places": "{{param}} 的说明改了 {{count}} 处",
+        "rewritten": "{{param}} 的说明整段重写了",
+        "edited": "{{param}} 的说明改了几个字符"
+      },
+      "more": "还有 {{count}} 处改动",
+      "description": "现在的说明",
       "parameters": "参数",
       "noDescription": "没有说明",
-      "select": "接受 {{name}}",
-      "keepAll": "全部留着",
-      "accept": "接受 {{count}} 个",
+      "noParameters": "没有参数",
+      "required": "必填",
+      "optional": "可不填",
+      "choices": "可选值：{{list}}",
+      "default": "默认值：{{value}}",
+      "type": {
+        "string": "文字",
+        "number": "数字",
+        "integer": "整数",
+        "boolean": "是或否",
+        "array": "列表",
+        "object": "对象",
+        "null": "空值",
+        "any": "任意内容",
+        "listOf": "{{type}}列表"
+      },
+      "accept": "接受",
+      "acceptOne": "接受 {{name}}",
+      "accepted": "已接受",
+      "acceptAll": "全部接受",
+      "acceptRest": "接受其余 {{count}} 个",
+      "later": "以后再说",
+      "done": "完成",
       "failed": "没能接受：{{error}}",
       "readFailed": "没能读取变化：{{error}}"
     },
@@ -2687,7 +2776,6 @@
     },
     "uninstall": "卸载",
     "uninstallHint": "卸载将移除 {{size}} 插件文件，并自动恢复系统通知。",
-    "uninstallHintRemoteDesktop": "卸载将立即断开所有远端会话、移除 {{size}} 辅助程序文件，并关闭远程桌面开关。",
     "uninstallHintGeneric": "卸载将停止插件并移除 {{size}} 插件文件。",
     "state": {
       "running": "正在内置显示器上运行",
@@ -2724,35 +2812,6 @@
       "sha256Verified": "SHA-256 已校验",
       "builtin": "内建行为",
       "highRisk": "高风险"
-    },
-    "remoteDesktop": {
-      "enableLabel": "允许已配对的主人设备控制此电脑",
-      "enableDesc": "开启后，同一账号下已配对的桌面、网页与移动设备可在 Kettu 运行期间查看或操控此屏幕。",
-      "enableLocalOnly": "出于安全限制，仅允许在该电脑本机开启远程桌面。",
-      "permissionsCardTitle": "macOS 系统权限",
-      "permissionsCardDesc": "请为独立的 Kettu Remote Desktop 辅助程序授予以下两项系统权限，以便采集屏幕并注入键鼠操作。",
-      "stepScreenTitle": "1. 屏幕录制",
-      "stepScreenDesc": "用于采集并硬件编码显示器画面。",
-      "stepAccessibilityTitle": "2. 辅助功能",
-      "stepAccessibilityDesc": "用于注入远端鼠标点击、滚轮与键盘输入。",
-      "permissionGranted": "已授权",
-      "permissionPending": "未授权",
-      "openSystemSettings": "打开系统设置",
-      "pollingHint": "正在自动检测权限状态，请在系统设置中勾选后稍候…",
-      "defaultQuality": "默认编码画质",
-      "defaultQualityDesc": "新会话默认采用的画质档位；连接后仍可在查看器顶部随时切换。",
-      "qualityOptions": {
-        "smooth": "流畅",
-        "auto": "自动",
-        "crisp": "高清",
-        "native": "原画"
-      },
-      "emergencyShortcut": "紧急断开快捷键",
-      "emergencyShortcutDesc": "任意界面按下即可立即断开所有远端桌面连接。",
-      "autoLock": "断开连接后自动锁屏",
-      "autoLockDesc": "当活跃的远程控制会话结束时自动锁定此电脑屏幕。",
-      "smartModifiers": "智能修饰键映射",
-      "smartModifiersDesc": "在 macOS 与 Windows/Linux 键盘之间自动适配主快捷键修饰键。"
     },
     "islandSettings": {
       "cutoutStyle": "屏幕形态",
@@ -2792,11 +2851,9 @@
     "remove": {
       "title": "卸载{{name}}？",
       "bodyIsland": "灵动岛立即停止，{{size}} 插件文件删掉，系统通知恢复。",
-      "bodyRemoteDesktop": "所有远端连接立即断开，{{size}} 辅助程序和独立应用包删掉。",
       "bodyGeneric": "它会立即停止，{{size}} 插件文件会删掉。",
       "confirm": "卸载",
-      "titleSpaced": "卸载 {{name}}？",
-      "subRemoteDesktop": "远程桌面开关会自动关闭。"
+      "titleSpaced": "卸载 {{name}}？"
     },
     "toast": {
       "installed": "{{name}} 已安装并启用",
@@ -2984,6 +3041,8 @@
       "signInNote": "重新登录后，智能体才能继续使用 {{name}}",
       "connError": "连接异常",
       "connErrorNote": "Kettu 暂时无法连接到该服务器",
+      "waitingFor": "等待填写 {{what}}",
+      "waitingNote": "在 {{plugin}} 的设置里填写 {{what}} 后，智能体才能使用 {{name}}",
       "toolsChanged_other": "{{count}} 个工具发生变更",
       "toolsChangedNote": "审阅确认后，智能体才能使用变更后的工具",
       "waitingReview": "等待你的审阅",
@@ -3104,8 +3163,6 @@
       "doneLiveTitle": "{{name}} 已上架",
       "doneLiveBody": "版本 {{version}} 现已可用。",
       "viewListing": "查看条目页",
-      "copyLink": "复制市场链接",
-      "linkCopied": "已复制市场链接",
       "calloutTitle": "发布到 Kettu 市场",
       "calloutBody": "登录后可将你的插件、主题、Skill、工作流或 MCP 服务器公开分享给社区，或设为「仅自己可见」在多台电脑间同步。支持本地文件夹、.zip 与 GitHub 仓库。",
       "calloutNotNow": "暂不",
@@ -3146,6 +3203,7 @@
         "optionsTitle": "可配置选项（options）",
         "optionsCount": "{{count}} 项声明式选项 · 桌面与移动端已校验",
         "optionsNone": "未声明自定义选项",
+        "hintsTitle": "建议看一下",
         "channelTitle": "上架通道",
         "channelDirect": "纯样式内容 · 自动校验通过后立即公开上架"
       }
@@ -3192,7 +3250,7 @@
       "authorBanner": "你是这个仓库的作者？可以直接上架到市场，让所有用户一键安装并自动收更新。",
       "switchToPublish": "改为发布到市场 →",
       "localTitle": "选择本机文件夹或压缩包，自动识别扩展类型",
-      "localHint": "支持插件目录（plugin.json，自动开启 Dev 模式支持一键重载）、主题包（目录 / .zip / .json）、Skill 目录、.yaml 工作流与 .mcpb 包。",
+      "localHint": "支持插件（含 plugin.json 的目录，自动开启 Dev 模式支持一键重载；或 .zip）、主题包（目录 / .zip / .json）、Skill 目录、.yaml 工作流与 .mcpb 包。",
       "chooseFolder": "选择文件夹…",
       "chooseFile": "选择文件（.zip / .json / .yaml / .mcpb）…",
       "scanningLocal": "正在识别内容…",
@@ -3216,6 +3274,13 @@
   },
   "themes": {
     "inUse": "使用中",
+    "useHere": "在这台设备上使用",
+    "inUseHere": "这台设备正在使用",
+    "installOnHost": "安装到 {{host}}",
+    "installedOnHost": "已安装在 {{host}}",
+    "listOnHost": "这些主题安装在 {{host}} 上。主题只改变你眼前这台设备的外观，在这里使用时会同时安装到这台设备。",
+    "listHere": "这里是这台设备（{{host}}）上的主题，选用后只改变这台设备的外观。",
+    "listServed": "这里是 {{host}} 上的主题，选用后只改变你眼前这台设备的外观。",
     "gallery": {
       "modeFilterLabel": "按明暗模式筛选主题",
       "filterBoth": "浅色与深色",
@@ -4578,6 +4643,8 @@
       "waits": "正在等待你确认。",
       "checkFailed": "无法检查 {{source}}",
       "refused": "版本 {{version}} 未通过审核",
+      "refusedTitle": "Kettu 市场发现 {{count}} 处要改",
+      "refusedText": "这份列表会留在这里，直到这个文件夹有版本通过检查。",
       "problemsTitle": "发布前有 {{count}} 项问题需要修复",
       "problemsText": "Kettu 检查后在{{where}}中发现了问题，尚未上传任何内容。",
       "publishFailed": "无法发布 {{name}}",
@@ -4650,7 +4717,10 @@
       "privateBody": "版本 {{version}} 已就绪，可在登录你账号的电脑上安装。",
       "heldTitle": "{{name}} 正在审核中",
       "heldBody": "版本 {{version}} 被安全扫描标记，正在等待人工审核，通常一天内完成。",
-      "next": "下一项"
+      "next": "下一项",
+      "linkTitle": "{{name}} 已就绪",
+      "linkBody": "版本 {{version}} 不进目录也搜不到，拿到链接的人能看到并安装。",
+      "heldLinkBody": "版本 {{version}} 正在等待人工审核，通常一天内完成。通过后可以在条目页复制链接。"
     }
   },
   "appearance": {
@@ -5012,6 +5082,7 @@
       "withLink": "有链接的人",
       "onlyYou": "只有你",
       "refused": "{{kind}} · {{version}} · {{date}}被退回",
+      "reasons": "原因：{{reason}}（另有 {{count}} 处）",
       "reason": "原因：{{reason}}",
       "reviewWait": "一般 1 天内审完",
       "withdraw": "撤回",
@@ -5098,7 +5169,8 @@
     },
     "toast": {
       "sent": "{{name}} 交出去了，结果写在会话里的卡片上",
-      "textKept": "{{name}} 发布了，但你改过的文字还没写上去：{{reason}}"
+      "textKept": "{{name}} 发布了，但你改过的文字还没写上去：{{reason}}",
+      "shotsKept": "{{name}} 发布了，但截图没有全部加上：{{reason}}"
     },
     "bar": {
       "first": "第一次发布",
@@ -5230,6 +5302,8 @@
     },
     "shots": {
       "remove": "移除截图",
+      "nth": "第 {{n}} 张截图，共 {{count}} 张",
+      "move": "拖动调整顺序",
       "none": "还没有截图",
       "add": "添加截图",
       "fromFolder": "条目发布后可以上传截图，也可以在 .kettu/listing.json 里列出",
@@ -5359,6 +5433,7 @@
     "title": "Kettu 召回了这个插件",
     "titleOn": "Kettu 召回了这个插件，你又打开了它",
     "stopped": "它和它添加的东西都已关掉，什么都没删。",
+    "stopFailed": "没能停下它，它可能还在运行。Kettu 会再试。",
     "running": "它又在运行了，这次召回不会再关掉它。",
     "why": "原因",
     "access": "它有过的权限",
@@ -5368,6 +5443,7 @@
     "advice": "卸载它。如果给过它密钥或密码，也一并更换。",
     "adviceKeys": "卸载它，再更换你给过它的：{{keys}}。",
     "adviceAndKeys": "{{advice}}你给过它：{{keys}}。",
+    "leftover": "它启动过的程序可能躲过了 Kettu。请重启电脑，并检查开机启动项。",
     "seeActivity": "看它做过什么",
     "view": "查看原因",
     "turnOn": "仍然打开",
@@ -5445,5 +5521,25 @@
       "plugin": "插件",
       "system": "系统"
     }
+  },
+  "share": {
+    "copy": "复制链接",
+    "copied": "已复制",
+    "copiedToast": "已复制链接",
+    "installed": "已安装 {{version}}。",
+    "installedUpdate": "已安装 {{version}}，可以更新到 {{update}}。",
+    "needsKettu": "需要 Kettu {{needed}} 或更新，现在是 {{current}}。",
+    "needsNewer": "这个种类需要更新版本的 Kettu。",
+    "updateKettu": "更新 Kettu",
+    "askTitle": "要看这个条目，得先打开市场",
+    "askText": "你在设置里关掉了市场。打开后 Kettu 会连接 kettu.sh。",
+    "openInBrowser": "在浏览器里看",
+    "turnOn": "打开市场",
+    "backToMarket": "返回市场",
+    "takenDownTitle": "已下架",
+    "takenDown": "它已从 Kettu 市场下架，已经装了的照常能用。",
+    "goneTitle": "找不到这个条目",
+    "gone": "链接可能不完整，或者作者不再分享它了。",
+    "waitsForDialog": "关掉这个对话框后，会打开市场条目"
   }
 }

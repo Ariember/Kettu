@@ -206,6 +206,40 @@ describe('the lines an entry shows', () => {
     expect(ask).toHaveBeenCalledTimes(4)
   })
 
+  it('keep an answer given without a session to where there is none', async () => {
+    const { host, board, ask } = slots({ answers: [null, { text: 'one' }, { text: 'none' }] })
+    const shows = (text: string) => ({ ok: true, items: [{ text }] })
+    expect(await host.items('on', 'rows')).toEqual({ ok: true, items: [] })
+    expect(await host.items('on', 'rows', 's1')).toEqual(shows('one'))
+    await host.items('on', 'rows')
+    expect(ask).toHaveBeenCalledTimes(2)
+    // What the plugin sets everywhere shows everywhere, and stays when it is asked again.
+    board.set('on', 'rows', null, { items: [{ text: 'all' }] })
+    expect(await host.items('on', 'rows')).toEqual(shows('all'))
+    expect(await host.items('on', 'rows', 's2')).toEqual(shows('all'))
+    expect(await host.items('on', 'rows', undefined, true)).toEqual(shows('none'))
+    expect(await host.items('on', 'rows')).toEqual(shows('none'))
+    expect(await host.items('on', 'rows', 's2')).toEqual(shows('all'))
+    expect(ask).toHaveBeenCalledTimes(3)
+  })
+
+  it('are answered in each language by itself, and set for all of them', async () => {
+    const { host, board, ask, sent } = slots({ answers: [{ text: 'open' }] })
+    const read = (locale?: 'en' | 'zh-CN') => host.items('on', 'line', 's1', false, locale)
+    await read('zh-CN')
+    expect(sent()).toMatchObject({ locale: 'zh-CN' })
+    // One that says none is told the host's.
+    await read()
+    expect(sent()).toMatchObject({ locale: 'en' })
+    await read('en')
+    await read('zh-CN')
+    expect(ask).toHaveBeenCalledTimes(2)
+    board.set('on', 'line', 's1', { items: [{ text: 'set' }] })
+    const set = { ok: true, items: [{ text: 'set' }] }
+    expect([await read('en'), await read('zh-CN')]).toEqual([set, set])
+    expect(ask).toHaveBeenCalledTimes(2)
+  })
+
   it('are none for a script that gives none, and an error for one that answers badly', async () => {
     expect(await slots({ answers: null }).host.items('on', 'line')).toEqual({ ok: true, items: [] })
     const wrong: unknown[] = [
@@ -292,6 +326,32 @@ describe('a file in a plugin’s format', () => {
       { error: 'No' },
     ]) {
       expect(await slots({ answer }).host.export('on', 'file', given)).toMatchObject({ ok: false })
+    }
+  })
+})
+
+describe('the base64 of a file', () => {
+  const given = { of: 'conversation', title: 'Plan', text: 'one' } as const
+
+  it('is taken exactly when the window can decode it', async () => {
+    const decodes = (text: string) => {
+      try {
+        return atob(text) !== undefined
+      } catch {
+        return false
+      }
+    }
+    const texts = ['', 'a', 'ab', 'abc', 'abcd', 'abcde', 'abcdef'].flatMap((text) =>
+      ['', '=', '==', '==='].map((end) => text + end),
+    )
+    expect(texts.filter(decodes)).toEqual(expect.arrayContaining(['ab', 'abc', 'ab==', 'abc=']))
+    for (const base64 of texts) {
+      const made = await slots({ answer: { base64 } }).host.export('on', 'file', given)
+      expect(made, base64).toMatchObject(
+        decodes(base64)
+          ? { ok: true, content: [{ base64 }] }
+          : { ok: false, error: { code: 'invalid' } },
+      )
     }
   })
 })

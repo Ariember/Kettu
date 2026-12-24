@@ -28,8 +28,11 @@ use crate::worktrees::rollback::{
     RollbackWorktreeTarget, capture_worktree_pre_add_state, remove_container_safely_with_retry,
     remove_registered_worktree_with_retry, rollback_attempted_worktree, rollback_task_folder,
 };
+use crate::worktrees::saved_commits::{
+    Commit, LeavingCommit, Retention, SavedCommits, UnsavedCommits,
+};
 use crate::worktrees::task_folder::{
-    self, CountExtraFilesInput, SharePlainEntriesInput, SharedRootInput,
+    self, AgentDirCopy, CountExtraFilesInput, SharePlainEntriesInput, SharedRootInput,
 };
 use crate::worktrees::turns::{TurnGuard, acquire_turn};
 use crate::worktrees::verify::{
@@ -144,6 +147,8 @@ impl Drop for NativeWorktreeOp {
 struct WorktreeOpRequest {
     platform: String,
     home_dir: String,
+    now_ms: Option<i64>,
+    saved_commits_days: Option<u16>,
     #[serde(default)]
     add_retry_delays_ms: Option<Vec<u64>>,
     #[serde(default)]
@@ -222,6 +227,8 @@ enum WorktreeOpPayload {
         #[serde(rename = "branchMode")]
         branch_mode: String,
         expected: WorktreeInspectionData,
+        #[serde(default)]
+        confirmed: bool,
         #[serde(default, rename = "onlySettled")]
         only_settled: bool,
         #[serde(default, rename = "finishLeftover")]
@@ -246,6 +253,10 @@ enum WorktreeOpPayload {
         project_root: Option<String>,
         #[serde(default, rename = "projectRepositories")]
         project_repositories: Option<Vec<String>>,
+    },
+    SweepSaved {
+        #[serde(rename = "projectPath")]
+        project_path: String,
     },
     Prune {
         #[serde(rename = "projectPath")]
@@ -275,6 +286,8 @@ pub(crate) struct WorktreeRecordData {
     pub(crate) base_oid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) repositories: Option<Vec<WorktreeRepositoryRecordData>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) agent_copies: Vec<AgentDirCopy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,19 +295,18 @@ pub(crate) struct WorktreeRecordData {
 pub(crate) struct WorktreeRepositoryInspectionData {
     pub(crate) repo: String,
     pub(crate) path: String,
-    pub(crate) exists: bool,
-    pub(crate) branch_exists: bool,
-    pub(crate) head: Option<String>,
-    pub(crate) uncommitted: usize,
-    pub(crate) unpushed: usize,
-    pub(crate) merged: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) unsaved_head: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) unlisted: Option<bool>,
+    #[serde(flatten)]
+    state: WorktreeInspectionData,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::ops::Deref for WorktreeRepositoryInspectionData {
+    type Target = WorktreeInspectionData;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorktreeInspectionData {
     pub(crate) exists: bool,
@@ -307,6 +319,14 @@ pub(crate) struct WorktreeInspectionData {
     pub(crate) unsaved_head: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unlisted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unreachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsaved: Option<UnsavedCommits>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commits: Vec<Commit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) repositories: Option<Vec<WorktreeRepositoryInspectionData>>,
 }
@@ -328,6 +348,8 @@ struct RemoveWorktreeOutput {
     branch_deleted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     kept: Option<Vec<KeptRepositoryData>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    saved: Vec<SavedCommits>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -427,6 +449,7 @@ pub async fn start_worktree_op(
         add_retry_delays,
         retry_delays,
         git_executor,
+        Retention::new(req.now_ms, req.saved_commits_days),
         req.has_taken_by_pr,
         req.has_still_wanted,
         req.has_custom_realpath,
@@ -533,6 +556,7 @@ async fn dispatch_op(
             record,
             branch_mode,
             expected,
+            confirmed,
             only_settled,
             finish_leftover,
         } => {
@@ -544,6 +568,7 @@ async fn dispatch_op(
                 &record,
                 mode,
                 &expected,
+                confirmed,
                 only_settled,
                 finish_leftover,
             )
@@ -574,7 +599,7 @@ async fn dispatch_op(
             project_root,
             project_repositories,
         } => {
-            recreate_worktree(
+            let copies = recreate_worktree(
                 bridge,
                 &project_path,
                 &record,
@@ -582,6 +607,11 @@ async fn dispatch_op(
                 project_repositories.as_deref(),
             )
             .await?;
+            encode_value(copies)
+        }
+        WorktreeOpPayload::SweepSaved { project_path } => {
+            let _turn = in_turn_for_repos(bridge, std::slice::from_ref(&project_path)).await?;
+            bridge.sweep_saved(&project_path).await?;
             Ok(Value::Null)
         }
         WorktreeOpPayload::Prune {
@@ -1268,7 +1298,11 @@ impl MergeCheckCache {
 
     fn evict_if_same(&self, key: &MergeCacheKey, tx: &watch::Sender<Option<Option<bool>>>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.entries.get(key).is_some_and(|rx| rx.same_channel(&tx.subscribe())) {
+        if guard
+            .entries
+            .get(key)
+            .is_some_and(|rx| rx.same_channel(&tx.subscribe()))
+        {
             guard.entries.remove(key);
             if let Some(pos) = guard.order.iter().position(|k| k == key) {
                 guard.order.remove(pos);
@@ -1929,6 +1963,7 @@ async fn create_single(
                     base: resolved_base.base.clone(),
                     base_oid: resolved_base.base_oid.clone(),
                     repositories: None,
+                    agent_copies: Vec::new(),
                 });
             }
             Ok(WorktreeRecordData {
@@ -1938,6 +1973,7 @@ async fn create_single(
                 base: resolved_base.base.clone(),
                 base_oid: resolved_base.base_oid.clone(),
                 repositories: None,
+                agent_copies: Vec::new(),
             })
         }
         .await;
@@ -2282,6 +2318,7 @@ async fn create_task_folder(
             let owner_is_repo = all_project_repos.iter().any(|repo| {
                 bridge.same_path(owner_root, repo) || is_inside(owner_root, repo, is_windows)
             });
+            let mut agent_copies = Vec::new();
             if !owner_is_repo {
                 let share_req = SharePlainEntriesInput {
                     source_dir: owner_root.to_owned(),
@@ -2300,6 +2337,7 @@ async fn create_task_folder(
                 })?
                 .map_err(|message| WorktreeOpError::RawGitError { message })?;
                 bridge.push_warnings(share_out.warnings);
+                agent_copies = share_out.agent_copies;
             }
 
             bridge.mkdir_all(&layout.cwd).await?;
@@ -2332,6 +2370,7 @@ async fn create_task_folder(
                 base: primary.base.clone(),
                 base_oid: primary.base_oid.clone(),
                 repositories: Some(ordered_repos),
+                agent_copies,
             })
         }
         .await;
@@ -2642,40 +2681,18 @@ async fn merged_into(
     Ok(false)
 }
 
-async fn head_unsaved(
+async fn unsaved_commits(
     bridge: &HostBridge,
     merge_cache: Option<&Arc<MergeCheckCache>>,
     repo_path: &str,
-    worktree_path: &str,
-    branch_oid: &str,
+    oid: &str,
+    branch: Option<&str>,
     known: &[String],
-) -> std::result::Result<bool, WorktreeOpError> {
-    let Some(oid) = bridge.resolve_commit(worktree_path, "HEAD").await? else {
-        return Ok(true);
-    };
-    if oid == branch_oid {
-        return Ok(false);
-    }
-    let mut rev_args = vec![
-        "rev-list".to_owned(),
-        "--count".to_owned(),
-        oid.clone(),
-        "--not".to_owned(),
-        "--remotes".to_owned(),
-    ];
-    rev_args.extend(known.iter().cloned());
-    let count = bridge
-        .git(
-            repo_path,
-            &rev_args,
-            crate::worktrees::git_exec::GIT_TIMEOUT_MS,
-        )
-        .await?;
-    if !count.ok() {
-        return Err(WorktreeOpError::git_error("git rev-list", count));
-    }
-    if count.stdout.trim().parse::<usize>().unwrap_or(0) == 0 {
-        return Ok(false);
+) -> std::result::Result<Option<UnsavedCommits>, WorktreeOpError> {
+    let mut excluded: Vec<_> = known.iter().map(String::as_str).collect();
+    let count = bridge.revision_count(repo_path, oid, &excluded).await?;
+    if count == 0 {
+        return Ok(None);
     }
     // Work moved to another branch may have been merged somewhere else than the recorded base.
     let (r_dev, r_develop, r_main, r_master) = tokio::join!(
@@ -2695,7 +2712,91 @@ async fn head_unsaved(
             targets.push(target);
         }
     }
-    Ok(!merged_into(bridge, merge_cache, repo_path, &oid, &targets).await?)
+    if merged_into(bridge, merge_cache, repo_path, oid, &targets).await? {
+        return Ok(None);
+    }
+    let branch = match branch {
+        Some(branch) => Some(branch.to_owned()),
+        None => {
+            // Exclude every local branch to distinguish truly loose commits.
+            excluded.push("--branches");
+            let loose = bridge.revision_count(repo_path, oid, &excluded).await?;
+            if loose != 0 {
+                return Ok(Some(UnsavedCommits {
+                    branch: None,
+                    count: loose,
+                    commits: bridge.list_commits(repo_path, oid, &excluded).await?,
+                }));
+            }
+            excluded.pop();
+            let found = bridge
+                .checked_git(
+                    repo_path,
+                    "git for-each-ref",
+                    &[
+                        "for-each-ref",
+                        "--count=1",
+                        "--format=%(refname:short)",
+                        "--contains",
+                        oid,
+                        "refs/heads",
+                    ],
+                )
+                .await?;
+            (!found.trim().is_empty()).then(|| found.trim().to_owned())
+        }
+    };
+    Ok(Some(UnsavedCommits {
+        branch,
+        count,
+        commits: bridge.list_commits(repo_path, oid, &excluded).await?,
+    }))
+}
+
+// Older Git reports missing @{upstream} with the same exit code as a broken
+// repository. Query the branch directly and match its full name, not its prefix.
+async fn upstream_commit(
+    bridge: &HostBridge,
+    repo: &str,
+    base: &str,
+) -> std::result::Result<Option<String>, WorktreeOpError> {
+    let reference = if base == "HEAD" {
+        let result = bridge
+            .git_default(repo, &["symbolic-ref", "--quiet", "HEAD"])
+            .await?;
+        if result.failure.is_none() && result.code == Some(1) {
+            return Ok(None);
+        }
+        if !result.ok() {
+            return Err(WorktreeOpError::git_error("git symbolic-ref", result));
+        }
+        result.stdout.trim().to_owned()
+    } else {
+        format!("refs/heads/{base}")
+    };
+    if !reference.starts_with("refs/heads/") {
+        return Ok(None);
+    }
+    let out = bridge
+        .checked_git(
+            repo,
+            "git for-each-ref",
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(upstream)",
+                &reference,
+            ],
+        )
+        .await?;
+    for line in out.lines() {
+        if let Some((name, upstream)) = line.split_once('\0')
+            && name == reference
+            && !upstream.is_empty()
+        {
+            return bridge.resolve_commit(repo, upstream).await;
+        }
+    }
+    Ok(None)
 }
 
 async fn merge_targets(
@@ -2703,7 +2804,6 @@ async fn merge_targets(
     repo_path: &str,
     base_ref_name: &str,
 ) -> std::result::Result<Vec<String>, WorktreeOpError> {
-    let upstream_ref = format!("{base_ref_name}@{{upstream}}");
     let remote_origin_ref = (!base_ref_name.starts_with("refs/")
         && !base_ref_name.starts_with("origin/")
         && base_ref_name != "HEAD")
@@ -2711,7 +2811,7 @@ async fn merge_targets(
 
     let (r1, r2, r3, r4) = tokio::join!(
         bridge.resolve_commit(repo_path, base_ref_name),
-        bridge.resolve_commit(repo_path, &upstream_ref),
+        upstream_commit(bridge, repo_path, base_ref_name),
         async {
             match remote_origin_ref.as_deref() {
                 Some(r) => bridge.resolve_commit(repo_path, r).await,
@@ -2753,9 +2853,8 @@ async fn inspect_one(
                 uncommitted: 0,
                 unpushed: 0,
                 merged: false,
-                unsaved_head: None,
-                unlisted: None,
-                repositories: None,
+                unreachable: Some(true),
+                ..Default::default()
             });
         }
         return Err(WorktreeOpError::RawGitError {
@@ -2763,16 +2862,8 @@ async fn inspect_one(
         });
     }
 
-    let listed = if folder_there {
-        bridge.list_worktrees(repo_path).await?
-    } else {
-        Vec::new()
-    };
-    let there = listed
-        .get(1..)
-        .unwrap_or(&[])
-        .iter()
-        .any(|entry| bridge.same_path(&entry.path, worktree_path));
+    let own = bridge.entry_of(repo_path, worktree_path).await?;
+    let there = folder_there && own.is_some();
     let leftover_there = folder_there
         && !there
         && bridge
@@ -2786,71 +2877,56 @@ async fn inspect_one(
     } else {
         0
     };
-    let Some(head_oid) = head else {
-        return Ok(WorktreeInspectionData {
-            exists: exists_on_disk,
-            branch_exists: false,
-            head: None,
-            uncommitted,
-            unpushed: 0,
-            merged: false,
-            unsaved_head: None,
-            unlisted,
-            repositories: None,
-        });
-    };
-
     let targets = merge_targets(bridge, repo_path, base_ref_name).await?;
-    let mut known_seen = HashSet::new();
+    let base = if head.is_some() {
+        Some(base_oid.to_owned())
+    } else {
+        bridge.resolve_commit(repo_path, base_oid).await?
+    };
     let mut known = Vec::new();
-    for oid in std::iter::once(base_oid.to_owned()).chain(targets.iter().cloned()) {
-        if known_seen.insert(oid.clone()) {
+    for oid in base.into_iter().chain(targets.iter().cloned()) {
+        if !known.contains(&oid) {
             known.push(oid);
         }
     }
-    let mut rev_args = vec![
-        "rev-list".to_owned(),
-        "--count".to_owned(),
-        head_oid.clone(),
-        "--not".to_owned(),
-        "--remotes".to_owned(),
-    ];
-    rev_args.extend(known.iter().cloned());
-    let count_res = bridge
-        .git(
-            repo_path,
-            &rev_args,
-            crate::worktrees::git_exec::GIT_TIMEOUT_MS,
-        )
-        .await?;
-    if !count_res.ok() {
-        return Err(WorktreeOpError::git_error("git rev-list", count_res));
+    let mut unpushed = 0;
+    let mut merged = false;
+    let mut commits = Vec::new();
+    if let Some(head_oid) = head.as_deref() {
+        let excluded: Vec<_> = known.iter().map(String::as_str).collect();
+        unpushed = bridge
+            .revision_count(repo_path, head_oid, &excluded)
+            .await?;
+        merged = is_ancestor(bridge, repo_path, head_oid, base_oid).await?
+            || merged_into(bridge, merge_cache, repo_path, head_oid, &targets).await?;
+        if unpushed > 0 && !merged {
+            commits = bridge.list_commits(repo_path, head_oid, &excluded).await?;
+        }
+        known.push(head_oid.to_owned());
     }
-    let unpushed = count_res.stdout.trim().parse::<usize>().unwrap_or(0);
-
-    let merged = is_ancestor(bridge, repo_path, &head_oid, base_oid).await?
-        || merged_into(bridge, merge_cache, repo_path, &head_oid, &targets).await?;
-    let unsaved_head = (there
-        && head_unsaved(
-            bridge,
-            merge_cache,
-            repo_path,
-            worktree_path,
-            &head_oid,
-            &known,
-        )
-        .await?)
-        .then_some(true);
-
+    let checkout = own.as_ref().and_then(|entry| entry.head.clone());
+    let unsaved = if let Some(oid) = checkout.as_deref()
+        && checkout != head
+    {
+        let branch = own.as_ref().and_then(|entry| entry.branch.as_deref());
+        unsaved_commits(bridge, merge_cache, repo_path, oid, branch, &known).await?
+    } else {
+        None
+    };
+    let parent = dirname_for_platform(container_root.unwrap_or(worktree_path), bridge.is_windows());
     Ok(WorktreeInspectionData {
         exists: exists_on_disk,
-        branch_exists: true,
-        head: Some(head_oid),
+        branch_exists: head.is_some(),
+        head,
         uncommitted,
         unpushed,
         merged,
-        unsaved_head,
+        unsaved_head: (unsaved.is_some() || (there && checkout.is_none())).then_some(true),
         unlisted,
+        checkout,
+        commits,
+        unsaved,
+        unreachable: (!folder_there && !bridge.is_directory(&parent).await).then_some(true),
         repositories: None,
     })
 }
@@ -2923,14 +2999,7 @@ async fn inspect_worktree(
             Ok(WorktreeRepositoryInspectionData {
                 repo: entry.repo,
                 path: entry.path,
-                exists: state.exists,
-                branch_exists: state.branch_exists,
-                head: state.head,
-                uncommitted: state.uncommitted,
-                unpushed: state.unpushed,
-                merged: state.merged,
-                unsaved_head: state.unsaved_head,
-                unlisted: state.unlisted,
+                state,
             })
         }
     })
@@ -2996,6 +3065,7 @@ async fn inspect_worktree(
             repository_paths: canonical_repo_paths,
             platform: bridge.platform.as_str().to_owned(),
             shared_root,
+            agent_copies: record.agent_copies.clone(),
             share_mode: None,
         };
         extra_files = tokio::task::spawn_blocking(move || {
@@ -3035,7 +3105,12 @@ async fn inspect_worktree(
         merged,
         unsaved_head,
         unlisted,
+        unreachable: repo_states
+            .iter()
+            .any(|r| r.unreachable == Some(true))
+            .then_some(true),
         repositories: Some(repo_states),
+        ..Default::default()
     })
 }
 
@@ -3119,25 +3194,110 @@ async fn is_gitlink_in_repo(bridge: &HostBridge, parent_repo_path: &str, child_p
         .is_some_and(|r| r.ok() && r.stdout.starts_with("160000 "))
 }
 
-/// Matches `worktreeUnsettled(state, finishLeftover) !== null` in `src/agent-host/worktrees/api.ts`.
+// Mirror held-work.ts under the same repository turn as deletion.
+fn worktree_held(state: &WorktreeInspectionData, finish_leftover: bool) -> bool {
+    if state.uncommitted > 0
+        || state.unreachable == Some(true)
+        || (state.unlisted == Some(true) && !finish_leftover)
+        || state.unsaved_head == Some(true)
+    {
+        return true;
+    }
+    if let Some(repos) = &state.repositories
+        && !repos.is_empty()
+    {
+        return repos.iter().any(|repo| repo.unpushed > 0 && !repo.merged);
+    }
+    state.unpushed > 0 && !state.merged
+}
+
 fn is_worktree_unsettled(state: &WorktreeInspectionData, finish_leftover: bool) -> bool {
-    if state.uncommitted > 0 {
-        return true;
+    worktree_held(state, finish_leftover)
+        || !state.branch_exists
+        || !state.merged
+        || state.repositories.as_deref().is_some_and(|repos| {
+            repos
+                .iter()
+                .any(|entry| entry.exists && !entry.branch_exists)
+        })
+}
+
+fn same_inspection(state: &WorktreeInspectionData, expected: &WorktreeInspectionData) -> bool {
+    state.exists == expected.exists
+        && state.head == expected.head
+        && state.uncommitted == expected.uncommitted
+        && state.unpushed == expected.unpushed
+        && state.unsaved_head.unwrap_or(false) == expected.unsaved_head.unwrap_or(false)
+        && (state.checkout == expected.checkout
+            || (expected.checkout.is_none() && !expected.unsaved_head.unwrap_or(false)))
+        && (state.merged || !expected.merged)
+}
+
+async fn keep_before_removal(
+    bridge: &HostBridge,
+    repo: &str,
+    target: &str,
+    branch: &str,
+    state: &WorktreeInspectionData,
+    mode: BranchRemovalMode,
+) -> std::result::Result<Vec<SavedCommits>, WorktreeOpError> {
+    if !bridge.is_directory(repo).await {
+        return Ok(Vec::new());
     }
-    if state.unlisted == Some(true) && !finish_leftover {
-        return true;
+    let own = bridge.entry_of(repo, target).await?;
+    if own.as_ref().and_then(|entry| entry.head.as_ref()) != state.checkout.as_ref() {
+        return Err(WorktreeOpError::ChangedSinceInspected);
     }
-    if !state.branch_exists {
-        return true;
+    let mut leaving = Vec::new();
+    if let Some(oid) = state.head.as_deref()
+        && (mode == BranchRemovalMode::Discard
+            || (mode == BranchRemovalMode::Delete && state.merged))
+    {
+        leaving.push(LeavingCommit {
+            oid,
+            branch,
+            goes: true,
+            tell: !state.merged,
+        });
     }
-    if state.repositories.as_deref().is_some_and(|repos| {
-        repos
-            .iter()
-            .any(|entry| entry.exists && !entry.branch_exists)
-    }) {
-        return true;
+    if let Some(oid) = state.checkout.as_deref() {
+        let branch = own
+            .as_ref()
+            .and_then(|entry| entry.branch.as_deref())
+            .unwrap_or(branch);
+        leaving.push(LeavingCommit {
+            oid,
+            branch,
+            goes: false,
+            tell: state.unsaved_head == Some(true),
+        });
     }
-    !state.merged || state.unsaved_head == Some(true)
+    let saved = bridge.keep_commits(repo, &leaving).await?;
+    if bridge.sweep_saved(repo).await.is_err() {
+        bridge.push_warnings(vec![format!(
+            "Could not expire saved worktree commits in {repo}"
+        )]);
+    }
+    Ok(saved)
+}
+
+async fn checked_registration(
+    bridge: &HostBridge,
+    repo: &str,
+    target: &str,
+    state: &WorktreeInspectionData,
+) -> std::result::Result<bool, WorktreeOpError> {
+    let own = bridge.entry_of(repo, target).await?;
+    if own.as_ref().and_then(|entry| entry.head.as_ref()) != state.checkout.as_ref() {
+        return Err(WorktreeOpError::ChangedSinceInspected);
+    }
+    if let Some(own) = own {
+        if bridge.same_path(&own.path, &bridge.canonical_or_resolved(repo).await) {
+            return Err(WorktreeOpError::NotOfProject);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3148,6 +3308,7 @@ async fn remove_worktree(
     record: &WorktreeRecordData,
     branch_mode: BranchRemovalMode,
     expected: &WorktreeInspectionData,
+    confirmed: bool,
     only_settled: bool,
     finish_leftover: bool,
 ) -> std::result::Result<RemoveWorktreeOutput, WorktreeOpError> {
@@ -3158,15 +3319,30 @@ async fn remove_worktree(
     let _turn = in_turn_for_repos(bridge, &turn_repos).await?;
 
     let state = inspect_worktree(bridge, merge_cache, project_path, record).await?;
-    if state.exists != expected.exists
-        || state.head != expected.head
-        || state.uncommitted != expected.uncommitted
-        || state.unpushed != expected.unpushed
+    if state.unsaved_head == Some(true) && expected.unsaved_head != Some(true) {
+        return Err(WorktreeOpError::UnsavedCommits);
+    }
+    if !same_inspection(&state, expected)
+        || (only_settled && is_worktree_unsettled(&state, finish_leftover))
+        || (!confirmed && worktree_held(&state, finish_leftover))
     {
         return Err(WorktreeOpError::ChangedSinceInspected);
     }
-    if only_settled && is_worktree_unsettled(&state, finish_leftover) {
-        return Err(WorktreeOpError::ChangedSinceInspected);
+    if let Some(expected_repos) = expected.repositories.as_deref() {
+        let before: HashMap<_, _> = expected_repos
+            .iter()
+            .map(|entry| (path_key(&entry.path, bridge.is_windows()), entry))
+            .collect();
+        let current = state.repositories.as_deref().unwrap_or_default();
+        if current.len() != before.len()
+            || current.iter().any(|entry| {
+                before
+                    .get(&path_key(&entry.path, bridge.is_windows()))
+                    .is_none_or(|expected| !same_inspection(entry, expected))
+            })
+        {
+            return Err(WorktreeOpError::ChangedSinceInspected);
+        }
     }
     if bridge.has_still_wanted && !bridge.still_wanted().await? {
         return Err(WorktreeOpError::ChangedSinceInspected);
@@ -3175,17 +3351,20 @@ async fn remove_worktree(
     if let Some(repos) = record.repositories.as_deref()
         && !repos.is_empty()
     {
-        return remove_task_folder(bridge, record, repos, &state, branch_mode, expected).await;
+        return remove_task_folder(bridge, record, repos, &state, branch_mode).await;
     }
 
+    let saved = keep_before_removal(
+        bridge,
+        project_path,
+        &record.path,
+        &record.branch,
+        &state,
+        branch_mode,
+    )
+    .await?;
     if state.exists {
-        let listed = bridge.list_worktrees(project_path).await?;
-        let own = listed
-            .get(1..)
-            .unwrap_or(&[])
-            .iter()
-            .any(|entry| bridge.same_path(&entry.path, &record.path));
-        if own && !bridge.same_path(&record.path, project_path) {
+        if checked_registration(bridge, project_path, &record.path, &state).await? {
             remove_registered_worktree_with_retry(
                 bridge,
                 project_path,
@@ -3198,19 +3377,20 @@ async fn remove_worktree(
             .is_safe_leftover_dir(project_path, &record.path, None)
             .await
         {
-            bridge.prune_repo(project_path).await?;
+            bridge.prune_repo(project_path, Some(&record.path)).await?;
             remove_container_safely_with_retry(bridge, &record.path).await?;
         } else {
             return Err(WorktreeOpError::NotOfProject);
         }
     } else if bridge.is_directory(project_path).await {
-        bridge.prune_repo(project_path).await?;
+        bridge.prune_repo(project_path, Some(&record.path)).await?;
     }
 
     if branch_mode == BranchRemovalMode::Keep {
         return Ok(RemoveWorktreeOutput {
             branch_deleted: false,
             kept: None,
+            saved,
         });
     }
     let branch_deleted = delete_branch_safely(
@@ -3218,13 +3398,14 @@ async fn remove_worktree(
         project_path,
         &record.branch,
         state.head.as_deref(),
-        expected.merged,
+        state.merged,
         branch_mode == BranchRemovalMode::Discard,
     )
     .await?;
     Ok(RemoveWorktreeOutput {
         branch_deleted,
         kept: None,
+        saved,
     })
 }
 
@@ -3234,7 +3415,6 @@ async fn remove_task_folder(
     repositories: &[WorktreeRepositoryRecordData],
     state: &WorktreeInspectionData,
     branch_mode: BranchRemovalMode,
-    expected: &WorktreeInspectionData,
 ) -> std::result::Result<RemoveWorktreeOutput, WorktreeOpError> {
     let is_windows = bridge.is_windows();
     let current_by_key: HashMap<String, &WorktreeRepositoryInspectionData> = state
@@ -3245,25 +3425,12 @@ async fn remove_task_folder(
         .map(|entry| (path_key(&entry.path, is_windows), entry))
         .collect();
 
-    if let Some(expected_repos) = expected.repositories.as_deref() {
-        for exp in expected_repos {
-            let Some(cur) = current_by_key.get(&path_key(&exp.path, is_windows)) else {
-                return Err(WorktreeOpError::ChangedSinceInspected);
-            };
-            if cur.exists != exp.exists
-                || cur.head != exp.head
-                || cur.uncommitted != exp.uncommitted
-                || cur.unpushed != exp.unpushed
-            {
-                return Err(WorktreeOpError::ChangedSinceInspected);
-            }
-        }
-    }
-
     let ordered = sort_deepest_first(repositories, |entry| entry.path.as_str(), is_windows);
     let mut kept: Vec<KeptRepositoryData> = Vec::new();
     let mut branches_to_delete: Vec<(String, Option<String>, bool)> = Vec::new();
     let mut all_branches_deleted = branch_mode != BranchRemovalMode::Keep;
+    let mut going = Vec::new();
+    let mut saved = Vec::new();
 
     for entry in &ordered {
         let repo_state = current_by_key
@@ -3297,14 +3464,27 @@ async fn remove_task_folder(
             continue;
         }
 
-        if repo_state.is_some_and(|rs| rs.exists) {
-            let listed = bridge.list_worktrees(&entry.repo).await?;
-            let own = listed
-                .get(1..)
-                .unwrap_or(&[])
-                .iter()
-                .any(|item| bridge.same_path(&item.path, &entry.path));
-            if own && !bridge.same_path(&entry.path, &entry.repo) {
+        let repo_state = repo_state.ok_or(WorktreeOpError::ChangedSinceInspected)?;
+        going.push((entry, repo_state));
+    }
+
+    // Protect every affected repository before removing the first one.
+    for (entry, repo_state) in &going {
+        saved.extend(
+            keep_before_removal(
+                bridge,
+                &entry.repo,
+                &entry.path,
+                &record.branch,
+                repo_state,
+                branch_mode,
+            )
+            .await?,
+        );
+    }
+    for (entry, repo_state) in going {
+        if repo_state.exists {
+            if checked_registration(bridge, &entry.repo, &entry.path, repo_state).await? {
                 remove_registered_worktree_with_retry(
                     bridge,
                     &entry.repo,
@@ -3317,7 +3497,7 @@ async fn remove_task_folder(
                 .is_safe_leftover_dir(&entry.repo, &entry.path, Some(&record.path))
                 .await
             {
-                bridge.prune_repo(&entry.repo).await?;
+                bridge.prune_repo(&entry.repo, Some(&entry.path)).await?;
                 remove_container_safely_with_retry(bridge, &entry.path).await?;
             } else {
                 return Err(WorktreeOpError::NotOfProject);
@@ -3336,14 +3516,14 @@ async fn remove_task_folder(
                 bridge.mkdir_all(&entry.path).await?;
             }
         } else if bridge.is_directory(&entry.repo).await {
-            bridge.prune_repo(&entry.repo).await?;
+            bridge.prune_repo(&entry.repo, Some(&entry.path)).await?;
         }
 
         if branch_mode != BranchRemovalMode::Keep {
             branches_to_delete.push((
                 entry.repo.clone(),
-                repo_state.and_then(|rs| rs.head.clone()),
-                repo_state.is_some_and(|rs| rs.merged),
+                repo_state.head.clone(),
+                repo_state.merged,
             ));
         }
     }
@@ -3373,11 +3553,13 @@ async fn remove_task_folder(
         Ok(RemoveWorktreeOutput {
             branch_deleted: all_branches_deleted,
             kept: None,
+            saved,
         })
     } else {
         Ok(RemoveWorktreeOutput {
             branch_deleted: false,
             kept: Some(kept),
+            saved,
         })
     }
 }
@@ -3625,7 +3807,7 @@ async fn recreate_worktree(
     record: &WorktreeRecordData,
     opt_project_root: Option<&str>,
     opt_project_repos: Option<&[String]>,
-) -> std::result::Result<(), WorktreeOpError> {
+) -> std::result::Result<Vec<AgentDirCopy>, WorktreeOpError> {
     let is_windows = bridge.is_windows();
     check_branch(&record.branch)?;
 
@@ -3667,7 +3849,7 @@ async fn recreate_worktree(
                 let attempts = Arc::clone(&layer_attempts);
                 async move {
                     let _turn = in_turn_for_repos(&b, std::slice::from_ref(&entry.repo)).await?;
-                    b.prune_repo(&entry.repo).await?;
+                    b.prune_repo(&entry.repo, Some(&entry.path)).await?;
                     let Some(oid) = b.branch_head(&entry.repo, &branch).await? else {
                         return Err(WorktreeOpError::BranchGone { branch });
                     };
@@ -3728,7 +3910,7 @@ async fn recreate_worktree(
             .await?;
         }
         bridge.check_cancelled()?;
-        if let Some(repos) = multi_repo {
+        let copies = if let Some(repos) = multi_repo {
             share_recreated_entries(
                 bridge,
                 project_path,
@@ -3737,12 +3919,15 @@ async fn recreate_worktree(
                 opt_project_root,
                 opt_project_repos,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            Vec::new()
+        };
         if let Some(ref cwd) = record.cwd {
             bridge.mkdir_all(cwd).await?;
         }
-        bridge.check_cancelled()
+        bridge.check_cancelled()?;
+        Ok(copies)
     }
     .await;
 
@@ -3774,7 +3959,7 @@ async fn share_recreated_entries(
     repos: &[WorktreeRepositoryRecordData],
     opt_project_root: Option<&str>,
     opt_project_repos: Option<&[String]>,
-) -> std::result::Result<(), WorktreeOpError> {
+) -> std::result::Result<Vec<AgentDirCopy>, WorktreeOpError> {
     let is_windows = bridge.is_windows();
     let canonical_container = bridge
         .canonical(&record.path)
@@ -3854,9 +4039,9 @@ async fn share_recreated_entries(
         })?
         .map_err(|message| WorktreeOpError::RawGitError { message })?;
         bridge.push_warnings(share_out.warnings);
+        return Ok(share_out.agent_copies);
     }
-
-    Ok(())
+    Ok(Vec::new())
 }
 
 async fn prune_worktree(
@@ -3864,22 +4049,29 @@ async fn prune_worktree(
     project_path: &str,
     record: Option<&WorktreeRecordData>,
 ) -> std::result::Result<(), WorktreeOpError> {
-    if let Some(repos) = record.and_then(|r| r.repositories.as_deref())
+    if let Some(record) = record
+        && let Some(repos) = record.repositories.as_deref()
         && !repos.is_empty()
     {
         let b_clone = bridge.clone();
+        let parent = dirname_for_platform(&record.path, bridge.is_windows());
+        let gone = bridge
+            .is_directory(&parent)
+            .await
+            .then(|| record.path.clone());
         map_limit(repos.to_vec(), TASK_FOLDER_CONCURRENCY, move |entry| {
             let b = b_clone.clone();
+            let gone = gone.clone();
             async move {
                 let _turn = in_turn_for_repos(&b, std::slice::from_ref(&entry.repo)).await?;
-                b.prune_repo(&entry.repo).await
+                b.prune_repo(&entry.repo, gone.as_deref()).await
             }
         })
         .await?;
         return Ok(());
     }
     let _turn = in_turn_for_repos(bridge, &[project_path.to_owned()]).await?;
-    bridge.prune_repo(project_path).await
+    bridge.prune_repo(project_path, None).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4173,6 +4365,7 @@ mod tests {
                 3,
                 false,
             ))),
+            Retention::new(None, None),
             false,
             false,
             false,
@@ -4261,6 +4454,7 @@ mod tests {
             &inspected,
             false,
             false,
+            false,
         )
         .await
         .expect("remove keep branch");
@@ -4284,6 +4478,7 @@ mod tests {
             &full_record,
             BranchRemovalMode::Delete,
             &final_state,
+            false,
             false,
             false,
         )
@@ -4394,6 +4589,7 @@ mod tests {
             base: "main".to_owned(),
             base_oid: repos[0].base_oid.clone(),
             repositories: Some(repos.clone()),
+            agent_copies: Vec::new(),
         };
         let (bridge, _guard) = native_bridge(&tmp.0);
         let project = ws.to_string_lossy();
@@ -4535,6 +4731,7 @@ mod tests {
             &record,
             BranchRemovalMode::Delete,
             &inspected,
+            false,
             true,
             false,
         )

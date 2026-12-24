@@ -90,6 +90,7 @@ export interface DesktopRuntime {
   settings: LiveSettings
   agentsReady(): Promise<void>
   hostId?(): Promise<string | null> | string | null
+  flushSyncedChanges?(): void
   hostReady?(): boolean
   autoSync?: AutoSyncEnvironment & { folders?: readonly string[] }
   bringToFront?(): void
@@ -728,6 +729,7 @@ export class LiveServices {
           (runtime.hostReady
             ? {
                 hostReady: () => !this.closing && runtime.hostReady!(),
+                handOver: async () => runtime.flushSyncedChanges?.(),
                 online: () => hasNetwork(),
               }
             : undefined)

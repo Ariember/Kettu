@@ -56,6 +56,14 @@ export const INTEGRATION_TESTS = [
   'src/remote-host/ssh-install.test.ts',
   'src/remote-host/user-forwards.test.ts',
   'src/terminal-host/shell.test.ts',
+  'src/agent-host/git/identity.test.ts',
+  'src/agent-host/git/watch-folders.test.ts',
+  'src/agent-host/workflow/branch-worktrees.test.ts',
+  'src/agent-host/worktrees/held-work.test.ts',
+  'src/agent-host/worktrees/setup-shell.test.ts',
+  'src/agent-host/worktrees/upstream.test.ts',
+  'src/agent-host/reminders/clock-changes.test.ts',
+  'src/agent-host/ssh/bot-access.test.ts',
 ]
 
 /**
@@ -94,4 +102,18 @@ export const ISOLATED_UNIT_TESTS = [
   'src/shared/artifact-runtime/runtime.test.ts',
   'src/shared/log/requests.test.ts',
   'src/shared/remote/noise.test.ts',
+  'src/agent-host/acp/agy-shell-variables.test.ts',
+  'src/agent-host/download-failure.test.ts',
+  'src/agent-host/marketplace/skill-folders.test.ts',
+  'src/agent-host/omp/model-requests.test.ts',
+  'src/agent-host/plugin-runtime/reused-numbers.test.ts',
+  'src/agent-host/replace-folder.test.ts',
+  'src/agent-host/providers/provider-extension.test.ts',
+  'src/agent-host/watch-until-gone.test.ts',
+  'src/daemon/control-socket.test.ts',
+  'src/daemon/forked-host.test.ts',
+  'src/daemon/proxy.test.ts',
+  'src/host-services/atomic-write.test.ts',
+  'src/host-services/unread-files.test.ts',
+  'src/shared/random-id.test.ts',
 ]

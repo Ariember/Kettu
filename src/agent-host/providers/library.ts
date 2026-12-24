@@ -5,10 +5,12 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { addLogSecret, removeLogSecret } from '@shared/log/process-log'
+import { hostFetch } from '../network'
 import { uniqueAtomicTempPath } from '../settings-file'
 import type { HostSyncModelProviderItem } from '@shared/config-sync-bridge'
 import { pluginProvider } from '@shared/plugin-additions'
 import { providerNewModels } from '@shared/provider-new-models'
+import { keepPriceCleared } from '@shared/provider-price'
 import {
   PROVIDER_ID_RE,
   PROVIDER_MAX_BALANCE_SCALE,
@@ -63,6 +65,7 @@ import type { ProviderLibraryService } from './index'
 import {
   PROVIDERS_MANIFEST_KEYS,
   PROVIDERS_MANIFEST_URL,
+  cachedManifestWins,
   endpointsMatchRoute,
   fetchProviderManifest,
   hasLegacyYuyuEndpoints,
@@ -76,6 +79,8 @@ import {
 } from './manifest'
 import { agentModelsOf, knownModels, withPublicContext } from './model-facts'
 import { fetchProviderModels, testProviderConnection } from './probe'
+import { refuseTakenModelIds } from './model-additions'
+import { markEdits, syncedModels } from './model-edits'
 import { mergeUpstreamModels, type MergeUpstreamOptions } from './upstream-models'
 
 const STORE_VERSION = 1
@@ -154,7 +159,6 @@ interface StoredProvider {
   modelsPicked?: boolean
   disabled?: boolean
   newModels?: ProviderNewModels
-  turnedOn?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -170,6 +174,8 @@ const UNCHANGED: ModelsRefreshOutcome = { changed: false }
 interface StoredProvidersFile {
   version: typeof STORE_VERSION
   providers: StoredProvider[]
+  /** Written after a start that could not read the whole list, so providers may be missing. */
+  partial?: true
 }
 
 interface StoredManifestCache {
@@ -442,6 +448,7 @@ export class ProviderLibrary implements ProviderLibraryService {
   /** Ids given to providers whose key is still being saved, so another create picks its own. */
   private readonly creatingIds = new Set<string>()
   private secretKeysHydrated = false
+  private wholeList = false
   private keysPlainText = false
   private readonly listeners = new Set<() => void>()
   private readonly checkedListeners = new Set<() => void>()
@@ -481,7 +488,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     this.bundledManifest = deps.bundledManifest ?? loadBundledProviderManifest()
     this.manifestKeys = deps.manifestKeys ?? PROVIDERS_MANIFEST_KEYS
     this.manifestUrl = deps.manifestUrl ?? PROVIDERS_MANIFEST_URL
-    this.fetchFn = deps.fetch ?? fetch
+    this.fetchFn = deps.fetch ?? hostFetch
     this.now = deps.now ?? (() => Date.now())
     this.log = deps.log ?? (() => {})
   }
@@ -535,7 +542,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       }
       const verified = verifyProviderManifest(
         { payload: parsed.payload, signature: parsed.signature },
-        this.bundledManifest.sequence,
+        0, // Kept even when the bundled list is newer: served lists must not go back behind it.
         this.manifestKeys,
       )
       if (!verified.ok) {
@@ -569,8 +576,10 @@ export class ProviderLibrary implements ProviderLibraryService {
       this.inFlightBalances.clear()
       this.pendingRemovalNotify.clear()
       this.loadedAddresses.clear()
+      let whole = parsed.partial !== true
       for (const item of parsed.providers) {
         const sanitized = this.sanitizeStored(item)
+        if (!sanitized) whole = false
         if (sanitized && !this.entries.has(sanitized.id)) {
           this.entries.set(sanitized.id, sanitized)
           this.loadedAddresses.set(sanitized.id, providerKeyAddresses(sanitized.endpoints))
@@ -578,6 +587,7 @@ export class ProviderLibrary implements ProviderLibraryService {
         }
       }
       this.adoptEarlierKeys()
+      this.wholeList = whole
     } catch {
       // First start without providers.json starts empty.
     }
@@ -674,7 +684,6 @@ export class ProviderLibrary implements ProviderLibraryService {
       ...(PROVIDER_NEW_MODELS.includes(raw.newModels as ProviderNewModels)
         ? { newModels: raw.newModels as ProviderNewModels }
         : {}),
-      ...(raw.turnedOn === true ? { turnedOn: true } : {}),
       createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : this.now(),
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : this.now(),
     }
@@ -811,10 +820,10 @@ export class ProviderLibrary implements ProviderLibraryService {
   }
 
   private activeManifest(): { manifest: ProviderPresetManifest; source: 'bundled' | 'cached' } {
-    if (this.cachedManifest && this.cachedManifest.sequence >= this.bundledManifest.sequence) {
-      return { manifest: this.cachedManifest, source: 'cached' }
-    }
-    return { manifest: this.bundledManifest, source: 'bundled' }
+    const { cachedManifest: cached, bundledManifest: bundled } = this
+    return cached && cachedManifestWins(cached, bundled)
+      ? { manifest: cached, source: 'cached' }
+      : { manifest: bundled, source: 'bundled' }
   }
 
   private findPreset(presetId: string): ProviderPreset | null {
@@ -854,25 +863,19 @@ export class ProviderLibrary implements ProviderLibraryService {
       ...(stored.disabled ? { disabled: true } : {}),
       ...(stored.newModels ? { newModels: stored.newModels } : {}),
       modelsCheckedAt: this.modelsCheckedAt.get(stored.id) ?? null,
-      ...(stored.turnedOn ? { turnedOn: true } : {}),
       createdAt: stored.createdAt,
       updatedAt: stored.updatedAt,
     }
   }
 
-  /** Whether the saved keys have arrived, so that a provider without one really has none. */
-  get keysLoaded(): boolean {
-    return this.secretKeysHydrated
+  /** Whether the saved list was read in full, so that a provider not in it is really gone. */
+  get listComplete(): boolean {
+    return this.wholeList
   }
 
-  /** Notes that an update turned the providers on for the agents, until the user has read so. */
-  async markTurnedOn(providerIds: readonly string[]): Promise<void> {
-    for (const id of providerIds) {
-      const entry = this.entries.get(id)
-      if (entry) entry.turnedOn = true
-    }
-    await this.persist()
-    this.notify()
+  /** Call when nothing refers to a provider that is not in the list. */
+  trustList(): void {
+    this.wholeList = true
   }
 
   list(): ModelProvider[] {
@@ -934,16 +937,19 @@ export class ProviderLibrary implements ProviderLibraryService {
         userAgent: this.deps.userAgent,
         fetch: this.fetchFn,
       })
-      const currentSequence = this.activeManifest().manifest.sequence
-      const verified = parseProviderManifest(body, currentSequence, this.manifestKeys)
+      const before = this.activeManifest()
+      const servedSequence = this.cachedManifest?.sequence ?? 0
+      const verified = parseProviderManifest(body, servedSequence, this.manifestKeys)
       if (!verified.ok) {
         this.log('warn', `Rejected fetched provider manifest: ${verified.reason}`)
         return false
       }
       await this.saveManifestCache(verified.signed)
       this.cachedManifest = verified.manifest
-      const entriesChanged = await this.applyPresetUpdates(verified.manifest, { notify: false })
-      if (entriesChanged || verified.manifest.sequence > currentSequence) {
+      const { manifest, source } = this.activeManifest()
+      const entriesChanged = await this.applyPresetUpdates(manifest, { notify: false })
+      const { sequence } = before.manifest
+      if (entriesChanged || source !== before.source || manifest.sequence !== sequence) {
         this.notify()
       }
       return true
@@ -1203,6 +1209,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     const updated = await this.runSerializedWrite(async () => {
       const current = this.entries.get(providerId)
       if (!current) throw new HostError('not_found', `Provider "${providerId}" was not found.`)
+      refuseTakenModelIds(patch, current.models)
 
       const nextEndpoints = patch.endpoints
         ? normalizeProviderEndpoints(patch.endpoints)
@@ -1257,7 +1264,13 @@ export class ProviderLibrary implements ProviderLibraryService {
 
       const nextEntry: StoredProvider = {
         ...(patch.models !== undefined
-          ? withProviderModels(cloneProvider(current), structuredClone([...patch.models]))
+          ? withProviderModels(
+              cloneProvider(current),
+              markEdits(
+                keepPriceCleared(structuredClone([...patch.models]), current.models),
+                current.models,
+              ),
+            )
           : cloneProvider(current)),
         ...(patch.name !== undefined ? { name: patch.name } : {}),
         ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
@@ -1296,7 +1309,6 @@ export class ProviderLibrary implements ProviderLibraryService {
       }
       if (patch.disabled !== undefined) nextEntry.disabled = patch.disabled
       if (patch.newModels !== undefined) nextEntry.newModels = patch.newModels ?? undefined
-      if (patch.turnedOn === false) delete nextEntry.turnedOn
 
       await this.writeEntriesSnapshot(this.withEntry(providerId, nextEntry))
       this.entries.set(providerId, nextEntry)
@@ -1598,6 +1610,7 @@ export class ProviderLibrary implements ProviderLibraryService {
             ...(m.reasoningLevels !== undefined ? { reasoningLevels: [...m.reasoningLevels] } : {}),
             ...(m.protocols !== undefined ? { protocols: [...m.protocols] } : {}),
             price: m.price ? structuredClone(m.price) : null,
+            ...(m.priceCleared === true && !m.price ? { priceCleared: true } : {}),
             enabled: Boolean(m.enabled),
             ...(m.recommended !== undefined ? { recommended: Boolean(m.recommended) } : {}),
             source:
@@ -1651,7 +1664,7 @@ export class ProviderLibrary implements ProviderLibraryService {
           ...keptHeaderAddresses(current, endpoints),
           currency: typeof item.currency === 'string' ? item.currency : null,
           budget: item.budget ? { ...item.budget } : null,
-          models,
+          models: syncedModels(models, item, current.models),
           ...(item.modelsPicked === true ? { modelsPicked: true } : {}),
           balanceSpec: isLocal ? null : current.balanceSpec,
           balance: isLocal || connectionConfigChanged ? null : current.balance,
@@ -1701,7 +1714,7 @@ export class ProviderLibrary implements ProviderLibraryService {
         balance: null,
         budget: item.budget ? { ...item.budget } : null,
         status: defaultStatus(),
-        models,
+        models: syncedModels(models, item, []),
         ...(item.modelsPicked === true ? { modelsPicked: true } : {}),
         createdAt: now,
         updatedAt: now,
@@ -2389,7 +2402,9 @@ export class ProviderLibrary implements ProviderLibraryService {
     }
 
     // A remote address that does not answer may be this computer's connection. A refused key counts
-    // only where the models were listed before, since some providers refuse everyone there.
+    // only where the models were listed before, since some providers refuse everyone there. One that
+    // was not running and now answers, though not with models, runs again.
+    const runsAgain = current.status.state === 'unreachable' && probe.outcome !== 'unreachable'
     const state =
       probe.outcome === 'unreachable' && isLocal
         ? 'unreachable'
@@ -2397,14 +2412,19 @@ export class ProviderLibrary implements ProviderLibraryService {
             this.secretKeysHydrated &&
             current.models.some((m) => m.source === 'synced')
           ? 'auth_error'
-          : null
+          : runsAgain
+            ? 'unknown'
+            : null
     if (state !== null && current.status.state !== state) {
       current.status = {
         state,
         checkedAt,
         latencyMs: probe.latencyMs,
-        error: probe.message,
-        errorKind: probe.errorKind ?? (state === 'unreachable' ? 'not_running' : null),
+        error: state === 'unknown' ? null : probe.message,
+        errorKind:
+          state === 'unknown'
+            ? null
+            : (probe.errorKind ?? (state === 'unreachable' ? 'not_running' : null)),
         httpStatus: state === 'unreachable' ? null : (probe.httpStatus ?? null),
         ...(current.status.protocols ? { protocols: current.status.protocols } : {}),
       }
@@ -2477,6 +2497,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     const snapshot: StoredProvidersFile = {
       version: STORE_VERSION,
       providers,
+      ...(this.wholeList ? {} : { partial: true }),
     }
     await writeAtomicJson(this.providersFile, snapshot)
   }

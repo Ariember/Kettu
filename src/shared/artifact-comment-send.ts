@@ -3,6 +3,8 @@
 // operations across `artifacts.markSent` writeback failures so retries reconcile status without
 // enqueueing a duplicate message, and assigns a reusable operation id for transport-level dedupe.
 
+import { mayHaveArrived } from './pending-send'
+import { randomId } from './random-id'
 import { snapshotSentComments, type CommentThread, type SentThreadScope } from './artifact-comments'
 
 export interface CommentSendArtifact {
@@ -141,7 +143,7 @@ export function createCommentSendCoordinator(
   transport: CommentSendTransport,
 ): CommentSendCoordinator {
   const pendingMarkSent = new Map<string, CommentSendOperation>()
-  const nextOpId = transport.createOpId ?? (() => crypto.randomUUID())
+  const nextOpId = transport.createOpId ?? randomId
 
   function rememberPendingSync(op: CommentSendOperation): void {
     const key = syncKey(op.artifactId, op.target, op.signature)
@@ -193,6 +195,8 @@ export function createCommentSendCoordinator(
           operation.opId,
         )
       } catch (reason) {
+        // Sent anew rather than retried, it must still carry the same id.
+        if (mayHaveArrived(reason)) rememberPendingSync(operation)
         throw new CommentSendError(operation, 'enqueue', reason)
       }
     }

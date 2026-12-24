@@ -9,6 +9,7 @@ import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { configLocations } from '../../agent-details'
 import { getEnv } from '../../find-command'
+import { FailedReads, type FileStamp } from '../failed-reads'
 import { unchanged } from '../lines'
 import type { FileCursor, LogReader, ScanContext, SessionTotals, UsageRow } from '../model'
 import { scanClaudeLogNative } from '../native-records'
@@ -17,7 +18,7 @@ import { discoverExtraClaudeHomes } from './discovery'
 
 const AGENT_ID = 'claude-code'
 
-interface Pending {
+interface Pending extends FileStamp {
   file: string
   cursor: FileCursor | null
   /** What `plan` counted for it. */
@@ -136,6 +137,7 @@ function claudeProjectRoots(
 }
 
 export function createClaudeReader(agentId: AgentId = AGENT_ID): LogReader {
+  const failed = new FailedReads()
   return {
     agentId,
 
@@ -165,9 +167,10 @@ export function createClaudeReader(agentId: AgentId = AGENT_ID): LogReader {
         // Ignore a cursor committed under a different agentId so ownership transfers re-attribute rows.
         const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
         if (unchanged(cursor, entry.size, mtimeNs)) continue
+        if (failed.waits(entry.path, { size: entry.size, mtimeNs })) continue
         const bytes =
           cursor && cursor.offset <= entry.size ? entry.size - cursor.offset : entry.size
-        pending.push({ file: entry.path, cursor, bytes })
+        pending.push({ file: entry.path, cursor, bytes, size: entry.size, mtimeNs })
       }
 
       context.plan(
@@ -181,7 +184,7 @@ export function createClaudeReader(agentId: AgentId = AGENT_ID): LogReader {
           read = await readLog(item.file, item.cursor, context.signal, agentId)
         } catch (error) {
           if (context.signal.aborted) throw error
-          // Not committed, so the next scan tries the file again.
+          await failed.add(item.file, error, item)
           context.log('warn', `Could not read ${item.file}: ${(error as Error).message}`)
         }
         if (read) context.commit(read.rows, read.cursor, read.totals)

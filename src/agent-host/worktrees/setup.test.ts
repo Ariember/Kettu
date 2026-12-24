@@ -139,7 +139,7 @@ describe('runSetup', () => {
       args: ['-l', '-c', 'npm ci'],
       cwd: '/work/wt',
       windowsVerbatimArguments: false,
-      timeoutMs: 12_345,
+      timeoutMs: 12_595,
       stopGraceMs: SETUP_STOP_GRACE_MS,
       streamOutput: true,
     })
@@ -314,7 +314,8 @@ describe('runSetup', () => {
       }),
     }
 
-    const result = await runSetup(
+    let settled = false
+    const running = runSetup(
       'sleep 60',
       {
         cwd: '/work/wt',
@@ -323,9 +324,12 @@ describe('runSetup', () => {
         timeoutMs: 60_000,
       },
       { platform: 'linux', control, now: () => 10_000, kernel },
-    )
+    ).finally(() => {
+      settled = true
+    })
 
-    expect(result).toEqual({ exitCode: null, timedOut: true, tail: 'timed out' })
+    await expect.poll(() => cancelled).toBe(1)
+    expect(settled).toBe(false)
     expect(cancelled).toBe(1)
     expect(listCalls).toHaveLength(1)
     // SIGTERM targeted the original root group (-5000) and escaped child group (-5001).
@@ -338,7 +342,7 @@ describe('runSetup', () => {
 
     // Complete grace delay: second ps sees recycled PID 5001, so NO SIGKILL is sent.
     releaseDelay()
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(await running).toEqual({ exitCode: null, timedOut: true, tail: 'timed out' })
     expect(listCalls).toHaveLength(2)
     expect(killCalls.filter((c) => c.signal === 'SIGKILL')).toEqual([])
   })
@@ -381,7 +385,6 @@ describe('runSetup', () => {
       { platform: 'darwin', control, now: () => 20_000, kernel },
     )
 
-    await new Promise((resolve) => setTimeout(resolve, 10))
     expect(result).toEqual({ exitCode: null, timedOut: true, tail: 'hung' })
     expect(listCalls).toHaveLength(2)
     expect(killCalls.some((c) => c.signal === 'SIGKILL' && c.target === -6001)).toBe(true)

@@ -1090,6 +1090,7 @@ export class AcpV2Connection implements AgentConnection {
     this.connection = app.connect(this.tap(transport.stream))
     this.acpMetrics = new AcpMetrics({
       target: (id) => this.targets.get(id),
+      ...(hooks.requestLog ? { log: hooks.requestLog } : {}),
     })
     void this.connection.closed.then(() => {
       this.agyStreamRetry?.stop()
@@ -1624,7 +1625,7 @@ export class AcpV2Connection implements AgentConnection {
           SessionUpdate.isAgentMessageChunk(update) ||
           SessionUpdate.isAgentThoughtChunk(update)
         ) {
-          this.acpMetrics.onOutput(sessionId)
+          this.acpMetrics.onOutput(sessionId, SessionUpdate.isAgentThoughtChunk(update))
           this.agyStreamRetry?.onActivity(sessionId)
         } else if (SessionUpdate.isToolCallUpdate(update)) {
           const done =
@@ -1643,7 +1644,7 @@ export class AcpV2Connection implements AgentConnection {
           SessionUpdate.isUsageUpdate(update) &&
           (run.activePrompt || run.agentTurnActive)
         ) {
-          const call = codebuddyCallSpeed(update)
+          const call = codebuddyCallSpeed(update, this.acpMetrics.showedThought(sessionId))
           if (call) this.acpMetrics.onTimedCall(sessionId, call)
         }
       }

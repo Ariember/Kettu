@@ -74,6 +74,8 @@ export interface PermissionRequest {
   nonBlocking?: true
   /** True when the adapter already passed this request through `checkPermissionPlugin`. */
   pluginChecked?: true
+  /** The agent says the work that asks is running, so it is no leftover of an old history. */
+  running?: true
   /** A plugin wants the user asked before the tool runs, so no permission mode answers it. */
   askedByPlugin?: true
 }
@@ -201,6 +203,8 @@ export interface ConnectionHooks {
    * probes (e.g. `agy -p /skills`) unsafe.
    */
   isBusy?(): boolean
+  /** Requests to the agent's own MCP servers, through its proxy. */
+  fetch?: typeof globalThis.fetch
   /** Plan limits observed passively from an in-session report (e.g. `agy acp` `/usage`). */
   limitsObserved?(limits: PlanLimit[], now: number): void
   /** Observed an administrator-managed quota summary with no numeric buckets (e.g. Workspace Team `/usage`). */
@@ -262,6 +266,13 @@ export interface AgentInit {
     authStatus?: boolean
     /** Messages sent into a running turn. */
     steering: boolean
+    /**
+     * Takes `quiet` steers: the agent reads one at its next step, the running tool goes on, and one
+     * left unread when the turn ends or is stopped starts nothing.
+     */
+    quietSteering?: boolean
+    /** Reads a `betweenSteps` steer at its next step, where the others would stop or move work. */
+    stepSteering?: boolean
     /** Cuts a session's conversation before a turn, for an edit from a message. */
     rewind?: boolean
     /** The cut also takes back the files the agent changed since, staged as the edit goes back. */
@@ -276,11 +287,6 @@ export interface AgentInit {
     mcpSse: boolean
     /** MCP servers the agent starts as programs and talks to over stdio. */
     mcpStdio: boolean
-    /**
-     * Merges a server it is handed key by key into a server of the same name in its own
-     * configuration instead of replacing it, so a library server must not take that name.
-     */
-    mcpMergesSameName?: boolean
     prompt: PromptCapabilities
   }
   authMethods: AuthMethodInfo[]
@@ -668,6 +674,15 @@ export interface LatestTurnReply {
   promptText?: string | null
 }
 
+/** The steering of an agent that reads every message between two steps, once its version does. */
+export const steersInEveryWay = (
+  on: boolean,
+): { steering: boolean; quietSteering: boolean; stepSteering: boolean } => ({
+  steering: on,
+  quietSteering: on,
+  stepSteering: on,
+})
+
 /** Per-send options for `prompt` and `steer`. */
 export interface PromptOptions {
   /**
@@ -691,6 +706,18 @@ export interface PromptOptions {
    * without collapsing attachments to plain text.
    */
   requeueContent?: readonly UserContent[]
+  /** A note for the agent alone, which no user sees; only with the `quietSteering` capability. */
+  quiet?: boolean
+  /**
+   * The message stops nothing the agent does: it reads it between two steps. Sent into work under
+   * way only to agents with the `stepSteering` capability.
+   */
+  betweenSteps?: true
+  /**
+   * Called as the agent takes a `betweenSteps` message, by those that can tell when they read it:
+   * resolves false when a stop or the end of the agent's process came before that.
+   */
+  read?(read: Promise<boolean>): void
 }
 
 /** What Kettu opens a session no thread shows for. */
@@ -810,6 +837,8 @@ export interface SessionOptions {
    * subagents running) so adapters can distinguish an expected idle recycle from a crash.
    */
   afterCleanIdleRelease?: boolean
+  /** The session's project was given another folder since the agent last had it. */
+  folderMoved?: boolean
   /** 单会话静态模型服务商直连启动参数（仅在会话显式选用服务商时设置）。 */
   providerLaunch?: SessionProviderLaunchSpec
   /**
@@ -908,6 +937,8 @@ export interface AgentConnection {
   initialize(appVersion: string, signal?: AbortSignal): Promise<AgentInit>
   authenticate(methodId: string, client?: SignInClient): Promise<void>
   readAuthStatus?(options?: { force?: boolean }): Promise<void>
+  /** Drops the models it keeps, so the next session or options read asks the agent again. */
+  refreshModels?(): Promise<void>
   logout(): Promise<void>
 
   /**
@@ -923,6 +954,11 @@ export interface AgentConnection {
    * cannot run `generate_session_title`). Returns `undefined` when the session is not open.
    */
   ownTitlesFor?(sessionId: string): OwnTitles | null | undefined
+  /**
+   * Whether the user gave an open session this title in the agent itself, for an agent that stores
+   * its own titles and the user's alike; null when that cannot be read now.
+   */
+  titleRenamed?(sessionId: string, title: string): Promise<boolean | null>
 
   newSession(cwd: string, options?: SessionOptions): Promise<OpenedSession>
   /** Opens a session again, replaying its history to its target. */

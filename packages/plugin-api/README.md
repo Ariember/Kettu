@@ -59,6 +59,10 @@ test('posts working session digest', async () => {
 })
 ```
 
+The harness reads a call's options with the functions Kettu itself uses, in `checks.mjs`, so a call
+Kettu refuses fails in your test with the same words. [`CHANGELOG.md`](./CHANGELOG.md) says what
+changed from one version of Kettu to the next.
+
 You can also spin up inline plugins without files on disk using `loadPluginFromSource({ manifest, source }, options)`.
 
 `files.*`, `process.*` and `git.*` work on a computer the test makes up. Nothing on yours is read or run:
@@ -364,6 +368,9 @@ A plugin with a script may declare channels under `extensions["sh.kettu"].channe
 of Kettu's notices go to each channel, none by default. A notice reaches the script as the
 `channel.notice` event, with its channel, kind and title. What a notice says, and the session it
 names, come only with `sessions.content`; without it the title is a plain one for the kind.
+From Kettu 0.1.99 a Routine's run that ended also has `fullText`: its whole answer, or the whole
+error of one that failed, up to 64 KB, where `text` is its first line. A channel that sends less
+cuts it and says so.
 Delivery waits in the plugin's queue and is held to the time limit of a call, so a slow channel
 never delays Kettu's own notice.
 
@@ -437,6 +444,6 @@ shows the sessions that work and answers a permission request. The page on it is
 
 ## License
 
-This package (`index.d.ts`, `testing.mjs`, `testing-computer.mjs`, `testing-sessions.mjs`,
-`testing-tools.mjs`, `testing.d.ts`, this README, and the sample) is under the [MIT license](./LICENSE), so any plugin may
+This package (`index.d.ts`, `checks.mjs`, `testing.mjs` and the `testing-*.mjs` files beside it,
+`testing.d.ts`, this README, and the sample) is under the [MIT license](./LICENSE), so any plugin may
 install or copy it freely. The rest of Kettu is under AGPL-3.0.

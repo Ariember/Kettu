@@ -43,6 +43,8 @@ pub(crate) enum ExportFormat {
     Pptx,
     Xlsx,
     Csv,
+    Svg,
+    Mmd,
     Html,
     Png,
     PageImage,
@@ -56,6 +58,8 @@ impl ExportFormat {
             Self::Pptx => "pptx",
             Self::Xlsx => "xlsx",
             Self::Csv => "csv",
+            Self::Svg => "svg",
+            Self::Mmd => "mmd",
             Self::Html => "html",
             Self::Png | Self::PageImage => "png",
         }
@@ -68,6 +72,8 @@ impl ExportFormat {
             Self::Pptx => t.tr("PowerPoint (.pptx)", "导出 PPT (.pptx)"),
             Self::Xlsx => t.tr("Excel (.xlsx)", "导出 Excel (.xlsx)"),
             Self::Csv => t.tr("CSV (.csv)", "导出 CSV (.csv)"),
+            Self::Svg => t.tr("Export SVG", "导出 SVG"),
+            Self::Mmd => t.tr("Mermaid (.mmd)", "导出 Mermaid (.mmd)"),
             Self::Html => t.tr("Export HTML", "导出 HTML"),
             Self::Png => t.tr("Export PNG (.png)", "导出图片 (.png)"),
             Self::PageImage => t.tr("Copy screenshot", "复制页面截图"),
@@ -85,6 +91,7 @@ impl ExportFormat {
                     &[Self::Pptx]
                 }
             }
+            LiveKind::Diagram => &[Self::Svg, Self::Mmd],
             LiveKind::Sheet => &[Self::Xlsx, Self::Csv],
             LiveKind::Canvas | LiveKind::Web => {
                 if can_capture {
@@ -620,7 +627,10 @@ impl Workbench {
         payload.insert("id".into(), json!(artifact_id));
         payload.insert("version".into(), json!(version));
         payload.insert("format".into(), json!(format.as_str()));
-        if format == ExportFormat::Csv {
+        if matches!(
+            format,
+            ExportFormat::Csv | ExportFormat::Svg | ExportFormat::Mmd
+        ) {
             payload.insert("sheet".into(), json!(self.live_artifacts.selected_sheet));
         }
 

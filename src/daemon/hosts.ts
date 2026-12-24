@@ -26,6 +26,7 @@ import {
 import type { ExternalMcpStatus } from '@shared/external-mcp'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
 import { formatPortErrorMessage } from '@shared/port-rpc'
+import { isProjectMoves, type ProjectFolderMove } from '@shared/project-move'
 import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
 import { withoutDesktop } from '@shared/plugin-system'
 import {
@@ -70,6 +71,8 @@ import {
   parseDiscoveredHosts,
   parseDiscoveryEvent,
   type DiscoveredHosts,
+  discoveryNow,
+  type DiscoveryApprover,
   type DiscoveryRequestEvent,
   type ReverseGrant,
   type ReverseHost,
@@ -136,6 +139,7 @@ import { readRecallList } from '../agent-host/plugins/recall-match'
 import { protocolBridgeFailure } from '../host-services/native-plugins/protocol-bridge'
 import { marketCallOf } from '../host-services/market-api'
 import type { MarketKeysPush } from '../host-services/market-keys'
+import { ChangeHandover } from '../host-services/sync/change-handover'
 import {
   hostSettings,
   reachesHost,
@@ -265,6 +269,8 @@ export interface HostsOptions {
   marketAccount(): MarketAccount | null
   /** Makes a Marketplace API call of the agent host's with the account's access token. */
   marketCall?(call: MarketCall): Promise<MarketCallAnswer>
+  /** Projects given another folder, for what the settings hold by the old one. */
+  projectMoves?(moves: ProjectFolderMove[]): void
   /** An agent's settings tool reads or changes the daemon's settings. */
   settingsCall?(call: unknown): SettingsCallAnswer | Promise<SettingsCallAnswer>
   /** An agent's extension tools list, install, or undo themes via the daemon's ThemeStore. */
@@ -469,6 +475,9 @@ export class Hosts {
     (snapshot: HostSyncSnapshot | null) => void
   >()
   private nextSyncSnapshotId = 1
+  readonly syncedChanges = new ChangeHandover((requestId) =>
+    this.agent.post({ type: 'host:sync-changes-request', requestId }),
+  )
   private readonly syncApplyRequests = new Map<
     number,
     (result: HostSyncApplyResult | null) => void
@@ -546,6 +555,9 @@ export class Hosts {
       shutdownMessage: { type: 'host:shutdown' },
       readyType: 'host:ready',
       stoppedType: 'host:stopped',
+      renewingType: 'host:renewing',
+      slowStartType: 'host:slow-start',
+      stuckType: 'host:stuck',
       onReady: () => {
         if (this.logLevel) this.agent.post({ type: 'host:log-level', ...this.logLevel })
         this.flushDeferredDeviceReconciles()
@@ -1616,7 +1628,7 @@ export class Hosts {
 
   /** The request of a device of the account that waits now, if any. */
   pendingDiscovery(): DiscoveryRequestEvent | null {
-    return this.discoveryRequest
+    return discoveryNow(this.discoveryRequest)
   }
 
   /** Whether the owner already said add to the request that waits, so only its device is left. */
@@ -1638,7 +1650,7 @@ export class Hosts {
     discoveryId: number,
     add: boolean,
     name: string,
-    by: string | null = null,
+    by: DiscoveryApprover | null = null,
   ): Promise<boolean> {
     if (this.discoveryRequest?.requestId !== discoveryId) return false
     const answer = await this.request((requestId) => ({
@@ -2683,6 +2695,9 @@ export class Hosts {
       case 'host:sync-local-changed':
         this.options.onSyncedDataChanged?.()
         break
+      case 'host:sync-changes':
+        this.syncedChanges.answered(message.requestId)
+        break
       case 'host:projects':
         if (isStringList(message.paths)) {
           this.projects = message.paths
@@ -3099,6 +3114,12 @@ export class Hosts {
       case 'host:busy-changed':
         for (const listener of this.busyListeners) listener()
         break
+      case 'host:project-moves':
+        if (isProjectMoves(message.moves)) {
+          this.options.projectMoves?.(message.moves)
+          this.terminal.post({ type: 'terminal-host:project-moves', moves: message.moves })
+        }
+        break
       // The app's badge, tray, power saving, media and artifacts; the answers to requests only
       // main sends.
       case 'host:badge':
@@ -3283,6 +3304,7 @@ export class Hosts {
     for (const answer of [...this.externalMcpRequests.values()]) answer(null)
     for (const answer of [...this.syncSnapshotRequests.values()]) answer(null)
     this.syncSnapshotRequests.clear()
+    this.syncedChanges.end()
     for (const answer of [...this.syncApplyRequests.values()]) answer(null)
     this.syncApplyRequests.clear()
     for (const answer of [...this.syncBackendRequests.values()]) {

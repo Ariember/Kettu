@@ -511,9 +511,17 @@ impl NativeSqliteDatabase {
         words: Vec<String>,
         limit: i32,
         max_spans: u32,
+        positions: Option<String>,
     ) -> Result<SearchFindInResult> {
-        crate::search::find_in(self.connection()?, &session_id, &words, limit, max_spans)
-            .map_err(|err| sqlite_error(env, err))
+        crate::search::find_in(
+            self.connection()?,
+            &session_id,
+            &words,
+            limit,
+            max_spans,
+            positions.as_deref(),
+        )
+        .map_err(|err| sqlite_error(env, err))
     }
 
     #[napi]
@@ -958,6 +966,7 @@ impl NativeSqliteDatabase {
     }
 
     #[napi]
+    #[allow(clippy::too_many_arguments)]
     pub fn thread_find_in(
         &self,
         env: &Env,
@@ -966,6 +975,7 @@ impl NativeSqliteDatabase {
         limit: i32,
         max_spans: u32,
         ascii_simple_lower: Option<bool>,
+        messages_only: Option<bool>,
     ) -> Result<SearchFindInResult> {
         crate::thread_query::thread_find_in(
             self.connection()?,
@@ -974,6 +984,7 @@ impl NativeSqliteDatabase {
             limit,
             max_spans,
             ascii_simple_lower.unwrap_or(true),
+            messages_only.unwrap_or(false),
         )
         .map_err(|err| sqlite_error(env, err))
     }

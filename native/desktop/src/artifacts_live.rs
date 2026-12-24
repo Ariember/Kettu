@@ -38,17 +38,19 @@ pub(crate) enum LiveKind {
     Document,
     Slides,
     Sheet,
+    Diagram,
     Canvas,
     Web,
 }
 
 impl LiveKind {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Document,
         Self::Slides,
         Self::Sheet,
         Self::Web,
         Self::Canvas,
+        Self::Diagram,
     ];
 
     pub(crate) fn idx(self) -> usize {
@@ -58,6 +60,7 @@ impl LiveKind {
             Self::Sheet => 2,
             Self::Web => 3,
             Self::Canvas => 4,
+            Self::Diagram => 5,
         }
     }
 
@@ -68,6 +71,7 @@ impl LiveKind {
             Self::Sheet => "GridTableIcon",
             Self::Web => "BrowserIcon",
             Self::Canvas => "PaintBoardIcon",
+            Self::Diagram => "Flowchart01Icon",
         }
     }
 
@@ -78,6 +82,7 @@ impl LiveKind {
             Self::Sheet => t.tr("Sheet", "表格"),
             Self::Web => t.tr("Page", "页面"),
             Self::Canvas => t.tr("Canvas", "画布"),
+            Self::Diagram => t.tr("Diagram", "图表"),
         }
     }
 
@@ -88,6 +93,7 @@ impl LiveKind {
             Self::Sheet => t.tr("Sheets", "表格"),
             Self::Web => t.tr("Pages", "页面"),
             Self::Canvas => t.tr("Canvases", "画布"),
+            Self::Diagram => t.tr("Diagrams", "图表"),
         }
     }
 
@@ -97,6 +103,7 @@ impl LiveKind {
             Self::Slides => (t.c("kind-slides"), t.c("kind-slides-tint")),
             Self::Sheet => (t.c("kind-sheet"), t.c("kind-sheet-tint")),
             Self::Web => (t.c("kind-web"), t.c("kind-web-tint")),
+            Self::Diagram => (t.c("kind-diagram"), t.c("kind-diagram-tint")),
             Self::Canvas => (t.c("kind-canvas"), t.c("kind-canvas-tint")),
         }
     }
@@ -361,8 +368,32 @@ pub(crate) struct VersionChanges {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct DiagramPage {
+    pub(crate) name: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    #[serde(deserialize_with = "diagram_image")]
+    pub(crate) light: std::sync::Arc<gpui::Image>,
+    #[serde(deserialize_with = "diagram_image")]
+    pub(crate) dark: std::sync::Arc<gpui::Image>,
+}
+
+fn diagram_image<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<std::sync::Arc<gpui::Image>, D::Error> {
+    let svg = String::deserialize(de)?;
+    Ok(std::sync::Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Svg,
+        svg.into_bytes(),
+    )))
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ArtifactContent {
+    Diagram {
+        pages: Vec<DiagramPage>,
+    },
     Document {
         markdown: String,
         truncated: bool,
@@ -3698,6 +3729,24 @@ mod tests {
             "editing": false,
             "supported": true,
         })
+    }
+
+    #[test]
+    fn diagram_preview_and_page_exports_are_available_together() {
+        let content: ArtifactContent = serde_json::from_value(json!({
+          "kind":"diagram", "pages":[
+             {"name":"Start","width":600,"height":280,"light":"<svg/>","dark":"<svg/>"}
+          ]
+        }))
+        .unwrap();
+        let ArtifactContent::Diagram { pages } = content else {
+            panic!("expected a diagram")
+        };
+        assert_eq!(pages[0].name, "Start");
+        assert_eq!(
+            export::ExportFormat::for_kind(LiveKind::Diagram),
+            &[export::ExportFormat::Svg, export::ExportFormat::Mmd]
+        );
     }
 
     #[test]

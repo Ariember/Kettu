@@ -23,6 +23,7 @@ import {
   isSafeAgySessionId,
 } from '../../acp/agy-store'
 import { normalizeLocalPath } from '../../paths'
+import { FailedReads, type FileStamp } from '../failed-reads'
 import { unchanged } from '../lines'
 import {
   type FileCursor,
@@ -65,7 +66,7 @@ interface PendingDb {
   cursor: FileCursor | null
 }
 
-interface PendingTranscript {
+interface PendingTranscript extends FileStamp {
   kind: 'transcript'
   agentId: AgentId
   file: string
@@ -174,20 +175,22 @@ interface UsageRowBuildOptions {
   keyOf?: (normCid: string, stepIndex: number) => string
 }
 
-// The scan cursor itself is opaque to Node. Unchanged databases with recorded
-// steps suppress their corresponding transcript fallback.
-function cursorHasSteps(raw?: string | null): boolean {
-  if (!raw) return false
+// A v1 cursor predates late step updates. Read it again even when the file did not change,
+// but still suppress its transcript if the database is temporarily unavailable.
+function conversationProgress(raw?: string | null): { current: boolean; hasSteps: boolean } | null {
+  if (!raw) return null
   try {
-    const cursor = JSON.parse(raw) as { v?: unknown; stepCount?: unknown } | null
-    return (
-      cursor?.v === 1 &&
-      typeof cursor.stepCount === 'number' &&
-      Number.isSafeInteger(cursor.stepCount) &&
-      cursor.stepCount > 0
-    )
+    const cursor = JSON.parse(raw) as {
+      v?: unknown
+      stepCount?: unknown
+      totalSteps?: unknown
+    } | null
+    if (cursor?.v !== 1 && cursor?.v !== 2) return null
+    const count = cursor.v === 2 ? cursor.totalSteps : cursor.stepCount
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
+    return { current: cursor.v === 2, hasSteps: count > 0 }
   } catch {
-    return false
+    return null
   }
 }
 
@@ -566,6 +569,8 @@ export async function readAntigravitySessionUsage(
   return null
 }
 
+const failed = new FailedReads()
+
 export const antigravityReader: LogReader = {
   agentId: AGENT_ID,
 
@@ -602,10 +607,12 @@ export const antigravityReader: LogReader = {
       const cursor = context.cursor(entry.file)
       // Ignore stale cursors when directory ownership moved to another agentId.
       const effectiveCursor = cursor && cursor.agentId === agentId ? cursor : null
-      if (unchanged(effectiveCursor, entry.size, mtimeNs)) {
-        if (cursorHasSteps(effectiveCursor?.state)) {
-          dbSessionsWithUsage.add(entry.sessionId)
-        }
+      const progress = conversationProgress(effectiveCursor?.state)
+      if (
+        (progress?.current && unchanged(effectiveCursor, entry.size, mtimeNs)) ||
+        failed.waits(entry.file, { size: entry.size, mtimeNs })
+      ) {
+        if (progress?.hasSteps) dbSessionsWithUsage.add(entry.sessionId)
         continue
       }
       pendingDbs.push({
@@ -635,9 +642,10 @@ export const antigravityReader: LogReader = {
       for (const item of pendingDbs) {
         if (context.signal.aborted) break
         const project = workspaces?.get(item.sessionId) ?? null
+        let read: Awaited<ReturnType<typeof readConversationDb>> = null
         try {
           const fallbackAt = Number(item.stat.mtimeNs / 1_000_000n)
-          const read = await readConversationDb(
+          read = await readConversationDb(
             item.file,
             item.agentId,
             item.sessionId,
@@ -658,11 +666,17 @@ export const antigravityReader: LogReader = {
               tail: null,
               state: read.state,
             })
+          } else if (!context.signal.aborted) {
+            await failed.add(item.file, new Error('not readable'), item.stat)
           }
         } catch (error) {
+          if (!context.signal.aborted) await failed.add(item.file, error, item.stat)
           if (!isMissing(error) && !context.signal.aborted) {
             context.log('warn', `Could not read ${item.file}: ${(error as Error).message}`)
           }
+        }
+        if (!read && conversationProgress(item.cursor?.state)?.hasSteps) {
+          dbSessionsWithUsage.add(item.sessionId)
         }
         context.done(item.stat.bytes)
         // Yield between conversation DBs so the usage worker stays responsive to live summary queries.
@@ -681,6 +695,7 @@ export const antigravityReader: LogReader = {
       const effectiveCursor = cursor && cursor.agentId === agentId ? cursor : null
       const prevState = parseTranscriptCursorState(effectiveCursor?.state)
       if (unchanged(effectiveCursor, entry.size, mtimeNs) && prevState !== null) continue
+      if (failed.waits(entry.file, { size: entry.size, mtimeNs })) continue
       const bytes =
         effectiveCursor && effectiveCursor.offset <= entry.size && prevState !== null
           ? entry.size - effectiveCursor.offset
@@ -690,6 +705,8 @@ export const antigravityReader: LogReader = {
         agentId,
         file: entry.file,
         sessionId: entry.sessionId,
+        size: entry.size,
+        mtimeNs,
         bytes,
         cursor: effectiveCursor,
       })
@@ -717,6 +734,7 @@ export const antigravityReader: LogReader = {
         const { rows, cursor } = await readTranscriptFallback(item, project, context.signal)
         if (!context.signal.aborted) context.commit(rows, cursor)
       } catch (error) {
+        if (!context.signal.aborted) await failed.add(item.file, error, item)
         if (!isMissing(error) && !context.signal.aborted) {
           context.log('warn', `Could not read ${item.file}: ${(error as Error).message}`)
         }

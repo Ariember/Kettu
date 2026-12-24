@@ -2,7 +2,12 @@
 // it, what the page sends back, and the checks a client makes of it. Everything a page sends is
 // untrusted: only the shapes below pass, each field capped.
 
-import { RUNTIME_PATH, RUNTIME_VERSION, type RuntimeAnswer } from '../artifact-capabilities'
+import {
+  RUNTIME_MESSAGE_BYTES,
+  RUNTIME_PATH,
+  RUNTIME_VERSION,
+  type RuntimeAnswer,
+} from '../artifact-capabilities'
 import { artifactPathProblem, isHtmlPath } from '../artifact-files'
 import { MAX_ARTIFACT_SCROLL_PX } from '../artifact-scroll'
 import { parseDeckReport, type DeckDrive, type DeckReport } from './deck-sheet'
@@ -13,6 +18,8 @@ export { RUNTIME_PATH, RUNTIME_VERSION, type RuntimeAnswer }
 
 /** The most a page's message may be, as UTF-8 bytes. */
 export const MESSAGE_BYTES = 64 * 1024
+/** The most a message with the cells a user copied may be, which are longer than any report. */
+export const COPY_MESSAGE_BYTES = RUNTIME_MESSAGE_BYTES
 
 export const SNIPPET_CHARS = 120
 /** The most elements a single marquee selection may report. */
@@ -121,7 +128,7 @@ export interface SelectMessage {
   /** An answer to `select-locate` instead of a pick: where the element at `src` lies, if anywhere. */
   located?: { src: number; box: PageBox | null }
   /** A key pressed in the page, outside its text fields, instead of a pick, after `select-keys`. */
-  key?: PageKey
+  key?: PageKey | ModeKey
   /** What a document's viewer reports instead of a pick, after `select-doc`. */
   doc?: DocReport
   /** What a deck's viewer reports instead of a pick, after `select-deck`. */
@@ -141,11 +148,58 @@ export interface SelectMessage {
 }
 
 /**
+ * The most bytes `message` may be, still unchecked: more for copied cells and for what an editor
+ * could not save than for the rest.
+ */
+export function pageMessageLimit(message: unknown): number {
+  if (!isRecord(message)) return MESSAGE_BYTES
+  const { book, doc, deck } = message
+  const long =
+    (isRecord(book) && (book.t === 'copy' || book.t === 'kept')) ||
+    (isRecord(doc) && doc.t === 'kept') ||
+    // A deck reports each text that waits, whole.
+    (isRecord(deck) && deck.t === 'save')
+  return long ? COPY_MESSAGE_BYTES : MESSAGE_BYTES
+}
+
+/** How a frame's messages are counted, each kind on its own. */
+export type SelectRate = 'pick' | 'anchor' | 'save' | 'kept'
+
+/**
+ * The messages of each kind a frame may send in a second; more are dropped. An editor reports how
+ * its changes save apart from the rest, which quick typing uses up: with a save's report dropped,
+ * an export would wait for a save that is done, or take a version without the last changes.
+ */
+export const SELECT_RATES: Record<SelectRate, number> = {
+  pick: 20,
+  anchor: 70,
+  save: 70,
+  kept: 20,
+}
+
+export function selectRate({ anchor, scroll, doc, deck, book }: SelectMessage): SelectRate {
+  if (anchor !== undefined || scroll !== undefined) return 'anchor'
+  const t = (doc ?? deck ?? book)?.t
+  return t === 'save' || t === 'kept' ? t : 'pick'
+}
+
+/**
  * The keys a page passes on while asked to, so the viewer around it keeps stepping through frames
  * once the user clicked into one.
  */
 export const PAGE_KEYS = ['ArrowLeft', 'ArrowRight', 'Escape', 'g'] as const
 export type PageKey = (typeof PAGE_KEYS)[number]
+
+/**
+ * The keys that change the viewer's mode, which a page passes on only while the viewer comments or
+ * edits: in View they are the page's own.
+ */
+export const MODE_KEYS = ['v', 'c', 'e'] as const
+export type ModeKey = (typeof MODE_KEYS)[number]
+
+export function isModeKey(key: string): key is ModeKey {
+  return (MODE_KEYS as readonly string[]).includes(key)
+}
 
 /** A numbered pin on an element, or on the page when `src` is null or the element is gone. */
 export interface Pin {
@@ -205,8 +259,14 @@ export type DriveMessage =
   | { v: typeof RUNTIME_VERSION; kind: 'params'; values: Record<string, string | number | boolean> }
   // The frame loads the next version of this page now, which comes back where this one is scrolled.
   | { v: typeof RUNTIME_VERSION; kind: 'keep-scroll' }
-  // Pass PAGE_KEYS on as select messages with `key`, or stop.
-  | { v: typeof RUNTIME_VERSION; kind: 'select-keys'; on: boolean; channel: string }
+  // Pass PAGE_KEYS on as select messages with `key`, or stop; `modes` does the same for MODE_KEYS.
+  | {
+      v: typeof RUNTIME_VERSION
+      kind: 'select-keys'
+      on: boolean
+      modes?: boolean
+      channel: string
+    }
   // How a document's viewer shows its document, and what it does once.
   | DocDrive
   // Which slide a deck's viewer shows and how, and what it does once.
@@ -437,7 +497,7 @@ export function parseSelectMessage(value: unknown): SelectMessage | null {
     message.located = located
   }
   if (value.key !== undefined) {
-    const key = PAGE_KEYS.find((k) => k === value.key)
+    const key = [...PAGE_KEYS, ...MODE_KEYS].find((k) => k === value.key)
     if (!key || picked !== null || message.selections || message.located) return null
     message.key = key
   }

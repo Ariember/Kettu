@@ -1,14 +1,23 @@
-import { mkdir } from 'node:fs/promises'
+import { lstat, mkdir } from 'node:fs/promises'
+import path from 'node:path'
 import type { SessionSummary } from '@shared/agent-host'
-import type { AgentId, SessionView, SessionProviderView, UserContent } from '@shared/thread'
+import {
+  harnessOf,
+  type AgentId,
+  type SessionView,
+  type SessionProviderView,
+  type UserContent,
+} from '@shared/thread'
 import type { SessionProviderLaunchSpec } from '../providers/adapters'
 import { HostError, invalidParams, isHostError, notFound } from '../errors'
 import { t } from '../i18n'
 import { logText } from '../localized-error'
 import {
+  SAVED_COMMITS_DAYS,
   isWorktreeUnreadable,
   type SessionWorktree,
   type WorktreeKeptRepository,
+  type WorktreeSavedCommits,
 } from '@shared/git'
 import { pathKey, samePath } from '../paths'
 import type { HiddenRuntime } from '../reports'
@@ -17,6 +26,7 @@ import type {
   WorktreeBranchRemoval,
   WorktreeInspection,
 } from '../worktrees/api'
+import { worktreeHeld } from '../worktrees/held-work'
 import type { PrepareState, WorktreeManager } from '../worktrees/manager'
 import { BranchNaming } from '../worktrees/naming'
 import type { JsonFileSaveOptions, SessionRecord, WorktreeRecord } from '../storage'
@@ -31,7 +41,12 @@ import { titleMessageText, writeBranchSlug } from '../session-titles'
 import { newTurnScope } from '../session-updates'
 import type { Live } from './live'
 import type { SessionManagerDeps } from './deps'
-import { cloneWorktreeRecord, isFolder, isExternalWorktreeRecord } from './worktree-records'
+import {
+  cloneWorktreeRecord,
+  isFolder,
+  isExternalWorktreeRecord,
+  workDir,
+} from './worktree-records'
 import { RECOVERED_CARRY_ID } from './fork'
 import { WorktreeWentOnError } from './turn-errors'
 import { canSend } from './agent-tasks'
@@ -47,6 +62,12 @@ export interface SessionWorktreesHost {
   readonly worktreeRemovals: Map<string, Promise<void>>
   readonly partlyRemovedWorktrees: Set<string>
   readonly keptWorktrees: Map<string, WorktreeKeptRepository[]>
+  readonly savedCommits: Map<string, WorktreeSavedCommits[]>
+  notice(
+    sessionId: string,
+    notice: { severity: 'info' | 'warning'; title: string; description: string },
+    options?: { once?: true },
+  ): Promise<void>
   recordOf(sessionId: string): SessionRecord
   has(sessionId: string): boolean
   effectiveRecordTitle(
@@ -237,7 +258,8 @@ export class SessionWorktrees {
     if (!manager) return
     try {
       const state = await manager.inspect(projectPath, worktree)
-      if (state.uncommitted > 0) return
+      // The removal checks again, and refuses anything that would be lost.
+      if (worktreeHeld(state) !== null) return
       if (worktree.repositories && worktree.repositories.length > 0) {
         const byPath = new Map(
           (state.repositories ?? []).map((entry) => [
@@ -645,6 +667,32 @@ export class SessionWorktrees {
     return { ...state, others }
   }
 
+  /** The sessions outside the task that work in the folder. */
+  usersBesideTask(folder: string, taskId: string): string[] {
+    return this.worktreeUsers(folder)
+      .filter(
+        (user) =>
+          user.origin !== 'subagent' &&
+          !this.host.live.get(user.id)?.prepared &&
+          !this.host.isArchived(user) &&
+          this.topOf(user).task?.taskId !== taskId,
+      )
+      .map((user) => user.id)
+  }
+
+  /** Ends what the folder's sessions run, so that nothing holds the folder when it is removed. */
+  async closeUsers(folder: string): Promise<void> {
+    const users = this.worktreeUsers(folder)
+    const live = users.flatMap((user) => this.host.live.get(user.id) ?? [])
+    await Promise.all(
+      live.filter((user) => user.prepared).map((user) => this.host.dropPrepared(user)),
+    )
+    await this.host.closeAll(
+      live.filter((user) => !user.prepared).map((user) => user.record),
+      true,
+    )
+  }
+
   /** Throws `restricted` if `sessionId` is an imported external worktree (never eligible for cleanup). */
   assertNotExternalWorktree(sessionId: string): void {
     const record = this.host.recordOf(sessionId)
@@ -657,7 +705,8 @@ export class SessionWorktrees {
    * Removes the session's worktree, and its branch when asked and safe, once its sessions' agents
    * have stopped. `expected` is what the user was shown: anything changed since stops it. With
    * `settled`, for a cleanup nobody was asked about, it goes only while that holds and git finds
-   * nothing in it that would be lost, both asked again as the last thing before deleting.
+   * nothing in it that would be lost, both asked again as the last thing before deleting. With
+   * `idle`, for one the user asked for, it goes only while that holds, asked before anything stops.
    */
   async removeWorktree(
     sessionId: string,
@@ -665,7 +714,9 @@ export class SessionWorktrees {
     expected: WorktreeInspection,
     reason = 'manual',
     settled?: () => boolean,
+    idle?: () => boolean,
   ): Promise<SessionSummary> {
+    const goesOn = () => settled?.() === false || idle?.() === false
     const record = this.host.recordOf(sessionId)
     if (isExternalWorktreeRecord(record)) {
       throw new HostError('restricted', t('session.externalWorktreeProtected'))
@@ -689,7 +740,7 @@ export class SessionWorktrees {
       else liveUsers.push(user)
     }
     await Promise.all(preparedUsers.map((live) => this.host.dropPrepared(live)))
-    if (settled && !settled()) throw new WorktreeWentOnError()
+    if (goesOn()) throw new WorktreeWentOnError()
     await this.host.closeAll(liveUsers, true)
     // 先前已关闭的会话（或此前 closeSession 失败的会话）仍可能在共享后台进程持有工作树目录句柄；
     // 定向补发 closeSession 释放资源，绝不停止共享后台进程或影响其他项目会话。
@@ -706,7 +757,7 @@ export class SessionWorktrees {
     // check that follows, with nothing awaited between the two.
     this.host.worktreeRemovals.set(key, removal)
     try {
-      if (settled && !settled()) throw new WorktreeWentOnError()
+      if (goesOn()) throw new WorktreeWentOnError()
       manager.stop(worktree.path)
       this.dropBranchName(worktree.path)
       const finishLeftover = this.host.partlyRemovedWorktrees.has(key)
@@ -716,7 +767,7 @@ export class SessionWorktrees {
         result = await manager.remove(record.projectPath, worktree, {
           branch,
           expected,
-          ...(settled ? { onlySettled: true as const } : {}),
+          ...(settled ? { onlySettled: true as const } : { confirmed: true as const }),
           ...(settled && finishLeftover ? { finishLeftover: true as const } : {}),
           ...(settled
             ? {
@@ -736,6 +787,7 @@ export class SessionWorktrees {
         throw error
       }
       this.settleRemovedWorktree(worktree, result)
+      this.tellSaved(sessionId, worktree.path, result.saved ?? [])
     } finally {
       this.host.worktreeRemovals.delete(key)
       release()
@@ -745,6 +797,47 @@ export class SessionWorktrees {
       `Removed worktree for session ${sessionId} (branch=${worktree.branch}, path=${worktree.path}, mode=${branch}, branchDeleted=${result.branchDeleted}, reason=${reason})`,
     )
     return this.host.summary(sessionId)
+  }
+
+  /** Says in the session where the commits a removal left no branch for can be found. */
+  private tellSaved(sessionId: string, path: string, saved: WorktreeSavedCommits[]): void {
+    const key = pathKey(path, this.host.deps.platform)
+    if (saved.length > 0) this.host.savedCommits.set(key, saved)
+    else this.host.savedCommits.delete(key)
+    for (const { repo, ref, count } of saved) {
+      this.host.deps.diagnostics.log('info', `Kept ${count} commits of ${path} as ${ref} (${repo})`)
+      void this.host
+        .notice(sessionId, {
+          severity: 'info',
+          title: t('notice.commitsSaved.title', { count }),
+          description: t('notice.commitsSaved.description', {
+            repo,
+            ref,
+            days: SAVED_COMMITS_DAYS,
+          }),
+        })
+        .catch(() => {})
+    }
+  }
+
+  /**
+   * Says once in an Antigravity session that it reads nothing of the project's `.agents` in this
+   * worktree, where it is a link: too large to copy, leading out of the project, or from before
+   * Kettu copied it.
+   */
+  async tellLinkedAgents(record: SessionRecord): Promise<void> {
+    const { worktree, agentId, origin } = record
+    if (harnessOf(agentId) !== 'antigravity' || origin === 'subagent') return
+    if (!worktree?.repositories?.length || worktree.removed !== undefined) return
+    const agents = await lstat(path.join(workDir(record), '.agents')).catch(() => null)
+    if (!agents?.isSymbolicLink()) return
+    const agent = this.host.deps.agents.name(agentId)
+    const notice = {
+      severity: 'warning' as const,
+      title: t('antigravity.agentsLinked.title', { agent }),
+      description: t('antigravity.agentsLinked.description', { agent }),
+    }
+    await this.host.notice(record.id, notice, { once: true }).catch(() => {})
   }
 
   /** Marks what a removal took, before a turn that waited for it looks at the worktree again. */

@@ -105,7 +105,12 @@ export interface PublishListingText {
   homepage?: string
   /** An SPDX identifier, such as MIT. */
   license?: string
+  /** Every screenshot to show, in order; hosts before 0.1.105 show the folder's own instead. */
+  screenshots?: PublishScreenshot[]
 }
+
+/** A first publish's screenshot: one of the folder's files, or an image in base64. */
+export type PublishScreenshot = { path: string } | { type: MarketIconType; data: string }
 
 /** How many screenshots a listing may have, and how large each may be. */
 export const LISTING_SCREENSHOTS = { max: 8, bytes: 2 * 1024 * 1024 } as const
@@ -385,6 +390,8 @@ export interface MineListing {
   theme?: MarketThemeSummary
   /** Summary for Bot avatar pack listings so private cards render sample previews. */
   avatarPack?: MarketAvatarPackSummary
+  /** Its page on the web, which people it is shared with open; null or absent without one. */
+  shareUrl?: string | null
   versions: MineVersion[]
   /** `days`: the last 30, oldest first. */
   installs: { total: number; week: number; days: number[] }
@@ -399,6 +406,8 @@ export type PublishResult = MineListing & {
   holdReason?: VersionHoldReason
   /** Why the text changed on the publish page is not on the listing, though the version is out. */
   textError?: string
+  /** Why the listing does not show every screenshot the publish page did, though it is out. */
+  screenshotsError?: string
 }
 
 /**
@@ -422,6 +431,8 @@ export interface MarketMine {
   publisher: MarketPublisher | null
   listings: MineListing[]
   storage: { bytes: number; limit: number }
+  /** Whether the service keeps a listing's text with the listing, when it says so. */
+  savesListingText?: boolean
 }
 
 /** Community directory sort order. */
@@ -529,7 +540,27 @@ export interface MarketListing {
   screenshots?: MarketIcon[]
   /** Up to two category slugs, the first the same as `category`. */
   categories?: string[]
+  /** Its page on the web; null or absent for a listing without one. */
+  shareUrl?: string | null
 }
+
+/**
+ * The listing a shared address names: its id, that it was taken down, or that nothing is there.
+ * `newer` is a listing of a kind this Kettu does not know, with what its page can still say.
+ */
+export type MarketSharedListing =
+  | { state: 'found'; id: string }
+  | {
+      state: 'newer'
+      name: string
+      handle: string
+      official: boolean
+      description: string
+      version: string
+      shareUrl: string | null
+    }
+  | { state: 'taken-down' }
+  | { state: 'gone' }
 
 export interface MarketDirectory {
   items: MarketListing[]
@@ -644,6 +675,7 @@ export type MarketCall =
       cursor?: string
     }
   | { kind: 'listing'; id: string }
+  | { kind: 'shared'; address: string }
   | { kind: 'featured' }
   | { kind: 'standings'; ids: string[] }
   | { kind: 'version'; id: string; version: string }
@@ -680,6 +712,7 @@ export interface MarketResults {
   delete: null
   directory: MarketDirectory
   listing: MarketListing
+  shared: MarketSharedListing
   /** What a person at Kettu picked for Featured, in order; empty when nobody did. */
   featured: MarketListing[]
   standings: Record<string, MarketStandingRecord>
@@ -910,9 +943,12 @@ export function clearUnsaved(now: UnsavedListing, saved: UnsavedListing): Unsave
   }
 }
 
-/** Whether a service keeps a listing's text with the listing, so that an edit saves at once. */
+/**
+ * Whether a service keeps a listing's text with the listing, so that an edit saves at once: it does
+ * unless it says otherwise, and an edit it refuses says why.
+ */
 export function savesListingText(mine: MarketMine | null | undefined): boolean {
-  return Boolean(mine?.listings.some((item) => Array.isArray(item.categories)))
+  return mine?.savesListingText ?? true
 }
 
 /**
@@ -926,10 +962,11 @@ export function isSpentDraft(draft: PublishDraft, mine: MarketMine | null): bool
   if (edits.notes?.trim()) return false
   if (edits.unsaved) return Object.keys(edits.unsaved).length === 0
   // Older versions kept what was saved to the listing too. While the listings cannot be read,
-  // it is taken for that.
-  return (
-    mine === null || (savesListingText(mine) && mine.listings.some((item) => item.id === listingId))
-  )
+  // it is taken for that; a service that says nothing must show that it kept some text.
+  if (mine === null) return true
+  const saved =
+    mine.savesListingText ?? mine.listings.some((item) => Array.isArray(item.categories))
+  return saved && mine.listings.some((item) => item.id === listingId)
 }
 
 /**

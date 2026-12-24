@@ -44,9 +44,19 @@ const planWindow = {
 export const PAGES_COMPONENTS = {
   'usage.limits': {
     about:
-      'The plan limits of one account. The usage page, the account card and its details, and the usage popover under the composer all draw them with this.',
+      'The plan limits of one account. The usage page, the account card and its details, the usage popover under the composer, and the menu bar panel (from 0.1.99) all draw them with this.',
     fields: {
-      place: text('`usage`, `account`, `details` or `composer`'),
+      place: text(
+        '`usage`, `account`, `details` or `composer`; `account` in the menu bar panel too',
+      ),
+      panel: optional(
+        text(
+          'Only in the menu bar panel: `4x2`, two in a row and 42 pixels high; `4x2-bars`, one under the other; or `4x1`, up to four in a row and 40 pixels high',
+        ),
+      ),
+      summary: optional(
+        text('Only there: how the account stands, such as `28% left` or when it resets'),
+      ),
       name: text('Name of the account or its agent'),
       agent: optional(text('Agent, such as `claude-code`')),
       plan: optional(text('Plan, such as `Max`')),
@@ -91,6 +101,7 @@ export const PAGES_COMPONENTS = {
       mark: 'Mark of the agent or the provider',
       view: 'Switch between percent used and percent left',
       help: 'What to do about a failed reading, with its links',
+      rings: 'Only in the menu bar panel: a ring for each limit around the mark of the agent',
     },
   },
   'usage.totals': {
@@ -280,7 +291,9 @@ export const PAGES_COMPONENTS = {
       room: text('`wide`, `medium` or `narrow`'),
       version: optional(number('The version shown')),
       versionText: optional(text('The version in words, with its age')),
-      versionTone: optional(text('`earlier` for an older version, `new` when a newer one came')),
+      versionTone: optional(
+        text('`earlier` for an older version, `new` when it changed since the user last looked'),
+      ),
       history: flag('Whether the list of versions is open'),
       view: text('`view`, `comment` or `edit`: what the user does with it'),
       comments: number('Open comments'),
@@ -289,12 +302,12 @@ export const PAGES_COMPONENTS = {
     },
     actions: { history: 'Shows or hides the versions' },
     parts: {
-      name: 'Its mark and title, which switches artifacts; in the side panel, where in it you are',
-      files: 'The files of a web page',
-      mode: 'Switch between looking, commenting and editing',
+      name: 'Its mark and title, which switches artifacts, in the main area; the button of its contents, and where in it you are',
+      files: 'Always empty: the files of a web page are in `name` and in its contents',
+      mode: 'Switch between looking, commenting and editing, with the open comments',
       people: 'Who is here',
-      page: 'Width and errors of a web page',
-      ask: 'Asks the agent about it',
+      page: 'Always empty: the width and errors of a web page are among the tools at its foot',
+      ask: 'Always empty: asking the agent is the last tool at its foot',
       share: 'Share, with its dialog',
       export: 'Export, with its menu',
       plugins: 'The buttons plugins add here',

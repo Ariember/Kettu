@@ -1,3 +1,4 @@
+import { append } from '@shared/append'
 import {
   DEFAULT_IMPORT_BATCH_CONCURRENCY,
   MAX_IMPORT_BATCH_CONCURRENCY,
@@ -6,6 +7,8 @@ import {
   sessionImportDedupeKey,
   type DiscoverImportableParams,
   type DiscoverImportableResult,
+  type ImportableTitlesParams,
+  type ImportableTitlesResult,
   type PreviewImportableParams,
   type SessionImportBatchItemResult,
   type SessionImportBatchParams,
@@ -44,6 +47,12 @@ import { OUTSIDE_WINDOW_MS, LISTED_SESSIONS } from './constants'
 import { sanitizedTitle, isIgnoredCodexTitle } from './titles'
 import { isListAllFallbackError, classifyImportBatchError } from './notices'
 import { outsideValuesOf } from './config-values'
+import { refuseMovedChat } from './moved-bot-chats'
+
+/** An import with the title its caller knows, as a migration's plan does; clients send none. */
+export interface TitledImportParams extends SessionImportParams {
+  title?: string | null
+}
 
 /** What it needs of the session manager. */
 export interface SessionImportsHost {
@@ -162,6 +171,11 @@ export class SessionImports {
       }
     }
     return this.host.deps.importDiscovery.discover(params)
+  }
+
+  /** Reads on for the titles a listing left pending. */
+  async importableTitles({ dedupeKeys }: ImportableTitlesParams): Promise<ImportableTitlesResult> {
+    return { titles: (await this.host.deps.importDiscovery?.readTitles(dedupeKeys)) ?? [] }
   }
 
   /** Ephemeral on-demand preview for a candidate session (never persisted or logged). */
@@ -305,7 +319,7 @@ export class SessionImports {
         nextCursor = null
       }
       if (listAll) {
-        matched.push(...sessions)
+        append(matched, sessions)
         break
       }
       for (const item of sessions) {
@@ -493,7 +507,7 @@ export class SessionImports {
     })
   }
 
-  async importSession(params: SessionImportParams): Promise<SessionSummary> {
+  async importSession(params: TitledImportParams): Promise<SessionSummary> {
     const targetAgentId: AgentId = params.continueWithAgentId ?? params.agentId
     if (!this.host.deps.agents.has(targetAgentId)) {
       throw invalidParams(t('agent.unknown', { agent: targetAgentId }))
@@ -597,7 +611,7 @@ export class SessionImports {
 
   /** Imports into the asked project, or into No project when none is named or known. */
   private async importResolved(
-    params: SessionImportParams,
+    params: TitledImportParams,
     resolved: ResolvedImport,
   ): Promise<SessionSummary> {
     const session = resolved.candidate?.session
@@ -630,13 +644,17 @@ export class SessionImports {
   }
 
   private async importInto(
-    params: SessionImportParams,
+    params: TitledImportParams,
     resolved: ResolvedImport,
     noProject: boolean,
   ): Promise<SessionSummary> {
     const { targetAgentId, sourceHarnessId, source, switchingAgent, candidate, remoteResumeId } =
       resolved
     const autoAddProject = params.autoAddProject !== false
+
+    if (candidate?.session.tooLarge && !params.replica) {
+      throw invalidParams(t('session.importTooLarge'))
+    }
 
     // Guard unregistered isolated config directories unless continuing as a Tier C replica.
     if (
@@ -782,6 +800,7 @@ export class SessionImports {
     const existing = own ?? (match ? this.host.recordOf(match.sessionId) : undefined)
 
     if (existing && !params.fork) {
+      refuseMovedChat(existing)
       let changed = false
       const live = this.host.live.get(existing.id)
       const targetChanged =
@@ -821,11 +840,12 @@ export class SessionImports {
       }
       const listed = this.listed.get(`${targetAgentId}\n${lookupSessionId}`)
       const listedImportTitle =
-        listed?.title && !isIgnoredCodexTitle(targetAgentId, listed.title)
+        sanitizedTitle(params.title ?? null) ??
+        (listed?.title && !isIgnoredCodexTitle(targetAgentId, listed.title)
           ? listed.title
           : candidate?.session.title && !isIgnoredCodexTitle(targetAgentId, candidate.session.title)
             ? candidate.session.title
-            : null
+            : null)
       if (existing.title === null && listedImportTitle) {
         existing.title = listedImportTitle
         existing.titleSource = 'agent'
@@ -933,7 +953,8 @@ export class SessionImports {
     // --- Tier B: Resumable Placeholder (e.g. ZCode via `--resume <zcodeSid>`) ---
     if (effectiveTier === 'resumable') {
       const listed = this.listed.get(`${targetAgentId}\n${params.acpSessionId}`)
-      const rawTitle = candidate?.session.title ?? listed?.title ?? null
+      const rawTitle =
+        sanitizedTitle(params.title ?? null) ?? candidate?.session.title ?? listed?.title ?? null
       const importedTitle =
         rawTitle && !isIgnoredCodexTitle(targetAgentId, rawTitle) ? sanitizedTitle(rawTitle) : null
       const createdAt = candidate?.session.createdAt ? Date.parse(candidate.session.createdAt) : NaN
@@ -1022,7 +1043,8 @@ export class SessionImports {
           .catch(() => null)
       : null
     const listed = found ?? this.listed.get(`${targetAgentId}\n${params.acpSessionId}`)
-    const rawTitle = listed?.title ?? candidate?.session.title ?? null
+    const rawTitle =
+      sanitizedTitle(params.title ?? null) ?? listed?.title ?? candidate?.session.title ?? null
     const importedTitle =
       rawTitle && !isIgnoredCodexTitle(targetAgentId, rawTitle) ? rawTitle : null
     const createdAt = candidate?.session.createdAt ? Date.parse(candidate.session.createdAt) : NaN
@@ -1084,6 +1106,8 @@ export class SessionImports {
     if (noProject) record.scratch = true
     // It keeps the times of its source, and one just imported is no session left without activity.
     record.unarchivedAt = this.host.now()
+    record.importTimeKept = true
+    record.importTitleChecked = true
     this.host.stampConfig(record)
     try {
       await seed?.()

@@ -11,8 +11,12 @@ import {
   type BrowserOriginDecision,
   type BrowserOriginRequest,
 } from '@shared/browser'
+import type { Platform } from '@shared/platform'
+import { newMoves, type ProjectFolderMove } from '@shared/project-move'
+import { movePath } from '../../agent-host/project-move/rule'
 import { JsonFileWriter, readJsonFile, type JsonFileFlushOptions } from '../json-file'
 import { createLogger } from '../log'
+import { holdUnread } from '../unread-files'
 import { isLocalAddress } from './policy'
 
 export interface AllowedSites {
@@ -79,6 +83,8 @@ export class BrowserOriginStore {
   private constructor(
     private readonly filePath: string,
     private projects: Record<string, string[]>,
+    /** The changes of a project's folder that were followed here, by id. */
+    private moves: string[],
     private readonly writer: JsonFileWriter,
     mtimeMs: number | null,
   ) {
@@ -87,35 +93,37 @@ export class BrowserOriginStore {
 
   /** Reads the file leniently: what does not fit is left out, and the file is never moved aside. */
   static async load(userDataPath: string): Promise<BrowserOriginStore> {
-    const filePath = join(userDataPath, 'state', 'browser-origins.json')
-    const [read, info] = await Promise.all([
-      readJsonFile(filePath),
-      stat(filePath).catch(() => null),
-    ])
-    let projects: Record<string, string[]> = {}
-    if (read.kind === 'ok') projects = parseOrigins(read.value)
+    const path = join(userDataPath, 'state', 'browser-origins.json')
+    const read = await readJsonFile(path)
+    const writer = new JsonFileWriter(path, log)
+    const info = await stat(path).catch(() => null)
+    const store = new BrowserOriginStore(path, {}, [], writer, info?.mtimeMs ?? null)
+    if (read.kind === 'ok') store.take(read.value)
     else if (read.kind === 'unreadable')
       log.warn(`Could not read browser-origins.json: ${read.reason}`)
-    return new BrowserOriginStore(
-      filePath,
-      projects,
-      new JsonFileWriter(filePath, log),
-      info ? info.mtimeMs : null,
-    )
+    else if (read.kind === 'failed')
+      holdUnread(path, read.reason, { writer, log, take: (value) => store.take(value) })
+    return store
   }
 
-  /** Reloads from disk when another host surface (such as Settings) updated browser-origins.json. */
+  private take(raw: unknown): void {
+    this.projects = parseOrigins(raw)
+    const stored = (raw as { moves?: unknown } | null)?.moves
+    this.moves = Array.isArray(stored) ? stored.filter((id) => typeof id === 'string') : []
+  }
+
   async reloadIfChanged(): Promise<void> {
     const info = await stat(this.filePath).catch(() => null)
-    const nextMtime = info ? info.mtimeMs : null
+    const nextMtime = info?.mtimeMs ?? null
     if (nextMtime === this.lastMtimeMs) return
-    this.lastMtimeMs = nextMtime
-    if (nextMtime === null) {
-      this.projects = {}
+    const read = await readJsonFile(this.filePath)
+    if (read.kind === 'ok') this.take(read.value)
+    else if (read.kind === 'missing') this.take(null)
+    else {
+      log.warn('Could not reload browser origins: ' + read.reason)
       return
     }
-    const read = await readJsonFile(this.filePath)
-    if (read.kind === 'ok') this.projects = parseOrigins(read.value)
+    this.lastMtimeMs = nextMtime
   }
 
   origins(projectPath: string): string[] {
@@ -143,6 +151,27 @@ export class BrowserOriginStore {
     this.save()
   }
 
+  /**
+   * A project got another folder: its sites go with it, joined with any already there. Each move is
+   * made once, since the old folder may be another project's later.
+   */
+  projectsMoved(moves: readonly ProjectFolderMove[], platform: Platform): void {
+    const fresh = newMoves(moves, this.moves)
+    if (fresh.length === 0) return
+    let projects = this.projects
+    for (const { from, to } of fresh) {
+      for (const [path, origins] of Object.entries(projects)) {
+        const moved = movePath(path, { from, to, platform })
+        if (moved === null || moved === path) continue
+        const rest = Object.fromEntries(Object.entries(projects).filter(([key]) => key !== path))
+        projects = { ...rest, [moved]: [...new Set([...(rest[moved] ?? []), ...origins])] }
+      }
+    }
+    this.projects = projects
+    this.moves = [...this.moves, ...fresh.map(({ id }) => id)]
+    this.save()
+  }
+
   list(): AllowedSites[] {
     return Object.entries(this.projects)
       .map(([projectPath, origins]) => ({ projectPath, origins: [...origins] }))
@@ -156,7 +185,8 @@ export class BrowserOriginStore {
   }
 
   private save(): void {
-    this.writer.schedule({ version: 1, projects: this.projects })
+    const { projects, moves } = this
+    this.writer.schedule({ version: 1, projects, ...(moves.length > 0 ? { moves } : {}) })
   }
 }
 

@@ -1,4 +1,4 @@
-import { access, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentStatus, HostEvent, Project } from '@shared/agent-host'
@@ -17,6 +17,7 @@ import type { ScratchFolders } from '../scratch'
 import { SessionManager } from '../sessions'
 import { SESSION_TIMINGS, type SessionEvents } from '../sessions/deps'
 import { returnedFile, sessionsFile } from '../storage'
+import { denyAtomicWrite } from '../testing/atomic-write'
 import { QuietBotManager } from '../testing/bot-manager'
 import { tempFolder } from '../testing/temp'
 import type { BotManager } from './manager'
@@ -2067,8 +2068,7 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
     })
 
     // 1. Sidebar removal succeeds, then saveBotConfig fails -> project is gone, grant remains.
-    const botConfigTmp = path.join(tmpDir, 'user-data', 'bots', botA.id, 'bot.json.tmp')
-    await mkdir(botConfigTmp, { recursive: true })
+    const allowWrites = denyAtomicWrite(path.join(tmpDir, 'user-data', 'bots', botA.id, 'bot.json'))
     try {
       const failedCall = tools.call({ sessionId: 's-retry', project: tmpDir }, UNREGISTER_PROJECT, {
         path: repoA,
@@ -2084,7 +2084,7 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
       const failedRes = await failedCall
       expect(failedRes.isError).toBe(true)
     } finally {
-      await rm(botConfigTmp, { recursive: true, force: true })
+      allowWrites()
     }
     expect(projectList.some((p) => p.path === repoA)).toBe(false)
     expect(

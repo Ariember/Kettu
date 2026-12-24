@@ -1559,6 +1559,19 @@ async function verifyPermissionChoices() {
   assert.equal(large.created, true)
   assert.match(large.preview, /…$/)
   assert.equal(Buffer.from(large.preview).toString(), large.preview)
+  const speed = {
+    basis: 'overall',
+    last: { tokens: 100, ms: 2000, firstTokenMs: 87, approx: false },
+    turn: { since: 3, requests: 1, ms: 2000, tokens: 100, approx: 0 },
+  }
+  const live = displayInfo({ config: [], turnStartedAt: 3, thinkingTokens: 12, speed })
+  assert.equal(live.thinkingTokens, 12)
+  assert.equal(live.outputRate, 50)
+  assert.equal(live.firstTokenMs, 87)
+  const next = displayInfo({ config: [], turnStartedAt: 4, thinkingTokens: null, speed })
+  assert.equal(next.thinkingTokens, undefined)
+  assert.equal(next.outputRate, undefined)
+  assert.equal(next.firstTokenMs, undefined)
   const summary = displayInfo({
     title: 'Review',
     createdAt: 1,

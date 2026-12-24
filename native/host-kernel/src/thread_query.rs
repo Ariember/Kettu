@@ -2657,6 +2657,7 @@ pub fn thread_find_in(
     limit: i32,
     max_spans: u32,
     ascii_simple_lower: bool,
+    messages_only: bool,
 ) -> Result<SearchFindInResult> {
     if words.is_empty() || limit <= 0 {
         return Ok(SearchFindInResult {
@@ -2667,12 +2668,14 @@ pub fn thread_find_in(
     let effective_limit = limit as usize;
     let prefilter = build_prefilter_words(words, ascii_simple_lower);
     let hit_words = build_hit_words(words);
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(if messages_only {
+        "SELECT pos, json FROM entries WHERE session_id = ? AND kind IN ('user', 'agent') ORDER BY pos DESC"
+    } else {
         "SELECT pos, json FROM entries \
          WHERE session_id = ? \
            AND kind IN ('user', 'agent', 'tool', 'thought', 'genui', 'decision') \
-         ORDER BY pos DESC",
-    )?;
+         ORDER BY pos DESC"
+    })?;
     let mut rows = stmt.query([session_id])?;
     let mut matches = Vec::with_capacity(effective_limit.min(64));
     let mut capped = false;
@@ -3319,7 +3322,7 @@ mod tests {
         assert_eq!(math_hit.iter().map(|m| m.pos).collect::<Vec<_>>(), vec![3]);
 
         // Reverse-scan find_in keeps the newest `limit` matches in oldest-first order.
-        let found = thread_find_in(&db, "s1", &["cafe".to_owned()], 2, 2000, true).unwrap();
+        let found = thread_find_in(&db, "s1", &["cafe".to_owned()], 2, 2000, true, false).unwrap();
         assert!(found.capped);
         assert_eq!(
             found.matches.iter().map(|m| m.pos).collect::<Vec<_>>(),

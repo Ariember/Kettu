@@ -40,6 +40,7 @@ import {
   type MapperContext,
   type MapperOutput,
 } from '../session-updates'
+import { reportsBackground } from './protocol'
 import type {
   AssistantPart,
   EventData,
@@ -452,6 +453,11 @@ export class SessionMapper {
   /** When the request that runs went out, and when its first token came. */
   private sentAt: number | null = null
   private firstOutputAt: number | null = null
+  /** Whether the step running now showed its reasoning. */
+  private reasoned = false
+  /** When the model last wrote in it, and whether it called a tool, whose run its end waits for. */
+  private wroteAt = 0
+  private ranTool = false
   /** A history Kettu did not write is being listed, in which a subagent's call is all it shows. */
   private listing = false
 
@@ -484,6 +490,8 @@ export class SessionMapper {
         this.sentAt =
           typeof started === 'number' && started > 0 && started <= ctx.now ? started : ctx.now
         this.firstOutputAt = null
+        this.reasoned = false
+        this.ranTool = false
         this.ranOn(ctx, out, data<'session.step.started'>().model)
         break
       }
@@ -498,6 +506,7 @@ export class SessionMapper {
         break
       case 'session.text.delta': {
         const { assistantMessageID, ordinal, delta } = data<'session.text.delta'>()
+        this.wroteAt = ctx.now
         this.appendText(ctx, out, assistantMessageID, ordinal, delta)
         break
       }
@@ -506,8 +515,12 @@ export class SessionMapper {
         this.text(ctx, out, assistantMessageID, ordinal, text, false)
         break
       }
+      case 'session.reasoning.started':
+        this.reasoned = true
+        break
       case 'session.reasoning.delta': {
         const { assistantMessageID, ordinal, delta } = data<'session.reasoning.delta'>()
+        this.wroteAt = ctx.now
         this.appendThought(ctx, out, assistantMessageID, ordinal, delta)
         break
       }
@@ -523,6 +536,8 @@ export class SessionMapper {
       }
       case 'session.tool.called': {
         const { id, input } = data<'session.tool.called'>()
+        this.ranTool = true
+        this.wroteAt = ctx.now
         this.toolCalled(ctx, out, id, record(input))
         break
       }
@@ -621,6 +636,11 @@ export class SessionMapper {
           break
         case 'assistant':
           this.assistantMessage(ctx, out, message.id, message.content ?? [])
+          break
+        case 'synthetic':
+          if (!own && reportsBackground(message.type, message.metadata)) {
+            out.effects.push({ kind: 'roundResumed', background: true })
+          }
           break
         case 'compaction':
           this.compaction(
@@ -978,6 +998,8 @@ export class SessionMapper {
     const step = tokenTotals(tokens)
     const firstOutputAt = this.firstOutputAt
     const sentAt = latestTime(this.sentAt, ctx.thread.session.turnStartedAt)
+    // The step ends once its tools did, but the request at the last call or text the model wrote.
+    const endedAt = this.ranTool ? this.wroteAt : ctx.now
     this.firstOutputAt = null
     this.sentAt = ctx.now
     if (!step || step.total === 0 || ctx.replaying) return
@@ -987,7 +1009,8 @@ export class SessionMapper {
       ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
       : previous?.cache
     const generated = step.output + (step.thought ?? 0)
-    const sample = request ? timeRequest(generated, sentAt, firstOutputAt, ctx.now) : null
+    const hidden = this.reasoned ? 0 : step.thought
+    const sample = request ? timeRequest(generated, sentAt, firstOutputAt, endedAt, hidden) : null
     const session = ctx.thread.session
     const speed = sample && addSpeedSample(session.speed, sample, session.turnStartedAt)
     out.patches.push({
@@ -1009,7 +1032,7 @@ export class SessionMapper {
                 cacheRead: step.cacheRead,
                 cacheWrite: step.cacheWrite,
                 output: generated,
-                ms: sentAt === null ? null : ctx.now - sentAt,
+                ms: sentAt === null || endedAt < sentAt ? null : endedAt - sentAt,
               },
             }
           : {}),

@@ -38,15 +38,17 @@ import {
   type ThemeMode,
 } from '@shared/themes'
 import { WORKFLOW_FILE_BYTES } from '@shared/workflow'
+import { hostFetch } from '../network'
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { HARNESS_MANIFESTS } from '../plugins/convert'
+import { readPublished } from '../plugins/local-package'
 import { MANIFEST_FILE, readPackage, safePackagePath, type PackageFile } from '../plugins/package'
 import { parseWorkflow, problemText } from '../workflow/format'
 import { frontmatter } from './frontmatter'
 import { SKILL_FILE, SKILL_MD_BYTES, importedSkillFields } from './skill-catalog'
 import { commitAt, filesAt, treeAt } from './github-tree'
-import type { KeepArchive } from './skill-copies'
+import type { KeepArchive, UnpackedFile } from './skill-copies'
 import { isIgnoredSkillEntry } from './ignored-entries'
 import { skillDirs } from './skills'
 import {
@@ -73,6 +75,8 @@ export const INSPECT_TAR_LIMITS: TarLimits = {
 const MAX_DISCOVER_DEPTH = 4
 const MAX_LOCAL_DEPTH = 3
 const MAX_DISCOVER_ITEMS = 50
+/** How many folders of an archive with several plugins its problem names. */
+const MAX_NAMED_FOLDERS = 5
 const MANIFEST_SNIFF_BYTES = 1024 * 1024
 
 const IGNORED_DIRS = new Set([
@@ -287,6 +291,7 @@ function inspectPluginFiles(
   appVersion: string,
   fallbackName: string,
   linkFound: string | null,
+  read = readPackage,
 ): MarketInspectItem {
   const bytes = files.reduce((sum, file) => sum + file.data.length, 0)
   if (linkFound !== null) {
@@ -303,7 +308,7 @@ function inspectPluginFiles(
     }
   }
   try {
-    const pkg = readPackage(files, appVersion)
+    const pkg = read(files, appVersion)
     const { contents } = pkg
     return {
       key: itemKey('agent-plugin', subpath),
@@ -1021,7 +1026,7 @@ export function archiveUrl(source: ParsedGithubInput): string {
 export async function inspectGithubRepo(
   url: string,
   appVersion: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<{ result: MarketInspectGithubResult; source: ParsedGithubInput; tarball: Tarball }> {
   const source = parseGithubInput(url)
   if (!source) {
@@ -1054,7 +1059,7 @@ export async function inspectGithubRepo(
 export async function inspectGithubToAdd(
   url: string,
   appVersion: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<MarketInspectGithubResult> {
   try {
     return (await inspectGithubRepo(url, appVersion, fetcher)).result
@@ -1125,7 +1130,7 @@ const within = (folder: string, file: string): boolean =>
  */
 export async function extractGithubThemeFiles(
   url: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<{ files: HostThemeInstallFile[]; github: ThemeGithubSource }> {
   const source = parseGithubInput(url)
   if (!source) {
@@ -1242,7 +1247,7 @@ export async function readSafeZipFiles(
     maxBytes: THEME_PACKAGE_MAX_BYTES,
     maxFiles: THEME_PACKAGE_MAX_FILES,
   },
-): Promise<{ path: string; data: Buffer }[]> {
+): Promise<UnpackedFile[]> {
   if (data.byteLength > limits.maxBytes) {
     throw new HostError(
       'invalid_params',
@@ -1496,11 +1501,47 @@ function zipSkillItems(files: readonly { path: string; data: Buffer }[]): Market
     })
 }
 
-/** Points an archive's valid skills at the copy `keep` makes of the files they were read from. */
-async function keepZipSkills(
+/**
+ * Says why the plugins in the folders of an archive cannot be added: a plugin's .zip holds one,
+ * with its plugin.json at the top or in the one folder there.
+ */
+function nestedPluginsItem(
+  files: readonly { path: string }[],
+  name: string,
+): MarketInspectItem | null {
+  const all = files.flatMap(({ path: file }) => {
+    const parts = file.split('/')
+    if (parts.length > MAX_LOCAL_DEPTH + 1 || parts.pop() !== MANIFEST_FILE) return []
+    // The manifests of other apps' plugins are in folders such as `.claude-plugin`.
+    if (parts.some((part) => part.startsWith('.') || IGNORED_DIRS.has(part))) return []
+    return [parts.join('/')]
+  })
+  const folders = all.filter((dir) => !all.some((outer) => dir !== outer && within(outer, dir)))
+  if (folders.length === 0) return null
+  return {
+    key: itemKey('agent-plugin', ''),
+    kind: 'agent-plugin',
+    name,
+    version: null,
+    description: null,
+    subpath: '',
+    isFile: true,
+    valid: false,
+    problem:
+      folders.length === 1
+        ? t('plugins.zipNested', { folder: folders[0] })
+        : t('plugins.zipSeveral', {
+            total: folders.length,
+            folders: folders.slice(0, MAX_NAMED_FOLDERS).join(', '),
+          }),
+  }
+}
+
+/** Points an archive's valid items at the copy `keep` makes of the files they were read from. */
+async function keepZipItems(
   archive: string,
   name: string,
-  files: readonly { path: string; data: Buffer }[],
+  files: readonly UnpackedFile[],
   items: MarketInspectItem[],
   keep: KeepArchive | undefined,
 ): Promise<MarketInspectItem[]> {
@@ -1636,15 +1677,14 @@ async function inspectLocalFile(
     }
     if (files.some((file) => file.path === MANIFEST_FILE)) {
       const pkgFiles: PackageFile[] = files.map((file) => ({ ...file, mode: 0o644 }))
-      const item = inspectPluginFiles(pkgFiles, '', appVersion, fallback, null)
-      item.localPath = targetPath
+      const item = inspectPluginFiles(pkgFiles, '', appVersion, fallback, null, readPublished)
       item.isFile = true
-      return [item]
+      return keepZipItems(targetPath, fallback, files, [item], keep)
     }
     if (files.some((file) => file.path === SKILL_FILE)) {
       const item = inspectSkillFiles(files, '', fallback, null)
       item.isFile = true
-      return keepZipSkills(targetPath, fallback, files, [item], keep)
+      return keepZipItems(targetPath, fallback, files, [item], keep)
     }
     if (files.some((file) => file.path === 'workflow.yaml')) {
       const wf = files.find((file) => file.path === 'workflow.yaml')!
@@ -1659,7 +1699,9 @@ async function inspectLocalFile(
       item.localPath = targetPath
       return [item]
     }
-    return keepZipSkills(targetPath, fallback, files, zipSkillItems(files), keep)
+    const nested = nestedPluginsItem(files, fallback)
+    const items = [...(nested ? [nested] : []), ...zipSkillItems(files)]
+    return keepZipItems(targetPath, fallback, files, items, keep)
   }
 
   return []
@@ -1667,7 +1709,8 @@ async function inspectLocalFile(
 
 /**
  * Inspects a local file or folder on the host and returns all recognized extension candidates.
- * `keep` is handed the files of an archive with valid skills, which are then installed from there.
+ * `keep` is handed the files of an archive with a valid plugin or skills, which are then installed
+ * from there.
  */
 export async function inspectLocalPath(
   targetPath: string,
@@ -1685,7 +1728,13 @@ export async function inspectLocalPath(
   }
   if (info.isFile()) {
     const items = await inspectLocalFile(targetPath, appVersion, keep)
-    return { path: targetPath, isFile: true, items }
+    const empty = items.length === 0 && targetPath.toLowerCase().endsWith('.zip')
+    return {
+      path: targetPath,
+      isFile: true,
+      items,
+      ...(empty ? { problem: t('plugins.zipEmpty') } : {}),
+    }
   }
   if (!info.isDirectory()) {
     throw new HostError('invalid_params', 'Select a folder or supported extension file.')

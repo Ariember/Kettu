@@ -46,9 +46,15 @@ The [GPUI desktop](./native/desktop/README.md) is developed and released directl
 - [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows, macOS and Linux.
 - [ ] Integrate the side browser separately. Check live previews, docked DevTools, agent control and user takeover while resizing and switching tabs.
 
-#### Remaining desktop work against upstream `fc141b139`
+#### Desktop integration with [upstream 857d36c14](https://github.com/KettuAI/Kettu/commit/857d36c148957a8791a02d75b25c246f7b1fb5db)
 
 Updated 2026-12-24. Platform checks are tracked separately from implementation.
+
+The host now includes session reminders, project folder changes, bot groups, workflow questions and per-request speed measurements. The Windows client uses the native worktree, usage, search and ZIP64 implementations.
+
+- [x] Show thinking estimates and measured generation speed while a turn runs. Keep estimates out of billed usage.
+- [x] Preview diagram pages in both themes and export the selected page to SVG or Mermaid.
+- [ ] Complete the native controls for reminders, moving projects, bot groups and interactive workflows. The service interfaces are available. The Electron renderer is outside this migration.
 
 **Desktop integration**
 

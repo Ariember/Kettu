@@ -4,9 +4,12 @@
 // which allows 60 an hour for an address without a sign-in; a file takes none.
 
 import { createHash } from 'node:crypto'
+import { open } from 'node:fs/promises'
+import path from 'node:path'
+import { hostFetch } from '../network'
 import { LocalizedError } from '../localized-error'
 import { mapLimit } from '../map-limit'
-import { entryPath } from './tarball'
+import { entryPath, unreachable } from './tarball'
 
 export interface GithubRepository {
   owner: string
@@ -61,16 +64,28 @@ function limitedUntil(response: Response): number | null {
   return Math.min(Math.max(until, now + 1000), now + HOUR_MS)
 }
 
-/** The body of a GET, at most `max` bytes of it; anything but a success throws. */
-async function get(
+interface Receiving {
+  stop?: AbortSignal
+  /** Whether each piece that comes starts the time limit again, for what may be large. */
+  renews?: boolean
+}
+
+/** Hands the body of a GET on in pieces, at most `max` bytes; anything but a success throws. */
+async function receive(
   url: string,
   max: number,
   headers: Record<string, string>,
   fetcher: typeof fetch,
-): Promise<Buffer> {
-  const signal = AbortSignal.timeout(TIMEOUT_MS)
+  take: (piece: Uint8Array) => void | Promise<void>,
+  { stop, renews }: Receiving = {},
+): Promise<void> {
+  const late = new AbortController()
+  const timer = setTimeout(() => late.abort(), TIMEOUT_MS)
+  const signal = stop ? AbortSignal.any([late.signal, stop]) : late.signal
+  let answer: Response | undefined
   try {
     const response = await fetcher(url, { signal, headers: { 'user-agent': 'Kettu', ...headers } })
+    answer = response
     if (!response.ok) {
       void response.body?.cancel()
       const until = limitedUntil(response)
@@ -84,7 +99,6 @@ async function get(
         params: { status: response.status },
       })
     }
-    const chunks: Uint8Array[] = []
     let size = 0
     const reader = response.body?.getReader()
     while (reader) {
@@ -95,21 +109,36 @@ async function get(
         void reader.cancel()
         throw new LocalizedError({ key: 'marketSkills.github.unexpected', params: { url } })
       }
-      chunks.push(value)
+      if (renews) timer.refresh()
+      await take(value)
     }
-    return Buffer.concat(chunks)
   } catch (error) {
-    if (error instanceof LocalizedError) throw error
+    if (error instanceof LocalizedError || error instanceof WriteError) throw error
+    stop?.throwIfAborted()
+    if (!late.signal.aborted) throw unreachable(error, url, answer)
     throw new LocalizedError(
-      signal.aborted
-        ? { key: 'marketSkills.github.timeout', params: { seconds: TIMEOUT_MS / 1000 } }
-        : {
-            key: 'marketSkills.github.unreachable',
-            params: { reason: (error as Error).message },
-          },
+      { key: 'marketSkills.github.timeout', params: { seconds: TIMEOUT_MS / 1000 } },
       { cause: error },
     )
+  } finally {
+    clearTimeout(timer)
   }
+}
+
+/** The disk refused what came, which asking for it again does not change. */
+class WriteError extends Error {}
+
+/** The body of a GET, as `receive` reads it. */
+async function get(
+  url: string,
+  max: number,
+  headers: Record<string, string>,
+  fetcher: typeof fetch,
+  stop?: AbortSignal,
+): Promise<Buffer> {
+  const pieces: Uint8Array[] = []
+  await receive(url, max, headers, fetcher, (piece) => void pieces.push(piece), { stop })
+  return Buffer.concat(pieces)
 }
 
 const api = (
@@ -130,7 +159,7 @@ const api = (
 export async function commitAt(
   repository: GithubRepository,
   ref: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<string> {
   const path = `commits/${encodeURIComponent(ref)}`
   const body = await api(repository, path, 'application/vnd.github.sha', 1024, fetcher)
@@ -171,7 +200,7 @@ const filled = (value: unknown): string | null =>
 /** A repository's description, homepage, topics and license, in one request of GitHub's API. */
 export async function repositoryInfo(
   repository: GithubRepository,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<RepositoryInfo> {
   const answer = parsed(
     await api(repository, '', 'application/vnd.github+json', INFO_BYTES, fetcher),
@@ -190,7 +219,7 @@ export async function repositoryInfo(
 /** The newest release that is out and no pre-release; null for a repository without one. */
 export async function latestRelease(
   repository: GithubRepository,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<RepositoryRelease | null> {
   const answer = parsed(
     await api(repository, 'releases/latest', 'application/vnd.github+json', INFO_BYTES, fetcher),
@@ -203,7 +232,7 @@ export async function latestRelease(
 export async function releaseAt(
   repository: GithubRepository,
   tag: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<RepositoryRelease> {
   const path = `releases/tags/${tag.split('/').map(encodeURIComponent).join('/')}`
   const answer = parsed(
@@ -212,11 +241,14 @@ export async function releaseAt(
   return { tag, notes: filled(answer?.body) }
 }
 
+const isSize = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && Number(value) >= 0
+
 /** Every file of the repository at a commit; throws when GitHub lists only some of them. */
 export async function treeAt(
   repository: GithubRepository,
   commit: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<RepositoryTree> {
   const path = `git/trees/${commit}?recursive=1`
   const body = await api(repository, path, 'application/vnd.github+json', TREE_BYTES, fetcher)
@@ -234,7 +266,7 @@ export async function treeAt(
     // Checked as the archive's entries are, which have the archive's top folder before them.
     if (entryPath(`${repository.repo}/${name}`) === null) tree.unsafe.push(name)
     else if (type !== 'blob' || mode === '120000') tree.links.push(name)
-    else if (typeof sha === 'string' && SHA.test(sha) && typeof size === 'number') {
+    else if (typeof sha === 'string' && SHA.test(sha) && isSize(size)) {
       tree.files.push({ path: name, sha, size, mode: mode === '100755' ? 0o755 : 0o644 })
     }
   }
@@ -246,43 +278,139 @@ export function blobSha(data: Uint8Array): string {
   return createHash('sha1').update(`blob ${data.byteLength}\0`).update(data).digest('hex')
 }
 
+const rawUrl = ({ owner, repo }: GithubRepository, commit: string, file: string): string =>
+  `https://raw.githubusercontent.com/${owner}/${repo}/${commit}/${file.split('/').map(encodeURIComponent).join('/')}`
+
+const notTheFile = (file: string): LocalizedError =>
+  new LocalizedError({ key: 'marketSkills.github.unexpected', params: { url: file } })
+
 /** One file of the repository at a commit; throws when it is not the content the tree names. */
 export async function fileAt(
-  { owner, repo }: GithubRepository,
+  repository: GithubRepository,
   commit: string,
   file: Pick<TreeFile, 'path' | 'sha' | 'size'>,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
+  stop?: AbortSignal,
 ): Promise<Buffer> {
-  const name = file.path.split('/').map(encodeURIComponent).join('/')
-  const url = `https://raw.githubusercontent.com/${owner}/${repo}/${commit}/${name}`
-  const data = await get(url, file.size, {}, fetcher)
-  if (blobSha(data) !== file.sha) {
-    throw new LocalizedError({ key: 'marketSkills.github.unexpected', params: { url: file.path } })
-  }
+  const data = await get(rawUrl(repository, commit, file.path), file.size, {}, fetcher, stop)
+  if (blobSha(data) !== file.sha) throw notTheFile(file.path)
   return data
+}
+
+/** As `fileAt`, written to the new file `target` as it comes, so none is held in memory whole. */
+async function saveFileAt(
+  repository: GithubRepository,
+  commit: string,
+  file: Pick<TreeFile, 'path' | 'sha' | 'size'>,
+  target: string,
+  fetcher: typeof fetch,
+  stop: AbortSignal,
+): Promise<void> {
+  const hash = createHash('sha1').update(`blob ${file.size}\0`)
+  const handle = await open(target, 'w')
+  try {
+    await receive(
+      rawUrl(repository, commit, file.path),
+      file.size,
+      {},
+      fetcher,
+      async (piece) => {
+        hash.update(piece)
+        try {
+          await handle.writeFile(piece)
+        } catch (error) {
+          throw new WriteError((error as Error).message, { cause: error })
+        }
+      },
+      { stop, renews: true },
+    )
+  } finally {
+    await handle.close()
+  }
+  if (hash.digest('hex') !== file.sha) throw notTheFile(file.path)
+}
+
+/** Whether another try may bring what a request did not: nothing came, or not in time. */
+const passing = (error: unknown): boolean =>
+  error instanceof LocalizedError &&
+  (error.key === 'marketSkills.github.unreachable' || error.key === 'marketSkills.github.timeout')
+
+/**
+ * Runs `run` for each item, a few at a time. The first that fails stops the rest, and is thrown
+ * once none is under way any longer, so what they wrote can be removed.
+ */
+export async function each<T>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T, stop: AbortSignal) => Promise<void>,
+  stop?: AbortSignal,
+): Promise<void> {
+  const failed = new AbortController()
+  const signal = stop ? AbortSignal.any([failed.signal, stop]) : failed.signal
+  let first: { error: unknown } | null = null
+  await mapLimit(items, limit, async (item) => {
+    if (signal.aborted) return
+    try {
+      await run(item, signal)
+    } catch (error) {
+      first ??= { error }
+      failed.abort()
+    }
+  })
+  stop?.throwIfAborted()
+  if (first) throw (first as { error: unknown }).error
 }
 
 /**
  * The content of several files at a commit, by the id git gives it: a few are read at once, and
- * those with the same content once. The first that fails stops the rest.
+ * those with the same content once. One the network failed is tried once more; the first that
+ * fails for good stops the rest.
  */
 export async function filesAt(
   repository: GithubRepository,
   commit: string,
   files: readonly Pick<TreeFile, 'path' | 'sha' | 'size'>[],
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<Map<string, Buffer>> {
   const wanted = [...new Map(files.map((file) => [file.sha, file])).values()]
   const read = new Map<string, Buffer>()
-  let stopped = false
-  await mapLimit(wanted, FILES_AT_ONCE, async (file) => {
-    if (stopped) return
-    try {
-      read.set(file.sha, await fileAt(repository, commit, file, fetcher))
-    } catch (error) {
-      stopped = true
-      throw error
-    }
+  await each(wanted, FILES_AT_ONCE, async (file, stop) => {
+    const once = () => fileAt(repository, commit, file, fetcher, stop)
+    const data = await once().catch((error: unknown) => {
+      if (stop.aborted || !passing(error)) throw error
+      return once()
+    })
+    read.set(file.sha, data)
   })
   return read
+}
+
+/**
+ * As `filesAt`, each written to a file of its own that `take` is then given and moves away. Once
+ * this has settled nothing is written any more.
+ */
+export async function saveFilesAt(
+  repository: GithubRepository,
+  commit: string,
+  files: readonly Pick<TreeFile, 'path' | 'sha' | 'size'>[],
+  dir: string,
+  take: (sha: string, saved: string) => Promise<void>,
+  fetcher: typeof fetch = hostFetch,
+  stop?: AbortSignal,
+): Promise<void> {
+  const wanted = [...new Map(files.map((file) => [file.sha, file])).values()]
+  await each(
+    wanted,
+    FILES_AT_ONCE,
+    async (file, signal) => {
+      const saved = path.join(dir, file.sha)
+      const once = () => saveFileAt(repository, commit, file, saved, fetcher, signal)
+      await once().catch((error: unknown) => {
+        if (signal.aborted || !passing(error)) throw error
+        return once()
+      })
+      await take(file.sha, saved)
+    },
+    stop,
+  )
 }

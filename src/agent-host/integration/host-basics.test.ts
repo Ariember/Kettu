@@ -1357,6 +1357,37 @@ describe('Follow Codex permission mode end-to-end (#7378)', () => {
     for (const host of hosts.splice(0)) await host.stop()
   })
 
+  it("offers Kettu's own modes for an agent that was never used (#10794)", async () => {
+    const host = await startTestHost()
+    hosts.push(host)
+    const window = host.connect()
+    const list = await window.request('agents.options', undefined)
+    const omp = list.find((entry) => entry.agentId === 'omp')
+    expect(omp?.config.map((option) => option.category)).toEqual(['mode'])
+    expect(omp?.config[0]?.choices?.map((choice) => choice.value)).toEqual([
+      'default',
+      'auto',
+      'plan',
+      'full-access',
+    ])
+    // Its models are still to be read.
+    expect(omp?.provisional).toBe(true)
+    // The modes of another agent are its own to name.
+    expect(list.some((entry) => entry.agentId === 'opencode')).toBe(false)
+    expect(list.find((entry) => entry.agentId === 'grok')?.config).toHaveLength(1)
+
+    // An entry with nothing but what the user chose is sent with them too.
+    await window.request('agents.setPinnedModels', { agentId: 'omp', models: ['some/model'] })
+    const last = () =>
+      window.events.findLast(
+        (event) => event.type === 'agent.options' && event.options.agentId === 'omp',
+      )
+    await window.until(() => last() !== undefined)
+    expect(last()).toMatchObject({
+      options: { pinned: ['some/model'], config: [{ category: 'mode' }] },
+    })
+  })
+
   it('inherits local Codex config when startModes.codex is unset and preserves explicit overrides and restricted ceilings', async () => {
     const server = new FakeAppServer()
     let threadCount = 0
@@ -1619,6 +1650,8 @@ describe('Follow Codex permission mode end-to-end (#7378)', () => {
         },
       })
     })
+    // Named after its thread, since the title's turn may come first.
+    server.on('turn/start', ({ threadId }) => ({ turn: turn(`turn-of-${String(threadId)}`) }))
     server.on('config/read', () => ({
       config: {
         sandbox_mode: 'danger-full-access',
@@ -1697,17 +1730,19 @@ describe('Follow Codex permission mode end-to-end (#7378)', () => {
     })
     expect(adopted.id).toBe(prepared.id)
     await window.open(adopted.id)
-    await vi.waitFor(() => {
-      expect(server.sent('turn/start')).toHaveLength(1)
-    })
-    const firstTurn = server.sent('turn/start')[0]
+    // The thread that writes the title has a turn of its own.
+    const { acpSessionId } = window.thread(adopted.id).session
+    const turns = () =>
+      server.sent('turn/start').filter(({ threadId }) => threadId === acpSessionId)
+    await vi.waitFor(() => expect(turns()).toHaveLength(1))
+    const [firstTurn] = turns()
     expect(firstTurn).not.toHaveProperty('approvalPolicy')
     expect(firstTurn).not.toHaveProperty('approvalsReviewer')
     expect(firstTurn).not.toHaveProperty('sandboxPolicy')
     const turnId = (firstTurn?.threadId as string) ?? ''
     server.notify('turn/completed', {
       threadId: turnId,
-      turn: { id: 'turn-1', items: [], status: 'completed', error: null },
+      turn: { id: `turn-of-${turnId}`, items: [], status: 'completed', error: null },
     })
     await window.untilStatus(adopted.id, 'ready')
     expect(window.thread(adopted.id).session.config.find((o) => o.id === 'mode')?.value).toBe(

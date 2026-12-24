@@ -764,7 +764,8 @@ export class LiveNative {
   private remoteDesktopSettings(): RemoteDesktopSettings {
     const snap = this.settings.snapshot().remoteDesktop
     return {
-      enabled: this.sharingEnabled,
+      enabled: !this.closed && (this.sharingEnabled || this.phase === 'starting'),
+      shareClipboard: snap.shareClipboard,
       smartModifierMap: snap.smartModifierMap,
       autoLockOnDisconnect: snap.autoLockOnDisconnect,
       defaultQuality: snap.defaultQuality,
@@ -1117,6 +1118,7 @@ export class LiveNative {
 
   private ensureRemoteDesktopService(): RemoteDesktopHostService {
     if (this.remoteDesktop) return this.remoteDesktop
+    const verifiedProgram = () => this.verifiedRemoteDesktop?.binaryPath ?? null
     const service = new RemoteDesktopHostService({
       supported: this.supported,
       platform: this.platform,
@@ -1126,17 +1128,9 @@ export class LiveNative {
       getAllowRemoteAgentAutomation: () =>
         !this.closed && this.settings.snapshot().computerUse?.allowRemoteAgentAutomation === true,
       getHostName: () => this.resolveHostName(),
-      getInstalledBinary: () => ({
-        installed: this.verifiedRemoteDesktop !== null,
-        enabled: this.sharingEnabled && this.verifiedRemoteDesktop !== null,
-        binaryPath: this.verifiedRemoteDesktop?.binaryPath ?? null,
-        version: this.verifiedRemoteDesktop?.version,
-        permissions: this.verifiedRemoteDesktop?.permissions,
-      }),
-      hasPermission: (permission) =>
-        this.sharingEnabled &&
-        this.verifiedRemoteDesktop !== null &&
-        this.verifiedRemoteDesktop.permissions.includes(permission),
+      get program() {
+        return verifiedProgram()
+      },
       onIndicatorChange: () => {
         this.handleRemoteDesktopRuntimeUpdate()
       },

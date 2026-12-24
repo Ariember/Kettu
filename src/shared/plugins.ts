@@ -22,6 +22,7 @@ import type { PluginActionDecl, PluginViewDecl } from './plugin-views'
 import type { PluginBackgroundDecl, PluginBackgroundInfo } from './plugin-background'
 import type { PluginProvide, PluginRequirement } from './plugin-names'
 import type { FixedPermission } from './plugin-permissions'
+import { allowanceKey, type PluginAllowance } from './plugin-allowances'
 import {
   declaredSettings,
   emptyRequired,
@@ -201,7 +202,13 @@ export function isPluginHookEvent(name: string): name is PluginHookEvent {
 
 /** Where a plugin comes from. */
 export type PluginSource =
-  | { kind: 'local'; path: string } // a folder on the host with a plugin.json; in development
+  | {
+      kind: 'local'
+      /** A folder on the host with a plugin.json, in development; or the .zip it was added from. */
+      path: string
+      /** For one from a .zip: the plugin's name, by which a new .zip of it is its update. */
+      zip?: string
+    }
   | { kind: 'github'; url: string } // a repository or one folder in it, on github.com
   | { kind: 'kettu'; id: string } // a listing of the Kettu Marketplace, at its current version
 
@@ -379,6 +386,8 @@ export interface PluginContents extends DeclaredSettings {
   workflows: PluginItem[]
   themes: PluginItem[]
   templates: PluginItem[]
+  /** What its skills and commands let an agent do without asking; absent from older hosts. */
+  allows?: PluginAllowance[]
   /** The script's file inside the package and the plugin API version it asks for; null without one. */
   script: { entry: string; api: number } | null
   /** What the script asks for, as declared. */
@@ -447,7 +456,8 @@ export interface PluginRequiredPlan extends PluginRequirement {
 
 /**
  * Whether two plans of the same source ask the person for the same consent: the same package
- * version, script and permissions, hooks, and the servers, tools and channels it adds. One consent
+ * version, script and permissions, hooks, what its skills and commands allow, and the servers, tools
+ * and channels it adds. One consent
  * given for a plan read on one computer only covers a plan read on another that matches it.
  */
 export function sameConsent(a: PluginPlan, b: PluginPlan): boolean {
@@ -464,6 +474,7 @@ function consentSignature(contents: PluginContents): string {
     permissions: sorted(contents.permissions),
     events: sorted(contents.events),
     servers: contents.servers.map((server) => [server.name, server.type, server.runs]),
+    allows: sorted((contents.allows ?? []).map(allowanceKey)),
     tools: contents.tools,
     channels: contents.channels ?? [],
     botChannels: contents.botChannels ?? [],
@@ -492,7 +503,10 @@ export interface PluginHeldServer extends PluginServer {
   digest?: string
 }
 
-/** A newer version that waits for the user, since it adds a script, permissions, MCP servers, or native access. */
+/**
+ * A newer version that waits for the user, since it adds a script, permissions, MCP servers, native
+ * access, or something an agent may do without asking.
+ */
 export interface PluginHeldUpdate {
   version: string | null
   /** The commit or listing version that names it. */
@@ -508,6 +522,8 @@ export interface PluginHeldUpdate {
   native?: boolean
   /** Canonical SHA-256 digest of the update's `native` declaration/files for approval checks. */
   nativeDigest?: string
+  /** What its skills and commands newly let an agent do without asking; absent without any. */
+  allows?: PluginAllowance[]
   foundAt: number
 }
 

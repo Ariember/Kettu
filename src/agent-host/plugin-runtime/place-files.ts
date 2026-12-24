@@ -18,8 +18,6 @@ import type { Spot } from './places'
 
 /** The most characters of JSON one answer's content takes, well inside what crosses at once. */
 export const CONTENT_JSON_CHARS = 960_000
-export const READ_MAX_BYTES = 512 * 1024
-export const READ_DEFAULT_BYTES = 256 * 1024
 
 export type ContentKind = 'text' | 'base64'
 
@@ -87,6 +85,11 @@ export class PlaceFiles {
         bytes = offset >= size ? Buffer.alloc(0) : await readBytesAt(handle, offset, length)
       }
       const part = cut(bytes, as, offset + bytes.length >= size, spot.shown)
+      if (part.length === 0 && bytes.length > 0) {
+        throw new FileError(
+          'length is too short for the character at offset: pass 4 or more, the most bytes one takes',
+        )
+      }
       const end = offset + part.length
       return {
         path: spot.shown,

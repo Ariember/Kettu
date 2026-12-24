@@ -1,5 +1,6 @@
 // What the Bot manager is given, and the parameters of what it starts.
 
+import type { WorktreeInspection } from '@shared/git'
 import type { Stats } from 'node:fs'
 import type {
   AgentOptions,
@@ -28,6 +29,7 @@ import type { MediaFile, MediaGrant } from '@shared/media'
 import type { Platform } from '@shared/platform'
 import type { RoutineReportPolicy } from '@shared/routines'
 import type { HostSettings } from '@shared/settings'
+import type { ChannelRoutineResult } from '@shared/from-channel'
 import type {
   BotDeliveryEntry,
   BotHandoffDispatchRef,
@@ -44,8 +46,10 @@ import type {
   UserContent,
 } from '@shared/thread'
 import type { RenderedTurn } from '../carried-context'
+import type { Exec } from '../git/exec'
 import type { BotWorkActivitySnapshot } from '../sessions/thread-activity'
 import type { BotWorkPermissionSnapshot } from '../sessions/deps'
+import type { LeavingBotChats, MovedBotChats } from '../sessions/moved-bot-chats'
 import type { ToolDelivery } from '../session-tools/types'
 import type { LogFn } from '../storage'
 import type {
@@ -53,7 +57,8 @@ import type {
   BotChannelPluginTransport,
   LegacyChannelSettings,
 } from './channels/manager'
-import type { ChatTurnOrigin } from './channel-chats'
+import type { TurnOrigin } from '../turn-origin'
+import type { ChatTurn } from './channel-chats'
 import type { BotWorkChange } from './delivery'
 import type { BotRecordStore } from './records/calls'
 
@@ -128,7 +133,11 @@ export interface BotSessionBridge {
     nonEmpty: boolean
   }[]
   /** Whether a chat's session is open, archived or gone. */
-  chatSessionState?(sessionId: string, botId: string): 'active' | 'archived' | 'missing'
+  /** `unreadable`: not in the session list, but perhaps one of its entries that did not read. */
+  chatSessionState?(
+    sessionId: string,
+    botId: string,
+  ): 'active' | 'archived' | 'missing' | 'unreadable'
   /** Brings an archived chat session back as a chat, never as a user's own session. */
   restoreBotChat?(sessionId: string): Promise<void>
   /** Puts a chat session at another level: what it answers itself and the agent's mode. */
@@ -173,6 +182,8 @@ export interface BotSessionBridge {
     worktree?: boolean
     baseBranch?: string | null
   }>
+  /** Work was asked for in `sessionId`, whose desktop app its session opens pages in. */
+  workAsked?(requestId: string, sessionId: string): void
   /** Sends user or Kettu system content to a local session. */
   sendMessage(
     sessionId: string,
@@ -195,12 +206,16 @@ export interface BotSessionBridge {
   /** Reads the latest assistant reply text from a local session. */
   readLatestReply(sessionId: string): Promise<string | null>
   /** What started a chat session's latest turn and its reply, read before the next turn starts. */
-  chatTurn?(sessionId: string): { origin: ChatTurnOrigin; reply: string | null } | null
+  chatTurn?(sessionId: string): ChatTurn | null
+  /** Whether the agent gave nothing in a local session's latest ended turn. */
+  endedEmpty?(sessionId: string): Promise<boolean>
   /**
    * The level a message from outside runs at in a session now; `own` in a turn of the owner's in a
    * chat other people write in, and null where nothing tells.
    */
   turnLevel?(sessionId: string): BotGrantLevel | 'own' | null
+  /** Who set off the session's turn, or what a plugin does right now. */
+  turnOrigin?(sessionId: string): TurnOrigin
   /** The role of whoever that turn answers, also where its thread no longer tells. */
   turnRole?(sessionId: string): string | undefined
   /** Adds a channel chat's reply line or waiting card to its thread. */
@@ -208,6 +223,8 @@ export interface BotSessionBridge {
     sessionId: string,
     draft: Omit<BotChannelReplyEntry, 'id' | 'after' | 'kind'>,
   ): Promise<string | null>
+  /** What Routines sent to the session's chat since the last message that came from it. */
+  routineResults?(sessionId: string): Promise<ChannelRoutineResult[]>
   /** The Bot chat a session was opened for, known before the chat names the session. */
   botChatIdOf?(sessionId: string): string | null
   /** The folder a session works in; null once it is gone. */
@@ -289,6 +306,8 @@ export interface BotSessionBridge {
   isWorkSessionActive?(sessionId: string): boolean
   /** Whether a local work session or any descendant currently has running background/scheduled work or waiting cards. */
   hasRunningWork?(sessionId: string): boolean
+  /** Why a session still needs the files of the Bot's space, which is at `folders`; null for none. */
+  spaceHold?(botId: string, folders: readonly string[]): string | null
   /**
    * Lets go of a deleted Bot's local sessions: removes its chats and its work in `spaceDir`, and
    * turns its work sessions in projects into the user's own; returns the removed ids.
@@ -301,10 +320,17 @@ export interface BotSessionBridge {
   /** 当本机 Bot 重命名或修改 handle 时，同步更新关联会话中的 `botName` / `botHandle` 快照。 */
   syncBotIdentity?(botId: string, identity: { botName: string; botHandle: string }): void
   /**
-   * Removes local `bot_main` sessions and updates local `bot_work` sessions' `homeHostId` after a
-   * Bot moves to another home computer, without turning any Bot session into a regular session.
+   * Keeps local `bot_main` sessions archived and read-only and updates local `bot_work` sessions'
+   * `homeHostId` after a Bot moves to another home computer. Returns the chats without a message,
+   * which are removed.
    */
-  rebindBotSessionsHome?(botId: string, hostId: string): Promise<string[] | void>
+  rebindBotSessionsHome?(
+    botId: string,
+    hostId: string,
+    leaving: LeavingBotChats,
+  ): Promise<string[] | void>
+  /** The chats and work kept here for Bots that moved away, given back when one returns. */
+  movedChats?(): Pick<MovedBotChats, 'list' | 'giveBack' | 'workAway' | 'takeWorkBack'>
   /** Detaches a single Bot work session and promotes it into a regular user project session. */
   detachSession?(sessionId: string): Promise<boolean> | boolean
   /** Whether the session came through a channel, itself or through the sessions that started it. */
@@ -368,6 +394,15 @@ export interface BotSessionBridge {
   sessionHoldReason?(sessionId: string): string | null
   /** A local work session's state as the Bot sees it; null when it is gone. */
   workState?(sessionId: string): BotWorkSessionState | null
+  /**
+   * What became of a shared app's message in a local session: `cut` while the app's end left it
+   * unfinished there, `taken` when the session is past it, null when it never got there.
+   */
+  messageState?(sessionId: string, id: string): 'cut' | 'taken' | null
+  /** Whether the agent of a local session answered before the app last ended with it at work. */
+  gotFurther?(sessionId: string): boolean
+  /** Resolves once the messages the local sessions took are saved. */
+  messagesKept?(): Promise<void>
   /** Returns whether a local session is currently awaiting user approval on a card. */
   isSessionWaiting?(sessionId: string): boolean
   /** Returns whether a local Bot chat is waiting on its own cards (excluding escalated work requests). */
@@ -389,10 +424,14 @@ export interface BotSessionBridge {
   countWorkingSessions?(): number
   /** Puts a job a chat handed out on that chat's receipt card. */
   upsertReceiptJob(sessionId: string, botId: string, job: BotReceiptJob): void
-  /** Adds or updates a request's notice or delivery card in a chat, reviving a closed chat. */
+  /**
+   * Updates a request's notice or delivery card in a chat, reviving a closed chat; adds one that is
+   * not there yet when `adds`.
+   */
   upsertRequestCard?(
     sessionId: string,
     draft: Omit<BotNoticeEntry, 'id' | 'after'> | Omit<BotDeliveryEntry, 'id' | 'after'>,
+    adds: boolean,
   ): Promise<void>
   /** The grant cards still waiting in a Bot's live sessions. */
   pendingTargetAsks?(botId: string): BotGrantAsk[]
@@ -409,7 +448,14 @@ export interface BotSessionBridge {
   removeBotWorktree?(
     sessionId: string,
     why: 'merged' | 'discarded',
-    options?: { stillWanted?: () => boolean; workEndedAt?: number; explain?: boolean },
+    options?: {
+      stillWanted?: () => boolean
+      workEndedAt?: number
+      explain?: boolean
+      /** Called when the worktree could not be looked at, which says nothing of what it holds. */
+      onUnread?: () => void
+      expected?: WorktreeInspection
+    },
   ): Promise<'removed' | 'merged_kept' | 'kept' | 'gone'>
   /** Appends an @Bot handoff row inside a regular session or Bot main chat. */
   addHandoffEntry(
@@ -458,10 +504,14 @@ export interface BotWebhookDeps {
 }
 
 export interface BotManagerDeps {
+  /** Whether no work may start now, as while a project's folder is changed; it then queues. */
+  runsHeld?(): boolean
   userDataPath: string
   /** The Bots' database in the thread worker; one in this process when absent. */
   records?: BotRecordStore
   platform: Platform
+  /** Runs git, to check the repositories in a Bot's temporary folder; they all stay without it. */
+  git?: Exec
   /** Optional home directory override for extra-folder safety checks (defaults to os.homedir()). */
   homeDir?: string
   hostName(): string
@@ -483,6 +533,8 @@ export interface BotManagerDeps {
   /** True when `agentId` currently binds the given third-party model provider id. */
   hasProviderBinding?(agentId: AgentId, providerId: string): boolean
   sessions: BotSessionBridge
+  /** What some Bot's sessions may use over SSH may have changed. */
+  sshAccessChanged?(): void
   channelPlugins?: BotChannelPluginTransport
   /** Each Bot channel connection's credentials in the home computer's key store. */
   channelCredentials?: BotChannelCredentials
@@ -576,6 +628,8 @@ export interface DispatchParams {
   retryOf?: string
   /** Earlier work of this Bot that must be done before this work starts. */
   after?: string
+  /** Wake the chat only when the work fails, expires or needs an answer. */
+  report?: false
 }
 
 export interface BotHandoffParams {

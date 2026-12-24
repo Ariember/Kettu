@@ -38,6 +38,7 @@
     "move_other": "移动了 {{count}} 个文件",
     "moveNamed": "移动了 {{names}}",
     "moveMore": "移动了 {{names}} 及另外 {{more}} 个文件",
+    "done": "已完成 {{done}} 项",
     "failed": "{{failed}} 项失败"
   },
   "turnCollapse": {
@@ -97,6 +98,8 @@
       "move": "移动了",
       "run": "运行了"
     },
+    "filesMore_other": "{{name}} 等 {{total}} 个文件",
+    "openFile": "打开 {{path}}",
     "runInTerminal": "在终端中运行",
     "copyCommand": "复制命令",
     "showAll": "显示全部",
@@ -294,6 +297,11 @@
     "swarm_wait": "等待 Swarm 动态"
   },
   "permission": {
+    "untrusted": {
+      "why": "这里没有“始终允许”，因为 {{agent}} 还没有信任这个文件夹。",
+      "show": "查看文件夹请求",
+      "trust": "信任文件夹"
+    },
     "outsideScope": "超出此定时任务的权限：{{level}}。",
     "autoReview": {
       "escalated": "自动审查 · 已升级确认",
@@ -498,12 +506,23 @@
         "timeout": "未回答，项目指令没有加载；会话下次启动时会再问"
       }
     },
+    "folderTrust": {
+      "title": "让 <b>{{agent}}</b> 信任这个文件夹？",
+      "where": "信任后，{{agent}} 在这里按你自己的权限设置执行，并加载这个文件夹的设置、Hook 和服务器。在那之前，它每条命令都会询问，也不加载这些内容。这个文件夹的 {{agent}} 配置变化时会再次询问。",
+      "loads": "这个文件夹会加载或运行的",
+      "answer": {
+        "use": "已信任文件夹",
+        "skip": "未信任文件夹",
+        "timeout": "未回答，文件夹未受信任"
+      }
+    },
     "skippedBanner": {
       "messageSettings": "此项目的自定义配置曾被跳过，项目级 Skill 与规则未加载",
       "messageMcp": "此项目的 MCP 配置曾被跳过，项目级 MCP 服务器未加载",
       "messageBoth": "此项目的自定义配置曾被跳过，项目级 Skill 与 MCP 未加载",
       "messageInstructions": "项目指令没有加载，因为这个文件夹未被信任",
       "messageInstructionsMcp": "项目指令和 MCP 服务器没有加载，因为此前在这个文件夹选择了跳过",
+      "messageFolderTrust": "这个文件夹未受信任，智能体每条命令都会询问，也不加载它的设置、Hook 和服务器",
       "filesTooltip": "{{message}}（{{files}}）",
       "allowReload": "允许并重新加载",
       "reloading": "正在加载…",
@@ -764,6 +783,7 @@
   },
   "subagent": {
     "fallbackTitle": "子智能体",
+    "thinking_other": "正在思考，约 {{tokens}} token（估算）",
     "tools_other": "{{count}} 个工具"
   },
   "subagentBar": {
@@ -1025,6 +1045,7 @@
     "label": "计划：第 {{step}} 步，共 {{total}} 步，{{content}}",
     "labelDone": "计划：{{total}} 步都已完成",
     "title": "任务进度",
+    "updated": "{{ago}}更新",
     "count": "{{step}}/{{total}}",
     "openSubagent": "跳转到子会话 {{title}}",
     "subagentStatus": {
@@ -1068,7 +1089,8 @@
     "cacheExpired": "提示词缓存已过期 · 会重新发送 {{tokens}} 个 token",
     "cacheExpiredOnly": "提示词缓存已过期",
     "confirm": "重新编辑",
-    "failed": "没能从这里重新编辑：{{error}}"
+    "failed": "没能从这里重新编辑：{{error}}",
+    "noRoom_other": "先从输入框移除 {{count}} 个附件，才能编辑这条消息。一条消息最多带 {{max}} 个"
   },
   "replyFooter": {
     "copyReply": "复制回复",
@@ -1269,6 +1291,9 @@
     "loading": "正在加载对话…"
   },
   "failed": {
+    "checkProviderKey": "检查 API key",
+    "startOver": "用新对话继续",
+    "startOverHint": "智能体会开始新对话，并带上已保存的记录。建议先点“重试”，这样能保留智能体自己的上下文。",
     "reportProblem": "报告问题",
     "install": "安装…",
     "installing": "正在安装…",
@@ -1566,6 +1591,7 @@
       "chatHint": "一个智能体，一段对话",
       "heading": "工作流",
       "unreadableHint": "文件读不出来",
+      "libraryUnread": "无法读取工作流库：{{error}}",
       "blocked": {
         "approval": "待批准",
         "changed": "已改动，待批准",
@@ -1618,6 +1644,9 @@
       "defaultModelShort": "默认模型",
       "pinnedStepTooltip": "已单独固定该步智能体与模型",
       "inspectorStepTitle": "第 {{index}} 步 · {{title}}",
+      "speedNotOffered": "这个模型或账号不提供「{{speed}}」，此步骤会按标准速度运行。",
+      "speedOlderFast": "那台电脑上的 Kettu 版本太旧，工作流还不支持「{{speed}}」，此步骤会按快速运行。",
+      "speedOlderStandard": "那台电脑上的 Kettu 版本太旧，工作流还不支持「{{speed}}」，此步骤会按标准速度运行。",
       "stepFollowOption": "跟随任务",
       "stepPinOption": "单独指定",
       "stepFollowCurrentLabel": "当前跟随任务所选模型：",
@@ -1747,6 +1776,7 @@
     "credentialsClearedHint": "已清除 {{agent}} 的本地失效凭据，请选择下方方式重新登录。"
   },
   "takeover": {
+    "ownSignIn": "使用自己的登录",
     "title": "由 {{agent}} 接手",
     "carried_other": "由 {{agent}} 接手 · 带上前面 {{count}} 轮",
     "roleTitle": "{{agent}} 切换为角色「{{role}}」",
@@ -1773,6 +1803,7 @@
     "agentRemoved": "{{agent}} 已移除",
     "agentTurnedOff": "{{agent}} 已停用",
     "openAgent": "打开智能体",
+    "botMovedComposer": "这个 Bot 已移到另一台电脑。这段对话留在这里，只能查看。",
     "archivedComposer": "这个会话已归档，不能再发消息。",
     "archivedProjectComposer": "此会话所属的项目（{{project}}）已归档，不能再发消息。",
     "restore": "恢复",
@@ -1822,8 +1853,6 @@
   },
   "continueTurn": {
     "continue": "继续",
-    "now": "立即继续",
-    "planned": "将在 {{time}} 自动继续",
     "nowPlanned": "立即继续 · 将在 {{time}} 自动继续",
     "message": "继续"
   },
@@ -1831,6 +1860,8 @@
     "useAnotherProvider": "换一个 API"
   },
   "limitReached": {
+    "otherModels": "其他模型的额度已用完，当前模型仍可使用",
+    "mute": "本周期不再提醒",
     "title": "{{limit}}限额已用完",
     "resets": "{{time}} 重置",
     "note": "可以换一个智能体在这个会话里继续。",
@@ -1850,6 +1881,7 @@
     "loadMore": "加载更多消息",
     "gapFailed": "无法加载更多消息",
     "tokens_other": "{{tokens}} token",
+    "thinkingTokens_other": "约 {{tokens}} token（估算）",
     "phase": {
       "thinking": "正在思考",
       "execute_other": "正在运行 {{count}} 条命令",
@@ -1875,6 +1907,10 @@
     },
     "resume": "继续",
     "continuePrompt": "继续",
+    "emptyReply": {
+      "title": "智能体没有返回内容。",
+      "hostTooOld": "那台电脑上的 Kettu 版本太旧，无法重新发送，请先在那边更新。"
+    },
     "outOfCredit": {
       "details": "详情",
       "copy": "复制原始信息"
@@ -2015,6 +2051,14 @@
     "copy": "复制",
     "wrap": "自动换行",
     "showMore_other": "再显示 {{count}} 行",
+    "lineCut_other": "这一行还有 {{chars}} 个字符 · 显示",
+    "find": {
+      "label": "在这个代码块中查找",
+      "placeholder": "查找…",
+      "previous": "上一处（Shift+Enter）",
+      "next": "下一处（Enter）",
+      "close": "关闭（Esc）"
+    },
     "showLess": "收起",
     "view": "查看方式",
     "preview": "预览",
@@ -2041,6 +2085,7 @@
     "columns_other": "{{count}} 列"
   },
   "command": {
+    "copied": "已复制",
     "run": "运行",
     "more": "更多运行方式",
     "runNote": "在新终端里运行，{{agent}} 看着输出接着做",
@@ -2054,6 +2099,7 @@
     "runAgain": "再运行",
     "state": {
       "running": "运行中",
+      "held": "还没开始：Shell 可能在等你回答",
       "password": "等你输入密码",
       "ended": "已结束",
       "shellExited": "Shell 已退出，退出码 {{code}}",
@@ -2088,6 +2134,7 @@
     "inProject": "已写入项目文件夹",
     "download": "下载",
     "play": "播放 {{name}}",
+    "playFailed": "没能播放这个视频。{{message}}",
     "speed": "播放速度 {{rate}}×",
     "rate": "{{rate}}×",
     "openLarger": "放大查看",
@@ -2117,6 +2164,7 @@
     "positionOf": "第 {{number}} 个，共 {{count}} 个",
     "saved": "已保存",
     "copyFailed": "没能复制图片。",
+    "playFailed": "没能播放这个视频。",
     "saveFailed": "没能保存文件。",
     "showFailed": "没能显示文件。",
     "unavailable": "这张图片无法显示",
@@ -2142,6 +2190,11 @@
     "answeredOne": "已回答",
     "skipped": "已跳过",
     "secret": "已隐藏",
+    "ended": {
+      "cancelled": "用户已取消提问",
+      "interrupted": "提问已中断：智能体或服务在回答前停止或重启",
+      "replaced": "提问已被新消息取代"
+    },
     "secretHint": "输入时隐藏，也不留在对话里",
     "hint": {
       "one": "选一项",
@@ -2201,7 +2254,6 @@
     "modeChanged": "模式从 <b>{{from}}</b> 改为 <b>{{mode}}</b>",
     "copy": "复制计划",
     "copied": "已复制计划",
-    "copyFailed": "无法复制计划",
     "showWhole": "显示完整计划",
     "finishedBuild": "{{agent}} 已完成计划。开始构建，或附上意见继续计划。",
     "finishedImplement": "{{agent}} 已完成计划。按它实施，或附上意见继续计划。"
@@ -2350,6 +2402,8 @@
     "failedTitle": "工作树没能准备好",
     "failedCopy": "复制本地文件失败。",
     "failedSetup": "初始化命令退出，退出码 {{code}}。",
+    "failedTimedOut": "初始化命令超过 {{minutes}} 分钟，已停止",
+    "changeLimit": "更改时限",
     "failedStopped": "初始化命令没跑完就被结束了。",
     "failedWaits": "第一条消息会等工作树准备好再发给智能体。",
     "retry": "重试",
@@ -2579,6 +2633,7 @@
       "approved": "“{{name}}”已批准",
       "changed": "“{{name}}”在你批准后改动过",
       "removed": "“{{name}}”已经不在库里了",
+      "unknown": "无法查看“{{name}}”的状态",
       "refused": "工作流没有保存",
       "refusedHint": "{{agent}} 可以改好这些问题后重新保存。",
       "approveHint": "在市场里批准之前，什么都不能用它。",
@@ -2587,6 +2642,7 @@
     },
     "check": {
       "report": "报告 · {{outcome}}",
+      "asks": "等你回复",
       "reportPlain": "报告",
       "pick": "选择 · {{steps}}",
       "accepted": "已接受",
@@ -2623,6 +2679,7 @@
         "pick": "接下来由 {{agent}} 选择谁做{{steps}}。",
         "endDone": "需求完成了。",
         "endDropped": "需求以放弃结束。",
+        "user": "在这里回复后，这一步会接着做。",
         "retryReport": "{{agent}} 改好后会重新报告。",
         "retryPick": "{{agent}} 会重新选择。",
         "stop": "该步骤已关闭，已停止重复上报。",
@@ -3035,6 +3092,17 @@
     "row": "{{what}}：{{from}} → {{to}}"
   },
   "routineChange": {
+    "outside": "这个请求来自 Kettu 外部。",
+    "held_read": "不管上面的权限怎么写，它运行时只能读取。",
+    "held_write": "它运行时最多只能读取和修改文件。",
+    "held_commands": "它运行时最多只能读取、修改文件和运行命令。",
+    "held_full": "它运行时按上面的权限来。",
+    "heldRun_read": "不管上面的权限怎么写，这次运行只能读取。",
+    "heldRun_write": "这次运行最多只能读取和修改文件。",
+    "heldRun_commands": "这次运行最多只能读取、修改文件和运行命令。",
+    "heldRun_full": "这次运行按上面的权限来。",
+    "heldOwn": "想放开的话，到定时任务页面自己改一下。",
+    "heldOnce": "以后的运行不受影响。",
     "title_create": "新建定时任务",
     "title_update": "修改定时任务",
     "title_delete": "删除定时任务",
@@ -3264,7 +3332,6 @@
     "empty": "暂无分支记录。发送消息或从历史消息重新编辑后即可在此浏览分支。",
     "loading": "正在加载分支…",
     "switching": "正在切换…",
-    "retry": "重试",
     "loadFailed": "加载分支失败：{{error}}",
     "switchFailed": "切换分支失败：{{error}}",
     "blockedRunning": "智能体运行中，暂时禁止切换分支。",
@@ -3408,10 +3475,12 @@
     "cancel": "取消",
     "sentAuto": "已发回 <b>{{place}}</b> · {{time}}",
     "sentReport": "结果已发回 <b>{{place}}</b> · {{time}}",
+    "sentRoutine": "<b>{{routine}}</b> 的结果已发到 <b>{{place}}</b> · {{time}}",
     "sentGroup": "已发到 <b>{{place}}</b> · {{time}}",
     "sentOwner": "已发到 <b>{{place}}</b> · 你 {{time}} 点了发出",
     "sentEdited": "已发到 <b>{{place}}</b> · 你 {{time}} 改过后发出",
     "kept": "回帖只留在 Kettu，没发到 <b>{{place}}</b>",
+    "keptEmpty": "智能体没有返回内容，没有发到 <b>{{place}}</b>",
     "failed": "没发到 <b>{{place}}</b>",
     "files_other": "带 {{count}} 个文件",
     "filesNotSent_other": "{{count}} 个文件没发出去",

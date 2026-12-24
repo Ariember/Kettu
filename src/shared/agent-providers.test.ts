@@ -552,6 +552,7 @@ describe('providerModelEffortLevels and buildProviderEffortOption', () => {
       type: 'select',
       value: 'max',
       choices: [
+        { value: 'default', name: 'Default' },
         { value: 'low', name: 'Low' },
         { value: 'high', name: 'High' },
         { value: 'max', name: 'Max' },
@@ -643,9 +644,9 @@ describe('providerModelEffortLevels and buildProviderEffortOption', () => {
       type: 'select',
       value: 'max',
       choices: [
-        { value: 'low', name: 'Thinking: low' },
-        { value: 'high', name: 'Thinking: high' },
-        { value: 'max', name: 'Thinking: max' },
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+        { value: 'max', name: 'Max' },
       ],
     })
   })
@@ -1067,6 +1068,46 @@ describe('resolveProviderEffortOption and resolvePickerEffortOption', () => {
       pickedValue: 'high',
     })
     expect(piDisabled).toBeUndefined()
+  })
+
+  it("shows an open session's own levels, whatever the provider or another session lists", () => {
+    const own = makeEffortOption('thought_level', 'high', ['minimal', 'low', 'medium', 'high'])
+    const params = {
+      harnessId: 'pi' as const,
+      providerView: { providerId: 'p-custom', model: 'reasoner-opencode' },
+      providerRecord: {
+        models: [
+          { ...customProvider.models[0]!, reasoningLevels: ['low' as const, 'max' as const] },
+        ],
+      },
+      knownLevels: { 'reasoner-opencode': makeEffortOption('thought_level', 'max', ['max']) },
+      fallbackOption: own,
+      pickedValue: undefined,
+    }
+    expect(resolveProviderEffortOption({ ...params, sessionConfig: [own] })).toBe(own)
+    const model: ConfigOption = { ...own, id: 'model', category: 'model' }
+    expect(resolveProviderEffortOption({ ...params, sessionConfig: [model] })).toBeUndefined()
+    // Before the session reported any, the provider's stand in.
+    expect(resolveProviderEffortOption({ ...params, sessionConfig: [] })).toBeDefined()
+  })
+
+  it("gives a provider's Claude models the levels their session starts with", () => {
+    const levelsOf = (model: string) =>
+      resolveProviderEffortOption({
+        harnessId: 'claude-code',
+        providerView: { providerId: 'p-custom', protocol: 'anthropic', model },
+        providerRecord: customProvider,
+        // What Claude Code listed for its own account never reaches a session on the provider.
+        knownLevels: { [model]: makeEffortOption('effort', 'high', ['low', 'high']) },
+        fallbackOption: undefined,
+        pickedValue: undefined,
+      })?.choices.map((c) => c.value)
+    expect(levelsOf('claude-opus-5-6')).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    expect(levelsOf('claude-sonnet-4-6')).toEqual(['low', 'medium', 'high', 'max'])
+    expect(levelsOf('some-other-model')).toEqual(['low', 'medium', 'high', 'max'])
+    for (const id of ['claude-opus-5-6', 'claude-sonnet-4-6', 'some-other-model']) {
+      expect(providerModelEffortLevels('claude-code', { id })).toEqual(levelsOf(id))
+    }
   })
 
   it('routes Bot mode (isBotMode: true) through resolveProviderEffortOption for custom provider models', () => {
@@ -1813,6 +1854,18 @@ describe('provider effort on harnesses that take a private config', () => {
       providerModelEffortLevels('qoder-cn', { id: 'm', reasoningLevels: ['none', 'high', 'max'] }),
     ).toEqual(['high', 'max'])
     expect(providerModelEffortLevels('omp', reasons)).toEqual([
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+    expect(
+      providerModelEffortLevels('omp', { id: 'm', reasoningLevels: ['none', 'low', 'max'] }),
+    ).toEqual(['off', 'low', 'max'])
+    expect(providerModelEffortLevels('pi', reasons)).toEqual([
       'off',
       'minimal',
       'low',

@@ -17,7 +17,7 @@ use crate::usage_records::common::{
     parse_json_line, parse_rfc3339_ns,
 };
 use crate::usage_records::stream::{
-    StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
+    LogEnd, StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
 };
 
 const STATE_VERSION: u32 = 2;
@@ -176,6 +176,8 @@ struct RolloutState {
     replay: Option<ReplayState>,
     #[serde(default)]
     last_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut: Option<bool>,
 }
 
 impl RolloutState {
@@ -197,6 +199,7 @@ impl RolloutState {
             unmodeled: None,
             replay: None,
             last_at: None,
+            cut: None,
         }
     }
 }
@@ -1090,7 +1093,7 @@ pub(crate) fn scan_codex_rollout_sync(
         &request.path,
         cursor,
         max_inflated,
-        false,
+        LogEnd::CutAtLimit,
         cancelled,
         |event| match event {
             StreamEvent::Start { meta, resumed } => {
@@ -1140,6 +1143,7 @@ pub(crate) fn scan_codex_rollout_sync(
         Err(err) => return Err(err),
     };
 
+    state.cut = stream_res.cut.then_some(true);
     let billable = !usage.is_empty() || tokens.iter().any(|ev| ev.n.is_some());
     if billable && !state.meta_seen {
         let mut res = empty_result("defer");
@@ -1279,7 +1283,7 @@ pub(crate) fn scan_codex_timeline_sync(
         &request.path,
         None,
         max_inflated,
-        true,
+        LogEnd::IncludeTail,
         cancelled,
         |event| {
             match event {

@@ -100,6 +100,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         ? { liveActivityEnabled: message.liveActivityEnabled }
         : {}),
       send,
+      exit: () => setImmediate(() => process.exit(0)),
       onCreated: (created) => {
         createdHost = created
       },
@@ -113,7 +114,8 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
     host.catch((error: unknown) => {
       // Without its state the host cannot run; main restarts it with backoff.
       console.error('Agent host failed to start:', error)
-      process.exit(1)
+      // What it sent about the failure leaves first.
+      setTimeout(() => process.exit(1), 100)
     })
   }
 
@@ -371,6 +373,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         break
       case 'host:update-resume-request':
         withHost((h) => h.updateResumeSnapshot(message.requestId))
+        break
+      case 'host:sync-changes-request':
+        withHost((h) => {
+          h.syncedChanges.flush()
+          send({ type: 'host:sync-changes', requestId: message.requestId })
+        })
         break
       case 'host:sync-snapshot-request':
         if (Number.isSafeInteger(message.requestId)) {

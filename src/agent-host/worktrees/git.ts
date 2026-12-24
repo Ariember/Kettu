@@ -4,7 +4,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { MAX_BRANCH_LENGTH } from '@shared/branch-name'
-import type { WorktreeKeptRepository, WorktreeRepositoryRecord } from '@shared/git'
+import {
+  SAVED_COMMITS_DAYS,
+  type WorktreeKeptRepository,
+  type WorktreeRepositoryRecord,
+} from '@shared/git'
 import type { Platform } from '@shared/platform'
 import { HostError, invalidParams, notFound } from '../errors'
 import {
@@ -18,7 +22,7 @@ import {
   type ExecResult,
 } from '../git/exec'
 import { t } from '../i18n'
-import { folderName, pathKey } from '../paths'
+import { folderName, isInside, pathKey, samePath } from '../paths'
 import { processControl, type ProcessControl } from '../process-tree'
 import type { WorktreeRecord } from '../storage'
 import type {
@@ -32,6 +36,7 @@ import type {
   WorktreeInspection,
   WorktreeRequest,
 } from './api'
+import type { AgentDirCopy } from './agent-copies'
 import { copyLocalFiles } from './copy'
 import {
   branchFromTemplate,
@@ -52,7 +57,7 @@ import {
   type NativeWorktreeOpsKernel,
 } from './native'
 import { runSetup } from './setup'
-import { formatTooManyReposMessage } from './task-folder'
+import { formatTooManyReposMessage, isLightweightAgentConfigDir } from './task-folder'
 
 /** Checking out a large repository takes a while. */
 export const WORKTREE_ADD_TIMEOUT_MS = 300_000
@@ -172,6 +177,8 @@ function mapWorktreeOpError(error: NativeWorktreeOpError, platform: Platform): E
         reason: error.reason,
         max: error.max,
       })
+    case 'unsavedCommits':
+      return new HostError('conflict', t('worktree.unsavedCommits'))
     case 'changedSinceInspected':
       return new HostError('conflict', t('worktree.changedSinceInspected'))
     case 'notOfProject':
@@ -237,6 +244,8 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
             platform,
             homeDir,
             mergeCacheId,
+            nowMs: now(),
+            savedCommitsDays: SAVED_COMMITS_DAYS,
             ...(deps.addRetryDelaysMs === undefined
               ? {}
               : { addRetryDelaysMs: [...deps.addRetryDelaysMs] }),
@@ -357,8 +366,28 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     )
   }
 
+  // A session can run in a child repo. Its plain project root also supplied
+  // Windows file copies such as AGENTS.md, which must be compared at that root.
+  function inspectionContext(projectPath: string, record: WorktreeRecord) {
+    if (platform === 'win32' && record.cwd && record.repositories?.length) {
+      for (const copy of record.agentCopies ?? []) {
+        const source = p.dirname(copy.source)
+        const target = p.dirname(copy.path)
+        if (
+          isLightweightAgentConfigDir(p.basename(copy.path)) &&
+          samePath(target, record.path, platform) &&
+          isInside(projectPath, source, platform) &&
+          samePath(p.join(target, p.relative(source, projectPath)), record.cwd, platform)
+        ) {
+          return { projectPath: source, record: { ...record, cwd: target } }
+        }
+      }
+    }
+    return { projectPath, record }
+  }
+
   function inspect(projectPath: string, record: WorktreeRecord): Promise<WorktreeInspection> {
-    return runOp<WorktreeInspection>({ op: 'inspect', projectPath, record })
+    return runOp<WorktreeInspection>({ op: 'inspect', ...inspectionContext(projectPath, record) })
   }
 
   async function remove(
@@ -369,17 +398,18 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     const raw = await runOp<NativeRemoveWorktreeOutput>(
       {
         op: 'remove',
-        projectPath,
-        record,
+        ...inspectionContext(projectPath, record),
         branchMode: options.branch,
         expected: options.expected,
+        confirmed: options.confirmed === true,
         ...(options.onlySettled ? { onlySettled: true } : {}),
         ...(options.finishLeftover ? { finishLeftover: true } : {}),
       },
       { stillWanted: options.stillWanted },
     )
+    const saved = raw.saved?.length ? { saved: raw.saved } : {}
     if (!raw.kept || raw.kept.length === 0) {
-      return { branchDeleted: raw.branchDeleted }
+      return { branchDeleted: raw.branchDeleted, ...saved }
     }
     const kept: WorktreeKeptRepository[] = raw.kept.map((item) => ({
       repo: item.repo,
@@ -389,7 +419,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
           ? t('worktree.keptUncommitted', { repo: item.repoName, count: item.count ?? 0 })
           : t('worktree.keptNested', { repo: item.repoName }),
     }))
-    return { branchDeleted: raw.branchDeleted, kept }
+    return { branchDeleted: raw.branchDeleted, ...saved, kept }
   }
 
   function addRepository(request: AddRepositoryRequest): Promise<WorktreeRepositoryRecord> {
@@ -407,8 +437,8 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     projectPath: string,
     record: WorktreeRecord,
     options?: RecreateWorktreeOptions,
-  ): Promise<void> {
-    await runOp<null>({
+  ): Promise<AgentDirCopy[]> {
+    return runOp<AgentDirCopy[]>({
       op: 'recreate',
       projectPath,
       record,
@@ -452,6 +482,9 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     addRepository,
     recreate,
     prune,
+    sweepSaved: async (projectPath) => {
+      await runOp<null>({ op: 'sweepSaved', projectPath })
+    },
     isIntact,
   }
 }

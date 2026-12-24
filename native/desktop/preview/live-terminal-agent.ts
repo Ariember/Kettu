@@ -208,6 +208,7 @@ function isNonEmptyId(value: unknown, maxLen = MAX_CALL_ID_CHARS): value is stri
 export function validateTerminalCallShape(call: unknown): call is TerminalCall {
   if (!call || typeof call !== 'object' || Array.isArray(call)) return false
   const record = call as Record<string, unknown>
+  if (record.kind === 'running') return record.sessionId === ''
   if (!isNonEmptyId(record.sessionId)) return false
   switch (record.kind) {
     case 'list':

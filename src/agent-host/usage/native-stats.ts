@@ -418,6 +418,7 @@ export interface NativeUsageRowInput {
   cacheWrite: number
   cacheWriteHour: number
   turn: number
+  modelTurn: number | null
   cost: number | null
   copied: boolean | null
 }
@@ -721,6 +722,7 @@ export function toNativeUsageRowInput(row: UsageRow): NativeUsageRowInput {
     cacheWrite: row.cacheWrite,
     cacheWriteHour: row.cacheWrite1h,
     turn: row.turn,
+    modelTurn: row.modelTurn ?? null,
     cost: row.cost ?? null,
     copied: row.copied === true ? true : null,
   }
@@ -938,7 +940,7 @@ export function recordRowsNative(turn: RecordedTurn, kernel?: NativeUsageStatsKe
     })),
     model: turn.model ?? null,
   })
-  return res.map((row) => fromNativeUsageRow(row))
+  return res.map((row) => ({ ...fromNativeUsageRow(row), modelTurn: 1 }))
 }
 
 export function parseTurnEntryIdNative(

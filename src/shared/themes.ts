@@ -3,7 +3,7 @@
 
 import type { ComponentId } from './theme-components/catalog'
 import { parseThemeLayout, type ThemeLayout } from './theme-components/layout'
-import type { ThemeComponentProblem } from './theme-components/files'
+import type { ThemeComponentNote, ThemeComponentProblem } from './theme-components/files'
 import {
   findNodeAtLocation,
   parse as parseJsonc,
@@ -266,6 +266,20 @@ export const THEME_TOKENS = [
   'kind-document',
   'kind-slides',
   'kind-sheet',
+  'kind-diagram',
+  // The colors of a diagram artifact's nodes, lanes and edges.
+  'diagram-gray-fill',
+  'diagram-gray-line',
+  'diagram-blue-fill',
+  'diagram-blue-line',
+  'diagram-green-fill',
+  'diagram-green-line',
+  'diagram-amber-fill',
+  'diagram-amber-line',
+  'diagram-red-fill',
+  'diagram-red-line',
+  'diagram-violet-fill',
+  'diagram-violet-line',
   // Bot avatar palettes.
   'bot-avatar-fox-paper',
   'bot-avatar-slate-paper',
@@ -450,6 +464,7 @@ const THEME_FALLBACKS: readonly (readonly [ThemeToken, ThemeToken])[] = [
   ['kind-document', 'ansi-blue'],
   ['kind-slides', 'attention'],
   ['kind-sheet', 'success'],
+  ['kind-diagram', 'ansi-red'],
   // Bot avatar palettes.
   ['bot-avatar-fox-paper', 'attention-dot'],
   ['bot-avatar-slate-paper', 'text-tertiary'],
@@ -1018,6 +1033,8 @@ export interface InstalledTheme {
   components?: ComponentId[]
   /** Components that do not read, so Kettu draws them itself. */
   componentProblems?: ThemeComponentProblem[]
+  /** What its author should put right in components that Kettu draws all the same. */
+  componentNotes?: ThemeComponentNote[]
   /** Validated relative paths of assets in `assets/`. */
   assets?: string[]
   /** How often its files changed on disk since Kettu first read them; clients then read them anew. */

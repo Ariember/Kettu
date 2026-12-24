@@ -27,6 +27,7 @@ import {
   type InstalledKettuPlugin,
   type PluginSource,
 } from '@shared/plugins'
+import { allowanceRows, allowanceText } from '@shared/plugin-allowances'
 import { pluginOfCaller } from '@shared/plugin-caller'
 import type { ThemeMarketplaceInstallResult } from '@shared/themes'
 import type {
@@ -93,7 +94,8 @@ export const EXTENSION_TOOLS: Tool[] = [
     description:
       'Searches Kettu Marketplace listings (plugins, skills, themes, and MCP servers) and the ' +
       'built-in Skill repositories. Read-only; never asks. Returns item ids, publishers, trust ' +
-      'badges, installed state, and risk summaries. Falls back to built-in/cached catalogs when ' +
+      'badges, installed state, and risk summaries, `unknown` where a listing does not say what it ' +
+      'runs. Falls back to built-in/cached catalogs when ' +
       'cloud services are off or unreachable. For MCP server hits, use add_mcp_server to add them.',
     inputSchema: {
       type: 'object',
@@ -152,9 +154,9 @@ export const EXTENSION_TOOLS: Tool[] = [
       'Installs one Kettu Plugin, Skill, or Theme per call. ' +
       `${PROMPT_INJECTION_GUARD} ` +
       'Low-risk Marketplace items (themes, skills from a trusted source without allowed-tools, and ' +
-      'content-only Tier 1 plugins) install directly with inline Undo in interactive sessions when ' +
+      'content-only Tier 1 plugins that let agents do nothing without asking) install directly with inline Undo in interactive sessions when ' +
       'Strict permissions is off. Skills with allowed-tools or from the community, plugins with a ' +
-      'script or MCP servers, Tier 3 native binaries, external GitHub/local sources, or calls under ' +
+      'script, MCP servers or skills with allowed-tools, Tier 3 native binaries, external GitHub/local sources, or calls under ' +
       'Strict permissions / read-only / plan / delegated sessions always wait for a confirmation ' +
       `card. Never passes secrets. ${WAITS}`,
     inputSchema: {
@@ -488,7 +490,7 @@ function agentsEqual(a: 'all' | readonly AgentId[], b: 'all' | readonly AgentId[
 }
 
 type SearchRiskSummary =
-  'theme' | 'content-only' | 'includes-mcp' | 'sandbox-script' | 'native-tier3'
+  'theme' | 'content-only' | 'includes-mcp' | 'sandbox-script' | 'native-tier3' | 'unknown'
 
 interface SearchResultItem {
   id: string
@@ -530,20 +532,20 @@ function searchKindToCommunity(kind: SearchResultItem['kind']): PublishableKind 
   }
 }
 
+/** The most a listing says it runs; one that says nothing either way is never content only. */
 function communityRiskSummary(item: CommunityItem): SearchRiskSummary {
   if (item.kind === 'theme') return 'theme'
   if (item.kind === 'skill') return 'content-only'
   if (item.kind === 'mcp-server') return 'includes-mcp'
-  if (item.runtimeTier === 3) return 'native-tier3'
-  if (item.runtimeTier === 2) return 'sandbox-script'
-  const hasMcp = item.adds?.some(
-    (group) =>
-      group.label.toLowerCase() === 'mcp' ||
-      group.label.toLowerCase() === 'servers' ||
-      group.label.toLowerCase() === 'mcp servers',
-  )
-  return hasMcp ? 'includes-mcp' : 'content-only'
+  const adds = new Set(item.adds?.map((group) => group.label.toLowerCase()))
+  if (item.runtimeTier === 3 || item.native || adds.has('native')) return 'native-tier3'
+  if (item.runtimeTier === 2 || adds.has('script')) return 'sandbox-script'
+  if (adds.has('servers') || adds.has('mcp') || adds.has('mcp servers')) return 'includes-mcp'
+  return item.runtimeTier === 1 ? 'content-only' : 'unknown'
 }
+
+const UNKNOWN_RISK_NOTE =
+  'Its listing does not say whether it runs a script or programs; the install card shows what it may do.'
 
 function communityTrust(
   item: Pick<CommunityItem, 'official' | 'visibility'>,
@@ -1000,6 +1002,7 @@ export class ExtensionTools {
               : mappedKind === 'theme'
                 ? installedThemeListings.has(entry.id)
                 : installedMcpIds.has(kettuId(entry.id))
+        const riskSummary = communityRiskSummary(entry)
         push({
           id: entry.id,
           kind: mappedKind,
@@ -1008,7 +1011,8 @@ export class ExtensionTools {
           trust,
           summary: entry.description,
           installed,
-          riskSummary: communityRiskSummary(entry),
+          riskSummary,
+          ...(riskSummary === 'unknown' ? { note: UNKNOWN_RISK_NOTE } : {}),
           ...(mappedKind === 'mcp' ? { note: 'Use add_mcp_server to add this MCP server.' } : {}),
         })
       }
@@ -1045,6 +1049,7 @@ export class ExtensionTools {
           summary: skill.description,
           installed: installedSkillIds.has(skill.id),
           riskSummary: 'content-only',
+          ...(skill.blocked ? { note: `Cannot be installed: ${skill.blocked}` } : {}),
         })
       }
     }
@@ -1401,6 +1406,7 @@ export class ExtensionTools {
     const hasHighPerm = permissions.some((p) => p.risk === 'high')
     const hasElevatedPerm = permissions.some((p) => p.risk !== 'normal')
     const isExternal = pluginSource.kind !== 'kettu'
+    const allowed = allowanceRows(contents.allows)
 
     const alwaysAsk = asksBeforeGetting({
       kind: 'plugin',
@@ -1408,6 +1414,7 @@ export class ExtensionTools {
       native: isNative,
       script: hasScript,
       mcp: hasMcp,
+      allowances: allowed.length,
     })
     // The session's mode when the tool was called decides, even if it changes while a card waits.
     const approvesWorkflows = this.deps.gate?.(sessionId, 'workflow.approve') === 'allow'
@@ -1421,9 +1428,9 @@ export class ExtensionTools {
           ? 'official'
           : 'community'
     const risk: ExtensionRiskLevel =
-      isNative || hasMcp || hasHighPerm || isExternal
+      isNative || hasMcp || hasHighPerm || isExternal || allowed.some((row) => row.high)
         ? 'high'
-        : hasScript && (!listingOfficial || hasElevatedPerm)
+        : allowed.length > 0 || (hasScript && (!listingOfficial || hasElevatedPerm))
           ? 'caution'
           : 'low'
     const sourceLabel =
@@ -1469,6 +1476,7 @@ export class ExtensionTools {
       hasScript,
       ...(permissions.length > 0 ? { permissions } : {}),
       ...(contents.hooks ? { hasHooks: true } : {}),
+      ...(allowed.length > 0 ? { allowedTools: allowed.map(allowanceText) } : {}),
     }
 
     let consumed = false
@@ -1515,7 +1523,7 @@ export class ExtensionTools {
             : ''
         const text =
           (again
-            ? `Loaded plugin "${installed.contents.title}" (id ${installed.id}) from its folder again. ${RELOAD_PLUGIN} does so without a card while it asks for nothing more.`
+            ? `Loaded plugin "${installed.contents.title}" (id ${installed.id}) from its folder again. ${RELOAD_PLUGIN} does so without a card while it asks for nothing more and adds or changes no skill, command, role or workflow.`
             : asked
               ? `Installed plugin "${installed.contents.title}" (id ${installed.id}).`
               : `Installed plugin "${installed.contents.title}" (id ${installed.id}); the user can undo this from the thread.`) +
@@ -1578,6 +1586,11 @@ export class ExtensionTools {
         if (!entry) {
           throw new Refusal(
             `Skill "${id}" was not found in the built-in catalog. Use ${SEARCH_MARKETPLACE} to find its exact id.`,
+          )
+        }
+        if (entry.blocked) {
+          throw new Refusal(
+            `Nothing was done: "${entry.name}" cannot be installed. ${entry.blocked}`,
           )
         }
         const conflict = installed.find((s) => s.name === entry.name)

@@ -8,6 +8,7 @@ const XSS_CANARY = '<script>window.__owned_by_untrusted_html=1</script>'
 const DOC_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
 const SLIDES_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D4'
 const SHEET_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D5'
+const DIAGRAM_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2DB'
 const WEB_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D6'
 const CANVAS_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D7'
 const BIG_DOC_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D8'
@@ -181,6 +182,27 @@ export async function verifyLiveArtifacts(ArtifactsService) {
         deletedAt: null,
         editing: [],
         type: 'sheet',
+        seen: null,
+      },
+    ],
+    [
+      DIAGRAM_ID,
+      {
+        id: DIAGRAM_ID,
+        title: 'Flow Diagram',
+        project: '/workspace/kettu',
+        scratch: false,
+        sessionId: '',
+        version: 1,
+        pages: 2,
+        canvas: false,
+        files: 1,
+        size: 900,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_300_000,
+        deletedAt: null,
+        editing: [],
+        type: 'diagram',
         seen: null,
       },
     ],
@@ -397,6 +419,15 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                 files: [{ path: 'workbook.json', size: 512, type: 'application/json' }],
               }
             }
+            if (params.id === DIAGRAM_ID) {
+              return {
+                title: item.title,
+                version: ver,
+                html: '',
+                type: { name: 'diagram', format: 1 },
+                files: [{ path: 'diagram.json', size: 512, type: 'application/json' }],
+              }
+            }
             if (params.id === WEB_ID) {
               return {
                 title: item.title,
@@ -488,6 +519,25 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                 ],
               }
               return { type: 'application/json', bytes: toBuffer(JSON.stringify(deck)) }
+            }
+            if (params.id === DIAGRAM_ID && params.path === 'diagram.json') {
+              const pages = ['Start', 'Finish'].map((name, i) => ({
+                id: 'p' + i,
+                name,
+                edges: [],
+                nodes: [
+                  {
+                    id: 'one',
+                    shape: 'step',
+                    text: 'A < B & C',
+                    x: 0,
+                    y: 0,
+                    w: i ? 10000 : 120,
+                    h: 50,
+                  },
+                ],
+              }))
+              return { type: 'application/json', bytes: toBuffer(JSON.stringify({ pages })) }
             }
             if (params.id === SHEET_ID && params.path === 'workbook.json') {
               const book = {
@@ -1161,7 +1211,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   // 2. List returns whitelisted active + deleted artifacts without leaking secrets or scratch paths.
   const listed = assertClean(await service.handle(0, 2, { action: 'list' }))
   assert.equal(listed.action, 'list')
-  assert.equal(listed.items.length, 6)
+  assert.equal(listed.items.length, 7)
   assert.equal(listed.deleted.length, 1)
   const docSummary = listed.items.find((i) => i.id === DOC_ID)
   assert.equal(docSummary.kind, 'document')
@@ -1344,6 +1394,22 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     { name: 'PreviewError', code: 'not_found' },
   )
 
+  const diagram = assertClean(await service.handle(0, 901, { action: 'read', id: DIAGRAM_ID }))
+  assert.equal(diagram.detail.content.kind, 'diagram')
+  const [start, finish] = diagram.detail.content.pages
+  assert.equal(start.name, 'Start')
+  assert.match(start.light, /A &lt; B &amp; C/)
+  assert.notEqual(start.dark, start.light)
+  assert.match(finish.light, /^<svg [^>]+width="2048"/)
+  for (const format of ['svg', 'mmd']) {
+    const request = { action: 'export', id: DIAGRAM_ID, version: 1, format, sheet: 1 }
+    const exported = assertClean(await service.handle(0, 902, request))
+    assert.equal(exported.status, 'ready')
+    assert.equal(exported.extension, format)
+    await assert.rejects(() => service.handle(0, 903, { ...request, sheet: 2 }), {
+      code: 'invalid_request',
+    })
+  }
   const sheetRead = assertClean(await service.handle(0, 9, { action: 'read', id: SHEET_ID }))
   assert.equal(sheetRead.detail.content.kind, 'sheet')
   assert.equal(sheetRead.detail.content.sheets[0].name, 'Summary')

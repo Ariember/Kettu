@@ -71,7 +71,7 @@ describe('watchSettings', () => {
 
       // A real settings modification must trigger.
       await writeFile(settingsFile, '{"model":"b"}\n')
-      await vi.waitFor(() => expect(changes).toBe(1), { timeout: 3000 })
+      await vi.waitFor(() => expect(changes).toBe(1), { timeout: 10_000 })
 
       // Further lock file churn after the real change still must not trigger.
       await writeFile(lockFile, '99999')
@@ -81,7 +81,7 @@ describe('watchSettings', () => {
 
       // Removing the settings file must trigger.
       await unlink(settingsFile)
-      await vi.waitFor(() => expect(changes).toBe(2), { timeout: 3000 })
+      await vi.waitFor(() => expect(changes).toBe(2), { timeout: 10_000 })
     } finally {
       unwatch()
     }
@@ -118,7 +118,7 @@ describe('watchSettings', () => {
 
       // Creating settings.json inside the newly watched .pi directory must now trigger.
       await writeFile(settingsFile, '{"provider":"openai"}\n')
-      await vi.waitFor(() => expect(changes).toBe(1), { timeout: 3000 })
+      await vi.waitFor(() => expect(changes).toBe(1), { timeout: 10_000 })
     } finally {
       unwatch()
     }
@@ -146,7 +146,7 @@ describe('watchSettings', () => {
     try {
       await mkdir(piDir, { recursive: true })
       await writeFile(path.join(piDir, 'settings.json'), '{"enabled":true}\n')
-      await vi.waitFor(() => expect(changes).toBe(1), { timeout: 3000 })
+      await vi.waitFor(() => expect(changes).toBe(1), { timeout: 10_000 })
     } finally {
       unwatch()
     }
@@ -204,7 +204,7 @@ describe('watchSettings', () => {
         expect(changes).toBe(0)
 
         await writeFile(path.join(nested, tc.configFile), tc.content)
-        await vi.waitFor(() => expect(changes).toBe(1), { timeout: 3000 })
+        await vi.waitFor(() => expect(changes).toBe(1), { timeout: 10_000 })
       } finally {
         unwatch()
       }

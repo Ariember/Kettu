@@ -91,6 +91,7 @@ export interface NativeSearchSqliteHandle extends NativeSqliteDatabaseHandle {
     words: readonly string[],
     limit: number,
     maxSpans: number,
+    positions?: string,
   ): NativeSearchFindInResult
   searchSnippets(
     word: string,
@@ -580,9 +581,16 @@ export class SearchIndex {
     sessionId: string,
     words: readonly string[],
     limit: number,
+    among?: ReadonlySet<number>,
   ): { matches: SessionMatch[]; capped: boolean } {
     if (words.length === 0) return { matches: [], capped: false }
-    const found = this.raw.searchFindIn(sessionId, words, limit, MAX_MATCH_SPANS)
+    const found = this.raw.searchFindIn(
+      sessionId,
+      words,
+      limit,
+      MAX_MATCH_SPANS,
+      among ? JSON.stringify([...among]) : undefined,
+    )
     return {
       matches: found.matches.map((match): SessionMatch => ({
         pos: match.pos,

@@ -2,13 +2,14 @@
 // for the New routine form. Keeps project, agent, option values, read roots, and Bot assignment
 // strictly aligned with the target host across window host switches and draft restores.
 
+import { keptRunsOf, type KeptRuns } from '@shared/kept-runs'
 import type { WorkflowPermissionMode } from '@shared/permission-modes'
+import type { RoutineDelivery } from '@shared/routine-delivery'
 import {
   DEFAULT_KEPT_RUN_SESSIONS,
   DEFAULT_SCHEDULE,
   DEFAULT_SCOPE,
   DEFAULT_TIME_LIMIT,
-  type KeptRunSessions,
   type PermissionScope,
   type RoutineDraft,
   type RoutineOption,
@@ -47,12 +48,14 @@ export interface NewRoutineFormState {
   userPickedAgent: boolean
   values: NewRoutineOptionValues
   timeLimit: TimeLimitMinutes
-  kept: KeptRunSessions
+  kept: KeptRuns
   scope: PermissionScope
   readRoots: string[]
   permissionMode: WorkflowPermissionMode | null
   allowSubsessions: boolean
   botId: string | null
+  /** The picked chat of that Bot, set by a call of its own once the Routine is made. */
+  deliverTo?: RoutineDelivery | null
   schedule: Schedule
 }
 
@@ -312,43 +315,6 @@ export function putScopedNewRoutineDraft(
   return { ...drafts, [draft.key]: draft }
 }
 
-/** Removes a single draft by `key`, or clears every stored draft when `key` is omitted. */
-export function removeScopedNewRoutineDraft(
-  drafts: Readonly<Record<string, NewRoutineFormDraft>>,
-  key?: string,
-): Record<string, NewRoutineFormDraft> {
-  if (key === undefined) {
-    return Object.keys(drafts).length === 0 ? (drafts as Record<string, NewRoutineFormDraft>) : {}
-  }
-  if (!Object.hasOwn(drafts, key)) return drafts as Record<string, NewRoutineFormDraft>
-  const next = { ...drafts }
-  delete next[key]
-  return next
-}
-
-/** Removes drafts scoped to or referencing a remote host that has been unpaired/forgotten. */
-export function pruneHostNewRoutineDrafts(
-  drafts: Readonly<Record<string, NewRoutineFormDraft>>,
-  removedHostId: string,
-  hostOfPath: (path: string) => string | null = hostOfRoutinePath,
-): Record<string, NewRoutineFormDraft> {
-  const removedScope: NewRoutineHostScope = `host:${removedHostId}`
-  let changed = false
-  const next: Record<string, NewRoutineFormDraft> = {}
-  for (const [key, draft] of Object.entries(drafts)) {
-    const referencesRemoved =
-      draft.hostScope === removedScope ||
-      draft.hostId === removedHostId ||
-      (draft.projectPath !== null && hostOfPath(draft.projectPath) === removedHostId)
-    if (referencesRemoved) {
-      changed = true
-      continue
-    }
-    next[key] = draft
-  }
-  return changed ? next : (drafts as Record<string, NewRoutineFormDraft>)
-}
-
 function copyOptionValues(options: readonly RoutineOption[]): NewRoutineOptionValues {
   return Object.fromEntries(options.map((option) => [option.id, option.value]))
 }
@@ -499,6 +465,7 @@ export function resolveInitialNewRoutineForm(
         permissionMode: scopedDraft.permissionMode,
         allowSubsessions: scopedDraft.allowSubsessions,
         botId,
+        deliverTo: botId === null ? null : (scopedDraft.deliverTo ?? null),
         schedule: cloneRoutineSchedule(scopedDraft.schedule),
       },
     }
@@ -581,7 +548,7 @@ export function resolveInitialNewRoutineForm(
       userPickedAgent,
       values,
       timeLimit: copy?.draft.timeLimitMinutes ?? DEFAULT_TIME_LIMIT,
-      kept: copy?.draft.keptRunSessions ?? DEFAULT_KEPT_RUN_SESSIONS,
+      kept: copy ? keptRunsOf(copy.draft) : DEFAULT_KEPT_RUN_SESSIONS,
       scope: copy ? { ...copy.draft.scope } : { ...(seed?.scope ?? DEFAULT_SCOPE) },
       readRoots,
       permissionMode: copy?.draft.permissionMode ?? null,

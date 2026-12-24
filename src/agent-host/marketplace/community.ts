@@ -13,7 +13,7 @@ import type {
   MarketAvatarPackSummary,
 } from '@shared/avatar-packs'
 import {
-  hasCommunityLocaleText,
+  lacksAuthorText,
   mergeCommunityLocales,
   workflowLocalesToMarket,
   type BundleRef,
@@ -21,6 +21,7 @@ import {
   type CommunityInstalled,
   type CommunityItem,
   type CommunityListing,
+  type CommunityNeeds,
   type CommunityStanding,
   type CommunityWorkflow,
 } from '@shared/market-community'
@@ -35,6 +36,7 @@ import {
   type MarketListing,
   type MarketResults,
   type MarketRuntimeTier,
+  type MarketSharedListing,
   type MineListing,
   type PublishableKind,
   type VersionFile,
@@ -50,9 +52,11 @@ import {
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { hostKernel } from '../native-kernel'
-import { renameWithRetry, type LogFn } from '../storage'
+import { replaceFolder } from '../replace-folder'
+import type { LogFn } from '../storage'
 import { parseWorkflow, problemText, workflowHash } from '../workflow/format'
 import type { CommunityOrigin } from '../workflow/library'
+import { NEEDS_FILE_BYTES, neededKettu, needsFile } from './listing-needs'
 import { WORKFLOW_FILE, publishLimitsFor, utf8 } from './publish-check'
 import { MarketCallError } from './publish-tools'
 import { catalogServer } from './registry'
@@ -60,6 +64,8 @@ import { catalogServer } from './registry'
 const DIRECTORY_MS = 5 * 60_000
 const STANDING_MS = 10 * 60_000
 const DIRECTORIES = 30
+// A search has someone waiting for it, and main gives a call minutes.
+const SEARCH_MS = 20_000
 const MAX_PATH = 512
 const PARALLEL = 4
 const SHA256 = /^[0-9a-f]{64}$/
@@ -178,27 +184,7 @@ export async function writeFolder(dir: string, files: readonly DownloadedFile[])
       await writeFile(target, file.data, { mode: modeOf(file.data) })
     }
     await mkdir(root, { recursive: true })
-    const backup = path.join(path.dirname(dir), `${PARTIAL}old-${randomUUID()}`)
-    let movedOld = false
-    try {
-      try {
-        await renameWithRetry(dir, backup)
-        movedOld = true
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      }
-      await renameWithRetry(root, dir)
-      if (movedOld) {
-        await rm(backup, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(
-          () => {},
-        )
-      }
-    } catch (error) {
-      if (movedOld) {
-        await renameWithRetry(backup, dir).catch(() => {})
-      }
-      throw error
-    }
+    await replaceFolder(root, dir)
   } catch (error) {
     await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 })
     throw error
@@ -207,6 +193,8 @@ export async function writeFolder(dir: string, files: readonly DownloadedFile[])
 
 export interface CommunityDeps {
   userDataPath: string
+  /** This Kettu's version, which a listing may be too new for. */
+  appVersion?: string
   log: LogFn
   /** The host's Kettu account, while it is signed in with Kettu's services on. */
   account(): MarketAccount | null
@@ -377,6 +365,18 @@ export function urlBundle(server: Record<string, unknown> | undefined): BundleRe
   return null
 }
 
+/** The call's answer, or a failure once a search has waited long enough for it. */
+function inSearchTime<T>(call: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(t('marketCommunity.timeout', { seconds: SEARCH_MS / 1000 }))),
+      SEARCH_MS,
+    )
+  })
+  return Promise.race([call, late]).finally(() => clearTimeout(timer))
+}
+
 export class MarketCommunityService {
   private readonly directories = new Map<string, { at: number; result: CommunityDirectory }>()
   private featuredPicks: { at: number; items: CommunityItem[] } | null = null
@@ -477,18 +477,21 @@ export class MarketCommunityService {
     const hit = this.directories.get(key)
     if (hit && !refresh && this.now() - hit.at < DIRECTORY_MS) return hit.result
     // Public directory queries work while signed out; skip only personal `mine` requests.
+    const answer = <T>(call: Promise<T>): Promise<T> => (query.q ? inSearchTime(call) : call)
     const [page, mine] = await Promise.allSettled([
-      this.deps.call({
-        kind: 'directory',
-        ...(query.q ? { q: query.q } : {}),
-        ...(query.kind ? { listingKind: query.kind } : {}),
-        ...(query.category ? { category: query.category } : {}),
-        ...(query.publisher ? { publisher: query.publisher } : {}),
-        ...(query.sort ? { sort: query.sort } : {}),
-        ...(query.runtimeTier !== undefined ? { runtimeTier: query.runtimeTier } : {}),
-        ...(query.cursor ? { cursor: query.cursor } : {}),
-      }),
-      signedIn && !query.cursor ? this.deps.call({ kind: 'mine' }) : Promise.resolve(null),
+      answer(
+        this.deps.call({
+          kind: 'directory',
+          ...(query.q ? { q: query.q } : {}),
+          ...(query.kind ? { listingKind: query.kind } : {}),
+          ...(query.category ? { category: query.category } : {}),
+          ...(query.publisher ? { publisher: query.publisher } : {}),
+          ...(query.sort ? { sort: query.sort } : {}),
+          ...(query.runtimeTier !== undefined ? { runtimeTier: query.runtimeTier } : {}),
+          ...(query.cursor ? { cursor: query.cursor } : {}),
+        }),
+      ),
+      signedIn && !query.cursor ? answer(this.deps.call({ kind: 'mine' })) : Promise.resolve(null),
     ])
     const pageFailure = page.status === 'rejected' ? (page.reason as unknown) : null
     const mineFailure = mine.status === 'rejected' ? (mine.reason as unknown) : null
@@ -558,8 +561,8 @@ export class MarketCommunityService {
 
   /**
    * The rows, a plugin's with its icon, a theme's with its preview image as data URLs, and a
-   * workflow lacking cloud locales enriched from its cached `workflow.yaml` so uninstalled cards
-   * show localized titles and descriptions immediately.
+   * workflow whose listing has other text than its author's enriched from its cached
+   * `workflow.yaml`, so its card has the name its page has.
    */
   private async withIcons(
     rows: readonly (readonly [
@@ -587,7 +590,7 @@ export class MarketCommunityService {
       const item = enriched[i]!
       if (
         item.kind === 'workflow' &&
-        !hasCommunityLocaleText(item.locales) &&
+        lacksAuthorText(item.locales) &&
         item.version !== null &&
         VERSION.test(item.version)
       ) {
@@ -789,7 +792,7 @@ export class MarketCommunityService {
     let { listing } = found
     if (
       listing.kind === 'workflow' &&
-      !hasCommunityLocaleText(listing.locales) &&
+      lacksAuthorText(listing.locales) &&
       VERSION.test(listing.version)
     ) {
       const cached = this.workflowSummaries.get(listing.id)
@@ -829,6 +832,31 @@ export class MarketCommunityService {
       ...(themeImage !== null ? { themeImage } : {}),
       ...(avatarPackPreviews ? { avatarPackPreviews } : {}),
     }
+  }
+
+  /** The listing a shared address names. Asked without the account; nothing is installed or counted. */
+  async shared(address: string): Promise<MarketSharedListing> {
+    if (!this.isCatalogEnabled()) {
+      throw new HostError('auth_required', t('marketCommunity.signedOut'))
+    }
+    return this.api(() => this.deps.call({ kind: 'shared', address }))
+  }
+
+  /** Whether this Kettu is too old for a listing's current version, from its manifest alone. */
+  async needs(id: string): Promise<CommunityNeeds> {
+    const current = this.deps.appVersion ?? ''
+    const listing = await this.listed(id)
+    const name = needsFile(listing.kind)
+    if (name === null || current === '') return { kettu: null, current }
+    const { version } = listing
+    const { files } = await this.api(() => this.deps.call({ kind: 'version', id, version }))
+    const file = files.find((item) => item.path === name)
+    if (!file || file.size > NEEDS_FILE_BYTES) return { kettu: null, current }
+    const answer = await this.api(() =>
+      this.deps.call({ kind: 'file', id, version, path: file.path }),
+    )
+    const text = utf8(Buffer.from(answer.data, 'base64'))
+    return { kettu: text === null ? null : neededKettu(listing.kind, text, current), current }
   }
 
   /**

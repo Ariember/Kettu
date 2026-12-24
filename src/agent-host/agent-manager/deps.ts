@@ -40,6 +40,7 @@ import type {
 import type { ProxyHealthMonitor } from '../proxy-health'
 import type { RegistryAgents, RegistryFetchOptions } from '../registry'
 import { QUIT_AGENT_STOP_MS } from '../quit'
+import type { HostNetwork } from '../network'
 import type { EnvironmentService } from '../shell-env'
 import { DEFAULT_SPAWN_BUSY_RETRY_DELAYS_MS } from '../spawn-retry'
 import type {
@@ -133,6 +134,8 @@ export interface AgentTimings {
   optionsMs: number
   /** How old a non-running agent's cached options may be before refreshing on demand. */
   optionsStaleMs: number
+  /** How often cached options are looked at in the background for being stale. */
+  optionsWatchMs: number
   /** Cooldown before retrying a failed or empty stale-options refresh for the same binary. */
   optionsStaleRetryMs: number
   /** How long a read of a per-session agent's own waits for its sessions that are opening. */
@@ -170,6 +173,7 @@ export const AGENT_TIMINGS: AgentTimings = {
   limitsReadMs: 90_000,
   optionsMs: 30_000,
   optionsStaleMs: 6 * 60 * 60_000,
+  optionsWatchMs: 30 * 60_000,
   optionsStaleRetryMs: 5 * 60_000,
   openingWaitMs: 30_000,
   updateViewMs: 20_000,
@@ -189,6 +193,8 @@ export interface AgentRuntime {
   readonly kettu: boolean
   /** Counts what a hidden session of Kettu's own used, for a caller that does not itself. */
   used?(turn: CollectedTurn, sessionId: string): void
+  /** Its models refused to the account signed in now, for lightweight tasks to leave out. */
+  refusedModels?(): Set<string>
 }
 
 /** What the session layer tells the agents, and hears back. */
@@ -218,11 +224,15 @@ export interface AgentSessionHooks {
   optionsMeta?(agentId: AgentId): {
     observedAt: number
     configFingerprint: string | null
+    /** The program the options were read from; null when not noted, undefined when not kept. */
+    program?: string | null
     hasModelOption?: boolean
     config?: readonly ConfigOption[]
   } | null
   /** Persists the external config fingerprint reflected in `agentId`'s cached options. */
   optionsFingerprintSeen?(agentId: AgentId, fingerprint: string): void
+  /** Persists the program `agentId`'s cached options were read from. */
+  optionsProgramSeen?(agentId: AgentId, program: string): void
   /** The config options of a hidden session in `folder`, at the agent's own values. */
   optionsSeen(
     agentId: AgentId,
@@ -230,8 +240,10 @@ export interface AgentSessionHooks {
     folder: string,
     modelLevels?: Record<string, ConfigOption | null>,
     modelSpeeds?: Record<string, ConfigOption | null>,
-    options?: { allowAgyShrink?: boolean; externalConfigChanged?: boolean },
+    options?: { allowAgyShrink?: boolean; externalConfigChanged?: boolean; keepChoices?: boolean },
   ): void
+  /** The ids of all models the agent's program names, while the kept options are a session's. */
+  modelsNamed?(agentId: AgentId, ids: readonly string[]): void
   /** Drops un-adopted prepared draft sessions for `agentId` before restarting an idle runtime. */
   dropPrepared?(agentId: AgentId): Promise<void>
   /** The agent's configuration folder was changed in Settings; it applies from its next start. */
@@ -250,6 +262,8 @@ export interface AgentManagerDeps extends DriverOverrides {
   nodeRuntime: NodeRuntime
   appVersion: string
   env: EnvironmentService
+  /** The host's way out to the internet; without one, only the environment's proxies are known. */
+  network?: HostNetwork
   diagnostics: Diagnostics
   /** Keeps an ACP agent's messages by session, for the Requests pane. */
   acpMessages?: { add(agentId: AgentId, direction: 'in' | 'out', message: unknown): void }

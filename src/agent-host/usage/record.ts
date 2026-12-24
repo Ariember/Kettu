@@ -52,7 +52,7 @@ export function recordHidden(
     tokens: turn.tokens,
     models: turn.models ?? [],
     model: turn.model,
-  }).map((row) => ({ ...row, turn: 0 }))
+  }).map((row) => ({ ...row, turn: 0, modelTurn: 0 }))
 }
 
 /**

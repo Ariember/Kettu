@@ -1153,7 +1153,7 @@ impl Workbench {
                                 running,
                                 waiting.then(|| self.waiting_label(session_ix)),
                                 t,
-                                session.host_info.turn_started_at,
+                                &session.host_info,
                             ),
                         ),
                     )
@@ -1685,7 +1685,7 @@ impl Workbench {
                     running,
                     waiting_label,
                     t,
-                    session.host_info.turn_started_at,
+                    &session.host_info,
                 ));
             }
             return div()
@@ -2153,7 +2153,7 @@ impl Workbench {
                     running,
                     waiting_label,
                     t,
-                    session.host_info.turn_started_at,
+                    &session.host_info,
                 ));
             }
             row_box = row_box.pb(px(THREAD_END_PADDING));

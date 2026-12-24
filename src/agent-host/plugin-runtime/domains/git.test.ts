@@ -127,6 +127,9 @@ describe('reading a repository', () => {
     })
     const page = await both('git.log', { ...app, all: true, limit: 1 })
     expect(await subjects({ all: true, limit: 1, cursor: page.nextCursor })).toHaveLength(1)
+    // A loop hands the last answer's cursor back, which is null before the first page.
+    expect(await subjects({ all: true, cursor: null })).toHaveLength(2)
+    expect(await both('git.changes', { ...app, cursor: null })).toMatchObject({ files })
   })
 
   it("shows no file that has not changed, nor Git's own", async () => {
@@ -389,12 +392,19 @@ describe('git.changed', () => {
     const { domain, git, parts, project, scratch, told } = await setup()
     parts.pluginHost.holders = () => ['q']
     const status = { ...(await git.status(project)), projectPath: scratch } as GitStatus
-    const inWorktreeOf = (id: string) =>
-      Object.assign(parts.sessions, { worktreeProject: () => project, list: () => [{ id }] })
+    const inWorktreeOf = (...ids: string[]) => {
+      Object.assign(parts.sessions, { worktreeProject: () => project })
+      Object.assign(parts.sessions.pluginSessions, { within: () => ids.map((id) => ({ id })) })
+    }
     inWorktreeOf('private')
     await domain.gitChanged?.(status)
+    // Nor is it named by the project its worktree lies in.
+    const { sessionFolder } = parts.sessions
+    Object.assign(parts.sessions, { sessionFolder: () => project })
+    await domain.gitChanged?.({ ...status, projectPath: project })
     expect(told).toEqual([])
-    inWorktreeOf('s1')
+    Object.assign(parts.sessions, { sessionFolder })
+    inWorktreeOf('private', 's1')
     await domain.gitChanged?.(status)
     expect(told).toMatchObject([{ name: 'git.changed', payload: { session: 's1' } }])
   })

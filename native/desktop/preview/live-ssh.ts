@@ -285,7 +285,8 @@ async function precheckVaultFile(
 ): Promise<{ ok: true; needsNoAutoMigrate: boolean } | { ok: false; code: string }> {
   const read = await readJsonFile(file)
   if (read.kind === 'missing') return { ok: true, needsNoAutoMigrate: false }
-  if (read.kind === 'unreadable') return { ok: false, code: 'ssh_vault_unreadable' }
+  if (read.kind === 'unreadable' || read.kind === 'failed')
+    return { ok: false, code: 'ssh_vault_unreadable' }
   const raw = read.value
   if (
     !isPlainObject(raw) ||
@@ -311,7 +312,8 @@ async function precheckSecretsFile(
 ): Promise<{ ok: true } | { ok: false; code: string }> {
   const read = await readJsonFile(file)
   if (read.kind === 'missing') return { ok: true }
-  if (read.kind === 'unreadable') return { ok: false, code: 'ssh_secrets_unreadable' }
+  if (read.kind === 'unreadable' || read.kind === 'failed')
+    return { ok: false, code: 'ssh_secrets_unreadable' }
   const raw = read.value
   if (
     !isPlainObject(raw) ||

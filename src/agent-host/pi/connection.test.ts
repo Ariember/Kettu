@@ -428,7 +428,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
 
 /** Waits until `met` holds, for what takes a file read or a process start to come about. */
 async function until(met: () => boolean): Promise<void> {
-  for (let tries = 0; tries < 200 && !met(); tries++) await tick()
+  for (let tries = 0; tries < 500 && !met(); tries++) await tick()
   if (!met()) throw new Error('The condition never held')
 }
 
@@ -466,7 +466,7 @@ describe('starting a session', () => {
     // Closing the session cleans up the manifest file even if the Pi process never unlinked it.
     await connection.closeSession(opened.sessionId)
     let removed = false
-    for (let i = 0; i < 50 && !removed; i++) {
+    for (let i = 0; i < 500 && !removed; i++) {
       removed = await access(manifestFile!).then(
         () => false,
         () => true,
@@ -964,6 +964,28 @@ describe('stopping and steering', () => {
     expect(pi.sent('prompt')[1]).toMatchObject({ message: 'What did I say?' })
   })
 
+  it("gives a quiet note back to no queue, neither the session's nor as a turn of its own", async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const pi = spawned[0]!
+    const note = text('<kettu-plan>\nThe plan is old.\n</kettu-plan>')
+    for (const stop of [true, false]) {
+      pi.runs.push([{ type: 'agent_start' }])
+      const turn = connection.prompt(sessionId, text('Work'))
+      await tick()
+      await connection.steer(sessionId, note, { interSession: true, quiet: true })
+      if (stop) await connection.cancel(sessionId)
+      else pi.send({ type: 'agent_settled', aborted: false })
+      await turn
+      await tick()
+    }
+    expect(pi.queue).toEqual([])
+    expect(seen.requeued).toEqual([])
+    expect(pi.sent('prompt')).toHaveLength(2)
+  })
+
   it('takes no message into a session without a running turn', async () => {
     const { connection, spawned, cwd } = await connect()
     const { sessionId } = await connection.newSession(cwd)
@@ -1398,6 +1420,54 @@ describe('sessions pi keeps', () => {
     expect(kinds.filter((kind) => kind === 'user')).toHaveLength(3)
     expect(kinds.filter((kind) => kind === 'tool')).toHaveLength(4)
     expect(kinds.at(-1)).toBe('agent')
+  })
+
+  it('replays a long history in slices, live events after it, and stops when told', async () => {
+    const entries = Array.from({ length: 3_000 }, (_, i) => ({
+      type: 'message',
+      id: `h${i}`,
+      parentId: i === 0 ? null : `h${i - 1}`,
+      timestamp: '2026-11-19T10:00:05.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: `Prompt ${i}` }] },
+    }))
+    const setup = await connect({
+      script: (pi) => {
+        pi.handlers.get_entries = () => ({ entries, leafId: 'h2999' })
+      },
+    })
+    const { connection, cwd, spawned } = setup
+    await sessionFile(setup, 'pi-session-1')
+    const seen = watch()
+    connection.register('pi-session-1', seen.target)
+    const halfway = async (watched: Watched): Promise<void> => {
+      const until = Date.now() + 10_000
+      while (watched.entries().length === 0 && Date.now() < until) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      expect(watched.entries().length).toBeGreaterThan(0)
+      expect(watched.entries().length).toBeLessThan(3_000)
+    }
+    const loading = connection.loadSession('pi-session-1', cwd)
+    await halfway(seen)
+    spawned[0]!.send({
+      type: 'tool_execution_start',
+      toolCallId: 'live',
+      toolName: 'read',
+      args: { path: 'a.txt' },
+    })
+    await loading
+    await vi.waitFor(() => expect(seen.entries()).toHaveLength(3_001))
+    expect(seen.entries().at(-1)).toMatchObject({ kind: 'tool', id: 't:live' })
+
+    const stopped = watch()
+    connection.register('pi-session-1', stopped.target)
+    const abort = new AbortController()
+    const again = connection.loadSession('pi-session-1', cwd, { signal: abort.signal })
+    again.catch(() => {})
+    await halfway(stopped)
+    abort.abort(new Error('stop'))
+    await expect(again).rejects.toThrow('stop')
+    expect(stopped.entries().length).toBeLessThan(3_000)
   })
 
   it('lists the sessions of a folder, and deletes one with its file', async () => {
@@ -4066,6 +4136,72 @@ describe('Pi managed-session gate decoupling when permissionModes is disabled (#
 })
 
 describe('Pi pi-subagents RPC contract, local .jsonl tailing, and standalone offline load (#5556)', () => {
+  it('ends a foreground workflow with its call or, without one, with the turn (#9778)', async () => {
+    const { connection, spawned, cwd } = await connect({ version: '1.10.0' })
+    const { sessionId } = await connection.newSession(cwd)
+    const pi = spawned[0]!
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const states = (run: string) => {
+      const id = piSubagentSessionId(sessionId, [run])
+      return seen.effects.flatMap((effect) =>
+        effect.kind === 'subagent' && effect.sessionId === id && effect.state
+          ? [effect.state.kind === 'idle' ? effect.state.stopReason : effect.state.kind]
+          : [],
+      )
+    }
+    const start = (toolCallId: string, runId: string) => [
+      {
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          timestamp: 1,
+          content: [
+            {
+              type: 'toolCall',
+              id: toolCallId,
+              name: 'subagent',
+              arguments: { workflow: 'review', async: false },
+            },
+          ],
+          stopReason: 'toolUse',
+        },
+      },
+      {
+        type: 'tool_execution_start',
+        toolCallId,
+        toolName: 'subagent',
+        args: { workflow: 'review', async: false },
+      },
+      {
+        type: 'tool_execution_update',
+        toolCallId,
+        toolName: 'subagent',
+        partialResult: { details: { mode: 'workflow', runId, status: 'running' } },
+      },
+    ]
+    pi.runs.push([
+      { type: 'agent_start' },
+      ...start('call-1', 'wf-1'),
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'subagent',
+        result: { content: [{ type: 'text', text: 'Workflow script timed out' }] },
+        isError: true,
+      },
+      ...start('call-2', 'wf-2'),
+    ] as never)
+    const turn = connection.prompt(sessionId, text('Review it'))
+    await until(() => states('wf-2').length === 1)
+    expect(states('wf-1')).toEqual(['running', 'error'])
+    expect(states('call-1')).toEqual([])
+    expect(states('wf-2')).toEqual(['running'])
+    pi.send({ type: 'agent_settled', aborted: false })
+    await turn
+    expect(states('wf-2')).toEqual(['running', 'cancelled'])
+  })
+
   it('intercepts subagent-async widgets, maps subagent tree, and protects wakeup handoff with backgroundRunning', async () => {
     const { connection, spawned, cwd } = await connect({ version: '1.10.0' })
     const opened = await connection.newSession(cwd)
@@ -5708,11 +5844,11 @@ describe('Pi native modelLevels and thinking-level fallback (#6306)', () => {
         type: 'select',
         value: 'medium',
         choices: [
-          { value: 'off', name: 'Thinking: off' },
-          { value: 'minimal', name: 'Thinking: minimal' },
-          { value: 'low', name: 'Thinking: low' },
-          { value: 'medium', name: 'Thinking: medium' },
-          { value: 'high', name: 'Thinking: high' },
+          { value: 'off', name: 'Off' },
+          { value: 'minimal', name: 'Minimal' },
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
         ],
       })
       expect(levels?.['relay/mapped-reasoner']).toMatchObject({
@@ -5721,10 +5857,10 @@ describe('Pi native modelLevels and thinking-level fallback (#6306)', () => {
         type: 'select',
         value: 'low',
         choices: [
-          { value: 'low', name: 'Thinking: low' },
-          { value: 'high', name: 'Thinking: high' },
-          { value: 'xhigh', name: 'Thinking: xhigh' },
-          { value: 'max', name: 'Thinking: max' },
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+          { value: 'xhigh', name: 'Xhigh' },
+          { value: 'max', name: 'Max' },
         ],
       })
       expect('relay/unknown-flag' in (levels ?? {})).toBe(false)

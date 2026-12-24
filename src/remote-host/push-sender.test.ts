@@ -4,6 +4,7 @@ import { currentPrimitives } from '@shared/remote/primitives'
 import {
   DEFAULT_CHOICES,
   LIVE_ACTIVITY_V2,
+  LIVE_ACTIVITY_V3,
   decodeSealed,
   encodeSealed,
   openPush,
@@ -21,6 +22,7 @@ import {
 } from '@shared/remote/relay'
 import type { PushJob } from './notifier'
 import {
+  ACTIVE_ACTIVITY_STALE_S,
   ENDED_ACTIVITY_STALE_S,
   ERROR_ACTIVITY_STALE_S,
   IMPORTANT_ALERT_TTL_S,
@@ -1207,7 +1209,7 @@ describe('sending a push', () => {
     expect(await openPush(decodeSealed(alertPush.sealed)!, dedicated)).toBeNull()
   })
 
-  it('preserves requestId, actions, and quickOptions under graduated compression when body is long', async () => {
+  it('keeps requestId and the options of a question when a long body is cut, but no Allow', async () => {
     const updateToken = 'c3'.repeat(32)
     const t = await setup([200], {
       target: {
@@ -1265,9 +1267,184 @@ describe('sending a push', () => {
     expect(content).toMatchObject({
       kind: 'waiting',
       requestId: 'req-cjk-1',
-      actions: { allow: { optionId: 'allow-1' }, deny: { optionId: 'deny-1' } },
       quickOptions: { target: 'question', total: 3 },
     })
+    // What it would allow is not all there to read.
+    expect(content).not.toHaveProperty('actions')
     expect((content as { quickOptions?: { items: unknown[] } }).quickOptions?.items).toHaveLength(3)
+  })
+
+  it('tells of background tasks only a phone app that knows them, with details off too', async () => {
+    const send = async (version: number, details: boolean) => {
+      const t = await setup([200], {
+        target: {
+          apns: { token: DEVICE_TOKEN, environment: 'sandbox' },
+          activity: { update: 'c3'.repeat(32), version },
+        },
+        choices: { ...DEFAULT_CHOICES, details },
+      })
+      t.sender.send({
+        deviceId: 'phone',
+        subject: 'activity',
+        type: 'activity',
+        action: 'update',
+        count: 0,
+        sessionId: 's-1',
+        title: 'Build it',
+        payload: {
+          kind: 'turn-ended',
+          sessionId: 's-1',
+          title: 'Build it',
+          body: 'Started the build',
+          waitsOnBackground: true,
+          backgroundTasks: 2,
+        },
+      })
+      return t
+    }
+    const shown = await send(LIVE_ACTIVITY_V3, true)
+    await shown.finished
+    expect(await opened(shown, shown.requests[0]!.body)).toMatchObject({
+      kind: 'turn-ended',
+      title: 'Build it',
+      body: 'Started the build',
+      waitsOnBackground: true,
+      backgroundTasks: 2,
+    })
+    expect(parsePushRequest(shown.requests[0]!.body)?.push).toMatchObject({
+      staleAfter: ACTIVE_ACTIVITY_STALE_S,
+    })
+
+    const hidden = await send(LIVE_ACTIVITY_V3, false)
+    await hidden.finished
+    const content = await opened(hidden, hidden.requests[0]!.body)
+    expect(content).toMatchObject({ redacted: true, waitsOnBackground: true, backgroundTasks: 2 })
+    expect(content).not.toHaveProperty('title')
+    expect(content).not.toHaveProperty('body')
+
+    const older = await send(LIVE_ACTIVITY_V2, true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(older.requests).toEqual([])
+    for (const t of [shown, hidden, older]) t.sender.stop()
+  })
+
+  it('sends the answers that allow a request only with its whole text', async () => {
+    const quickOptions = {
+      target: 'permission' as const,
+      total: 3,
+      questionCount: 1,
+      multiSelect: false,
+      items: [{ id: 'allow', label: 'Allow', style: 'allow' as const }],
+    }
+    const actions = { allow: { optionId: 'allow', label: 'Allow' } }
+    const sent = async (body: string) => {
+      const t = await setup([200])
+      t.sender.send({
+        deviceId: 'phone',
+        subject: 's1',
+        type: 'alert',
+        title: 'Build',
+        body,
+        event: { kind: 'permission', sessionId: 's1', requestId: 'r1', actions, quickOptions },
+      })
+      await t.finished
+      return opened(t, t.requests[0]!.body)
+    }
+    expect(await sent('Wants to run ls')).toMatchObject({ requestId: 'r1', actions, quickOptions })
+    const cut = await sent(`Wants to run ${'x'.repeat(500)}`)
+    expect(cut).toMatchObject({ requestId: 'r1' })
+    expect(cut).not.toHaveProperty('actions')
+    expect(cut).not.toHaveProperty('quickOptions')
+  })
+
+  it('sends what a text is made of beside it, and leaves that out before any of the text', async () => {
+    const actions = { allow: { optionId: 'allow', label: 'Allow' } }
+    const sent = async (
+      event: Extract<PushJob, { type: 'alert' }>['event'],
+      body: string,
+      details = true,
+    ) => {
+      const t = await setup([200], { choices: { ...DEFAULT_CHOICES, details } })
+      t.sender.send({
+        deviceId: 'phone',
+        subject: 's1',
+        type: 'alert',
+        title: 'Build',
+        body,
+        event,
+      })
+      await t.finished
+      return opened(t, t.requests[0]!.body)
+    }
+    const asks = (command: string) => ({
+      kind: 'permission' as const,
+      sessionId: 's1',
+      requestId: 'r1',
+      actions,
+      parts: { kind: 'run' as const, command },
+    })
+    expect(await sent(asks('ls'), 'Wants to run ls')).toMatchObject({
+      body: 'Wants to run ls',
+      actions,
+      parts: { kind: 'run', command: 'ls' },
+    })
+    expect(await sent(asks('ls'), 'Wants to run ls', false)).not.toHaveProperty('parts')
+
+    // Three bytes a character: the text fits once, not twice.
+    const long = '\u4e2d'.repeat(380)
+    const asked = await sent(asks(long), `Wants to run ${long}`)
+    expect(asked).toMatchObject({ body: `Wants to run ${long}`, actions })
+    expect(asked).not.toHaveProperty('parts')
+
+    const ended = await sent(
+      {
+        kind: 'turn-ended',
+        sessionId: 's1',
+        parts: { kind: 'turn-ended', session: 'Build', done: true, reply: long, changedFiles: 2 },
+      },
+      `${long} 2 files changed.`,
+    )
+    expect(ended).toMatchObject({ body: `${long} 2 files changed.` })
+    expect(ended).toHaveProperty('parts', {
+      kind: 'turn-ended',
+      session: 'Build',
+      done: true,
+      changedFiles: 2,
+    })
+  })
+
+  it('leaves what a request is made of out of a Live Activity before it cuts the text', async () => {
+    const sent = async (command: string) => {
+      const t = await setup([200], {
+        target: {
+          apns: { token: DEVICE_TOKEN, environment: 'sandbox' },
+          activity: { update: 'c3'.repeat(32), version: LIVE_ACTIVITY_V2 },
+        },
+      })
+      t.sender.send({
+        deviceId: 'phone',
+        subject: 'activity',
+        type: 'activity',
+        action: 'update',
+        count: 1,
+        sessionId: 's1',
+        title: 'Build',
+        payload: {
+          kind: 'waiting',
+          count: 1,
+          sessionId: 's1',
+          title: 'Build',
+          body: `Wants to run ${command}`,
+          parts: { kind: 'run', command },
+        },
+      })
+      await t.finished
+      return opened(t, t.requests[0]!.body)
+    }
+    expect(await sent('ls')).toMatchObject({ parts: { kind: 'run', command: 'ls' } })
+    const long = '\u4e2d'.repeat(380)
+    const cut = await sent(long)
+    expect(cut).toMatchObject({ body: `Wants to run ${long}` })
+    expect(cut).not.toHaveProperty('parts')
   })
 })

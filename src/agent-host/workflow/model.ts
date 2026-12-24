@@ -44,8 +44,10 @@ import {
   type TaskStatus,
   type TaskStepModelPolicy,
 } from '@shared/workflow'
+import type { WorktreeHold } from '@shared/git'
 import type { AgentId } from '@shared/thread'
 import type { WorktreeRecord } from '../storage'
+import { isRemoteLaunch, type RemoteLaunch } from './remote-launch'
 
 export const TASK_ID = /^t-[0-9a-f]{12}$/
 
@@ -58,6 +60,8 @@ export interface LaneRecord {
   /** The commit a parallel branch's worktree is cut from when its first step starts. */
   base: string | null
   state: 'open' | 'merged' | 'abandoned' | 'removed'
+  /** Why its worktree is still there although the branch is done with. */
+  kept?: WorktreeHold[]
   createdAt: number
 }
 
@@ -118,6 +122,13 @@ export interface RoundRecord {
   asking: boolean
   /** 仅 interactive 步骤：Agent 已正常结束本轮回复，正在等待用户在会话内继续多轮对话。 */
   awaitingUser?: boolean
+  /** What its agent asked the user; the round waits for the answer, also over a restart. */
+  question?: string
+  /**
+   * When the turn that asked it ended, by the clock of the paired computer it ran on; absent for a
+   * step here and from a round stored before 0.1.104.
+   */
+  askedAt?: number
   /** True while this round is gracefully paused because the task's global circuit breaker tripped. */
   pausedByCircuitBreaker?: boolean
   /** Lanes still to merge into its folder at a join, the files in conflict, or why it failed. */
@@ -126,6 +137,8 @@ export interface RoundRecord {
   pathBase?: PathBase[]
   /** The paired computer recorded the files again for this round, which reuses its session. */
   pathsRecorded?: boolean
+  /** Its start on the paired computer, until that is answered. */
+  launch?: RemoteLaunch
   /** It was reminded once to report or pick after a turn ended without it. */
   reminded: boolean
   /** A turn started in its session since it began or was reminded. */
@@ -163,6 +176,8 @@ export interface WaitingRecord {
   /** Optional structured user input carried from a retrigger into the next round. */
   userInput?: StepUserInput | null
   blocked: BlockedReason | null
+  /** The start of its last round on a paired computer, which got no answer and may have arrived. */
+  launch?: RemoteLaunch
   /** The round whose agent picks who does it, while it has not. */
   picker: string | null
 }
@@ -227,6 +242,8 @@ export interface TaskRecord {
     lane: string
     conflicts: string[]
     error: string | null
+    /** The round's agent was told to resolve it; the user is asked only once that agent stops. */
+    byAgent?: boolean
   } | null
   /** It needed the person when last looked at, so a notification went out. */
   needing: boolean
@@ -444,6 +461,8 @@ function isRound(value: unknown): value is RoundRecord {
       (isRecord(stuck) && isString(stuck.reason) && isNullableString(stuck.detail))) &&
     typeof value.asking === 'boolean' &&
     (value.awaitingUser === undefined || typeof value.awaitingUser === 'boolean') &&
+    (value.question === undefined || isString(value.question)) &&
+    (value.askedAt === undefined || isTime(value.askedAt)) &&
     (value.pausedByCircuitBreaker === undefined ||
       typeof value.pausedByCircuitBreaker === 'boolean') &&
     (merge === null ||
@@ -453,6 +472,7 @@ function isRound(value: unknown): value is RoundRecord {
         isNullableString(merge.error))) &&
     (value.pathBase === undefined || isPathBases(value.pathBase)) &&
     (value.pathsRecorded === undefined || typeof value.pathsRecorded === 'boolean') &&
+    (value.launch === undefined || isRemoteLaunch(value.launch)) &&
     typeof value.reminded === 'boolean' &&
     typeof value.turned === 'boolean' &&
     (picks === null ||
@@ -485,6 +505,7 @@ function isWaiting(value: unknown): value is WaitingRecord {
       value.userInput === null ||
       isStepUserInput(value.userInput)) &&
     (value.blocked === null || isBlocked(value.blocked)) &&
+    (value.launch === undefined || isRemoteLaunch(value.launch)) &&
     isNullableString(value.picker)
   )
 }

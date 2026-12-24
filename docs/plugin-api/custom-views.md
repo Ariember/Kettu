@@ -108,7 +108,7 @@ The page's `kettu` is not the script's: it has no `kettu.call`.
 | In the page                                | Meaning                                                                                                          |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | `kettu.view`, `kettu.params`               | The view it is, and what it was opened with.                                                                     |
-| `kettu.locale`, `kettu.onLocale(listener)` | The language of the interface, and each change of it. It is also the `lang` of the page.                         |
+| `kettu.locale`, `kettu.onLocale(listener)` | The language of the app the page is in, and each change of it. It is also the `lang` of the page.                |
 | `kettu.theme`, `kettu.onTheme(listener)`   | `mode` (`light` or `dark`) and `tokens`, and each change of them.                                                |
 | `kettu.postMessage(message)`               | Tells the script something, as `ui.message`.                                                                     |
 | `kettu.onMessage(listener)`                | Hears what the script says with `ui.postMessage`. What came before the first listener is kept for it, up to 100. |
@@ -131,7 +131,7 @@ What a page said. It needs no permission and no entry under `events`, and it wak
 | `message` | JSON                     | What the page said.                                                                                           |
 | `frame`   | `string`                 | This one page, for an answer to it alone. It lasts as long as the page is open.                               |
 | `params`  | `Record<string, string>` | What it was opened with.                                                                                      |
-| `locale`  | `string`                 | The language of the interface.                                                                                |
+| `locale`  | `string`                 | [The language of the app that asks](./views.md#the-language-of-the-app-that-asks), when the page said it.     |
 | `subject` | `object`                 | In a [slot](./slots.md#views-in-slots): the card, file, code block or call of a tool the page is shown for.   |
 | `context` | `object`                 | Only with `sessions.summary`: [the session and project](./views.md#what-a-view-is-shown-beside) it is beside. |
 
@@ -193,11 +193,13 @@ button:focus-visible {
 | Keep anything: cookies, `localStorage`, IndexedDB | The script's `storage`                                                                                                                       |
 | Use the clipboard, camera, location, downloads    | —                                                                                                                                            |
 | `alert`, `confirm`, `prompt`, `print`             | A dialog of its own: `<dialog>` works                                                                                                        |
-| Hold frames, workers or plugins                   | —                                                                                                                                            |
+| Hold frames, workers or plugins                   | Nothing: `<iframe>`, `<frame>`, `<object>` and `<embed>` are not there, however they are made                                                |
 | Run text as code: `eval`, `new Function`          | A build of a library that does without                                                                                                       |
 | Have its form sent                                | A `submit` listener works as usual; send the values with `kettu.postMessage`                                                                 |
 
-`innerHTML` and the like work, except for text with the word `srcdoc` in it. What was blocked, and every error the page does not catch, is in the plugin's log, on its page in the Marketplace.
+From Kettu 0.1.99 a page has no frame at all, not even an empty one. Such a tag in its HTML is shown as text, and `document.createElement('iframe')`, `innerHTML` with such a tag and a class that extends such an element throw an error. Put what you would show in a frame into an element or a shadow root. A library that makes a hidden frame, to measure a size for one, needs another way: `ResizeObserver` works.
+
+`innerHTML` and the like work, except for text with such a tag or the word `srcdoc` in it. What was blocked, and every error the page does not catch, is in the plugin's log, on its page in the Marketplace.
 
 ## Keyboard
 
@@ -212,6 +214,7 @@ In the desktop app Kettu's shortcuts work while the page has the keyboard, and t
 | The desktop app, also for a plugin on another computer              | The page                                 |
 | Kettu in a browser                                                  | The page                                 |
 | A browser without Trusted Types, such as an older Safari or Firefox | The `fallback`, with a line that says so |
+| Kettu in a browser, served by an older relay of your own            | The `fallback`, with a line that says so |
 | An older version of the app, a phone app                            | The `fallback`                           |
 
 Where the `fallback` is shown the script gets `view.data` and `view.action` with the fallback's id, as if the user had opened that view.
@@ -223,11 +226,13 @@ In a browser a page can read the address Kettu is open at. It cannot connect to 
 | What                                     | At most                              |
 | ---------------------------------------- | ------------------------------------ |
 | The files in `sh.kettu/ui/` together     | 5 MB; a larger package is refused    |
-| A page with everything it uses put in it | 8 MB                                 |
+| A page with everything it uses put in it | 8 MB, with a file counted each time  |
 | One message, either way                  | 1 MB of JSON                         |
 | Messages of a page                       | 50 in a second, after 200 at once    |
 | Messages of a page that are not answered | 100                                  |
 | Said to a plugin's pages, or by one page | 4 MB in a second, after 8 MB at once |
+
+From Kettu 0.1.99 the 8 MB count while the page is put together, and it stops there: a file that is named a hundred times is in the page a hundred times. The same goes for modules or stylesheets that import each other so many times that the page takes too much work. Such a page is not shown, and the view and the plugin's log say why. Bundle the scripts of a large page into one.
 
 Kettu closes a page that sends more than that, that does not answer for about 20 seconds because a loop of its own is running, or that goes to another address, and says why where it was, with a button that opens it again. Nothing else of the plugin stops.
 

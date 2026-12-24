@@ -1,6 +1,6 @@
 //! Incremental Antigravity conversation scans. Each scan reads a single
 //! SQLite snapshot. Custom host key functions receive compact steps before deduplication.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
 use napi::bindgen_prelude::{Env, Error, PromiseRaw, Result};
@@ -217,6 +217,7 @@ struct Cursor {
     v: u8,
     last_step_idx: i64,
     step_count: i64,
+    total_steps: i64,
     last_gen_idx: i64,
     gen_count: i64,
     last_resolved_model: Option<String>,
@@ -291,8 +292,9 @@ impl Snapshot {
         !prev.has_unresolved
             && prev.step_count >= 0
             && prev.gen_count >= 0
-            && prev.v == 1
-            && self.step_count >= prev.step_count
+            && prev.v == 2
+            && prev.total_steps >= prev.step_count
+            && self.step_count >= prev.total_steps
             && self.last_step_idx >= prev.last_step_idx
             && self.gen_count >= prev.gen_count
             && self.last_gen_idx >= prev.last_gen_idx
@@ -358,6 +360,18 @@ fn read_generation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Generatio
         .and_then(|bytes| generation(bytes, Detail::Usage)))
 }
 
+// Antigravity can fill a model step's usage in place after inserting later steps.
+// Keep a bounded window of potential resume points before these pending calls.
+const MAX_REREAD_STEPS: i64 = 500;
+const STOPPED_AFTER_MS: f64 = 10.0 * 60_000.0;
+
+#[derive(Clone, Copy)]
+struct StepMark {
+    idx: i64,
+    count: i64,
+    used: usize,
+}
+
 fn scan(
     db: &Connection,
     req: &NativeAgyConversationRequest,
@@ -366,7 +380,7 @@ fn scan(
 ) -> rusqlite::Result<Option<NativeAgyConversation>> {
     let incremental = previous.is_some();
     let mut cursor = previous.unwrap_or_else(|| Cursor {
-        v: 1,
+        v: 2,
         last_step_idx: -1,
         last_gen_idx: -1,
         project: req.project.clone(),
@@ -395,14 +409,35 @@ fn scan(
     }
 
     let mut steps = Vec::new();
-    let mut count = cursor.step_count;
+    let mut mark = StepMark {
+        idx: cursor.last_step_idx,
+        count: cursor.step_count,
+        used: 0,
+    };
+    let mut waiting = VecDeque::<StepMark>::new();
     let mut missing_gen = false;
-    let mut query = db.prepare(
-        "SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL ORDER BY idx",
+    // Some older stores only have metadata and no step type.
+    let has_type: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('steps') WHERE name='step_type' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
     )?;
+    let mut query = db.prepare(if has_type {
+        "SELECT idx, metadata, step_type FROM steps WHERE idx > ? AND metadata IS NOT NULL ORDER BY idx"
+    } else {
+        "SELECT idx, metadata, NULL FROM steps WHERE idx > ? AND metadata IS NOT NULL ORDER BY idx"
+    })?;
     let mut rows = query.query([cursor.last_step_idx])?;
     while let Some(row) = rows.next()? {
-        count += 1;
+        let before = mark;
+        mark.idx = row.get(0)?;
+        mark.count += 1;
+        while waiting
+            .front()
+            .is_some_and(|first| mark.count - first.count > MAX_REREAD_STEPS)
+        {
+            waiting.pop_front();
+        }
         let Ok(raw) = row.get_ref(1)?.as_blob() else {
             continue;
         };
@@ -411,8 +446,16 @@ fn scan(
             .origin_cascade_id
             .as_deref()
             .is_some_and(|id| id != req.session_id)
-            || decoded.model_usage.is_none()
         {
+            continue;
+        }
+        if !decoded.model_usage.as_ref().is_some_and(|usage| {
+            usage.input_tokens > 0.0 || usage.output_tokens > 0.0 || usage.cache_read_tokens > 0.0
+        }) {
+            // PLANNER_RESPONSE and CHECKPOINT can still receive usage. Tool steps cannot.
+            if matches!(row.get_ref(2)?.as_i64(), Ok(15 | 23)) {
+                waiting.push_back(before);
+            }
             continue;
         }
         // Proto3 omits the default index on the first call. An incremental
@@ -434,11 +477,15 @@ fn scan(
         let pending =
             candidate.is_none() && (decoded.gen_metadata_idx.is_some() || snapshot.gen_count == 0);
         if let Some(input) = extract(decoded, candidate, &cursor.placeholders, req.fallback_at) {
+            if input.at <= req.fallback_at - STOPPED_AFTER_MS {
+                waiting.clear();
+            }
+            mark.used += 1;
             missing_gen |= pending;
             steps.push(input);
         }
     }
-    if incremental && count != snapshot.step_count {
+    if incremental && mark.count != snapshot.step_count {
         return Ok(None);
     }
 
@@ -472,12 +519,21 @@ fn scan(
             req.key_prefix.clone(),
         )
     };
-    cursor.step_count = snapshot.step_count;
+    let resume = waiting.front().copied().unwrap_or(mark);
+    cursor.step_count = resume.count;
+    cursor.total_steps = snapshot.step_count;
     cursor.gen_count = snapshot.gen_count;
-    cursor.last_step_idx = snapshot.last_step_idx;
+    cursor.last_step_idx = resume.idx;
     cursor.last_gen_idx = snapshot.last_gen_idx;
-    if let Some(model) = &usage.last_resolved_model {
-        cursor.last_resolved_model = Some(model.clone());
+    // A later model switch must not change the seed for a pending step.
+    if let Some(row) = usage
+        .rows
+        .iter()
+        .take(resume.used)
+        .rev()
+        .find(|row| !row.model.is_empty() && !is_agy_placeholder_model(&row.model))
+    {
+        cursor.last_resolved_model = Some(row.model.clone());
     }
     cursor.has_unresolved = missing_gen || usage.has_unresolved;
     cursor.has_inferred_steps |= usage.has_inferred_steps;

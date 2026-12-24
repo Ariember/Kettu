@@ -8,7 +8,8 @@ import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { getEnv } from '../../find-command'
-import { unchanged } from '../lines'
+import { FailedReads, isTooLarge } from '../failed-reads'
+import { MAX_INFLATED, TooLargeError, unchanged } from '../lines'
 import type { LogReader, ScanContext } from '../model'
 import {
   type NativeCodexTokens,
@@ -49,12 +50,13 @@ interface Scan {
   readonly agentId: AgentId
   readonly ctx: ScanContext
   readonly index: ReadonlyMap<string, readonly Rollout[]>
+  readonly rollout: typeof scanCodexRolloutNative
   timeline(file: Rollout): Promise<Timeline>
 }
 
 /** A rollout that cannot be read correctly yet; it is tried again at a later scan. */
 class Deferral extends Error {
-  /** Thread ids whose files decide the outcome; null to try again at every scan. */
+  /** Thread ids whose files decide the outcome; null to try again after a while. */
   readonly deps: readonly (string | null)[] | null
 
   constructor(reason: string, deps: readonly (string | null)[] | null) {
@@ -97,9 +99,14 @@ function resolveExtraCodexRoots(
   return { homes, directDirs }
 }
 
-export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
+export function createCodexReader(
+  agentId: AgentId = 'codex',
+  logs = { rollout: scanCodexRolloutNative, timeline: scanCodexTimelineNative },
+): LogReader {
   // A deferred rollout is read again only once it or the files it waits on change.
   const deferred = new Map<string, Deferred>()
+  const failed = new FailedReads()
+  const failedParents = new FailedReads()
   const resolveHomes = (
     env: ScanContext['env'],
     home: string,
@@ -132,7 +139,7 @@ export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
       for (const d of directDirs) list.push(d)
       return [...new Set(list)]
     },
-    forAgent: (id) => createCodexReader(id),
+    forAgent: (id) => createCodexReader(id, logs),
     async scan(ctx) {
       const { homes, directDirs } = resolveHomes(
         ctx.env,
@@ -163,9 +170,10 @@ export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
       const toRead = picked.filter((file) => {
         const rawCursor = ctx.cursor(codexCursorId(agentId, file.name))
         const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
-        if (unchanged(cursor, file.size, file.mtimeNs) && hasCurrentState(cursor?.state ?? null)) {
+        if (unchanged(cursor, file.size, file.mtimeNs) && currentState(cursor?.state ?? null)) {
           return false
         }
+        if (failed.waits(file.path, file)) return false
         const memo = deferred.get(file.path)
         return !(
           memo &&
@@ -181,14 +189,28 @@ export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
       )
 
       const timelines = new Map<string, Promise<Timeline>>()
+      const load = async (file: Rollout): Promise<Timeline> => {
+        failedParents.recall(file.path, file)
+        const cursor = ctx.cursor(codexCursorId(agentId, file.name))
+        const known = cursor?.agentId === agentId && unchanged(cursor, file.size, file.mtimeNs)
+        try {
+          // The prefix already counted cannot establish a fork's full replay history.
+          if (known && currentState(cursor.state)?.cut) throw new TooLargeError(MAX_INFLATED)
+          return await loadTimeline(file.path, ctx.signal, logs.timeline)
+        } catch (error) {
+          if (!ctx.signal.aborted) await failedParents.add(file.path, error, file)
+          throw error
+        }
+      }
       const scan: Scan = {
         agentId,
         ctx,
         index,
+        rollout: logs.rollout,
         timeline(file) {
           let timeline = timelines.get(file.path)
           if (!timeline) {
-            timeline = loadTimeline(file.path, ctx.signal)
+            timeline = load(file)
             timelines.set(file.path, timeline)
           }
           return timeline
@@ -207,9 +229,15 @@ export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
               const { size, mtimeNs, ino } = file
               const memo = { size, mtimeNs, ino, deps: error.deps }
               deferred.set(file.path, { ...memo, fingerprint: fingerprint(index, error.deps) })
-            } else deferred.delete(file.path)
+            } else {
+              deferred.delete(file.path)
+              await failed.add(file.path, error, file)
+            }
             ctx.log('info', `Codex rollout ${file.path} is left for a later scan: ${error.message}`)
-          } else ctx.log('warn', `Cannot read Codex rollout ${file.path}: ${message(error)}`)
+          } else {
+            await failed.add(file.path, error, file)
+            ctx.log('warn', `Cannot read Codex rollout ${file.path}: ${message(error)}`)
+          }
         }
         ctx.done(file.size)
       }
@@ -265,7 +293,7 @@ async function readRollout(file: Rollout, scan: Scan): Promise<void> {
   const cursorId = codexCursorId(agentId, file.name)
   const rawCursor = ctx.cursor(cursorId)
   const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
-  const outcome = await scanCodexRolloutNative(
+  const outcome = await scan.rollout(
     {
       path: file.path,
       agentId,
@@ -286,6 +314,9 @@ async function readRollout(file: Rollout, scan: Scan): Promise<void> {
     throw new Deferral(outcome.reason, outcome.deps)
   }
 
+  if (file.compressed && currentState(outcome.stateJson)?.cut) {
+    ctx.log('warn', `Codex rollout ${file.path} is too large; only its start is counted`)
+  }
   ctx.commit(outcome.rows, {
     id: cursorId,
     agentId,
@@ -297,12 +328,13 @@ async function readRollout(file: Rollout, scan: Scan): Promise<void> {
   })
 }
 
-function hasCurrentState(text: string | null): boolean {
-  if (!text) return false
+function currentState(text: string | null): Json | null {
+  if (!text) return null
   try {
-    return asObject(JSON.parse(text))?.v === STATE_VERSION
+    const state = asObject(JSON.parse(text))
+    return state?.v === STATE_VERSION ? state : null
   } catch {
-    return false
+    return null
   }
 }
 
@@ -324,7 +356,7 @@ async function continuationBaseline(
       try {
         timeline = await scan.timeline(page)
       } catch (error) {
-        throw new Deferral(`cannot read the page before it, ${page.path}: ${message(error)}`, deps)
+        throw unreadable(`the page before it, ${page.path}`, error, deps)
       }
       if (timeline.highWater) return timeline.highWater
     }
@@ -360,7 +392,7 @@ async function parentSignatures(parentId: string, cutoff: bigint, scan: Scan): P
     try {
       timeline = await scan.timeline(candidate)
     } catch (error) {
-      throw new Deferral(`cannot read its parent ${candidate.path}: ${message(error)}`, null)
+      throw unreadable(`its parent ${candidate.path}`, error, deps)
     }
     untimed ||= timeline.untimed
     const copy = segments.find((segment) => segment.rolloutId === candidate.rolloutId)
@@ -398,9 +430,17 @@ function before(timeline: Timeline, cutoff: bigint): string[] {
   return timeline.events.filter((event) => event.at <= cutoff).map((event) => event.sig)
 }
 
+function unreadable(what: string, error: unknown, deps: readonly (string | null)[]): Deferral {
+  return new Deferral(`cannot read ${what}: ${message(error)}`, isTooLarge(error) ? deps : null)
+}
+
 /** A parent's token events and its latest time, read in full since times need not be in order. */
-async function loadTimeline(file: string, signal: AbortSignal): Promise<Timeline> {
-  const res = await scanCodexTimelineNative({ path: file }, signal)
+async function loadTimeline(
+  file: string,
+  signal: AbortSignal,
+  read: typeof scanCodexTimelineNative,
+): Promise<Timeline> {
+  const res = await read({ path: file }, signal)
   return {
     events: res.events.map((ev) => ({ at: BigInt(ev.atNs), sig: ev.sig })),
     maxAt: res.maxAtNs !== null ? BigInt(res.maxAtNs) : null,

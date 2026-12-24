@@ -127,7 +127,7 @@ import {
   antigravityTierSignIn,
   parseAntigravityAcpUsage,
 } from '../vendor-usage/antigravity'
-import { AcpMetrics } from './acp-metrics'
+import { AcpMetrics, type RequestLog } from './acp-metrics'
 import { geminiOAuthAuthError, inspectGeminiSavedAuth } from './gemini-auth'
 import {
   GOOSE_SESSION_UPDATE,
@@ -551,8 +551,12 @@ export interface AcpOptions {
    * read under it, and its print mode runs with it as the home folder.
    */
   home?: string
+  /** An administrator's agy settings file elsewhere than its usual place, injectable for tests. */
+  agyAdminSettings?: string
   /** 读取 agy transcript 单步用量的函数，便于单元测试注入。 */
   agyStepReader?: AgyStepReader
+  /** The agent's own record of its model requests, for one that reports only a turn's total. */
+  requestLog?: RequestLog
   /** agy 上下文定义估算器，便于单元测试注入。 */
   agyContext?: AgyContextEstimator
   /** Optional agy transcript tail reader for background-wait detection, injectable for tests. */
@@ -1101,6 +1105,7 @@ export class AcpConnection implements AgentConnection {
   private readonly sessionModelConfigs = new Map<string, ConfigOption[]>()
   /** Latest Hermes `config.yaml` model option read for this connection. */
   private hermesConfigOption: ConfigOption | null = null
+  private hermesProviderKeys: ReadonlyMap<string, string> | undefined
   /** Per-session serialization tail for config mutations and agy access restarts. */
   private readonly configQueues = new Map<string, Promise<void>>()
   /** 正在执行 `session/prompt` 前置准备（配置等待、模型校验、指标基线预热）的待发送回合守卫集合（按 sessionId 索引）。 */
@@ -1111,7 +1116,7 @@ export class AcpConnection implements AgentConnection {
   private readonly agySessionGrants = new Map<string, AgySessionGrants>()
   /** agy 用户 settings.json 中 permissions.ask 规则缓存（按文件 mtime 自动刷新）。 */
   private readonly agyUserAskRules = new AgyUserAskRules()
-  private readonly agyAskPolicies = new AgyAskPolicies()
+  private readonly agyAskPolicies: AgyAskPolicies
   /** The prompts of each agy turn running, for an agy that takes a message into one. */
   private readonly chains = new Map<string, PromptChain>()
   /** agy's commands, by session: the turn's, and those that outlived theirs. */
@@ -1245,6 +1250,13 @@ export class AcpConnection implements AgentConnection {
     private readonly transport: AcpTransport,
     private readonly hooks: AcpHooks,
   ) {
+    this.agyAskPolicies = new AgyAskPolicies({
+      home: hooks.home,
+      adminFile: hooks.agyAdminSettings,
+      platform: hooks.platform,
+      env: hooks.env,
+      log: (message) => hooks.log('warn', message),
+    })
     const app = client({ name: 'Kettu' })
       .onNotification(methods.client.session.update, (ctx) => {
         this.openAsks.ended(ctx.params.sessionId, ctx.params.update)
@@ -1296,8 +1308,10 @@ export class AcpConnection implements AgentConnection {
         let agyDecision: ReturnType<typeof evaluateAgyPermission> | null = null
         let agyGrants: AgySessionGrants | undefined
         let agyMcp: AgyMcpIdentity | null | undefined
-        // What the user's own agy settings want asked, which nothing saved in Kettu may answer.
+        // What agy's settings want asked, which nothing saved in Kettu may answer.
         let agyAsks = { ask: false, rule: false }
+        // The same for managed Auto, which keeps to these settings whatever agy's version.
+        let autoAsks = agyAsks
 
         if (this.agy) {
           await this.readAgyConfigServers()
@@ -1323,27 +1337,35 @@ export class AcpConnection implements AgentConnection {
                 ? 'posix'
                 : 'powershell'
               : 'posix'
-          if (!fullAccess && askRulesWin(this.version)) {
-            agyAsks = mustAsk(asked, await this.agyAskPolicies.read(this.hooks.home), {
+          const rulesWin = askRulesWin(this.version)
+          if (!fullAccess && (autoMode || rulesWin)) {
+            const asks = mustAsk(asked, await this.agyAskPolicies.read(), {
               cwd,
               platform: evalPlatform,
               mcp: agyMcp,
             })
+            if (rulesWin) agyAsks = asks
+            if (autoMode) autoAsks = asks
+          }
+          const evalContext = {
+            cwd,
+            autoMode,
+            allowed: this.autoAllowed.get(ctx.params.sessionId),
+            sessionGrants: agyAsks.ask ? undefined : agyGrants,
+            mcp: agyMcp,
+            userAskRules,
+            platform: evalPlatform,
+            shell: evalShell,
+            agentHome: this.hooks.home,
+            agyAppDataDir: this.agyAppDataDirs.get(rootId),
           }
           agyDecision = fullAccess
             ? { action: 'allow', source: 'always' }
-            : evaluateAgyPermission(asked, {
-                cwd,
-                autoMode,
-                allowed: this.autoAllowed.get(ctx.params.sessionId),
-                sessionGrants: agyAsks.ask ? undefined : agyGrants,
-                mcp: agyMcp,
-                userAskRules,
-                platform: evalPlatform,
-                shell: evalShell,
-                agentHome: this.hooks.home,
-                agyAppDataDir: this.agyAppDataDirs.get(rootId),
-              })
+            : evaluateAgyPermission(asked, evalContext)
+          // What Auto would let through, but the settings want asked, is asked as without Auto.
+          if (autoAsks.ask && agyDecision.action === 'allow' && agyDecision.source === 'auto') {
+            agyDecision = evaluateAgyPermission(asked, { ...evalContext, autoMode: false })
+          }
           // Never let managed Auto or a session grant silently bypass a hard upstream escalation
           // (e.g. PreToolUse force_ask_hook, secure_mode, cross_project_isolation, effective_grant).
           if (
@@ -1382,13 +1404,13 @@ export class AcpConnection implements AgentConnection {
               ...(forbidsAutoReviewSessionGrant(autoReview) ? { sessionGrant: null } : {}),
             }
           }
-          if (agyAsks.ask && agyDecision.action === 'ask') {
+          if ((agyAsks.ask || autoAsks.ask) && agyDecision.action === 'ask') {
             agyDecision = {
               ...agyDecision,
-              ...(agyAsks.rule && !agyDecision.reason
+              ...((agyAsks.rule || autoAsks.rule) && !agyDecision.reason
                 ? { reason: t('antigravity.auto.reason.userRule') }
                 : {}),
-              sessionGrant: null,
+              ...(agyAsks.ask ? { sessionGrant: null } : {}),
             }
           }
           if (agyDecision.action === 'allow' && allowOnceId !== null) {
@@ -1741,6 +1763,7 @@ export class AcpConnection implements AgentConnection {
     if (!this.agy) {
       this.acpMetrics = new AcpMetrics({
         target: (id) => this.targets.get(id),
+        ...(hooks.requestLog ? { log: hooks.requestLog } : {}),
       })
     }
     if (this.agy) {
@@ -1779,6 +1802,7 @@ export class AcpConnection implements AgentConnection {
           ...(agyHome ? { home: agyHome } : {}),
           ...(hooks.agyGeminiDir ? { geminiDir: hooks.agyGeminiDir } : {}),
           ...(hooks.isBusy ? { canSpawnCli: () => !hooks.isBusy!() } : {}),
+          ...(hooks.fetch ? { fetch: hooks.fetch } : {}),
         })
       this.offersFullAccess = () => this.fullAccess
       this.readLiveLimits = (existingLimits) => this.readAgyLiveLimits(existingLimits)
@@ -2234,9 +2258,7 @@ export class AcpConnection implements AgentConnection {
         }
         const mergedBase = mergeConfig(ctx.thread.session.config, mapped)
         const clampedBase = this.agy ? clampConfigThoughtLevel(mergedBase).config : mergedBase
-        let next = this.hermes
-          ? mergeHermesModelConfig(clampedBase, this.hermesConfigOption)
-          : clampedBase
+        let next = this.hermes ? this.withHermesConfig(clampedBase) : clampedBase
         if (this.agy) {
           const access = this.agyAccess.get(sessionId)
           if (access) {
@@ -2742,7 +2764,7 @@ export class AcpConnection implements AgentConnection {
           update.sessionUpdate === 'agent_message_chunk' ||
           update.sessionUpdate === 'agent_thought_chunk'
         ) {
-          this.acpMetrics.onOutput(sessionId)
+          this.acpMetrics.onOutput(sessionId, update.sessionUpdate === 'agent_thought_chunk')
         } else if (
           update.sessionUpdate === 'tool_call' ||
           update.sessionUpdate === 'tool_call_update'
@@ -2754,7 +2776,7 @@ export class AcpConnection implements AgentConnection {
           update.sessionUpdate === 'usage_update' &&
           this.prompting.has(sessionId)
         ) {
-          const call = codebuddyCallSpeed(update)
+          const call = codebuddyCallSpeed(update, this.acpMetrics.showedThought(sessionId))
           if (call) this.acpMetrics.onTimedCall(sessionId, call)
         }
       }
@@ -6396,7 +6418,7 @@ export class AcpConnection implements AgentConnection {
     }
     let mapped = this.config(response.configOptions, null)
     if (this.hermes) {
-      const reconciled = mergeHermesModelConfig(mapped, this.hermesConfigOption)
+      const reconciled = this.withHermesConfig(mapped)
       this.sessionModelConfigs.set(sessionId, reconciled)
       return reconciled
     }
@@ -6607,9 +6629,7 @@ export class AcpConnection implements AgentConnection {
         : null
     if (Array.isArray(responseRecord?.configOptions)) {
       const mapped = this.config(responseRecord.configOptions, null, responseRecord._meta)
-      const reconciled = this.hermes
-        ? mergeHermesModelConfig(mapped, this.hermesConfigOption)
-        : mapped
+      const reconciled = this.hermes ? this.withHermesConfig(mapped) : mapped
       this.sessionModelConfigs.set(sessionId, reconciled)
       return reconciled
     }
@@ -6617,7 +6637,7 @@ export class AcpConnection implements AgentConnection {
       this.sessionModelConfigs.get(sessionId) ??
       this.targets.get(sessionId)?.context().thread.session.config ??
       (fallbackConfig ? [...fallbackConfig] : [])
-    const base = this.hermes ? mergeHermesModelConfig(current, this.hermesConfigOption) : current
+    const base = this.hermes ? this.withHermesConfig(current) : current
     const reportedModelState = readHermesSessionModelState(
       responseRecord?._meta?.[SESSION_MODELS_META],
     )
@@ -6637,13 +6657,17 @@ export class AcpConnection implements AgentConnection {
       } else {
         next = withModelChoiceValue(base, optionId, reportedModelState.currentModelId)
       }
-      const reconciled = this.hermes ? mergeHermesModelConfig(next, this.hermesConfigOption) : next
+      const reconciled = this.hermes ? this.withHermesConfig(next) : next
       this.sessionModelConfigs.set(sessionId, reconciled)
       return reconciled
     }
     const updated = withModelChoiceValue(base, optionId, modelId)
     this.sessionModelConfigs.set(sessionId, updated)
     return updated
+  }
+
+  private withHermesConfig(config: readonly ConfigOption[]): ConfigOption[] {
+    return mergeHermesModelConfig(config, this.hermesConfigOption, this.hermesProviderKeys)
   }
 
   /**
@@ -6670,7 +6694,8 @@ export class AcpConnection implements AgentConnection {
           platform: this.hooks.platform,
         })
         this.hermesConfigOption = read.option
-        next = mergeHermesModelConfig(config, read.option)
+        this.hermesProviderKeys = read.providerKeys
+        next = this.withHermesConfig(config)
       }
     }
     const hasModel = next.some((option) => option.category === 'model')
@@ -7213,6 +7238,7 @@ export class AcpConnection implements AgentConnection {
           sessionId: located.sessionId,
           cwd,
           platform,
+          signal: options.signal,
           deliver: (build) => {
             const out = build(target.context())
             if (!out || (out.patches.length === 0 && out.effects.length === 0)) return false

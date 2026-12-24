@@ -500,7 +500,8 @@ export class InboxService {
           }
           status = data.status
         }
-        let limit: number = AGENT_INBOX_LIMITS.defaultListLimit
+        // The desktop requests the newest 200 items unless the view selects a smaller page.
+        let limit = 200
         if (data.limit !== undefined) {
           if (
             typeof data.limit !== 'number' ||

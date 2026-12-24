@@ -1042,10 +1042,7 @@ fn is_valid_attachment(value: &Value) -> bool {
         }
         && is_string_or_null(obj.get("thumb"))
         && is_string_or_null(obj.get("blob"))
-        && match obj.get("animated") {
-            None | Some(Value::Bool(true)) => true,
-            _ => false,
-        }
+        && matches!(obj.get("animated"), None | Some(Value::Bool(true)))
 }
 
 fn is_valid_content_ref(value: &Value) -> bool {

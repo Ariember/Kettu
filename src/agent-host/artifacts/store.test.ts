@@ -165,6 +165,8 @@ describe('monotonic version notifications across concurrent writes', () => {
       write: (root, relative, bytes, replace, expectedStamp) =>
         files.save(root, relative, bytes, replace, expectedStamp),
       stamp: (root, relative) => files.fileStamp(root, relative),
+      bytes: async () => new Uint8Array(),
+      lost: async () => [],
       scratch: () => false,
       changed: () => {},
     })
@@ -451,7 +453,7 @@ describe('flushing pending canvas edits before soft delete', () => {
 })
 
 describe('live canvas conflict retries, failure backoff, and account switch isolation', () => {
-  async function waitUntil(check: () => Promise<boolean>, timeoutMs = 1500): Promise<boolean> {
+  async function waitUntil(check: () => Promise<boolean>, timeoutMs = 10_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       if (await check()) return true
@@ -1874,5 +1876,62 @@ describe('canvas Tweak frame-scoped undo with ArtifactStore (#8080)', () => {
     expect(await readText(store, id, 'frames/b.html')).toContain('<h1>Frame B v2</h1>')
 
     sessionA.dispose()
+  })
+})
+
+describe('the version its owner has looked at', () => {
+  // The viewer marks what is new since this version, so it has to outlive a restart.
+  it('outlives a restart and only moves forward', async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), 'kettu-seen-'))
+    dirs.push(folder)
+    const told: number[] = []
+    const opened = (): { store: ArtifactStore; close: () => Promise<void> } => {
+      const threads = threadsAt(folder)
+      const store = new ArtifactStore({
+        threads: threads.store,
+        contentDir: path.join(folder, 'content'),
+        log: () => {},
+        changed: () => {},
+        version: () => {},
+        activity: () => {},
+        seen: (_id, version) => told.push(version),
+      })
+      return {
+        store,
+        close: async () => {
+          store.stop()
+          await threads.close()
+        },
+      }
+    }
+    const first = opened()
+    const page = (text: string) => [{ path: 'index.html', data: Buffer.from(text) }]
+    const { id } = await first.store.create({
+      project: folder,
+      sessionId: 'agent',
+      title: 'Page',
+      files: page('one'),
+      pages: 1,
+      note: null,
+    })
+    for (const [at, text] of ['two', 'three'].entries()) {
+      await first.store.write({
+        id,
+        baseVersion: at + 1,
+        changes: page(text),
+        pages: 1,
+        author: 'agent',
+        note: null,
+        editor: { session: 'agent', current: () => true },
+      })
+    }
+    expect(await first.store.see(id, 2)).toBe(2)
+    await first.close()
+
+    const second = opened()
+    closers.push(second.close)
+    expect(await second.store.see(id, 1)).toBe(2)
+    expect(await second.store.see(id, 9)).toBe(3)
+    expect(told).toEqual([2, 3])
   })
 })

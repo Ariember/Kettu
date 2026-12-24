@@ -35,6 +35,7 @@ import {
 } from '@shared/plugin-memory'
 import type { InstalledMemoryBackend } from '../plugins/service'
 import { writeFileAtomicExclusive } from '../storage'
+import { denyAtomicWrite } from '../testing/atomic-write'
 import { BuiltinMarkdownDriver, sha256 } from './builtin-driver'
 import { ClaudeMemoryCache, claudeMemoryDir, readClaudeMemory } from './claude-import'
 import { isMemoryIndexFile, isReservedMemoryId, isValidBuiltinMemoryId, newId } from './entry-file'
@@ -108,6 +109,28 @@ afterEach(async () => {
 })
 
 describe('MemoryService store', () => {
+  it('keeps the overview when one project memory cannot be read, and counts it again after', async () => {
+    const other = path.join(dir, 'work', 'site')
+    projects = [
+      { path: project, name: 'Shop' },
+      { path: other, name: 'Site' },
+    ]
+    const memory = service()
+    await memory.save(scopeOf(), null, { title: 'Tests', description: '', body: '' }, BY)
+    // A file where the folder belongs fails to list on every system.
+    const folder = path.join(root, 'projects', projectDirName(other))
+    await writeFile(folder, '')
+
+    expect((await memory.overview()).projects).toEqual([
+      { path: project, name: 'Shop', count: 1 },
+      { path: other, name: 'Site', count: 0, countUnknown: true },
+    ])
+    await expect(memory.list({ layer: 'project', project: other })).rejects.toThrow()
+
+    await rm(folder)
+    expect((await memory.overview()).projects[1]).toEqual({ path: other, name: 'Site', count: 0 })
+  })
+
   it('writes an entry file, the layer index and project.json, and reads them back', async () => {
     const memory = service()
     const { entry, undo } = await memory.save(
@@ -960,8 +983,7 @@ describe('MemoryService store', () => {
     let changes = 0
     memory.onChange(() => changes++)
 
-    const settingsTmp = path.join(root, 'settings.json.tmp')
-    await mkdir(settingsTmp, { recursive: true })
+    const allowWrites = denyAtomicWrite(path.join(root, 'settings.json'))
     try {
       await expect(memory.setEnabled(false)).rejects.toThrow()
       expect(memory.enabled).toBe(true)
@@ -976,7 +998,7 @@ describe('MemoryService store', () => {
       expect(memory.isLayerEnabled('bot')).toBe(true)
       expect(changes).toBe(0)
     } finally {
-      await rm(settingsTmp, { recursive: true, force: true })
+      allowWrites()
     }
 
     // A later successful write for botEnabled must not leak the earlier failed enabled toggle.
@@ -1158,12 +1180,11 @@ describe('MemoryService undo', () => {
     const observed: Array<MemoryScope | undefined> = []
     memory.onChange((scope) => observed.push(scope))
 
-    const indexTmp = path.join(globalDir, 'MEMORY.md.tmp')
-    await mkdir(indexTmp, { recursive: true })
+    const allowGlobal = denyAtomicWrite(path.join(globalDir, 'MEMORY.md'))
     try {
-      // 1. Direct BuiltinMarkdownDriver.removeWithRaw fails with EISDIR without deleting delete.md.
+      // 1. Direct BuiltinMarkdownDriver.removeWithRaw fails with EACCES without deleting delete.md.
       await expect(driver.removeWithRaw(globalLayer, 'delete')).rejects.toMatchObject({
-        code: 'EISDIR',
+        code: 'EACCES',
       })
       expect((await driver.readEntry(globalLayer, 'delete'))?.body).toBe('my notes')
       expect(await readFile(deleteFile, 'utf8')).toBe(originalRaw)
@@ -1171,13 +1192,13 @@ describe('MemoryService undo', () => {
 
       // 2. Direct BuiltinMarkdownDriver.delete also keeps delete.md intact on index failure.
       await expect(driver.delete({ layer: 'global' }, 'delete')).rejects.toMatchObject({
-        code: 'EISDIR',
+        code: 'EACCES',
       })
       expect((await driver.readEntry(globalLayer, 'delete'))?.body).toBe('my notes')
 
       // 3. MemoryService.remove rejects without losing data, emitting onChange, or adding an undo record.
       await expect(memory.remove(GLOBAL, 'delete', USER)).rejects.toMatchObject({
-        code: 'EISDIR',
+        code: 'EACCES',
       })
       expect((await memory.get(GLOBAL, 'delete'))?.body).toBe('my notes')
       expect(observed).toEqual([])
@@ -1185,20 +1206,20 @@ describe('MemoryService undo', () => {
 
       // 4. MemoryService.syncDelete also keeps delete.md intact when index writing fails.
       await expect(memory.syncDelete(GLOBAL, 'delete')).rejects.toMatchObject({
-        code: 'EISDIR',
+        code: 'EACCES',
       })
       expect((await memory.get(GLOBAL, 'delete'))?.body).toBe('my notes')
       expect(observed).toEqual([])
 
       // 5. Undoing a create (which removes the file) keeps both entry and undo record intact.
       await expect(memory.undo(saved.undo)).rejects.toMatchObject({
-        code: 'EISDIR',
+        code: 'EACCES',
       })
       expect((await memory.get(GLOBAL, 'delete'))?.body).toBe('my notes')
       expect((await readdir(undoDir)).sort()).toEqual(undoFilesBefore)
       expect(observed).toEqual([])
     } finally {
-      await rm(indexTmp, { recursive: true, force: true })
+      allowGlobal()
     }
 
     // 6. Once MEMORY.md is writable again, remove succeeds with a working undo token.
@@ -1221,12 +1242,11 @@ describe('MemoryService undo', () => {
     // 8. Builtin -> builtin moveToGlobal rolls back target and keeps project entry intact on source index failure.
     const projSaved = await memory.save(scopeOf(), null, draft('Project note', 'Stay safe.'), BY)
     const projDir = path.join(root, 'projects', projectDirName(project))
-    const projIndexTmp = path.join(projDir, 'MEMORY.md.tmp')
     observed.length = 0
-    await mkdir(projIndexTmp, { recursive: true })
+    const allowProject = denyAtomicWrite(path.join(projDir, 'MEMORY.md'))
     try {
       await expect(memory.moveToGlobal(project, projSaved.entry.id)).rejects.toMatchObject({
-        code: 'EISDIR',
+        code: 'EACCES',
       })
       expect((await memory.get(scopeOf(), projSaved.entry.id))?.body).toBe('Stay safe.')
       expect(await memory.get(GLOBAL, projSaved.entry.id)).toBeNull()
@@ -1235,7 +1255,7 @@ describe('MemoryService undo', () => {
       )
       expect(observed).toEqual([])
     } finally {
-      await rm(projIndexTmp, { recursive: true, force: true })
+      allowProject()
     }
 
     const moved = await memory.moveToGlobal(project, projSaved.entry.id)
@@ -1252,7 +1272,7 @@ describe('MemoryService undo', () => {
     const globalDir = path.join(root, 'global')
     const logs: Array<{ level: string; message: string }> = []
     let failMode: 'unlink_only' | 'unlink_and_rollback' = 'unlink_only'
-    const indexTmp = path.join(globalDir, 'MEMORY.md.tmp')
+    let allowRollback = () => {}
 
     const driver = new BuiltinMarkdownDriver({
       root,
@@ -1261,7 +1281,7 @@ describe('MemoryService undo', () => {
       now: () => now,
       removeFile: async () => {
         if (failMode === 'unlink_and_rollback') {
-          await mkdir(indexTmp, { recursive: true })
+          allowRollback = denyAtomicWrite(path.join(globalDir, 'MEMORY.md'))
         }
         const err = new Error('operation not permitted') as NodeJS.ErrnoException
         err.code = 'EPERM'
@@ -1294,7 +1314,7 @@ describe('MemoryService undo', () => {
         ),
       ).toBe(true)
     } finally {
-      await rm(indexTmp, { recursive: true, force: true })
+      allowRollback()
     }
   })
 })
@@ -2466,20 +2486,19 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
       USER,
     )
     const projDir = path.join(root, 'projects', projectDirName(project))
-    const projIndexTmp = path.join(projDir, 'MEMORY.md.tmp')
     let moveChanges = 0
     const unsub = memory.onChange(() => moveChanges++)
-    await mkdir(projIndexTmp, { recursive: true })
+    const allowWrites = denyAtomicWrite(path.join(projDir, 'MEMORY.md'))
     try {
       await expect(memory.moveToGlobal(project, rollbackProj.entry.id)).rejects.toMatchObject({
-        code: 'EISDIR',
+        code: 'EACCES',
       })
       expect((await memory.get(scopeOf(), rollbackProj.entry.id))?.body).toBe('Do not lose me.')
       expect(store.entries.size).toBe(0)
       expect(moveChanges).toBe(0)
     } finally {
       unsub()
-      await rm(projIndexTmp, { recursive: true, force: true })
+      allowWrites()
     }
   })
 
@@ -2751,8 +2770,7 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
     let changes = 0
     memory.onChange(() => changes++)
 
-    const settingsTmp = path.join(root, 'settings.json.tmp')
-    await mkdir(settingsTmp, { recursive: true })
+    const allowWrites = denyAtomicWrite(path.join(root, 'settings.json'))
     try {
       await expect(
         memory.setProviders({
@@ -2773,7 +2791,7 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
       expect(memory.providersConfig()).toEqual(initialConfig)
       expect(changes).toBe(0)
     } finally {
-      await rm(settingsTmp, { recursive: true, force: true })
+      allowWrites()
     }
 
     // A later successful settings write must not leak any earlier failed routing mutation.
@@ -3606,8 +3624,7 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
     })
 
     // 7. A failed disk persistence on one patch leaves state untouched for a subsequent patch.
-    const settingsTmp = path.join(root, 'settings.json.tmp')
-    await mkdir(settingsTmp, { recursive: true })
+    const allowWrites = denyAtomicWrite(path.join(root, 'settings.json'))
     try {
       await expect(memory.setProviders({ patch: { defaultBackend: BACKEND_A } })).rejects.toThrow()
       expect(memory.providersConfig()).toEqual({
@@ -3615,7 +3632,7 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
         layerOverrides: { global: BACKEND_C },
       })
     } finally {
-      await rm(settingsTmp, { recursive: true, force: true })
+      allowWrites()
     }
 
     const afterDiskRecovered = await memory.setProviders({

@@ -37,6 +37,7 @@ pub(super) struct ResolvedEntry {
     pub archive_path: String,
     pub fs_path: Option<String>,
     pub mtime_ms: f64,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,6 +587,7 @@ impl CollectorEngine {
         &mut self,
         kind: StatKind,
         mtime_ms: f64,
+        size: u64,
     ) -> Result<(), ZipStreamError> {
         match std::mem::replace(&mut self.awaiting, AwaitingOp::None) {
             AwaitingOp::RootStat {
@@ -597,6 +599,7 @@ impl CollectorEngine {
                         archive_path: archive_base,
                         fs_path: Some(fs_path.clone()),
                         mtime_ms,
+                        size,
                     },
                     &fs_path,
                 ),
@@ -622,6 +625,7 @@ impl CollectorEngine {
                         archive_path,
                         fs_path: Some(fs_path.clone()),
                         mtime_ms,
+                        size,
                     },
                     &fs_path,
                 ),
@@ -689,6 +693,7 @@ impl CollectorEngine {
                             archive_path: format!("{archive_path}/"),
                             fs_path: None,
                             mtime_ms,
+                            size: 0,
                         },
                         &fs_path,
                     );
@@ -850,14 +855,22 @@ pub(super) fn collect_zip_entries_native(
                         if let AwaitingOp::RootStat { fs_path, .. } = &mut engine.awaiting {
                             *fs_path = real;
                         }
-                        engine.feed_stat(classify_stat(&meta), metadata_mtime_ms(&meta))?
+                        engine.feed_stat(
+                            classify_stat(&meta),
+                            metadata_mtime_ms(&meta),
+                            meta.len(),
+                        )?
                     }
                     Err(err) => engine.feed_stat_error(zip_os_error_code(&err))?,
                 }
             }
             CollectAction::Lstat { fs_path, .. } => {
                 match fs::symlink_metadata(Path::new(&fs_path)) {
-                    Ok(meta) => engine.feed_stat(classify_stat(&meta), metadata_mtime_ms(&meta))?,
+                    Ok(meta) => engine.feed_stat(
+                        classify_stat(&meta),
+                        metadata_mtime_ms(&meta),
+                        meta.len(),
+                    )?,
                     Err(err) => engine.feed_stat_error(zip_os_error_code(&err))?,
                 }
             }
@@ -977,7 +990,7 @@ mod tests {
             engine.next_action().unwrap(),
             CollectAction::Stat { .. }
         ));
-        engine.feed_stat(StatKind::Directory, 1000.0).unwrap();
+        engine.feed_stat(StatKind::Directory, 1000.0, 0).unwrap();
         for _ in 0..MAX_ARCHIVE_DEPTH {
             assert!(matches!(
                 engine.next_action().unwrap(),
@@ -993,7 +1006,7 @@ mod tests {
                 engine.next_action().unwrap(),
                 CollectAction::Lstat { .. }
             ));
-            engine.feed_stat(StatKind::Directory, 1000.0).unwrap();
+            engine.feed_stat(StatKind::Directory, 1000.0, 0).unwrap();
         }
         assert!(matches!(
             engine.next_action().unwrap(),

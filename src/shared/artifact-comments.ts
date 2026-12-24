@@ -8,6 +8,8 @@ export const COMMENT_CHARS = 4_000
 /** The threads one artifact holds, and the comments one thread holds. */
 export const THREADS_PER_ARTIFACT = 1_000
 export const COMMENTS_PER_THREAD = 200
+/** The most nodes of a diagram one thread points at. */
+export const NODES_PER_ANCHOR = 50
 
 /** `thr_` and a ULID. */
 export const THREAD_ID = /^thr_[0-9A-HJKMNP-TV-Z]{26}$/
@@ -34,6 +36,11 @@ export interface CommentAnchor {
   tag: string | null
   /** The start of the element's text. */
   text: string
+  /**
+   * A diagram's nodes, by their page's id and their own: one, or those of an area. They keep their
+   * ids, so no version moves them; absent on every other anchor.
+   */
+  nodes?: { page: string; ids: string[] }
   /** A later version has no element that matches, so the thread stays on its page. */
   missing: boolean
 }
@@ -72,6 +79,11 @@ export interface SentThreadScope {
   threadId: string
   /** Unsent user comments from this thread included in the sent message (empty for resend/reopened threads with none). */
   comments: SentCommentRef[]
+}
+
+/** Whether an open thread waits for the user: an agent changed something or asked, and spoke last. */
+export function waitsForUser(thread: CommentThread): boolean {
+  return thread.resolvedAt === null && thread.comments.at(-1)?.author.session != null
 }
 
 /** Whether the thread waits for the user to send it: open and not sent since their last word. */

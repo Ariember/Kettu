@@ -226,7 +226,7 @@ export interface PluginHarnessOptions {
   credentials?: Record<string, Record<string, string>>
   /** Initial persisted plugin storage entries. */
   storage?: Record<string, unknown>
-  /** Initial UI locale returned by `app.locale` (default `"en"`). */
+  /** The computer's language, returned by `app.locale` (default `"en"`). */
   locale?: PluginLocale
   /** Initial color mode returned by `app.colorMode` (default `"light"`). */
   colorMode?: 'light' | 'dark' | null
@@ -379,6 +379,8 @@ export interface PluginHarnessOptions {
   toolsCall?: (call: RecordedToolCall) => FakeToolAnswer | Promise<FakeToolAnswer>
   /** What `system.available` answers, all true by default; false acts as a Kettu without a desktop. */
   system?: false | Partial<SystemAbilities>
+  /** Kinds of notifications the user turned off, by the `id` of their `notice.kind` entry. */
+  kindsOff?: string[]
   /** The text on the clipboard at first. */
   clipboard?: string
   /** Combinations another app has, which `system.shortcuts.register` refuses. */

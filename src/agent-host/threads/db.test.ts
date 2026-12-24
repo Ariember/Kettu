@@ -435,13 +435,14 @@ describe('the thread database', () => {
   it('persists output speed and completed lastRequest across reopen and migrates older DB rows', () => {
     const speed: OutputSpeed = {
       basis: 'overall',
-      last: { tokens: 240, ms: 2_000, approx: false, firstTokenMs: 350 },
+      last: { tokens: 240, ms: 2_000, approx: false, firstTokenMs: 350, streamedTokens: 200 },
       recent: [
         { rate: 95.5, approx: false, tokens: 191 },
         { rate: 120, approx: false, tokens: 240 },
       ],
       turn: { since: 10_000, tokens: 240, ms: 2_000, requests: 1, approx: 0 },
       session: { tokens: 431, ms: 4_000, requests: 2, approx: 0 },
+      firstToken: { ms: 700, requests: 2 },
     }
     // Speed kept before readings were timed from sending: its averages mean something else.
     const earlierSpeed: OutputSpeed = { ...speed, basis: undefined }
@@ -500,6 +501,15 @@ describe('the thread database', () => {
       } as unknown as StoredSession,
       entries: [],
     })
+    db.write('damagedWait', {
+      head,
+      session: {
+        ...EMPTY_SESSION,
+        title: 'Damaged wait',
+        speed: { ...speed, firstToken: { ms: 700, requests: 0 } },
+      },
+      entries: [],
+    })
     db.write('earlier', {
       head,
       session: { ...EMPTY_SESSION, title: 'Earlier', speed: earlierSpeed },
@@ -512,6 +522,8 @@ describe('the thread database', () => {
     expect(restored.speed).toEqual(speed)
     expect(restored.lastRequest).toEqual(completed)
     expect(again.page('damaged', null)!.session).toEqual({ ...EMPTY_SESSION, title: 'Damaged' })
+    const damagedWait = { ...EMPTY_SESSION, title: 'Damaged wait' }
+    expect(again.page('damagedWait', null)!.session).toEqual(damagedWait)
     expect(again.page('earlier', null)!.session).toEqual({ ...EMPTY_SESSION, title: 'Earlier' })
     expect(logs.filter((entry) => entry.level !== 'info')).toEqual([])
     again.close()
@@ -2168,6 +2180,48 @@ describe("the thread database's artifacts", () => {
     db.close()
   })
 
+  it('lists the rest beside a type it does not know, and never writes over that one', () => {
+    const file = tempFile()
+    const { db } = withContent(file)
+    const other = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D4'
+    create(db, { 'index.html': 'plain' })
+    db.createArtifact({
+      id: other,
+      project: '/p',
+      sessionId: 's1',
+      title: 'Later',
+      files: [{ path: 'document.md', data: bytes('# A') }],
+      pages: 1,
+      note: null,
+      at: 1,
+      type: { name: 'document', format: 1 },
+    })
+    const raw = new DatabaseSync(file)
+    const kinds = () => raw.prepare('SELECT n, type FROM artifact_types ORDER BY n').all()
+    raw.exec("UPDATE artifact_types SET type = 'hologram'")
+    expect(db.listArtifacts({ project: null, deleted: false }).map(({ id }) => id)).toEqual([ID])
+    expect(db.listArtifacts({ project: '/p' }).map(({ id }) => id)).toEqual([ID])
+    expect(() => db.getArtifact({ id: other, version: null, project: null })).toThrow('hologram')
+    for (const type of [undefined, { name: 'document', format: 1 } as const]) {
+      expect(() =>
+        db.writeArtifact({
+          id: other,
+          project: null,
+          baseVersion: 1,
+          changes: [{ path: 'index.html', data: bytes('taken for a page') }],
+          pages: 0,
+          author: null,
+          note: null,
+          at: 2,
+          type,
+        }),
+      ).toThrow('hologram')
+    }
+    expect(kinds()).toEqual([{ n: 1, type: 'hologram' }])
+    raw.close()
+    db.close()
+  })
+
   it('keeps an artifact of the type it was made from, or of none', () => {
     const { db } = withContent()
     db.createArtifact({
@@ -3320,6 +3374,51 @@ describe("the thread database's token counts", () => {
     })
     expect(recent[1]!.output).toBe(`answer ${total - 1}`)
     expect(db.routineStats({ routineId: 'r-3' }).recent).toEqual([])
+    db.close()
+  })
+
+  it("marks only the named session's ended run seen, or all of the routine's", () => {
+    const db = open()
+    const put = (id: string, status: RoutineRun['status']) =>
+      db.routinePut({
+        routineId: 'r-1',
+        run: {
+          id,
+          routineId: 'r-1',
+          trigger: 'schedule',
+          scheduledFor: 1000,
+          count: 1,
+          status,
+          reason: null,
+          sessionId: `s-${id}`,
+          startedAt: 1000,
+          endedAt: status === 'running' ? null : 1500,
+          workingMs: 500,
+          stopReason: null,
+          error: null,
+          output: null,
+          usage: null,
+          changedFiles: [],
+          seen: false,
+        },
+      })
+    put('a', 'succeeded')
+    put('b', 'failed')
+    put('c', 'succeeded')
+    put('d', 'running')
+    const unseen = () => {
+      const { unseenEnded, unseenFailed } = db.routineStats({ routineId: 'r-1' })
+      return { unseenEnded, unseenFailed }
+    }
+    const marked = (sessionId?: string) =>
+      db.routineMarkSeen({ routineId: 'r-1', ...(sessionId ? { sessionId } : {}) })
+
+    expect(marked('s-d')).toEqual([])
+    expect(marked('s-b').map((run) => [run.id, run.seen])).toEqual([['b', true]])
+    expect(unseen()).toEqual({ unseenEnded: 2, unseenFailed: 0 })
+    expect(marked('s-b')).toEqual([])
+    expect(marked().map((run) => run.id)).toEqual(['a', 'c'])
+    expect(unseen()).toEqual({ unseenEnded: 0, unseenFailed: 0 })
     db.close()
   })
 

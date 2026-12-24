@@ -15,9 +15,10 @@ import { logText } from '../localized-error'
 import { grantIn, textAt } from '../plugin-runtime/agent-texts'
 import { foldName } from '../plugin-runtime/git-folder'
 import { SKILL_FILE, SKILL_MD_BYTES, skillFields } from '../marketplace/skill-catalog'
+import { recoverFolders, removeFolder, replaceFolder } from '../replace-folder'
 import type { LogFn } from '../storage'
 import { packagePath } from './manifest'
-import { parseServer, serverSpec, type PortableServer } from './mcp'
+import { parseServer, serverSpec, type DeclaredSettings, type PortableServer } from './mcp'
 import {
   PACKAGE_LIMITS,
   readPackageFolder,
@@ -93,6 +94,7 @@ async function checkServer(
   name: string,
   entry: Record<string, unknown>,
   root: string,
+  settings: DeclaredSettings,
 ): Promise<PortableServer> {
   const inner = packagePath(entry.command)
   const bundled =
@@ -101,7 +103,7 @@ async function checkServer(
       (info) => info.isFile(),
       () => false,
     ))
-  const read = parseServer(name, entry, bundled ? [{ path: inner }] : [], tEnglish)
+  const read = parseServer(name, entry, bundled ? [{ path: inner }] : [], settings, tEnglish)
   if (typeof read === 'string') throw refused(`the MCP server "${name}"`, read)
   return read
 }
@@ -207,7 +209,7 @@ export class PluginExtensions {
   addServer(pluginId: string, name: string, entry: Record<string, unknown>): Promise<AddedItem> {
     return this.change(pluginId, async (record) => {
       const root = this.home.packageDir(record)
-      const portable = await checkServer(name, entry, root)
+      const portable = await checkServer(name, entry, root, record.contents.settings)
       if (record.contents.servers.some((server) => server.name === name)) {
         throw refused(`the MCP server "${name}"`, 'the plugin’s package has a server of that name')
       }
@@ -317,7 +319,7 @@ export class PluginExtensions {
       } else if (kind === 'skill') {
         await this.deps.editSettings({ skills: { remove: [id] } })
         drop(record.kept.skills, id)
-        await rm(this.dir(pluginId, 'skills', name), { recursive: true, force: true })
+        await removeFolder(this.dir(pluginId, 'skills', name))
       } else {
         await rm(this.dir(pluginId, 'commands', `${name}.md`), { force: true })
       }
@@ -338,7 +340,8 @@ export class PluginExtensions {
     const out: AddedItem[] = []
     for (const { name, entry } of record.added.servers) {
       const item = servers.find((server) => server.id === pluginItemId(pluginId, name))
-      if (item) out.push(serverView(await checkServer(name, entry, root), item))
+      if (item)
+        out.push(serverView(await checkServer(name, entry, root, record.contents.settings), item))
     }
     for (const { name, description } of record.added.skills) {
       const item = skills.find((skill) => skill.id === pluginItemId(pluginId, name))
@@ -361,11 +364,12 @@ export class PluginExtensions {
   }
 
   /** What the plugin's page shows of what the script added. */
-  view({ added }: PluginRecord): PluginAdded | undefined {
+  view({ added, contents }: PluginRecord): PluginAdded | undefined {
     if (!added || empty(added)) return undefined
     return {
       servers: added.servers.flatMap(({ name, entry }) => {
-        const read = parseServer(name, entry, [{ path: packagePath(entry.command) ?? '' }])
+        const file = { path: packagePath(entry.command) ?? '' }
+        const read = parseServer(name, entry, [file], contents.settings)
         if (typeof read === 'string') return []
         return [{ name, type: read.type, runs: redactLogText(read.runs) }]
       }),
@@ -377,7 +381,8 @@ export class PluginExtensions {
   /**
    * What the script added, for a version of the package about to be put in place in `root`: what
    * still fits it. A version that has an item of the same name itself, no longer holds the program
-   * a server runs, or may not add extensions any more leaves that out for good.
+   * a server runs or declares the secret it names, or may not add extensions any more leaves that
+   * out for good.
    */
   async again(
     record: PluginRecord,
@@ -396,12 +401,13 @@ export class PluginExtensions {
     for (const { name, entry } of record.added.servers) {
       if (contents.servers.some((own) => own.name === name)) continue
       try {
-        servers.push(await checkServer(name, entry, root))
+        servers.push(await checkServer(name, entry, root, contents.settings))
         added.servers.push({ name, entry })
       } catch (error) {
         left(`the MCP server ${name}`, error)
       }
     }
+    if (record.added.skills.length > 0) await recoverFolders(this.dir(record.id, 'skills'))
     for (const skill of record.added.skills) {
       if (contents.skills.some((own) => own.name === skill.name)) continue
       try {
@@ -481,11 +487,20 @@ async function sameFiles(folder: string, files: readonly PackageFile[]): Promise
   }
 }
 
+/** Writes the files whole beside `folder`, then puts them in its place. */
 async function writeFiles(folder: string, files: readonly PackageFile[]): Promise<void> {
-  await rm(folder, { recursive: true, force: true })
-  for (const file of files) {
-    const target = path.join(folder, ...file.path.split('/'))
-    await mkdir(path.dirname(target), { recursive: true })
-    await writeFile(target, file.data, { mode: (file.mode & 0o777) | 0o600 })
+  // One name for each skill, so that what a crash left of it is written over.
+  const staged = path.join(path.dirname(folder), `.partial-${path.basename(folder)}`)
+  await rm(staged, { recursive: true, force: true })
+  try {
+    for (const file of files) {
+      const target = path.join(staged, ...file.path.split('/'))
+      await mkdir(path.dirname(target), { recursive: true })
+      await writeFile(target, file.data, { mode: (file.mode & 0o777) | 0o600 })
+    }
+    await replaceFolder(staged, folder)
+  } catch (error) {
+    await rm(staged, { recursive: true, force: true }).catch(() => {})
+    throw error
   }
 }

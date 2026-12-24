@@ -3,8 +3,11 @@
 // for any active self-hosted relay (`ownRelay`).
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { lookup } from 'node:dns'
 import http from 'node:http'
+import type { LookupFunction } from 'node:net'
 import type { Platform } from '@shared/platform'
+import { hasBypassRange } from '@shared/proxy-bypass'
 import { orderedEnabledOwnRelays, type ProxySettings, type SettingsFile } from '@shared/settings'
 import type { Env } from '../agent-host/find-command'
 import { proxyFetch } from '../agent-host/proxy-fetch'
@@ -169,18 +172,21 @@ export function proxiedFetch(
   ownRelayUrl?: () => OwnRelayBypassInput,
 ): (url: string, init: RequestInit) => Promise<Response> {
   const resolvedPlatform = daemonPlatform()
-  let latestVariables: Env = env
-  const routedFetch = proxyFetch(() => latestVariables, resolvedPlatform)
   return (url, init) => {
-    latestVariables = applyDaemonProcessProxy(
+    const variables = applyDaemonProcessProxy(
       proxy(),
       env,
       ownRelayUrl?.() ?? null,
       resolvedPlatform,
     )
-    if (!hasActiveProxyEnv(latestVariables)) {
+    if (!hasActiveProxyEnv(variables)) {
       return fetch(url, init)
     }
+    // Node's process-wide fetch cannot bypass CIDR ranges. Keep those direct hops off it.
+    const noProxy = variables.NO_PROXY || variables.no_proxy || ''
+    const routedFetch = proxyFetch(() => variables, resolvedPlatform, {
+      lookup: hasBypassRange(noProxy) ? (lookup as LookupFunction) : undefined,
+    })
     return bypassFallbackProxy.run(true, () => routedFetch(url, init))
   }
 }

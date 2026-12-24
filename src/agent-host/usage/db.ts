@@ -19,7 +19,7 @@ import {
   type NativeUsageDbHandle,
 } from './native-stats'
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 export { QUARTER_MS }
 

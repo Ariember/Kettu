@@ -70,6 +70,7 @@ import {
   scopeOfLevel,
 } from '@shared/bot-grants'
 import type { BotReplyFile } from '@shared/bot-reply-files'
+import { roleSummary } from '@shared/bot-role-summary'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import { isTimeLimit, TIME_LIMITS } from '@shared/routines'
 import type { BotChangeEntry, QuestionAnswer } from '@shared/thread'
@@ -208,6 +209,9 @@ const BOT_WORK_BOT_TOOLS: ReadonlySet<string> = new Set([
   ATTACH_REPLY_FILES,
 ])
 
+/** What a Routine's session gets in a turn that is the user's own. */
+const ROUTINE_OWNER_BOT_TOOLS: ReadonlySet<string> = new Set([LIST_BOTS, HANDOFF_TO_BOT])
+
 /** A request's place in its task, when it redoes earlier work or was redone, or waits for other work. */
 function attemptMeta(request: BotRequest): string[] {
   return [
@@ -229,8 +233,10 @@ export function botToolsForRole(params: {
   hasWorktree?: boolean
   /** Whether the session's reply goes back to a channel. */
   answersChannel?: boolean
+  /** Whether a Routine's session runs a turn that is the user's own. */
+  routineOwnerTurn?: boolean
 }): Tool[] {
-  const { origin, isDerived, isSubsession, hasWorktree, answersChannel } = params
+  const { origin, isDerived, isSubsession, hasWorktree, answersChannel, routineOwnerTurn } = params
   if (origin === null) {
     // Without a session, as on the Marketplace's tool list: the public tools.
     return BOT_TOOLS.filter(
@@ -252,6 +258,9 @@ export function botToolsForRole(params: {
         (tool.name !== ATTACH_REPLY_FILES || answersChannel === true),
     )
   }
+  if (origin === 'routine' && routineOwnerTurn === true && !isDerived && !isSubsession) {
+    return BOT_TOOLS.filter((tool) => ROUTINE_OWNER_BOT_TOOLS.has(tool.name))
+  }
   if (origin === 'subagent' || origin === 'routine' || origin === 'task') {
     return []
   }
@@ -264,13 +273,7 @@ export function botToolsForRole(params: {
 /** Whether a session may call a Bot tool, checked again at tools/call. */
 export function isBotToolAllowedForRole(
   name: string,
-  params: {
-    origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null
-    isDerived: boolean
-    isSubsession?: boolean
-    hasWorktree?: boolean
-    answersChannel?: boolean
-  },
+  params: Parameters<typeof botToolsForRole>[0],
 ): boolean {
   if (!NAMES.has(name)) return false
   if (params.origin === null) return true
@@ -1110,7 +1113,7 @@ export interface BotToolsDeps {
   }>
   /** How long a grant card waits: a day for work from outside, otherwise ten minutes. */
   accessWaitMs?(sessionId: string): number
-  workOf(botId: string): Promise<BotRequest[]>
+  workOf(botId: string, requestId?: unknown): Promise<BotRequest[]>
   readWorkReply?(botId: string, requestId: string): Promise<string | null>
   answerWorkRequest?(params: {
     botId: string
@@ -2727,7 +2730,7 @@ export class BotTools {
       throw new Refusal('requestId is required when using reply_offset or reply_limit.')
     }
 
-    const items = await this.deps.workOf(botId)
+    const items = await this.deps.workOf(botId, o.requestId)
     if (hasRequestId) {
       if (typeof o.requestId !== 'string' || !o.requestId.trim()) {
         throw new Refusal('requestId must be a non-empty string.')
@@ -3358,13 +3361,15 @@ export class BotTools {
     const agentId = o.agent !== undefined ? parseAgentArg(o.agent) : fallbackAgent
     if (!agentId) throw new Refusal('No enabled agent is available for this Bot.')
 
-    const description = o.description !== undefined ? parseDescriptionArg(o.description) : ''
     const model = o.model !== undefined ? parseNullableStringArg(o.model, 'model') : null
     const effort = o.effort !== undefined ? parseNullableStringArg(o.effort, 'effort') : null
     const parsedGrants = o.grants !== undefined ? parseGrantsArg(o.grants) : []
     const limits = normalizeBotLimits(parseLimitsOverrideArgs(o))
     const avatar = parseAvatarArg(o, { kind: 'preset', preset: 'fox', palette: 'fox' })
     const roleMarkdown = o.roleMarkdown !== undefined ? parseRoleMarkdownArg(o.roleMarkdown) : ''
+    const description =
+      (o.description !== undefined ? parseDescriptionArg(o.description) : '') ||
+      roleSummary(roleMarkdown)
     let showWorkInProjects: boolean | undefined
     if (o.showWorkInProjects !== undefined) {
       if (typeof o.showWorkInProjects !== 'boolean') {

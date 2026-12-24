@@ -2,7 +2,6 @@
 
 import { randomBytes } from 'node:crypto'
 import {
-  botChats,
   isBotOutsideChat,
   type Bot,
   type BotChat,
@@ -11,7 +10,9 @@ import {
 } from '@shared/bots'
 import type { BotChannelReplyLength } from '@shared/plugin-bot-channels'
 import type { UserContent } from '@shared/thread'
+import { cutText } from '@shared/whole-text'
 import { HostError, invalidParams } from '../errors'
+import { t } from '../i18n'
 
 export function makeId(prefix: 'bot' | 'req' | 'ho' | 'chat' | 'reply' | 'paused'): string {
   return `${prefix}-${randomBytes(6).toString('hex')}`
@@ -43,12 +44,21 @@ export function handleTaken(handle: string): HostError {
   })
 }
 
-export function formatExternalReply(text: string | null, mode: BotChannelReplyLength): string {
+/** What a chat is told of a turn that ended without words: `empty` when the agent gave nothing. */
+export function wordlessReply(empty: boolean): string {
+  return t(empty ? 'bot.channel.reply.nothing' : 'bot.channel.reply.done')
+}
+
+export function formatExternalReply(
+  text: string | null,
+  mode: BotChannelReplyLength,
+  empty: boolean,
+): string {
   const clean = (text ?? '').trim()
-  if (!clean) return 'Done.'
+  if (!clean) return wordlessReply(empty)
   const limit = mode === 'full' ? 3_800 : 1_200
   if (clean.length <= limit) return clean
-  return `${clean.slice(0, limit - 1).trimEnd()}…`
+  return `${cutText(clean, limit - 1).trimEnd()}…`
 }
 
 /** Derives a concise single-line title from the user's opening main message, falling back to Bot name. */
@@ -77,6 +87,10 @@ export function chatTitleForAgent(chat: BotChat): string {
 const REPLY_FILES_LINE =
   'To send files or images with such a reply, call `attach_reply_files` with their paths before you finish.'
 
+/** What a Bot is told of how long files stay in its folder, as `sweepTempFolder` goes by it. */
+export const TEMP_FOLDER_LINE =
+  'Kettu removes an item from tmp/ on its own once nothing in it has changed for 7 days, however large it is; it leaves Git repositories with uncommitted or unpushed work or with single ignored files such as .env (ignored folders such as node_modules do not count), and clears nothing while work of yours is unfinished. Put clones, worktrees and build caches in a folder of your own outside tmp/, such as repos/ or cache/: nothing there is removed on its own, so remove them yourself once they are no longer needed.'
+
 /** What a chat that holds a channel conversation tells its agent about where it talks. */
 export function channelChatLines(bot: Bot, chat: BotChat, level: BotGrantLevel): string {
   const channel = chat.channel
@@ -104,11 +118,6 @@ export function channelChatLines(bot: Bot, chat: BotChat, level: BotGrantLevel):
       ? 'Your replies stay in Kettu; the chat only sees that its message was received.'
       : 'Your reply goes back to the chat as soon as you finish when the user, or someone who may have you act, asked. For anyone else the user may look it over in Kettu first.',
   ].join(' ')
-}
-
-/** A Bot's main chat alone, without a session, as it starts on another computer. */
-export function mainChatOnly(bot: Bot): BotChat[] {
-  return botChats({ ...bot, mainSessionId: null }).filter((chat) => chat.kind === 'main')
 }
 
 /** The blocks of a message typed into a chat, and the text its title is taken from. */
@@ -148,5 +157,5 @@ export function mainTitleFromText(text: string | undefined, fallback: string): s
   if (!line) return fallback
   const compact = line.replace(/\s+/g, ' ').trim()
   if (!compact) return fallback
-  return compact.length <= 60 ? compact : `${compact.slice(0, 59).trimEnd()}…`
+  return compact.length <= 60 ? compact : `${cutText(compact, 59).trimEnd()}…`
 }

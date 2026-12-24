@@ -14,6 +14,7 @@ import {
   type NativeWatchTarget,
 } from './native-watch'
 import { pathKey } from './paths'
+import { WatchedFolderGoneError, whenBack } from './watch-until-gone'
 
 export interface FilesWatchesOptions {
   platform: Platform
@@ -135,6 +136,13 @@ export class FilesWatches {
       },
       onError: (error) =>
         this.options.log('warn', `Watching the files of ${root} failed: ${error.message}`),
+      onBack: () => {
+        const project = this.projects.get(key)
+        if (project?.watch !== watch) return
+        watch.close()
+        project.watch = this.start(key, root, watch)
+        if (this.options.reconcileOnOpen === false) this.notify(root)
+      },
     })
     if (before) watch.takeFrom(before)
     return watch
@@ -152,6 +160,7 @@ interface FolderWatchOptions {
   native: NativeWatchKernel
   onChange(names: readonly string[] | null): void
   onError(error: Error): void
+  onBack(): void
 }
 
 /** One project folder's watchers and the rules for which of their changes count. */
@@ -285,6 +294,15 @@ class FolderWatch {
         filter: this.nativeFilter(),
       },
       onEvent: (event) => this.handleNativeEvent(event),
+      onRootChange: (exists) => {
+        if (exists) {
+          // A replacement can already occupy the same path. Let the kernel check its identity.
+          session.updateTargets(this.nativeTargets(this.recursive ? [] : this.wanted()))
+          return
+        }
+        this.fail(new WatchedFolderGoneError(this.options.root))
+        whenBack(this.options.root, () => !this.closed, this.options.onBack)
+      },
       onError: (error) => {
         if (this.closed || this.dead) this.options.onError(error)
         else this.fail(error)

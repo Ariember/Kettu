@@ -8,6 +8,7 @@ import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { piSessionsDir, piSessionsLocation } from '../../pi/session-files'
+import { FailedReads, type FileStamp } from '../failed-reads'
 import { unchanged } from '../lines'
 import type { FileCursor, LogReader, UsageRow } from '../model'
 import { scanPiLogNative } from '../native-records'
@@ -16,7 +17,7 @@ import { logPathKey, ompSessionsFolder, opensWithOmpTitleSlot, peerListing } fro
 
 const AGENT_ID = 'pi'
 
-interface Pending {
+interface Pending extends FileStamp {
   file: string
   cursor: FileCursor | null
   bytes: number
@@ -63,6 +64,7 @@ function resolveExtraPiRoot(raw: string, home: string, platform: Platform): stri
 }
 
 export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
+  const failed = new FailedReads()
   return {
     agentId,
 
@@ -115,9 +117,10 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
           const rawCursor = context.cursor(entry.path)
           const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
           if (unchanged(cursor, entry.size, mtimeNs)) continue
+          if (failed.waits(entry.path, { size: entry.size, mtimeNs })) continue
           const bytes =
             cursor && cursor.offset <= entry.size ? entry.size - cursor.offset : entry.size
-          pending.push({ file: entry.path, cursor, bytes })
+          pending.push({ file: entry.path, cursor, bytes, size: entry.size, mtimeNs })
         }
       }
       if (!foundAny) return false
@@ -133,6 +136,7 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
           read = await readLog(item.file, item.cursor, context.signal, agentId)
         } catch (error) {
           if (context.signal.aborted) throw error
+          await failed.add(item.file, error, item)
           context.log('warn', `Could not read ${item.file}: ${(error as Error).message}`)
         }
         if (read) context.commit(read.rows, read.cursor)

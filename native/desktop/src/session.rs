@@ -15,6 +15,9 @@ pub(crate) struct HostInfo {
     title: Option<String>,
     created_at: Option<i64>,
     pub(crate) updated_at: Option<i64>,
+    pub(crate) thinking_tokens: Option<u64>,
+    pub(crate) output_rate: Option<f64>,
+    pub(crate) first_token_ms: Option<f64>,
     pub(crate) turn_started_at: Option<i64>,
     pub(crate) suggestion: Option<String>,
     pub(crate) model: Option<String>,
@@ -38,6 +41,30 @@ pub(crate) struct HostInfo {
     pub(crate) swarm: Option<SwarmSnapshot>,
     #[serde(default)]
     pub(crate) background_digest: Option<String>,
+}
+
+impl HostInfo {
+    pub(crate) fn generation_details(&self, zh: bool) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(n) = self.thinking_tokens.filter(|n| *n > 0) {
+            parts.push(if zh {
+                format!("思考约 {n} tokens")
+            } else {
+                format!("~{n} thinking tokens")
+            });
+        }
+        if let Some(rate) = self.output_rate.filter(|v| v.is_finite() && *v > 0.) {
+            parts.push(format!("{rate:.1} tok/s"));
+        }
+        if let Some(ms) = self.first_token_ms.filter(|v| v.is_finite() && *v >= 0.) {
+            parts.push(if zh {
+                format!("首个 token {ms:.0} ms")
+            } else {
+                format!("First token {ms:.0} ms")
+            });
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
 impl HostInfo {
@@ -890,6 +917,20 @@ pub(crate) fn large_history(t: Theme) -> Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generation_details_use_only_reported_measurements() {
+        let info: HostInfo = serde_json::from_value(serde_json::json!({
+            "thinkingTokens": 32, "outputRate": 24.5, "firstTokenMs": 155
+        }))
+        .unwrap();
+        assert_eq!(
+            info.generation_details(false).as_deref(),
+            Some("~32 thinking tokens · 24.5 tok/s · First token 155 ms")
+        );
+        assert!(info.generation_details(true).unwrap().contains("思考约 32"));
+        assert_eq!(HostInfo::default().generation_details(true), None);
+    }
+
     fn empty() -> Session {
         Session::new("example".into(), "", "ClaudeMark", vec![])
     }

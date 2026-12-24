@@ -254,6 +254,7 @@ describe('host-services plugin-system', () => {
     }
     const bNotices = notices.filter((n) => n.plugin === 'Alerts')
     expect(bNotices).toHaveLength(21)
+    for (const active of bNotices.slice(1)) expect(active.close).not.toHaveBeenCalled()
     expect(bNotices[0]!.close).toHaveBeenCalledOnce()
 
     await system.dispose()

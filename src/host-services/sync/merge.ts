@@ -17,10 +17,13 @@ import {
 } from '@shared/config-sync'
 import { writeFileAtomic } from '../json-file'
 import { describeError } from '../log'
+import { differingHostKeys } from './ssh-bookmarks'
 
 const BACKUP_FILE_MODE = 0o600
 const BACKUP_INDEX_VERSION = 1
 const SNAPSHOT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+/** The files `createBackup` makes. */
+const MADE_SNAPSHOT_RE = /^(snap_\d+_[0-9a-f]{8})\.json$/
 
 /** 对任意 JSON 可序列化值生成确定性的规范化字符串（键按字典序稳定排序），用于校验和比对。 */
 export function canonicalJson(value: unknown): string {
@@ -41,18 +44,38 @@ export function computeSyncChecksum(value: unknown): string {
   return createHash('sha256').update(canonicalJson(value)).digest('hex')
 }
 
-/** Fields 0.1.94 and earlier drop from an item before they send it back. */
-const LATER_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  model_provider: ['endpointsModified', 'routeId'],
-  provider_key: ['addresses'],
+type SyncedItem = Record<string, unknown>
+
+const without =
+  (...fields: string[]) =>
+  (item: SyncedItem): SyncedItem =>
+    Object.fromEntries(Object.entries(item).filter(([key]) => !fields.includes(key)))
+
+/** What earlier versions drop from an item before they send it back, the latest addition first. */
+const LATER_FIELDS: Readonly<Record<string, readonly ((item: SyncedItem) => SyncedItem)[]>> = {
+  model_provider: [
+    without('modelEdits'),
+    (item) =>
+      Array.isArray(item.models)
+        ? { ...item, models: item.models.map(without('priceCleared')) }
+        : item,
+    without('endpointsModified', 'routeId'),
+  ],
+  provider_key: [without('addresses')],
+  routine: [without('keepAllRunSessions', 'hold')],
+}
+
+/** The item as each earlier version that knows less of it keeps it, the earliest version last. */
+export function earlierForms(value: unknown): unknown[] {
+  if (typeof value !== 'object' || value === null) return []
+  const steps = LATER_FIELDS[(value as { kind?: string }).kind ?? ''] ?? []
+  let form = value as SyncedItem
+  return steps.map((step) => (form = step(form)))
 }
 
 /** The item as an earlier version keeps it, so what it only left out is no change of the user's. */
 export function withoutLaterFields(value: unknown): unknown {
-  if (typeof value !== 'object' || value === null) return value
-  const fields = LATER_FIELDS[(value as { kind?: string }).kind ?? '']
-  if (!fields?.some((field) => field in value)) return value
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !fields.includes(key)))
+  return earlierForms(value).at(-1) ?? value
 }
 
 /** The clocks a synced record carries. */
@@ -220,12 +243,9 @@ export function mergeCollectionItem<T = unknown>(
 
     if (tombActive) {
       // The deletion only wins over the very content it deleted. A live item without a common
-      // ancestor was never part of that deletion, whatever the clocks say.
-      const liveUnchangedSinceBase =
-        live.checksum !== null &&
-        (live.checksum === tomb.baseChecksum || live.checksum === live.baseChecksum)
-
-      if (liveUnchangedSinceBase) {
+      // ancestor was never part of that deletion, whatever the clocks say, and neither was one
+      // when the deletion does not tell what it deleted.
+      if (live.checksum !== null && live.checksum === tomb.baseChecksum) {
         return {
           winner: tomb === r ? 'remote' : 'local',
           record: {
@@ -292,7 +312,10 @@ export function mergeCollectionItem<T = unknown>(
   const localModified = l.baseChecksum !== null ? l.checksum !== l.baseChecksum : true
   const remoteModified = l.baseChecksum !== null ? r.checksum !== l.baseChecksum : true
 
-  if (!localModified && remoteModified) {
+  // Only the user can tell which of two host keys is the right one.
+  const hostKeysDiffer = remoteModified && differingHostKeys(l.value, r.value) !== null
+
+  if (!localModified && remoteModified && !hostKeysDiffer) {
     return {
       winner: 'remote',
       record: {
@@ -689,13 +712,8 @@ export class SyncBackupStore<TState = Record<string, unknown>> {
 
       const existedBefore = existing.some((item) => item.id === id)
       const updated = [snapshot, ...existing.filter((item) => item.id !== id)]
-      const limit = Number.isFinite(this.maxBackups)
-        ? Math.max(1, Math.floor(this.maxBackups))
-        : this.maxBackups === Infinity
-          ? updated.length
-          : SYNC_MAX_BACKUPS
       const ofKind = updated.filter((item) => item.automatic === snapshot.automatic)
-      const evicted = new Set(ofKind.slice(limit))
+      const evicted = new Set(ofKind.slice(this.limit(updated.length)))
       const kept = updated.filter((item) => !evicted.has(item))
 
       try {
@@ -712,6 +730,39 @@ export class SyncBackupStore<TState = Record<string, unknown>> {
       }
       return snapshot
     })
+  }
+
+  /**
+   * Keeps the latest snapshots of each kind and deletes the files of all others, also of those the
+   * index lost sight of. Returns how many it deleted.
+   */
+  async prune(): Promise<number> {
+    return this.enqueueWrite(async () => {
+      const all = await this.readIndex()
+      const kept = [true, undefined].flatMap((automatic) =>
+        all.filter((item) => item.automatic === automatic).slice(0, this.limit(all.length)),
+      )
+      const keptIds = new Set(kept.map(({ id }) => id))
+      if (keptIds.size < all.length) {
+        await this.writeIndex(all.filter(({ id }) => keptIds.has(id)))
+      }
+      const names = await this.io.readdir(this.backupDir).catch(() => [])
+      let deleted = 0
+      for (const entry of names) {
+        const id = MADE_SNAPSHOT_RE.exec(entry.name)?.[1]
+        if (!id || !entry.isFile() || keptIds.has(id)) continue
+        await this.io.rm(this.snapshotPath(id), { force: true }).then(
+          () => (deleted += 1),
+          () => undefined,
+        )
+      }
+      return deleted
+    })
+  }
+
+  private limit(count: number): number {
+    if (Number.isFinite(this.maxBackups)) return Math.max(1, Math.floor(this.maxBackups))
+    return this.maxBackups === Infinity ? count : SYNC_MAX_BACKUPS
   }
 
   /** 按时间倒序列出所有可用的本地回滚快照。 */

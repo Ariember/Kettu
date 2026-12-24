@@ -380,7 +380,7 @@ pub(crate) fn artifact_slot_type(kind: LiveKind) -> Option<&'static str> {
         LiveKind::Document => Some("document"),
         LiveKind::Sheet => Some("sheet"),
         LiveKind::Web => Some("page"),
-        LiveKind::Slides | LiveKind::Canvas => None,
+        LiveKind::Slides | LiveKind::Canvas | LiveKind::Diagram => None,
     }
 }
 

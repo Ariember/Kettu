@@ -2,6 +2,7 @@
 
 import { readFile } from 'node:fs/promises'
 import { addLogSecret, writeLog } from '@shared/log/process-log'
+import { isPluginAsked } from '@shared/plugin-asked'
 import {
   isPluginId,
   isPluginScript,
@@ -96,7 +97,8 @@ function servePort(
           if (
             !isPluginId(message.pluginId) ||
             typeof message.name !== 'string' ||
-            !Array.isArray(message.args)
+            !Array.isArray(message.args) ||
+            !(message.asked ?? []).every(isPluginAsked)
           ) {
             return invalid('The call is not valid')
           }
@@ -109,6 +111,7 @@ function servePort(
               : message.deadline === 'action'
                 ? 'action'
                 : 'call',
+            message.asked,
           )
         case 'event':
           if (!isPluginId(message.pluginId) || typeof message.name !== 'string') {
@@ -190,7 +193,7 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
   const manager = new PluginManager({
     engine: options.engine,
     functions: HOST_FUNCTIONS,
-    forward: (pluginId, name, args) => {
+    forward: (pluginId, name, args, asked) => {
       const to = port
       if (!to) return Promise.reject(new Error('The host function cannot be reached'))
       return new Promise((resolve, reject) => {
@@ -203,7 +206,14 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
           reject(new Error(`"${name}" did not answer`))
         }, timeoutMs)
         forwarded.set(callId, { name, resolve, reject, timer })
-        to.send({ type: 'function-call', callId, pluginId, name, args })
+        to.send({
+          type: 'function-call',
+          callId,
+          pluginId,
+          name,
+          args,
+          ...(asked.length > 0 ? { asked } : {}),
+        })
       })
     },
     readScript: options.readScript,

@@ -63,6 +63,8 @@ async function setup(
     disconnectHoldMs?: number
     ttlMs?: number
     now?: () => number
+    /** How long a discovery request may take. */
+    askMs?: number
     admin?: RemoteServerOptions['admin']
     /** Whether the host has its signing key, and so sends notifications. */
     push?: boolean
@@ -113,7 +115,10 @@ async function setup(
     ...(options.ttlMs ? { ttlMs: options.ttlMs } : {}),
   })
   const discoveryEvents: DiscoveryRequestEvent[] = []
-  const discovery = new DiscoveryRequests({ send: (event) => discoveryEvents.push(event) })
+  const discovery = new DiscoveryRequests({
+    send: (event) => discoveryEvents.push(event),
+    ...(options.askMs ? { askMs: options.askMs } : {}),
+  })
   discovery.setEnabled(true)
   // What reached the agent host, and whether its port was closed.
   const forwarded: unknown[] = []
@@ -812,6 +817,39 @@ describe("a device's notifications", () => {
     expect(t.server.focusedSessions(t.phone.id)).toEqual([session.id])
     await t.server.removeDevice(t.phone.id)
     expect(t.server.focusedSessions(t.phone.id)).toEqual([])
+  })
+
+  it('leave a due reminder of what they opened while away to a device that shows reminders', async () => {
+    const t = await setup({ push: true, withAgent: true })
+    const device = await t.connect(undefined, { protocol: { min: 1, max: PROTOCOL_VERSION } })
+    await device.first
+    const open = async (reminders?: true) => {
+      const { id } = await device.port.request('sessions.create', {
+        agentId: 'fake-agent',
+        projectPath: t.agent.project,
+      })
+      await device.port.request('reminders.set', { sessionId: id, at: Date.now() + 100 })
+      await device.port.until(() =>
+        device.port.events.some(
+          (event) =>
+            event.type === 'reminder.changed' &&
+            event.reminder?.sessionId === id &&
+            event.reminder.status === 'due',
+        ),
+      )
+      await device.send({ type: 'pace', ms: 1000 })
+      await expect.poll(() => t.server.foreground(t.phone.id)).toBe(false)
+      const shown = { sessionIds: [id], opened: [id], ...(reminders ? { reminders } : {}) }
+      await device.port.request('sessions.show', shown)
+      await device.send({ type: 'pace', ms: 0 })
+      await expect.poll(() => t.server.foreground(t.phone.id)).toBe(true)
+      return id
+    }
+    const handled = await open()
+    const kept = await open(true)
+    const { reminders } = await device.port.request('reminders.list', {})
+    const status = Object.fromEntries(reminders.map((item) => [item.sessionId, item.status]))
+    expect(status).toEqual({ [handled]: 'done', [kept]: 'due' })
   })
 
   it('notifies notifications when a foreground device enters the background or disconnects', async () => {
@@ -1637,7 +1675,7 @@ describe('pairing with a device of the account', () => {
     await exchange.channel.send(LAPTOP_HELLO)
     await exchange.channel.send({ type: 'pair-confirm' })
     await expect.poll(() => t.discoveryEvents.length).toBeGreaterThan(0)
-    t.discovery.answer(1, true, 'Laptop', 'Phone')
+    t.discovery.answer(1, true, 'Laptop', { id: t.phone.id, name: 'Phone' })
     await expect.poll(() => t.joined.map((entry) => entry.via)).toEqual(['account'])
     expect(t.discoveryEvents.at(-1)?.request).toEqual({
       state: 'closed',
@@ -1688,9 +1726,10 @@ describe('pairing with a device of the account', () => {
     await expect.poll(() => t.discoveryEvents.length).toBe(1)
 
     expect(t.discovery.answer(1, true, 'Mistyped laptop')).toBe(true)
-    // Another device or a rejection after owner approval still does not override the first answer.
-    expect(t.discovery.answer(1, true, 'Other device name', 'Phone')).toBe(false)
-    expect(t.discovery.answer(1, false, '')).toBe(false)
+    // Another device overrides the first answer neither with a name of its own nor with a no.
+    const phone = { id: t.phone.id, name: 'Phone' }
+    expect(t.discovery.answer(1, true, 'Other device name', phone)).toBe(false)
+    expect(t.discovery.answer(1, false, '', phone)).toBe(false)
     // Re-running `kettu requests add <name>` from the host updates the pending name.
     expect(t.discovery.answer(1, true, 'Corrected laptop')).toBe(true)
 
@@ -1703,6 +1742,111 @@ describe('pairing with a device of the account', () => {
         device: { id, name: 'Corrected laptop' },
       })
     expect(t.devices.get(id)?.name).toBe('Corrected laptop')
+  })
+})
+
+describe('ending a request of the account that was approved', () => {
+  const phone = { id: 'phone-1', name: 'Phone' }
+
+  /** A laptop asks and the phone says add; `stall` holds back its record until it is called. */
+  async function approved(options: { askMs?: number } = {}) {
+    const t = await setup(options)
+    const key = await generateKeyPair()
+    const id = await deviceId(key.publicKey)
+    const exchange = await deviceDiscovery(await t.discover(key))
+    if (!('code' in exchange)) throw new Error('The host refused the exchange')
+    const { channel } = exchange
+    const messages = heard(channel)
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const add = t.devices.add.bind(t.devices)
+    const adds: Promise<unknown>[] = []
+    const stall = (): void => {
+      vi.spyOn(t.devices, 'add').mockImplementation((...args) => {
+        const adding = held.then(() => add(...args))
+        adds.push(adding)
+        return adding
+      })
+    }
+    await channel.send(LAPTOP_HELLO)
+    await expect.poll(() => t.discoveryEvents.length).toBe(1)
+    expect(t.discovery.answer(1, true, 'Laptop', phone)).toBe(true)
+    const confirm = () => channel.send({ type: 'pair-confirm' })
+    const ended = () => t.discoveryEvents.at(-1)?.request
+    /** Nothing of the laptop is kept, in memory or on disk, even once its record may be written. */
+    const nothingKept = async (): Promise<void> => {
+      release()
+      await Promise.all(adds)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(t.devices.list().map((device) => device.id)).toEqual([t.phone.id])
+      expect(t.devices.removedWithKey(key.publicKey)).toBeNull()
+      expect(t.activity.list(id)).toEqual([])
+      expect(t.joined).toEqual([])
+      expect(messages.filter((value) => (value as { type: string }).type === 'welcome')).toEqual([])
+    }
+    return { t, id, channel, messages, stall, adds, confirm, ended, nothingKept }
+  }
+
+  it('takes the add back for the approver alone, and a later confirm adds nothing', async () => {
+    const { t, channel, messages, confirm, ended, nothingKept } = await approved()
+    // Another device of the same name is another approver, and so is the host itself.
+    expect(t.discovery.answer(1, false, '', { id: 'phone-2', name: 'Phone' })).toBe(false)
+    expect(t.discovery.answer(1, false, '')).toBe(false)
+    expect(t.discoveryEvents).toHaveLength(1)
+
+    expect(t.discovery.answer(1, false, '', phone)).toBe(true)
+    await confirm().catch(() => {})
+    await channel.closed
+    expect(messages).toEqual([{ type: 'closing', reason: 'rejected' }])
+    expect(ended()).toEqual({ state: 'closed', reason: 'rejected', answeredOn: 'Phone' })
+    await nothingKept()
+  })
+
+  it('keeps a device whose confirm came first, and says so to a late taking back', async () => {
+    const { t, id, messages, confirm, ended } = await approved()
+    await confirm()
+    await expect.poll(() => messages[0]).toMatchObject({ type: 'welcome' })
+    expect(t.discovery.answer(1, false, '', phone)).toBe(false)
+    expect(ended()).toEqual({ state: 'closed', reason: 'added', answeredOn: 'Phone' })
+    expect(t.devices.get(id)?.name).toBe('Laptop')
+  })
+
+  it('says the device confirmed, and still takes the add back before it is stored', async () => {
+    const { t, channel, messages, stall, adds, confirm, ended, nothingKept } = await approved()
+    stall()
+    await confirm()
+    await expect
+      .poll(ended)
+      .toMatchObject({ state: 'confirm', deviceConfirmed: true, approved: true })
+    await expect.poll(() => adds.length).toBe(1)
+    expect(t.discovery.answer(1, false, '', phone)).toBe(true)
+    await channel.closed
+    expect(messages).toEqual([{ type: 'closing', reason: 'rejected' }])
+    expect(ended()).toMatchObject({ state: 'closed', reason: 'rejected' })
+    await nothingKept()
+  })
+
+  it('expires when it stalls after both sides said yes', async () => {
+    const { t, channel, stall, confirm, ended, nothingKept } = await approved({ askMs: 1_500 })
+    stall()
+    await confirm()
+    await expect.poll(ended, { timeout: 5_000 }).toEqual({ state: 'closed', reason: 'expired' })
+    await channel.closed
+    expect(t.discovery.answer(1, true, 'Laptop', phone)).toBe(false)
+    await nothingKept()
+    // The next device may ask.
+    const next = await deviceDiscovery(await t.discover(await generateKeyPair()))
+    expect('code' in next).toBe(true)
+  })
+
+  it('keeps nothing of a device that left while it was being added', async () => {
+    const { channel, stall, adds, confirm, ended, nothingKept } = await approved()
+    stall()
+    await confirm()
+    await expect.poll(() => adds.length).toBe(1)
+    channel.close()
+    await expect.poll(ended).toEqual({ state: 'closed', reason: 'cancelled' })
+    await nothingKept()
   })
 })
 
@@ -1783,6 +1927,21 @@ describe('the host name', () => {
     expect(t.forwarded).toEqual([])
     const again = await t.connect()
     expect(await again.first).toMatchObject({ host: { name: 'Desk' } })
+  })
+
+  it('reaches a device that was away when it changed, once it is back', async () => {
+    const t = await setup()
+    const protocol = { min: 1, max: PROTOCOL_VERSION }
+    const device = await t.connect(undefined, { protocol })
+    const { resume: token } = (await device.first) as { resume: string }
+    device.close()
+    await expect.poll(() => t.server.online()).toEqual([])
+    t.server.setHostName('Desk')
+    const again = await t.connect(undefined, {
+      protocol,
+      resume: { token, received: device.received() },
+    })
+    expect(await again.first).toMatchObject({ host: { name: 'Desk' }, resumed: { request: 0 } })
   })
 
   it('keeps systemName and sends clientId in welcomes while signed in, omitting clientId when signed out', async () => {

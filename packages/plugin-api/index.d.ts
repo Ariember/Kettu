@@ -506,7 +506,13 @@ export interface SyncBackendPutRequest {
   domain: string
   itemId: string
   generation: number
+  /** The version this write replaces; null when the item must not exist yet. */
   expectedEtag: string | null
+  /**
+   * From Kettu 0.1.100: set when the item must not exist yet. A live item is a conflict, one that
+   * was deleted is not. Pass the condition on to the server where it takes one.
+   */
+  ifNoneMatch?: '*'
   schemaVersion: number
   ciphertextBase64: string
   deviceId?: string
@@ -529,7 +535,19 @@ export interface SyncBackendDeleteRequest {
 /** 删除单个密文对象结果（成功或 ETag 乐观锁冲突）。 */
 export type SyncBackendDeleteResult =
   | { ok: true; revision: number; etag: string; tombstoneExpiresAt: number }
-  | { ok: false; conflict: true; currentEtag: string; currentRevision: number }
+  | {
+      ok: false
+      conflict: true
+      currentEtag: string
+      currentRevision: number
+      /**
+       * From Kettu 0.1.100: why nothing was deleted. Earlier versions take every reason for
+       * `etag_mismatch`, and without one Kettu reads the item and the vault's status to find out.
+       */
+      reason?: 'etag_mismatch' | 'not_found' | 'vault_generation_mismatch'
+      /** The generation the vault has now, with `vault_generation_mismatch`. */
+      currentGeneration?: number
+    }
 
 /** 重置远端加密库结果（`sync.resetVault` 返回值，递增代次）。 */
 export interface SyncBackendResetResult {
@@ -863,7 +881,10 @@ export type PluginSettingValue = keyof KettuSettings extends never
 export interface KettuCalls {
   /** The newest plugin API version this Kettu speaks. */
   'api.version': { args: []; result: number }
-  /** The interface language. */
+  /**
+   * The language set on the computer Kettu runs on. An app that is open on it may show another: what
+   * it asks for says so in the event's `locale`.
+   */
   'app.locale': { args: []; result: PluginLocale }
   /** The window's color mode; null where Kettu runs without a window. */
   'app.colorMode': { args: []; result: 'light' | 'dark' | null }
@@ -978,11 +999,12 @@ export interface KettuCalls {
   }
   /**
    * Needs `sessions.start` for a session this plugin started, or `sessions.control` for any session
-   * the user has in the sidebar. The thread shows the message under the plugin's name. A session
-   * that works gets it after its turn; with `now`, it joins the turn or, where the agent cannot
-   * take it in, stops the turn first. It never answers what a session asks the user: one that
-   * waits for an answer gets the message after it, `now` or not. `text` is at most 100,000
-   * characters.
+   * the user has in the sidebar. The thread shows the message under the plugin's name. It stops
+   * nothing: a session that works gets it between two steps or after its turn, once a call the user
+   * allowed has ended. With `now`, it joins the turn at once, which may stop what runs, or, where
+   * the agent cannot take it in, stops the turn first. It never answers what a session asks the
+   * user: one that waits for an answer gets the message after it, `now` or not. `text` is at most
+   * 100,000 characters.
    */
   'sessions.send': {
     args: [options: { id: string; text: string; now?: boolean }]
@@ -1246,7 +1268,7 @@ export interface KettuCalls {
    * the cursor names is gone, and the list is then read again from its start.
    */
   'workspace.tasks': {
-    args: [options?: { includeArchived?: boolean; limit?: number; cursor?: string }]
+    args: [options?: { includeArchived?: boolean; limit?: number; cursor?: string | null }]
     result: { tasks: WorkspaceTask[]; nextCursor: string | null }
   }
   /** Needs `workspace.read`: the workflows of the library, without their steps or instructions. */
@@ -1258,7 +1280,7 @@ export interface KettuCalls {
    * `workspace.tasks` is.
    */
   'workspace.artifacts': {
-    args: [options?: { limit?: number; cursor?: string }]
+    args: [options?: { limit?: number; cursor?: string | null }]
     result: { artifacts: WorkspaceArtifact[]; nextCursor: string | null }
   }
   /** Needs `workspace.read`: the agents a new session offers, without their accounts. */
@@ -1315,7 +1337,8 @@ export interface KettuCalls {
    * Needs `files.read`: a file, or the part of it from byte `offset` of up to `length` bytes
    * (524288 at most, 262144 when left out). `nextOffset` is where the next part starts, null at
    * the end. `as: 'text'`, which is used when left out, is UTF-8 cut only between characters, and
-   * fails for a file that is not; `'base64'` gives the bytes. Keep `version` for `files.write`.
+   * fails for a file that is not, or when `length` is too short for the next character, which 4
+   * never is; `'base64'` gives the bytes. Keep `version` for `files.write`.
    */
   'files.read': {
     args: [options: PluginFilePath & { as?: 'text' | 'base64'; offset?: number; length?: number }]
@@ -1718,7 +1741,9 @@ export interface KettuCalls {
   /**
    * Needs `extensions.register`: adds an MCP server to Kettu under this plugin, or changes the one
    * it added under the name before. It is checked as a server in the package's `mcp.json` is, and
-   * `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` are filled in the same way. New sessions of every agent
+   * `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` are filled in the same way. A value of `env` or `headers`
+   * may name one of the plugin's own `secret` settings as `{{secret:key}}` (from Kettu 0.1.99); the
+   * server waits until the user has filled it in and connects again when they change it. New sessions of every agent
    * get it until the user picks which; what they pick is kept when it is added again. Fails for a
    * server the check refuses and for the name of one in the package.
    */
@@ -1786,9 +1811,9 @@ export interface KettuCalls {
   'system.available': { args: []; result: SystemAbilities }
   /**
    * Shows a notification of the system's, under the plugin's name. Needs `system.notify`.
-   * `shown` is false when the user's settings kept it from showing: notifications or those of
-   * plugins are off, or the system does not allow them. A second one with the same `id` replaces
-   * the first.
+   * `shown` is false when the user's settings kept it from showing: those of plugins or its `kind`
+   * are off, or its kind waits until Kettu is not in front. Do not send it again. A second one with
+   * the same `id` replaces the first.
    *
    * `onClick` is any JSON value, at most 4,000 characters of it, that comes back in
    * `system.notificationClicked` when the user clicks; without it a click brings Kettu forward.
@@ -1935,6 +1960,13 @@ export interface ChannelNotice {
    */
   text?: string
   /**
+   * For a Routine's run that ended, from Kettu 0.1.99: its whole answer, or the whole error of one
+   * that failed, as Markdown of up to 64 KB with secrets masked. `text` is its first line, so send
+   * `notice.fullText ?? notice.text`. Kettu says at its end when it was cut there; when the service
+   * takes less, cut it and say so. Like `text`, it comes only with `sessions.content`.
+   */
+  fullText?: string
+  /**
    * For a plain permission request, with `requests.answer`: what it asks for, as
    * `session.permissionRequested` gives it, and the `id` `requests.answer` names it by. A request
    * that is a question, a plan or a command of several steps has none, and cannot be answered.
@@ -1991,6 +2023,7 @@ export interface ViewRequest {
   view: string
   /** What the view was opened with, from an action's `open.params`; at most 8 entries of 200 characters. */
   params: Record<string, string>
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** With `sessions.summary`: what the view is shown beside. Left out without that permission. */
   context?: ViewContext
@@ -2011,8 +2044,14 @@ export interface ViewSubject {
   /** For `file.preview`: the file as it is on disk now. */
   file?: {
     name: string
-    /** Relative to the project. */
+    /** Relative to the folder the user has open: the project, or a session's own worktree. */
     path: string
+    /**
+     * The same file as `files.*` take it: hand it to `files.read` or `files.write` as it is. Those
+     * calls need their permissions as ever. Since Kettu 0.1.103, and left out where no project or
+     * session the plugin may name holds the file, or where only `projects.paths` could name it.
+     */
+    at?: { project: string; path: string } | { session: string; path: string }
     /** In bytes. */
     size: number
     /** A text file's content. */
@@ -2072,6 +2111,7 @@ export interface UiMessage {
   /** The view the page is of, as the manifest names it. */
   view: string
   params: Record<string, string>
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** With `sessions.summary`: the session in front of the user and its project. */
   context?: ViewContext
@@ -2126,6 +2166,7 @@ export interface ViewActionRequest extends ViewRequest {
 export interface ActionRunRequest {
   /** The id the manifest declares the action by. */
   action: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** With `sessions.summary`: the session in front of the user and its project. */
   context?: ViewContext
@@ -2339,6 +2380,7 @@ export interface MentionSearchRequest {
   source: string
   /** What follows the `@`, at most 200 characters; empty right after the `@`. */
   query: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -2347,6 +2389,7 @@ export interface MentionContentRequest {
   source: string
   /** The `id` of the item. */
   item: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -2357,6 +2400,7 @@ export interface LinkCardRequest {
   url: string
   /** What the pattern's `{name}` parts matched, decoded, at most 200 characters each. */
   match: Record<string, string>
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -2536,6 +2580,7 @@ export interface TaskStepInfo {
  * than 100 events behind misses the next ones.
  */
 export interface KettuEvents {
+  /** The language set on the computer Kettu runs on changed. */
   'app.locale': { locale: PluginLocale }
   'app.colorMode': { colorMode: 'light' | 'dark' }
   /**
@@ -3910,7 +3955,7 @@ export interface UsageBucketsListOptions {
   source?: 'kettu' | 'log'
   /** Rows on a page, 500 by default and at most 2,000; more when one quarter hour has more. */
   limit?: number
-  cursor?: string
+  cursor?: string | null
 }
 
 /** What one agent used of one model in one project within a quarter of an hour. */
@@ -4474,7 +4519,10 @@ export type AddedMcpServer =
       /** A program on the PATH, or a file of the package starting with `./`. */
       command: string
       args?: string[]
-      /** Kept as text: for a secret, name a variable of the user's, as `${TOKEN}`. */
+      /**
+       * Kept as text: name a `secret` setting of the plugin, as `{{secret:token}}`, or a variable of
+       * the user's, as `${TOKEN}`.
+       */
       env?: Record<string, string>
     }
   | {
@@ -4482,7 +4530,10 @@ export type AddedMcpServer =
       type: 'streamable-http' | 'sse'
       /** `https:`, or `http:` on this computer. */
       url: string
-      /** Kept as text: for a secret, name a variable of the user's, as `Bearer ${TOKEN}`. */
+      /**
+       * Kept as text: name a `secret` setting of the plugin, as `Bearer {{secret:token}}`, or a
+       * variable of the user's, as `Bearer ${TOKEN}`.
+       */
       headers?: Record<string, string>
     }
 
@@ -4540,6 +4591,11 @@ export interface SystemNotice {
   body?: string
   /** Your own name for it, at most 64 characters: another with the same one replaces it. */
   id?: string
+  /**
+   * The `id` of the `notice.kind` entry under `slots` it is of, which the user can turn off alone.
+   * One the manifest does not declare fails the call; without it the notification is of no kind.
+   */
+  kind?: string
   /** Any JSON value, given back in `system.notificationClicked`. */
   onClick?: unknown
 }
@@ -4576,7 +4632,7 @@ export interface PluginCaller {
 export type UiTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger'
 
 /** The type of an artifact as an action is told it: `page` is any HTML page. */
-export type ArtifactKind = 'document' | 'slides' | 'sheet' | 'canvas' | 'page'
+export type ArtifactKind = 'document' | 'slides' | 'sheet' | 'diagram' | 'canvas' | 'page'
 
 /** The slots of Kettu's interface an entry may name. */
 export type SlotId = PluginManifestSlot['slot']
@@ -4709,6 +4765,15 @@ export interface PluginManifestSearchSlot extends PluginManifestSlotMore {
   slot: 'search.source'
 }
 
+/**
+ * A kind of notification, which `system.notify` names as `kind`. Settings lists it beside Kettu's
+ * own, for the user to turn off or to choose its sound and when it shows. Needs the permission
+ * `system.notify`.
+ */
+export interface PluginManifestNoticeSlot extends PluginManifestSlotCommon {
+  slot: 'notice.kind'
+}
+
 /** An entry under `slots`. An entry whose slot this Kettu does not have is passed over. */
 export type PluginManifestSlot =
   | PluginManifestPageSlot
@@ -4725,12 +4790,14 @@ export type PluginManifestSlot =
   | PluginManifestFenceSlot
   | PluginManifestExportSlot
   | PluginManifestSearchSlot
+  | PluginManifestNoticeSlot
 
 /** What `slot.run` is told: the entry, and only what the user clicked it on. */
 export interface SlotRunRequest {
   slot: SlotId
   /** The entry's `id` in the manifest. */
   id: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** For `menu.item`: the menu it was picked from. */
   in?: 'session' | 'project' | 'message' | 'composer'
@@ -4808,6 +4875,7 @@ export interface SlotItemRequest {
   slot: SlotId
   /** The entry's `id` in the manifest. */
   id: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** For `statusbar.item` and `board.status`, with `sessions.summary`: the session it shows in. */
   session?: SessionInfo
@@ -4818,6 +4886,7 @@ export interface SlotSearchRequest {
   id: string
   /** At most 500 characters. */
   query: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -4837,6 +4906,7 @@ export interface SlotSearchRow {
 export interface SlotExportRequest {
   /** The entry's `id` in the manifest. */
   id: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   of: 'conversation' | 'artifact'
   title: string

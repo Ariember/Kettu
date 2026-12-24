@@ -2,6 +2,7 @@
 // runs it through injected OS handlers, or says why not in words for the plugin's author.
 // Adapted from Kettu's main-process plugin-system coordinator without Electron dependencies.
 
+import { pluginSlotKey, type PluginSlotKey } from '@shared/plugin-slot-key'
 import type { Stats } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
@@ -36,6 +37,15 @@ const log = createLogger('plugin-system')
 export const CONCEALED_CLIPBOARD_FORMAT =
   'electron application/osclipboard;format="org.nspasteboard.ConcealedType"'
 
+export interface PluginNoticeWords {
+  title: string
+  body: string
+  /** The plugin's own title. */
+  plugin: string
+  /** Which of the plugin's kinds it is of; null for one without. */
+  kind: PluginSlotKey | null
+}
+
 /** The most notifications of one plugin kept on screen; the oldest goes first. */
 const MAX_SHOWN = 20
 const OPEN_FILE_MAX_CHARS = 4_096
@@ -65,7 +75,7 @@ export interface PluginSystemDeps {
   supports: { notify(): boolean; shortcuts(): boolean }
   /** Shows a notification as the user's settings have it; null when they keep it away. */
   notify(
-    words: { title: string; body: string; plugin: string },
+    words: PluginNoticeWords,
     done: { clicked(): void; closed(): void },
   ): ShownNotice | null | Promise<ShownNotice | null>
   openUrl(url: string): Promise<void>
@@ -354,7 +364,7 @@ export class PluginSystem {
     const key = `${pluginId}:${id}`
     this.close(key)
     const own = [...this.shown.keys()].filter((each) => each.startsWith(`${pluginId}:`))
-    for (const old of own.slice(0, own.length - MAX_SHOWN + 1)) this.close(old)
+    for (const old of own.slice(0, Math.max(0, own.length - MAX_SHOWN + 1))) this.close(old)
 
     const token = ++this.noticeSeq
     this.noticeTokens.set(key, token)
@@ -366,7 +376,12 @@ export class PluginSystem {
     }
 
     notice = await this.deps.notify(
-      { title: call.title, body: call.body, plugin: call.plugin },
+      {
+        title: call.title,
+        body: call.body,
+        plugin: call.plugin,
+        kind: call.noticeKind === undefined ? null : pluginSlotKey(pluginId, call.noticeKind),
+      },
       {
         clicked: () => {
           if (settled || this.disposed || this.noticeTokens.get(key) !== token) return

@@ -43,6 +43,7 @@ import { THEME_ID } from '@shared/themes'
 import { USER_COMMANDS_DIR } from '../../agent-host/commands/service'
 import { USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { writeFileAtomic } from '../json-file'
+import { unreadFiles } from '../unread-files'
 import type { MarketKeys } from '../market-keys'
 import type { SettingsStore } from '../settings'
 import type { SshSecretsStore } from '../ssh-secrets'
@@ -524,12 +525,21 @@ function isSyncItemScopeUnavailable(
   return false
 }
 
+/** The files whose contents sync takes from the stores that hold them, which cannot tell. */
+const SYNCED_FILES = new Set([
+  'settings.json',
+  'ssh-servers.json',
+  'published-artifacts.json',
+  'theme-sources.json',
+])
+
 export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   private readonly commandsDir: string
   private readonly rolesDir: string
   private readonly workflowsDir: string
   private readonly workflowsStateFile: string
   private botSyncContext: DesktopBotSyncContext | null = null
+  private loggedFailedThemes = ''
 
   constructor(private readonly deps: DesktopLocalSyncAdapterDeps) {
     this.commandsDir = join(deps.userDataPath, USER_COMMANDS_DIR)
@@ -613,15 +623,21 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   }
 
   async readLocalInput(): Promise<LocalSyncInput> {
+    // What stands in for a file that could not be read would go to the other computers as changes.
+    const unread = unreadFiles().filter((name) => SYNCED_FILES.has(name))
+    if (unread.length > 0) throw new Error(`Could not read ${unread.join(', ')}`)
     const file = this.deps.settings.get()
     const themes: LocalThemeInput[] = this.deps.themes ? await this.deps.themes.syncInputs() : []
     const themeTweaks: LocalThemeTweakInput[] = this.deps.themes
       ? await this.deps.themes.syncTweakInputs()
       : []
     const failedThemeIds = this.deps.themes?.failedThemeIds?.() ?? []
-    if (failedThemeIds.length > 0) {
+    const failedThemes = failedThemeIds.join(', ')
+    const loggedBefore = failedThemes === this.loggedFailedThemes
+    this.loggedFailedThemes = failedThemes
+    if (failedThemeIds.length > 0 && !loggedBefore) {
       this.deps.log?.warn(
-        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemeIds.join(', ')}`,
+        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemes}`,
       )
     }
 
@@ -793,12 +809,33 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       },
       ...(hostSnapshot?.memories ? { memories: hostSnapshot.memories } : {}),
       ...(hostSnapshot?.deletedMemories ? { deletedMemories: hostSnapshot.deletedMemories } : {}),
+      ...(hostSnapshot?.memoryProjects ? { memoryProjects: hostSnapshot.memoryProjects } : {}),
       ...(hostSnapshot?.memoryProviders ? { memoryProviders: hostSnapshot.memoryProviders } : {}),
       ...(secretsVault ? { secretsVault } : {}),
       hostsNetwork,
       ...(hostSnapshot?.projectMetas ? { tasksBoard: hostSnapshot.projectMetas } : {}),
       ...(unavailableScopes.length > 0 ? { unavailableScopes } : {}),
     }
+  }
+
+  async listFileIds(domain: 'commands-roles' | 'workflows'): Promise<string[]> {
+    const stems = async (dir: string, extension: RegExp): Promise<string[]> => {
+      const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return []
+        throw error
+      })
+      return names.filter((name) => extension.test(name)).map((name) => name.replace(extension, ''))
+    }
+    if (domain === 'commands-roles') {
+      const commands = await stems(this.commandsDir, /\.md$/i)
+      const roles = await stems(this.rolesDir, /\.md$/i)
+      return [...commands.map((id) => `command:${id}`), ...roles.map((id) => `role:${id}`)]
+    }
+    const host = await this.deps.agentHost?.readSnapshot().catch(() => null)
+    return [
+      ...(await stems(this.workflowsDir, /\.(?:ya?ml|md)$/i)),
+      ...(await readPluginWorkflowIdsFromState(this.workflowsStateFile, host?.pluginWorkflowIds)),
+    ]
   }
 
   async applyRemoteChanges(batch: SyncApplyBatch): Promise<SyncApplyResult> {
@@ -897,6 +934,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       domain: 'optional' | 'hosts-network'
       itemId: string
       item: PortableSshBookmarkItem
+      replaces?: boolean
     }> = []
     const sshCredentialDeletes: Array<{
       domain: 'optional' | 'hosts-network'
@@ -1118,7 +1156,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         if (opt.kind === 'ssh_credential') {
           sshCredentialUpserts.push({ domain: 'optional', itemId: upsert.itemId, item: opt })
         } else if (opt.kind === 'ssh_bookmark') {
-          sshBookmarkUpserts.push({ domain: 'optional', itemId: upsert.itemId, item: opt })
+          sshBookmarkUpserts.push({ ...upsert, domain: 'optional', item: opt })
         } else if (opt.kind === 'bot_persona') {
           const item = structuredClone(opt) as HostSyncBotPersonaItem
           const localMatch = localBotMap?.get(item.id)
@@ -1181,7 +1219,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           routineUpserts.push({ ...structuredClone(opt), enabled: false })
           routineUpsertIds.push(upsert.itemId)
         } else if (opt.kind === 'model_provider') {
-          modelProviderUpserts.push(structuredClone(opt))
+          modelProviderUpserts.push({ ...structuredClone(opt), replaces: upsert.replaces === true })
           modelProviderUpsertIds.push(upsert.itemId)
         }
         continue
@@ -1297,7 +1335,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         if (item.kind === 'ssh_credential') {
           sshCredentialUpserts.push({ domain: 'hosts-network', itemId: upsert.itemId, item })
         } else if (item.kind === 'ssh_bookmark') {
-          sshBookmarkUpserts.push({ domain: 'hosts-network', itemId: upsert.itemId, item })
+          sshBookmarkUpserts.push({ ...upsert, domain: 'hosts-network', item })
         } else if (item.kind === 'own_relay') {
           ownRelayUpserts.push({ itemId: upsert.itemId, item })
         } else if (item.kind === 'relay_prefs') {
@@ -2212,7 +2250,16 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           }
         }
         const deletedCredIds = new Set(sshCredentialDeletes.map((entry) => entry.id))
-        for (const { domain, itemId, item } of orderedBookmarks) {
+        const applied = new Map<string, { checksum: string; outcome: SyncApplyItemOutcome }>()
+        for (const { domain, itemId, item, replaces } of orderedBookmarks) {
+          // A bookmark is synced in two domains. Written again, the change of its address would be
+          // past, and a host key that came along with it would be taken.
+          const checksum = computeSyncChecksum(item)
+          const same = applied.get(itemId)
+          if (same?.checksum === checksum) {
+            upsertOutcomes.push({ ...same.outcome, domain })
+            continue
+          }
           try {
             const snap = this.deps.sshVault.snapshot()
             const existingServer = snap.servers.find((s) => s.id === item.id)
@@ -2260,13 +2307,16 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
                   : {}),
                 jumpServerId: item.jumpServerId ?? null,
               },
-              { preserveId: true, ...(item.hostKey ? { hostKey: item.hostKey } : {}) },
+              {
+                preserveId: true,
+                ...(item.hostKey ? { hostKey: item.hostKey, replaceHostKey: replaces } : {}),
+              },
             )
-            upsertOutcomes.push(
-              missingCredential
-                ? { domain, itemId, status: 'deferred', reason: 'missing_ssh_credential' }
-                : { domain, itemId, status: 'applied' },
-            )
+            const outcome: SyncApplyItemOutcome = missingCredential
+              ? { domain, itemId, status: 'deferred', reason: 'missing_ssh_credential' }
+              : { domain, itemId, status: 'applied' }
+            applied.set(itemId, { checksum, outcome })
+            upsertOutcomes.push(outcome)
           } catch (error: unknown) {
             this.deps.log?.warn(
               `Failed to apply synced SSH bookmark "${item.id}": ${errorMessage(error)}`,
@@ -2923,7 +2973,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         ) {
           continue
         }
-        batch.upserts.push({ domain, itemId, value })
+        batch.upserts.push({ domain, itemId, value, replaces: true })
       }
     }
 

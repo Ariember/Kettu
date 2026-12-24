@@ -1,4 +1,16 @@
 {
+  "download": {
+    "notFound": "no address was found for the name {{host}}.",
+    "refused": "{{host}} refused the connection.",
+    "reset": "{{host}} closed the connection before everything had arrived.",
+    "timedOut": "{{host}} did not answer in time.",
+    "certificate": "the certificate of {{host}} was not accepted.",
+    "unreachable": "{{host}} could not be reached.",
+    "proxySilent": "the proxy {{proxy}} did not answer, so {{host}} could not be reached.",
+    "proxyFailed": "the proxy {{proxy}} did not connect to {{host}}.",
+    "direct": "{{reason}} No proxy was used.",
+    "viaProxy": "{{reason}} The proxy {{proxy}} was used."
+  },
   "remote": {
     "connectionEnded": "The connection ended",
     "hostCouldNotAnswer": "The host could not answer",
@@ -24,6 +36,7 @@
     "streamGivenUp": "The host gave up a stream",
     "fileShort": "The file ended before its {{size}} bytes",
     "bytesUnreadable": "The bytes could not be read",
+    "archiveFileGrew": "A file grew past 4 GiB while it was being packed. Download it again.",
     "sshTooSlow": "ssh: the command took too long and was stopped",
     "pageNotFound": "Not found.",
     "pageUnreadable": "Kettu could not read this file.",
@@ -54,7 +67,7 @@
       "control": "it holds control characters",
       "invisible": "it holds invisible characters"
     },
-    "noBracketedPaste": "This shell takes no bracketed paste, so the block's lines cannot go in at once"
+    "noMultiline": "{{shell}} cannot run several lines as one. Copy the block and run it a line at a time."
   },
   "devices": {
     "notAllowed": "This computer does not let devices use its mobile devices",
@@ -106,6 +119,8 @@
     "officialRelayRestricted": "Remote desktop video streaming is not supported over the Sponsor Relay Pool or main fallback relay. Connect via P2P direct, LAN/VPN direct, the Quality Relay Pool, or a self-hosted kettu-relay."
   },
   "push": {
+    "stillRunning_one": "Replied, {{count}} background task still running · {{body}}",
+    "stillRunning_other": "Replied, {{count}} background tasks still running · {{body}}",
     "deviceRequestTitle": "{{device}} wants to connect to {{host}}",
     "deviceRequestBody": "Open to check the code and add it.",
     "deviceJoinedTitle": "{{device}} joined {{host}}",

@@ -196,6 +196,8 @@ export async function verifyLiveTerminalAgent(mod) {
   )
 
   // 5. validateTerminalCallShape & validateAgentRunCall reject malformed calls.
+  assert.equal(validateTerminalCallShape({ kind: 'running', sessionId: '' }), true)
+  assert.equal(validateTerminalCallShape({ kind: 'running', sessionId: 's1' }), false)
   assert.equal(validateTerminalCallShape(null), false)
   assert.equal(validateTerminalCallShape({ kind: 'unknown', sessionId: 's1' }), false)
   assert.equal(validateTerminalCallShape({ kind: 'list', sessionId: '' }), false)

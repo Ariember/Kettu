@@ -250,6 +250,8 @@ export interface SyncConflictCopy {
   remoteValue: unknown
   localChecksum: string
   remoteChecksum: string
+  /** The item the other version came as, when that is the same memory under another project name. */
+  fromItemId?: string
   resolved: boolean
 }
 
@@ -328,6 +330,8 @@ export interface SyncStatusSummary {
   quotaBytes: number | null
   pendingApprovals: number
   unresolvedConflicts: number
+  /** Items automatic syncs leave out for having gone back and forth between computers. */
+  pausedItems: Array<{ domain: ConfigSyncDomain; itemId: string; value: unknown }>
   backupCount: number
   enabledDomains: ConfigSyncDomain[]
   optionalDomains: SyncOptionalDomains
@@ -544,6 +548,8 @@ export interface ConfigSyncBackendOption {
   kind: 'official' | 'own-relay' | 'plugin'
   /** 当 `kind === 'plugin'` 时指向提供该存储后端的已安装插件 ID。 */
   pluginId?: string
+  /** Changes with the settings and secrets of the plugin. */
+  settingsRevision?: number
   description?: string
   requiresPro?: boolean
   /** 为 `true` 时在后端选择器中以禁用态展示，不可切换至该后端。 */
@@ -579,16 +585,21 @@ export interface ConfigSyncConflictItem {
   id: string
   domain: ConfigSyncDomain
   itemId: string
-  /** Set when one entry of a setting is in conflict, of which only one side can be kept. */
+  /** Set when only one entry of a setting is in conflict. */
   entry?: string[]
+  /** Whether both versions can be kept; otherwise the strategy `both` is refused. */
+  canKeepBoth: boolean
   title: string
   detectedAt: number
   localUpdatedAt: number
   remoteUpdatedAt: number
   localDeviceName: string
+  /** Empty when the other computer has not told its name, as versions before 0.1.99. */
   remoteDeviceName: string
   localPreview: string
   remotePreview: string
+  /** The fingerprints, when it is an SSH bookmark with another host key on each side. */
+  hostKeys?: { local: string; remote: string }
 }
 
 /** 导出给用户备份的同步恢复码结果。 */
@@ -690,6 +701,11 @@ export interface ConfigSyncState {
   requireExecutableGate: boolean
   pendingApprovals: PendingExecutableApproval[]
   conflicts: ConfigSyncConflictItem[]
+  /**
+   * The names of the items automatic sync leaves out for having gone back and forth between
+   * computers; versions before 0.1.105 leave it out.
+   */
+  pausedItems?: string[]
   snapshots: SyncBackupSnapshot[]
   maxSnapshots: number
   handoff: ConfigSyncKeyHandoffRequest | null

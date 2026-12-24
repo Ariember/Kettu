@@ -41,6 +41,7 @@ pub(crate) struct StreamScanSummary {
     pub(crate) resumed: bool,
     pub(crate) offset: u64,
     pub(crate) tail: Option<u32>,
+    pub(crate) cut: bool,
 }
 
 pub(crate) fn parse_max_inflated(raw: Option<f64>) -> std::result::Result<u64, UsageError> {
@@ -165,9 +166,10 @@ fn read_zstd_chunk(
     buf: &mut [u8],
     inflated: &mut u64,
     max_inflated: u64,
+    cut_at_limit: bool,
 ) -> std::result::Result<usize, UsageError> {
     if *inflated > max_inflated {
-        return Err(UsageError::InflateLimit(max_inflated));
+        return Ok(0);
     }
     // Bound each read so we inflate at most 1 byte beyond `max_inflated` to detect overflow.
     let remaining_plus_one = (max_inflated - *inflated).saturating_add(1);
@@ -186,6 +188,11 @@ fn read_zstd_chunk(
         .checked_add(n as u64)
         .ok_or(UsageError::InflateLimit(max_inflated))?;
     if next > max_inflated {
+        if cut_at_limit {
+            // Keep the overflow byte out of the line framer and end on the next read.
+            *inflated = next;
+            return Ok(n - 1);
+        }
         return Err(UsageError::InflateLimit(max_inflated));
     }
     *inflated = next;
@@ -199,24 +206,34 @@ pub(crate) enum StreamEvent<'a> {
     IncompleteTail(&'a [u8]),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogEnd {
+    CompleteLines,
+    IncludeTail,
+    // Stop at the inflation cap and count complete lines up to that point.
+    CutAtLimit,
+}
+
 /// Streams complete lines from a plain or `.zst` log file in a single pass when the
 /// cursor tail matches, falling back to offset 0 when the file was truncated or rewritten.
 ///
 /// Delivers `StreamEvent::Start` once the resume mode is known, followed by `StreamEvent::Line`
 /// for each complete non-empty line (without `\n` or trailing `\r`), and optionally
-/// `StreamEvent::IncompleteTail` when `include_incomplete_tail` is true and non-empty trailing
+/// `StreamEvent::IncompleteTail` when `LogEnd::IncludeTail` is requested and non-empty trailing
 /// bytes exist at EOF.
 pub(crate) fn stream_log_lines<F>(
     path: &str,
     cursor: Option<(u64, u32)>,
     max_inflated: u64,
-    include_incomplete_tail: bool,
+    end: LogEnd,
     cancelled: &AtomicBool,
     mut on_event: F,
 ) -> std::result::Result<StreamScanSummary, UsageError>
 where
     F: FnMut(StreamEvent<'_>) -> std::result::Result<(), UsageError>,
 {
+    let include_incomplete_tail = end == LogEnd::IncludeTail;
+    let cut_at_limit = end == LogEnd::CutAtLimit;
     check_cancelled(cancelled)?;
     let (mut file, mut meta) = open_regular_file(path)?;
 
@@ -260,6 +277,7 @@ where
             resumed,
             offset,
             tail,
+            cut: false,
         });
     }
 
@@ -278,7 +296,13 @@ where
 
         loop {
             check_cancelled(cancelled)?;
-            let n = read_zstd_chunk(&mut decoder, &mut buf, &mut inflated, max_inflated)?;
+            let n = read_zstd_chunk(
+                &mut decoder,
+                &mut buf,
+                &mut inflated,
+                max_inflated,
+                cut_at_limit,
+            )?;
             if n == 0 {
                 if pos == cursor_offset {
                     let (a, b) = skip_ring.as_slices();
@@ -318,7 +342,13 @@ where
             }
             loop {
                 check_cancelled(cancelled)?;
-                let n = read_zstd_chunk(&mut decoder, &mut buf, &mut inflated, max_inflated)?;
+                let n = read_zstd_chunk(
+                    &mut decoder,
+                    &mut buf,
+                    &mut inflated,
+                    max_inflated,
+                    cut_at_limit,
+                )?;
                 if n == 0 {
                     break;
                 }
@@ -346,6 +376,7 @@ where
                 resumed: true,
                 offset,
                 tail,
+                cut: inflated > max_inflated,
             });
         }
 
@@ -364,7 +395,13 @@ where
     })?;
     loop {
         check_cancelled(cancelled)?;
-        let n = read_zstd_chunk(&mut decoder, &mut buf, &mut inflated, max_inflated)?;
+        let n = read_zstd_chunk(
+            &mut decoder,
+            &mut buf,
+            &mut inflated,
+            max_inflated,
+            cut_at_limit,
+        )?;
         if n == 0 {
             break;
         }
@@ -392,6 +429,7 @@ where
         resumed: false,
         offset,
         tail,
+        cut: inflated > max_inflated,
     })
 }
 
@@ -436,6 +474,7 @@ impl ZstdStreamState {
                 &mut buf[filled..],
                 &mut self.inflated,
                 self.max_inflated,
+                false,
             )?;
             if n == 0 {
                 self.eof = true;
@@ -611,7 +650,7 @@ mod tests {
             p1.to_str().unwrap(),
             None,
             DEFAULT_MAX_INFLATED,
-            false,
+            LogEnd::CompleteLines,
             &cancelled,
             |event| {
                 if let StreamEvent::Line { bytes, end } = event {
@@ -634,7 +673,7 @@ mod tests {
             p1.to_str().unwrap(),
             Some((s1.offset, s1.tail.unwrap())),
             DEFAULT_MAX_INFLATED,
-            false,
+            LogEnd::CompleteLines,
             &cancelled,
             |event| {
                 if let StreamEvent::Line { bytes, end } = event {
@@ -655,7 +694,7 @@ mod tests {
             p2.to_str().unwrap(),
             Some((s1.offset, s1.tail.unwrap())),
             DEFAULT_MAX_INFLATED,
-            false,
+            LogEnd::CompleteLines,
             &cancelled,
             |event| {
                 if let StreamEvent::Line { bytes, end } = event {
@@ -677,11 +716,42 @@ mod tests {
         }
         let big_zst = zstd::stream::encode_all(&big[..], 0).unwrap();
         std::fs::write(&p2, &big_zst).unwrap();
-        let err = stream_log_lines(p2.to_str().unwrap(), None, 1024, false, &cancelled, |_| {
-            Ok(())
-        })
+        let err = stream_log_lines(
+            p2.to_str().unwrap(),
+            None,
+            1024,
+            LogEnd::CompleteLines,
+            &cancelled,
+            |_| Ok(()),
+        )
         .unwrap_err();
         assert!(matches!(err, UsageError::InflateLimit(1024)));
+
+        // A limit at a newline includes it. A partial next record must not advance the cursor.
+        let first_end = big.iter().position(|&byte| byte == b'\n').unwrap() as u64 + 1;
+        let prefix = |limit, cursor| {
+            stream_log_lines(
+                p2.to_str().unwrap(),
+                cursor,
+                limit,
+                LogEnd::CutAtLimit,
+                &cancelled,
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        let start = prefix(first_end, None);
+        assert!(start.cut);
+        assert_eq!(start.offset, first_end);
+        let resumed = prefix(first_end * 2 + 3, Some((start.offset, start.tail.unwrap())));
+        assert!(resumed.resumed && resumed.cut);
+        assert_eq!(resumed.offset, first_end * 2);
+        let full = prefix(
+            big.len() as u64,
+            Some((resumed.offset, resumed.tail.unwrap())),
+        );
+        assert!(full.resumed && !full.cut);
+        assert_eq!(full.offset, big.len() as u64);
 
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);

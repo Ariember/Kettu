@@ -35,6 +35,7 @@ export type AppCommand =
       entryId?: string
       hostId?: string
       fromDeepLink?: boolean
+      reminderId?: string
     }
   /** Read-only navigation to an already-registered project from a `kettu://project` deep link. */
   | { kind: 'open-project-target'; path?: string; id?: string; hostId?: string }
@@ -46,4 +47,17 @@ export type AppCommand =
 export interface RemotePairingEvent {
   codeId: number
   pairing: PairingState
+}
+
+export interface ForwardedKey {
+  key: string
+  code: string
+  shiftKey: boolean
+  ctrlKey: boolean
+  metaKey: boolean
+  altKey: boolean
+  /** 按住快捷键触发的系统自动连发标记，用于防止长按 Ctrl+Q 误判为第二次按下。 */
+  repeat?: boolean
+  /** The session whose side panel's browser page had focus, when the key was typed there. */
+  browserSession?: string
 }

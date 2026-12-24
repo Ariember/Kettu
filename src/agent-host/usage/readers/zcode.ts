@@ -6,6 +6,7 @@ import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { getEnv } from '../../find-command'
+import { FailedReads } from '../failed-reads'
 import { unchanged } from '../lines'
 import type { FileCursor, LogReader, ScanContext } from '../model'
 import {
@@ -155,6 +156,8 @@ async function readDatabase(
 }
 
 export function createZCodeReader(agentId: AgentId = AGENT_ID): LogReader {
+  const failed = new FailedReads()
+  const partly = new FailedReads()
   return {
     agentId,
 
@@ -182,6 +185,7 @@ export function createZCodeReader(agentId: AgentId = AGENT_ID): LogReader {
         const rawCursor = context.cursor(cursorId)
         const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
         if (unchanged(cursor, change.size, mtimeNs)) continue
+        if (partly.waits(change.file, { size: change.size, mtimeNs })) continue
         pending.push({
           file: change.file,
           size: change.size,
@@ -202,9 +206,11 @@ export function createZCodeReader(agentId: AgentId = AGENT_ID): LogReader {
         context.signal.throwIfAborted()
         const fallbackAt = Number(item.mtimeNs / 1_000_000n)
         try {
+          failed.recall(item.file, item)
           const outcome = await readDatabase(item.file, agentId, fallbackAt, context)
           if (outcome.busy) {
-            context.log('info', `The database is busy; it is read again at the next scan`)
+            await partly.add(item.file, new Error('busy'), item)
+            context.log('info', `${item.file} is busy; it is read again later`)
           } else if (outcome.complete) {
             context.commit([], {
               id: item.cursorId,
@@ -215,7 +221,10 @@ export function createZCodeReader(agentId: AgentId = AGENT_ID): LogReader {
               tail: null,
               state: null,
             })
-          }
+          } else await partly.add(item.file, new Error('sessions left out'), item)
+        } catch (error) {
+          if (!context.signal.aborted) await failed.add(item.file, error, item)
+          throw error
         } finally {
           context.done(item.bytes)
         }

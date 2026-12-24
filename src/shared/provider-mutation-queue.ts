@@ -552,8 +552,9 @@ export function applyAgentProviderBindingPatch(
   patch: Omit<AgentProviderBindingUpdateInput, 'providerId'>,
 ): AgentProvidersConfig {
   const existing = config.bindings.find((binding) => binding.providerId === providerId)
+  if (!existing) return config
   const nextBinding: AgentProviderBinding = {
-    ...(existing ?? { providerId }),
+    ...existing,
     ...(patch.mainModel !== undefined ? { mainModel: patch.mainModel } : {}),
     ...(patch.fastModel !== undefined ? { fastModel: patch.fastModel } : {}),
     ...(patch.subagentModel !== undefined ? { subagentModel: patch.subagentModel } : {}),
@@ -563,7 +564,7 @@ export function applyAgentProviderBindingPatch(
       ? {
           terminal: {
             enabled: patch.terminal.enabled,
-            ...(existing?.terminal?.backedUp !== undefined
+            ...(existing.terminal?.backedUp !== undefined
               ? { backedUp: existing.terminal.backedUp }
               : {}),
           },
@@ -571,7 +572,7 @@ export function applyAgentProviderBindingPatch(
       : {}),
   }
 
-  const mapped = config.bindings.map((binding) => {
+  const bindings = config.bindings.map((binding) => {
     if (binding.providerId === providerId) return nextBinding
     if (patch.terminal?.enabled && binding.terminal?.enabled) {
       return {
@@ -582,10 +583,7 @@ export function applyAgentProviderBindingPatch(
     return binding
   })
 
-  return {
-    ...config,
-    bindings: existing ? mapped : [...mapped, nextBinding],
-  }
+  return { ...config, bindings }
 }
 
 /** Optimistically projects toggling an agent's official/native source flag. */
@@ -637,6 +635,14 @@ export function applyProviderModelsBatchInvert(
   )
 }
 
+/** Adds one model entry, unless the latest model list has its id already. */
+export function applyProviderModelAdd(
+  models: readonly ProviderModel[],
+  added: ProviderModel,
+): ProviderModel[] {
+  return models.some((model) => model.id === added.id) ? [...models] : [...models, added]
+}
+
 /** Upserts one model entry onto the latest model list. */
 export function applyProviderModelUpsert(
   models: readonly ProviderModel[],
@@ -677,6 +683,5 @@ export function applyProviderPatchOptimistic(
     ...(patch.budget !== undefined ? { budget: patch.budget } : {}),
     ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {}),
     ...(patch.newModels !== undefined ? { newModels: patch.newModels ?? undefined } : {}),
-    ...(patch.turnedOn !== undefined ? { turnedOn: patch.turnedOn } : {}),
   }
 }

@@ -25,15 +25,22 @@ export interface TurnPrompt extends Pick<QueuedPrompt, 'from' | 'channel' | 'app
 
 type OriginRecord = Pick<
   SessionRecord,
-  'origin' | 'bot' | 'task' | 'parentId' | 'startedBy' | 'remoteStartedBy' | 'turnOrigin'
+  | 'origin'
+  | 'bot'
+  | 'task'
+  | 'routine'
+  | 'parentId'
+  | 'startedBy'
+  | 'remoteStartedBy'
+  | 'turnOrigin'
 >
 
 /**
  * Whether the session exists to answer someone else: a group's chat, work a call opened, or a step
- * of a workflow that such a turn started.
+ * of a workflow or a Routine's run that such a turn started.
  */
-export function holdsOutsideText(record: Pick<SessionRecord, 'bot' | 'task'>): boolean {
-  if (record.task?.outside) return true
+export function holdsOutsideText(record: Pick<SessionRecord, 'bot' | 'task' | 'routine'>): boolean {
+  if (record.task?.outside || record.routine?.outside) return true
   const kind = record.bot?.sourceKind
   return kind === 'channel' || kind === 'webhook'
 }
@@ -64,6 +71,17 @@ export function cameThroughChannel(
     left.push(...start.from)
   }
   return false
+}
+
+/** Whether another session, here or on a paired computer, started the session. */
+export function startedByAnother(
+  record: Pick<SessionRecord, 'parentId' | 'startedBy' | 'remoteStartedBy'>,
+): boolean {
+  return (
+    record.parentId !== null ||
+    record.startedBy !== undefined ||
+    record.remoteStartedBy !== undefined
+  )
 }
 
 /** What an unmarked turn of `record` is: never the owner's unless only the owner writes there. */
@@ -113,4 +131,25 @@ export function originOfPrompt(
 export function joinedOrigin(running: TurnOrigin, added: TurnOrigin): TurnOrigin {
   if (running === 'outside' || added === 'outside') return 'outside'
   return added === 'owner_channel' ? added : running
+}
+
+/**
+ * Keeps on the record what `prompts`, of the origin `added`, make of the turn they start or, with
+ * `joins`, reach. True when the user wrote one of them in the session: only that answers what the
+ * session asked them, and `userTurnAt` tells a paired computer whose step runs here of it.
+ */
+export function keepTurnPrompts(
+  record: SessionRecord,
+  prompts: readonly TurnPrompt[],
+  added: TurnOrigin,
+  at: { now: number; joins: boolean },
+): boolean {
+  if (added === 'outside' && record.turnOrigin === undefined && startedByAnother(record)) {
+    record.startedOutside = true
+  }
+  record.turnOrigin = at.joins ? joinedOrigin(turnOriginOf(record), added) : added
+  if (!prompts.some((prompt) => prompt.own)) return false
+  // After the end of the turn before it, also when it waited in the queue and starts at that moment.
+  record.userTurnAt = Math.max(at.now, (record.lastTurn?.endedAt ?? 0) + 1)
+  return true
 }

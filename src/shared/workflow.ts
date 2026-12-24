@@ -3,6 +3,7 @@
 // its clients.
 
 import type { ContinuePausedInfo } from './agent-host'
+import type { WorktreeHold, WorktreeInspection, WorktreeSavedCommits } from './git'
 import { HARNESS_IDS, harnessOf, isAgentId } from './agents'
 import { pickLocalized } from './listing-locale'
 import type { CatalogServer, SkillSource } from './marketplace'
@@ -118,6 +119,7 @@ export const WORKFLOW_ID_CHARS = 64
 export const TASK_TEXT_CHARS = 100_000
 export const TASK_TITLE_CHARS = 120
 export const TASK_NOTE_CHARS = 8_000
+export const STEP_SPEED_CHARS = 60
 export const REPORT_NOTE_CHARS = 8_000
 export const PICK_REASON_CHARS = 300
 /** A task's notes, kept whole for the steps that come after them. */
@@ -312,6 +314,11 @@ export interface StepPick {
   effort: string | null
   /** Optional per-step fast-mode override; omitted or null leaves the agent's own default. */
   fast?: boolean | null
+  /**
+   * A speed tier `fast` cannot say, such as `ultrafast`. It wins over `fast`, which then holds what
+   * a host before 0.1.102 runs the step at, since that host drops this field.
+   */
+  serviceTier?: string | null
   /** 可选：固定或覆盖该步骤的目标主机名/ID（省略或 null 表示遵循步骤声明或本机）。 */
   host?: string | null
   /** 可选：固定或覆盖该步骤在目标主机上的项目路径或项目名。 */
@@ -601,6 +608,8 @@ export const DELIVERABLE_TITLE_CHARS = 120
 export const DELIVERABLE_DETAIL_CHARS = 160
 export const DELIVERABLE_PATH_CHARS = 1_024
 export const DELIVERABLE_URL_CHARS = 2_048
+/** What a step that waits for the user may ask. */
+export const QUESTION_CHARS = 2_000
 
 /**
  * What a step hands over beside its document: a file it made, with its absolute path on the host,
@@ -650,6 +659,8 @@ export interface RoundView {
   asking: boolean
   /** 仅交互式步骤：Agent 已正常结束本轮回复，正在等待用户在会话内继续多轮对话。 */
   awaitingUser?: boolean
+  /** What it asked the user and waits for, with `asking` set; absent otherwise and before 0.1.103. */
+  question?: string
   /** True while this round is gracefully paused because the task's global circuit breaker tripped. */
   pausedByCircuitBreaker?: boolean
   /** Structured user input submitted on an `input` step or retrigger; absent when none. */
@@ -750,6 +761,8 @@ export type TaskNeed =
       hostId?: string | null
       hostName?: string | null
       projectPath?: string | null
+      /** What the step waits for an answer to; absent for a request its session shows. */
+      question?: string
     }
   | { kind: 'blocked'; stepId: string; reason: BlockedReason }
   | { kind: 'stuck'; stepId: string; roundId: string; reason: StuckReason; detail: string | null }
@@ -764,6 +777,12 @@ export type TaskNeed =
       maxRounds: number | null
       maxDurationMinutes: number | null
     }
+
+/**
+ * What a task's summary says waits on it: a need's kind, or `question` for a step's own question,
+ * which no request in its session counts.
+ */
+export type TaskNeedKind = TaskNeed['kind'] | 'question'
 
 /** An arrow the task took: solid lines on the flowchart; a send back counts its trips. */
 export interface ArrowView {
@@ -803,6 +822,8 @@ export interface TaskStepSummary {
   /** Dynamic title of its latest round (separate from `prefix`). */
   generatedTitle?: string | null
   state: StepState
+  /** What it asked the user and waits for; absent otherwise and before 0.1.103. */
+  question?: string
   rounds: number
   /** The agent of its latest round; null before one, or on a person's step. */
   agentId: AgentId | null
@@ -837,7 +858,7 @@ export interface TaskSummary {
   at: number | null
   needsYou: boolean
   /** The kinds of what waits for the user on it; absent from an older host. */
-  needKinds?: TaskNeed['kind'][]
+  needKinds?: TaskNeedKind[]
   error: boolean
   running: boolean
   /** The task's own branch and worktree; null outside Git. */
@@ -893,6 +914,41 @@ export interface TaskView extends TaskSummary {
   circuitBreaker?: TaskCircuitBreaker | null
   /** What it delivered so far; absent from an older host. */
   deliverables?: TaskDeliverable[]
+  /** Worktrees of its parallel branches that were not removed; absent when there are none. */
+  keptWorktrees?: TaskKeptWorktree[]
+}
+
+/** A parallel branch's worktree that an ended task left on disk, since it holds work. */
+export interface TaskKeptWorktree {
+  lane: string
+  path: string
+  branch: string
+  holds: WorktreeHold[]
+}
+
+/** A worktree of an ended task that is still on disk, as looked at before the task is deleted. */
+export interface TaskLeftWorktree {
+  lane: string
+  path: string
+  branch: string
+  /** The task's own, which stays with its branch however the task ended. */
+  own?: true
+  /** What in it is kept nowhere else; `unknown` when its drive is not there. */
+  holds: WorktreeHold[]
+  /** Why it could not be looked at. */
+  unchecked?: string
+  /** How many sessions outside the task work in it. */
+  others?: number
+  /** What removing it would lose, to send back as shown; absent when it cannot be removed. */
+  state?: WorktreeInspection
+}
+
+export interface TaskWorktreeRemoved {
+  task: TaskView
+  /** What keeps the rest of it on disk, when not all of it could go. */
+  kept?: WorktreeHold[]
+  /** Commits no branch has any more, and where they stay for a while. */
+  saved?: WorktreeSavedCommits[]
 }
 
 /**
@@ -1177,6 +1233,7 @@ export interface CheckNextWait {
 /** What happens after an accepted report or pick, for the card's last line. */
 export type CheckNext =
   | { kind: 'review' } // the person reviews what it handed in
+  | { kind: 'user' } // no report: the step waits for the user's answer to its question
   | { kind: 'pick'; steps: string[] } // it picks who does these
   | { kind: 'start'; steps: string[] }
   | ({ kind: 'wait' } & CheckNextWait) // these wait for other branches, a circuit breaker, or a blocker
@@ -1403,6 +1460,7 @@ export function isStepPick(value: unknown): value is StepPick {
     name(pick.model) &&
     name(pick.effort) &&
     (pick.fast === undefined || pick.fast === null || typeof pick.fast === 'boolean') &&
+    optionalText(pick.serviceTier, STEP_SPEED_CHARS) &&
     optionalText(pick.host, STEP_HOST_CHARS) &&
     optionalText(pick.project, STEP_PROJECT_CHARS) &&
     (pick.permissionMode === undefined ||

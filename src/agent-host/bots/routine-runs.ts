@@ -12,17 +12,14 @@ import {
   type BotGlobalSettings,
 } from '@shared/bots'
 import {
-  BOT_WORKSPACE_LEVEL,
+  botRoutineLevel,
   botWorktreeForLevel,
-  capBotRoutinePermissionMode,
   grantLevelForTarget,
   grantLevelOfScope,
-  grantLevelOfWorkflowPermission,
   grantLevelRank,
-  minGrantLevel,
-  scopeLevelOf,
 } from '@shared/bot-grants'
 import type { WorkflowPermissionMode } from '@shared/permission-modes'
+import type { RoutineWaitReason } from '@shared/routine-wait'
 import { decodeProviderModelChoice, providerEffortOptionId } from '@shared/agent-providers'
 import {
   DEFAULT_ROUTINE_REPORT_POLICY,
@@ -249,6 +246,52 @@ export class BotRoutineRuns {
     return resolved.ok ? resolved.grantLevel : null
   }
 
+  /** Which of its limits on work keeps the Bot from another Routine run now; null when none does. */
+  async routineLimit(botId: string): Promise<RoutineWaitReason | null> {
+    await this.host.load()
+    const bot = this.host.bots.get(botId)
+    return (bot && this.limitOf(bot)?.wait) ?? null
+  }
+
+  private limitOf(bot: Bot): { reason: string; wait: RoutineWaitReason } | null {
+    const now = this.host.now()
+    if (bot.limits.maxDaily !== null) {
+      const todayCount = this.host.todayCount(bot.id, now)
+      if (todayCount >= bot.limits.maxDaily) {
+        return {
+          reason: `Bot "${bot.name}" reached its daily dispatch limit (${bot.limits.maxDaily}).`,
+          wait: 'bot_daily',
+        }
+      }
+    }
+    const botConcurrentLimit = bot.limits.maxConcurrent
+    const globalConcurrentLimit = this.host.globalSettings().maxConcurrent
+    if (botConcurrentLimit !== null || globalConcurrentLimit !== null) {
+      let botRunning = 0
+      let globalRunning = 0
+      for (const req of this.host.requests.values()) {
+        if (req.archivedAt !== null || req.supersededBy) continue
+        if (holdsBotSlot(req)) {
+          globalRunning++
+          if (req.botId === bot.id) botRunning++
+        }
+      }
+      if (botConcurrentLimit !== null && botRunning >= botConcurrentLimit) {
+        return {
+          reason: `Bot "${bot.name}" reached its concurrent session limit (${botConcurrentLimit}).`,
+          wait: 'bot_slots',
+        }
+      }
+      if (globalConcurrentLimit !== null && globalRunning >= globalConcurrentLimit) {
+        return {
+          reason: `Host reached its Bot concurrent session limit (${globalConcurrentLimit}).`,
+          wait: 'bot_slots',
+        }
+      }
+    }
+    return null
+  }
+
   /** Prepares a Routine run assigned to a Bot: enforces pause, guardrails, inheritance & grants. */
   async prepareRoutineRun(
     botId: string,
@@ -272,7 +315,12 @@ export class BotRoutineRuns {
         botTimeLimitMinutes: number | null
         bot: BotSessionRef
       }
-    | { ok: false; reason: string; skipReason?: RoutineRun['reason'] }
+    | {
+        ok: false
+        reason: string
+        skipReason?: RoutineRun['reason']
+        wait?: RoutineWaitReason
+      }
   > {
     await this.host.load()
     const bot = this.host.bots.get(botId)
@@ -291,44 +339,8 @@ export class BotRoutineRuns {
       }
     }
 
-    const now = this.host.now()
-    if (bot.limits.maxDaily !== null) {
-      const todayCount = this.host.todayCount(bot.id, now)
-      if (todayCount >= bot.limits.maxDaily) {
-        return {
-          ok: false,
-          reason: `Bot "${bot.name}" reached its daily dispatch limit (${bot.limits.maxDaily}).`,
-          skipReason: 'bot_limit',
-        }
-      }
-    }
-    const botConcurrentLimit = bot.limits.maxConcurrent
-    const globalConcurrentLimit = this.host.globalSettings().maxConcurrent
-    if (botConcurrentLimit !== null || globalConcurrentLimit !== null) {
-      let botRunning = 0
-      let globalRunning = 0
-      for (const req of this.host.requests.values()) {
-        if (req.archivedAt !== null || req.supersededBy) continue
-        if (holdsBotSlot(req)) {
-          globalRunning++
-          if (req.botId === bot.id) botRunning++
-        }
-      }
-      if (botConcurrentLimit !== null && botRunning >= botConcurrentLimit) {
-        return {
-          ok: false,
-          reason: `Bot "${bot.name}" reached its concurrent session limit (${botConcurrentLimit}).`,
-          skipReason: 'bot_limit',
-        }
-      }
-      if (globalConcurrentLimit !== null && globalRunning >= globalConcurrentLimit) {
-        return {
-          ok: false,
-          reason: `Host reached its Bot concurrent session limit (${globalConcurrentLimit}).`,
-          skipReason: 'bot_limit',
-        }
-      }
-    }
+    const limit = this.limitOf(bot)
+    if (limit) return { ok: false, skipReason: 'bot_limit', ...limit }
 
     // A run with projectPath === null uses the Bot's own workspace; a project path needs a grant.
     const target = await this.resolveRoutineTargetGrant(bot, routine.projectPath)
@@ -341,19 +353,16 @@ export class BotRoutineRuns {
     }
     const { isWorkspace, isExtraFolder, grantLevel } = target
     const workspaceDir = isWorkspace ? await this.host.storage.ensureWorkspace(bot.id) : undefined
-    const effectivePermissionMode = capBotRoutinePermissionMode(routine.permissionMode, grantLevel)
-    const cappedScopeLevel = minGrantLevel(
-      isWorkspace ? BOT_WORKSPACE_LEVEL : grantLevel,
-      grantLevelOfScope(routine.scope.level),
-    )
-    const effectiveLevel: BotGrantLevel =
-      effectivePermissionMode !== null
-        ? grantLevelOfWorkflowPermission(effectivePermissionMode)
-        : cappedScopeLevel
-    const scope: PermissionScope = {
-      level: scopeLevelOf(effectiveLevel === 'full' ? 'commands' : effectiveLevel),
-      web: routine.scope.web,
-    }
+    const {
+      permissionMode: effectivePermissionMode,
+      level: effectiveLevel,
+      scope,
+    } = botRoutineLevel({
+      permissionMode: routine.permissionMode,
+      scope: routine.scope,
+      grantLevel,
+      workspace: isWorkspace,
+    })
     const worktree = botWorktreeForLevel(effectiveLevel, {
       workspace: isWorkspace,
       extraFolder: isExtraFolder,
@@ -448,6 +457,7 @@ export class BotRoutineRuns {
         routineId: params.routine.id,
         runId: params.run.id,
         senderLabel: params.routine.name,
+        ...(params.routine.hold?.outside ? { outside: true as const } : {}),
         ...(params.routine.reportPolicy &&
         params.routine.reportPolicy !== DEFAULT_ROUTINE_REPORT_POLICY
           ? { reportPolicy: params.routine.reportPolicy }
@@ -540,7 +550,8 @@ export class BotRoutineRuns {
       }
     }
 
-    if (run.status === 'failed' || run.status === 'timed_out') {
+    // A Routine with a chat of its own says it there and nowhere else.
+    if (!routine.deliverTo && (run.status === 'failed' || run.status === 'timed_out')) {
       const reason = run.error?.message ?? `Routine ${run.status}`
       await this.host.channels.notifyOwnerAlert(
         botId,

@@ -96,7 +96,9 @@ import {
   type BotWorkspaceList,
   type DeviceBotWorkspaceFileContent,
 } from '@shared/bots'
+import { isRequestCause } from '@shared/bot-webhook-answers'
 import { botChatCursor, botPageOf } from '@shared/bot-paging'
+import { startsWithSvg } from '@shared/leading-markup'
 import type { MediaFile, MediaGrant } from '@shared/media'
 import {
   grantLevelOfScope,
@@ -109,13 +111,20 @@ import { isBotChannelReplyLength, type BotChannelReplyLength } from '@shared/plu
 import { isWorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import { isPermissionScope, isRoutineReportPolicy } from '@shared/routines'
+import { cutText } from '@shared/whole-text'
+import { avatarFileName } from './avatar-files'
 import { invalidParams, notFound } from '../errors'
 import { isAbsolutePath, isInside, samePath } from '../paths'
 import { writeFileAtomic, type LogFn } from '../storage'
+import { UnreadableEntries } from '../unreadable'
 import { BotRecords, localBotRecords, type BotListEntry } from './bot-records'
 import type { BotRecordStore } from './records/calls'
+import { readHandoffLedger, type HandoffLedger } from './handoff-ledger'
 import { RequestStore } from './request-store'
+import { sweepTempFolder, type TempSweep, type TempSweepOptions } from './temp-sweep'
+import { parseResume } from './remote-resume'
 import { parseHeldReplyFiles, type HeldReplyFile } from './reply-files'
+import { parseChannelWaiting, type ChannelWaitingMessage } from './channel-waiting'
 import { parseWebhookSessionsState, type WebhookSessionsState } from './webhook-sessions'
 
 /** Bot ID validation pattern preventing path traversal. */
@@ -328,6 +337,8 @@ export interface BotRuntimeState {
   webhookDeliveries: Record<string, BotWebhookDelivery[]>
   /** The sessions each Bot's webhook calls go on in by their key, and the calls waiting for them. */
   webhookSessions: Record<string, WebhookSessionsState>
+  /** Messages of shared apps whose work is busy with an earlier one, by Bot, in order. */
+  channelWaiting: Record<string, ChannelWaitingMessage[]>
   /** What came from a channel or a webhook while each Bot was paused, the newest first. */
   pausedCalls: Record<string, BotPausedCall[]>
   /** SSH servers allowed just once, keyed by `${botId}::${sessionId}`. */
@@ -336,6 +347,8 @@ export interface BotRuntimeState {
   siblingBriefs: Record<string, BotSiblingBrief>
   /** Sibling chat session IDs currently running their auto-started opening turn (`start_turn: true`). */
   siblingOpeningTurns: string[]
+  /** Requests whose worktree is cleaned up once nothing holds it any more. */
+  heldCleanups: string[]
 }
 
 export function emptyBotRuntimeState(): BotRuntimeState {
@@ -352,10 +365,12 @@ export function emptyBotRuntimeState(): BotRuntimeState {
     memoryProposals: {},
     webhookDeliveries: {},
     webhookSessions: {},
+    channelWaiting: {},
     pausedCalls: {},
     temporarySshGrants: {},
     siblingBriefs: {},
     siblingOpeningTurns: [],
+    heldCleanups: [],
   }
 }
 
@@ -430,9 +445,9 @@ function parsePausedCall(raw: unknown): BotPausedCall | null {
     at: raw.at,
     source: raw.source,
     ...(typeof raw.channelKey === 'string' && raw.channelKey ? { channelKey: raw.channelKey } : {}),
-    title: typeof raw.title === 'string' ? raw.title.slice(0, 200) : '',
-    chatTitle: typeof raw.chatTitle === 'string' ? raw.chatTitle.slice(0, 200) : null,
-    text: typeof raw.text === 'string' ? raw.text.slice(0, 500) : '',
+    title: typeof raw.title === 'string' ? cutText(raw.title, 200) : '',
+    chatTitle: typeof raw.chatTitle === 'string' ? cutText(raw.chatTitle, 200) : null,
+    text: typeof raw.text === 'string' ? cutText(raw.text, 500) : '',
   }
 }
 
@@ -486,6 +501,7 @@ function parseRuntime(raw: unknown): BotRuntimeState {
     return kept.length > 0 ? kept : null
   })
   state.webhookSessions = botKeyed(raw.webhookSessions, parseWebhookSessionsState)
+  state.channelWaiting = botKeyed(raw.channelWaiting, list(parseChannelWaiting))
   state.pausedCalls = botKeyed(raw.pausedCalls, (v) => {
     const kept = list(parsePausedCall)(v)?.slice(0, BOT_PAUSED_CALLS_KEPT) ?? []
     return kept.length > 0 ? kept : null
@@ -499,12 +515,13 @@ function parseRuntime(raw: unknown): BotRuntimeState {
       state.siblingBriefs[sessionId] = {
         brief: item.brief.slice(0, 12_000),
         ...(typeof item.sourceTitle === 'string' && item.sourceTitle.trim()
-          ? { sourceTitle: item.sourceTitle.trim().slice(0, 120) }
+          ? { sourceTitle: cutText(item.sourceTitle.trim(), 120) }
           : {}),
       }
     }
   }
   state.siblingOpeningTurns = stringList(raw.siblingOpeningTurns)
+  state.heldCleanups = stringList(raw.heldCleanups)
   return state
 }
 
@@ -537,19 +554,6 @@ export const MAX_HANDOFF_HISTORY = 300
 /** Maximum length of a hand-off result summary carried in reports and nested outcomes. */
 export const BOT_HANDOFF_RESULT_CHARS = 20_000
 
-/** Bot 临时目录默认最大体积配额（256 MiB）。 */
-export const DEFAULT_TEMP_MAX_BYTES = 256 * 1024 * 1024
-/** Bot 临时目录默认热文件保护窗口（10 分钟），避免淘汰正在写入的临时产物。 */
-export const DEFAULT_TEMP_HOT_PROTECT_MS = 10 * 60 * 1000
-
-/** Bot 临时目录清理的可选体积配额与热保护参数。 */
-export interface SweepTempOptions {
-  /** 允许保留的最大总字节数，默认 256 MiB。 */
-  maxBytes?: number
-  /** 近期活跃文件/目录保护窗口（毫秒），默认 10 分钟。 */
-  hotProtectMs?: number
-}
-
 /** The most chats bot.json has when it is left for an older version, which is what those keep. */
 const OLDER_CHATS = 500
 /** Chats in bot.json while the host runs, the default one besides. */
@@ -562,7 +566,7 @@ export const STORED_TERMINAL_ASKED_CHARS = 512
 
 function clipStoredText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text
-  return `${text.slice(0, maxChars - 1)}…`
+  return `${cutText(text, maxChars - 1)}…`
 }
 
 /**
@@ -789,9 +793,6 @@ async function listWorkspaceDir(
 const SPACE_FILE_NAME_MAX_CHARS = 200
 /** 视为已包含有效文件扩展名的格式（至少含 1 个 ASCII 字母，避免将版本号 `.2` 或尾随 `.` 误判为后缀）。 */
 const VALID_FILE_EXTENSION_RE = /^\.[a-z0-9]*[a-z][a-z0-9]{0,15}$/i
-/** 前导 BOM / XML 声明 / 注释 / DOCTYPE 之后以 `<svg` 开头的矢量图识别正则。 */
-const SVG_MAGIC_RE =
-  /^\uFEFF?\s*(?:<\?xml[^>]*\?>\s*)?(?:(?:<!--[\s\S]*?-->|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>)\s*)*<svg[\s/>]/i
 /** PDF 文件头 `%PDF-` 允许出现在前 1 KiB 内。 */
 const PDF_MAGIC_PROBE_BYTES = 1024
 /** SVG 魔数检测读取的最大前缀字节数。 */
@@ -939,7 +940,7 @@ export function sniffSpaceFileExtension(bytes: Uint8Array): string | null {
     bytes.byteOffset,
     Math.min(bytes.byteLength, SVG_MAGIC_PROBE_BYTES),
   )
-  if (!svgProbe.includes(0) && SVG_MAGIC_RE.test(svgProbe.toString('utf8'))) return '.svg'
+  if (!svgProbe.includes(0) && startsWithSvg(svgProbe.toString('utf8'))) return '.svg'
   return null
 }
 
@@ -1127,63 +1128,6 @@ async function workspaceTopLevelFingerprint(rootReal: string): Promise<string> {
   return stats.join('|')
 }
 
-/** 临时目录中单个顶层条目的扫描快照，用于配额统计与 LRU 淘汰。 */
-interface TempEntryStats {
-  name: string
-  fullPath: string
-  isSymbolicLink: boolean
-  bytes: number
-  /** 条目有效活跃时间：普通文件/软链接取自身 mtime，目录取目录及内部所有子项的最新 mtime。 */
-  effectiveMtimeMs: number
-}
-
-/** 递归统计临时子目录的真实普通文件字节数与最新活跃时间；绝不跟随任何符号链接。 */
-async function inspectTempDir(
-  dir: string,
-  dirMtimeMs: number,
-  depth = 0,
-): Promise<{ bytes: number; latestMtimeMs: number }> {
-  let bytes = 0
-  let latestMtimeMs = dirMtimeMs
-  if (depth > MAX_WORKSPACE_WALK_DEPTH) return { bytes, latestMtimeMs }
-  let entries
-  try {
-    entries = await readdir(dir, { withFileTypes: true })
-  } catch {
-    return { bytes, latestMtimeMs }
-  }
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name)
-    const info = await lstat(full).catch(() => null)
-    if (!info) continue
-    // 绝不跟随符号链接计算外部目标大小或进入外部目录。
-    if (info.isSymbolicLink()) continue
-    if (info.mtimeMs > latestMtimeMs) latestMtimeMs = info.mtimeMs
-    if (info.isDirectory()) {
-      const sub = await inspectTempDir(full, info.mtimeMs, depth + 1)
-      bytes += sub.bytes
-      if (sub.latestMtimeMs > latestMtimeMs) latestMtimeMs = sub.latestMtimeMs
-    } else if (info.isFile()) {
-      bytes += info.size
-    }
-  }
-  return { bytes, latestMtimeMs }
-}
-
-/** 安全移除单个临时条目：软链接仅删除链接本身，并发被删或权限异常时安全降级不抛错。 */
-async function removeTempEntry(
-  fullPath: string,
-  isSymbolicLink: boolean,
-): Promise<'removed' | 'missing' | 'failed'> {
-  try {
-    await rm(fullPath, { recursive: !isSymbolicLink, force: true })
-    return 'removed'
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
-    return 'failed'
-  }
-}
-
 /** A folder's direct children, links that leave the workspace not counted. */
 async function countDirectWorkspaceItems(
   dir: string,
@@ -1317,7 +1261,7 @@ function parseBotJson(raw: unknown): Bot | null {
     return null
   }
   const description =
-    typeof o.description === 'string' ? o.description.slice(0, BOT_DESCRIPTION_CHARS) : ''
+    typeof o.description === 'string' ? cutText(o.description, BOT_DESCRIPTION_CHARS) : ''
   const avatar = normalizeBotAvatar(o.avatar) ?? {
     kind: 'preset' as const,
     preset: 'fox' as const,
@@ -1351,7 +1295,8 @@ function parseBotJson(raw: unknown): Bot | null {
   const homeClaimedAt = isTime(o.homeClaimedAt) ? o.homeClaimedAt : undefined
   const syncMode = isBotSyncMode(o.syncMode) ? o.syncMode : undefined
   const rawRelocatedTo = normalizeBotRelocation(o.relocatedTo)
-  const relocatedTo = syncMode === 'replica' ? undefined : rawRelocatedTo
+  const relocatedTo =
+    syncMode === 'replica' && !rawRelocatedTo?.leaving ? undefined : rawRelocatedTo
   const notify = normalizeBotNotify(o.notify)
   const collab = normalizeBotCollab(o.collab)
   const mainSessionId =
@@ -1365,6 +1310,7 @@ function parseBotJson(raw: unknown): Bot | null {
     name: o.name,
     handle: o.handle,
     description,
+    ...(o.descriptionCleared === true ? { descriptionCleared: true } : {}),
     avatar,
     agentId: o.agentId,
     model: typeof o.model === 'string' && o.model.length > 0 ? o.model : null,
@@ -1461,7 +1407,7 @@ function storedBot(
 function parseErrorCause(raw: unknown): Pick<BotRequest, 'errorCause'> {
   if (typeof raw !== 'object' || raw === null) return {}
   const { cause, error } = raw as Record<string, unknown>
-  if (cause !== 'host_outdated' && cause !== 'host_offline' && cause !== 'grant_gone') return {}
+  if (!isRequestCause(cause)) return {}
   return typeof error === 'string' ? { errorCause: { cause, error } } : {}
 }
 
@@ -1568,6 +1514,7 @@ function parseRequest(raw: unknown): BotRequest | null {
     summary: typeof o.summary === 'string' ? o.summary : null,
     error: typeof o.error === 'string' ? o.error : null,
     ...parseErrorCause(o.errorCause),
+    ...(typeof o.failureSeen === 'boolean' ? { failureSeen: o.failureSeen } : {}),
     dedupKey: typeof o.dedupKey === 'string' ? o.dedupKey : null,
     createdAt: typeof o.createdAt === 'number' ? o.createdAt : 0,
     updatedAt: typeof o.updatedAt === 'number' ? o.updatedAt : 0,
@@ -1587,6 +1534,7 @@ function parseRequest(raw: unknown): BotRequest | null {
     o.interruptions > 0
       ? { interruptions: o.interruptions }
       : {}),
+    ...parseResume(o.resume),
     archivedAt: typeof o.archivedAt === 'number' ? o.archivedAt : null,
     ...(typeof o.taskId === 'string' && o.taskId.length > 0 ? { taskId: o.taskId } : {}),
     ...(typeof o.attempt === 'number' && Number.isInteger(o.attempt) && o.attempt > 1
@@ -1603,6 +1551,7 @@ function parseRequest(raw: unknown): BotRequest | null {
     ...(typeof o.queueAt === 'number' && Number.isFinite(o.queueAt) ? { queueAt: o.queueAt } : {}),
     ...(o.inPlace === true ? { inPlace: true as const } : {}),
     ...(o.currentBranch === true ? { currentBranch: true as const } : {}),
+    ...(typeof o.cardSessionId === 'string' ? { cardSessionId: o.cardSessionId } : {}),
     ...(delivery ? { delivery } : {}),
   }
 }
@@ -1698,12 +1647,12 @@ function parseChildHandoffOutcome(raw: unknown): BotChildHandoffOutcome | null {
   }
   const summary =
     typeof raw.summary === 'string' && raw.summary.length > 0
-      ? raw.summary.slice(0, BOT_HANDOFF_RESULT_CHARS)
+      ? cutText(raw.summary, BOT_HANDOFF_RESULT_CHARS)
       : null
   return {
     id: raw.id,
     botId: raw.botId,
-    title: raw.title.slice(0, BOT_HANDOFF_TITLE_CHARS),
+    title: cutText(raw.title, BOT_HANDOFF_TITLE_CHARS),
     status: raw.status,
     summary,
   }
@@ -1828,7 +1777,7 @@ function parseHandoffView(raw: unknown): BotHandoffView | null {
     fromBotId,
     toBotId: o.toBotId,
     fromSessionId: o.fromSessionId,
-    title: o.title.slice(0, BOT_HANDOFF_TITLE_CHARS),
+    title: cutText(o.title, BOT_HANDOFF_TITLE_CHARS),
     chain: parseChain(o.chain, fromBotId, o.toBotId),
     // A hand-off kept only once it ended never stays running.
     status: o.status === 'running' ? 'failed' : o.status,
@@ -1868,6 +1817,9 @@ export class BotStorage {
   private readonly workspaceBytesGeneration = new Map<string, number>()
   readonly records: BotRecords
   readonly requests: RequestStore
+  /** What did not read of the requests and of the hand-offs. */
+  readonly unreadable: readonly [UnreadableEntries, UnreadableEntries]
+  private handoffsStuck = false
 
   constructor(
     userDataPath: string,
@@ -1890,7 +1842,10 @@ export class BotStorage {
       parseRequest,
       this.now,
     )
-    this.requests = new RequestStore(this.requestsFile, this.records, log, this.now, parseRequest)
+    const requests = new UnreadableEntries(this.requestsFile, 'botRequests', log, this.now)
+    const handoffs = new UnreadableEntries(this.handoffsFile, 'botHandoffs', log, this.now)
+    this.unreadable = [requests, handoffs]
+    this.requests = new RequestStore(this.requestsFile, this.records, log, requests, parseRequest)
   }
 
   /** 失效指定 Bot 的工作区体积缓存并单调递增代际，防止在途旧扫描结果回写污染缓存。 */
@@ -2147,96 +2102,27 @@ export class BotStorage {
   }
 
   /**
-   * 清理 Bot 临时目录（workspace/tmp）：
-   * 1. 先按 `keepMs` 移除已过期顶层条目；
-   * 2. 若剩余总字节数超过 `maxBytes`（默认 256 MiB），跳过热保护窗口内的条目并按有效 mtime 从旧到新 LRU 淘汰。
-   * 返回本次实际移除的顶层条目数量。
+   * Clears the Bot's temporary folder of what nothing changed in for `keepMs`, and of nothing that
+   * may still hold work: see `sweepTempFolder`.
    */
   async sweepTemp(
     botId: string,
     now: number,
     keepMs: number,
     platform: Platform,
-    options?: SweepTempOptions,
-  ): Promise<number> {
+    options?: TempSweepOptions,
+  ): Promise<TempSweep> {
+    const nothing: TempSweep = { removed: [], kept: [] }
     const rootReal = await realpath(await this.ensureWorkspace(botId))
     const tempPath = path.join(rootReal, BOT_SPACE_FOLDERS.temp)
     const tempInfo = await lstat(tempPath).catch(() => null)
-    // 绝不跟随被替换为符号链接的 tmp 目录，防止越界删除外部数据。
-    if (!tempInfo || tempInfo.isSymbolicLink() || !tempInfo.isDirectory()) return 0
+    // A temporary folder that is itself a link is left alone.
+    if (!tempInfo?.isDirectory()) return nothing
     const tempReal = await realpath(tempPath)
-    if (!withinWorkspaceRoot(tempReal, rootReal, platform)) return 0
-
-    const maxBytes =
-      options?.maxBytes === undefined || Number.isNaN(options.maxBytes)
-        ? DEFAULT_TEMP_MAX_BYTES
-        : Math.max(0, options.maxBytes)
-    const hotProtectMs =
-      options?.hotProtectMs === undefined || !Number.isFinite(options.hotProtectMs)
-        ? DEFAULT_TEMP_HOT_PROTECT_MS
-        : Math.max(0, options.hotProtectMs)
-
-    const items = await readdir(tempReal, { withFileTypes: true }).catch(() => [])
-    let removed = 0
-    let totalBytes = 0
-    const remaining: TempEntryStats[] = []
-
-    // 阶段 1：保留原有按 keepMs 清理过期条目的行为，并统计剩余条目的体积与有效活跃时间。
-    for (const item of items) {
-      const fullPath = path.join(tempReal, item.name)
-      const info = await lstat(fullPath).catch(() => null)
-      if (!info) continue
-      const isSymbolicLink = info.isSymbolicLink()
-      if (now - info.mtimeMs >= keepMs) {
-        const outcome = await removeTempEntry(fullPath, isSymbolicLink)
-        if (outcome === 'removed') removed++
-        continue
-      }
-
-      let bytes = 0
-      let effectiveMtimeMs = info.mtimeMs
-      if (!isSymbolicLink) {
-        if (info.isDirectory()) {
-          const stats = await inspectTempDir(fullPath, info.mtimeMs)
-          bytes = stats.bytes
-          effectiveMtimeMs = stats.latestMtimeMs
-        } else if (info.isFile()) {
-          bytes = info.size
-        }
-      }
-      totalBytes += bytes
-      remaining.push({
-        name: item.name,
-        fullPath,
-        isSymbolicLink,
-        bytes,
-        effectiveMtimeMs,
-      })
-    }
-
-    // 阶段 2：剩余体积超配额时，仅对非热条目按有效活跃时间从旧到新执行 LRU 淘汰。
-    if (totalBytes > maxBytes) {
-      const candidates = remaining
-        .filter((entry) => now - entry.effectiveMtimeMs >= hotProtectMs)
-        .sort(
-          (a, b) =>
-            a.effectiveMtimeMs - b.effectiveMtimeMs ||
-            (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
-        )
-      for (const entry of candidates) {
-        if (totalBytes <= maxBytes) break
-        const outcome = await removeTempEntry(entry.fullPath, entry.isSymbolicLink)
-        if (outcome === 'removed') {
-          removed++
-          totalBytes -= entry.bytes
-        } else if (outcome === 'missing') {
-          totalBytes -= entry.bytes
-        }
-      }
-    }
-
-    if (removed > 0) this.invalidateWorkspaceBytesCache(botId)
-    return removed
+    if (!withinWorkspaceRoot(tempReal, rootReal, platform)) return nothing
+    const swept = await sweepTempFolder(tempReal, now - keepMs, platform, options)
+    if (swept.removed.length + swept.kept.length > 0) this.invalidateWorkspaceBytesCache(botId)
+    return swept
   }
 
   /**
@@ -2595,16 +2481,8 @@ export class BotStorage {
     }
     const dir = this.botDir(botId)
     await mkdir(dir, { recursive: true })
-    const fileName = `avatar.${AVATAR_EXT[mimeType]}`
-    const target = path.join(dir, fileName)
-    await writeFile(target, bytes)
-    // Remove stale avatar files left behind under other extensions.
-    for (const ext of Object.values(AVATAR_EXT)) {
-      const other = `avatar.${ext}`
-      if (other !== fileName) {
-        await rm(path.join(dir, other), { force: true }).catch(() => {})
-      }
-    }
+    const fileName = avatarFileName('avatar', AVATAR_EXT[mimeType], bytes)
+    await writeFile(path.join(dir, fileName), bytes)
     return fileName
   }
 
@@ -2630,7 +2508,6 @@ export class BotStorage {
     }
     const dir = this.botDir(botId)
     await mkdir(dir, { recursive: true })
-    const written = new Set<string>()
     const stateFiles: Partial<Record<AvatarPackState, string>> = {}
     for (const st of AVATAR_PACK_STATES) {
       const entry = files[st]
@@ -2642,9 +2519,8 @@ export class BotStorage {
       }
       const ext = PACK_AVATAR_EXT[entry.mime]
       if (!ext) throw new Error(`Unsupported avatar image format: ${entry.mime}`)
-      const fileName = `avatar-${st}.${ext}`
+      const fileName = avatarFileName(`avatar-${st}`, ext, entry.bytes)
       await writeFile(path.join(dir, fileName), entry.bytes)
-      written.add(fileName)
       stateFiles[st] = fileName
     }
     let rigFile: string | undefined
@@ -2658,24 +2534,16 @@ export class BotStorage {
         }
         const ext = PACK_AVATAR_EXT[entry.mime]
         if (!ext) throw new Error(`Unsupported avatar rig sprite format: ${entry.mime}`)
-        const localName = `avatar-rig-${idx++}.${ext}`
+        const localName = avatarFileName(`avatar-rig-${idx++}`, ext, entry.bytes)
         await writeFile(path.join(dir, localName), entry.bytes)
-        written.add(localName)
         assetMap[rel] = localName
         rigAssets.push(localName)
       }
       const rewritten = rewriteAvatarRigAssets(rigBundle.rig, assetMap)
       const rigJson = Buffer.from(JSON.stringify(rewritten), 'utf8')
       if (rigJson.byteLength <= AVATAR_RIG_MAX_BYTES) {
-        rigFile = 'avatar-rig.json'
+        rigFile = avatarFileName('avatar-rig', 'json', rigJson)
         await writeFile(path.join(dir, rigFile), rigJson)
-        written.add(rigFile)
-      }
-    }
-    const existing = await readdir(dir).catch(() => [])
-    for (const name of existing) {
-      if ((name.startsWith('avatar.') || name.startsWith('avatar-')) && !written.has(name)) {
-        await rm(path.join(dir, name), { force: true }).catch(() => {})
       }
     }
     return {
@@ -2742,40 +2610,35 @@ export class BotStorage {
   }
 
   /** Loads in-flight hand-offs and the latest ones that ended, the newest of those first. */
-  async loadHandoffLedger(): Promise<{
-    handoffs: BotHandoffRecord[]
-    history: BotHandoffView[]
-    requestChildHandoffs: Record<string, BotChildHandoffOutcome[]>
-  }> {
+  async loadHandoffLedger(): Promise<HandoffLedger> {
+    const [, unreadable] = this.unreadable
+    await unreadable.load()
     const text = await readText(this.handoffsFile)
-    if (!text) return { handoffs: [], history: [], requestChildHandoffs: {} }
+    const { ledger, left, whole } = readHandoffLedger(text, unreadable, {
+      handoff: parseHandoff,
+      view: parseHandoffView,
+      outcome: parseChildHandoffOutcome,
+    })
+    ledger.history = ledger.history
+      .sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt))
+      .slice(0, MAX_HANDOFF_HISTORY)
     try {
-      const parsed = JSON.parse(text) as Partial<HandoffsEnvelope>
-      const handoffs = Array.isArray(parsed.handoffs)
-        ? parsed.handoffs
-            .map(parseHandoff)
-            .filter((item): item is BotHandoffRecord => item !== null)
-        : []
-      const history = Array.isArray(parsed.history)
-        ? parsed.history
-            .map(parseHandoffView)
-            .filter((item): item is BotHandoffView => item !== null)
-            .sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt))
-            .slice(0, MAX_HANDOFF_HISTORY)
-        : []
-      const requestChildHandoffs: Record<string, BotChildHandoffOutcome[]> = {}
-      if (isRecord(parsed.requestChildHandoffs)) {
-        for (const [reqId, rawOutcomes] of Object.entries(parsed.requestChildHandoffs)) {
-          if (!reqId) continue
-          const outcomes = parseChildHandoffOutcomes(rawOutcomes)
-          if (outcomes.length > 0) requestChildHandoffs[reqId] = outcomes
-        }
-      }
-      return { handoffs, history, requestChildHandoffs }
+      if (!whole) await unreadable.lose()
+      const { changed, finish } = await unreadable.settle(left)
+      if (!changed) return ledger
+      const { handoffs, history, requestChildHandoffs } = ledger
+      const written = this.saveHandoffs(handoffs, history, requestChildHandoffs)
+      await written.then(finish, (error: unknown) =>
+        this.log('warn', `Could not write the bot handoffs ledger: ${String(error)}`),
+      )
     } catch (error) {
-      this.log('warn', `Could not read bot handoffs ledger: ${(error as Error).message}`)
-      return { handoffs: [], history: [], requestChildHandoffs: {} }
+      this.handoffsStuck = true
+      this.log(
+        'error',
+        `Could not keep ${this.handoffsFile}, so it is not written: ${String(error)}`,
+      )
     }
+    return ledger
   }
 
   /** Atomically persists in-flight @Bot handoffs ordered by creation time, and those that ended. */
@@ -2784,6 +2647,7 @@ export class BotStorage {
     history: readonly BotHandoffView[] = [],
     requestChildHandoffs?: Record<string, BotChildHandoffOutcome[]>,
   ): Promise<void> {
+    if (this.handoffsStuck) return
     const ordered = [...handoffs].sort((a, b) => a.createdAt - b.createdAt)
     const ended = [...history]
       .sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt))

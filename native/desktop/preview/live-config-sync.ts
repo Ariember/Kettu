@@ -967,6 +967,7 @@ export class LiveConfigSync {
       )
     this.auto = new AutoSync({
       hostReady: () => environment.hostReady(),
+      handOver: () => environment.handOver(),
       online: () => environment.online(),
       folders,
       enabled: () =>

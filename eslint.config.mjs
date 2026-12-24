@@ -2,6 +2,7 @@ import js from '@eslint/js'
 import eslintConfigPrettier from 'eslint-config-prettier/flat'
 import { defineConfig, globalIgnores } from 'eslint/config'
 import globals from 'globals'
+import kettu from './tools/lint/one-way-out.mjs'
 import tseslint from 'typescript-eslint'
 
 const SDK_MESSAGE = 'Load the SDK with loadClaudeSdk from src/agent-host/claude/sdk.ts.'
@@ -19,6 +20,22 @@ const RESTRICTED_PATTERNS = [
 ]
 
 export default defineConfig([
+  {
+    // The host's and the daemon's requests take the proxy from one place each. The files left out
+    // are that place and what it is made of: the proxy's own check, and the transports that are
+    // handed the way out.
+    files: ['src/agent-host/**/*.ts', 'src/daemon/**/*.ts'],
+    ignores: [
+      '**/*.test.ts',
+      'src/agent-host/testing/**',
+      'src/agent-host/network.ts',
+      'src/agent-host/proxy-{fetch,resolve,health}.ts',
+      'src/agent-host/plugin-runtime/{http-open,ws}.ts',
+      'src/daemon/proxy.ts',
+    ],
+    plugins: { kettu },
+    rules: { 'kettu/one-way-out': 'error' },
+  },
   globalIgnores(['out', 'dist', '.worktrees']),
   {
     files: ['**/*.{ts,mts,mjs}'],

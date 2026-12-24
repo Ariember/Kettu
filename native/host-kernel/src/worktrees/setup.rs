@@ -13,6 +13,7 @@ use std::io;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use napi::bindgen_prelude::{Env, Error, PromiseRaw, Result};
@@ -69,6 +70,28 @@ impl SetupWindowsJob {
         Err(err)
     }
 
+    fn has_members(&self) -> io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.ActiveProcesses > 0)
+    }
+
     fn terminate(&self) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -111,6 +134,7 @@ pub struct NativeWorktreeSetup {
 }
 
 struct SetupInner {
+    exited: Arc<AtomicBool>,
     chunks: AsyncMutex<Option<mpsc::Receiver<String>>>,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<Option<WorktreeSetupOutput>>,
@@ -121,6 +145,11 @@ impl NativeWorktreeSetup {
     #[napi(getter)]
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    #[napi(getter)]
+    pub fn exited(&self) -> bool {
+        self.inner.exited.load(Ordering::Acquire)
     }
 
     #[napi]
@@ -284,8 +313,10 @@ pub async fn spawn_worktree_setup(request: WorktreeSetupRequest) -> Result<Nativ
         (None, None)
     };
 
+    let exited = Arc::new(AtomicBool::new(false));
     tokio::spawn(supervise_setup(
         SetupSupervisor {
+            exited: Arc::clone(&exited),
             child,
             #[cfg(unix)]
             pid: (pid > 0).then_some(pid),
@@ -306,6 +337,7 @@ pub async fn spawn_worktree_setup(request: WorktreeSetupRequest) -> Result<Nativ
     Ok(NativeWorktreeSetup {
         pid,
         inner: Arc::new(SetupInner {
+            exited,
             chunks: AsyncMutex::new(chunk_rx),
             cancel_tx,
             done_rx,
@@ -314,6 +346,7 @@ pub async fn spawn_worktree_setup(request: WorktreeSetupRequest) -> Result<Nativ
 }
 
 struct SetupSupervisor {
+    exited: Arc<AtomicBool>,
     child: Child,
     #[cfg(unix)]
     pid: Option<u32>,
@@ -382,6 +415,7 @@ async fn supervise_setup(
                 if status.is_none() {
                     break;
                 }
+                sup.exited.store(true, Ordering::Release);
                 drain_deadline = Some(Instant::now() + sup.drain);
                 EmitStop::Continue
             }
@@ -650,6 +684,16 @@ async fn terminate_setup_tree(
         }
         if !reaped {
             let _ = tokio::time::timeout(KILL_REAP_GRACE, child.wait()).await;
+        }
+        // TerminateJobObject starts asynchronous termination. A setup retry must
+        // not race children that are still releasing their worktree handles.
+        if let Some(group) = job
+            && job_killed
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && group.has_members().unwrap_or(true) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 

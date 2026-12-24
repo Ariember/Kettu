@@ -51,6 +51,7 @@ import {
 } from '@shared/artifact-project-file'
 import { CONTENT_CAPABILITY } from '@shared/artifact-runtime/content'
 import { snippet, SNIPPET_CHARS, type PreviewStyle } from '@shared/artifact-runtime/page-messages'
+import { diagramPreview } from './live-artifact-diagram'
 import { CONTENT_ENTRIES, isArtifactTypeName } from '@shared/artifact-types'
 import { CANVAS_FILE, CanvasError, parseCanvasOps, type CanvasOp } from '@shared/canvas-doc'
 import type { Deck, Slide } from '@shared/artifact-slides'
@@ -372,7 +373,7 @@ const CAPTURE_MAX_HEIGHT = 2_400
 const DEFAULT_CAPTURE_WIDTH = 1_280
 const DEFAULT_CAPTURE_HEIGHT = 860
 
-export type WireArtifactKind = 'document' | 'slides' | 'sheet' | 'canvas' | 'web'
+export type WireArtifactKind = 'diagram' | 'document' | 'slides' | 'sheet' | 'canvas' | 'web'
 
 export interface WireArtifactSummary {
   id: string
@@ -508,6 +509,10 @@ export interface WireSheet {
 }
 
 export type WireArtifactContent =
+  | {
+      kind: 'diagram'
+      pages: { name: string; light: string; dark: string; width: number; height: number }[]
+    }
   | {
       kind: 'document'
       markdown: string
@@ -817,6 +822,7 @@ function isSupportedKind(kind: WireArtifactKind): boolean {
   return (
     kind === 'document' ||
     kind === 'slides' ||
+    kind === 'diagram' ||
     kind === 'sheet' ||
     kind === 'canvas' ||
     kind === 'web'
@@ -2422,8 +2428,8 @@ export class ArtifactsService {
       return extractSlidesContent(decodeUtf8(file.bytes), files)
     }
 
-    if (typeName === 'sheet') {
-      const entryName = CONTENT_ENTRIES.sheet
+    if (typeName === 'sheet' || typeName === 'diagram') {
+      const entryName = CONTENT_ENTRIES[typeName]
       const entry = files.find((f) => f.path === entryName)
       if (!entry) return { kind: 'empty', reason: 'missing_entry' }
       if (nonNegInt(entry.size) > MAX_STRUCTURED_BYTES) {
@@ -2436,6 +2442,9 @@ export class ArtifactsService {
       })
       if (file.bytes.byteLength > MAX_STRUCTURED_BYTES) {
         return { kind: 'tooLarge', size: file.bytes.byteLength, maxBytes: MAX_STRUCTURED_BYTES }
+      }
+      if (typeName === 'diagram') {
+        return diagramPreview(decodeUtf8(file.bytes), MAX_STRUCTURED_BYTES)
       }
       return extractSheetContent(decodeUtf8(file.bytes))
     }

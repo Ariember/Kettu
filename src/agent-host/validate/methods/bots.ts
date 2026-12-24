@@ -4,6 +4,7 @@ import {
   string,
   ID_CHARS,
   optionalString,
+  optionalRequestId,
   optionalFlag,
   none,
   flag,
@@ -31,6 +32,7 @@ import {
   botWebhookInput,
   webhookId,
 } from '../bots'
+import { botGroupId, botGroupName, botIdList } from '../bot-groups'
 import { promptContent, botChannelKeyField } from '../sessions'
 import { t } from '../../i18n'
 import {
@@ -48,6 +50,7 @@ import {
   type BotWebhookInput,
   BOT_SPACE_ADD_MAX_BYTES,
 } from '@shared/bots'
+import { MAX_PROJECT_GROUPS } from '@shared/project-groups'
 import { parseRolePatch } from '@shared/bot-channel-roles'
 import { isBotDeliveryAction } from '@shared/bot-delivery'
 import {
@@ -65,6 +68,8 @@ import { memoryDecision } from '../memory'
 import { isControlOutcome, isSurfaceAccessDecision } from '@shared/control'
 import type { ValidatorsOf } from './types'
 import type { Platform } from '@shared/platform'
+import { inspection } from '../git'
+import { cutText } from '@shared/whole-text'
 
 /** Checks the parameters of the `genui.*`, `decisions.*`, `agentInbox.*`, `bots.*`, `control.*`, `surfaces.*` methods. */
 export function botsValidators(
@@ -171,6 +176,23 @@ export function botsValidators(
           )
         }
         result.limit = o.limit
+      }
+      if (o.page !== undefined) {
+        if (
+          typeof o.page !== 'number' ||
+          !Number.isSafeInteger(o.page) ||
+          o.page < 1 ||
+          o.page > AGENT_INBOX_LIMITS.maxListLimit
+        ) {
+          throw invalidParams(
+            `page must be an integer between 1 and ${AGENT_INBOX_LIMITS.maxListLimit}`,
+          )
+        }
+        result.page = o.page
+      }
+      if (o.cursor !== undefined) {
+        if (result.page === undefined) throw invalidParams('cursor needs page')
+        result.cursor = string(o, 'cursor', AGENT_INBOX_LIMITS.maxCursorChars)
       }
       return result
     },
@@ -356,6 +378,7 @@ export function botsValidators(
         ...(content === undefined ? {} : { content }),
         ...(o.start === undefined ? {} : { start: botChatStart(o.start) }),
         ...(preparedId === undefined ? {} : { preparedId }),
+        ...optionalRequestId(o),
       }
     },
     'bots.archiveChat': (params) => {
@@ -371,7 +394,7 @@ export function botsValidators(
       return {
         botId: string(o, 'botId', ID_CHARS),
         chatId: string(o, 'chatId', ID_CHARS),
-        title: typeof o.title === 'string' ? o.title.trim().slice(0, BOT_CHAT_TITLE_CHARS) : '',
+        title: typeof o.title === 'string' ? cutText(o.title.trim(), BOT_CHAT_TITLE_CHARS) : '',
       }
     },
     'bots.setDefaultChat': (params) => {
@@ -420,7 +443,11 @@ export function botsValidators(
     'bots.deliveryAction': (params) => {
       const o = fields(params)
       if (!isBotDeliveryAction(o.action)) throw invalidParams('action is not a delivery action.')
-      return { requestId: string(o, 'requestId', ID_CHARS), action: o.action }
+      return {
+        requestId: string(o, 'requestId', ID_CHARS),
+        action: o.action,
+        ...(o.expected === undefined ? {} : { expected: inspection(o.expected, platform) }),
+      }
     },
     'bots.moveRequest': (params) => {
       const o = fields(params)
@@ -509,19 +536,34 @@ export function botsValidators(
           : { createdBotId: string(o, 'createdBotId', ID_CHARS) }),
       }
     },
+    'bots.groups': none,
+    'bots.createGroup': (params) => {
+      const o = fields(params)
+      const name = botGroupName(o.name)
+      return { name, ...(o.botIds === undefined ? {} : { botIds: botIdList(o.botIds, 1000) }) }
+    },
+    'bots.renameGroup': (params) => {
+      const o = fields(params)
+      return { id: botGroupId(o.id), name: botGroupName(o.name) }
+    },
+    'bots.deleteGroup': (params) => ({ id: botGroupId(fields(params).id) }),
+    'bots.reorderGroups': (params) => {
+      const { ids } = fields(params)
+      if (!Array.isArray(ids) || ids.length > MAX_PROJECT_GROUPS) {
+        throw invalidParams(`ids must be an array of at most ${MAX_PROJECT_GROUPS} group ids`)
+      }
+      return { ids: ids.map(botGroupId) }
+    },
+    'bots.setGroup': (params) => {
+      const o = fields(params)
+      return {
+        botId: string(o, 'botId', ID_CHARS),
+        groupId: o.groupId === null ? null : botGroupId(o.groupId),
+      }
+    },
     'bots.dismissIdle': (params) => {
       const o = fields(params)
-      if (!Array.isArray(o.botIds) || o.botIds.length > 200) {
-        throw invalidParams('botIds must be an array of at most 200 Bot IDs')
-      }
-      const botIds: string[] = []
-      for (const item of o.botIds) {
-        if (typeof item !== 'string' || item.trim().length === 0 || item.length > ID_CHARS) {
-          throw invalidParams('Each botId must be a non-empty string')
-        }
-        botIds.push(item.trim())
-      }
-      return { botIds }
+      return { botIds: botIdList(o.botIds, 200) }
     },
     'bots.uploadAvatar': (params) => {
       const o = fields(params)
@@ -628,6 +670,7 @@ export function botsValidators(
         ...(o.contextSummary === undefined
           ? {}
           : { contextSummary: boundedText(o, 'contextSummary', 8_000) }),
+        ...optionalRequestId(o),
       }
     },
     'bots.detachSession': (params) => ({ sessionId: sessionId(fields(params)) }),

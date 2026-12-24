@@ -787,6 +787,28 @@ describe('options', () => {
     ])
   })
 
+  it('moves a session only when its project got another folder', async () => {
+    const setup = await connect()
+    setup.server.on('GET', /^\/api\/session\/ses_moved$/, () => ({
+      data: {
+        id: 'ses_moved',
+        time: { created: 1, updated: 2 },
+        location: { directory: '/old/app' },
+        title: 'Moved',
+      },
+    }))
+    const resume = async (folderMoved: boolean): Promise<void> => {
+      setup.connection.register('ses_moved', new TestThread('ses_moved'))
+      await setup.connection.resumeSession('ses_moved', '/new/app', { folderMoved })
+    }
+    await resume(false)
+    expect(setup.server.posts(/\/move$/)).toEqual([])
+    await resume(true)
+    expect(setup.server.posts(/\/move$/)).toMatchObject([
+      { path: '/api/session/ses_moved/move', body: { directory: '/new/app' } },
+    ])
+  })
+
   it('invalidates Windows folder offers across case/slash variants and drops stale in-flight reads', async () => {
     const winCwd = 'C:\\work\\app'
     const setup = await connect(new FakeServer(), { platform: 'win32', offerRetryMs: 5 })
@@ -1629,6 +1651,28 @@ describe('permission requests', () => {
     ])
   })
 
+  it('offers always only for a command that later words cannot turn into a write', async () => {
+    const setup = await connect()
+    const { id, thread } = await session(setup)
+    thread.answer = () => ({ optionId: 'reject' })
+    const offered = async (action: string, save: string[]) => {
+      setup.server.push({
+        type: 'permission.asked',
+        data: { id: `per_${thread.asked.length}`, sessionID: id, action, resources: ['x'], save },
+      })
+      await settle()
+      return thread.asked.at(-1)!.options.some((option) => option.kind === 'allow_always')
+    }
+    expect(await offered('shell', ['git status *'])).toBe(true)
+    expect(await offered('shell', ['pnpm test *', 'git diff *'])).toBe(false)
+    expect(await offered('shell', ['git stash show *'])).toBe(false)
+    expect(await offered('shell', ['git add -f .env'])).toBe(false)
+    expect(await offered('shell', ['awk *'])).toBe(false)
+    expect(await offered('shell', ['*'])).toBe(false)
+    expect(await offered('edit', ['*'])).toBe(true)
+    expect(thread.asked).toHaveLength(7)
+  })
+
   it('answers once, and denies with what the user wrote', async () => {
     const once = await start(() => ({ optionId: 'allow-once' }))
     expect(once.setup.server.posts(/\/permission\//)[0]!.body).toEqual({ decision: 'once' })
@@ -2065,6 +2109,49 @@ describe('sessions OpenCode has', () => {
       `/api/session/${SES}/message?order=asc&limit=100`,
       `/api/session/${SES}/message?cursor=next`,
     ])
+  })
+
+  it('replays a long history in slices, live events after it, and stops when told', async () => {
+    const setup = await connect()
+    const messages = Array.from({ length: 3_000 }, (_, i) => ({
+      type: 'user' as const,
+      id: `msg_${i}`,
+      text: `Prompt ${i}`,
+    }))
+    setup.server.on('GET', /\/message\?/, () => ({ data: messages, cursor: {} }))
+    const turnOfLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
+    const halfway = async (thread: TestThread): Promise<void> => {
+      const until = Date.now() + 10_000
+      while (thread.state.order.length === 0 && Date.now() < until) await turnOfLoop()
+      expect(thread.state.order.length).toBeGreaterThan(0)
+      expect(thread.state.order.length).toBeLessThan(3_000)
+    }
+    const thread = new TestThread(SES)
+    thread.replaying = true
+    setup.connection.register(SES, thread)
+    const loading = setup.connection.loadSession(SES, CWD, {})
+    await halfway(thread)
+    setup.server.push({
+      type: 'session.text.ended',
+      data: { sessionID: SES, assistantMessageID: 'msg_live', ordinal: 0, text: 'Live reply' },
+    })
+    await loading
+    thread.replaying = false
+    await turnOfLoop()
+    await turnOfLoop()
+    expect(thread.state.order).toHaveLength(3_001)
+    expect(thread.state.byId[thread.state.order.at(-1)!]).toMatchObject({ markdown: 'Live reply' })
+
+    const stopped = new TestThread(SES)
+    stopped.replaying = true
+    setup.connection.register(SES, stopped)
+    const abort = new AbortController()
+    const again = setup.connection.loadSession(SES, CWD, { signal: abort.signal })
+    again.catch(() => {})
+    await halfway(stopped)
+    abort.abort(new Error('stop'))
+    await expect(again).rejects.toThrow('stop')
+    expect(stopped.state.order.length).toBeLessThan(3_000)
   })
 
   it('lists a folder’s own sessions, not its subagents’ or the ones Kettu keeps hidden', async () => {

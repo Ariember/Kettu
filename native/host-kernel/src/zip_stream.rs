@@ -148,6 +148,7 @@ pub struct NativeZipResolvedEntry {
     pub archive_path: String,
     pub fs_path: Option<String>,
     pub mtime_ms: f64,
+    pub size: f64,
 }
 
 impl From<ResolvedEntry> for NativeZipResolvedEntry {
@@ -156,6 +157,7 @@ impl From<ResolvedEntry> for NativeZipResolvedEntry {
             archive_path: entry.archive_path,
             fs_path: entry.fs_path,
             mtime_ms: entry.mtime_ms,
+            size: entry.size as f64,
         }
     }
 }
@@ -166,6 +168,7 @@ pub struct NativeZipStreamEntryInput {
     pub archive_path: String,
     pub fs_path: Option<String>,
     pub mtime_ms: f64,
+    pub size: f64,
 }
 
 #[napi(object, object_from_js = false, use_nullable = true)]
@@ -193,6 +196,7 @@ pub struct NativeZipCentralRecord {
     pub size: f64,
     pub local_header_offset: f64,
     pub is_dir: bool,
+    pub zip64: Option<bool>,
 }
 
 #[napi]
@@ -324,7 +328,7 @@ impl NativeZipCollectSession {
     }
 
     #[napi]
-    pub fn provide_stat(&mut self, kind: String, mtime_ms: f64) -> Result<()> {
+    pub fn provide_stat(&mut self, kind: String, mtime_ms: f64, size: f64) -> Result<()> {
         let parsed = match kind.as_str() {
             "file" => StatKind::File,
             "directory" => StatKind::Directory,
@@ -334,8 +338,9 @@ impl NativeZipCollectSession {
                 return Err(ZipStreamError::invalid_arg("Invalid ZIP stat kind").into_napi());
             }
         };
+        let size = parse_non_negative_u64(size, "size").map_err(ZipStreamError::into_napi)?;
         self.engine
-            .feed_stat(parsed, mtime_ms)
+            .feed_stat(parsed, mtime_ms, size)
             .map_err(ZipStreamError::into_napi)
     }
 
@@ -396,10 +401,13 @@ pub fn create_zip_collect_session(
 }
 
 #[napi]
-pub fn zip_stream_build_data_descriptor(crc32: u32, size: f64) -> Result<Buffer> {
+pub fn zip_stream_build_data_descriptor(crc32: u32, size: f64, zip64: bool) -> Result<Buffer> {
     let size_u64 = parse_non_negative_u64(size, "size").map_err(ZipStreamError::into_napi)?;
+    if !zip64 && size_u64 >= ZIP64_SIZE_LIMIT {
+        return Err(ZipStreamError::invalid_arg("Size requires a ZIP64 descriptor").into_napi());
+    }
     let mut out = Vec::new();
-    write_data_descriptor(&mut out, crc32, size_u64);
+    write_data_descriptor(&mut out, crc32, size_u64, zip64);
     Ok(Buffer::from(out))
 }
 
@@ -418,6 +426,7 @@ pub fn zip_stream_build_central_header(record: NativeZipCentralRecord) -> Result
         size,
         local_header_offset,
         is_dir: record.is_dir,
+        zip64: record.zip64.unwrap_or(false),
     };
     let mut out = Vec::new();
     write_central_header(&mut out, &rec).map_err(ZipStreamError::into_napi)?;
@@ -449,13 +458,6 @@ pub fn zip_stream_build_end_records(
     Ok(Buffer::from(out))
 }
 
-#[derive(Debug, Clone)]
-struct StreamEntry {
-    archive_path: String,
-    fs_path: Option<String>,
-    mtime_ms: f64,
-}
-
 enum StreamStage {
     NextEntry {
         index: usize,
@@ -466,6 +468,7 @@ enum StreamStage {
         file: File,
         hasher: Hasher,
         size: u64,
+        zip64: bool,
         local_header_offset: u64,
         dos_time: u16,
         dos_date: u16,
@@ -534,17 +537,19 @@ fn read_retry(
 }
 
 struct ZipStreamState {
-    entries: Vec<StreamEntry>,
+    entries: Vec<ResolvedEntry>,
+    size_limit: u64,
     records: Vec<CentralDirRecord>,
     offset: u64,
     stage: StreamStage,
 }
 
 impl ZipStreamState {
-    fn new(entries: Vec<StreamEntry>) -> Self {
+    fn new(entries: Vec<ResolvedEntry>, size_limit: u64) -> Self {
         let cap = entries.len();
         Self {
             entries,
+            size_limit,
             records: Vec::with_capacity(cap),
             offset: 0,
             stage: StreamStage::NextEntry { index: 0 },
@@ -614,6 +619,7 @@ impl ZipStreamState {
                 mut file,
                 mut hasher,
                 mut size,
+                zip64,
                 local_header_offset,
                 dos_time,
                 dos_date,
@@ -625,7 +631,7 @@ impl ZipStreamState {
                     drop(file);
                     let crc = hasher.finalize();
                     let mut out = Vec::with_capacity(24);
-                    let desc_len = write_data_descriptor(&mut out, crc, size);
+                    let desc_len = write_data_descriptor(&mut out, crc, size, zip64);
                     self.offset = checked_add_u64(self.offset, desc_len as u64, &archive_path)?;
                     self.records.push(CentralDirRecord {
                         name_bytes,
@@ -636,14 +642,22 @@ impl ZipStreamState {
                         size,
                         local_header_offset,
                         is_dir: false,
+                        zip64,
                     });
                     self.stage = StreamStage::NextEntry { index: index + 1 };
                     return Ok(Some(out));
                 }
 
+                size = checked_add_u64(size, read as u64, &archive_path)?;
+                if !zip64 && size >= self.size_limit {
+                    return Err(ZipStreamError::archive(
+                        "FILE_GREW",
+                        archive_path,
+                        "File reached the ZIP64 size limit during streaming",
+                    ));
+                }
                 buf.truncate(read);
                 hasher.update(&buf);
-                size = checked_add_u64(size, read as u64, &archive_path)?;
                 self.offset = checked_add_u64(self.offset, read as u64, &archive_path)?;
                 self.stage = StreamStage::ReadingFile {
                     index,
@@ -651,6 +665,7 @@ impl ZipStreamState {
                     file,
                     hasher,
                     size,
+                    zip64,
                     local_header_offset,
                     dos_time,
                     dos_date,
@@ -692,6 +707,7 @@ impl ZipStreamState {
                             dos_time,
                             dos_date,
                             &archive_path,
+                            false,
                         )?;
                         self.offset =
                             checked_add_u64(self.offset, header_len as u64, &archive_path)?;
@@ -704,6 +720,7 @@ impl ZipStreamState {
                             size: 0,
                             local_header_offset,
                             is_dir: true,
+                            zip64: false,
                         });
                         index += 1;
                         if out.len() >= CHUNK_BYTES {
@@ -729,12 +746,8 @@ impl ZipStreamState {
                         ));
                     }
 
-                    let mut file = open_stream_file(&disk_path, &archive_path)?;
-
-                    let mut read_buf = vec![0u8; CHUNK_BYTES];
-                    let first_read =
-                        read_retry(&mut file, &mut read_buf, cancelled, &archive_path)?;
-
+                    let file = open_stream_file(&disk_path, &archive_path)?;
+                    let zip64 = self.entries[index].size >= self.size_limit;
                     let local_header_offset = self.offset;
                     let header_len = write_local_header(
                         &mut out,
@@ -743,38 +756,17 @@ impl ZipStreamState {
                         dos_time,
                         dos_date,
                         &archive_path,
+                        zip64,
                     )?;
                     self.offset = checked_add_u64(self.offset, header_len as u64, &archive_path)?;
 
-                    if first_read == 0 {
-                        drop(file);
-                        let desc_len = write_data_descriptor(&mut out, 0, 0);
-                        self.offset = checked_add_u64(self.offset, desc_len as u64, &archive_path)?;
-                        self.records.push(CentralDirRecord {
-                            name_bytes,
-                            flags: UTF8_AND_DATA_DESCRIPTOR_FLAGS,
-                            dos_time,
-                            dos_date,
-                            crc32: 0,
-                            size: 0,
-                            local_header_offset,
-                            is_dir: false,
-                        });
-                        self.stage = StreamStage::NextEntry { index: index + 1 };
-                        return Ok(Some(out));
-                    }
-
-                    let mut hasher = Hasher::new();
-                    hasher.update(&read_buf[..first_read]);
-                    out.extend_from_slice(&read_buf[..first_read]);
-                    let size = first_read as u64;
-                    self.offset = checked_add_u64(self.offset, size, &archive_path)?;
                     self.stage = StreamStage::ReadingFile {
                         index,
                         archive_path,
                         file,
-                        hasher,
-                        size,
+                        hasher: Hasher::new(),
+                        size: 0,
+                        zip64,
                         local_header_offset,
                         dos_time,
                         dos_date,
@@ -931,17 +923,34 @@ impl NativeZipStreamWriter {
 #[napi]
 pub fn create_zip_stream_writer(
     entries: Vec<NativeZipStreamEntryInput>,
+    size_limit: Option<f64>,
 ) -> Result<NativeZipStreamWriter> {
+    let size_limit = size_limit
+        .map(|limit| parse_non_negative_u64(limit, "sizeLimit"))
+        .transpose()
+        .map_err(ZipStreamError::into_napi)?
+        .unwrap_or(ZIP64_SIZE_LIMIT);
+    if size_limit > ZIP64_SIZE_LIMIT {
+        return Err(
+            ZipStreamError::invalid_arg("sizeLimit exceeds the ZIP64 threshold").into_napi(),
+        );
+    }
     let mapped = entries
         .into_iter()
-        .map(|entry| StreamEntry {
-            archive_path: entry.archive_path,
-            fs_path: entry.fs_path,
-            mtime_ms: entry.mtime_ms,
+        .map(|entry| {
+            Ok(ResolvedEntry {
+                archive_path: entry.archive_path,
+                fs_path: entry.fs_path,
+                mtime_ms: entry.mtime_ms,
+                size: parse_non_negative_u64(entry.size, "size")
+                    .map_err(ZipStreamError::into_napi)?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(NativeZipStreamWriter {
-        inner: Arc::new(ZipStreamWriterShared::new(ZipStreamState::new(mapped))),
+        inner: Arc::new(ZipStreamWriterShared::new(ZipStreamState::new(
+            mapped, size_limit,
+        ))),
     })
 }
 
@@ -997,16 +1006,10 @@ mod tests {
             ]
         );
 
-        let stream_entries: Vec<StreamEntry> = collected
-            .into_iter()
-            .map(|e| StreamEntry {
-                archive_path: e.archive_path,
-                fs_path: e.fs_path,
-                mtime_ms: e.mtime_ms,
-            })
-            .collect();
-
-        let mut state = ZipStreamState::new(stream_entries);
+        assert_eq!(collected[0].size, 12);
+        assert_eq!(collected[1].size, big_payload.len() as u64);
+        assert_eq!(collected[2].size, 0);
+        let mut state = ZipStreamState::new(collected, ZIP64_SIZE_LIMIT);
         let mut archive = Vec::new();
         let mut chunk_count = 0usize;
         while let Some(chunk) = state.next_chunk(&cancelled).unwrap() {
@@ -1032,11 +1035,15 @@ mod tests {
         fs::write(&big, vec![0x42u8; 3 * CHUNK_BYTES]).unwrap();
 
         let cancelled = AtomicBool::new(false);
-        let mut state = ZipStreamState::new(vec![StreamEntry {
-            archive_path: "big.bin".to_string(),
-            fs_path: Some(big.to_string_lossy().into_owned()),
-            mtime_ms: 1_700_000_000_000.0,
-        }]);
+        let mut state = ZipStreamState::new(
+            vec![ResolvedEntry {
+                archive_path: "big.bin".to_string(),
+                fs_path: Some(big.to_string_lossy().into_owned()),
+                mtime_ms: 1_700_000_000_000.0,
+                size: (3 * CHUNK_BYTES) as u64,
+            }],
+            ZIP64_SIZE_LIMIT,
+        );
 
         let first = state.next_chunk(&cancelled).unwrap().unwrap();
         assert!(!first.is_empty());
@@ -1049,11 +1056,15 @@ mod tests {
 
         let missing = root.join("missing.bin");
         let not_cancelled = AtomicBool::new(false);
-        let mut missing_state = ZipStreamState::new(vec![StreamEntry {
-            archive_path: "missing.bin".to_string(),
-            fs_path: Some(missing.to_string_lossy().into_owned()),
-            mtime_ms: 1_700_000_000_000.0,
-        }]);
+        let mut missing_state = ZipStreamState::new(
+            vec![ResolvedEntry {
+                archive_path: "missing.bin".to_string(),
+                fs_path: Some(missing.to_string_lossy().into_owned()),
+                mtime_ms: 1_700_000_000_000.0,
+                size: 0,
+            }],
+            ZIP64_SIZE_LIMIT,
+        );
         let missing_err = missing_state.next_chunk(&not_cancelled).unwrap_err();
         match missing_err {
             ZipStreamError::Archive {
@@ -1074,14 +1085,15 @@ mod tests {
     #[test]
     fn handles_zip64_entry_count_boundaries_without_buffering() {
         let cancelled = AtomicBool::new(false);
-        let entries: Vec<StreamEntry> = (0..65_536)
-            .map(|i| StreamEntry {
+        let entries: Vec<ResolvedEntry> = (0..65_536)
+            .map(|i| ResolvedEntry {
                 archive_path: format!("d{i}/"),
                 fs_path: None,
                 mtime_ms: 1_700_000_000_000.0,
+                size: 0,
             })
             .collect();
-        let mut state = ZipStreamState::new(entries);
+        let mut state = ZipStreamState::new(entries, ZIP64_SIZE_LIMIT);
         let mut archive = Vec::new();
         while let Some(chunk) = state.next_chunk(&cancelled).unwrap() {
             archive.extend_from_slice(&chunk);

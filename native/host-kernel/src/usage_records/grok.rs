@@ -101,9 +101,7 @@ fn read_bounded_json(
     }
     let size = meta.len();
     if size > max_bytes {
-        warnings.push(format!(
-            "Skipping oversized Grok file {path} ({size} bytes)"
-        ));
+        warnings.push(format!("Skipping oversized Grok file {path}"));
         return Ok(None);
     }
 
@@ -128,9 +126,7 @@ fn read_bounded_json(
             break;
         }
         if (bytes.len() as u64).saturating_add(n as u64) > max_bytes {
-            warnings.push(format!(
-                "Skipping oversized Grok file {path} (>{max_bytes} bytes)"
-            ));
+            warnings.push(format!("Skipping oversized Grok file {path}"));
             return Ok(None);
         }
         bytes.extend_from_slice(&chunk[..n]);

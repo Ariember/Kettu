@@ -2,6 +2,7 @@
 // All builds use the bundled Rust watcher via `hostKernel()` and fail loudly
 // if the binding is broken.
 
+import { stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { hostKernel } from './native-kernel'
 import { pathKey } from './paths'
@@ -69,6 +70,7 @@ export interface NativeWatchSessionOptions {
   kernel: NativeWatchKernel
   watch: NativeWatchOptions
   onTargetsUpdated?(): void
+  onRootChange?(exists: boolean): void
   onEvent(event: NativeWatchEvent): void
   onError(error: Error): void
 }
@@ -83,6 +85,7 @@ export class NativeWatchSession {
   private pendingTargets: NativeWatchTarget[] | null = null
   private pendingFilter: NativeWatchFilter | null | undefined = undefined
   private updatingTargets = false
+  private checkingRoot = false
   private closePromise: Promise<void> | null = null
   readonly ready: Promise<void>
 
@@ -117,6 +120,18 @@ export class NativeWatchSession {
       }
       handle.listen((event) => {
         if (this.closed) return
+        // A change to the watched directory itself has an empty relative path.
+        // It can also be a notification without a filename, so confirm deletion first.
+        if (
+          this.options.onRootChange &&
+          !this.checkingRoot &&
+          event.entries.some((item) => item.targetId === '' && !item.path)
+        ) {
+          const root = this.options.watch.targets.find(
+            (target) => target.required && target.id === '',
+          )
+          if (root) void this.checkRoot(root.path)
+        }
         this.options.onEvent(event)
       })
     } catch (error) {
@@ -127,6 +142,25 @@ export class NativeWatchSession {
     if (this.pendingTargets !== null) {
       void this.flushTargets()
     }
+  }
+
+  private async checkRoot(path: string): Promise<void> {
+    this.checkingRoot = true
+    let exists: boolean
+    try {
+      exists = (await stat(path)).isDirectory()
+    } catch (error) {
+      if (this.closed) return
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        this.reportError(error)
+        return
+      }
+      exists = false
+    } finally {
+      this.checkingRoot = false
+    }
+    if (!this.closed) this.options.onRootChange?.(exists)
   }
 
   updateTargets(targets: NativeWatchTarget[]): void {

@@ -14,6 +14,17 @@
     "showPassword": "Show password",
     "undo": "Undo"
   },
+  "copyFailed": "Copying is not allowed here, so nothing was copied.",
+  "clipboard": {
+    "pasteByKeys": "The browser doesn’t let this page read the clipboard. Press {{keys}} to paste.",
+    "pasteByHolding": "The browser doesn’t let this page read the clipboard. Press and hold to paste.",
+    "noPictures": "The browser can’t copy pictures here. Save it instead.",
+    "savePicture": "Save image"
+  },
+  "listFailed": {
+    "stale": "Couldn’t refresh, so this list may be out of date: {{error}}",
+    "retry": "Try again"
+  },
   "removedPlugin": "A removed plugin",
   "somePlugin": "A plugin",
   "untitledSession": "Untitled session",
@@ -47,6 +58,7 @@
     "hostRestarted": "A background process of Kettu restarted. Try again.",
     "hostOffline": "The host is not connected. Try again once it is back.",
     "hostTimeout": "Kettu got no answer in time. Try again.",
+    "sendUnsure": "Kettu got no answer in time and cannot tell yet whether the message arrived.",
     "terminalNotAllowed": "This computer does not allow devices to use its terminal.",
     "windowRevoked": "This window lost access to Kettu and needs to reload. Background tasks are not affected.",
     "windowRevokedTitle": "This window lost access to Kettu",

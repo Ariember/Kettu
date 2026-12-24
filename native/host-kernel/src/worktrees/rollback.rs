@@ -285,6 +285,64 @@ pub(crate) async fn rollback_task_folder(
     }
 }
 
+// Git for Windows can unregister a moved checkout without deleting either the
+// junction or its target. Point Git at the verified checkout before removing it.
+async fn repair_moved_checkout(
+    bridge: &HostBridge,
+    repo: &str,
+    path: &str,
+    real: &str,
+) -> Result<Option<std::path::PathBuf>, WorktreeOpError> {
+    use super::verify::VerifyDotGitOutput;
+    use crate::host_paths::{dirname_for_platform, join_path};
+
+    if bridge.same_path(path, real) {
+        return Ok(None);
+    }
+    let Ok(link) = tokio::fs::read_link(path).await else {
+        // Only a parent directory was linked.
+        return Ok(None);
+    };
+    let VerifyDotGitOutput::Ok { git_dir, .. } = bridge.verify_dot_git(real).await else {
+        return Err(WorktreeOpError::NotOfProject);
+    };
+    let Some(common) = bridge.common_git_dir(repo).await? else {
+        return Err(WorktreeOpError::NotOfProject);
+    };
+    let windows = bridge.is_windows();
+    let registry = join_path(&common, "worktrees", windows);
+    let git_dir = bridge.canonical(&git_dir).await?;
+    if !bridge.same_path(&dirname_for_platform(&git_dir, windows), &registry)
+        || bridge.same_path(real, &bridge.canonical_or_resolved(repo).await)
+    {
+        return Err(WorktreeOpError::NotOfProject);
+    }
+    bridge
+        .checked_git(
+            repo,
+            "git worktree repair",
+            &["worktree", "repair", "--", real],
+        )
+        .await?;
+    if bridge.entry_of(repo, real).await?.is_none() {
+        return Err(WorktreeOpError::NotOfProject);
+    }
+    Ok(Some(link))
+}
+
+async fn drop_checkout_link(path: &str, original: &std::path::Path) -> Result<(), WorktreeOpError> {
+    match tokio::fs::read_link(path).await {
+        Ok(target) if target == original => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(WorktreeOpError::ChangedSinceInspected),
+    }
+    #[cfg(windows)]
+    let result = tokio::fs::remove_dir(path).await;
+    #[cfg(not(windows))]
+    let result = tokio::fs::remove_file(path).await;
+    result.map_err(|err| WorktreeOpError::errno_from_io(&err, "Could not remove worktree link"))
+}
+
 /// Removes a registered worktree with EBUSY backoff retries and partial-unregistration recovery.
 pub(crate) async fn remove_registered_worktree_with_retry(
     bridge: &HostBridge,
@@ -305,6 +363,14 @@ pub(crate) async fn remove_registered_worktree_with_retry(
         args.push("--force".to_owned());
     }
     args.push("--".to_owned());
+    let real = bridge.canonical_or_resolved(worktree_path).await;
+    let link = repair_moved_checkout(bridge, repo_path, worktree_path, &real).await?;
+    let original = worktree_path;
+    let worktree_path = if link.is_some() {
+        real.as_str()
+    } else {
+        worktree_path
+    };
     args.push(worktree_path.to_owned());
 
     for attempt in 0usize.. {
@@ -312,6 +378,9 @@ pub(crate) async fn remove_registered_worktree_with_retry(
             .git(repo_path, &args, WORKTREE_REMOVE_TIMEOUT_MS)
             .await?;
         if result.ok() {
+            if let Some(ref link) = link {
+                drop_checkout_link(original, link).await?;
+            }
             return Ok(());
         }
         if !is_retryable_worktree_remove_error(&result) {
@@ -319,24 +388,19 @@ pub(crate) async fn remove_registered_worktree_with_retry(
         }
         // On Windows, `git worktree remove` can unregister metadata before failing `rmdir` due to
         // a busy handle; if unregistered and still on disk, finish safely via leftover cleanup.
-        let listed = bridge.list_worktrees(repo_path).await?;
-        let still_listed = listed
-            .get(1..)
-            .unwrap_or(&[])
-            .iter()
-            .any(|entry| bridge.same_path(&entry.path, worktree_path));
-        if !still_listed {
+        if bridge.entry_of(repo_path, worktree_path).await?.is_none() {
             if bridge
                 .is_safe_leftover_dir(repo_path, worktree_path, container_root)
                 .await
             {
                 remove_container_safely_with_retry(bridge, worktree_path).await?;
-                return Ok(());
+            } else if bridge.is_directory(worktree_path).await {
+                return Err(WorktreeOpError::git_error("git worktree remove", result));
             }
-            if !bridge.is_directory(worktree_path).await {
-                return Ok(());
+            if let Some(ref link) = link {
+                drop_checkout_link(original, link).await?;
             }
-            return Err(WorktreeOpError::git_error("git worktree remove", result));
+            return Ok(());
         }
         if attempt >= delays.len() {
             return Err(WorktreeOpError::git_error("git worktree remove", result));

@@ -363,6 +363,7 @@ pub fn find_in(
     words: &[String],
     limit: i32,
     max_spans: u32,
+    positions: Option<&str>,
 ) -> Result<SearchFindInResult> {
     if words.is_empty() {
         return Ok(SearchFindInResult {
@@ -384,12 +385,18 @@ pub fn find_in(
     for _ in words {
         sql.push_str(" AND instr(folded, ?) > 0");
     }
+    if positions.is_some() {
+        sql.push_str(" AND pos IN (SELECT value FROM json_each(?))");
+    }
     sql.push_str(" ORDER BY pos DESC LIMIT ?");
 
     let mut params = Vec::with_capacity(words.len() + 2);
     params.push(SqlValue::Text(session_id.to_owned()));
     for word in words {
         params.push(SqlValue::Text(word.clone()));
+    }
+    if let Some(positions) = positions {
+        params.push(SqlValue::Text(positions.to_owned()));
     }
     params.push(SqlValue::Integer(
         (effective_limit as i64).saturating_add(1),
@@ -976,7 +983,7 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            let in_s1 = find_in(&db, "s1", &["alpha".to_owned()], 1, 2000).unwrap();
+            let in_s1 = find_in(&db, "s1", &["alpha".to_owned()], 1, 2000, None).unwrap();
             assert!(in_s1.capped);
             assert_eq!(
                 in_s1.matches,
@@ -987,7 +994,8 @@ mod tests {
                     occurrences: 2,
                 }]
             );
-            let tool_hit = find_in(&db, "s1", &["enoent_token".to_owned()], 10, 2000).unwrap();
+            let tool_hit =
+                find_in(&db, "s1", &["enoent_token".to_owned()], 10, 2000, None).unwrap();
             assert!(!tool_hit.capped);
             assert_eq!(tool_hit.matches.len(), 1);
             assert_eq!(tool_hit.matches[0].pos, 1);
@@ -1160,10 +1168,17 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            find_in(&search_db, "s1", &["tool_only_token".to_owned()], 10, 2000)
-                .unwrap()
-                .matches
-                .len(),
+            find_in(
+                &search_db,
+                "s1",
+                &["tool_only_token".to_owned()],
+                10,
+                2000,
+                None
+            )
+            .unwrap()
+            .matches
+            .len(),
             1
         );
     }

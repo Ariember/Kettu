@@ -24,6 +24,7 @@ import {
 } from '@shared/remote/device'
 import {
   parseReverseHost,
+  type DiscoveryApprover,
   type DiscoveryRequestEvent,
   type ReverseGrant,
   type ReverseHost,
@@ -292,7 +293,12 @@ export interface AdminRemote {
   /** The request of a device of the account that waits now, if any. */
   pendingDiscovery(): DiscoveryRequestEvent | null
   /** An answer to it from the paired device named `by`: true when it was the first and counted. */
-  answerDiscovery(requestId: number, add: boolean, name: string, by: string): Promise<boolean>
+  answerDiscovery(
+    requestId: number,
+    add: boolean,
+    name: string,
+    by: DiscoveryApprover,
+  ): Promise<boolean>
   /**
    * Keeps the calling device's own host as a host of this computer's client; `unsupported` where
    * there is none, as under the daemon, and null when it could not be kept.
@@ -341,6 +347,8 @@ export interface AdminSharing {
   openLink(id: unknown): Promise<SharingOpenResult>
   visitors(id: unknown): Promise<number | null>
   unpublish(id: unknown): Promise<SharingResult>
+  openPage(ref: unknown): Promise<SharingOpenResult>
+  stopPage(ref: unknown): Promise<SharingResult>
   setAuto(enabled: unknown): SharingResult
 }
 
@@ -729,7 +737,14 @@ export class HostAdmin {
         sessionId: message.sessionId,
         title,
         body,
+        ...(message.parts ? { parts: message.parts } : {}),
+        ...(message.agentId !== undefined ? { agentId: message.agentId } : {}),
+        ...(message.changedFiles !== undefined ? { changedFiles: message.changedFiles } : {}),
+        ...(message.backgroundTasks !== undefined
+          ? { backgroundTasks: message.backgroundTasks }
+          : {}),
         ...(message.allowOnce ? { allowOnce: message.allowOnce } : {}),
+        ...(message.reminder ? { reminder: message.reminder, soundScenario: 'approval' } : {}),
       }
     }
     this.deps.send({ type: 'attention', attention }, null)
@@ -857,6 +872,9 @@ export class HostAdmin {
 
   private async run(deviceId: string, method: HostAdminMethod, params: unknown): Promise<unknown> {
     const { settings, agentFolders, platform, remote } = this.deps
+    if (settings.unread && method.startsWith('settings.') && method !== 'settings.get') {
+      throw new AdminError('unavailable', t('hostAdmin.settingsUnread'))
+    }
     switch (method) {
       case 'settings.get':
         return this.hostPart()
@@ -1016,7 +1034,7 @@ export class HostAdmin {
         }
         const { requestId, add, name } = fields(params)
         if (typeof add !== 'boolean') throw invalid('"add" must be a boolean')
-        const by = this.deviceNamed(deviceId)
+        const by = { id: deviceId, name: this.deviceNamed(deviceId) }
         const counted = await remote.answerDiscovery(
           pairingCode(requestId),
           add,
@@ -1174,6 +1192,10 @@ export class HostAdmin {
         return this.sharing().visitors(fields(params).id)
       case 'sharing.unpublish':
         return this.sharing().unpublish(fields(params).id)
+      case 'sharing.openPage':
+        return this.sharing().openPage(fields(params).ref)
+      case 'sharing.stopPage':
+        return this.sharing().stopPage(fields(params).ref)
       case 'sharing.setAuto':
         return this.sharing().setAuto(fields(params).enabled)
       case 'updates.status': {

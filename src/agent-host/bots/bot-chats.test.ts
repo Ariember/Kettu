@@ -77,6 +77,7 @@ function makeHarness(tmpDir: string) {
   const restored: string[] = []
   const emitted: Array<{ type: string; bot?: unknown }> = []
   const shownChangedIds: string[] = []
+  const sshAccess = { changed: () => {} }
 
   const bridge: BotSessionBridge = {
     createMainSession: vi.fn(
@@ -200,6 +201,7 @@ function makeHarness(tmpDir: string) {
         emitted.push(event as { type: string; bot?: unknown })
       },
       log: () => {},
+      sshAccessChanged: () => sshAccess.changed(),
       reportDebounceMs: 5,
     })
     managers.push(manager)
@@ -222,6 +224,7 @@ function makeHarness(tmpDir: string) {
     restored,
     emitted,
     shownChangedIds,
+    sshAccess,
     makeManager,
     disposeAll: async () => {
       for (const manager of managers.splice(0)) await manager.dispose()
@@ -457,6 +460,37 @@ describe('BotManager chats', () => {
     expect(h.restored).toEqual([topic.sessionId])
   })
 
+  it('keeps the chats whose sessions did not read, archived, with their sessions', async () => {
+    const first = h.makeManager()
+    const bot = await first.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
+    const main = await first.sendMain({ botId: bot.id, text: 'Main' })
+    const side = await first.sendChat({
+      botId: bot.id,
+      text: 'Side',
+      chatId: (await first.newChat(bot.id)).chatId,
+    })
+    await first.dispose()
+
+    const stateOf = h.bridge.chatSessionState!
+    const unread = new Set([main.sessionId, side.sessionId])
+    h.bridge.chatSessionState = (sessionId, botId) =>
+      unread.has(sessionId) ? 'unreadable' : stateOf(sessionId, botId)
+    h.bridge.hasActiveMainSession = (sessionId) => !unread.has(sessionId)
+    const second = h.makeManager()
+    await second.load()
+    const loaded = await second.get(bot.id)
+    const kept = botChats(loaded).filter((chat) => chat.sessionId !== null)
+    expect(kept.map((chat) => [chat.sessionId, chat.archived]).sort()).toEqual(
+      [...unread].sort().map((id) => [id, true]),
+    )
+    expect(loaded.mainSessionId).toBeNull()
+    // What is written next never takes the place of either.
+    const next = await second.sendMain({ botId: bot.id, text: 'Next' })
+    expect(unread.has(next.sessionId)).toBe(false)
+    const ids = botChats(await second.get(bot.id)).map((chat) => chat.sessionId)
+    expect(ids).toEqual(expect.arrayContaining([...unread, next.sessionId]))
+  })
+
   it('keeps thousands of chats, sends the latest and gives the others by page', async () => {
     const first = h.makeManager()
     const bot = await first.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
@@ -649,6 +683,47 @@ describe('BotManager chats', () => {
     expect(usable(again, true)).toEqual(['srv-0', 'srv-2'])
   })
 
+  it('says when what a session may use over SSH shrinks, before a deleted Bot is taken down', async () => {
+    const manager = h.makeManager()
+    const ssh = (serverId: string) =>
+      ({ kind: 'ssh', serverId, name: serverId, level: 'exec' }) as const
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      chatLevel: 'commands',
+      grants: [ssh('srv-1'), ssh('srv-2')],
+    })
+    const { sessionId } = await manager.sendMain({ botId: bot.id, text: 'Restart the relay' })
+    const ref = { botId: bot.id, botName: 'Dev', role: 'main' as const }
+    await manager.grantSsh(ref, sessionId, {
+      serverId: 'srv-3',
+      level: 'exec',
+      name: 'srv-3',
+      permanent: false,
+    })
+    let told: string[] = []
+    h.sshAccess.changed = () => {
+      const { servers } = manager.sshGrantsFor(ref, sessionId, false, true)
+      told = servers.map((server) => `${server.serverId}:${server.level}`)
+    }
+
+    await manager.update(bot.id, { grants: [ssh('srv-2')] })
+    expect(told).toEqual(['srv-2:exec', 'srv-3:exec'])
+    manager.clearTemporaryGrantsForSession(sessionId)
+    expect(told).toEqual(['srv-2:exec'])
+    await manager.setChatLevel(bot.id, botChats(await manager.get(bot.id))[0]!.id, 'read')
+    expect(told).toEqual(['srv-2:read'])
+
+    let whenTakenDown: string[] | null = null
+    vi.mocked(h.bridge.deleteSession).mockImplementationOnce(async () => {
+      whenTakenDown = told
+    })
+    await manager.delete(bot.id)
+    expect(whenTakenDown).toEqual([])
+    expect(told).toEqual([])
+  })
+
   it('reports, asks and shows work in the chat that handed it out', async () => {
     const manager = h.makeManager()
     const bot = await manager.create({
@@ -788,6 +863,95 @@ describe('BotManager chats', () => {
     const next = await manager.sendMain({ botId: bot.id, text: 'Fresh' })
     expect(next.sessionId).not.toBe(first.sessionId)
     expect(h.created.at(-1)?.level).toBe('read')
+  })
+
+  it('gives a chat that opens while another becomes the default its own session (#10217)', async () => {
+    for (const used of [false, true]) {
+      const manager = h.makeManager()
+      const bot = await manager.create({
+        name: 'Dev',
+        handle: used ? 'dev-used' : 'dev',
+        agentId: 'claude-code',
+      })
+      const oldChat = botDefaultChat(bot)!.id
+      const { chatId } = await manager.newChat(bot.id)
+      const before = used
+        ? (await manager.sendChat({ botId: bot.id, chatId, text: 'Said before' })).sessionId
+        : null
+      await manager.setDefaultChat(bot.id, oldChat)
+
+      // The old default's session is still opening when the other chat takes over.
+      let open!: () => void
+      const opening = new Promise<void>((resolve) => (open = resolve))
+      const create = vi.mocked(h.bridge.createMainSession).getMockImplementation()!
+      vi.mocked(h.bridge.createMainSession).mockImplementationOnce(async (params) => {
+        await opening
+        return create(params)
+      })
+      const calls = vi.mocked(h.bridge.createMainSession).mock.calls.length
+      const old = manager.sendMain({ botId: bot.id, text: 'For the old chat' })
+      await vi.waitFor(() =>
+        expect(vi.mocked(h.bridge.createMainSession).mock.calls.length).toBe(calls + 1),
+      )
+      await manager.setDefaultChat(bot.id, chatId)
+      const fresh = await manager.sendMain({ botId: bot.id, text: 'For the new chat' })
+      open()
+      const oldSession = (await old).sessionId
+
+      expect(fresh.sessionId).not.toBe(oldSession)
+      if (before) expect(fresh.sessionId).toBe(before)
+      const after = await manager.get(bot.id)
+      expect(after.mainSessionId).toBe(fresh.sessionId)
+      expect(botDefaultChat(after)?.id).toBe(chatId)
+      const sessionOf = (id: string) => botChats(after).find((c) => c.id === id)?.sessionId
+      expect(sessionOf(chatId)).toBe(fresh.sessionId)
+      expect(sessionOf(oldChat)).toBe(oldSession)
+      expect(
+        h.sent.filter((m) => m.sessionId === fresh.sessionId).map((m) => m.text),
+      ).not.toContainEqual(expect.stringContaining('For the old chat'))
+    }
+  })
+
+  it('replaces the lost session of the default chat in that chat (#10217)', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
+    const first = await manager.sendMain({ botId: bot.id, text: 'Hello' })
+    h.sessions.delete(first.sessionId)
+    const again = await manager.sendMain({ botId: bot.id, text: 'Hello again' })
+    expect(again.sessionId).not.toBe(first.sessionId)
+    expect(botChats(await manager.get(bot.id)).map((chat) => chat.sessionId)).toEqual([
+      again.sessionId,
+    ])
+  })
+
+  it('fails a hand-off whose chat was closed before it got there, and sends it nowhere else', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
+    await manager.sendMain({ botId: bot.id, text: 'First thread' })
+    const { chatId } = await manager.newChat(bot.id)
+    await manager.sendChat({ botId: bot.id, chatId, text: 'Second thread' })
+    const updates = vi.spyOn(h.bridge, 'updateHandoffEntry')
+    const hand = () =>
+      manager.handoff({ botId: bot.id, sessionId: 'mine', text: 'Ship it', byUser: true })
+    const before = h.sent.length
+    const opened = h.sessions.size
+
+    const inside = manager as unknown as { emitHandoffBots(record: unknown): Promise<void> }
+    const emit = inside.emitHandoffBots.bind(manager)
+    vi.spyOn(inside, 'emitHandoffBots').mockImplementationOnce(async (record) => {
+      await manager.archiveChat(bot.id, 'main')
+      await emit(record)
+    })
+    await expect(hand()).rejects.toThrow('nothing was sent')
+    expect(h.sent).toHaveLength(before)
+    expect(h.sessions.size).toBe(opened)
+    expect(updates).toHaveBeenCalled()
+    expect(JSON.stringify(updates.mock.calls.at(-1))).toContain('"status":"failed"')
+
+    // The next one goes to the chat that is the main one by now, as any other message does.
+    const { botSessionId } = await hand()
+    expect(h.sent.at(-1)).toMatchObject({ sessionId: botSessionId })
+    expect(h.sent.at(-1)!.text).toContain('Ship it')
   })
 
   it('支持归档默认对话并由最近活跃个人对话自动接任，归档最后一个对话后回空白页并在恢复时接任', async () => {

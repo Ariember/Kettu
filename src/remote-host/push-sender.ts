@@ -17,6 +17,7 @@ import {
   pushRequestHeaders,
   pushTag,
   sealPush,
+  supportsBackgroundActivity,
   supportsRichLiveActivity,
   type ApnsEnvironment,
   type GatewayPush,
@@ -27,12 +28,19 @@ import {
   type PushEvent,
   type PushRefusal,
 } from '@shared/remote/push'
+import { partsWithoutReply } from '@shared/attention-parts'
 import { writeLog } from '@shared/log/process-log'
 import { logDevicePush } from '@shared/log/requests'
 import type { RelayKey } from '@shared/remote/relay'
+import { cutText } from '@shared/whole-text'
 import type { LogFn } from '../agent-host/storage'
 import { publicKeyBytes } from './devices'
-import { ACTIVITY_SUBJECT, type LiveActivityPayload, type PushJob } from './notifier'
+import {
+  ACTIVITY_SUBJECT,
+  isReminderSubject,
+  type LiveActivityPayload,
+  type PushJob,
+} from './notifier'
 
 export interface PushRetry {
   /** The first wait after a failure, doubling up to `maxMs`. */
@@ -76,6 +84,11 @@ export function alertTtlSeconds(event: PushEvent): number {
   }
 }
 
+/** A reminder's alert, a turn's end by kind, stays as long as a request's: it waits for the user. */
+export function alertTtl(job: Pick<PushJob, 'subject'> & { event: PushEvent }): number {
+  return isReminderSubject(job.subject) ? IMPORTANT_ALERT_TTL_S : alertTtlSeconds(job.event)
+}
+
 /** Chooses the APNs Live Activity `stale-date` offset in seconds so stale cards never linger indefinitely. */
 export function activityStaleSeconds(
   payload: LiveActivityPayload | undefined,
@@ -85,7 +98,7 @@ export function activityStaleSeconds(
   if (!payload) return action === 'start' ? START_ACTIVITY_STALE_S : ACTIVE_ACTIVITY_STALE_S
   switch (payload.kind) {
     case 'turn-ended':
-      return ENDED_ACTIVITY_STALE_S
+      return payload.waitsOnBackground ? ACTIVE_ACTIVITY_STALE_S : ENDED_ACTIVITY_STALE_S
     case 'error':
       return ERROR_ACTIVITY_STALE_S
     case 'limit': {
@@ -163,6 +176,9 @@ function isUnsupportedRichActivity(job: PushJob, push: DevicePush): boolean {
   // v2 devices in needs-you-only mode (`liveActivityProgress === false`) still receive `error`
   // alongside `waiting`, while suppressing `running`, `turn-ended`, and `limit`.
   if (job.payload.kind === 'error') return false
+  if (job.payload.kind === 'turn-ended' && job.payload.waitsOnBackground) {
+    return !supportsBackgroundActivity(push)
+  }
   return !supportsRichLiveActivity(push)
 }
 
@@ -186,7 +202,7 @@ function clipQuickOptions(quick: LiveQuickOptions, maxLabel: number): LiveQuickO
 type Failure = { retry: true; afterMs: number | null; reason: string } | { retry: false }
 
 export function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+  return text.length > max ? `${cutText(text, max - 1)}…` : text
 }
 
 const REFUSALS: readonly string[] = [
@@ -517,15 +533,21 @@ export class PushSender {
       case 'alert': {
         // Answering from a notification asks to see what it answers.
         const event = details ? job.event : withoutActions(job.event)
+        // A text that is cut or left out no longer says what its Allow once would allow.
+        const unsaid = withoutAllowing(event)
         const text = details
           ? { title: clip(job.title, MAX_PUSH_TITLE), body: clip(job.body, MAX_PUSH_BODY_TEXT) }
           : {}
-        // A text too long once sealed goes without it, as with details off.
-        const sealed =
-          (await seal({ ...base, ...text, ...event })) ?? (await seal({ ...base, ...event }))
-        return sealed
-          ? { type: 'alert', sealed, collapse: tag, ttl: alertTtlSeconds(job.event) }
-          : null
+        const said = job.body.length > MAX_PUSH_BODY_TEXT ? unsaid : event
+        // The parts repeat the text, so they go first where both do not fit. A text too long once
+        // sealed goes without it, as with details off.
+        let sealed: string | null = null
+        for (const next of fewerParts(said)) {
+          sealed = await seal({ ...base, ...text, ...next })
+          if (sealed) break
+        }
+        sealed ??= await seal({ ...base, ...withoutParts(unsaid) })
+        return sealed ? { type: 'alert', sealed, collapse: tag, ttl: alertTtl(job) } : null
       }
       case 'background': {
         const sealed = await seal({ ...base, ...job.event })
@@ -541,10 +563,10 @@ export class PushSender {
           return sealed ? { type: 'liveactivity', event: 'end', sealed } : null
         }
         // Graduated compression tiers (0 = full, 1 = trim text, 2 = trim option labels + drop
-        // secondary metadata, 3 = drop body while preserving interactive buttons, 4 = drop quick
-        // options while keeping requestId/actions, 5 = minimal fallback). Interactive buttons are
-        // never silently stripped just because body/title text pushed the envelope past MAX_SEALED.
-        const buildState = (tier: 0 | 1 | 2 | 3 | 4 | 5): PushContent => {
+        // secondary metadata, 3 = drop body while preserving a question's options, 4 = drop quick
+        // options while keeping requestId, 5 = minimal fallback). The answers that allow a request
+        // go only with its whole body, which says what they allow.
+        const buildState = (tier: 0 | 1 | 2 | 3 | 4 | 5, parts = false): PushContent => {
           const p = job.payload
           if (!p) {
             return {
@@ -562,8 +584,10 @@ export class PushSender {
               const includeBody = details && tier <= 2 && Boolean(p.body)
               const includeSecondary = details && tier <= 1
               const includeRequest = details && tier <= 4 && Boolean(p.requestId)
-              const includeActions = details && tier <= 4 && Boolean(p.actions)
-              const includeQuick = details && tier <= 3 && Boolean(p.quickOptions)
+              const wholeBody = includeBody && (p.body?.length ?? 0) <= bodyLimit
+              const includeActions = wholeBody && Boolean(p.actions)
+              const includeQuick =
+                details && tier <= 3 && (wholeBody || p.quickOptions?.target === 'question')
               const labelLimit = tier <= 1 ? 64 : tier === 2 ? 24 : 16
               return {
                 ...base,
@@ -591,6 +615,7 @@ export class PushSender {
                         tier <= 1 ? p.quickOptions : clipQuickOptions(p.quickOptions, labelLimit),
                     }
                   : {}),
+                ...(parts && wholeBody && p.parts ? { parts: p.parts } : {}),
               }
             }
             case 'running': {
@@ -649,6 +674,9 @@ export class PushSender {
                 ...(details && p.changedFiles !== undefined
                   ? { changedFiles: p.changedFiles }
                   : {}),
+                ...(p.waitsOnBackground ? { waitsOnBackground: true as const } : {}),
+                ...(p.backgroundTasks ? { backgroundTasks: p.backgroundTasks } : {}),
+                ...(p.waitsOnBackground && !details ? { redacted: true as const } : {}),
                 ...(details && tier <= 1 && p.project ? { project: clip(p.project, 80) } : {}),
               }
             case 'limit':
@@ -663,10 +691,11 @@ export class PushSender {
               }
           }
         }
-        let sealed: string | null = null
+        // What the text is made of repeats it, so it goes before any of the text does.
+        let sealed = await seal(buildState(0, true))
         for (const tier of [0, 1, 2, 3, 4, 5] as const) {
-          sealed = await seal(buildState(tier))
           if (sealed) break
+          sealed = await seal(buildState(tier))
         }
         if (!sealed) return null
         const staleAfter = activityStaleSeconds(job.payload, at, job.action)
@@ -680,6 +709,31 @@ export class PushSender {
       }
     }
   }
+}
+
+/** The event without the answers that allow a request, for a push that does not say all of it. */
+function withoutAllowing(event: PushEvent): PushEvent {
+  if (event.kind !== 'permission') return event
+  const kept = { ...event }
+  delete kept.actions
+  if (kept.quickOptions?.target !== 'question') delete kept.quickOptions
+  return kept
+}
+
+/** The event without what its text is made of. */
+export function withoutParts(event: PushEvent): PushEvent {
+  if (!('parts' in event)) return event
+  const kept = { ...event }
+  delete kept.parts
+  return kept
+}
+
+/** The event with all of its parts, then with fewer, then with none, for the first that fits. */
+function fewerParts(event: PushEvent): PushEvent[] {
+  const without = withoutParts(event)
+  if (!('parts' in event) || !event.parts) return [without]
+  const parts = partsWithoutReply(event.parts)
+  return parts ? [event, { ...event, parts }, without] : [event, without]
 }
 
 /** The event without details/answers that require showing content on the Lock Screen. */

@@ -53,10 +53,12 @@ import type {
 import { USER_COMMANDS_DIR } from '../../agent-host/commands/service'
 import { USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { computeHandoffSasCode } from '../../remote-host/sync-relay'
-import { readJsonFile, writeFileAtomic } from '../json-file'
+import { readJsonFile, UnreadFileError, writeFileAtomic } from '../json-file'
+import { noteUnread } from '../unread-files'
 import type { IdentityCipher } from '../remote-identity'
 import { AutoSync, type AutoSyncEnvironment, type AutoSyncOutcome } from './auto-sync'
 import { KettuCloudSyncBackend } from './cloud-backend'
+import { canKeepBoth } from './conflict-copy'
 import {
   encodeRecoveryCode,
   masterKeyFingerprint,
@@ -80,6 +82,7 @@ import {
   resolveConflictInputArg,
   resolveGateInputArg,
 } from './validation'
+import { differingHostKeys } from './ssh-bookmarks'
 
 const CONFIG_FILE_VERSION = 1
 const CONFIG_FILE_MODE = 0o600
@@ -373,14 +376,23 @@ function extractConflictPreview(value: unknown): string {
   return value === null || value === undefined ? '' : String(value)
 }
 
-function conflictTitleOf(conflict: SyncConflictCopy): string {
-  const candidate =
-    (conflict.localValue && typeof conflict.localValue === 'object'
-      ? (conflict.localValue as Record<string, unknown>).name
-      : undefined) ??
-    (conflict.remoteValue && typeof conflict.remoteValue === 'object'
-      ? (conflict.remoteValue as Record<string, unknown>).name
-      : undefined)
+/** The name of an item, the title of a memory, or the alias of an SSH server. */
+function nameIn(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return undefined
+  const { kind, name, title, alias } = value as Record<string, unknown>
+  return name ?? title ?? (kind === 'ssh_bookmark' ? alias : undefined)
+}
+
+function hostKeysOf(conflict: SyncConflictCopy): Pick<ConfigSyncConflictItem, 'hostKeys'> {
+  const keys = differingHostKeys(conflict.localValue, conflict.remoteValue)
+  if (!keys) return {}
+  return { hostKeys: { local: keys.local.fingerprint, remote: keys.remote.fingerprint } }
+}
+
+function conflictTitleOf(
+  conflict: Pick<SyncConflictCopy, 'domain' | 'itemId' | 'localValue' | 'remoteValue'>,
+): string {
+  const candidate = nameIn(conflict.localValue) ?? nameIn(conflict.remoteValue)
   if (typeof candidate === 'string' && candidate.trim().length > 0) {
     if (conflict.domain === 'commands-roles') {
       return conflict.itemId.startsWith('command:') ? `/${candidate}.md` : `${candidate}.md`
@@ -432,6 +444,8 @@ export class ConfigSyncService {
   private lastError: string | null = null
   private lastVaultGeneration = 0
   private syncing = false
+  /** The plugin backend and its settings, as last seen. */
+  private seenPlugin: string | null = null
   private auto: AutoSync | null = null
   /** The sync that runs by itself, which one the user asks for follows. */
   private automaticSync: Promise<void> | null = null
@@ -471,7 +485,13 @@ export class ConfigSyncService {
 
   /** 启动时加载持久化配置并初始化当前账号上下文的同步管理器（未登录/Free 均安全降级）。 */
   async start(): Promise<void> {
-    await this.ensureLoaded()
+    try {
+      await this.ensureLoaded()
+    } catch (error) {
+      if (!(error instanceof UnreadFileError)) throw error
+      this.deps.log?.warn(`Config sync waits for its settings: ${error.message}`)
+      return
+    }
     await this.reconcileManager()
     await this.emitChanged()
   }
@@ -519,10 +539,17 @@ export class ConfigSyncService {
 
   private syncAutomatically(): Promise<void> {
     this.automaticSync ??= (async () => {
-      if (isOwnRelaySyncBackendId(this.config.backendId)) {
-        await this.ensureOwnRelayCapabilitiesIfNeeded()
+      let manager: ConfigSyncManager | null
+      try {
+        if (isOwnRelaySyncBackendId(this.config.backendId)) {
+          await this.ensureOwnRelayCapabilitiesIfNeeded()
+        }
+        manager = await this.reconcileManager()
+      } catch (error) {
+        // No sync began that would report this; one that runs by hand reports itself.
+        if (!this.syncing) this.auto?.ended('retry')
+        throw error
       }
-      const manager = await this.reconcileManager()
       // Its relay or plugin is not there yet, which the state already says.
       if (!manager) this.auto?.ended('retry')
       else await this.runSyncInternal(manager, { automatic: true })
@@ -579,6 +606,14 @@ export class ConfigSyncService {
     await this.ensureLoaded()
     await this.reconcileManager()
     await this.emitChanged()
+    const { backendId } = this.config
+    const plugin = this.deps.listPluginBackends?.().find(({ id }) => id === backendId)
+    const seen = plugin && `${plugin.id} ${plugin.settingsRevision ?? 0}`
+    // Its settings may hold the right password now. Not there, it is being loaded again.
+    if (seen && seen !== this.seenPlugin) {
+      this.seenPlugin = seen
+      this.auto?.accountChanged()
+    }
   }
 
   /** 接收来自 remote-host 的在线热推变更通知并触发本地同步合并。 */
@@ -588,6 +623,7 @@ export class ConfigSyncService {
       !this.config.enabled ||
       !this.config.relayPushEnabled ||
       !this.manager ||
+      this.auto?.waitsForUser ||
       this.resolveConfiguredBackendUnavailableError() !== null
     ) {
       return
@@ -1297,6 +1333,15 @@ export class ConfigSyncService {
 
   private async loadConfigInternal(): Promise<void> {
     const read = await readJsonFile(this.configPath)
+    if (read.kind === 'failed') {
+      noteUnread(this.configPath, async () => {
+        await this.ensureLoaded()
+        await this.start()
+        this.auto?.update()
+        return true
+      })
+      throw new UnreadFileError(this.configPath, read.reason)
+    }
     if (read.kind === 'ok' && read.value && typeof read.value === 'object') {
       const parsed = read.value as Partial<PersistedSyncConfig>
       if (parsed.version === CONFIG_FILE_VERSION) {
@@ -1608,6 +1653,7 @@ export class ConfigSyncService {
       const nextManager = new ConfigSyncManager({
         accountId,
         deviceId: this.deps.getDeviceId(),
+        getDeviceName: this.deps.getDeviceName,
         dataDir: backendDir,
         keyStore: this.keyStore,
         backend,
@@ -1710,7 +1756,6 @@ export class ConfigSyncService {
     const stats = manager
       ? await manager.getObjectStats()
       : { objectCount: 0, syncedDomainCount: 0 }
-    const pendingApprovals = manager ? await manager.listPendingApprovals() : []
     const rawConflicts = manager ? await manager.listConflicts() : []
     let snapshots: SyncBackupSnapshot[] = []
     let backupListError: string | null = null
@@ -1723,18 +1768,25 @@ export class ConfigSyncService {
     }
     const remoteBotBackups = manager ? await manager.listRemoteBotBackups() : []
     const localDeviceName = this.deps.getDeviceName()
+    const deviceNames = manager?.deviceNames ?? {}
+    const pendingApprovals = ((await manager?.listPendingApprovals()) ?? []).map((approval) => ({
+      ...approval,
+      sourceDevice: deviceNames[approval.sourceDevice ?? ''] ?? null,
+    }))
 
     const conflicts: ConfigSyncConflictItem[] = rawConflicts.map((c) => ({
+      ...hostKeysOf(c),
       id: c.id,
       domain: c.domain,
       itemId: c.itemId,
       ...(c.entry ? { entry: c.entry } : {}),
+      canKeepBoth: canKeepBoth(c),
       title: conflictTitleOf(c),
       detectedAt: c.detectedAt,
       localUpdatedAt: c.localUpdatedAt,
       remoteUpdatedAt: c.remoteUpdatedAt,
-      localDeviceName: c.localDeviceId || localDeviceName,
-      remoteDeviceName: c.remoteDeviceId || 'Remote computer',
+      localDeviceName,
+      remoteDeviceName: deviceNames[c.remoteDeviceId ?? ''] ?? '',
       localPreview: extractConflictPreview(c.localValue),
       remotePreview: extractConflictPreview(c.remoteValue),
     }))
@@ -1799,6 +1851,14 @@ export class ConfigSyncService {
       requireExecutableGate: this.config.requireExecutableGate,
       pendingApprovals,
       conflicts,
+      pausedItems: [
+        ...new Map(
+          (summary?.pausedItems ?? []).map(({ domain, itemId, value }) => [
+            itemId,
+            conflictTitleOf({ domain, itemId, localValue: value, remoteValue: null }),
+          ]),
+        ).values(),
+      ],
       snapshots,
       maxSnapshots: SYNC_MAX_BACKUPS,
       handoff: this.activeHandoff ? { ...this.activeHandoff } : null,

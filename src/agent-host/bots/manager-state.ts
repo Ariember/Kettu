@@ -113,6 +113,7 @@ export interface BotRequestReworkSnapshot {
   endedAt: BotRequest['endedAt']
   summary: BotRequest['summary']
   error: BotRequest['error']
+  failureSeen: BotRequest['failureSeen']
   archivedAt: BotRequest['archivedAt']
   updatedAt: BotRequest['updatedAt']
   delivery: BotRequest['delivery']
@@ -124,6 +125,7 @@ export interface BotRequestReworkSnapshot {
   waitingTitle: BotRequest['waitingTitle']
   escalatedEntryId: BotRequest['escalatedEntryId']
   escalatedSessionId: BotRequest['escalatedSessionId']
+  reportPolicy: BotRequest['source']['reportPolicy']
   hadFolderReported: boolean
   hadPendingReport: boolean
   hadSuppressedDelivery: boolean

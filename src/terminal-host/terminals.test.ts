@@ -1,8 +1,10 @@
+import { existsSync, readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
 import { TERMINAL_FLOW, type TerminalInfo } from '@shared/terminal-host'
 import { ProjectRegistry } from './projects'
 import type { TtyModes } from './password'
+import { LINE_OMITTED, MAX_STAGED_CHARS } from './sensitive-output'
 import { type PtyProcess, TerminalManager, WINDOWS_DISPOSE_TIMEOUT_MS } from './terminals'
 
 class FakePty implements PtyProcess {
@@ -51,7 +53,7 @@ class FakePty implements PtyProcess {
 }
 
 function host(
-  modes: TtyModes | null = { echo: true, icanon: true },
+  modes: TtyModes | null | (() => TtyModes) = { echo: false, icanon: false },
   commandLine: (pty: PtyProcess) => Promise<string[] | null> = async () => null,
   projectPaths: string[] = ['/work/app'],
 ) {
@@ -87,14 +89,14 @@ function host(
     },
     handedBack: (sessionId, ms) => handedBack.push([sessionId, ms]),
     commandLine,
-    ttyModes: async () => modes,
+    ttyModes: async () => (typeof modes === 'function' ? modes() : modes),
   })
   return { manager, ptys, infos, handedBack, cwds }
 }
 
 /** Lets the shell print its prompt, after which a command waiting to be typed goes in. */
 async function promptShown(pty: FakePty): Promise<void> {
-  pty.emit('% ')
+  pty.emit('\x1b[?2004h% ')
   await vi.advanceTimersByTimeAsync(500)
 }
 
@@ -172,6 +174,29 @@ describe('terminals an agent starts', () => {
       })
     }
     expect(ptys).toHaveLength(0)
+  })
+
+  it('has the terminals from before a move follow it, once', async () => {
+    const { manager } = host(undefined, undefined, ['/work/app', '/work/app-new'])
+    const size = { cols: 80, rows: 24 }
+    const project = async (id: string) =>
+      (await manager.list()).find((info) => info.id === id)?.projectPath
+    vi.setSystemTime(1000)
+    const p = await manager.create('window', { ...size, projectPath: '/work/app' })
+    const d = await manager.create('window', { ...size, projectPath: '/work/app-new' })
+    const P = { id: '1', from: '/work/app', to: '/work/app-old', at: 2000 }
+    const D = { id: '2', from: '/work/app-new', to: '/work/app', at: 3000 }
+    manager.projectsMoved([P])
+    for (let start = 0; start < 2; start++) {
+      manager.projectsMoved([P, D])
+      expect([await project(p.id), await project(d.id)]).toEqual(['/work/app-old', '/work/app'])
+    }
+    // Opened after all of it, on a terminal host that has not heard of any.
+    const other = host().manager
+    vi.setSystemTime(4000)
+    const later = await other.create('window', { ...size, projectPath: '/work/app' })
+    other.projectsMoved([P, D])
+    expect(await other.list()).toMatchObject([{ id: later.id, projectPath: '/work/app' }])
   })
 
   it("reaches only its own session's terminals", async () => {
@@ -292,7 +317,7 @@ async function scriptRun(
   manager: TerminalManager,
   ptys: FakePty[],
   call: Partial<typeof SCRIPT> = {},
-  prompt = '% ',
+  prompt = '\x1b[?2004h% ',
 ): Promise<TerminalCallAnswer> {
   const answer = manager.agentCall({ ...SCRIPT, ...call })
   await vi.advanceTimersByTimeAsync(0)
@@ -306,7 +331,7 @@ async function replyRun(
   manager: TerminalManager,
   ptys: FakePty[],
   call: Partial<typeof REPLY> = {},
-  prompt = '% ',
+  prompt = '\x1b[?2004h% ',
 ): Promise<TerminalCallAnswer> {
   const answer = manager.agentCall({ ...REPLY, ...call })
   await vi.advanceTimersByTimeAsync(0)
@@ -630,9 +655,6 @@ describe('code blocks the user runs from a reply', () => {
     await vi.advanceTimersByTimeAsync(0)
     ptys[0]!.emit('% ')
     await vi.advanceTimersByTimeAsync(500)
-    // Still waiting for DECSET 2004h before READY_LIMIT_MS expires; nothing written prematurely.
-    expect(ptys[0]!.written).toEqual([])
-    await vi.advanceTimersByTimeAsync(2600)
     const answer = await pending
     expect(answer).toMatchObject({ error: { code: 'failed' } })
     expect(ptys[0]!.written).toEqual([])
@@ -735,18 +757,127 @@ describe('code blocks the user runs from a reply', () => {
   })
 
   it('keeps multi-line replyRun pending past early quiet gaps until DECSET 2004h enables (#6415)', async () => {
-    const { manager, ptys } = host()
+    // A shell that still loads has the modes it was started with.
+    let modes: TtyModes = { echo: true, icanon: true }
+    const { manager, ptys } = host(() => modes)
     const pending = manager.agentCall({ ...REPLY, command: 'sudo true\npnpm dev\n' })
     await vi.advanceTimersByTimeAsync(0)
     ptys[0]!.emit('Loading profile...\r\n')
     await vi.advanceTimersByTimeAsync(400)
     expect(ptys[0]!.written).toEqual([])
 
+    modes = { echo: false, icanon: false }
     ptys[0]!.emit('\x1b[?2004h% ')
     await vi.advanceTimersByTimeAsync(200)
     const answer = await pending
     expect(answer).toMatchObject({ result: { kind: 'terminal' } })
     expect(ptys[0]!.written).toEqual(['\x1b[200~sudo true\rpnpm dev\x1b[201~\r'])
+  })
+
+  describe('on Windows', () => {
+    const LINES = 'Write-Output \'它说 "好"\'\nfunction Go { 1 }'
+
+    function windows(shell: string) {
+      const ptys: FakePty[] = []
+      const envs: Record<string, string>[] = []
+      const projects = new ProjectRegistry('win32', async (path) => path)
+      projects.set(['C:\\work\\app'])
+      const manager = new TerminalManager({
+        platform: 'win32',
+        appVersion: '0.0.0',
+        env: {},
+        projects,
+        findOnPath: async () => null,
+        loadPty: async () => (_file, _args, options) => {
+          envs.push(options.env)
+          ptys.push(new FakePty())
+          return ptys.at(-1)!
+        },
+        sink: {
+          data: () => undefined,
+          replay: () => undefined,
+          info: () => undefined,
+          removed: () => undefined,
+        },
+      })
+      manager.setShellPath(shell)
+      return { manager, ptys, envs }
+    }
+
+    it.each(['pwsh.exe', 'powershell.exe'])(
+      'runs several lines as one line in %s, from a file that goes with the terminal',
+      async (shell) => {
+        const { manager, ptys, envs } = windows(`C:\\bin\\${shell}`)
+        const runs = [
+          { ...REPLY, folder: 'C:\\work\\app', command: LINES },
+          { ...SCRIPT, folder: 'C:\\work\\app', command: LINES },
+        ]
+        for (const [index, call] of runs.entries()) {
+          const pending = manager.agentCall(call)
+          await vi.waitFor(() => expect(ptys).toHaveLength(index + 1))
+          ptys[index]!.emit('PowerShell 7.6.3\r\nPS C:\\work\\app> ')
+          await vi.advanceTimersByTimeAsync(200)
+          const id = terminalOf(await pending)
+          const [line] = ptys[index]!.written
+          expect(ptys[index]!.written).toHaveLength(1)
+          expect(line).toMatch(/^\. \(\[scriptblock\]::Create\([^\r\n]*\r$/)
+          const path = /-LiteralPath '([^']+)'/.exec(line!)![1]!
+          expect(readFileSync(path, 'utf8')).toBe(LINES)
+          expect(envs[index]).toMatchObject({ DISABLE_AUTO_UPDATE: 'true' })
+          manager.kill(id)
+          await vi.waitFor(() => expect(existsSync(path)).toBe(false))
+        }
+      },
+    )
+
+    it('says at once that cmd cannot, and opens nothing', async () => {
+      const { manager, ptys } = windows('C:\\Windows\\System32\\cmd.exe')
+      expect(
+        await manager.agentCall({ ...REPLY, folder: 'C:\\work\\app', command: LINES }),
+      ).toMatchObject({ error: { code: 'failed', message: expect.stringContaining('cmd') } })
+      expect(ptys).toHaveLength(0)
+    })
+
+    it("holds a command back while the profile asks, and leaves the user's own shell as it is", async () => {
+      const { manager, ptys, envs } = windows('C:\\bin\\pwsh.exe')
+      const id = terminalOf(
+        await Promise.all([
+          manager.agentCall({ ...RUN, folder: 'C:\\work\\app' }),
+          vi.advanceTimersByTimeAsync(0),
+        ]).then(([answer]) => answer),
+      )
+      ptys[0]!.emit('Update now? [Y] Yes [N] No (default is "Y"): ')
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(ptys[0]!.written).toEqual([])
+      expect((await manager.list())[0]).toMatchObject({ commandHeld: true })
+      // The agent's turn uses the terminal, but the question is the user's to answer.
+      manager.input(id, 'n\r')
+      ptys[0]!.emit('n\r\nPS C:\\work\\app> ')
+      await vi.advanceTimersByTimeAsync(200)
+      expect(ptys[0]!.written).toEqual(['n\r', 'pnpm dev\r'])
+      expect((await manager.list())[0]).not.toHaveProperty('commandHeld')
+
+      await manager.create('window', { projectPath: 'C:\\work\\app', cols: 80, rows: 24 })
+      expect(envs[1]).not.toHaveProperty('DISABLE_AUTO_UPDATE')
+    })
+  })
+
+  it('leaves a question the shell asks at startup to the user, then runs the block', async () => {
+    let modes: TtyModes = { echo: true, icanon: false }
+    const { manager, ptys } = host(() => modes)
+    const pending = manager.agentCall(REPLY)
+    await vi.advanceTimersByTimeAsync(0)
+    ptys[0]!.emit('Would you like to update? [Y/n] ')
+    await vi.advanceTimersByTimeAsync(3100)
+    const id = terminalOf(await pending)
+    expect(ptys[0]!.written).toEqual([])
+    expect((await manager.list())[0]).toMatchObject({ commandHeld: true })
+    manager.input(id, 'n')
+    modes = { echo: false, icanon: false }
+    ptys[0]!.emit('n\r\n% ')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(ptys[0]!.written).toEqual(['n', 'pnpm dev\r'])
+    expect((await manager.list())[0]).not.toHaveProperty('commandHeld')
   })
 
   it('refuses a block holding control or invisible characters', async () => {
@@ -817,7 +948,7 @@ describe('用户一键运行的项目自定义脚本终端', () => {
     })
     await vi.advanceTimersByTimeAsync(0)
     ptys[1]!.emit('% ')
-    await vi.advanceTimersByTimeAsync(3100)
+    await vi.advanceTimersByTimeAsync(500)
     const rejected = await rejectedPending
     expect(rejected).toMatchObject({ error: { code: 'failed' } })
     expect(ptys[1]!.written).toEqual([])
@@ -2877,6 +3008,36 @@ describe('SSH password takeover leak protection (#6235)', () => {
       }
     ).terminals.get(id)!
     expect(internalTerminal.agentReplay.snapshot()).not.toContain(secret)
+  })
+
+  it('leaves an overlong takeover line out of what the agent reads and keeps it on screen', async () => {
+    const { manager, ptys } = host({ echo: true, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+    expect(manager.takeOver(id)).toBe(true)
+    const terminal = (
+      manager as unknown as { terminals: Map<string, { replay: { snapshot(): string } }> }
+    ).terminals.get(id)!
+    const before = terminal.replay.snapshot()
+    const secret = 'S3cr3t!SshPass#42'
+    manager.input(id, `${secret}\r`)
+
+    const shown = `\r\n${'x'.repeat(MAX_STAGED_CHARS)}${secret}\r\nDone\r\n$ `
+    for (let at = 0; at < shown.length; at += 10_000) {
+      pty.emit(shown.slice(at, at + 10_000))
+      await vi.advanceTimersByTimeAsync(20)
+    }
+    expect(terminal.replay.snapshot()).toBe(before + shown)
+
+    expect(manager.handBack(id)).toBe(true)
+    const read = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 3,
+    })
+    expect(read).toMatchObject({ result: { output: `${LINE_OMITTED}\nDone\n$` } })
   })
 
   it('prevents leaks when password is typed before ssh prompts, after ssh exits to shell, or echoed after handBack', async () => {

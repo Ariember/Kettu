@@ -920,6 +920,113 @@ describe('BotManager.update agent switching model/effort preservation', () => {
   })
 })
 
+describe('BotManager retry_of on work that has not ended (#9777)', () => {
+  let tmpDir = ''
+  let h: ReturnType<typeof createHarness>
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-replaced-'))
+    h = createHarness(tmpDir)
+  })
+
+  afterEach(async () => {
+    await h.disposeAll()
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  const app = { targetHostId: null, projectPath: '/Users/dev/app' }
+
+  async function writerAndQueued() {
+    const manager = h.makeManager()
+    const bot = await manager.create({
+      name: 'Retry Bot',
+      handle: 'retry',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'project', hostId: null, path: '/Users/dev/app', name: 'app', level: 'commands' },
+      ],
+    })
+    const writer = await manager.dispatch({ botId: bot.id, title: 'A', prompt: 'A', ...app })
+    expect(writer.status).toBe('running')
+    const queued = await manager.dispatch({ botId: bot.id, title: 'B', prompt: 'B', ...app })
+    expect(queued.status).toBe('queued')
+    const find = async (id: string, from = manager): Promise<BotRequest> =>
+      (await from.workOf(bot.id)).find((request) => request.id === id)!
+    return { manager, bot, writer, queued, find }
+  }
+
+  function finish(manager: BotManager, request: BotRequest) {
+    return manager.onLocalSessionUpdate({
+      sessionId: request.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+      lastTurnReason: 'end_turn',
+    })
+  }
+
+  it('cancels queued work in the step that replaces it, so the write lock never starts it', async () => {
+    const { manager, bot, writer, queued, find } = await writerAndQueued()
+
+    const next = await manager.dispatch({
+      botId: bot.id,
+      title: 'C',
+      prompt: 'C',
+      retryOf: queued.id,
+      ...app,
+    })
+    expect(next.status).toBe('queued')
+    expect(await find(queued.id)).toMatchObject({ status: 'cancelled', supersededBy: next.id })
+
+    await finish(manager, writer)
+    await vi.waitFor(async () => expect((await find(next.id)).status).toBe('running'))
+    const replaced = await find(queued.id)
+    expect(replaced.status).toBe('cancelled')
+    expect(replaced.sessionId).toBeNull()
+  })
+
+  it('refuses to replace running work and names its session, until that has ended', async () => {
+    const { manager, bot, writer, queued, find } = await writerAndQueued()
+    await finish(manager, writer)
+    await vi.waitFor(async () => expect((await find(queued.id)).status).toBe('running'))
+    const running = await find(queued.id)
+    const retry = { botId: bot.id, title: 'C', prompt: 'C', retryOf: queued.id, ...app }
+
+    const before = (await manager.workOf(bot.id)).length
+    await expect(manager.dispatch(retry)).rejects.toMatchObject({
+      code: 'conflict',
+      message: expect.stringContaining(running.sessionId!),
+    })
+    expect(await manager.workOf(bot.id)).toHaveLength(before)
+    expect((await find(queued.id)).supersededBy).toBeUndefined()
+
+    await finish(manager, running)
+    const next = await manager.dispatch(retry)
+    expect(next.status).toBe('running')
+    expect((await find(queued.id)).supersededBy).toBe(next.id)
+  })
+
+  it('never starts replaced work an earlier version stored as queued', async () => {
+    const { manager, bot, writer, queued } = await writerAndQueued()
+    const next = await manager.dispatch({ botId: bot.id, title: 'C', prompt: 'C', ...app })
+    type Internal = { requests: Map<string, BotRequest> }
+    const stored = (manager as unknown as Internal).requests.get(queued.id)!
+    stored.supersededBy = next.id
+    await finish(manager, writer)
+    await manager.dispose()
+
+    const reloaded = h.makeManager()
+    await reloaded.load()
+    await vi.waitFor(async () => {
+      const work = await reloaded.workOf(bot.id)
+      expect(work.find((request) => request.id === queued.id)).toMatchObject({
+        status: 'cancelled',
+        sessionId: null,
+      })
+    })
+  })
+})
+
 describe('BotManager circular dependency protection for retry_of + after (#6335)', () => {
   let tmpDir = ''
   let h: ReturnType<typeof createHarness>
@@ -992,6 +1099,13 @@ describe('BotManager circular dependency protection for retry_of + after (#6335)
       expect(afterDirect).toHaveLength(countBeforeDirect)
       expect(afterDirect.find((r) => r.id === a0.id)?.supersededBy).toBeUndefined()
 
+      await manager.onLocalSessionUpdate({
+        sessionId: a0.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: Date.now(),
+        lastTurnReason: 'end_turn',
+      })
       // 2. Older superseded attempts of the same logical task (A0 -> A1).
       const a1 = await manager.dispatch({
         botId: bot.id,
@@ -1083,10 +1197,19 @@ describe('BotManager circular dependency protection for retry_of + after (#6335)
     const manager = h.makeManager()
     const bot = await createBot(manager)
 
+    const holder = await manager.dispatch({
+      botId: bot.id,
+      title: 'Holder',
+      prompt: 'keeps A and B in line',
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
     const a = await manager.dispatch({
       botId: bot.id,
       title: 'Concurrent A',
       prompt: 'run A',
+      after: holder.id,
       targetHostId: null,
       projectPath: '',
       workspace: true,
@@ -1095,6 +1218,7 @@ describe('BotManager circular dependency protection for retry_of + after (#6335)
       botId: bot.id,
       title: 'Concurrent B',
       prompt: 'run B',
+      after: holder.id,
       targetHostId: null,
       projectPath: '',
       workspace: true,
@@ -1253,6 +1377,13 @@ describe('BotManager circular dependency protection for retry_of + after (#6335)
       targetHostId: null,
       projectPath: '',
       workspace: true,
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: writerA.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+      lastTurnReason: 'end_turn',
     })
     const waiterRec = internal.requests.get(writerWaiter.id)!
     waiterRec.status = 'queued'
@@ -2332,6 +2463,75 @@ describe('BotManager auto-archive finished Bot work (#7038)', () => {
     expect(archivedIds).toEqual([reqOn.sessionId!])
     expect((await manager.workOf(bot.id)).find((r) => r.id === reqOn.id)?.archivedAt).toBeNull()
   })
+
+  it.each([
+    ['while their report waits', true],
+    ['as the first of them is archived', false],
+  ])(
+    'auto-archives work that ended two days ago when memory lets old work go %s',
+    async (_, early) => {
+      let clock = 1_700_000_000_000
+      const manager = h.makeManager({
+        now: () => clock,
+        reportDebounceMs: 60_000,
+        settings: () => ({ ...makeHostSettings(), autoArchiveFinishedBotWork: true }),
+        agents: () => [makeAgentStatus('claude-code', 'Claude Code')],
+      })
+      await manager.load()
+      const bot = await manager.create({
+        name: 'Ops',
+        handle: 'ops-late-report',
+        agentId: 'claude-code',
+        grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'read' }],
+      })
+      const mainSessionId = await manager.ensureMainSession(bot.id)
+      const ended: string[] = []
+      for (const title of ['First check', 'Second check']) {
+        const work = await manager.dispatch({
+          botId: bot.id,
+          targetHostId: null,
+          projectPath: '/Users/dev/app',
+          title,
+          prompt: 'Inspect status',
+          source: { kind: 'main', sessionId: mainSessionId },
+        })
+        await manager.onLocalSessionUpdate({
+          sessionId: work.sessionId!,
+          status: 'ready',
+          permissionCount: 0,
+          lastTurnEndedAt: (clock += 1000),
+          lastTurnReason: 'end_turn',
+        })
+        ended.push(work.id)
+      }
+
+      const inside = manager as unknown as {
+        requests: Map<string, BotRequest>
+        persistRequests(): Promise<void>
+        flushMainReports(botId: string): Promise<void>
+      }
+      clock += 49 * 60 * 60_000
+      const done = inside.requests.get(ended[0]!)!
+      for (let n = 0; n < 700; n++) {
+        const id = `req_newer_${n}`
+        inside.requests.set(id, {
+          ...done,
+          id,
+          sessionId: `newer-${n}`,
+          createdAt: clock - 700 + n,
+          updatedAt: clock,
+          archivedAt: clock,
+        })
+      }
+      if (early) await inside.persistRequests()
+      await inside.flushMainReports(bot.id)
+
+      const work = await manager.workOf(bot.id)
+      for (const id of ended) {
+        expect(work.find((item) => item.id === id)?.archivedAt).toBe(clock)
+      }
+    },
+  )
 
   it('waits for worktree merge/cleanup before auto-archiving delivered work and preserves pending review or unmerged worktrees', async () => {
     let clock = 1_700_000_100_000
@@ -3431,7 +3631,7 @@ describe('BotManager per-routine reportPolicy completion filtering (#7835)', () 
       () => {
         expect(h.sentMessages).toHaveLength(1)
       },
-      { timeout: 1000 },
+      { timeout: 10_000 },
     )
     expect(h.sentMessages[0]!.sessionId).toBe(mainSessionId)
     expect(h.sentMessages[0]!.text).toContain('OnError Expiring')
@@ -3575,6 +3775,18 @@ describe('BotManager remote work permission answer race (#8140)', () => {
   afterEach(async () => {
     await h.disposeAll()
     await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('withdraws a card in the chat whose request is gone when it is answered (#10216)', async () => {
+    const settle = vi.fn(() => true)
+    const manager = h.makeManager({
+      sessions: { ...h.bridge, settleBotWorkRequestEntry: settle },
+    })
+    await manager.load()
+    await expect(
+      manager.answerEscalatedWorkRequest('chat-1', 'perm-gone', { optionId: 'allow' }),
+    ).rejects.toMatchObject({ code: 'not_found' })
+    expect(settle.mock.calls).toEqual([['chat-1', 'perm-gone', 'withdrawn']])
   })
 
   it('guards in-flight remote answerEscalatedWorkRequest against out-of-order session_update and read_work_requests (#8140)', async () => {

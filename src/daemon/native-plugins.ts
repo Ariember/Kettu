@@ -68,6 +68,8 @@ export interface DaemonNativePluginsOptions {
   onChanged?: (snapshot: NativePluginsSnapshot) => void
   /** The latest recalls of malicious plugins, or the last ones after a moment. */
   recalls?: () => Promise<PluginRecallList | null>
+  /** The list this computer kept, which is read before the first component starts. */
+  keptRecalls?: () => Promise<PluginRecallList | null>
   guardRestartDelayMs?: number
   guardQuitWaitMs?: number
 }
@@ -122,6 +124,7 @@ export class DaemonNativePlugins {
       now: options.now,
       onChanged: options.onChanged,
       recalls: options.recalls,
+      keptRecalls: options.keptRecalls,
       guardRestartDelayMs: options.guardRestartDelayMs,
       guardQuitWaitMs: options.guardQuitWaitMs,
     })

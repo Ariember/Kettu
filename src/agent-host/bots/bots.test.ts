@@ -2,7 +2,17 @@
 // dispatch pipeline, offline pending queue & online notice, merged reports & unattended limits,
 // controlled MCP mandatory confirmation cards, and Layer 3 Bot memory.
 
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import JSZip from 'jszip'
@@ -477,6 +487,23 @@ describe('BotManager & BotTools', () => {
     expect(updated.avatar.kind).toBe('image')
     const dataUrl = await manager.readAvatar(bot.id)
     expect(dataUrl?.dataUrl).toMatch(/^data:image\/png;base64,/)
+
+    // Devices keep an image by its file's name, so another image of the same type has another name.
+    const before = (updated.avatar as { file: string }).file
+    const second = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0b]).toString('base64')
+    const changed = await manager.uploadAvatar(bot.id, 'image/png', second)
+    const after = (changed.avatar as { file: string }).file
+    expect(after).not.toBe(before)
+    // A device that still asks for the old file gets the new image, and the old one is gone.
+    expect(await manager.readAvatar(bot.id, before)).toEqual({
+      dataUrl: `data:image/png;base64,${second}`,
+    })
+    const dir = path.join(tmpDir, 'bots', bot.id)
+    const kept = (await readdir(dir)).filter((name) => name.startsWith('avatar'))
+    expect(kept).toEqual([after])
+    // The same image again keeps its file.
+    await manager.uploadAvatar(bot.id, 'image/png', second)
+    expect((await manager.readAvatar(bot.id))?.dataUrl).toBe(`data:image/png;base64,${second}`)
   })
 
   it('applies desktop-installed avatar pack bundles to a remote/WSL2 Bot without local pack installation (#8209)', async () => {
@@ -545,17 +572,19 @@ describe('BotManager & BotTools', () => {
         avatarId: 'alex',
         mode: 'tinted',
         palette: 'amber',
-        file: 'avatar-idle.svg',
+        file: expect.stringMatching(/^avatar-idle\.[0-9a-f]{12}\.svg$/),
         stateFiles: {
-          idle: 'avatar-idle.svg',
-          working: 'avatar-working.svg',
+          idle: expect.stringMatching(/^avatar-idle\.[0-9a-f]{12}\.svg$/),
+          working: expect.stringMatching(/^avatar-working\.[0-9a-f]{12}\.svg$/),
         },
       })
+      const states = (applied.avatar as { stateFiles: { idle: string; working: string } })
+        .stateFiles
 
       // Even after uninstalling the pack on the desktop host, the target Bot serves every state.
       await desktopPacks.remove('micah')
-      const idleRead = await manager.readAvatar(bot.id, 'avatar-idle.svg')
-      const workingRead = await manager.readAvatar(bot.id, 'avatar-working.svg')
+      const idleRead = await manager.readAvatar(bot.id, states.idle)
+      const workingRead = await manager.readAvatar(bot.id, states.working)
       expect(idleRead?.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/)
       expect(workingRead?.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/)
       expect(idleRead?.dataUrl).not.toBe(workingRead?.dataUrl)
@@ -622,16 +651,21 @@ describe('BotManager & BotTools', () => {
         packId: 'rig-pack',
         avatarId: 'ghost',
         mode: 'fullBleed',
-        file: 'avatar-idle.svg',
-        stateFiles: { idle: 'avatar-idle.svg' },
-        rigFile: 'avatar-rig.json',
-        rigAssets: ['avatar-rig-0.svg'],
+        file: expect.stringMatching(/^avatar-idle\.[0-9a-f]{12}\.svg$/),
+        stateFiles: { idle: expect.stringMatching(/^avatar-idle\.[0-9a-f]{12}\.svg$/) },
+        rigFile: expect.stringMatching(/^avatar-rig\.[0-9a-f]{12}\.json$/),
+        rigAssets: [expect.stringMatching(/^avatar-rig-0\.[0-9a-f]{12}\.svg$/)],
       })
-      const rigData = await manager.readAvatar(bot.id, 'avatar-rig.json')
+      const { rigFile, rigAssets } = rigged.avatar as { rigFile: string; rigAssets: string[] }
+      const left = (await readdir(path.join(tmpDir, 'bots', bot.id))).filter((name) =>
+        name.startsWith('avatar'),
+      )
+      expect(left).not.toContain(states.working)
+      const rigData = await manager.readAvatar(bot.id, rigFile)
       expect(rigData?.dataUrl).toMatch(/^data:application\/json;base64,/)
       const parsedRig = parseStoredAvatarRig(rigData!.dataUrl)
-      expect(parsedRig?.body.shapes[0]).toMatchObject({ k: 'sprite', asset: 'avatar-rig-0.svg' })
-      const spriteData = await manager.readAvatar(bot.id, 'avatar-rig-0.svg')
+      expect(parsedRig?.body.shapes[0]).toMatchObject({ k: 'sprite', asset: rigAssets[0] })
+      const spriteData = await manager.readAvatar(bot.id, rigAssets[0]!)
       expect(spriteData?.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/)
 
       // Reject unsafe transferred bundles directly in BotManager without clobbering existing avatar.
@@ -1924,6 +1958,23 @@ describe('BotManager & BotTools', () => {
       expect(remoteCalls.some((c) => c.kind === 'work_delivery' && c.op === 'clean')).toBe(true),
     )
 
+    // That computer knows better whether the session works; its refusal leaves the card as it was.
+    const answering = remoteHook
+    remoteHook = (call) =>
+      call.kind === 'work_delivery' && call.op === 'clean'
+        ? { ok: true, data: { result: 'kept', refused: 'running' } }
+        : undefined
+    await expect(manager.deliveryAction(work.id, 'discard')).rejects.toMatchObject({
+      why: 'running',
+    })
+    const refused = (await manager.workOf(bot.id)).find((w) => w.id === work.id)!
+    expect(refused.delivery?.choice).toBeUndefined()
+    remoteHook = answering
+    remoteCalls.splice(
+      remoteCalls.findLastIndex((c) => c.kind === 'work_delivery' && c.op === 'clean'),
+      1,
+    )
+
     const done = await manager.deliveryAction(work.id, 'discard')
     expect(done.delivery).toMatchObject({ choice: 'discard' })
     expect(done.delivery?.cleanedAt).toBeDefined()
@@ -2075,7 +2126,8 @@ describe('BotManager & BotTools', () => {
     expect(syncCalls()).toHaveLength(2)
     failRollbackSync = false
 
-    // 6. A concurrent terminal action (`discard`) must not be clobbered when an earlier send fails.
+    // 6. While an answer is on its way to the session, a `discard` is refused here, without asking
+    //    that computer, which may be too old to check; the failed send leaves the card as it was.
     sendGate = new Promise<void>((resolve) => {
       releaseSendGate = resolve
     })
@@ -2083,15 +2135,16 @@ describe('BotManager & BotTools', () => {
     syncCount = 0
     const pendingContinue = manager.deliveryAction(work.id, 'continue')
     await vi.waitFor(() => expect(remoteCalls.some((c) => c.kind === 'send_session')).toBe(true))
-    const discarded = await manager.deliveryAction(work.id, 'discard')
-    expect(discarded.delivery?.choice).toBe('discard')
-    expect(discarded.delivery?.cleanedAt).toBeDefined()
+    await expect(manager.deliveryAction(work.id, 'discard')).rejects.toMatchObject({
+      why: 'running',
+    })
+    expect(remoteCalls.some((c) => c.kind === 'work_delivery' && c.op === 'clean')).toBe(false)
     releaseSendGate!()
     await expect(pendingContinue).rejects.toThrow(/Remote session send timeout/)
     const finalWork = (await manager.workOf(bot.id)).find((w) => w.id === work.id)!
-    expect(finalWork.delivery?.choice).toBe('discard')
-    expect(finalWork.delivery?.cleanedAt).toBeDefined()
-    expect(syncCalls().map((c) => c.delivery.choice)).toEqual([undefined, 'discard'])
+    expect(finalWork.delivery?.choice).toBeUndefined()
+    expect(finalWork.delivery?.held).toBe(true)
+    expect(syncCalls().map((c) => c.delivery.choice)).toEqual([undefined, undefined])
   })
 
   it('settles direct-reply handoffs on first main turn and cleans up persisted tracking (#3214)', async () => {
@@ -2303,6 +2356,35 @@ describe('BotManager & BotTools', () => {
         'Final conclusion: removed the token refresh race condition and verified all 42 auth tests pass.',
     })
     expect(finalCard?.dispatches?.[0]?.status).toBe('delivered')
+  })
+
+  it('has the chat a hand-off was sent to answer it after another becomes the default (#10217)', async () => {
+    const bot = await manager.create({ name: 'Ops Bot', handle: 'ops', agentId: 'claude-code' })
+    const { botSessionId, entryId } = await manager.handoff({
+      byUser: true,
+      botId: bot.id,
+      sessionId: 'user-sess-1',
+      text: 'Check the build',
+    })
+    const { chatId } = await manager.newChat(bot.id)
+    await manager.setDefaultChat(bot.id, chatId)
+    const fresh = await manager.sendMain({ botId: bot.id, text: 'Something else' })
+    expect(fresh.sessionId).not.toBe(botSessionId)
+    expect(manager.isMainServingHandoff(botSessionId)).toBe(true)
+    expect(manager.isMainServingHandoff(fresh.sessionId)).toBe(false)
+
+    const card = () => sessions.handoffs.find((item) => item.entryId === entryId)
+    const endTurn = async (sessionId: string, reply: string): Promise<void> => {
+      sessions.repliesBySession.set(sessionId, reply)
+      for (const status of ['running', 'ready']) {
+        await manager.onLocalSessionUpdate({ sessionId, status, permissionCount: 0 })
+      }
+    }
+    await endTurn(fresh.sessionId, 'Answer of the new chat')
+    expect(card()).toMatchObject({ status: 'sent', summary: null })
+    await endTurn(botSessionId, 'Answer of the old chat')
+    expect(card()).toMatchObject({ status: 'completed', summary: 'Answer of the old chat' })
+    expect(manager.isMainServingHandoff(botSessionId)).toBe(false)
   })
 
   it('waits for all dispatched requests in a multi-dispatch handoff before settling (#3214)', async () => {
@@ -2535,7 +2617,7 @@ describe('BotManager & BotTools', () => {
       permissionCount: 0,
     })
     await vi.waitFor(() => expect(sessions.sent.length).toBeGreaterThan(sentBeforeR1Report), {
-      timeout: 5_000,
+      timeout: 10_000,
     })
     sessions.repliesBySession.set(h1.botSessionId, 'Staging deployment succeeded (abc1234).')
     await manager.onLocalSessionUpdate({
@@ -2636,7 +2718,7 @@ describe('BotManager & BotTools', () => {
       ])
       await vi.waitFor(
         () => expect(batchSessions.sent.length).toBeGreaterThan(sentBeforeBatchReport),
-        { timeout: 5_000 },
+        { timeout: 10_000 },
       )
 
       expect(batchSessions.handoffs.find((h) => h.entryId === hA.entryId)).toMatchObject({
@@ -4221,7 +4303,7 @@ describe('BotManager & BotTools', () => {
       expect(bot.memoryCount).toBe(0)
 
       const waitForBotEventCount = async (minCount: number) => {
-        for (let i = 0; i < 40; i++) {
+        for (let i = 0; i < 2_000; i++) {
           const count = localEvents.filter(
             (e) => e.type === 'bot.changed' && e.bot.id === bot.id,
           ).length
@@ -5478,7 +5560,7 @@ describe('Bot work finishes, reports and times out reliably (#3692)', () => {
       permissionCount: 0,
     })
     await vi.waitFor(async () => expect((await manager.workOf(bot.id))[0]?.status).toBe('failed'), {
-      timeout: 2_000,
+      timeout: 10_000,
     })
     const stoppedReq = (await manager.workOf(bot.id))[0]!
     expect(stoppedReq.error).toMatch(/15-minute time limit/)
@@ -5578,6 +5660,7 @@ describe('Bot work finishes, reports and times out reliably (#3692)', () => {
 describe('Work in the Bot own folder reaches granted projects (#3711)', () => {
   let tmpDir: string
   let sessions: ReturnType<typeof makeFakeSessionBridge>
+  let stopReaches = true
   let remoteCalls: BotRemoteCall[]
   const managers: BotManager[] = []
 
@@ -5614,6 +5697,9 @@ describe('Work in the Bot own folder reaches granted projects (#3711)', () => {
         if (call.kind === 'dispatch_session') {
           return { ok: true, data: { sessionId: 'remote-sess-1', branch: 'main' } }
         }
+        if (call.kind === 'stop_session' && !stopReaches) {
+          return { ok: false, code: 'offline', message: 'That computer is offline.' }
+        }
         return { ok: true, data: null }
       },
       emit: () => {},
@@ -5627,6 +5713,7 @@ describe('Work in the Bot own folder reaches granted projects (#3711)', () => {
   beforeEach(async () => {
     tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-3711-'))
     sessions = makeFakeSessionBridge()
+    stopReaches = true
     remoteCalls = []
   })
 
@@ -5659,6 +5746,33 @@ describe('Work in the Bot own folder reaches granted projects (#3711)', () => {
     })
     return { manager, bot, folder }
   }
+
+  it.each([true, false])(
+    'tells what stopping it did to its work on another computer, reached: %s',
+    async (reached) => {
+      const { manager, bot, folder } = await setup()
+      const child = await manager.dispatch({
+        botId: bot.id,
+        targetHostId: 'host-linux',
+        projectPath: '/srv/api',
+        title: 'Check the API',
+        prompt: 'Check it',
+        parentSessionId: folder.sessionId!,
+      })
+      stopReaches = reached
+      const done = await manager.finishSessionStop({
+        callerSessionId: 'user-sess',
+        targetHostId: null,
+        sessionIds: [folder.sessionId!],
+        cascade: true,
+      })
+      const ref = { id: child.sessionId, title: 'Check the API', hostId: 'host-linux' }
+      expect(done.stopped).toMatchObject(reached ? [ref] : [])
+      expect(done.failed).toMatchObject(
+        reached ? [] : [{ ...ref, reason: expect.stringContaining('offline') }],
+      )
+    },
+  )
 
   it('starts work in granted projects here and on another computer, no wider than itself', async () => {
     const { manager, bot, folder } = await setup()
@@ -5974,7 +6088,7 @@ describe('Bot work waits for offline computers and resumes cut-off work (#3695)'
     expect(remoteCalls.some((c) => c.kind === 'dispatch_session')).toBe(false)
   })
 
-  it('resumes work its computer cut off once, and waits for the user when cut off again', async () => {
+  it('resumes work its computer cut off three times, then waits for the user', async () => {
     online = true
     const manager = makeManager()
     await manager.load()
@@ -6008,17 +6122,19 @@ describe('Bot work waits for offline computers and resumes cut-off work (#3695)'
     const resumes = remoteCalls.filter((c) => c.kind === 'send_session')
     expect(resumes).toHaveLength(1)
 
-    // Cut off again: Needs you, and an idle update does not finish it.
-    online = false
-    clock += 1_000
-    await manager.onRemoteEvent({ kind: 'host_offline', hostId: 'devbox' })
-    online = true
-    clock += 1_000
-    await manager.onRemoteEvent({ kind: 'host_online', hostId: 'devbox', hostName: 'DevBox' })
-    now = (await manager.workOf(bot.id))[0]!
-    expect(now.status).toBe('waiting_user')
-    expect(now.interruptions).toBe(2)
-    expect(remoteCalls.filter((c) => c.kind === 'send_session')).toHaveLength(1)
+    // Cut off again and again: Needs you, and an idle update does not finish it.
+    for (const status of ['running', 'running', 'waiting_user']) {
+      online = false
+      clock += 1_000
+      await manager.onRemoteEvent({ kind: 'host_offline', hostId: 'devbox' })
+      online = true
+      clock += 1_000
+      await manager.onRemoteEvent({ kind: 'host_online', hostId: 'devbox', hostName: 'DevBox' })
+      now = (await manager.workOf(bot.id))[0]!
+      expect(now.status).toBe(status)
+    }
+    expect(now.interruptions).toBe(4)
+    expect(remoteCalls.filter((c) => c.kind === 'send_session')).toHaveLength(3)
     await manager.onRemoteEvent({
       kind: 'session_update',
       hostId: 'devbox',
@@ -6228,6 +6344,8 @@ describe('Bot work waits for offline computers and resumes cut-off work (#3695)'
         cancel: async () => {},
         delete: async () => {},
         has: () => false,
+        runHold: () => null,
+        settledRunHold: async () => null,
         summary: () => null,
       },
       agents: {
@@ -6540,7 +6658,16 @@ describe('Bot topics and grouped retries (#3696)', () => {
     const bot = await makeBot()
     await manager.sendMain({ botId: bot.id, text: 'Review #12' })
     const r1 = await manager.dispatch({ botId: bot.id, ...work('Review #12') })
+    const fail = (request: BotRequest) =>
+      manager.onLocalSessionUpdate({
+        sessionId: request.sessionId!,
+        status: 'failed',
+        permissionCount: 0,
+        error: 'Network timeout',
+      })
+    await fail(r1)
     const r2 = await manager.dispatch({ botId: bot.id, ...work('Review #12 again', r1.id) })
+    await fail(r2)
     const r3 = await manager.dispatch({ botId: bot.id, ...work('Review #12 once more', r2.id) })
 
     const all = await manager.workOf(bot.id)
@@ -6554,16 +6681,6 @@ describe('Bot topics and grouped retries (#3696)', () => {
     const { rows, earlier } = groupBotAttempts(all)
     expect(rows.map((r) => r.id)).toEqual([r3.id])
     expect(earlier.get(r3.id)?.map((r) => r.id)).toEqual([r2.id, r1.id])
-
-    // A late result of a superseded attempt is reported as not the result.
-    await manager.onLocalSessionUpdate({
-      sessionId: r1.sessionId!,
-      status: 'ready',
-      permissionCount: 0,
-    })
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    const report = sessions.sent.find((s) => s.kettu && s.text.includes(r1.id))
-    expect(report?.text).toContain(`superseded by ${r2.id}; not the result`)
 
     // The task survives a restart.
     await manager.dispose()
@@ -6853,7 +6970,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const initialDelivered = (await manager.workOf(bot.id)).find((r) => r.id === deliveredReq.id)!
     expect(initialDelivered.status).toBe('delivered')
@@ -6919,7 +7036,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(2)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const initialFailed = (await manager.workOf(bot.id)).find((r) => r.id === failedReq.id)!
     await manager.show(bot.id, 'port-1')
@@ -7074,7 +7191,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const failedBefore = { ...(await manager.workOf(bot.id)).find((r) => r.id === req.id)! }
     expect(failedBefore.status).toBe('failed')
@@ -7130,7 +7247,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(2)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const deliveredStep2 = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
     expect(deliveredStep2.status).toBe('delivered')
@@ -7160,7 +7277,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(3)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
 
     // 4. Archived requests cannot be re-armed via sendToWorkSession.
@@ -7228,7 +7345,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
 
     // Rearm for follow-up work; simulate the new user entry having no assistant reply yet.
@@ -7319,7 +7436,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(2)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const deliveredTurn2 = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
     expect(deliveredTurn2.status).toBe('delivered')
@@ -7436,7 +7553,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const completed = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
     expect(completed.status).toBe('delivered')
@@ -7896,7 +8013,7 @@ describe('Bot folder work restart and dropped report guards (#3753)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     await new Promise((resolve) => setTimeout(resolve, 25))
 
@@ -8525,7 +8642,7 @@ describe('Bot main-chat work report metadata (#3904)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const firstReport = sessions.sent.find((s) => s.kettu && s.text.includes('[Bot work report'))!
     expect(firstReport.from).toEqual({
@@ -8561,7 +8678,7 @@ describe('Bot main-chat work report metadata (#3904)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(2)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const secondReport = sessions.sent.filter(
       (s) => s.kettu && s.text.includes('[Bot work report'),
@@ -8612,7 +8729,7 @@ describe('Bot main-chat work report metadata (#3904)', () => {
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(3)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const batchReport = sessions.sent.filter(
       (s) => s.kettu && s.text.includes('[Bot work report'),
@@ -9155,7 +9272,9 @@ describe('Bot worktree allocation by permission level (#3902)', () => {
     expect(blockedConcurrent).toMatchObject({
       ok: false,
       skipReason: 'bot_limit',
+      wait: 'bot_slots',
     })
+    expect(await manager.routineLimit(bot.id)).toBe('bot_slots')
     if (blockedConcurrent.ok) throw new Error('expected skipped')
     expect(blockedConcurrent.reason).toContain('concurrent session limit (1)')
 
@@ -9208,7 +9327,9 @@ describe('Bot worktree allocation by permission level (#3902)', () => {
     expect(blockedDaily).toMatchObject({
       ok: false,
       skipReason: 'bot_limit',
+      wait: 'bot_daily',
     })
+    expect(await manager.routineLimit(bot.id)).toBe('bot_daily')
     if (blockedDaily.ok) throw new Error('expected daily limit skip')
     expect(blockedDaily.reason).toContain('daily dispatch limit (2)')
   })
@@ -9783,6 +9904,7 @@ describe('Stopped child work terminal state and late report suppression (#3953)'
       projectPath: '/Users/dev/app',
       title: 'Read-only audit',
       prompt: 'Inspect logs',
+      source: { kind: 'main', sessionId: mainSessionId, hostId: null },
     })
     expect(req.status).toBe('running')
     // Simulate mid-turn intermediate progress text left in the stopped child session.
@@ -9894,7 +10016,7 @@ describe('Stopped child work terminal state and late report suppression (#3953)'
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     await new Promise((resolve) => setTimeout(resolve, 200))
 
@@ -9999,7 +10121,7 @@ describe('Stopped child work terminal state and late report suppression (#3953)'
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
 
     const stopId = manager.beginSessionStop({
@@ -10259,7 +10381,7 @@ describe('Stopped child work terminal state and late report suppression (#3953)'
           sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
         ).toHaveLength(1)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
   })
 })

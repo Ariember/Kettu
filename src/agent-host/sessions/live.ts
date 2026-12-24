@@ -40,7 +40,6 @@ import type { ReplayKeeper } from '../artifacts/entries'
 import type { BotTargetAccessAnswer } from '../bots/tools'
 import type { AgentConnection, PermissionAnswer, SessionTarget } from '../connection'
 import { pathKey } from '../paths'
-import type { AnsweredServer } from '../project-mcp'
 import type { FolderServer, FolderSettings } from '../project-settings'
 import type { AgyAutoCompactState } from '../acp/agy-compact'
 import type { LastRequest as SessionLastRequest } from '@shared/model-requests'
@@ -51,6 +50,7 @@ import type { ToolActivity } from '../session-activity'
 import type { TurnScope } from '../session-updates'
 import type { PositionedEntry, StoredBlob } from '../threads/model'
 import type { CacheSample } from '@shared/prompt-cache'
+import type { HeldItem } from './running-file'
 
 /** Bot 汇报/唤醒回合的保守型静默超时监测状态。 */
 export interface SilentStallState {
@@ -79,6 +79,8 @@ export type Failure = (
 export interface TurnSender {
   portId: string
   device: PortDevice | null
+  /** It set the session's work off, but sent none of its turns: only its browser is used. */
+  followed?: true
 }
 
 interface TurnCacheCheck {
@@ -169,6 +171,14 @@ export interface Turn {
   promptDispatched?: boolean
   /** What must finish before the agent gets the prompt; the turn fails when it does. */
   ready?: Promise<void>
+  /** Whether its message goes to the agent (`giving`) or got there (`given`); unset before. */
+  handover?: 'giving' | 'given'
+  /** The queued items it took. */
+  took?: string[]
+  /** The inter-session items it sends as one, each with its entry in the thread. */
+  batch?: HeldItem[]
+  /** Messages the agent took for its next step and has not read yet. */
+  unread?: HeldItem[]
   /** 取消请求发出后的阶段耗时追踪记录，在 endTurn/failTurn 收敛时消费并输出日志。 */
   cancelTrace?: TurnCancelTrace
   fallback: ReturnType<typeof setTimeout> | null
@@ -453,7 +463,11 @@ export interface Live {
   sender: TurnSender | null
   /** Last interactive turn sender preserved across internal turns (`portId === null`) for browser routing. */
   lastBrowserSender: TurnSender | null
+  /** The desktop app its starter's browser was in, for a session nobody at a desktop app wrote to. */
+  followedBrowser: TurnSender | null
   failure: Failure | null
+  /** The user, or the agent having no such session, settled that the next attach opens a new one. */
+  startOver?: boolean
   /** The sign-in notices it shows, settled once the agent reports it is signed in. */
   signInNotices: string[]
   unread: boolean
@@ -503,6 +517,8 @@ export interface Live {
   /** Patches for entries the window left in the store, held while each is read back. */
   lateLoads: Map<string, Patch[]>
   nextPos: number
+  /** The entries before this position came from the store or a replay, not from work seen live. */
+  historyTo: number
   /** Entries changed since the last checkpoint. */
   dirty: Set<string>
   /** The stored part of the session view, or the head, changed since the last checkpoint. */
@@ -686,6 +702,10 @@ export interface Live {
   agyPoisonedProcess: boolean
   /** Agent ID for which this live session already emitted the silent Antigravity MCP-block notice. */
   agyMcpNoticeAgentId: AgentId | null
+  /** The MCP problems the thread already has a notice of. */
+  mcpNoticed: Set<string>
+  /** The MCP problems the agent was told of, by the turn whose prompt told it. */
+  mcpTold: Map<string, string>
   /** The version of the harness's program its agent runs, when the agent says. */
   harnessVersion: string | null
   /**
@@ -797,14 +817,6 @@ export interface ProjectAsk {
   files: string[]
   /** The servers the harness runs itself once the folder's settings may apply. */
   selfRun?: string[]
-}
-
-/** A session's open card for its folder, with what its answer is kept for. */
-export interface ProjectCard {
-  entryId: string
-  folder: string
-  servers: AnsweredServer[]
-  settings: { harness: HarnessId; digest: string } | null
 }
 
 /** 单条 Bot 目标授权卡片的活跃等待者，按 `(sessionId, entryId)` 隔离以避免跨会话冲突并统一管理超时句柄。 */

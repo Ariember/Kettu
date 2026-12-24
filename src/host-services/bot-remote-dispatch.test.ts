@@ -25,6 +25,7 @@ import {
   deleteRemoteBotSession,
   dispatchRemoteBotSession,
   handleBotRemoteCall,
+  readRemoteBotSessionReply,
   listRemoteBotTargets,
   readRemoteBotSessionState,
   REMOTE_HOST_DISCOVERY_TIMEOUT_MS,
@@ -820,6 +821,23 @@ describe('checkRemoteBotFolder (#3472)', () => {
 })
 
 describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
+  /**
+   * The timers of this length that were set and not cleared since. The clock's own count takes in
+   * those that tests of other files left running in this worker.
+   */
+  function watchTimers(ms: number): () => number {
+    const set = vi.spyOn(globalThis, 'setTimeout')
+    const cleared = vi.spyOn(globalThis, 'clearTimeout')
+    return () => {
+      const timers = set.mock.calls.flatMap(([, delay], i) =>
+        delay === ms ? [set.mock.results[i]!.value as unknown] : [],
+      )
+      expect(timers.length).toBeGreaterThan(0)
+      const gone = new Set(cleared.mock.calls.map(([timer]) => timer as unknown))
+      return timers.filter((timer) => !gone.has(timer)).length
+    }
+  }
+
   it('counts starting, running, and awaiting_permission listed sessions identically to local countHostWorkingSessions', async () => {
     const onlineHost = makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE])
     const offlineHost: HostStatus = {
@@ -969,6 +987,7 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
       expect(REMOTE_HOST_DISCOVERY_TIMEOUT_MS).toBeGreaterThan(0)
       expect(REMOTE_HOST_DISCOVERY_TIMEOUT_MS).toBeLessThan(10_000)
 
+      const left = watchTimers(250)
       const pending = listRemoteBotTargets({
         hosts: [healthyHost, hungHost, partialHost],
         openHostIds: new Set([healthyHost.id, hungHost.id, partialHost.id]),
@@ -979,7 +998,7 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
       await vi.advanceTimersByTimeAsync(250)
       const targets = await pending
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(left()).toBe(0)
       expect(targets).toHaveLength(3)
       expect(targets[0]).toMatchObject({
         hostId: healthyHost.id,
@@ -1012,6 +1031,7 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
       for (const reject of lateRejectors) reject(new Error('late disconnect'))
       await Promise.resolve()
     } finally {
+      vi.restoreAllMocks()
       vi.useRealTimers()
     }
   })
@@ -1030,6 +1050,7 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
         return []
       })
 
+      const left = watchTimers(5_000)
       const res = await handleBotRemoteCall({
         call: { kind: 'list_targets' },
         hosts: [okHost, failingHost],
@@ -1044,7 +1065,7 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
         perHostTimeoutMs: 5_000,
       })
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(left()).toBe(0)
       expect(res.ok).toBe(true)
       if (res.ok) {
         expect(res.data).toEqual([
@@ -1071,6 +1092,7 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
         ])
       }
     } finally {
+      vi.restoreAllMocks()
       vi.useRealTimers()
     }
   })
@@ -1399,6 +1421,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
       data: {
         status: 'awaiting_permission',
         permissionCount: 1,
+        model: null,
         error: null,
         lastTurnEndedAt: 1234,
         lastTurnReason: 'end_turn',
@@ -1531,10 +1554,13 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
     })
   })
 
-  it('botRemoteSessionUpdateEvent 完整保留 deliveryAt 与 interrupted 字段', () => {
+  it('botRemoteSessionUpdateEvent 完整保留 deliveryAt、interrupted 与当前智能体、模型和强度', () => {
     const summary = {
       id: 'work-9',
       status: 'awaiting_permission',
+      agentId: 'codex',
+      model: 'gpt-a',
+      effort: 'low',
       permissionCount: 2,
       title: 'Fix build',
       branch: 'bot/fix-build',
@@ -1550,6 +1576,9 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
       hostId: HOST_ID,
       sessionId: 'work-9',
       status: 'awaiting_permission',
+      agentId: 'codex',
+      model: 'gpt-a',
+      effort: 'low',
       permissionCount: 2,
       error: null,
       title: 'Fix build',
@@ -1841,6 +1870,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
         state: {
           status: 'closed',
           permissionCount: 0,
+          model: null,
           error: null,
           lastTurnEndedAt: 2450,
           lastTurnReason: 'end_turn',
@@ -2312,11 +2342,30 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
       data: {
         status: 'running',
         permissionCount: 0,
+        model: null,
         error: null,
         lastTurnEndedAt: null,
         lastTurnReason: null,
         workPending: false,
       },
     })
+  })
+})
+
+describe('the reply of work on another computer', () => {
+  const user = (id: string) => ({ kind: 'user', id, content: [{ type: 'text', text: 'Go on' }] })
+  const agent = (id: string, markdown: string) => ({ kind: 'agent', id, markdown, attachments: [] })
+  const end = (id: string) => ({ kind: 'turn_end', id, stopReason: 'end_turn', durationMs: 1 })
+  const first = [user('u1'), agent('a1', 'First reply'), end('e1')]
+
+  it.each([
+    ['its latest turn', [...first, user('u2'), agent('a2', 'Second'), end('e2')], 'Second'],
+    ['nothing at all', [...first, user('u2'), agent('a2', '\n'), end('e2')], { empty: true }],
+    ['work without words', [...first, user('u2'), { kind: 'tool', id: 't2' }, end('e2')], null],
+    ['the turn that ended', [...first, user('u2'), { kind: 'tool', id: 't2' }], 'First reply'],
+  ])('is that of %s', async (_what, entries, data) => {
+    const call = { kind: 'read_session_reply', hostId: 'far', sessionId: 'work-1' } as const
+    const answer = await readRemoteBotSessionReply({ call, callHost: async () => ({ entries }) })
+    expect(answer).toEqual({ ok: true, data })
   })
 })

@@ -1,4 +1,5 @@
 import {
+  type Fields,
   fields,
   optionalFlag,
   none,
@@ -8,6 +9,7 @@ import {
   absolutePath,
   sessionId,
   string,
+  nonNegInt,
   ID_CHARS,
   optionalString,
 } from '../fields'
@@ -31,12 +33,37 @@ import { officeFileProblem } from '@shared/artifact-office-file'
 import { checkedStyle, EDIT_TEXT_CHARS } from '@shared/artifact-runtime/page-messages'
 import { parseArtifactPosition } from '@shared/artifact-positions'
 import { PARAMS_MAX, type ParamValue } from '@shared/artifact-params'
+import { EDITS_STATES, isEditsClient } from '@shared/artifact-edits'
 import { type CanvasOp, parseCanvasOps, CanvasError } from '@shared/canvas-doc'
 import { EXPORT_FORMATS, type ArtifactExportFormat } from '@shared/artifact-types'
 import { SHEET_LIMITS, type SheetResults } from '@shared/artifact-sheet'
 import type { ValidatorsOf } from './types'
 import { requestShapes } from './shapes'
 import type { Platform } from '@shared/platform'
+
+/** The artifact types the caller has a viewer for, by name; a later client's may be new here. */
+function knownTypes(o: Fields): { types?: string[] } {
+  const { types } = o
+  if (types === undefined) return {}
+  if (
+    !Array.isArray(types) ||
+    types.length > 32 ||
+    !types.every((type) => typeof type === 'string' && type.length <= 32)
+  ) {
+    throw invalidParams('types must be a list of artifact types')
+  }
+  return { types: types as string[] }
+}
+
+/** The window that saves, where it says. */
+function editsClient(o: Fields): { client?: string } {
+  const { client } = o
+  if (client === undefined) return {}
+  if (typeof client !== 'string' || !isEditsClient(client)) {
+    throw invalidParams('client must name a window')
+  }
+  return { client }
+}
 
 /** Checks the parameters of the `artifacts.*` methods. */
 export function artifactsValidators(platform: Platform): ValidatorsOf<'artifacts'> {
@@ -45,7 +72,7 @@ export function artifactsValidators(platform: Platform): ValidatorsOf<'artifacts
     'artifacts.list': (params) => {
       const o = params === undefined || params === null ? {} : fields(params)
       const deleted = optionalFlag(o, 'deleted')
-      return deleted === undefined ? {} : { deleted }
+      return { ...(deleted === undefined ? {} : { deleted }), ...knownTypes(o) }
     },
     'artifacts.hidden': none,
     'artifacts.read': (params) => {
@@ -53,6 +80,7 @@ export function artifactsValidators(platform: Platform): ValidatorsOf<'artifacts
       return {
         id: artifactId(o),
         ...(o.version === undefined ? {} : { version: version(o, 'version') }),
+        ...knownTypes(o),
       }
     },
     'artifacts.file': (params) => {
@@ -76,7 +104,7 @@ export function artifactsValidators(platform: Platform): ValidatorsOf<'artifacts
       const from = version(o, 'from')
       const to = version(o, 'to')
       if (from === to) throw invalidParams('from and to must be two different versions')
-      return { id: artifactId(o), from, to }
+      return { id: artifactId(o), from, to, ...knownTypes(o) }
     },
     'artifacts.rename': (params) => {
       const o = fields(params)
@@ -206,6 +234,7 @@ export function artifactsValidators(platform: Platform): ValidatorsOf<'artifacts
         offset: offset(o, 'offset'),
         style,
         text: text as string | null,
+        ...editsClient(o),
       }
     },
     'artifacts.view': (params) => {
@@ -255,10 +284,24 @@ export function artifactsValidators(platform: Platform): ValidatorsOf<'artifacts
         baseVersion: version(o, 'baseVersion'),
         path: htmlPath(o, 'path'),
         values: values as Record<string, ParamValue>,
+        ...editsClient(o),
       }
     },
     'artifacts.canvas': artifact,
     'artifacts.canvasConvert': artifact,
+    'artifacts.canvasSave': artifact,
+    'artifacts.saveFirst': artifact,
+    'artifacts.edits': (params) => {
+      const o = fields(params)
+      const state = EDITS_STATES.find((known) => known === o.state)
+      if (!state) throw invalidParams(`state must be one of ${EDITS_STATES.join(', ')}`)
+      return {
+        id: artifactId(o),
+        client: string(o, 'client', ID_CHARS),
+        state,
+        ...(o.ask === undefined ? {} : { ask: nonNegInt(o, 'ask') }),
+      }
+    },
     'artifacts.canvasOps': (params) => {
       const o = fields(params)
       let ops: CanvasOp[]

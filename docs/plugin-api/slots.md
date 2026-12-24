@@ -2,15 +2,16 @@
 
 A slot is a place in Kettu's interface that holds a list of like things: the pages of the sidebar, the buttons on a message, the cards of Overview. A plugin adds an entry to a slot in its manifest, and Kettu draws it beside its own, in the same look, in the desktop app and in the web client.
 
-An entry holds one of five things:
+An entry holds one of six things:
 
 - **a view** of the plugin, which Kettu draws from the data its script gives ([views](./views.md)), or a [page of its own](./custom-views.md);
 - **an action**, which the plugin's script answers when the user clicks it ([`slot.run`](#slotrun-answering-a-click));
 - **an item**: a line its script sets, with a figure or how far something is ([items](#items-uisetitem-and-slotitem));
 - **a source** of results in Search ([`slot.search`](#slotsearch-results-in-search));
-- **a format** to export in ([`slot.export`](#slotexport-a-format-to-export-in)).
+- **a format** to export in ([`slot.export`](#slotexport-a-format-to-export-in));
+- **a kind of notification** its script sends ([`notice.kind`](#noticekind-kinds-of-notifications)).
 
-Slots need no permission. Before installing, the user sees how many entries a plugin adds to each slot and what it is told there. Everything a plugin adds is listed on its page under **Where it shows up**, with a switch for each entry.
+Slots need no permission, with two exceptions: `notice.kind` needs `system.notify`, and a session's menu `sessions.summary`. Before installing, the user sees how many entries a plugin adds to each slot and what it is told there. Everything a plugin adds is listed on its page under **Where it shows up**, with a switch for each entry.
 
 ## The slots
 
@@ -34,6 +35,7 @@ Slots need no permission. Before installing, the user sees how many entries a pl
 | `code.fence`       | A code block of a reply, in the languages it names                      | View   | `code`: the block                                                 |
 | `export.format`    | The export menus of conversations and artifacts                         | Format | What the user exports                                             |
 | `search.source`    | A group of its own in Search                                            | Source | What the user typed                                               |
+| `notice.kind`      | Settings › Notifications, beside Kettu's own                            | Kind   | —                                                                 |
 
 Desktop-only slots show nothing in the web client and on other systems. "The session" is told only with the permission `sessions.summary`.
 
@@ -62,7 +64,9 @@ Entries go into one list, `extensions["sh.kettu"].slots`, whatever their slot. T
 | `icon`        | `string`                           | No                    | One of Kettu's icons, or an SVG file of the package; see [Icons](#icons)                                                    |
 | `view`        | `string`                           | Where it holds a view | The `id` of a view under `views` that is not marked `page`. For an item and `topbar.action`: the view a click opens         |
 | `when`        | `object`                           | For some slots        | When the entry shows; see [Conditions](#conditions)                                                                         |
-| `of`          | `string`                           | No                    | The `id` of the entry this is another way to; not for `sidebar.page`                                                        |
+| `of`          | `string`                           | No                    | The `id` of the entry this is another way to; not for `sidebar.page` and `notice.kind`                                      |
+
+An entry for a slot this Kettu does not have, or only for a menu it does not have, is left out, and the plugin's page says so. From Kettu 0.1.99 an entry whose `of` names one that was left out is left out with it. An `of` that names no entry of the manifest refuses the package.
 
 A page's view needs neither `pane` nor `page`. With `pane: true` it can also be opened in the side panel of a session.
 
@@ -164,7 +168,7 @@ Sent when the user clicks one of the plugin's actions, or an item or a result th
 | ---------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `slot`     | `string`                                      | Always                                                                                                                                                                                   |
 | `id`       | `string`                                      | Always: the entry's `id`                                                                                                                                                                 |
-| `locale`   | `'en' \| 'zh-CN'`                             | Always                                                                                                                                                                                   |
+| `locale`   | `'en' \| 'zh-CN'`                             | Always: [the language of the app that asks](./views.md#the-language-of-the-app-that-asks)                                                                                                |
 | `in`       | `string`                                      | For `menu.item`: the menu it was picked from, as in [Conditions](#conditions)                                                                                                            |
 | `text`     | `string`                                      | For `message.action` and a message's menu: a selection as it reads on screen, or a whole reply as Markdown. For `composer.action` and the composer's menu: the draft, which may be empty |
 | `cut`      | `true`                                        | When `text` was longer than 150,000 characters and its end is missing                                                                                                                    |
@@ -187,6 +191,8 @@ The first listener that returns something answers. Returning nothing means it we
 | `replace` | `string`                                           | As `insert`, in place of the whole draft                                                 |
 
 A view opens on its page when it is one of the sidebar's, else in a tab beside the session in view, else on a page of its own. A draft is never sent by a plugin: the user reads it and sends it. One undo takes your text back and leaves what the user typed.
+
+A `replace` never takes the place of something you have not seen: from Kettu 0.1.102, when the user changed the draft after the click, it stays as it is and the user is asked whether to replace it. An `insert` goes to the caret either way.
 
 The button shows that the action is running until the script answers, for at most 115 seconds. A script that throws, crashes or takes too long shows a warning at that button alone, with a way to the plugin's page. The rest of the bar and other plugins' entries are not touched.
 
@@ -259,7 +265,7 @@ A click goes to the item's `open` or `url`, else to the entry's `view`, else to 
 There are two ways to say it:
 
 - **`ui.setItem`** at any time, such as from an event ([the call](./interface.md#uisetitem)). It stays until the next call or until the script stops.
-- **`slot.item`**, which Kettu asks when the entry comes on screen and nothing was set. It is told `slot`, `id`, `locale` and, for `statusbar.item` and `board.status` with `sessions.summary`, the `session`. Answer with an item, with a list of up to 50 for `board.status`, or with `null` for nothing. `refreshSeconds` beside an item's fields, from 15 to 86,400, has it asked again that often while it is on screen. When the user changes the language, it is asked again at once.
+- **`slot.item`**, which Kettu asks when the entry comes on screen and nothing was set. It is told `slot`, `id`, `locale` and, for `statusbar.item` and `board.status` with `sessions.summary`, the `session`. It is asked once for each language that an open app shows, and an answer is shown in that language alone; what `ui.setItem` sets is shown in all of them. Answer with an item, with a list of up to 50 for `board.status`, or with `null` for nothing. `refreshSeconds` beside an item's fields, from 15 to 86,400, has it asked again that often while it is on screen. When the user changes the language, it is asked again at once. From Kettu 0.1.102 an entry that fails after it answered once keeps what it showed and is asked again after the same time, then after twice as long with each further failure, up to 10 minutes; an answer brings the usual time back.
 
 An answer may take 30 seconds. A script that throws or answers badly shows "Build watch didn't answer" in that place alone, with a way to the plugin.
 
@@ -296,12 +302,14 @@ A card, a tool's call, a file and a code block are each shown by a view of the p
 | Slot                          | `subject` holds beside `slot` and `id`                                                                                                                                                                      |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `overview.card`, `usage.card` | Nothing                                                                                                                                                                                                     |
-| `file.preview`                | `file`: `name`, `path` in the project, `size`, and `text` for a text file or `base64` for another of up to 600,000 bytes. `cut` when the text was too long to cross                                         |
+| `file.preview`                | `file`: `name`, `path` in the folder that is open, `at` for `files.*`, `size`, and `text` for a text file or `base64` for another of up to 600,000 bytes. `cut` when the text was too long to cross         |
 | `code.fence`                  | `code`: `language` and `text`                                                                                                                                                                               |
 | `thread.tool-card`            | `tool`: `name` as in the manifest, `input`, `status` (`running`, `completed`, `failed` or `cancelled`), and once it ended `output`, what the agent got. `input` is empty when it is over 100,000 characters |
 
+Overview shows the cards of the computer picked at its top. With all computers shown, a plugin that is on several has a card for each, with the computer's name on it, and each card is drawn by the script on its own computer.
+
 - **Cards** are as wide as the page gives them, at most 300 pixels high, and scroll past that.
-- **A file** Kettu can show itself opens Kettu's way, and the user picks the plugin's from the panel's bar. One Kettu cannot show opens in the plugin's view. The view is given the file on disk, read again when it changes, and never what an agent keeps outside the user's projects.
+- **A file** Kettu can show itself opens Kettu's way, and the user picks the plugin's from the panel's bar. One Kettu cannot show, for its kind or because it is too large, opens in the plugin's view. For one over 1 MB, or 10 MB for HTML, `subject` holds neither `text` nor `base64`: read it in parts with [`files.read`](./files.md). `subject.file.at` names the file as `files.*` take it, `{ session, path }` in a session's own worktree and `{ project, path }` in a project, so `kettu.call('files.read', subject.file.at)` reads the very file the user opened, on the computer it is on. `path` alone does not say which folder it is in. The calls still need `files.read` or `files.write`. `at` is there since Kettu 0.1.103, and left out where the plugin has no name for the folder: one that is in no project, or one the user added to a project, unless the plugin has `projects.paths`. Where several plugins show files of a kind, the one the user chose last opens, and Kettu keeps that choice. The view is given the file on disk, read again when it changes, and never what an agent keeps outside the user's projects.
 - **A code block** is drawn once it is complete, in replies only, up to 200,000 characters. Its source stays one click away.
 - **A tool's card** is only ever for the plugin's own tools, so no plugin can change how another's call or one of Kettu's looks. It stands in the row of the call, which opens as the user set it for tool calls, and what the agent sent and got stays one click away. It is asked for again when the call ends.
 
@@ -382,7 +390,7 @@ Sent when the user picks the format from the menu of a session or an artifact.
 
 | Field           | Type                           | Meaning                                                                                                 |
 | --------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `id`, `locale`  | `string`                       | The entry, and the language                                                                             |
+| `id`, `locale`  | `string`                       | The entry, and [the language of the app that asks](./views.md#the-language-of-the-app-that-asks)        |
 | `of`            | `'conversation' \| 'artifact'` | What is exported                                                                                        |
 | `title`         | `string`                       | Its title                                                                                               |
 | `type`          | `string`                       | For an artifact: `document`, `sheet` or `page`                                                          |
@@ -398,13 +406,52 @@ kettu.on('slot.export', ({ title, text }) => ({
 }))
 ```
 
+## `notice.kind`: kinds of notifications
+
+A plugin that notifies of several things declares each as a kind, and names it when it calls [`system.notify`](./system.md#systemnotifynotice). The user then keeps the ones they want instead of turning off all of them. The package needs the permission `system.notify`. An entry has a `title`, a `description` that says when it comes, and no `view`, `when` or `of`.
+
+```json
+"permissions": ["system.notify"],
+"slots": [
+  {
+    "slot": "notice.kind",
+    "id": "build-failed",
+    "title": { "en": "Build failed", "zh-CN": "构建失败" },
+    "description": { "en": "A build of your branch did not pass.", "zh-CN": "你的分支有一次构建没有通过。" }
+  },
+  { "slot": "notice.kind", "id": "build-passed", "title": { "en": "Build passed", "zh-CN": "构建通过" } }
+]
+```
+
+```js
+async function failed(branch) {
+  const { shown } = await kettu.call('system.notify', {
+    kind: 'build-failed',
+    id: `build-${branch}`.slice(0, 64),
+    title: `The build of ${branch} failed`.slice(0, 120),
+  })
+  // Not shown is the user's choice: nothing to try again.
+  if (!shown) console.log(`Kept to itself that ${branch} failed`)
+}
+```
+
+**Settings › Notifications** in the desktop app lists the kinds of every plugin that is on, under the plugin's name. For each the user has:
+
+- a switch, the same one as on the plugin's page. A kind is on when the plugin is installed;
+- when it shows: always, or only while no Kettu window is in front;
+- its sound, once Kettu plays sounds: the one of a finished turn, another of Kettu's, or none.
+
+The switch **Plugins** above them turns off everything plugins notify of, with a kind or without. The choices are the user's alone: a script cannot read or change them, and learns only from `shown` that a notification did not show. They are kept when the plugin is off, removed or updated, also when an update drops a kind and a later one brings it back under the same `id`.
+
+These are the plugin's own notifications on the user's computer. To pass Kettu's notices on to another service, declare a [channel](../plugins.md) under `channels`; the user picks what it is sent on the plugin's page.
+
 ## Limits
 
-- As many entries as the plugin needs. A feature should still take one slot: more are offered with `of`.
+- At most 100 entries for all slots together (from Kettu 0.1.99); a package with more cannot be installed. A feature should still take one slot: more are offered with `of`.
 - `text` of a click is at most 150,000 characters. An answer is at most 1 MB of JSON; a `notice` and an `error` are short lines.
 - An action runs once at a time from one place: a second click while it runs does nothing.
 - What `ui.setItem` sets reaches the windows at most four times a second, the last one always.
-- Kettu's phone apps do not show slots yet.
+- Kettu's phone apps do not show slots yet, and get no notifications of plugins.
 
 ## Mistakes to avoid
 
@@ -412,6 +459,7 @@ kettu.on('slot.export', ({ title, text }) => ({
 - **Counting on `session` or `text`.** `session` is missing without `sessions.summary` and outside a session, and a click on another slot has no `text`. Look at `id` first.
 - **An item that says nothing new.** A line that is always there and never changes is noise: answer `null` until there is something to say.
 - **The same feature in five places.** Pick the one where the user needs it, and name it with `of` in the others.
+- **A new `id` for an old kind of notification.** The user's choice is kept by `id`, so a renamed kind is on again for someone who had turned it off.
 - **One `id` for two entries.** They are one list: `clip` cannot be both a message's and a page's.
 - **Writing the plugin's name into every title.** Kettu adds it wherever it is needed.
 - **Sending what was clicked to a server without saying so.** The plugin needs `network:<domain>` for it, and the title should say it: "Send to the team wiki", not "Clip".

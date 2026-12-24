@@ -1028,6 +1028,18 @@ export class TerminalService {
       return agentFailure('failed', 'Invalid terminal call')
     }
     try {
+      if (call.kind === 'running') {
+        const managers = new Set(
+          [...this.tabs.values()].filter((tab) => !tab.detached).map((tab) => tab.manager),
+        )
+        const answers = await Promise.all([...managers].map((manager) => manager.agentCall(call)))
+        const terminals = []
+        for (const answer of answers) {
+          if (!('result' in answer) || answer.result.kind !== 'running') return answer
+          terminals.push(...answer.result.terminals)
+        }
+        return { result: { kind: 'running', terminals } }
+      }
       const rowId = this.resolveBoundRow(call.sessionId)
       if (rowId === undefined) {
         return agentFailure('not_found', 'Session is not bound')

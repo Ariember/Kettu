@@ -15,6 +15,7 @@ import {
   collectNativeZipEntries,
   createNativeZipCollectSession,
   errnoCode,
+  isZipGrownError,
   isZipLimitError,
   isZipPermissionError,
   normalizeNativeZipStreamError,
@@ -23,7 +24,7 @@ import {
   type NativeZipStatKind,
 } from './native-zip-stream'
 
-export { ZipArchiveError, isZipLimitError, isZipPermissionError }
+export { ZipArchiveError, isZipGrownError, isZipLimitError, isZipPermissionError }
 
 export interface ZipInputTarget {
   /** Absolute path on host disk. */
@@ -48,6 +49,8 @@ export interface ResolvedZipEntry {
   archivePath: string
   fsPath: string | null // null for directory entries
   mtimeMs: number
+  /** The size at collection picks the local header. Directories have size zero. */
+  size: number
 }
 
 export interface ZipCollectFs {
@@ -60,6 +63,11 @@ export interface CollectZipEntriesOptions {
   fs?: ZipCollectFs
 }
 
+export interface StreamZipOptions {
+  /** Lower the ZIP64 size threshold for tests. */
+  sizeLimit?: number
+}
+
 interface CentralDirRecord {
   nameBytes: Uint8Array
   flags: number
@@ -69,6 +77,7 @@ interface CentralDirRecord {
   size: number
   localHeaderOffset: number
   isDir: boolean
+  zip64?: boolean
 }
 
 /**
@@ -132,7 +141,7 @@ async function collectWithCustomFs(
             ? 'directory'
             : 'other'
       try {
-        session.provideStat(kind, info.mtimeMs)
+        session.provideStat(kind, info.mtimeMs, info.size)
       } catch (error) {
         throw normalizeNativeZipStreamError(error)
       }
@@ -180,8 +189,8 @@ export async function collectZipEntries(
   return collectWithCustomFs(targets, customFs, signal)
 }
 
-export function buildDataDescriptor(crc32: number, size: number): Uint8Array {
-  return buildNativeDataDescriptor(crc32, size)
+export function buildDataDescriptor(crc32: number, size: number, zip64: boolean): Uint8Array {
+  return buildNativeDataDescriptor(crc32, size, zip64)
 }
 
 export function buildCentralHeader(rec: CentralDirRecord): Uint8Array {
@@ -204,6 +213,7 @@ export function buildZipEndRecords(
 export async function* streamZipEntries(
   entries: readonly ResolvedZipEntry[],
   signal?: AbortSignal,
+  options?: StreamZipOptions,
 ): AsyncGenerator<Uint8Array> {
-  yield* streamNativeZipEntries(entries, signal)
+  yield* streamNativeZipEntries(entries, signal, options?.sizeLimit)
 }

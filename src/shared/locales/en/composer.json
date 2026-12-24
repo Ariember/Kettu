@@ -23,6 +23,7 @@
     "stop": "Stop",
     "send": "Send",
     "historyFailed": "Could not load earlier input. Press Up to try again.",
+    "sendUnsure": "May have arrived. Still checking, so it stays here.",
     "waitForStart": "Wait for {{agent}} to start",
     "stopTooltip": "Stop <shortcut>{{shortcut}}</shortcut>",
     "queueTooltip": "Queue <shortcut>{{shortcut}}</shortcut>",
@@ -54,8 +55,24 @@
       "low": "Low",
       "medium": "Medium",
       "high": "High",
-      "xhigh": "Extra",
+      "xhigh": "Xhigh",
       "max": "Max"
+    },
+    "optionNames": {
+      "mode": "Mode",
+      "agent": "Agent",
+      "verbosity": "Verbosity",
+      "contextWindow": "Context window"
+    },
+    "choices": {
+      "default": "Default",
+      "auto": "Auto",
+      "standard": "Standard",
+      "normal": "Normal",
+      "fast": "Fast",
+      "none": "None",
+      "on": "On",
+      "off": "Off"
     },
     "fastMode": "Fast mode",
     "followsAgent": "Follows {{agent}}",
@@ -76,6 +93,9 @@
     "effortHint": "Higher thinks longer, uses more of your plan · {{shortcut}}",
     "effortUnsupported": "Not supported by this model",
     "effortUnsupportedHint": "This model does not support adjustable effort levels.",
+    "effortDefault": "Agent’s default",
+    "effortUnknown": "Agent’s default",
+    "effortUnknownHint": "OpenCode sets the levels of this model itself. They show here once a session has used the model.",
     "customizeEffortAppearance": "Appearance settings…",
     "modelSettings": "Model settings",
     "speed": "Speed",
@@ -99,6 +119,8 @@
     "stripRoleWithAgent": "From your next message, {{agent}} takes over as role “{{role}}”.",
     "stripRoleExit": "From your next message, exit role “{{role}}” and return to plain model.",
     "stripRoleExitWithAgent": "From your next message, exit role “{{role}}” and hand over to {{agent}}.",
+    "cannotUseProvider": "{{agent}} can’t use {{provider}}. It goes on with the provider or sign-in set for it.",
+    "leavesProvider": "{{agent}} goes on with its own provider or sign-in, not {{provider}}.",
     "carryoverNote": "Conversation will be carried over",
     "cacheRebuildNote": "prompt cache will rebuild",
     "summarize": "Summarize first",
@@ -163,7 +185,22 @@
     "noModelNamed": "No “{{query}}”",
     "noModelNamedHint": "None of your providers has it. ",
     "findProvider": "Find a provider that does",
-    "retrying": "Retrying"
+    "retrying": "Retrying",
+    "refresh": {
+      "label": "Refresh models",
+      "reading": "Reading models…",
+      "later": "{{agent}} is working. Its models refresh once it is idle.",
+      "unread": "{{agent}} gave no models. Start a session with it, then try again."
+    },
+    "newer": {
+      "text": "{{agent}} {{version}} may bring new models",
+      "updating": "Updating {{agent}}…",
+      "update": "Update"
+    },
+    "needSession": {
+      "text": "Open a {{agent}} session for new models",
+      "open": "Open session"
+    }
   },
   "heldOutside": {
     "strip": "This session is open in a terminal. Exit it there with /exit, and its conversation shows up here."
@@ -329,12 +366,16 @@
       "waiting": "First token",
       "generating": "Generating",
       "seconds": "{{seconds}} s",
+      "generationOnly": "Generation only",
       "sessionAverage": "Session average",
+      "firstTokenAverage": "Average first token",
+      "firstTokenAverageValue_one": "{{seconds}} s · {{count}} request",
+      "firstTokenAverageValue_other": "{{seconds}} s · {{count}} requests",
       "average_one": "{{rate}} tok/s · {{count}} request",
       "average_other": "{{rate}} tok/s · {{count}} requests",
       "averageApprox_one": "~{{rate}} tok/s · {{count}} request",
       "averageApprox_other": "~{{rate}} tok/s · {{count}} requests",
-      "explain": "Each request's output tokens, thinking included, over the time from sending it to its last token, the wait for the first token included. The headline is this turn's average, weighted by time."
+      "explain": "Each request's output tokens, thinking included, over the time from sending it to its last token, the wait for the first token included. The headline is this turn's average, weighted by time. Generation only leaves out that wait and any hidden thinking in it."
     },
     "contextShort": "{{percent}}% <word>context</word>",
     "contextPendingShort": "— <word>context</word>",
@@ -367,7 +408,7 @@
         "idle": "Idle",
         "starting": "Starting…",
         "signIn": "Needs sign-in",
-        "byAgent": "Run by the agent"
+        "byAgent": "Run by the agent itself"
       },
       "tools_one": "{{count}} tool",
       "tools_other": "{{count}} tools",
@@ -405,6 +446,8 @@
     "sentAsLink": "{{agent}} doesn't take images. It gets a link to the file and may open it with its own tools.",
     "sentLinked": "Sent as a link to the file",
     "limit": "Only 20 attachments fit in one message",
+    "over_one": "Remove {{count}} attachment to send. A message takes {{max}} at most.",
+    "over_other": "Remove {{count}} attachments to send. A message takes {{max}} at most.",
     "tooLarge": "These attachments are over 20 MB in all. Remove some to send.",
     "announceAdded": "{{name}} attached",
     "announceRemoved": "{{name}} removed",
@@ -673,6 +716,7 @@
     "sessionsEmptyProject": "No other sessions in this project",
     "sessionsEmptySearchInProject": "No sessions matching “{{query}}” in this project · Try ",
     "sessionsEmptyAll": "No matching sessions",
+    "sessionsSearchingArchived": "Searching archived sessions…",
     "sessionsKeysScope": "⇥ switch scope",
     "cannotReferenceCurrent": "Can’t reference the current session",
     "cannotReferenceType": "This session can’t be referenced",
@@ -882,6 +926,7 @@
     "worktreeLabel": "Start in a separate Git worktree",
     "worktreeHint": "Isolate edits on a new branch without touching the main checkout.",
     "startFailed": "Couldn’t start the delegated session on the target computer",
+    "startUnsure": "{{host}} did not answer in time, so the session may have been started. Look for it in the sidebar under {{host}}. If you delegate the same task again, Kettu picks up that session instead of starting a second one.",
     "localHostUnavailable": "Turn on Remote access on this computer so paired computers can delegate tasks to it.",
     "cancel": "Cancel",
     "confirm": "Confirm and delegate",

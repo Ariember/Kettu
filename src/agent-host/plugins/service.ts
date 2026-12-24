@@ -7,7 +7,7 @@
 // plugin host runs a script, from what `scripts` lists.
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { AgentId } from '@shared/agents'
 import type { HostSyncInstalledPlugin, HostSyncPluginItem } from '@shared/config-sync-bridge'
@@ -39,6 +39,7 @@ import {
   type PluginMemoryBackendInfo,
   type PluginMemoryBackendState,
 } from '@shared/plugin-memory'
+import { hostFetch } from '../network'
 import type { PluginPageParts } from '../plugin-runtime/call'
 import type { ChosenTarget } from '../plugin-runtime/chosen-place'
 import type { InstalledQuotaSource } from '../plugin-runtime/quota-source'
@@ -58,17 +59,12 @@ import {
 } from '@shared/plugin-bot-channels'
 import type { PluginSlotDecl } from '@shared/plugin-slots'
 import type { PluginActionDecl, PluginViewDecl } from '@shared/plugin-views'
-import {
-  isFolderProgram,
-  type InstalledProgramStatus,
-  type ProgramFirstStart,
-} from '@shared/plugin-native'
+import type { InstalledProgramStatus, ProgramFirstStart } from '@shared/plugin-native'
 import type { Platform } from '@shared/platform'
 import type { ListEdit } from '@shared/settings'
 import { HostError, notFound } from '../errors'
 import { t } from '../i18n'
 import { logText } from '../localized-error'
-import { pathKey } from '../paths'
 import { modeOf, type DownloadedFile } from '../marketplace/community'
 import {
   branchHead,
@@ -85,6 +81,8 @@ import type { NativePlugin } from '../plugin-runtime/native-programs'
 import { addedAccess, computePackageAccessDigests } from './access'
 import { activationOf } from './activation'
 import { PluginExtensions } from './added'
+import { addedAllowances, readAllowances } from './allowances'
+import { changedItems, type ChangedItem } from './changes'
 import {
   changeChannelKinds,
   changeControls,
@@ -94,6 +92,7 @@ import {
   recheckApproval,
 } from './controls'
 import { refusal } from './manifest'
+import { declaresLocalServer } from './local-servers'
 import { serverSpec } from './mcp'
 import { addressOf, requiredPlans, requirementsOf } from './requirements'
 import {
@@ -113,7 +112,8 @@ import {
   type PackageFile,
   type PluginPackage,
 } from './package'
-import { folderPaths } from './native-manifest'
+import { readLocalPackage, readPublished, type UnpackedArchives } from './local-package'
+import { pluginId } from './plugin-id'
 import { ProgramNeeded, ProgramShelf } from './program-shelf'
 import { fingerprintOf, RecallHold, type RecallSource } from './recall-hold'
 import {
@@ -129,6 +129,8 @@ import {
 } from './store'
 import { pluginUpdateReview } from './update-review'
 import { PluginSync, type PluginSyncResult } from './sync'
+
+export { pluginId }
 
 const TAR_LIMITS: TarLimits = {
   downloadBytes: 64 * 1024 * 1024,
@@ -166,7 +168,8 @@ export interface PluginWorkflowOrigin {
 
 export interface PluginsDeps {
   userDataPath: string
-  file: Pick<JsonFile<PluginsFile>, 'load' | 'save' | 'flush'>
+  file: Pick<JsonFile<PluginsFile>, 'load' | 'save' | 'flush'> &
+    Partial<Pick<JsonFile<PluginsFile>, 'flushWritten'>>
   log: LogFn
   appVersion: string
   /** The lists as their owner holds them now. */
@@ -216,6 +219,8 @@ export interface PluginsDeps {
   /** Whether low-risk unchanged-permission updates should auto-install; defaults to true. */
   autoUpdateSafeExtensions?(): boolean
   fetch?: typeof fetch
+  /** The unpacked copies of the .zip archives plugins are installed from. */
+  unpacked?: UnpackedArchives
   now?: () => number
   platform?: Platform
   /** Removes a plugin directory recursively; defaults to `fs/promises` `rm` with retries. */
@@ -274,6 +279,8 @@ interface Fetched {
   pkg: PluginPackage
   revision: string | null
   origin: string | null
+  /** Where it came from, when that is not what was asked for: the archive a copy was made of. */
+  source?: PluginSource
   /** Its programs as the listing gives them, with the build each came from. */
   listed?: MarketListing['native']
 }
@@ -302,38 +309,18 @@ function taken(
   })
 }
 
-/** A package from anywhere but a folder, whose programs are files of a release. */
-function readPublished(files: readonly PackageFile[], appVersion: string): PluginPackage {
-  const pkg = readPackage(files, appVersion)
-  if (pkg.contents.programs?.programs.some(isFolderProgram)) {
-    throw refusal(t('plugins.nativePathPublished'))
-  }
-  return pkg
-}
-
-function sourceKey(source: PluginSource, platform: Platform): string {
-  if (source.kind === 'local') {
-    const resolved = (platform === 'win32' ? path.win32 : path.posix).resolve(source.path)
-    return `local:${pathKey(resolved, platform)}`
-  }
-  if (source.kind === 'kettu') return `kettu:${source.id}`
-  const github = githubSource(source.url)
-  return github
-    ? `github:${github.owner}/${github.repo}/${github.path}`.toLowerCase()
-    : `github:${source.url}`
-}
-
-export function pluginId(
-  source: PluginSource,
-  platform: Platform = process.platform as Platform,
-): string {
-  return `p${createHash('sha256').update(sourceKey(source, platform)).digest('hex').slice(0, 12)}`
-}
-
 /** What a plugin was before a change, which goes back when the change fails. */
 interface PluginSnapshot extends Pick<
   PluginRecord,
-  'dir' | 'contents' | 'wasOn' | 'channelKinds' | 'added'
+  | 'dir'
+  | 'contents'
+  | 'wasOn'
+  | 'channelKinds'
+  | 'added'
+  | 'enabled'
+  | 'program'
+  | 'recall'
+  | 'recallsAccepted'
 > {
   skills: Map<string, MarketSkill>
   servers: Map<string, MarketServer>
@@ -355,11 +342,12 @@ export class PluginsService {
     string,
     {
       record: PluginRecord
-      skills: Map<string, MarketSkill>
-      servers: Map<string, MarketServer>
+      was: PluginSnapshot
       timer: ReturnType<typeof setTimeout> | null
     }
   >()
+  /** Changes that may install a plugin and are not done yet, their downloads included. */
+  private changing = 0
   private readonly now: () => number
   private readonly platform: Platform
   private readonly recalls: RecallHold
@@ -378,7 +366,7 @@ export class PluginsService {
         arch: deps.arch ?? process.arch,
         desktop: deps.desktop === true,
       },
-      fetch: deps.fetch ?? fetch,
+      fetch: deps.fetch ?? hostFetch,
       log: deps.log,
     })
     this.recalls = new RecallHold(deps.recalls ?? null, {
@@ -507,6 +495,11 @@ export class PluginsService {
   /** Whether a plugin is installed and on; its workflows cannot start a task while it is off. */
   on(id: string): boolean {
     return this.data?.plugins[id]?.enabled === true
+  }
+
+  /** Whether a kept MCP server is at the address on this computer that its plugin declares. */
+  declaresLocal(server: MarketServer): boolean {
+    return declaresLocalServer(server, this.data?.plugins ?? {})
   }
 
   /** The views of a plugin that is on and has a script; none otherwise. */
@@ -687,6 +680,7 @@ export class PluginsService {
    */
   private async withProgram<T>(change: () => Promise<T>): Promise<T> {
     const fetched: ProgramNeeded[] = []
+    this.changing++
     try {
       for (;;) {
         try {
@@ -698,6 +692,7 @@ export class PluginsService {
         }
       }
     } finally {
+      this.changing--
       // One that no change took is of no use any more.
       for (const needed of fetched) await this.shelf.release(needed)
     }
@@ -1038,6 +1033,11 @@ export class PluginsService {
     )
   }
 
+  /** Whether the plugin is on and declares a secret under this key, so its servers may get it. */
+  usesSecret(id: string, key: string): boolean {
+    return this.data?.plugins[id]?.enabled === true && this.declaresSecret(id, key)
+  }
+
   /** Sets a setting that is not a secret, to a value its declaration takes. */
   setSetting(id: string, key: string, value: unknown): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
@@ -1131,17 +1131,18 @@ export class PluginsService {
   }
 
   /** Fetches a package and holds it for the user's answer, or for that of the plan it goes with. */
-  private async plan(source: PluginSource, of: string | null): Promise<PluginPlan> {
-    const [fetched] = await Promise.all([this.fetch(source), this.deps.recalls?.fresh()])
+  private async plan(asked: PluginSource, of: string | null): Promise<PluginPlan> {
+    const [fetched] = await Promise.all([this.fetch(asked), this.deps.recalls?.fresh()])
+    const source = fetched.source ?? asked
     const file = await this.load()
     const id = pluginId(source, this.platform)
     const token = randomUUID()
     for (const [key, plan] of this.plans) {
       if (this.now() - plan.at >= PLAN_MS) this.plans.delete(key)
     }
-    const asked = [...this.plans].filter(([, plan]) => plan.of === null).map(([key]) => key)
+    const open = [...this.plans].filter(([, plan]) => plan.of === null).map(([key]) => key)
     if (of === null) {
-      for (const key of asked.slice(0, asked.length - MAX_PLANS + 1)) this.discard(key)
+      for (const key of open.slice(0, Math.max(0, open.length - MAX_PLANS + 1))) this.discard(key)
     }
     this.plans.set(token, { ...fetched, source, at: this.now(), of })
     const { skills } = await this.deps.settings()
@@ -1157,6 +1158,15 @@ export class PluginsService {
       recall: this.recalls.named({ ...fetched, source }, file.plugins[id]?.recallsAccepted),
       ...(programs ? { program: this.shelf.planned(programs, fetched.listed) } : {}),
     }
+  }
+
+  /** What an inspected package would add to the plugin in place, or change: see `changedItems`. */
+  async changes(token: string): Promise<ChangedItem[]> {
+    const plan = this.held(token, this.now())
+    const record = (await this.load()).plugins[pluginId(plan.source, this.platform)]
+    // One whose files cannot be read counts as holding none of it.
+    const files = record && (await readPackageFolder(this.packageDir(record)).catch(() => null))
+    return changedItems(record && files ? { contents: record.contents, files } : null, plan.pkg)
   }
 
   /** Forgets an inspected package the user did not install, with those it needs. */
@@ -1208,16 +1218,6 @@ export class PluginsService {
     const plan = this.held(token, asked)
     const id = pluginId(plan.source, this.platform)
     const file = await this.load()
-    // Installed again while its Undo waits: the kept folder is its folder again.
-    if (this.trash.has(id)) {
-      this.dropTrash(id)
-      if (file.pendingRemovals?.includes(id)) {
-        this.setPendingRemovals(
-          file,
-          file.pendingRemovals.filter((item) => item !== id),
-        )
-      }
-    }
     const before = file.plugins[id]
     const record = await this.put(id, plan.source, plan, before, false, false, acceptRecall)
     this.plans.delete(token)
@@ -1252,7 +1252,7 @@ export class PluginsService {
   private async uninstallLocked(id: string, undoable = false): Promise<void> {
     const record = await this.record(id)
     const file = await this.load()
-    const settings = undoable ? await this.deps.settings() : null
+    const was = undoable ? await this.snapshot(record) : null
     await this.deps.editSettings({
       skills: { remove: record.kept.skills },
       servers: { remove: record.kept.servers },
@@ -1261,31 +1261,16 @@ export class PluginsService {
     // Remove the persisted record and stop/clean up the runtime before touching the folder on
     // disk so a file lock (such as EBUSY/EPERM on Windows) never leaves the plugin half-uninstalled.
     delete file.plugins[id]
-    if (settings) {
+    if (was) {
       this.dropTrash(id)
-      const timer = setTimeout(() => void this.purge(id), UNINSTALL_UNDO_MS)
-      timer.unref?.()
-      this.trash.set(id, {
-        record,
-        skills: new Map(
-          settings.skills
-            .filter((item) => record.kept.skills.includes(item.id))
-            .map((item) => [item.id, item]),
-        ),
-        servers: new Map(
-          settings.servers
-            .filter((item) => record.kept.servers.includes(item.id))
-            .map((item) => [item.id, item]),
-        ),
-        timer,
-      })
+      this.trash.set(id, { record, was, timer: this.purgeLater(id) })
       if (!file.pendingRemovals?.includes(id)) {
         this.setPendingRemovals(file, [...(file.pendingRemovals ?? []), id])
       }
     }
     this.save()
-    await this.deps.removed?.(id, { keepSecrets: settings !== null })
-    if (!settings) await this.removePluginFolderLocked(id, file)
+    await this.deps.removed?.(id, { keepSecrets: was !== null })
+    if (!was) await this.removePluginFolderLocked(id, file)
   }
 
   /** Whether an uninstalled plugin can still be brought back. */
@@ -1293,16 +1278,27 @@ export class PluginsService {
     return this.trash.has(id)
   }
 
-  /** Brings back a plugin uninstalled within `UNINSTALL_UNDO_MS`, its items as they were. */
+  /**
+   * Brings back a plugin uninstalled within `UNINSTALL_UNDO_MS`, its items as they were. A failure
+   * leaves it uninstalled, and Undo there for the rest of its time.
+   */
   restore(id: string): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
       const entry = this.trash.get(id)
       if (!entry) throw new HostError('conflict', t('plugins.noRestore'))
       const file = await this.load()
       if (file.plugins[id]) throw new HostError('conflict', t('plugins.noRestore'))
-      const { record } = entry
+      const { was } = entry
+      // A copy, so that the next Undo starts from what this one did.
+      const record = structuredClone(entry.record)
       const files = await readPackageFolder(this.packageDir(record))
       const pkg = readPackage(files, this.deps.appVersion)
+      try {
+        await this.apply(record, pkg, was.dir, was)
+      } catch (error) {
+        await this.undo(record, null)
+        throw error
+      }
       this.dropTrash(id)
       file.plugins[id] = record
       if (file.pendingRemovals?.includes(id)) {
@@ -1311,12 +1307,6 @@ export class PluginsService {
           file.pendingRemovals.filter((item) => item !== id),
         )
       }
-      await this.apply(record, pkg, record.dir, {
-        skills: entry.skills,
-        servers: entry.servers,
-        wasOn: [...record.wasOn],
-        channelKinds: record.channelKinds,
-      })
       await this.recalls.settle(record)
       this.save()
       return this.installed(record)
@@ -1328,6 +1318,21 @@ export class PluginsService {
     if (!entry) return
     if (entry.timer) clearTimeout(entry.timer)
     this.trash.delete(id)
+  }
+
+  /**
+   * Starts the time Undo has. When it runs out while a change may be installing the plugin again,
+   * which can take a download's time, it starts over: what is kept is that install's if it
+   * succeeds, and Undo's if it fails.
+   */
+  private purgeLater(id: string): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      const entry = this.trash.get(id)
+      if (entry && this.changing > 0) entry.timer = this.purgeLater(id)
+      else void this.purge(id)
+    }, UNINSTALL_UNDO_MS)
+    timer.unref?.()
+    return timer
   }
 
   /** Undo ran out: the folder and the secrets kept for it go. */
@@ -1487,19 +1492,55 @@ export class PluginsService {
   setEnabled(id: string, enabled: boolean, acceptRecall?: string): Promise<InstalledKettuPlugin> {
     return this.withProgram(async () => {
       const record = await this.record(id)
-      if (enabled) {
-        await this.recalls.agree(record, acceptRecall)
-        const left = record.program
-        // One from a folder stays what the user agreed to until the plugin is reloaded.
-        if (!this.shelf.fromFolder(record.contents.programs)) {
-          record.program = (await this.takeProgram(record, [left])) ?? undefined
-          await this.dropPrograms(record, [left])
+      const was = await this.snapshot(record)
+      try {
+        if (enabled) {
+          await this.recalls.agree(record, acceptRecall)
+          // One from a folder stays what the user agreed to until the plugin is reloaded.
+          if (!this.shelf.fromFolder(record.contents.programs)) {
+            record.program = (await this.takeProgram(record, [was.program])) ?? undefined
+          }
         }
+        const changed = await this.setEnabledLocked(record, enabled)
+        const replaced = record.program?.dir !== was.program?.dir
+        if (changed || replaced) this.save()
+        // The file on disk names the program before until then, which goes only after it.
+        if (replaced && (await this.deps.file.flushWritten?.()) === false) {
+          throw new HostError('unavailable', t('plugins.notSaved'))
+        }
+      } catch (error) {
+        await this.switchBack(record, was)
+        throw error
       }
-      const changed = await this.setEnabledLocked(record, enabled)
-      if (changed) this.save()
+      await this.dropPrograms(record, [was.program])
       return this.installed(record)
     })
+  }
+
+  /** After a failed turn-on or turn-off: the record, its items and its program are as before. */
+  private async switchBack(record: PluginRecord, was: PluginSnapshot): Promise<void> {
+    const { program } = record
+    const switched = record.enabled !== was.enabled
+    record.enabled = was.enabled
+    record.program = was.program
+    record.wasOn = was.wasOn
+    if (was.recall) record.recall = was.recall
+    else delete record.recall
+    if (was.recallsAccepted) record.recallsAccepted = was.recallsAccepted
+    else delete record.recallsAccepted
+    if (switched) {
+      try {
+        await this.deps.editSettings({
+          skills: { put: [...was.skills.values()] },
+          servers: { put: [...was.servers.values()] },
+        })
+      } catch (error) {
+        this.deps.log('warn', `Could not switch back the items of ${record.id}: ${logText(error)}`)
+      }
+      this.deps.workflows.changed()
+    }
+    if (switched || program?.dir !== was.program?.dir) this.save()
+    await this.dropPrograms(record, [program])
   }
 
   /** 在串行队列锁内切换插件启停态，返回是否发生实际变更。 */
@@ -1551,6 +1592,19 @@ export class PluginsService {
     })
   }
 
+  /**
+   * Turns off at once what the list names, before any script or program starts. What else a recall
+   * does waits for the owner of the settings, and comes with `applyRecalls`.
+   */
+  holdRecalled(): Promise<void> {
+    return this.queued(async () => {
+      const records = Object.values((await this.load()).plugins)
+      if (!(await this.recalls.holdBack(records, (record) => this.touch(record)))) return
+      this.deps.workflows.changed()
+      this.save()
+    })
+  }
+
   /** Whether a recall keeps any plugin off. */
   anyRecalled(): boolean {
     return Object.values(this.data?.plugins ?? {}).some((record) => record.recall !== undefined)
@@ -1589,7 +1643,8 @@ export class PluginsService {
   /**
    * Looks for a newer version of each plugin from GitHub or the Kettu Marketplace, or of one.
    * A newer version is installed, and the one before kept to roll back to; one that adds a
-   * script or asks for more permissions waits for the user instead, with what it adds.
+   * script, asks for more permissions or lets agents do more without asking waits for the user
+   * instead, with what it adds.
    */
   async checkUpdates(only?: string): Promise<InstalledKettuPlugin[]> {
     const waiting: { id: string; needed: ProgramNeeded }[] = []
@@ -1739,7 +1794,13 @@ export class PluginsService {
         contents: record.contents,
         program: record.program,
       }
-      await this.apply(record, pkg, previous.dir)
+      const was = await this.snapshot(record)
+      try {
+        await this.apply(record, pkg, previous.dir)
+      } catch (error) {
+        await this.undo(record, was)
+        throw error
+      }
       recheckApproval(record, left.contents.permissions)
       record.program = previous.program
       record.revision = previous.revision
@@ -1802,7 +1863,11 @@ export class PluginsService {
     })
     const shown = record.held
     const waits =
-      added.script || added.permissions.length > 0 || added.servers.length > 0 || added.native
+      added.script ||
+      added.permissions.length > 0 ||
+      added.servers.length > 0 ||
+      added.native ||
+      added.allows !== undefined
     const serverApproved = (srv: PluginHeldServer): boolean => {
       const prev = (shown?.servers ?? []).find((item) => item.name === srv.name)
       return (
@@ -1824,7 +1889,8 @@ export class PluginsService {
       (added.script && !shown.script) ||
       added.permissions.some((item) => !shown.permissions.includes(item)) ||
       added.servers.some((srv) => !serverApproved(srv)) ||
-      !nativeApproved
+      !nativeApproved ||
+      addedAllowances(shown.allows ?? [], added.allows ?? []).length > 0
     if (waits && (!agreed || unapproved)) {
       record.held = {
         version: fetched.pkg.contents.version,
@@ -1835,6 +1901,7 @@ export class PluginsService {
         ...(added.servers.length > 0 ? { servers: added.servers } : {}),
         ...(added.native ? { native: true } : {}),
         ...(added.native && added.nativeDigest ? { nativeDigest: added.nativeDigest } : {}),
+        ...(added.allows ? { allows: added.allows } : {}),
         foundAt: shown?.revision === fetched.revision ? shown.foundAt : this.now(),
       }
       record.availableUpdate = null
@@ -1893,7 +1960,8 @@ export class PluginsService {
   /**
    * Writes a fetched package as the plugin's version in place and brings its items in line.
    * With `keep`, the version before stays on disk to roll back to; a failure leaves the plugin
-   * as it was, and a first install that fails leaves nothing.
+   * as it was, and a first install that fails leaves nothing. One installed again while its Undo
+   * waits takes over the folder kept for it, and Undo ends only once that succeeded.
    */
   private async put(
     id: string,
@@ -1907,7 +1975,8 @@ export class PluginsService {
     const accepted = await this.refuseRecalled(source, fetched, before, acceptRecall)
     const was = before ? await this.snapshot(before) : null
     const file = await this.load()
-    if (!before && file.pendingRemovals?.includes(id)) {
+    const undoable = this.trash.has(id)
+    if (!before && !undoable && file.pendingRemovals?.includes(id)) {
       try {
         await this.removeDir(this.folderOf(id))
         this.setPendingRemovals(
@@ -1939,7 +2008,7 @@ export class PluginsService {
       await this.apply(record, fetched.pkg, dir)
     } catch (error) {
       await this.undo(record, was)
-      if (before && program && !had.includes(program)) {
+      if ((before || undoable) && program && !had.includes(program)) {
         await this.removePackageDirLocked(id, program.dir, file)
       }
       try {
@@ -1965,6 +2034,7 @@ export class PluginsService {
     const stale = record.previous?.dir
     record.previous = keep && old ? old : null
     record.program = program ?? undefined
+    record.source = source
     record.revision = fetched.revision
     record.origin = fetched.origin
     record.held = null
@@ -1975,6 +2045,7 @@ export class PluginsService {
     else record.updatedAt = this.now()
     if (accepted.length > 0) record.recallsAccepted = [...new Set(accepted)]
     file.plugins[id] = record
+    this.dropTrash(id)
     // A version the recall does not name lets go of a plugin the one before kept off.
     await this.recalls.settle(record)
     if (file.pendingRemovals) {
@@ -1996,7 +2067,7 @@ export class PluginsService {
     return record
   }
 
-  /** Captures a plugin's package pointer and per-item user settings before an update mutates them. */
+  /** Captures a plugin's package pointer and per-item user settings before a change mutates them. */
   private async snapshot(record: PluginRecord): Promise<PluginSnapshot> {
     const settings = await this.deps.settings()
     const prefix = `plugin:${record.id}:`
@@ -2029,10 +2100,17 @@ export class PluginsService {
       wasOn: [...record.wasOn],
       channelKinds,
       added: record.added,
+      enabled: record.enabled,
+      program: record.program,
+      recall: record.recall && { ...record.recall },
+      recallsAccepted: record.recallsAccepted,
     }
   }
 
-  /** After a failed change: the version before is applied again, or a first install removed. */
+  /**
+   * After a failed change: the version before is applied again, or a first install removed, but for
+   * the folder when Undo still needs it.
+   */
   private async undo(record: PluginRecord, was: PluginSnapshot | null): Promise<void> {
     try {
       if (was) {
@@ -2046,9 +2124,12 @@ export class PluginsService {
         servers: { remove: record.kept.servers },
       })
       await this.deps.workflows.remove(record.id)
-      await rm(this.folderOf(record.id), RM_DIR)
+      if (!this.trash.has(record.id)) await rm(this.folderOf(record.id), RM_DIR)
     } catch (error) {
       this.deps.log('warn', `Could not undo a change to the plugin ${record.id}: ${logText(error)}`)
+    } finally {
+      // A workflow put back has a new id, and what could not be put back is kept as it is now.
+      if (was) this.save()
     }
   }
 
@@ -2062,7 +2143,7 @@ export class PluginsService {
     record: PluginRecord,
     pkg: PluginPackage,
     dir: string,
-    restore?: Omit<PluginSnapshot, 'dir' | 'contents' | 'added'>,
+    restore?: Pick<PluginSnapshot, 'skills' | 'servers' | 'wasOn' | 'channelKinds'>,
   ): Promise<void> {
     const { id } = record
     const root = this.packageDir({ id, dir })
@@ -2175,15 +2256,8 @@ export class PluginsService {
   /** A source's package, read and checked. */
   private async fetch(source: PluginSource): Promise<Fetched> {
     if (source.kind === 'local') {
-      const info = await stat(source.path).catch(() => null)
-      if (!info?.isDirectory()) {
-        throw notFound(t('marketSkills.notFolder', { folder: source.path }))
-      }
-      // Its programs are no part of the package, and may be larger than one.
-      const manifest = await readFile(path.join(source.path, MANIFEST_FILE), 'utf8').catch(() => '')
-      const skip = folderPaths(manifest)
-      const files = await readPackageFolder(source.path, PACKAGE_LIMITS, true, skip)
-      return { pkg: readPackage(files, this.deps.appVersion), revision: null, origin: null }
+      const read = await readLocalPackage(source, this.deps.appVersion, this.deps.unpacked)
+      return { ...read, revision: null, origin: null }
     }
     if (source.kind === 'kettu') {
       const { listing, files } = await this.deps.kettu(source.id)
@@ -2338,7 +2412,10 @@ export class PluginsService {
   load(): Promise<PluginsFile> {
     if (this.data) return Promise.resolve(this.data)
     this.loading ??= this.deps.file.load().then(
-      (file) => (this.data = file),
+      async (file) => {
+        await readAllowances(Object.values(file.plugins), (record) => this.packageDir(record))
+        return (this.data = file)
+      },
       (error: unknown) => {
         this.deps.log('warn', `Could not read the installed plugins: ${(error as Error).message}`)
         return (this.data = emptyPluginsFile())

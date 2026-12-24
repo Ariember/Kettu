@@ -3,6 +3,16 @@
 // and nothing done for real: a wake comes as the harness's clock advances, what would show or open
 // is recorded, and other plugins are functions you give.
 
+import {
+  checkRelative,
+  optionalText,
+  options as optionsOf,
+  PATH_CHARS,
+  pathOf,
+  segments,
+  text,
+} from './checks.mjs'
+
 const EVERY = /^([1-9]\d{0,5})(m|h)$/
 const MINUTE = 60_000
 const YEAR = 366 * 86_400_000
@@ -104,10 +114,12 @@ export function backgroundCalls({ entry, clock, need, emit, takeClick, opened, o
 
   /** @type {Record<string, (...args: any[]) => any>} */
   const api = {
-    'background.schedule': (rawName, when) => {
+    'background.schedule': (rawName, given) => {
       need('background')
       const name = scheduleName(rawName)
-      if ((when?.every === undefined) === (when?.at === undefined)) {
+      /** @type {Record<string, any>} */
+      const when = optionsOf(given, ['every', 'at'], 'When to wake')
+      if ((when.every === undefined) === (when.at === undefined)) {
         throw new Error('Give either every, such as { every: "15m" }, or at, a time to wake once')
       }
       if (when.every !== undefined) {
@@ -139,29 +151,39 @@ export function backgroundCalls({ entry, clock, need, emit, takeClick, opened, o
     'system.available': () => available,
     'system.notify': (notice) => {
       system('notify', 'system.notify')
-      const { title, body = '', id = `notice-${nextNotice++}`, onClick } = notice ?? {}
-      if (typeof title !== 'string' || title.trim() === '' || title.length > 120) {
-        throw new Error('title must be 1 to 120 characters')
-      }
-      if (typeof body !== 'string' || body.length > 500) {
-        throw new Error('body must be at most 500 characters')
+      const o = optionsOf(notice, ['title', 'body', 'id', 'kind', 'onClick'], 'A notification')
+      const title = text(o, 'title', 120)
+      const body = optionalText(o, 'body', 500) ?? ''
+      const id = optionalText(o, 'id', 64) ?? `notice-${nextNotice++}`
+      const kind = optionalText(o, 'kind', 40)
+      const { onClick } = o
+      const kinds = (entry.slots ?? []).filter(
+        (/** @type {any} */ item) => item.slot === 'notice.kind',
+      )
+      if (kind !== undefined && !kinds.some((/** @type {any} */ item) => item.id === kind)) {
+        throw new Error(`${kind} is not a kind of notification in the manifest`)
       }
       const at = notices.findIndex((item) => item.id === id)
       if (at >= 0) notices.splice(at, 1)
-      notices.push({ title, body, id, ...(onClick === undefined ? {} : { onClick }) })
+      if (kind !== undefined && options.kindsOff?.includes(kind)) return { id, shown: false }
+      notices.push({
+        title,
+        body,
+        id,
+        ...(kind === undefined ? {} : { kind }),
+        ...(onClick === undefined ? {} : { onClick }),
+      })
       return { id, shown: true }
     },
     'system.open': (target) => {
       system('open', 'system.open')
       const what = typeof target === 'string' ? addressOf(target) : target
       if (typeof what === 'object') {
-        const { project, path } = what ?? {}
-        if (typeof project !== 'string' || typeof path !== 'string' || !path) {
-          throw new Error('What to open takes a project and a path in it')
-        }
-        if (/^(?:[\\/]|[A-Za-z]:)/.test(path) || path.split(/[\\/]/).includes('..')) {
-          throw new Error('path must name a file inside the project, relative to its folder')
-        }
+        const place = optionsOf(what, ['project', 'path'], 'What to open')
+        text(place, 'project', PATH_CHARS)
+        const path = pathOf(place)
+        checkRelative(path, false)
+        if (segments(path, false).length === 0) throw new Error('path must name a file or folder')
       }
       const clicked = takeClick()
       if (!clicked && clock.now - actedAt > ACTION_MS) {

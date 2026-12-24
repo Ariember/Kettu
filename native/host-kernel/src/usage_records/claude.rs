@@ -17,7 +17,7 @@ use crate::usage_records::common::{
     parse_iso_ms, parse_json_line,
 };
 use crate::usage_records::stream::{
-    StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
+    LogEnd, StreamEvent, parse_max_inflated, parse_optional_cursor, stream_log_lines,
 };
 
 const TOTAL_PREFIX: &[u8] = b"{\"type\":\"cost-state\"";
@@ -323,7 +323,7 @@ pub(crate) fn scan_claude_log_sync(
         &request.path,
         cursor,
         max_inflated,
-        false,
+        LogEnd::CompleteLines,
         cancelled,
         |event| match event {
             StreamEvent::Start { meta, resumed } => {

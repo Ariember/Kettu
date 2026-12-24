@@ -23,6 +23,7 @@
     "stop": "停止",
     "send": "发送",
     "historyFailed": "无法加载更早的输入，按 ↑ 重试。",
+    "sendUnsure": "不确定是否已送达，正在确认，内容先留在这里。",
     "waitForStart": "等 {{agent}} 启动后再发送",
     "stopTooltip": "停止 <shortcut>{{shortcut}}</shortcut>",
     "queueTooltip": "排队 <shortcut>{{shortcut}}</shortcut>",
@@ -57,6 +58,22 @@
       "xhigh": "极高",
       "max": "最高"
     },
+    "optionNames": {
+      "mode": "模式",
+      "agent": "智能体",
+      "verbosity": "详细程度",
+      "contextWindow": "上下文窗口"
+    },
+    "choices": {
+      "default": "默认",
+      "auto": "自动",
+      "standard": "标准",
+      "normal": "普通",
+      "fast": "快速",
+      "none": "无",
+      "on": "开",
+      "off": "关"
+    },
     "fastMode": "快速模式",
     "followsAgent": "跟随 {{agent}}",
     "followsAgentOn": "跟随 {{agent}} · 开",
@@ -76,6 +93,9 @@
     "effortHint": "强度越高，思考越久，消耗的套餐额度也越多 · {{shortcut}}",
     "effortUnsupported": "当前模型不支持",
     "effortUnsupportedHint": "当前模型不支持调整思考强度。",
+    "effortDefault": "智能体的默认值",
+    "effortUnknown": "智能体的默认值",
+    "effortUnknownHint": "这个模型的思考强度由 OpenCode 决定，用它开过一次会话后就会显示在这里。",
     "customizeEffortAppearance": "外观设置…",
     "modelSettings": "模型设置",
     "speed": "速度",
@@ -99,6 +119,8 @@
     "stripRoleWithAgent": "从下一条消息起由 {{agent}} 以角色「{{role}}」接手。",
     "stripRoleExit": "从下一条消息起退出角色「{{role}}」，恢复纯模型对话。",
     "stripRoleExitWithAgent": "从下一条消息起退出角色「{{role}}」，由 {{agent}} 接手。",
+    "cannotUseProvider": "{{agent}} 不能使用 {{provider}}，会改用为它设置的服务商或登录。",
+    "leavesProvider": "{{agent}} 会使用它自己的服务商或登录，不再使用 {{provider}}。",
     "carryoverNote": "对话内容会带过去",
     "cacheRebuildNote": "prompt cache 将重新建立",
     "summarize": "先总结再接着做",
@@ -163,7 +185,22 @@
     "noModelNamed": "没有「{{query}}」",
     "noModelNamedHint": "已添加的服务商里都没有它。",
     "findProvider": "找能用它的服务商",
-    "retrying": "正在重试"
+    "retrying": "正在重试",
+    "refresh": {
+      "label": "刷新模型",
+      "reading": "正在读取模型…",
+      "later": "{{agent}} 正在工作，空闲后会刷新模型。",
+      "unread": "没能从 {{agent}} 读到模型。用它开始一个会话后再试。"
+    },
+    "newer": {
+      "text": "更新到 {{agent}} {{version}} 可能会有新模型",
+      "updating": "正在更新 {{agent}}…",
+      "update": "更新"
+    },
+    "needSession": {
+      "text": "打开一个 {{agent}} 会话后会出现新模型",
+      "open": "打开会话"
+    }
   },
   "heldOutside": {
     "strip": "这个会话正开在终端里。在那边输入 /exit 退出后，它的对话会同步到这里。"
@@ -322,10 +359,13 @@
       "waiting": "等首 token",
       "generating": "生成",
       "seconds": "{{seconds}} 秒",
+      "generationOnly": "只算生成",
       "sessionAverage": "本会话均速",
+      "firstTokenAverage": "平均等首 token",
+      "firstTokenAverageValue_other": "{{seconds}} 秒 · {{count}} 次请求",
       "average_other": "{{rate}} tok/s · {{count}} 次请求",
       "averageApprox_other": "约 {{rate}} tok/s · {{count}} 次请求",
-      "explain": "每次请求输出的 tokens（含思考）除以从发出到最后一个 token 的用时，等首 token 的时间也算在内。大数字是本轮按用时加权的平均。"
+      "explain": "每次请求输出的 tokens（含思考）除以从发出到最后一个 token 的用时，等首 token 的时间也算在内。大数字是本轮按用时加权的平均。“只算生成”不含这段等待，也不含其中没显示出来的思考。"
     },
     "contextShort": "<word>上下文</word> {{percent}}%",
     "contextPendingShort": "<word>上下文</word> —",
@@ -357,7 +397,7 @@
         "idle": "空闲",
         "starting": "启动中…",
         "signIn": "需要登录",
-        "byAgent": "由智能体运行"
+        "byAgent": "由智能体自己运行"
       },
       "tools_other": "{{count}} 个工具",
       "perTurn": "每轮约 {{tokens}} token",
@@ -393,6 +433,7 @@
     "sentAsLink": "{{agent}} 不接受图片，会收到文件链接，可用它自己的工具打开。",
     "sentLinked": "以文件链接发送",
     "limit": "一条消息最多带 20 个附件",
+    "over_other": "先移除 {{count}} 个附件才能发送，一条消息最多带 {{max}} 个",
     "tooLarge": "这些附件合计超过 20 MB，移除一些后才能发送。",
     "announceAdded": "已添加 {{name}}",
     "announceRemoved": "已移除 {{name}}",
@@ -630,6 +671,7 @@
     "sessionsEmptyProject": "本项目还没有别的会话",
     "sessionsEmptySearchInProject": "没有标题或项目含「{{query}}」的会话 · 试试切到",
     "sessionsEmptyAll": "没有匹配的会话",
+    "sessionsSearchingArchived": "正在搜索已归档的会话…",
     "sessionsKeysScope": "⇥ 切换范围",
     "cannotReferenceCurrent": "不能引用当前会话",
     "cannotReferenceType": "此会话无法引用",
@@ -832,6 +874,7 @@
     "worktreeLabel": "在独立 Git Worktree 中启动",
     "worktreeHint": "在新分支中隔离修改，不影响主工作区。",
     "startFailed": "未能在目标电脑上启动派发会话",
+    "startUnsure": "{{host}} 没有及时响应，会话可能已经启动。可以在侧边栏的 {{host}} 下查看。原样再派发一次，Kettu 会接回那个会话，不会另开一个。",
     "localHostUnavailable": "请先在本机开启远程访问，其他已配对电脑才能向本机派发任务。",
     "cancel": "取消",
     "confirm": "确认并派发",

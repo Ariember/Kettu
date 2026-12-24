@@ -14,6 +14,7 @@ use crate::worktrees::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -34,6 +35,7 @@ const LIGHTWEIGHT_AGENT_CONFIG_DIRS: &[&str] = &[
     ".codex",
     ".gemini",
     ".kilo",
+    ".deveco",
     ".cursor",
     ".qwen",
     ".pi",
@@ -47,7 +49,10 @@ const LIGHTWEIGHT_AGENT_CONFIG_DIRS: &[&str] = &[
     ".vibe",
 ];
 
-fn is_lightweight_agent_config_dir(name: &str) -> bool {
+fn is_copied(name: &str, win_share_mode: bool) -> bool {
+    if !win_share_mode {
+        return name == ".agents";
+    }
     LIGHTWEIGHT_AGENT_CONFIG_DIRS
         .iter()
         .any(|dir| name.eq_ignore_ascii_case(dir))
@@ -85,12 +90,57 @@ pub(crate) struct SharePlainEntriesInput {
     pub(crate) agent_dir_copy_limits: Option<AgentDirCopyLimitsInput>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AgentDirCopy {
+    path: String,
+    source: String,
+    digest: String,
+}
+
+// Match digestOf in agent-copies.ts, including JSON quoting and UTF-16 ordering.
+// Never follow a link or hash more data than the copy budget permits.
+fn agent_digest(root: &Path) -> Option<String> {
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    let mut remaining = DEFAULT_AGENT_DIR_MAX_BYTES;
+    let mut lines = Vec::new();
+    while let Some((dir, prefix)) = stack.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if is_symlink_or_junction(&path, &meta) {
+                continue;
+            }
+            let name = format!("{prefix}{}", entry.file_name().to_str()?);
+            if meta.is_dir() {
+                stack.push((path, format!("{name}/")));
+            } else if meta.is_file() {
+                if lines.len() >= DEFAULT_AGENT_DIR_MAX_FILES || meta.len() > remaining {
+                    return None;
+                }
+                let mut hash = Sha256::new();
+                let bytes =
+                    io::copy(&mut File::open(path).ok()?.take(remaining + 1), &mut hash).ok()?;
+                remaining = remaining.checked_sub(bytes)?;
+                lines.push(format!(
+                    "{:x} {}",
+                    hash.finalize(),
+                    serde_json::to_string(&name).ok()?
+                ));
+            }
+        }
+    }
+    lines.sort_by(|a, b| cmp_utf16(a, b));
+    Some(format!("{:x}", Sha256::digest(lines.join("\n").as_bytes())))
+}
+
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SharePlainEntriesOutput {
     pub(crate) linked: Vec<String>,
     pub(crate) copied: Vec<String>,
     pub(crate) failed: Vec<String>,
+    pub(crate) agent_copies: Vec<AgentDirCopy>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -110,6 +160,8 @@ pub(crate) struct CountExtraFilesInput {
     pub(crate) platform: String,
     #[serde(default)]
     pub(crate) shared_root: Option<SharedRootInput>,
+    #[serde(default)]
+    pub(crate) agent_copies: Vec<AgentDirCopy>,
     #[serde(default)]
     pub(crate) share_mode: Option<String>,
 }
@@ -302,38 +354,50 @@ fn share_dir_entries(
             continue;
         }
 
-        let res: io::Result<()> = if win_share_mode {
-            if is_lightweight_agent_config_dir(&name) {
-                match share_lightweight_agent_dir_windows(
-                    &src,
-                    &dst,
-                    is_link,
-                    is_dir,
-                    canonical_project_root,
-                    is_windows,
-                    limits,
-                    &mut out.warnings,
-                ) {
-                    Ok(AgentShareOutcome::Copied) => {
-                        out.copied.push(dst);
-                        continue;
-                    }
-                    Ok(AgentShareOutcome::Linked) => {
-                        out.linked.push(dst);
-                        continue;
-                    }
-                    Ok(AgentShareOutcome::Handled) => continue,
-                    Ok(AgentShareOutcome::NotDir) => {}
-                    Err(err) => {
+        if is_copied(&name, win_share_mode) {
+            match share_lightweight_agent_dir(
+                &src,
+                &dst,
+                is_link,
+                is_dir,
+                canonical_project_root,
+                is_windows,
+                win_share_mode,
+                limits,
+                &mut out.warnings,
+            ) {
+                Ok(AgentShareOutcome::Copied) => {
+                    if let Some(digest) = agent_digest(Path::new(&dst)) {
+                        out.agent_copies.push(AgentDirCopy {
+                            path: dst.clone(),
+                            source: src,
+                            digest,
+                        });
+                    } else {
                         out.warnings.push(format!(
-                            "Could not share {src} into {dst}: {}",
-                            os_error_code(&err)
+                            "Could not fingerprint copied agent directory {dst}"
                         ));
-                        out.failed.push(src);
-                        continue;
                     }
+                    out.copied.push(dst);
+                    continue;
+                }
+                Ok(AgentShareOutcome::Linked) => {
+                    out.linked.push(dst);
+                    continue;
+                }
+                Ok(AgentShareOutcome::Handled) => continue,
+                Ok(AgentShareOutcome::NotDir) => {}
+                Err(err) => {
+                    out.warnings.push(format!(
+                        "Could not share {src} into {dst}: {}",
+                        os_error_code(&err)
+                    ));
+                    out.failed.push(src);
+                    continue;
                 }
             }
+        }
+        let res: io::Result<()> = if win_share_mode {
             if is_dir {
                 create_directory_junction(&src, &dst).map(|()| {
                     out.linked.push(dst.clone());
@@ -369,13 +433,14 @@ enum AgentShareOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn share_lightweight_agent_dir_windows(
+fn share_lightweight_agent_dir(
     src: &str,
     dst: &str,
     is_link: bool,
     is_dir: bool,
     canonical_project_root: &str,
     is_windows: bool,
+    win_share_mode: bool,
     limits: ResolvedAgentDirCopyLimits,
     warnings: &mut Vec<String>,
 ) -> io::Result<AgentShareOutcome> {
@@ -421,6 +486,7 @@ fn share_lightweight_agent_dir_windows(
         AgentDirCopyPlan::Ok {
             dirs,
             files,
+            outside,
             skipped_symlinks,
         } => {
             warnings.extend(skipped_symlinks);
@@ -442,6 +508,14 @@ fn share_lightweight_agent_dir_windows(
                         fs::create_dir_all(parent)?;
                     }
                     copy_file_excl(Path::new(&file.src), Path::new(&target_file))?;
+                }
+                if !win_share_mode {
+                    for link in outside {
+                        let target = link.rel_parts.iter().fold(dst.to_owned(), |dir, part| {
+                            join_path(&dir, part, is_windows)
+                        });
+                        create_posix_style_symlink(&link.src, &target)?;
+                    }
                 }
                 Ok(())
             })();
@@ -470,6 +544,7 @@ enum AgentDirCopyPlan {
     Ok {
         dirs: Vec<Vec<String>>,
         files: Vec<PlannedAgentFile>,
+        outside: Vec<PlannedAgentFile>,
         skipped_symlinks: Vec<String>,
     },
     Exceeded {
@@ -481,6 +556,7 @@ enum AgentDirCopyPlan {
 struct AgentPlanState {
     dirs: Vec<Vec<String>>,
     files: Vec<PlannedAgentFile>,
+    outside: Vec<PlannedAgentFile>,
     skipped_symlinks: Vec<String>,
     total_bytes: u64,
     total_files: usize,
@@ -501,6 +577,7 @@ fn plan_agent_dir_copy(
     let mut state = AgentPlanState {
         dirs: Vec::new(),
         files: Vec::new(),
+        outside: Vec::new(),
         skipped_symlinks: Vec::new(),
         total_bytes: 0,
         total_files: 0,
@@ -524,6 +601,7 @@ fn plan_agent_dir_copy(
     AgentDirCopyPlan::Ok {
         dirs: state.dirs,
         files: state.files,
+        outside: state.outside,
         skipped_symlinks: state.skipped_symlinks,
     }
 }
@@ -577,8 +655,12 @@ fn walk_agent_dir(
             };
             if !inside_root(canonical_project_root, &resolved, is_windows) {
                 state.skipped_symlinks.push(format!(
-                    "Skipped symlink {child_src} -> {resolved} resolving outside project root {canonical_project_root}."
+                    "Did not copy symlink {child_src} -> {resolved} resolving outside project root {canonical_project_root}."
                 ));
+                state.outside.push(PlannedAgentFile {
+                    src: resolved,
+                    rel_parts: child_rel,
+                });
                 continue;
             }
             if has_dot_git_segment(canonical_project_root, &resolved, is_windows) {
@@ -916,7 +998,8 @@ fn same_file_content(file_a: &Path, file_b: &Path) -> bool {
     true
 }
 
-fn is_unmodified_windows_shared_copy(
+fn is_unmodified_shared_copy(
+    win_share_mode: bool,
     file_path: &str,
     shared_root: &SharedRootInput,
     repository_paths: &[String],
@@ -929,7 +1012,7 @@ fn is_unmodified_windows_shared_copy(
     let mut eligible = false;
     let mut cur = target_dir;
     for (depth, seg) in parts.iter().enumerate() {
-        if depth + 1 == parts.len() || is_lightweight_agent_config_dir(seg) {
+        if (win_share_mode && depth + 1 == parts.len()) || is_copied(seg, win_share_mode) {
             eligible = true;
             break;
         }
@@ -976,9 +1059,14 @@ pub(crate) fn count_container_extra_files(
         .collect();
 
     let mut count = 0usize;
-    let mut stack = vec![container_root];
+    let copies: std::collections::HashMap<_, _> = req
+        .agent_copies
+        .iter()
+        .map(|copy| (path_key(&copy.path, is_windows), copy))
+        .collect();
+    let mut stack = vec![(container_root, None::<&AgentDirCopy>)];
 
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, in_copy)) = stack.pop() {
         if count >= MAX_CONTAINER_EXTRA_FILES {
             break;
         }
@@ -1004,15 +1092,36 @@ pub(crate) fn count_container_extra_files(
                 continue;
             }
             if info.is_dir() {
-                stack.push(target);
+                let copy = in_copy.or_else(|| copies.get(&path_key(&target, is_windows)).copied());
+                if in_copy.is_none()
+                    && let Some(copy) = copy
+                    && agent_digest(target_path).as_deref() == Some(&copy.digest)
+                {
+                    continue;
+                }
+                stack.push((target, copy));
                 continue;
             }
             if !info.is_file() {
                 continue;
             }
-            if win_share_mode
-                && let Some(shared) = req.shared_root.as_ref()
-                && is_unmodified_windows_shared_copy(&target, shared, &resolved_repos, is_windows)
+            if let Some(copy) = in_copy
+                && let Some(parts) = relative_segments_inside(&copy.path, &target, is_windows)
+                && same_file_content(
+                    target_path,
+                    &Path::new(&copy.source).join(parts.iter().collect::<std::path::PathBuf>()),
+                )
+            {
+                continue;
+            }
+            if let Some(shared) = req.shared_root.as_ref()
+                && is_unmodified_shared_copy(
+                    win_share_mode,
+                    &target,
+                    shared,
+                    &resolved_repos,
+                    is_windows,
+                )
             {
                 continue;
             }
@@ -1164,6 +1273,7 @@ mod tests {
                 container_root: container.to_string_lossy().into_owned(),
                 repository_paths: vec![container_repo_a.to_string_lossy().into_owned()],
                 platform: if is_win { "win32" } else { "linux" }.to_string(),
+                agent_copies: shared.agent_copies.clone(),
                 shared_root: Some(SharedRootInput {
                     source_dir: ws.to_string_lossy().into_owned(),
                     target_dir: container.to_string_lossy().into_owned(),
@@ -1183,6 +1293,7 @@ mod tests {
                 container_root: container.to_string_lossy().into_owned(),
                 repository_paths: vec![container_repo_a.to_string_lossy().into_owned()],
                 platform: if is_win { "win32" } else { "linux" }.to_string(),
+                agent_copies: shared.agent_copies.clone(),
                 shared_root: Some(SharedRootInput {
                     source_dir: ws.to_string_lossy().into_owned(),
                     target_dir: container.to_string_lossy().into_owned(),

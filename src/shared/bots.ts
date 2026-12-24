@@ -14,7 +14,8 @@ import {
   type BotTurnAccess,
   type PluginBotChannelRole,
 } from './bot-channel-roles'
-import type { BotDelivery } from './bot-delivery'
+import type { BotPendingResume, BotRepeatable } from './bot-resume'
+import type { BotDelivery, BotDeliveryGoesOn } from './bot-delivery'
 import type { BotHandoffAsk } from './bot-handoff-ask'
 import {
   BOT_WEBHOOK_CAUSES,
@@ -25,6 +26,9 @@ import {
   type BotWebhookCause,
 } from './bot-webhook-answers'
 import type { BotChatPage, BotPageCursor } from './bot-paging'
+import type { BotRelocationInfo } from './bot-relocation'
+import type { BotWorker } from './bot-worker'
+import type { WorktreeInspection } from './git'
 import type { HostTargetProject } from './host-dispatch'
 import type { MediaFile, MediaGrant } from './media'
 import {
@@ -52,7 +56,7 @@ import {
   isPermissionScope,
   isTimeLimit,
   type PermissionScope,
-  type RoutineReportPolicy,
+  type RoutineRequestSource,
   type TimeLimitMinutes,
 } from './routines'
 import type {
@@ -63,6 +67,9 @@ import type {
   SessionInterrupted,
   StopReason,
 } from './thread'
+
+export { normalizeBotRelocation, type BotRelocationInfo } from './bot-relocation'
+import { cutText } from './whole-text'
 
 /** The twelve flat origami animals a preset avatar draws (never an agent vendor's logo). */
 export const BOT_AVATAR_PRESETS = [
@@ -969,30 +976,6 @@ export function botSyncMode(bot: Pick<Bot, 'syncMode'> | null | undefined): BotS
 }
 
 /**
- * Recorded on the former Home Host when another computer explicitly took over a single-host Bot.
- * The old local copy is paused and excluded from sync exports so it never splits or overwrites
- * the new Home Host, while keeping local history intact until the user deletes it.
- */
-export interface BotRelocationInfo {
-  hostId: string | null
-  hostName: string | null
-  at: number
-}
-
-/** Normalizes persisted relocation metadata from untrusted JSON. */
-export function normalizeBotRelocation(raw: unknown): BotRelocationInfo | undefined {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
-  const o = raw as Record<string, unknown>
-  const at = typeof o.at === 'number' && Number.isFinite(o.at) && o.at > 0 ? o.at : 0
-  if (!at) return undefined
-  const hostId = typeof o.hostId === 'string' && o.hostId.trim().length > 0 ? o.hostId.trim() : null
-  const hostName =
-    typeof o.hostName === 'string' && o.hostName.trim().length > 0 ? o.hostName.trim() : null
-  if (!hostId && !hostName) return undefined
-  return { hostId, hostName, at }
-}
-
-/**
  * True when a local Bot has no conversations, grants, external channels, webhooks, or recorded
  * work yet (characteristic of a blank clone created by older persona sync).
  */
@@ -1100,14 +1083,14 @@ export const BOT_HANDOFF_TITLE_CHARS = 80
 /** A hand-off's title: the one given, or else the first line of what was asked. */
 export function botHandoffTitle(title: string | null | undefined, text: string): string {
   const given = title?.replace(/\s+/g, ' ').trim()
-  if (given) return given.slice(0, BOT_HANDOFF_TITLE_CHARS)
+  if (given) return cutText(given, BOT_HANDOFF_TITLE_CHARS)
   const line =
     text
       .split('\n')
       .map((part) => part.trim())
       .find(Boolean) ?? ''
   return line.length > BOT_HANDOFF_TITLE_CHARS
-    ? `${line.slice(0, BOT_HANDOFF_TITLE_CHARS - 1)}…`
+    ? `${cutText(line, BOT_HANDOFF_TITLE_CHARS - 1)}…`
     : line
 }
 
@@ -1660,7 +1643,7 @@ export function botChannelChat(
 }
 
 function cleanChatText(value: unknown, max: number): string {
-  return typeof value === 'string' ? value.trim().slice(0, max) : ''
+  return typeof value === 'string' ? cutText(value.trim(), max) : ''
 }
 
 function parseBotChatChannel(raw: unknown): BotChatChannel | null {
@@ -1776,6 +1759,8 @@ export interface Bot {
   /** Unique lowercase handle used for @mentions and external channel routing. */
   handle: string
   description: string
+  /** The description was emptied on purpose, so a new role does not fill it. */
+  descriptionCleared?: true
   avatar: BotAvatar
   /** Harness / Agent driving the Bot's isolated main conversation. */
   agentId: AgentId
@@ -1848,6 +1833,8 @@ export interface BotView extends Bot {
   status: BotStatus
   /** Whether this Bot has unseen completed work (main reply or dispatched task) since last opened. */
   unread: boolean
+  /** Whether some of its work failed and the user has not seen that; absent from older hosts. */
+  workFailed?: boolean
   /** Unarchived requests currently active or waiting for user approval. */
   activeCount: number
   /** Requests requiring user approval or attention after failure. */
@@ -2034,7 +2021,7 @@ export const BOT_APPROVAL_RELEASE_MS = 30 * 60_000
 /** How long the card of work that gave its slot up stays open before the work expires. */
 export const BOT_APPROVAL_EXPIRE_MS = 24 * 60 * 60_000
 
-/** How long files stay in the temporary part of a Bot's space. */
+/** How long an item in the temporary part of a Bot's space stays after the last change in it. */
 export const BOT_SPACE_TEMP_KEEP_MS = 7 * 24 * 60 * 60_000
 
 /** How long a request waits in line before it expires without its turn. */
@@ -2077,7 +2064,7 @@ export type BotRequestSourceKind =
   'main' | 'mention' | 'handoff' | 'channel' | 'routine' | 'webhook'
 
 /** Trigger provenance attached to a BotRequest for routing, UI badges and reply delivery. */
-export interface BotRequestSource {
+export interface BotRequestSource extends RoutineRequestSource {
   kind: BotRequestSourceKind
   /** Originating normal session and host when triggered via @Bot mention or handoff. */
   sessionId?: string
@@ -2098,6 +2085,8 @@ export interface BotRequestSource {
   key?: string
   /** External message or comment ID used for reply threading. */
   messageId?: string | null
+  /** The ID the channel gave the shared app's message it works on, so none is taken twice. */
+  inboundId?: string
   /** Human-readable sender or thread label (display only; never used for auth). */
   senderLabel?: string | null
   /** The webhook entry a call came to when kind === 'webhook'. */
@@ -2106,11 +2095,6 @@ export interface BotRequestSource {
   webhookKey?: string | null
   /** The hand-off a job handed in through the tools serves, when kind === 'handoff'. */
   handoffId?: string
-  /** Linked Routine and run IDs when triggered from a scheduled Routine. */
-  routineId?: string
-  runId?: string
-  /** Completion report policy snapshot for a Routine run (`'always'` when omitted). */
-  reportPolicy?: RoutineReportPolicy
   /** What someone outside asked, or a webhook's instruction, for the notice in the main chat. */
   asked?: string
   /** What whoever asked from outside may do; its reports are answered at the same access. */
@@ -2249,6 +2233,8 @@ export interface BotRequest {
   error: string | null
   /** Why `error`, which names a computer, came about: those outside are told only this. */
   errorCause?: { cause: BotRequestCause; error: string }
+  /** Whether the user has seen that it failed; absent while it has not, and from older hosts. */
+  failureSeen?: boolean
   /** Idempotency deduplication key (e.g. external channel delivery or issue key). */
   dedupKey: string | null
   createdAt: number
@@ -2270,8 +2256,10 @@ export interface BotRequest {
   cutAt?: number
   /** When its computer came back after `cutAt`; a failure soon after still counts as the cut. */
   reconnectedAt?: number
-  /** How many times its computer cut it off; it resumes on its own only after the first. */
+  /** How many times in a row its computer cut it off before it got any further. */
   interruptions?: number
+  /** Kettu's prompt to go on, sent to its session on another computer, until that is answered. */
+  resume?: BotPendingResume
   /** The first attempt's request id when this redoes earlier work (a retry or another review round). */
   taskId?: string
   /** Which attempt of its task this is, from 2; absent for a first attempt. */
@@ -2302,6 +2290,8 @@ export interface BotRequest {
   escalatedEntryId?: string | null
   /** The chat session that card is in: the chat the work came from, or else the main chat. */
   escalatedSessionId?: string | null
+  /** The chat session its notice and delivery cards are in, whichever chat is the main one later. */
+  cardSessionId?: string
   /** How its code change is delivered, once its work session checked it and reported. */
   delivery?: BotDelivery
 }
@@ -2831,7 +2821,7 @@ export type BotRemoteCall =
       context?: string
     }
   | { kind: 'check_folder'; hostId: string; path: string }
-  | {
+  | ({
       kind: 'send_session'
       hostId: string
       sessionId: string
@@ -2840,11 +2830,12 @@ export type BotRemoteCall =
       from?: FromSession
       /** When true, steer into or interrupt a running turn instead of queuing behind it. */
       now?: boolean
-    }
+    } & BotRepeatable)
   | { kind: 'archive_session'; hostId: string; sessionId: string }
   | { kind: 'delete_session'; hostId: string; sessionId: string }
   | { kind: 'detach_session'; hostId: string; sessionId: string }
   | { kind: 'stop_session'; hostId: string; sessionId: string }
+  /** Answers the latest turn's text, `EMPTY_TURN` when it gave nothing, else null. */
   | { kind: 'read_session_reply'; hostId: string; sessionId: string }
   | { kind: 'read_work_requests'; hostId: string; sessionId: string }
   | {
@@ -2880,12 +2871,14 @@ export type BotWorkDeliveryOp =
       turnEndedAt?: number
       /** Says in the session why the worktree stays. */
       explain?: true
+      /** With `discarded`: what the user was shown; without it, work that would be lost stays. */
+      expected?: WorktreeInspection
     }
 
 /** What a work session on another computer answers about its delivery. */
 export type BotWorkDeliveryAnswer =
   | { delivery: BotDelivery | null }
-  | { result: 'removed' | 'kept' | 'gone'; merged?: boolean }
+  | { result: 'removed' | 'kept' | 'gone'; merged?: boolean; refused?: BotDeliveryGoesOn }
   | Record<string, never>
 
 /** Resolved Bot webhook ingress route (official connectors or self-hosted relay). */
@@ -2914,8 +2907,11 @@ export type BotRemoteAnswer =
   | { ok: true; data: unknown }
   | {
       ok: false
-      code: 'offline' | 'timeout' | 'not_found' | 'outdated' | 'failed'
+      /** `unsure`: a message sent again did not go, since its computer cannot tell a repeat. */
+      code: 'offline' | 'timeout' | 'not_found' | 'outdated' | 'unsure' | 'failed'
       message: string
+      /** The computer was not connected, so the call never left this one. */
+      unsent?: true
     }
 
 /**
@@ -2983,7 +2979,7 @@ export type BotRemoteEvent =
   | { kind: 'host_online'; hostId: string; hostName: string }
   | { kind: 'host_offline'; hostId: string }
   | { kind: 'host_renamed'; hostId: string; hostName: string }
-  | {
+  | ({
       kind: 'session_update'
       hostId: string
       sessionId: string
@@ -3005,6 +3001,8 @@ export type BotRemoteEvent =
       deliveryAt?: number | null
       /** When the user last sent the work session on, by the remote host's clock. */
       resumedAt?: number
+      /** Set once the user looked at the work session there after its last change. */
+      seen?: true
       /** Webhook calls the work session took but never ran, by delivery id. */
       droppedCalls?: string[]
       /** Owning Bot id when this summary belongs to a Bot work session. */
@@ -3017,11 +3015,11 @@ export type BotRemoteEvent =
       worktree?: boolean
       /** Base branch/ref of the remote worktree, when applicable. */
       baseBranch?: string | null
-    }
+    } & BotWorker)
   | { kind: 'session_removed'; hostId: string; sessionId: string }
 
 /** What a session looks like to the Bot that started it, read again after its computer came back. */
-export interface BotWorkSessionState {
+export interface BotWorkSessionState extends BotWorker {
   status: string
   permissionCount: number
   error: string | null
@@ -3031,8 +3029,6 @@ export interface BotWorkSessionState {
   archivedAt?: number | null
   pinnedAt?: number | null
   interrupted?: SessionInterrupted | null
-  /** The agent the session runs on now; absent from an older Kettu. */
-  agentId?: AgentId
   /** A webhook's session whose permissions the owner never changed; absent otherwise. */
   outsideOnly?: true
   /** What comes from outside runs there at its own level, whatever the session's mode is. */
@@ -3076,6 +3072,8 @@ export interface BotMoveBundle {
   memory: BotMoveFile[]
   workspace: BotMoveFile[]
   requests: BotRequest[]
+  /** The name of its sidebar group; a computer from before 0.1.99 leaves it out. */
+  groupName?: string
 }
 
 /**

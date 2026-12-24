@@ -43,6 +43,7 @@ import {
   sessionReportFrom,
   toolContentItems,
 } from '@shared/thread'
+import { displaySpeed } from '@shared/output-speed'
 import { isTurnUsage, type TurnUsage } from '@shared/turn-usage'
 import type { WireRecords } from './records'
 import type { WireRequestsPage } from './requests'
@@ -2642,6 +2643,9 @@ export interface DisplayInfo {
   createdAt: number
   updatedAt: number
   turnStartedAt: number | null
+  thinkingTokens?: number
+  outputRate?: number
+  firstTokenMs?: number
   suggestion: string | null
   model: string | null
   effort: string | null
@@ -2684,12 +2688,31 @@ export function displayInfo(
   const interruption = projectInterruption(session)
   const swarmSupported = hasSwarmSlashCommand(session.commands)
   const swarm = displaySwarm(session)
+  const speed = session.speed
+  const timed =
+    speed?.turn &&
+    speed.last &&
+    speed.turn.since === session.turnStartedAt &&
+    speed.turn.requests > 0 &&
+    speed.turn.ms > 0
+  const reading = timed ? displaySpeed(speed) : null
+  const first = timed ? speed.last.firstTokenMs : null
+  const thinking = session.thinkingTokens
   const backgroundDigest = displayBackgroundDigest(session.background)
   return {
     title: session.title,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     turnStartedAt: session.turnStartedAt ?? null,
+    ...(typeof thinking === 'number' && Number.isSafeInteger(thinking) && thinking > 0
+      ? { thinkingTokens: thinking }
+      : {}),
+    ...(reading && Number.isFinite(reading.rate) && reading.rate > 0 && !reading.approx
+      ? { outputRate: reading.rate }
+      : {}),
+    ...(typeof first === 'number' && Number.isFinite(first) && first >= 0
+      ? { firstTokenMs: first }
+      : {}),
     suggestion: session.suggestion?.trim() ? session.suggestion : null,
     model: selected('model'),
     effort: selected('thought_level'),
@@ -2718,6 +2741,9 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
     a.turnStartedAt === b.turnStartedAt &&
+    a.thinkingTokens === b.thinkingTokens &&
+    a.outputRate === b.outputRate &&
+    a.firstTokenMs === b.firstTokenMs &&
     a.suggestion === b.suggestion &&
     a.model === b.model &&
     a.effort === b.effort &&

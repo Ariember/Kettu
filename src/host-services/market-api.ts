@@ -50,6 +50,7 @@ import {
   type MarketPublisher,
   type MarketRecalls,
   type MarketRuntimeTier,
+  type MarketSharedListing,
   type MarketStandingRecord,
   type MarketThemePart,
   type MarketThemeSummary,
@@ -69,6 +70,7 @@ import {
   type VersionHoldReason,
   type VersionStatus,
 } from '@shared/market-publish'
+import { marketplaceAddress, marketplaceShareUrl } from '@shared/marketplace-links'
 import { reportEntriesOf, type PluginReportEntry } from '@shared/plugin-activity'
 import {
   FINGERPRINT,
@@ -360,7 +362,7 @@ function parseListingRefusal(value: unknown): Pick<MineListing, 'refusal'> {
 
 /**
  * The listing text a service that stores it with the listing gives, field by field; an older
- * service gives none of them, and each stays absent so the publish page leaves its block out.
+ * service gives none of them, and each stays absent.
  */
 function parseMineListingText(fields: Record<string, unknown>): Partial<MineListing> {
   const out: Partial<MineListing> = {}
@@ -505,6 +507,7 @@ export function parseMineListing(value: unknown): MineListing {
       : null,
     createdAt: text(fields.createdAt) ?? '',
     updatedAt: text(fields.updatedAt) ?? '',
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
   }
 }
 
@@ -835,6 +838,29 @@ function parseListing(value: unknown): MarketListing {
     installs: isCount(fields.installs) ? fields.installs : 0,
     updatedAt: text(fields.updatedAt) ?? '',
     mine: fields.mine === true,
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
+  }
+}
+
+/** What a shared address names, as the service answers anyone who asks; gone when it reads as none. */
+function parseShared(value: unknown): MarketSharedListing {
+  const fields = record(value)
+  const id = text(fields?.id)
+  const kind = text(fields?.kind)
+  const name = text(fields?.name)
+  const handle = text(fields?.handle)
+  const version = text(fields?.version)
+  if (!fields || id === null || !LISTING_ID.test(id) || kind === null) return { state: 'gone' }
+  if (kindOf(kind) !== null) return { state: 'found', id }
+  if (name === null || handle === null || !HANDLE.test(handle)) return { state: 'gone' }
+  return {
+    state: 'newer',
+    name: name.slice(0, MAX_MESSAGE),
+    handle,
+    official: fields.official === true,
+    description: (text(fields.description) ?? '').slice(0, MAX_MESSAGE),
+    version: version !== null && VERSION.test(version) ? version : '',
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
   }
 }
 
@@ -1225,6 +1251,7 @@ export class MarketApi {
     const body = await this.json('/mine', { method: 'GET' })
     const storage = record(body?.storage)
     if (!Array.isArray(body?.listings) || !storage) throw unexpected('mine')
+    const listingText = record(body.features)?.listingText
     return {
       publisher: body.publisher == null ? null : parsePublisher(body.publisher),
       listings: body.listings.map(parseMineListing),
@@ -1232,6 +1259,7 @@ export class MarketApi {
         bytes: isCount(storage.bytes) ? storage.bytes : 0,
         limit: isCount(storage.limit) ? storage.limit : 0,
       },
+      ...(typeof listingText === 'boolean' ? { savesListingText: listingText } : {}),
     }
   }
 
@@ -1404,6 +1432,25 @@ export class MarketApi {
   }
 
   /** The recalls of malicious plugins, unless they are still the ones `etag` names. */
+  /**
+   * The listing a shared address names. A service without shared addresses refuses the path one way
+   * or another, which reads as nothing being there; only being busy or down is a failure.
+   */
+  async shared(address: string): Promise<MarketSharedListing> {
+    const valid = marketplaceAddress(address)
+    if (valid === null) return { state: 'gone' }
+    const response = await this.send(`/share/${valid}`, {
+      method: 'GET',
+      credentials: 'omit',
+      headers: { accept: 'application/json' },
+    })
+    if (response.status === 410) return { state: 'taken-down' }
+    if (response.status === 429 || response.status >= 500) return this.refused(response)
+    if (!response.ok) return { state: 'gone' }
+    const body: unknown = await response.json().catch(() => null)
+    return parseShared(record(body)?.listing)
+  }
+
   async recalls(etag: string | null): Promise<MarketRecalls> {
     const response = await this.send(
       '/plugin-recalls',
@@ -1629,6 +1676,8 @@ export function marketCallOf(value: unknown): MarketCall | null {
     case 'delete':
     case 'listing':
       return id() ? (call as MarketCall) : null
+    case 'shared':
+      return marketplaceAddress(call.address) !== null ? (call as MarketCall) : null
     case 'featured':
       return call as MarketCall
     case 'standings':
@@ -1692,7 +1741,8 @@ export async function runMarketCall(
   call: MarketCall,
   deps: MarketCallsDeps,
 ): Promise<MarketCallAnswer> {
-  if (call.kind === 'recalls') return readRecalls(call.etag, deps)
+  if (call.kind === 'recalls') return readPublic((api) => api.recalls(call.etag), deps)
+  if (call.kind === 'shared') return readPublic((api) => api.shared(call.address), deps)
   try {
     const result = await deps.withToken((token) =>
       perform(new MarketApi({ base: deps.base, token, fetch: deps.fetch }), call),
@@ -1741,12 +1791,15 @@ export async function runMarketCall(
   }
 }
 
-/** The recalls are the same for everyone, so they are asked for without the account, always. */
-async function readRecalls(etag: string | null, deps: MarketCallsDeps): Promise<MarketCallAnswer> {
+/** What is the same for everyone is asked for without the account, always. */
+async function readPublic(
+  read: (api: MarketApi) => Promise<unknown>,
+  deps: MarketCallsDeps,
+): Promise<MarketCallAnswer> {
   try {
     if (!(deps.allowAnonymous?.() ?? true)) throw new Error('The Marketplace catalog is off')
     const fetch = deps.anonymousFetch ?? deps.fetch
-    return { result: await new MarketApi({ base: deps.base, token: null, fetch }).recalls(etag) }
+    return { result: await read(new MarketApi({ base: deps.base, token: null, fetch })) }
   } catch (error) {
     if (error instanceof MarketApiError) return { error: error.failure }
     return { error: { code: 'failed', status: null, message: (error as Error).message } }

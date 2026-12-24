@@ -5,6 +5,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { AccountAttachParams, AccountAttachResult } from '@shared/remote/host-admin'
 import type { Account } from '../host-services/account'
+import { UnreadFileError } from '../host-services/json-file'
 import type { IdentityCipher } from '../host-services/remote-identity'
 import {
   AccountNetworkError,
@@ -196,7 +197,13 @@ export function createDaemonAccountAttacher(deps: {
       if (!deps.account) {
         return { status: 'unsupported', accountId: null, clientId: null }
       }
-      const existing = await readAccount(deps.file, (text) => deps.log.warn(text)).catch(() => null)
+      const existing = await readAccount(deps.file, (text) => deps.log.warn(text)).catch(
+        (error: unknown) => {
+          // A sign-in that could not be read is still there, and is not replaced by this one.
+          if (error instanceof UnreadFileError) throw error
+          return null
+        },
+      )
       const current = deps.account.signedIn()
       const activeId = existing?.profile.id ?? current?.id ?? null
       if (activeId !== null) {

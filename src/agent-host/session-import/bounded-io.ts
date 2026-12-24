@@ -2,6 +2,7 @@
 // and on-demand preview extraction. Large transcripts are never loaded in full during listing.
 
 import { open, readFile, stat } from 'node:fs/promises'
+import { cutText } from '@shared/whole-text'
 
 /** Default bounded head read size (64 KiB) for lightweight session listing. */
 export const DEFAULT_HEAD_BYTES = 64 * 1024
@@ -103,27 +104,6 @@ export async function readJsonBounded(
   }
 }
 
-/** Reads a text file strictly read-only up to `maxBytes` (truncating cleanly from the start if larger). */
-export async function readTextBounded(
-  file: string,
-  maxBytes = MAX_REPLICA_FILE_BYTES,
-): Promise<string | null> {
-  let handle
-  try {
-    handle = await open(file, 'r')
-    const info = await handle.stat()
-    if (!info.isFile() || info.size === 0) return null
-    const len = Math.min(info.size, maxBytes)
-    const buf = Buffer.allocUnsafe(len)
-    const { bytesRead } = await handle.read(buf, 0, len, 0)
-    return buf.subarray(0, bytesRead).toString('utf8')
-  } catch {
-    return null
-  } finally {
-    await handle?.close().catch(() => {})
-  }
-}
-
 /** Collapses whitespace and truncates a string cleanly for single-line metadata display. */
 export function sanitizeSnippet(
   raw: string | null | undefined,
@@ -140,7 +120,7 @@ export function sanitizeSnippet(
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleaned) return null
-  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
+  return cleaned.length > maxChars ? `${cutText(cleaned, maxChars - 1)}…` : cleaned
 }
 
 /** Trims and bounds preview text while preserving paragraph line breaks. */
@@ -158,7 +138,7 @@ export function sanitizePreviewText(
     .replace(/<\/?user_input[^>]*>/gi, '')
     .trim()
   if (!cleaned) return null
-  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
+  return cleaned.length > maxChars ? `${cutText(cleaned, maxChars - 1)}…` : cleaned
 }
 
 /** Parses an epoch ms/s number, numeric string, or ISO date string into epoch milliseconds. */

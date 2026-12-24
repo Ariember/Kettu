@@ -53,8 +53,14 @@ export async function readSyncSsh(ssh: LiveSsh | undefined) {
   for (const entry of servers) {
     const item = sanitizeSshBookmark(entry, { portableCredentialIds })
     if (!item) continue
-    if (item.hostKey) delete item.hostKey.trustedFile
-    sshBookmarks.push({ ...item, updatedAt: entry.updatedAt })
+    const { hostKey, ...bookmark } = item
+    sshBookmarks.push({
+      ...bookmark,
+      updatedAt: entry.updatedAt,
+      ...(hostKey && entry.hostKey
+        ? { hostKey: { ...hostKey, verifiedAt: entry.hostKey.verifiedAt } }
+        : {}),
+    })
   }
   return { sshCredentials, sshBookmarks }
 }
@@ -127,8 +133,7 @@ function bookmark(input: unknown, id: string): PortableSshBookmarkItem {
       (!stableId(item.credentialId) || item.signIn === 'ssh_config')) ||
     (item.hostKey !== undefined &&
       (typeof item.hostKey?.fingerprint !== 'string' ||
-        typeof item.hostKey.algorithm !== 'string' ||
-        !Number.isSafeInteger(item.hostKey.verifiedAt))) ||
+        typeof item.hostKey.algorithm !== 'string')) ||
     Object.keys(item).some(
       (key) =>
         ![

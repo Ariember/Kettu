@@ -45,6 +45,7 @@ import {
   type SessionOptions,
   type SessionSetup,
   type SessionTarget,
+  steersInEveryWay,
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
@@ -52,11 +53,14 @@ import { watchDirectory, type DirectoryWatch } from '../native-watch'
 import { pathKey, samePath } from '../paths'
 import {
   addTokenTotals,
+  isAheadOnly,
   toolEntryId,
   type MapperContext,
   type MapperOutput,
 } from '../session-updates'
 import { compareVersions } from '../versions'
+import { raceAbort } from '../race-abort'
+import { paced, ReplayGate } from '../replay-pace'
 import { ChildOutputDecoder } from '../stderr-decode'
 import {
   autoCompactWord,
@@ -89,13 +93,12 @@ import {
   PROVIDERS_VARIABLE,
   piAutoAllowTools,
   piExtension,
-  piServers,
   SCOPE_STATUS,
   SCOPE_VARIABLE,
-  SERVERS_VARIABLE,
   SKILL_ROOTS_FILE_VARIABLE,
   writePiSkillRootsFile,
 } from './extension'
+import { handMcpServers } from './mcp-extension'
 import {
   checkWindowsCommandLineBudget,
   resolvePiWindowsCommand,
@@ -602,6 +605,7 @@ export class PiConnection implements AgentConnection {
   /** The folder pi keeps each working directory's sessions in, once one named it. */
   private readonly sessionDirs = new Map<string, string>()
   private readonly targets = new Map<string, SessionTarget>()
+  private readonly gate = new ReplayGate(() => {})
   private readonly pending = new Map<string, Deferred[]>()
   private readonly unregistered = new Set<string>()
   private pendingCount = 0
@@ -722,7 +726,7 @@ export class PiConnection implements AgentConnection {
         branches: true,
         ownTitles: null,
         logout: false,
-        steering: this.since(STEERING_SINCE),
+        ...steersInEveryWay(this.since(STEERING_SINCE)),
         // Pi takes MCP servers through Kettu's extension, which registers them with its own MCP.
         mcpHttp: tools,
         mcpSse: false,
@@ -808,15 +812,13 @@ export class PiConnection implements AgentConnection {
           false,
         )
         if (runs.length === 0) return
-        const diffs = this.subagentRegistry(session.id).applyToolRuns(runs, false)
+        const diffs = this.subagentRegistry(session.id).applyToolRuns(runs, false, toolCallId)
         this.deliverSubagentDiffs(session, diffs, false)
       },
-      onSubagentToolEnd: ({ toolCallId, args, result, isError, replaying }) => {
+      onSubagentToolEnd: (call) => {
         if (!session.id || session.hidden) return
-        const runs = parseSubagentToolDetails(args, result?.details, isError, toolCallId, true)
-        if (runs.length === 0) return
-        const diffs = this.subagentRegistry(session.id).applyToolRuns(runs, replaying)
-        this.deliverSubagentDiffs(session, diffs, replaying)
+        const diffs = this.subagentRegistry(session.id).applyToolEnd(call)
+        this.deliverSubagentDiffs(session, diffs, call.replaying)
       },
     }
     return new SessionMapper(session.cwd, hooks)
@@ -958,7 +960,7 @@ export class PiConnection implements AgentConnection {
     const proc = session.proc!
     const preferred = this.preferredLeaf(sessionId, options)
     const history = await this.syncPreferredLeaf(session, proc, preferred)
-    this.replayEntries(session, history.entries, history.leafId)
+    await this.replayEntries(session, history.entries, history.leafId, options.signal)
     await this.readStats(session, proc)
     return this.setup(session)
   }
@@ -1087,7 +1089,7 @@ export class PiConnection implements AgentConnection {
       }
       this.selectedLeaves.set(sessionId, leafId)
       beforeReplay?.()
-      this.replayEntries(session, entries, leafId)
+      await this.replayEntries(session, entries, leafId, options.signal)
       await this.readStats(session, proc)
       return {
         setup: this.setup(session),
@@ -1099,16 +1101,28 @@ export class PiConnection implements AgentConnection {
   }
 
   /** Replays the active branch into the session target with a fresh mapper state. */
-  private replayEntries(
+  private async replayEntries(
     session: Session,
     entries: readonly PiEntry[],
     leafId: string | null,
-  ): void {
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const { proc } = session
     session.mapper = this.createSessionMapper(session)
     session.mapper.setContextWindow(session.model?.contextWindow)
-    for (const entry of activeBranch(entries, leafId)) {
-      this.deliver(session.id, (ctx) => session.mapper.entry(entry, ctx))
-    }
+    await this.gate.run(session.id, () =>
+      paced(
+        activeBranch(entries, leafId),
+        (entry) => void this.deliver(session.id, (ctx) => session.mapper.entry(entry, ctx)),
+        {
+          signal,
+          check: () => {
+            this.assertOpen()
+            if (session.proc !== proc) throw new AgentRequestError('closed', 'Pi stopped')
+          },
+        },
+      ),
+    )
   }
 
   /** Remembered leaf preference: explicit option from host record wins over in-memory cache. */
@@ -1596,7 +1610,11 @@ export class PiConnection implements AgentConnection {
    * fork prefix deduplication) without starting a parent Pi process; falls back to
    * `/subagents-inspect-rpc` only if no local `.jsonl` exists and the parent process is live.
    */
-  async loadStandaloneSubagent(sessionId: string, cwd: string): Promise<SessionSetup> {
+  async loadStandaloneSubagent(
+    sessionId: string,
+    cwd: string,
+    options: SessionOptions = {},
+  ): Promise<SessionSetup> {
     this.assertOpen()
     const parsed = parsePiSubagentSessionId(sessionId)
     if (!parsed) {
@@ -1641,11 +1659,15 @@ export class PiConnection implements AgentConnection {
           fallbackModel: prepared.model ?? registryRec?.model ?? scanned.model ?? null,
         })
         let emittedConversation = false
-        for (const entry of prepared.entries) {
-          if (entry.type === 'session_info') continue
-          const shown = this.deliver(sessionId, (ctx) => mapper.entry(entry, ctx))
-          if (shown) emittedConversation = true
-        }
+        await paced(
+          prepared.entries,
+          (entry) => {
+            if (entry.type === 'session_info') return
+            const shown = this.deliver(sessionId, (ctx) => mapper.entry(entry, ctx))
+            if (shown) emittedConversation = true
+          },
+          { signal: options.signal, check: () => this.assertOpen() },
+        )
         if (prepared.skippedParentCount > 0 && !emittedConversation) {
           this.deliver(sessionId, (ctx) =>
             subagentFallbackNoticeOutput(
@@ -1747,6 +1769,7 @@ export class PiConnection implements AgentConnection {
     const command = (await this.context.currentCli?.(this.cli)) ?? this.cli
     this.cli = command
     const args = [...spec.args, '--no-themes']
+    const own = { ...env, ...spec.env }
     const extra: Record<string, string> = {}
     let permissionNonce: string | null = null
     const skillRoots = dedupeSkillRoots(session.options.skillRoots)
@@ -1828,8 +1851,7 @@ export class PiConnection implements AgentConnection {
         )
         extra[SCOPE_VARIABLE] = '1'
         extra[NAVIGATE_VARIABLE] = '1'
-        const servers = piServers(session.options.mcpServers ?? [])
-        if (servers.length > 0) extra[SERVERS_VARIABLE] = JSON.stringify(servers)
+        await handMcpServers(session.options.mcpServers, own, this.platform, args, extra)
         if (piProvider) {
           extra[PROVIDERS_VARIABLE] = JSON.stringify([piProvider])
         }
@@ -1873,8 +1895,7 @@ export class PiConnection implements AgentConnection {
           if (session.options.projectTrusted === true) {
             extra[PROJECT_TRUST_VARIABLE] = 'yes'
           }
-          const servers = piServers(session.options.mcpServers ?? [])
-          if (servers.length > 0) extra[SERVERS_VARIABLE] = JSON.stringify(servers)
+          await handMcpServers(session.options.mcpServers, own, this.platform, args, extra)
           if (piProvider) {
             extra[PROVIDERS_VARIABLE] = JSON.stringify([piProvider])
           }
@@ -1897,7 +1918,6 @@ export class PiConnection implements AgentConnection {
       if (session.hidden && start.kind !== 'fork') args.push('--no-session')
       else {
         // Where the user's own settings keep them, never where the folder's `.pi` says.
-        const own = { ...env, ...spec.env }
         args.push('--session-dir', await piSessionDir(own, this.platform, session.cwd))
         if (start.kind === 'fork') args.push('--fork', start.file)
         else if (start.kind === 'resume') {
@@ -2773,7 +2793,11 @@ export class PiConnection implements AgentConnection {
 
   private enqueue(session: Session, proc: Proc, event: PiEvent): void {
     session.events = session.events
-      .then(() => this.handle(session, proc, event))
+      .then(async () => {
+        const replayed = this.gate.released(session.id)
+        if (replayed) await replayed
+        return this.handle(session, proc, event)
+      })
       .catch((error: unknown) => {
         this.hooks.log('warn', `Could not take pi's ${event.type}: ${(error as Error).message}`)
       })
@@ -2911,6 +2935,9 @@ export class PiConnection implements AgentConnection {
 
   private async settled(session: Session, proc: Proc, aborted: boolean): Promise<void> {
     this.endDialogs(session, proc)
+    const registry = this.subagentRegistries.get(session.id)
+    if (registry) this.deliverSubagentDiffs(session, registry.applyTurnEnd(), false)
+    if (registry && !registry.hasActiveSnapshot()) this.updateSubagentBackground(session, false)
     const turn = session.turn
     if (!turn || turn.proc !== proc) return
     await this.readStats(session, proc)
@@ -2996,7 +3023,7 @@ export class PiConnection implements AgentConnection {
     for (const text of followUp) {
       items.push({ text, images: [], acked: true })
     }
-    return items
+    return items.filter((item) => !isAheadOnly(item.text))
   }
 
   /**
@@ -4672,25 +4699,6 @@ const QUIET: ReadonlySet<string> = new Set([
   'entry_appended',
   'bash_execution_update',
 ])
-
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return promise
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'))
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(signal.reason ?? new Error('Aborted'))
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error)
-      },
-    )
-  })
-}
 
 async function isFile(file: string): Promise<boolean> {
   return (await stat(file).catch(() => null))?.isFile() ?? false

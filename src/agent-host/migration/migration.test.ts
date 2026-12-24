@@ -154,6 +154,7 @@ describe('pinned migration helper (#8700)', () => {
       served: script,
       pinned: { ...pinnedTo(script), sizeBytes: null, sha256: null },
     })
+    expect(runner.canMigrate()).toBe(false)
     // A helper an earlier version left behind is no more trusted than a downloaded one.
     await mkdir(cacheDir, { recursive: true })
     await writeFile(path.join(cacheDir, 'kettu-migrate.mjs'), script, 'utf8')
@@ -167,6 +168,15 @@ describe('pinned migration helper (#8700)', () => {
     expect(progress).toEqual([])
     await expect(stat(sentinel)).rejects.toThrow()
     expect(await runner.getCacheStatus()).toMatchObject({ cached: true, verified: false })
+  })
+
+  it('says it can migrate once it carries the checksum', async () => {
+    const { runner, fetchImpl } = await setup({
+      served: EMPTY_PLAN_SCRIPT,
+      pinned: pinnedTo(EMPTY_PLAN_SCRIPT),
+    })
+    expect(runner.canMigrate()).toBe(true)
+    expect(fetchImpl).not.toHaveBeenCalled()
   })
 
   it('refuses a helper that matches its own manifest but not the pinned checksum', async () => {
@@ -1290,6 +1300,8 @@ describe('migrated session accounts (#8739)', () => {
       ['native-2', 'claude-code~work', 'native'],
       ['native-3', 'claude-code~work', 'replica'],
     ])
+    // Those resumed keep the plan's title too (#10747).
+    expect(imported[0]).toMatchObject({ title: 'Session 0' })
     expect(imported[3]).toMatchObject({
       configDir: folder('.claude-lost'),
       replica: { title: 'Session 3', turns: [{ role: 'user', text: 'Hello' }] },
@@ -1376,6 +1388,33 @@ describe('migrated session accounts (#8739)', () => {
     })
     await service.apply({ plan: sessionPlan(dir, [{}]), options: SESSIONS_ONLY })
     expect(imported[0]).toMatchObject({ tier: 'replica', configDir: path.join(dir, '.claude') })
+  })
+
+  it('still tells that older messages are missing when the first one read is dropped', async () => {
+    const dir = await realpath(await makeTempDir())
+    const imported: SessionImportParams[] = []
+    const { service } = testService(dir, {
+      listAgents: () => [
+        {
+          id: 'claude-code',
+          harnessId: 'claude-code',
+          disabled: false,
+          configDir: path.join(dir, 'elsewhere'),
+        },
+      ],
+      importSession: async (params) => {
+        imported.push(params)
+        return {} as SessionSummary
+      },
+      readSessionTurns: async () => [
+        { role: 'user', text: `Use sk-ant-api03-${'a'.repeat(95)}`, olderOmitted: true },
+        { role: 'assistant', text: 'Done' },
+      ],
+    })
+    await service.apply({ plan: sessionPlan(dir, [{}]), options: SESSIONS_ONLY })
+    expect(imported[0]?.replica?.turns).toEqual([
+      { role: 'assistant', text: 'Done', olderOmitted: true },
+    ])
   })
 
   it('finds sessions of an unknown harness again after the default agent changed', async () => {

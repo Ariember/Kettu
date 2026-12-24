@@ -1,5 +1,6 @@
 // The device host receives control messages from its parent and a port for each client.
 
+import path from 'node:path'
 import { CONTROL_WAIT_MS, ControlWait } from '@shared/control'
 import type {
   DeviceAction,
@@ -55,6 +56,7 @@ export function startDeviceHost(
 ): StartedDeviceHost {
   const send = (message: DeviceHostToMain): void => control.send(message)
   let server: PortServer | null = null
+  let platform: NodeJS.Platform = process.platform
   let manager: DeviceManager | null = null
   let actions: AgentActions | null = null
   const running = new Map<string, AbortController>()
@@ -74,6 +76,7 @@ export function startDeviceHost(
 
   function init(message: Extract<MainToDeviceHost, { type: 'device-host:init' }>): void {
     if (isLocale(message.locale)) setLocale(message.locale)
+    platform = message.platform
     windowsVisible = message.windowsVisible !== false
     let env: Promise<Env> | null = null
     const loadEnv = (): Promise<Env> => {
@@ -297,8 +300,11 @@ export function startDeviceHost(
       running.set(request.deviceId, controller)
       try {
         const action = request.action
-        if (action.type === 'install' && request.projectPath && !action.path.startsWith('/')) {
-          action.path = `${request.projectPath}/${action.path}`
+        if (action.type === 'install' && request.projectPath) {
+          const pathApi = platform === 'win32' ? path.win32 : path.posix
+          if (!pathApi.isAbsolute(action.path)) {
+            action.path = pathApi.resolve(request.projectPath, action.path)
+          }
         }
         // A turn made through XCTest is invisible to the stream, which would keep drawing the
         // device upright; a device that streams is turned through its driver instead.

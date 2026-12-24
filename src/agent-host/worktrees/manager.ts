@@ -1,6 +1,7 @@
 // Makes and prepares sessions' worktrees: the project's settings, the copy and the setup command.
 
 import {
+  DEFAULT_SETUP_MINUTES,
   WORKTREE_DEFAULT_REPO_LIMIT,
   withLongPaths,
   type ProjectWorktreeSettings,
@@ -22,7 +23,6 @@ import type {
 } from './api'
 import { formatTooManyReposMessage, TASK_FOLDER_CONCURRENCY } from './task-folder'
 
-export const SETUP_TIMEOUT_MS = 10 * 60_000
 const MAX_LOG = 256 * 1024
 export const MAX_SETUP_LOG_ENTRIES = 64
 const TAIL_LINES = 12
@@ -47,7 +47,6 @@ export interface WorktreeManagerDeps {
   env(): Promise<NodeJS.ProcessEnv>
   takenByPullRequest?(projectPath: string, branch: string): boolean
   log(level: 'info' | 'warn' | 'error', message: string): void
-  timeoutMs?: number
 }
 
 interface Preparation {
@@ -360,7 +359,8 @@ export class WorktreeManager {
 
   /**
    * Makes the worktree again from its branch, with the project's local files copied in as at its
-   * first start; the setup command is the user's to run again, since it may take long.
+   * first start; the setup command is the user's to run again, since it may take long. Notes in the
+   * record what it copied.
    */
   async recreate(projectPath: string, record: WorktreeRecord): Promise<void> {
     if (record.externalWorktree === true) {
@@ -376,13 +376,32 @@ export class WorktreeManager {
         }
       }
     }
-    await this.deps.git.recreate(projectPath, record, options)
+    const copies = await this.deps.git.recreate(projectPath, record, options)
+    if (copies.length > 0) {
+      const again = new Set(copies.map((copy) => copy.path))
+      const kept = (record.agentCopies ?? []).filter((copy) => !again.has(copy.path))
+      record.agentCopies = [...kept, ...copies]
+    }
     await this.copyLocalFiles(projectPath, record)
   }
 
   prune(projectPath: string, record?: WorktreeRecord): Promise<void> {
     if (record?.externalWorktree === true) return Promise.resolve()
     return this.deps.git.prune(projectPath, record)
+  }
+
+  /** Drops the refs of removed commits whose time is over, one repository after another. */
+  async sweepSaved(repositories: readonly string[]): Promise<void> {
+    for (const repo of repositories) {
+      try {
+        await this.deps.git.sweepSaved?.(repo)
+      } catch (error) {
+        this.deps.log(
+          'warn',
+          `Could not expire saved worktree commits in ${repo}: ${messageOf(error)}`,
+        )
+      }
+    }
   }
 
   /** Verifies that every repository root in `record` retains valid `.git` worktree metadata. */
@@ -441,13 +460,14 @@ export class WorktreeManager {
     const isTaskFolder = Boolean(record.repositories && record.repositories.length > 0)
     const setupCwd = isTaskFolder ? record.path : (record.cwd ?? record.path)
     const repoPaths = isTaskFolder ? record.repositories!.map((entry) => entry.path) : [record.path]
+    const minutes = settings.setupMinutes ?? DEFAULT_SETUP_MINUTES
     const run = await this.deps.git.runSetup(settings.setup, {
       cwd: setupCwd,
       projectPath,
       env,
       branch: record.branch,
       repositories: repoPaths,
-      timeoutMs: this.deps.timeoutMs ?? SETUP_TIMEOUT_MS,
+      timeoutMs: minutes * 60_000,
       signal,
       onOutput: (chunk) => {
         const log = (this.logs.get(key) ?? '') + chunk
@@ -469,6 +489,7 @@ export class WorktreeManager {
       stage: 'setup',
       exitCode: run.exitCode,
       message: lastLines(run.tail || this.setupLog(record.path).log),
+      ...(run.timedOut ? { timedOut: true as const, minutes } : {}),
     })
   }
 

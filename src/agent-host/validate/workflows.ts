@@ -39,6 +39,7 @@ import {
   optionalNote,
   sessionId,
   optionalLanguageTag,
+  optionalRequestId,
   optionalFlag,
   absolutePath,
   URL_CHARS,
@@ -83,6 +84,7 @@ export function stepPickOf(value: unknown): StepPick | null {
     model: value.model,
     effort: value.effort,
     ...(value.fast !== undefined ? { fast: value.fast } : {}),
+    ...(value.serviceTier ? { serviceTier: value.serviceTier.trim() } : {}),
     ...(host !== undefined ? { host } : {}),
     ...(project !== undefined ? { project } : {}),
     ...(value.permissionMode !== undefined ? { permissionMode: value.permissionMode } : {}),
@@ -283,6 +285,7 @@ export function taskStart(value: unknown, platform: Platform): HostParams<'tasks
     ...(o.worktree === undefined ? {} : { worktree: taskWorktreeRequest(o.worktree, platform) }),
     ...(from ? { from } : {}),
     ...(language === undefined ? {} : { language }),
+    ...optionalRequestId(o),
   }
 }
 

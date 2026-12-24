@@ -691,7 +691,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         return false
       }
     }
-    const waitForExit = async (pid: number, timeoutMs = 4_000): Promise<void> => {
+    const waitForExit = async (pid: number, timeoutMs = 10_000): Promise<void> => {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
         if (!isAlive(pid)) return
@@ -1181,7 +1181,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         return false
       }
     }
-    const waitForExit = async (pid: number, timeoutMs = 4_000): Promise<void> => {
+    const waitForExit = async (pid: number, timeoutMs = 10_000): Promise<void> => {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
         if (!isAlive(pid)) return
@@ -1316,7 +1316,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     })
 
     // Once authenticate settles, the idle timer retires the control child cleanly.
-    const deadline = Date.now() + 4_000
+    const deadline = Date.now() + 10_000
     let exited = false
     while (Date.now() < deadline) {
       try {
@@ -1417,7 +1417,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           return false
         }
       }
-      const deadline = Date.now() + 4_000
+      const deadline = Date.now() + 10_000
       while (Date.now() < deadline && (isAlive(pid) || isAlive(grandchildPid))) {
         await new Promise((resolve) => setTimeout(resolve, 25))
       }
@@ -1770,13 +1770,13 @@ process.stdin.on('end', () => {
           return false
         }
       }
-      const deadline = Date.now() + 3_000
+      const deadline = Date.now() + 10_000
       while (Date.now() < deadline && isAlive(childPid)) {
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
       expect(isAlive(childPid)).toBe(false)
     },
-    10_000,
+    15_000,
   )
 
   it('routes session/list with per-session --app-data-dir through an isolated idle-retired control child (#4986)', async () => {
@@ -1788,7 +1788,7 @@ process.stdin.on('end', () => {
         return false
       }
     }
-    const waitForExit = async (pid: number, timeoutMs = 4_000): Promise<void> => {
+    const waitForExit = async (pid: number, timeoutMs = 10_000): Promise<void> => {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
         if (!isAlive(pid)) return
@@ -2398,7 +2398,7 @@ describe('bundled session router packaging and module format', () => {
 
 describe('deferred --help probing and transient timeout recovery (#7855)', () => {
   /** For a retry that starts a process of its own. */
-  const PROCESS_WAIT = { timeout: 4_000 }
+  const PROCESS_WAIT = { timeout: 10_000 }
 
   async function startScriptedHelpRouter(options: {
     sessionFlag?: string

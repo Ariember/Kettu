@@ -3954,7 +3954,7 @@ pub(super) fn render_turn_progress(
     running: bool,
     waiting: Option<&'static str>,
     t: Theme,
-    turn_started_at_ms: Option<i64>,
+    info: &crate::session::HostInfo,
 ) -> Div {
     if let Some(phase) = waiting {
         return row()
@@ -3978,7 +3978,7 @@ pub(super) fn render_turn_progress(
                             .spread_radius(px(3.)),
                     ]),
             )
-            .when_some(turn_started_at_ms, |d, start| {
+            .when_some(info.turn_started_at, |d, start| {
                 d.child(waiting_clock(start, t))
                     .child(div().flex_none().text_color(t.c("thread-faint")).child("·"))
             })
@@ -4012,6 +4012,15 @@ pub(super) fn render_turn_progress(
         .text_color(t.c("thread-muted"))
         .child(render_turn_dots("status-turn-dots", t, false))
         .child(label_el)
+        .when_some(info.generation_details(t.zh), |d, details| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.c("thread-faint"))
+                    .child(details),
+            )
+        })
 }
 
 pub(super) fn render_jump_to_latest(

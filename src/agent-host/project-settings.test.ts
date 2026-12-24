@@ -81,7 +81,12 @@ describe('the settings a folder declares for one harness', () => {
       '.kiro/settings/mcp.json',
       JSON.stringify({ mcpServers: { tool: { command: 'tool' } } }),
     )
-    expect(await folderSettings('kiro', repo, platform)).toBeNull()
+    expect(await folderSettings('kiro', repo, platform)).toMatchObject({
+      harness: 'kiro',
+      items: [],
+      files: [],
+      folderTrust: true,
+    })
     await put('.kiro/hooks/check.json', '{"command":"private-hook"}')
     await put('.kiro/agents/helper.json', '{"prompt":"private-prompt"}')
     await put('.kiro/settings/cli.json', '{"setting":"private-value"}')
@@ -774,5 +779,36 @@ describe('what a harness with no switch runs of a folder', () => {
     expect(skipped.unanswered).toEqual([])
     expect(skipped.askSettings).toBeNull()
     expect(skipped.trusted).toBe(false)
+  })
+})
+
+describe('the trust Kiro CLI has in a folder', () => {
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+
+  it('is asked about in a folder that declares nothing', async () => {
+    const settings = await folderSettings('kiro', repo, platform)
+    expect(settings).toMatchObject({ harness: 'kiro', items: [], files: [], folderTrust: true })
+  })
+
+  it("is asked about again once the folder's Kiro config changes, not for other files", async () => {
+    const digest = async () => (await folderSettings('kiro', repo, platform))!.digest
+    const seen = [await digest()]
+    await put('README.md', 'Hello')
+    expect(await digest()).toBe(seen[0])
+    for (const [file, text] of [
+      ['.kiro/hooks/a.json', '{}'],
+      ['.kiro/agents/a.json', '{}'],
+      ['.kiro/settings/cli.json', '{}'],
+      ['.kiro/settings/cli.json', '{"a":1}'],
+      ['.kiro/settings/permissions.yaml', 'a: 1'],
+    ] as const) {
+      await put(file, text)
+      const next = await digest()
+      expect(seen).not.toContain(next)
+      seen.push(next)
+    }
+    // Its servers are answered for one by one.
+    await put('.kiro/settings/mcp.json', '{"mcpServers":{}}')
+    expect(await digest()).toBe(seen.at(-1))
   })
 })

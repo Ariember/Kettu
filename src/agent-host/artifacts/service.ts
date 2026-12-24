@@ -169,6 +169,7 @@ import {
 import type { LogFn } from '../storage'
 import { CliAgentsService, type CliSessionEvent } from '../cli-agents'
 import { SessionTools } from '../session-tools'
+import { botToolRefusal } from '../session-tools/bot-replies'
 import {
   isSessionToolName,
   SESSION_TOOLS,
@@ -1484,6 +1485,13 @@ export class ArtifactService {
     )
   }
 
+  /** Whether the session's agent has the tool now. */
+  offersTool(sessionId: string, name: string): boolean {
+    const key = this.sessions.get(sessionId)
+    const grant = key === undefined ? undefined : this.grants.get(key)
+    return this.allTools(grant, sessionId).some((tool) => tool.name === name)
+  }
+
   /** Whether every built-in tool is off for the session, which is then told only `DIAGRAM_HINT`. */
   builtinsOff(sessionId: string): boolean {
     const key = this.sessions.get(sessionId)
@@ -1657,6 +1665,7 @@ export class ArtifactService {
     hasWorktree?: boolean
     answersChannel?: boolean
     routineAllowSubsessions?: boolean
+    routineOwnerTurn?: boolean
     isBotRoutine?: boolean
   } {
     if (!sessionId) return { origin: null, isDerived: false }
@@ -1677,6 +1686,7 @@ export class ArtifactService {
       ...(info.origin === 'routine'
         ? {
             routineAllowSubsessions: info.routineAllowSubsessions === true,
+            routineOwnerTurn: info.routineOwnerTurn === true,
             isBotRoutine: info.botId !== null && info.botId !== undefined,
           }
         : {}),
@@ -2309,15 +2319,14 @@ export class ArtifactService {
       if (!router) return deny(404, 'Not found')
       // A copy of an entry Kettu wrote, started inside one of Kettu's own sessions, which already
       // has the server through its own token.
-      if (req.headers[BRIDGE_SESSION_HEADER] !== undefined) {
-        return router.upgradeEmpty(socket, head, name)
-      }
-      const caller = this.deps.terminal!.caller(
-        header(req.headers[BRIDGE_AGENT_HEADER]),
-        header(req.headers[BRIDGE_CWD_HEADER]) ?? '',
-      )
-      if (!caller) return router.upgradeEmpty(socket, head, name)
-      return router.upgrade(socket, head, caller, name)
+      const session = req.headers[BRIDGE_SESSION_HEADER] !== undefined
+      const agent = header(req.headers[BRIDGE_AGENT_HEADER])
+      const kettu = this.externalConfig.enabled
+      if (session) return router.upgradeEmpty(socket, head, name, { agent, session, kettu })
+      const cwd = header(req.headers[BRIDGE_CWD_HEADER]) ?? ''
+      const caller = this.deps.terminal!.caller(agent, cwd)
+      if (!caller) return router.upgradeEmpty(socket, head, name, { agent, session, kettu })
+      return router.upgrade(socket, head, caller, name, kettu)
     }
     const router = this.deps.router
     if (!router) return deny(404, 'Not found')
@@ -3341,9 +3350,7 @@ export class ArtifactService {
               type: 'text',
               text: isNoWorktreeDelivery
                 ? noWorktreeMessage
-                : `Tool "${name}" is not available in this session. Use the unified session tools ` +
-                  '(list_targets, start_session, send_message, get_session, read_session_history, ' +
-                  'stop_session, archive_session, unarchive_session) or handoff_to_bot instead.',
+                : botToolRefusal(name, (tool) => this.offersTool(caller.sessionId, tool)),
             },
           ],
           structuredContent: {

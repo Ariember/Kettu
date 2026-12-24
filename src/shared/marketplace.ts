@@ -321,6 +321,9 @@ export const SKILL_CATEGORIES = [
 ] as const
 export type SkillCategory = (typeof SKILL_CATEGORIES)[number]
 
+/** The `reason` in the data of the error an install the user cancelled fails with. */
+export const ADD_CANCELLED = 'add_cancelled'
+
 /** A skill the catalog lists, from a repository the app knows. */
 export interface CatalogSkill {
   id: string // <owner>/<repo>:<name>
@@ -338,7 +341,18 @@ export interface CatalogSkill {
   // holds terms Kettu does not know; null when nothing says. Absent from older hosts.
   license?: string | null
   allowedTools?: string[] // its `allowed-tools`, used without asking; absent from older hosts
+  blocked?: string // why the host cannot install it, in the user's language; absent when it can
+  size?: SkillSize // only of one the host reads file by file, which may be large
 }
+
+/** How much a skill's folder holds. */
+export interface SkillSize {
+  files: number
+  bytes: number
+}
+
+/** From this size on, a skill's page says how large it is before it is installed. */
+export const LARGE_SKILL_BYTES = 50 * 1024 * 1024
 
 /** A repository of the skills catalog, as the host last read it. */
 export interface SkillRepository {

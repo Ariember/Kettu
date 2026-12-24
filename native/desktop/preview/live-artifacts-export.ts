@@ -1,5 +1,5 @@
 // Bounded single-file and multi-file artifact export over host `artifacts.export` and
-// `artifacts.file` (docx/md/pptx/xlsx/csv/html). Enforces type/version/sheet validation,
+// `artifacts.file` (docx/md/pptx/xlsx/csv/svg/mmd/html). Enforces type/version/sheet validation,
 // per-file and bundle size caps, path safety, and never drops attached images silently.
 import { Buffer } from 'node:buffer'
 import { isImagePath } from '@shared/artifact-document'
@@ -13,13 +13,23 @@ export const MAX_EXPORT_BUNDLE_BYTES = 24 * 1024 * 1024
 export const MAX_EXPORT_BUNDLE_FILES = 128
 export const MAX_EXPORT_SHEET_INDEX = 255
 
-export type HostExportFormat = 'docx' | 'md' | 'pptx' | 'xlsx' | 'csv' | 'html'
+export type HostExportFormat = 'docx' | 'md' | 'pptx' | 'xlsx' | 'csv' | 'svg' | 'mmd' | 'html'
 
-const ALL_HOST_FORMATS: readonly HostExportFormat[] = ['docx', 'md', 'pptx', 'xlsx', 'csv', 'html']
+const ALL_HOST_FORMATS: readonly HostExportFormat[] = [
+  'docx',
+  'md',
+  'pptx',
+  'xlsx',
+  'csv',
+  'svg',
+  'mmd',
+  'html',
+]
 
 export const HOST_EXPORT_FORMATS: Readonly<
   Record<ArtifactTypeName | 'web' | 'canvas', readonly HostExportFormat[]>
 > = {
+  diagram: ['svg', 'mmd'],
   document: ['docx', 'md'],
   slides: ['pptx'],
   sheet: ['xlsx', 'csv'],
@@ -295,7 +305,8 @@ export function parseHostExportFormat(value: unknown): HostExportFormat {
 
 export function parseExportSheet(value: unknown, format: HostExportFormat): number | undefined {
   if (value === undefined) return undefined
-  if (format !== 'csv') throw new PreviewError('invalid_request')
+  if (format !== 'csv' && format !== 'svg' && format !== 'mmd')
+    throw new PreviewError('invalid_request')
   if (
     typeof value !== 'number' ||
     !Number.isSafeInteger(value) ||
@@ -319,6 +330,7 @@ export async function exportSingleArtifact(
     summary.kind !== 'document' &&
     summary.kind !== 'slides' &&
     summary.kind !== 'sheet' &&
+    summary.kind !== 'diagram' &&
     summary.kind !== 'web' &&
     summary.kind !== 'canvas'
   ) {
@@ -424,10 +436,12 @@ export async function exportSingleArtifact(
     throw new PreviewError('conflict')
   }
 
-  // Validate CSV sheet index strictly against the requested version's workbook.
-  if (format === 'csv') {
+  // A page or sheet index must belong to the requested version.
+  const indexed = format === 'csv' || format === 'svg' || format === 'mmd'
+  if (indexed) {
+    const contentPath = format === 'csv' ? CONTENT_ENTRIES.sheet : CONTENT_ENTRIES.diagram
     const sheetIdx = sheet ?? 0
-    const entry = read.files.find((f) => isRecord(f) && f.path === CONTENT_ENTRIES.sheet) as
+    const entry = read.files.find((f) => isRecord(f) && f.path === contentPath) as
       Record<string, unknown> | undefined
     if (!entry || nonNegInt(entry.size) > maxStructuredBytes) {
       throw new PreviewError('request_failed')
@@ -435,7 +449,7 @@ export async function exportSingleArtifact(
     const bookFile = await port.request('artifacts.file', {
       id: summary.id,
       version,
-      path: CONTENT_ENTRIES.sheet,
+      path: contentPath,
     })
     if (bookFile.bytes.byteLength > maxStructuredBytes) {
       throw new PreviewError('request_failed')
@@ -447,21 +461,17 @@ export async function exportSingleArtifact(
     } catch {
       throw new PreviewError('request_failed')
     }
-    if (
-      !isRecord(parsedBook) ||
-      !Array.isArray(parsedBook.sheets) ||
-      parsedBook.sheets.length === 0
-    ) {
-      throw new PreviewError('request_failed')
-    }
-    if (sheetIdx >= parsedBook.sheets.length) {
+    if (!isRecord(parsedBook)) throw new PreviewError('request_failed')
+    const items = format === 'csv' ? parsedBook.sheets : parsedBook.pages
+    if (!Array.isArray(items) || items.length === 0) throw new PreviewError('request_failed')
+    if (sheetIdx >= items.length) {
       throw new PreviewError('invalid_request')
     }
   }
 
   const raw: unknown = await port.request(
     'artifacts.export',
-    format === 'csv' && sheet !== undefined
+    indexed && sheet !== undefined
       ? { id: summary.id, version, format, sheet }
       : { id: summary.id, version, format },
   )

@@ -10,6 +10,7 @@ import type { InstalledKettuPlugin, PluginSettingValue } from './plugins'
 import type { ProjectIcon } from './project-icon'
 import type { ProjectScript } from './project-scripts'
 import type {
+  ModelEdits,
   ModelPrice,
   ModelProvider,
   ProviderAuthKind,
@@ -189,6 +190,10 @@ export interface HostSyncRoutineItem {
   reportPolicy?: Routine['reportPolicy']
   timeLimitMinutes: TimeLimitMinutes
   keptRunSessions: Routine['keptRunSessions']
+  /** Sent beside 200 only; versions before 0.1.98 omit it. */
+  keepAllRunSessions?: boolean
+  /** The turn that made or changed it, null for the owner's own; an older Kettu omits it. */
+  hold?: Routine['hold'] | null
   /** 远端模板恒为 false，跨机应用时绝不允许自动激活重复触发。 */
   enabled: boolean
 }
@@ -203,9 +208,19 @@ export interface HostSyncProviderModel {
   reasoningLevels?: readonly NonNullable<ProviderModel['reasoningLevels']>[number][]
   protocols?: readonly ProviderProtocol[]
   price: ModelPrice | null
+  /** The user took the price out (see `ProviderModel.priceCleared`). */
+  priceCleared?: boolean
   enabled: boolean
   recommended?: boolean
   source: ProviderModel['source']
+}
+
+/** The marks of a model the user changed (see `ProviderModel`). */
+export interface SyncedModelEdits {
+  id: string
+  userModified?: boolean
+  onlyTicked?: boolean
+  edits?: ModelEdits
 }
 
 /** 经 provider 脱敏后的便携模型服务商结构（绝不含 API Key 或敏感 Header）。 */
@@ -229,6 +244,10 @@ export interface HostSyncModelProviderItem {
   models: HostSyncProviderModel[]
   /** True once the user has ticked or unticked a model (see `ModelProvider.modelsPicked`). */
   modelsPicked?: boolean
+  /** What the user edited of the models (see `ProviderModel`); 0.1.99 and earlier omit it. */
+  modelEdits?: SyncedModelEdits[]
+  /** The user chose this version: it applies whole. Set on this computer only, never synced. */
+  replaces?: boolean
   needsCredentials: boolean
 }
 
@@ -278,6 +297,18 @@ export interface HostSyncDeletedMemory extends Pick<
   content: string
 }
 
+/** The names of an open project, which find it for a memory from another computer. */
+export interface HostSyncMemoryProject {
+  rawName: string
+  normalizedFolder: string
+  normalizedName: string
+  baseKey: string
+  repoId: string | null
+  /** The `projectKey` its memories have in the snapshot. */
+  activeKey: string
+  disambiguatedKeys: string[]
+}
+
 /** agent-host 返回给主进程的真实状态快照。 */
 export interface HostSyncSnapshot {
   plugins: HostSyncInstalledPlugin[]
@@ -288,6 +319,7 @@ export interface HostSyncSnapshot {
   memories?: HostSyncMemoryEntry[]
   /** The memories that are gone because they were deleted; any other may still exist. */
   deletedMemories?: HostSyncDeletedMemory[]
+  memoryProjects?: HostSyncMemoryProject[]
   /** Memory backend routing config (`defaultBackend` + `layerOverrides`) synced under `settings`. */
   memoryProviders?: MemoryProvidersConfig
   projectMetas?: HostSyncProjectMetaItem[]

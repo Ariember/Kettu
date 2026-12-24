@@ -2952,6 +2952,31 @@ impl Workbench {
                 }
                 box_col
             }
+            ArtifactContent::Diagram { pages } => {
+                let mut out = col().w_full().min_w_0().gap(px(10.));
+                if pages.is_empty() {
+                    return out.child(empty_card(
+                        "Flowchart01Icon",
+                        t.tr("No diagram pages", "图表没有页面"),
+                        t.tr("Add a page to view the diagram.", "添加页面后即可预览图表。"),
+                        t,
+                    ));
+                }
+                let active = self.live_artifacts.selected_sheet.min(pages.len()-1);
+                let mut tabs = seg_track(t).flex_wrap();
+                for (i,page) in pages.iter().enumerate() {
+                    tabs = tabs.child(seg_btn(("live-diagram-tab",i),page.name.clone(),None,i==active,t)
+                        .on_click(cx.listener(move |this,_,_,cx| {
+                            this.live_artifacts.selected_sheet=i;
+                            cx.notify();
+                        })));
+                }
+                let page = &pages[active];
+                let image = if t.dark { &page.dark } else { &page.light };
+                let height = (reader_w * page.height as f32 / page.width.max(1) as f32).clamp(96., 1600.);
+                out = out.child(tabs);
+                out.child(gpui::img(image.clone()).w_full().h(px(height)).object_fit(gpui::ObjectFit::Contain).flex_none())
+            }
             ArtifactContent::Slides { .. } => {
                 self.render_live_slides_reader(detail, reader_w, can_comment, cx)
             }
