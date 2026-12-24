@@ -36,6 +36,7 @@ afterEach(async () => {
     const entry = cleanup.pop()!
     await entry.server?.close()
     if (entry.httpServer) {
+      entry.httpServer.closeAllConnections()
       await new Promise<void>((resolve) => entry.httpServer!.close(() => resolve()))
     }
     await entry.socket?.remove()
@@ -291,7 +292,7 @@ describe('kettu proxy reporting, credential redaction, and ownRelay NO_PROXY (#5
             ? req.headers['proxy-authorization']
             : undefined,
       })
-      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.writeHead(200, { 'content-type': 'text/plain', connection: 'close' })
       res.end('via-proxy')
     })
     await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve))
@@ -301,7 +302,7 @@ describe('kettu proxy reporting, credential redaction, and ownRelay NO_PROXY (#5
     let directHits = 0
     const directServer = http.createServer((_req, res) => {
       directHits++
-      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.writeHead(200, { 'content-type': 'text/plain', connection: 'close' })
       res.end('direct-loopback')
     })
     await new Promise<void>((resolve) => directServer.listen(0, '127.0.0.1', resolve))
@@ -319,21 +320,30 @@ describe('kettu proxy reporting, credential redaction, and ownRelay NO_PROXY (#5
       () => 'https://relay.corp.internal:4443',
     )
 
-    const proxiedRes = await doFetch('http://example.invalid/ping', { method: 'GET' })
+    const proxiedRes = await doFetch('http://example.invalid/ping', {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000),
+    })
     expect(proxiedRes.status).toBe(200)
     expect(await proxiedRes.text()).toBe('via-proxy')
     expect(proxyRequests).toHaveLength(1)
     expect(proxyRequests[0]?.url).toBe('http://example.invalid/ping')
     expect(proxyRequests[0]?.auth).toBe(`Basic ${Buffer.from('alice:s3cr3t').toString('base64')}`)
 
-    const directRes = await doFetch(`http://127.0.0.1:${directPort}/local`, { method: 'GET' })
+    const directRes = await doFetch(`http://127.0.0.1:${directPort}/local`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000),
+    })
     expect(directRes.status).toBe(200)
     expect(await directRes.text()).toBe('direct-loopback')
     expect(directHits).toBe(1)
     expect(proxyRequests).toHaveLength(1)
 
     currentProxy = { mode: 'off' }
-    const afterOff = await doFetch(`http://127.0.0.1:${directPort}/local2`, { method: 'GET' })
+    const afterOff = await doFetch(`http://127.0.0.1:${directPort}/local2`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000),
+    })
     expect(await afterOff.text()).toBe('direct-loopback')
     expect(directHits).toBe(2)
     expect(proxyRequests).toHaveLength(1)

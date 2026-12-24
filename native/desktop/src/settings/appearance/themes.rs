@@ -133,7 +133,6 @@ impl Settings {
         self.appearance.themes.active.art.apps[usize::from(dark)].is_some()
     }
 
-    #[cfg(windows)]
     pub(crate) fn theme_tray(&self, dark: bool) -> Option<Arc<image::RgbaImage>> {
         self.appearance.themes.active.art.trays[usize::from(dark)].clone()
     }
