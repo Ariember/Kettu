@@ -2,7 +2,7 @@
 //! permanent delete confirmation (matching upstream `BotChatDeleteDialog`), per-chat permission
 //! level (`read`/`write`/`commands`/`full`), empty-chat start overrides, and live transcript.
 use gpui::{Div, ExternalPaths, FontWeight, SharedString, div, prelude::*, px};
-use gpui_component::input::Input;
+use gpui_component::{input::Input, tooltip::Tooltip};
 
 use crate::{
     Workbench,
@@ -23,6 +23,8 @@ impl Workbench {
     pub(super) fn render_live_bot_chat_tab(
         &self,
         bot: &LiveBot,
+        narrow: bool,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -43,7 +45,37 @@ impl Workbench {
         );
         let bot_id_new = bot.id.clone();
 
-        let mut chat_strip = row().flex_wrap().gap(px(6.0));
+        let selected = active_chats
+            .iter()
+            .position(|chat| Some(chat.id.as_str()) == active_chat_id);
+        let tabs = window.use_keyed_state("live-bot-tabs", cx, |_, _| {
+            (gpui::ScrollHandle::new(), None)
+        });
+        let scroll = tabs.update(cx, |(scroll, last), _| {
+            let current = (
+                bot.id.clone(),
+                selected,
+                active_chats.len(),
+                window.viewport_size().width,
+            );
+            if last.as_ref() != Some(&current) {
+                if let Some(index) = selected {
+                    scroll.scroll_to_item(index);
+                }
+                *last = Some(current);
+            }
+            scroll.clone()
+        });
+        let mut chat_strip = row()
+            .id("live-bot-chat-tabs")
+            .role(gpui::Role::TabList)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(px(2.))
+            .px(px(3.))
+            .overflow_x_scroll()
+            .track_scroll(&scroll);
         for (ci, chat) in active_chats.iter().enumerate() {
             let cid = chat.id.clone();
             let is_active = active_chat_id == Some(chat.id.as_str());
@@ -62,17 +94,39 @@ impl Workbench {
             if chat.is_default {
                 label = format!("★ {label}");
             }
-            if let Some(level) = chat.level.as_deref() {
-                label = format!("{label} · {}", grant_level_label(level, t));
-            }
-            let chip = chip_btn(("live-bot-chat-chip", ci), label, is_active, t)
-                .when(is_channel, |el| {
-                    el.child(pill_badge(
-                        t.tr("Channel", "渠道"),
-                        t.c("info-tint"),
-                        t.c("info"),
-                    ))
+            let tip = if let Some(level) = chat.level.as_deref() {
+                format!("{label} · {}", grant_level_label(level, t))
+            } else {
+                label.clone()
+            };
+            let chip = row()
+                .id(("live-bot-chat-chip", ci))
+                .role(gpui::Role::Tab)
+                .aria_selected(is_active)
+                .aria_label(tip.clone())
+                .focusable()
+                .tab_stop(true)
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(6.))
+                .min_w(px(76.))
+                .max_w(px(if narrow { 156. } else { 204. }))
+                .rounded(px(8.))
+                .text_size(px(t.ui))
+                .text_color(t.c("text-secondary"))
+                .cursor_pointer()
+                .when(is_active, |d| {
+                    d.bg(t.c("bg-selected"))
+                        .text_color(t.c("text-primary"))
+                        .font_weight(FontWeight::MEDIUM)
                 })
+                .when(!is_active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .when(is_channel, |d| {
+                    d.child(icon("Message01Icon", 14., t.c("info")))
+                })
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_live_bot_chat(cid.clone(), window, cx);
                 }));
@@ -102,23 +156,39 @@ impl Workbench {
             );
         }
 
-        chat_strip = chat_strip.child(
-            action_btn(
-                "live-bot-new-chat",
-                Some("Add01Icon"),
-                if creating_chat {
-                    t.tr("Opening…", "创建中…")
-                } else {
-                    t.tr("New chat", "新对话")
-                },
-                false,
-                t,
-            )
-            .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.start_live_bot_new_chat(bot_id_new.clone(), cx);
-            })),
-        );
+        let mut chat_strip = row()
+            .w_full()
+            .h(px(40.))
+            .flex_none()
+            .min_w_0()
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(t.c("border-subtle"))
+            .child(chat_strip)
+            .child(
+                action_btn(
+                    "live-bot-new-chat",
+                    Some("Add01Icon"),
+                    if creating_chat {
+                        t.tr("Opening…", "创建中…")
+                    } else if narrow {
+                        ""
+                    } else {
+                        t.tr("New chat", "新对话")
+                    },
+                    false,
+                    t,
+                )
+                .flex_none()
+                .aria_label(t.tr("New chat", "新对话"))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t.tr("New chat", "新对话")).build(window, cx)
+                })
+                .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_live_bot_new_chat(bot_id_new.clone(), cx);
+                })),
+            );
 
         let archived_total = bot
             .chat_page
@@ -134,12 +204,26 @@ impl Workbench {
                 format!("Archived ({archived_total})").into()
             };
             chat_strip = chat_strip.child(
-                chip_btn("live-bot-archived-toggle", arch_label, show_archived, t).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.live_bots.show_archived_chats = !this.live_bots.show_archived_chats;
-                        cx.notify();
-                    }),
-                ),
+                chip_btn(
+                    "live-bot-archived-toggle",
+                    if narrow {
+                        archived_total.to_string().into()
+                    } else {
+                        arch_label.clone()
+                    },
+                    show_archived,
+                    t,
+                )
+                .flex_none()
+                .aria_label(arch_label.clone())
+                .tooltip(move |window, cx| Tooltip::new(arch_label.clone()).build(window, cx))
+                .when(narrow, |el| {
+                    el.child(icon("Archive02Icon", 13., t.c("text-secondary")))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.live_bots.show_archived_chats = !this.live_bots.show_archived_chats;
+                    cx.notify();
+                })),
             );
         }
 

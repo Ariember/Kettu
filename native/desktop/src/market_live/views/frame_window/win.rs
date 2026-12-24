@@ -45,8 +45,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MSG,
-    MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
+    GetClientRect, GetParent, GetWindowLongPtrW, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
+    MINMAXINFO, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, QS_ALLINPUT, RegisterClassExW, SW_RESTORE, SW_SHOWNORMAL,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
     WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_QUIT, WM_SIZE, WNDCLASSEXW,
@@ -149,6 +149,7 @@ const OFFLINE_LOCKDOWN_SCRIPT: &str = r#"(function () {
 
 #[derive(Default)]
 struct ShutdownTarget {
+    surface: crate::inline_surface::Surface,
     hwnd: isize,
     thread_id: u32,
 }
@@ -170,6 +171,10 @@ pub(crate) struct WindowGuard {
 }
 
 impl WindowGuard {
+    pub(crate) fn surface(&self) -> crate::inline_surface::Surface {
+        self.target.lock().unwrap().surface.clone()
+    }
+
     fn post_window_msg(&self, msg: u32) -> bool {
         let (hwnd, thread_id) = match self.target.lock() {
             Ok(guard) => (guard.hwnd, guard.thread_id),
@@ -355,13 +360,13 @@ struct WorkerLaunch {
     pending_reload: Arc<Mutex<Option<PendingReload>>>,
 }
 
-pub(in crate::market_live::views) fn open(
+pub(crate) fn open(
     title: String,
     document: String,
     bridge_token: String,
     zh: bool,
 ) -> Result<(WindowGuard, EventRx), &'static str> {
-    open_with_visibility(title, document, bridge_token, zh, false)
+    open_with_visibility(title, document, bridge_token, zh, true)
 }
 
 #[cfg(test)]
@@ -524,6 +529,17 @@ impl WindowState {
 
     fn focus_window(&self) {
         if self.hidden.get() {
+            let hwnd = HWND(self.hwnd.get() as _);
+            // An embedded frame can accept focus only after its panel painted.
+            unsafe {
+                if !hwnd.is_invalid()
+                    && IsWindowVisible(hwnd).as_bool()
+                    && GetParent(hwnd).is_ok()
+                    && let Some(controller) = self.controller.borrow().as_ref()
+                {
+                    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            }
             return;
         }
         let raw = self.hwnd.get();
@@ -738,7 +754,12 @@ fn run_webview_session(
         zh,
         Rc::clone(&state),
         stop_flag,
-    );
+    )
+    .and_then(|_| {
+        let surface = target.lock().unwrap().surface.clone();
+        let mut worker = surface.attach(hwnd);
+        pump_until_exit(stop_flag, &state, &mut worker)
+    });
 
     *state.webview.borrow_mut() = None;
     if let Some(controller) = state.controller.borrow_mut().take() {
@@ -792,6 +813,7 @@ fn run_with_hwnd(
     *state.controller.borrow_mut() = Some(controller.clone());
 
     harden_controller(&controller, hwnd)?;
+    crate::inline_surface::install_focus_exit(&controller, hwnd)?;
     // SAFETY: `controller` is a valid STA-bound COM pointer.
     let webview = unsafe { controller.CoreWebView2() }.map_err(|_| ERR_OPERATION_RESTRICTED)?;
     *state.webview.borrow_mut() = Some(webview.clone());
@@ -834,7 +856,6 @@ fn run_with_hwnd(
     }
 
     state.flush_outbound();
-    pump_until_exit(stop_flag, &state);
     Ok(())
 }
 
@@ -1197,15 +1218,18 @@ fn install_security_guards(
                 let _ = args.IsRedirected(&mut is_redirect);
             }
             let uri = take_pwstr(uri_raw);
+            // WebView2 may mark a host Navigate call as user initiated. Only the
+            // exact target armed by the host can consume this one-shot permit.
+            let pending = state_for_nav_start.nav_pending.replace(false)
+                && state_for_nav_start.pending_document.borrow().is_some();
+            let host_request = pending && uri.eq_ignore_ascii_case(SHELL_VIRTUAL_URL);
             let allow = protocol::is_allowed_initial_top_navigation(
                 &uri,
-                state_for_nav_start.nav_pending.get(),
-                is_user.as_bool(),
+                pending,
+                is_user.as_bool() && !host_request,
                 is_redirect.as_bool(),
             );
-            if allow {
-                state_for_nav_start.nav_pending.set(false);
-            } else {
+            if !allow {
                 // SAFETY: Cancel disallowed top-level navigation.
                 unsafe {
                     let _ = args.SetCancel(true);
@@ -1772,7 +1796,11 @@ fn pump_until(
     }
 }
 
-fn pump_until_exit(stop_flag: &AtomicBool, state: &WindowState) {
+fn pump_until_exit(
+    stop_flag: &AtomicBool,
+    state: &WindowState,
+    worker: &mut crate::inline_surface::Worker,
+) -> Result<(), &'static str> {
     loop {
         if drain_pending_messages(stop_flag, state) {
             break;
@@ -1780,11 +1808,13 @@ fn pump_until_exit(stop_flag: &AtomicBool, state: &WindowState) {
         if state.should_exit.get() || stop_flag.load(Ordering::Acquire) {
             break;
         }
+        worker.sync(state.controller.borrow().as_ref())?;
         // SAFETY: Waits on this thread's Win32 message queue.
         unsafe {
             let _ = MsgWaitForMultipleObjects(None, false, 200, QS_ALLINPUT);
         }
     }
+    Ok(())
 }
 
 fn drain_pending_messages(stop_flag: &AtomicBool, state: &WindowState) -> bool {
@@ -1946,7 +1976,7 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
-        WM_GETMINMAXINFO => {
+        WM_GETMINMAXINFO if unsafe { GetParent(hwnd) }.is_err() => {
             if let Some(state) = unsafe { state_ptr.as_ref() } {
                 // SAFETY: Win32 guarantees `lparam` points to `MINMAXINFO`.
                 if let Some(mmi) = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() } {
@@ -2093,7 +2123,7 @@ mod tests {
         format!(
             concat!(
                 "<!doctype html><html><head><meta charset=\"utf-8\">",
-                "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; worker-src 'none'; object-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'\">",
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; worker-src 'none'; object-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'\">",
                 "</head><body><iframe id=\"f\" sandbox=\"allow-scripts\"></iframe><script>",
                 "(function(){{",
                 "var TOKEN={token_json};",

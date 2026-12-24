@@ -14,6 +14,7 @@ mod preview;
 mod review;
 mod search;
 mod upload;
+pub(crate) mod viewer;
 
 #[allow(unused_imports)]
 pub(crate) use conflict::{
@@ -148,6 +149,7 @@ pub(crate) enum FilesContextMenu {
 #[derive(Default)]
 pub(crate) struct State {
     pub projects: HashMap<usize, Workspace>,
+    pub viewer: Option<viewer::Viewer>,
     pub plugin_slots: PluginSlotUiState,
     pub editors: ExternalEditorsState,
 }
@@ -155,6 +157,7 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn disconnect(&mut self) {
         stop_audio_preview_playback();
+        self.viewer = None;
         self.editors.clear();
         for workspace in self.projects.values_mut() {
             workspace.pending.clear();

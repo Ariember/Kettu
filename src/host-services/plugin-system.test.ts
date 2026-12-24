@@ -200,6 +200,30 @@ describe('host-services plugin-system', () => {
     expect(unregistered).toEqual(['Control+Shift+K'])
   })
 
+  it('ignores stale clicks across replacement and host restarts', async () => {
+    const { system, notices, told } = setup()
+    const call = {
+      kind: 'notify',
+      pluginId: A,
+      plugin: 'Mail',
+      id: 'n',
+      title: 'New',
+      body: '',
+      answers: true,
+    }
+    await system.run(call)
+    await system.run(call)
+    notices[0]!.clicked()
+    expect(told).toEqual([])
+    await system.hostStopped()
+    expect(notices[1]!.close).toHaveBeenCalledOnce()
+    await system.run(call)
+    notices[1]!.clicked()
+    expect(told).toEqual([])
+    notices[2]!.clicked()
+    expect(told).toEqual([{ kind: 'notification-clicked', pluginId: A, id: 'n' }])
+  })
+
   it('handles notification replacement, cap eviction, click routing, and user opt-out', async () => {
     const { system, deps, notices, told } = setup()
     const call = { kind: 'notify', pluginId: A, plugin: 'Mail', id: 'n', title: 'One', body: '' }

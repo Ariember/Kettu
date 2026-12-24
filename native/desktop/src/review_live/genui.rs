@@ -472,6 +472,12 @@ pub(super) fn interaction_hint(
     html_window_supported: bool,
     t: Theme,
 ) -> Option<&'static str> {
+    if cfg!(windows) && html_window_supported && card.mode == GenUiMode::Html {
+        return Some(t.tr(
+            "Open the isolated offline card here. Your actions go directly to the host.",
+            "在此处打开离线隔离卡片，操作结果将直接回传给主机。",
+        ));
+    }
     match (card.mode, card.interaction) {
         (GenUiMode::Html, GenUiInteraction::Blocking) if html_window_supported => Some(t.tr(
             "Opens in an isolated offline window — submit or dismiss directly from the card.",

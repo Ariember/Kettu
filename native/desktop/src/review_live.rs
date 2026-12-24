@@ -3668,7 +3668,7 @@ impl Workbench {
                             read_only,
                             ..
                         } = resp;
-                        match html_window::open(document, bridge_token, self.theme.zh) {
+                        match html_window::open_inline(document, bridge_token, self.theme.zh) {
                             Ok((guard, rx)) => {
                                 let generation = self
                                     .live_review
@@ -3676,6 +3676,24 @@ impl Workbench {
                                     .enter_window_open(target, handle, read_only, guard, None);
                                 let task = cx.spawn(async move |this, cx| {
                                     let outcome = rx.recv().await;
+                                    #[cfg(windows)]
+                                    let mut outcome = outcome;
+                                    #[cfg(windows)]
+                                    while let Ok(Ok(message)) = &outcome
+                                        && let Some(height) = html_window::resize_height(message)
+                                    {
+                                        if this
+                                            .update(cx, |app, cx| {
+                                                if app.live_review.html.resize(generation, height) {
+                                                    cx.notify();
+                                                }
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        outcome = rx.recv().await;
+                                    }
                                     let _ = this.update(cx, |app, cx| {
                                         app.finish_html_window(generation, outcome, cx);
                                     });

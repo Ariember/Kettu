@@ -50,6 +50,7 @@ export interface BuildGenUiWindowInput {
   state: GenUiState
   theme: GenUiWindowTheme
   locale: GenUiWindowLocale
+  inline?: boolean
   readOnly?: boolean
 }
 
@@ -332,6 +333,7 @@ function formatCssVars(vars: Readonly<Record<string, string>>): string {
 }
 
 function buildParentScript(config: {
+  inline?: boolean
   bridgeToken: string
   childToken: string | null
   srcDoc: string
@@ -359,6 +361,9 @@ function buildParentScript(config: {
   var MAX_MESSAGE_BYTES = ${GENUI_WINDOW_MAX_MESSAGE_BYTES};
   var encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 
+  var layoutPending = false;
+  var requestedHeight = 0;
+  var postedHeight = 0;
   var frame = document.getElementById('card-frame');
   var statusEl = document.getElementById('shell-status');
   var saveBtn = document.getElementById('save-btn');
@@ -557,7 +562,25 @@ function buildParentScript(config: {
     if (msg.channel !== 'kettu-genui' || msg.token !== CFG.childToken) return;
 
     if (msg.type === 'resize') {
-      if (!hasAllowedMsgKeys(msg, ['channel', 'token', 'type', 'height'])) return;
+      if (!CFG.inline || !hasAllowedMsgKeys(msg, ['channel', 'token', 'type', 'height'])) return;
+      if (typeof msg.height !== 'number' || !isFinite(msg.height)) return;
+      requestedHeight = Math.max(${GENUI_LIMITS.minHeightPx}, Math.min(${GENUI_LIMITS.maxHeightPx}, Math.round(msg.height)));
+      if (!layoutPending) {
+        layoutPending = true;
+        window.requestAnimationFrame(function () {
+          layoutPending = false;
+          var bridge = getNativeBridge();
+          if (settled || !bridge) return;
+          var height = requestedHeight + Math.min(128, document.getElementById('controls').offsetHeight);
+          if (height === postedHeight) return;
+          try {
+            bridge.postMessage(JSON.stringify({ token: CFG.bridgeToken, data: { kind: 'resize', height: height } }));
+            postedHeight = height;
+          } catch (_) {
+            setStatus(CFG.copy.sendFailed, 'error');
+          }
+        });
+      }
       return;
     }
 
@@ -788,7 +811,7 @@ html, body {
       title="${copy.frameTitle}"
     ></iframe>
   </main>
-  <footer class="bar" role="region" aria-label="${copy.toolbarLabel}">
+  <footer id="controls" class="bar" role="region" aria-label="${copy.toolbarLabel}">
     <p id="shell-status" class="status" role="status" aria-live="polite">${hintText}</p>
     <div class="actions">
       ${actionButtons}
@@ -860,6 +883,7 @@ export function buildGenUiWindow(input: BuildGenUiWindowInput): BuiltGenUiWindow
   const parentScript = buildParentScript({
     bridgeToken,
     childToken: isReadOnly ? null : childToken,
+    inline: input.inline === true,
     srcDoc: childSrcDoc,
     initialState: cleanState,
     readOnly: isReadOnly,

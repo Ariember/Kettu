@@ -1,6 +1,7 @@
 pub(crate) mod data;
 mod draft;
 mod market;
+pub(crate) use market::rail::MarketLayout;
 mod market_detail;
 mod routines;
 pub(crate) mod widgets;

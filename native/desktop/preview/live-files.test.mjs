@@ -2912,6 +2912,24 @@ export async function verifyLiveFiles(FilesService) {
     const rmSend = (action, extra = {}) =>
       remoteMediaService.handle(1, ++rmTok, { project: remoteRoot, action, ...extra })
 
+    const part = (path, offset = 0, stream = null) => rmSend('viewerPart', { path, offset, stream })
+    await assert.rejects(part('img/logo.png'))
+    const first = await part('audio/long.wav')
+    assert.equal(first.mimeType, 'audio/wav')
+    assert.equal(first.size, remoteBigWav.length)
+    assert.equal(first.end, 512 * 1024)
+    await assert.rejects(part('audio/beep.wav', first.end, first.stream))
+    await assert.rejects(part('audio/long.wav', first.end, 'stale'))
+    await assert.rejects(part('audio/long.wav', first.end + 1, first.stream))
+    let last = first
+    const chunks = [Buffer.from(first.data, 'base64')]
+    while (last.end < last.size) {
+      last = await part('audio/long.wav', last.end, first.stream)
+      chunks.push(Buffer.from(last.data, 'base64'))
+    }
+    assert.deepEqual(Buffer.concat(chunks), remoteBigWav)
+    await assert.rejects(part('audio/long.wav', last.end, first.stream))
+    remoteCalls.length = 0
     const rImg = await rmSend('preview', { path: 'img/logo.png' })
     assert.equal(rImg.kind, 'image')
     assert.equal(rImg.mimeType, 'image/png')

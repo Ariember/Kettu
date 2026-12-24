@@ -1191,6 +1191,78 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             ))
             .when_some(dock, |d, dock| d.child(dock));
     }
+    if !is_agent_tab && let Some(kind) = doc.and_then(crate::files_live::viewer::Kind::for_document)
+    {
+        let active_viewer = this
+            .live_files
+            .viewer
+            .as_ref()
+            .filter(|v| v.id == this.active && v.path == *path);
+        let label = match (active_viewer.is_some(), kind) {
+            (true, _) => t.tr("Close preview", "关闭预览"),
+            (false, crate::files_live::viewer::Kind::Pdf) => {
+                t.tr("View PDF pages", "查看 PDF 页面")
+            }
+            (false, _) => t.tr("Open player", "打开播放器"),
+        };
+        let target = path.clone();
+        let close = active_viewer.is_some();
+        stage = stage.child(
+            row()
+                .w_full()
+                .justify_end()
+                .flex_none()
+                .px(px(10.))
+                .py(px(6.))
+                .child(
+                    pane_btn(
+                        "live-file-viewer",
+                        Some(if close {
+                            "Cancel01Icon"
+                        } else if kind == crate::files_live::viewer::Kind::Pdf {
+                            "File01Icon"
+                        } else {
+                            "PlayIcon"
+                        }),
+                        label,
+                        !close,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if close {
+                            this.live_files.viewer = None;
+                            cx.notify();
+                        } else {
+                            this.open_file_viewer(index, target.clone(), kind, cx);
+                        }
+                    })),
+                ),
+        );
+        if let Some(viewer) = active_viewer {
+            #[cfg(windows)]
+            if let Some(guard) = viewer.guard.as_ref() {
+                return stage
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(guard.surface().element(t)),
+                    )
+                    .when_some(dock, |d, dock| d.child(dock));
+            }
+            let message = if viewer.guard.is_some() {
+                t.tr("Preview open in a separate window", "预览已在独立窗口打开")
+            } else {
+                t.tr("Opening preview…", "正在打开预览…")
+            };
+            return stage
+                .child(empty(message, t))
+                .when_some(dock, |d, dock| d.child(dock));
+        }
+    }
     let stage = match doc {
         None => stage.child(empty(t.tr("Reading file…", "正在读取文件…"), t)),
         Some(Document::Failed(error)) => {
@@ -1367,7 +1439,26 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             cx,
         )),
         Some(Document::Media(media)) => {
-            let (title, meta) = media_summary(media, t);
+            let (title, meta) = if !is_agent_tab
+                && let Some(kind) = doc.and_then(crate::files_live::viewer::Kind::for_document)
+            {
+                let title = match kind {
+                    crate::files_live::viewer::Kind::Pdf => t.tr(
+                        "Open the page viewer to read this PDF.",
+                        "打开页面预览以阅读此 PDF。",
+                    ),
+                    _ => t.tr(
+                        "Open the player to play or seek through this file.",
+                        "打开播放器即可播放或拖动进度条。",
+                    ),
+                };
+                (
+                    title,
+                    format!("{} · {}", media.mime_type, format_bytes(media.size)),
+                )
+            } else {
+                media_summary(media, t)
+            };
             let glyph = match media.media_kind {
                 MediaKind::Image => "Image01Icon",
                 MediaKind::Audio | MediaKind::Video | MediaKind::Document => "File01Icon",

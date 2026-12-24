@@ -177,16 +177,38 @@ pub(crate) struct RailCounts {
     pub(crate) show_publishing: bool,
 }
 
-pub(crate) fn market_content_width(total_width: f32, rail_mode: RailMode) -> (f32, f32, f32) {
-    let pane_w = (total_width - rail_mode.rail_width()).max(1.);
-    let avail = (pane_w - SCROLLBAR_WIDTH).max(1.);
-    let (side_pad, top_pad) = if avail <= 600. {
-        (20., 24.)
-    } else {
-        (44., 30.)
-    };
-    let col_w = (avail - side_pad * 2.).clamp(1., 888.);
-    (pane_w, col_w, top_pad)
+#[derive(Clone, Copy)]
+pub(crate) struct MarketLayout {
+    pub(crate) pane: f32,
+    pub(crate) top: f32,
+    pub(crate) bottom: f32,
+    column: f32,
+}
+
+impl MarketLayout {
+    pub(super) fn new(width: f32, rail: RailMode) -> Self {
+        let pane = (width - rail.rail_width()).max(1.);
+        let available = (pane - SCROLLBAR_WIDTH).max(1.);
+        let (sides, top, bottom) = if available <= 600. {
+            (40., 24., 56.)
+        } else {
+            (88., 30., 72.)
+        };
+        Self {
+            pane,
+            top,
+            bottom,
+            column: (available - sides).clamp(1., 888.),
+        }
+    }
+
+    pub(crate) fn width(self, list: bool) -> f32 {
+        if list {
+            self.column.min(760.)
+        } else {
+            self.column
+        }
+    }
 }
 
 pub(crate) fn render_rail_toggle_button(

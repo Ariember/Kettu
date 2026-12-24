@@ -3357,7 +3357,9 @@ impl State {
             return None;
         }
         if self.id == id && self.workspace == workspace {
-            self.diff_preview.as_ref().map(DiffPreview::display_path)
+            self.diff_preview
+                .as_ref()
+                .map(|preview| preview.workspace_path.as_str())
         } else {
             self.saved_diff_previews
                 .get(&(id, workspace.to_owned()))

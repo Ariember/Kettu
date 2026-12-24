@@ -2557,6 +2557,7 @@ impl Workbench {
         view_id: &str,
         plugin_title: &str,
         fallback_view_id: Option<&str>,
+        _window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -2580,11 +2581,11 @@ impl Workbench {
         let (status_title, status_desc, is_live, is_opening, trouble) = match active {
             Some(frame) => match &frame.status {
                 CustomFrameStatus::Opening => (
-                    t.tr("Opening isolated plugin window…", "正在打开隔离插件窗口…")
+                    t.tr("Opening plugin page…", "正在打开插件页面…")
                         .to_owned(),
                     t.tr(
-                        "Starting the sandboxed browser window and connecting it to the plugin script.",
-                        "正在启动沙箱浏览器窗口并连接插件脚本。",
+                        "Connecting the isolated page to the plugin script.",
+                        "正在连接隔离页面与插件脚本。",
                     )
                     .to_owned(),
                     false,
@@ -2616,8 +2617,8 @@ impl Workbench {
                 CustomFrameStatus::Closed => (
                     t.tr("Plugin window closed", "插件窗口已关闭").to_owned(),
                     t.tr(
-                        "Reopen the isolated window to keep interacting with this page, or switch to the plain fallback view.",
-                        "重新打开隔离窗口即可继续交互，或切换到原生简版视图。",
+                        "Reopen the page to continue, or switch to the plain view.",
+                        "重新打开页面即可继续交互，或切换到简版视图。",
                     )
                     .to_owned(),
                     false,
@@ -2627,8 +2628,8 @@ impl Workbench {
                 CustomFrameStatus::Error(code) => (
                     view_error_title(code, t).to_owned(),
                     t.tr(
-                        "Could not start the isolated browser window on this computer.",
-                        "无法在这台电脑上启动隔离浏览器窗口。",
+                        "Could not open the isolated page on this computer.",
+                        "无法在这台电脑上打开隔离页面。",
                     )
                     .to_owned(),
                     false,
@@ -2640,8 +2641,8 @@ impl Workbench {
                 t.tr("Custom HTML plugin page", "自定义 HTML 插件页面")
                     .to_owned(),
                 t.tr(
-                    "Runs in an isolated private browser window with no network access, connected only to this plugin's script.",
-                    "将在无网络隔离浏览器窗口中运行，仅与当前插件脚本通信。",
+                    "Runs offline and communicates only with this plugin's script.",
+                    "将在离线隔离环境中运行，仅与当前插件脚本通信。",
                 )
                 .to_owned(),
                 false,
@@ -2663,7 +2664,7 @@ impl Workbench {
         };
 
         let mut actions_row = row().flex_wrap().gap(px(8.)).pt(px(4.));
-        if supported {
+        if supported && !(cfg!(windows) && is_live && trouble.is_none()) {
             if is_live {
                 let pid_reload = pid.clone();
                 let vid_reload = vid.clone();
@@ -2691,7 +2692,7 @@ impl Workbench {
                     .child(
                         button_base(
                             "pv-frame-close",
-                            t.tr("Close window", "关闭窗口"),
+                            t.tr("Close page", "关闭页面"),
                             None,
                             BtnVariant::Danger,
                             BtnSize::Sm,
@@ -2713,7 +2714,7 @@ impl Workbench {
                         } else if active.is_some() {
                             t.tr("Reload page", "重新加载页面")
                         } else {
-                            t.tr("Open isolated window", "打开隔离窗口")
+                            t.tr("Open page", "打开页面")
                         },
                         Some("GlobeIcon"),
                         BtnVariant::Primary,
@@ -2735,6 +2736,8 @@ impl Workbench {
             }
         }
 
+        #[cfg(windows)]
+        let has_fallback = fallback.is_some();
         if let Some(fb_view) = fallback {
             let fb_pid = pid;
             actions_row = actions_row.child(
@@ -2762,6 +2765,33 @@ impl Workbench {
             );
         }
 
+        #[cfg(windows)]
+        if is_live
+            && trouble.is_none()
+            && let Some(frame) = self
+                .live_market
+                .views
+                .custom_frames
+                .get(&self.custom_frame_key_for(plugin_id, view_id))
+            && let Some(guard) = frame.guard.as_ref()
+        {
+            let height = frame.height.map(|h| f32::from(h) + 40.).unwrap_or_else(|| {
+                (f32::from(_window.viewport_size().height) - 152.).clamp(260., 1200.)
+            });
+            return col()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .when(has_fallback, |el| el.child(actions_row))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(height))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(guard.surface().element(t)),
+                );
+        }
         card_surface(t)
             .w_full()
             .p(px(20.))

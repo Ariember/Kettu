@@ -25,6 +25,9 @@ async function run() {
     locale: 'en',
     theme: 'light',
   })
+  const parentHead = builtEn.document.split('</head>')[0]
+  assert.ok(parentHead.includes("script-src 'unsafe-inline' data:;"))
+  assert.ok(parentHead.includes("connect-src 'none'"))
   assert.match(builtEn.frameId, /^[0-9a-f]{32}$/)
   assert.match(builtEn.bridgeToken, /^[0-9a-f]{64}$/)
   assert.ok(builtEn.document.includes("sendHost({t:'reload'})"))

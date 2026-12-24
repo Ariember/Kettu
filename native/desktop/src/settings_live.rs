@@ -1323,6 +1323,7 @@ impl State {
     }
 
     pub(crate) fn disconnected(&mut self) {
+        self.hotkeys.clear_plugins();
         self.remembering = None;
         self.remembering_project = None;
         self.baseline = None;

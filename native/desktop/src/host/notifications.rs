@@ -4,6 +4,7 @@
 //! platform calls so automated tests never emit real OS notifications.
 mod audio;
 mod events;
+mod plugin;
 mod presence;
 
 pub(crate) use events::island as slot_item;
@@ -230,6 +231,7 @@ pub(super) struct Tracker {
     other_targets: events::Targets,
     sessions: HashMap<String, SessionRecord>,
     posted_tags: HashMap<usize, PostedSession>,
+    plugin_notices: HashMap<String, plugin::Notice>,
 }
 
 impl Tracker {
@@ -241,6 +243,7 @@ impl Tracker {
             other_targets: events::Targets::default(),
             sessions: HashMap::new(),
             posted_tags: HashMap::new(),
+            plugin_notices: HashMap::new(),
         }
     }
 
@@ -252,6 +255,7 @@ impl Tracker {
             other_targets: events::Targets::default(),
             sessions: HashMap::new(),
             posted_tags: HashMap::new(),
+            plugin_notices: HashMap::new(),
         }
     }
 

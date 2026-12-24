@@ -53,6 +53,7 @@ import { LiveMcpInstall } from './live-mcp-install'
 import {
   answerUnboundPluginSystemCall,
   LivePluginSystem,
+  PluginDesktopBridge,
   type PluginSystemCallHost,
 } from './live-plugin-system'
 import { LivePluginRemote } from './live-plugin-remote'
@@ -199,6 +200,7 @@ export async function startLiveService(
   const port = new AdapterPort(onEvent)
   const artifactRuntime = new LiveArtifactRuntime()
   const decisionRenderer = new LiveDecisionRenderBridge({ port })
+  const pluginDesktop = new PluginDesktopBridge()
   let lock: ProfileLock | undefined
   let host: AgentHost | undefined
   const artifactImporter = createHostArtifactImporter({
@@ -278,6 +280,7 @@ export async function startLiveService(
       artifactRuntime.close()
       artifactImporter.close()
       decisionRenderer.close()
+      pluginDesktop.close()
       hostingNotifications?.setPresent(false)
       hostingNotifications?.close()
       port.disconnect()
@@ -371,7 +374,10 @@ export async function startLiveService(
     const showKettu = () => {
       if (!closing) for (const listener of showListeners) listener()
     }
-    pluginSystem = new LivePluginSystem(settings, { showKettu })
+    pluginSystem = new LivePluginSystem(settings, {
+      showKettu,
+      ...pluginDesktop.options(process.platform, process.env),
+    })
     const browserHostPath =
       typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
         ? undefined
@@ -715,6 +721,7 @@ export async function startLiveService(
         artifactRuntime.request(local, id, message, emit, options),
       artifactImporter: artifactImporter.importPath,
       decisionRenderer,
+      pluginDesktop,
       configSync: local.localConfigSync(),
       syncPlugins: local.localSyncPlugins(),
       syncMarketSecrets: credentials.syncSecrets.bind(credentials),

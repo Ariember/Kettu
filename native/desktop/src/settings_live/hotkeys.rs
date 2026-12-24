@@ -94,6 +94,12 @@ struct Registration {
     _events: Task<()>,
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Desktop(Action),
+    Plugin(u64),
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Ok(mut routes) = ROUTES.lock() {
@@ -122,6 +128,7 @@ impl Binding {
 
 #[derive(Default)]
 pub(crate) struct State {
+    plugins: BTreeMap<u64, Registration>,
     bindings: [Binding; 4],
     manager: Option<Rc<GlobalHotKeyManager>>,
     was_active: bool,
@@ -140,7 +147,7 @@ impl State {
     fn register(
         &mut self,
         shortcut: HotKey,
-        action: Action,
+        target: Target,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Result<Registration, Status> {
@@ -166,10 +173,15 @@ impl State {
             while receive.recv().await.is_ok() {
                 if !matches!(
                     cx.update(|window, cx| this.update(cx, |this, cx| {
-                        match action {
-                            Action::Window => this.toggle_main_window(window, cx),
-                            Action::Stop | Action::StopSharing => this.stop_computer_use(cx),
-                            Action::CaptureArea => this.start_area_capture(true, window, cx),
+                        match target {
+                            Target::Desktop(Action::Window) => this.toggle_main_window(window, cx),
+                            Target::Desktop(Action::Stop | Action::StopSharing) => {
+                                this.stop_computer_use(cx)
+                            }
+                            Target::Desktop(Action::CaptureArea) => {
+                                this.start_area_capture(true, window, cx)
+                            }
+                            Target::Plugin(id) => this.plugin_desktop_event(id, "pressed", cx),
                         }
                     })),
                     Ok(Ok(()))
@@ -183,6 +195,34 @@ impl State {
             key: shortcut,
             _events: events,
         })
+    }
+
+    pub(crate) fn bind_plugin(
+        &mut self,
+        id: u64,
+        combo: &str,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> bool {
+        if wayland() || self.plugins.contains_key(&id) || self.plugins.len() >= 256 {
+            return false;
+        }
+        let Some(shortcut) = key(combo).filter(|k| !k.mods.is_empty()) else {
+            return false;
+        };
+        let Ok(reg) = self.register(shortcut, Target::Plugin(id), window, cx) else {
+            return false;
+        };
+        self.plugins.insert(id, reg);
+        true
+    }
+
+    pub(crate) fn release_plugin(&mut self, id: u64) {
+        self.plugins.remove(&id);
+    }
+
+    pub(crate) fn clear_plugins(&mut self) {
+        self.plugins.clear();
     }
 }
 
@@ -272,7 +312,7 @@ impl Workbench {
             }
             let registration = key(combo)
                 .ok_or(Status::Error)
-                .and_then(|k| state.register(k, action, window, cx));
+                .and_then(|k| state.register(k, Target::Desktop(action), window, cx));
             let binding = &mut state.bindings[i];
             match registration {
                 Ok(handle) => {
@@ -282,10 +322,11 @@ impl Workbench {
                 Err(status) => binding.status = status,
             }
         }
-        if state
-            .bindings
-            .iter()
-            .all(|binding| binding.registration.is_none())
+        if state.plugins.is_empty()
+            && state
+                .bindings
+                .iter()
+                .all(|binding| binding.registration.is_none())
         {
             state.manager = None;
         }

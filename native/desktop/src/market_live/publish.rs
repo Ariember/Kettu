@@ -3732,6 +3732,7 @@ impl Workbench {
     /// along with any active modal dialog overlay.
     pub(crate) fn render_market_publish(
         &mut self,
+        layout: crate::catalog::MarketLayout,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3768,18 +3769,19 @@ impl Workbench {
             .child(
                 div()
                     .id("market-publish-scroll")
+                    .pr(px(SCROLLBAR_WIDTH))
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .child(
                         col()
-                            .w_full()
-                            .max_w(px(960.))
+                            .w(px(layout.width(matches!(
+                                self.live_market.publish.view,
+                                ActiveView::List
+                            ))))
                             .mx_auto()
-                            .px(px(if narrow { 16. } else { 28. }))
-                            .pt(px(20.))
-                            .pb(px(64.))
-                            .pr(px(SCROLLBAR_WIDTH + if narrow { 12. } else { 24. }))
+                            .pt(px(layout.top))
+                            .pb(px(layout.bottom))
                             .child(body),
                     ),
             )

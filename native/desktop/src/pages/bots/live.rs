@@ -1825,7 +1825,9 @@ impl Workbench {
             });
 
         let tab_body: AnyElement = match self.live_bots.detail_tab {
-            LiveDetailTab::Chat => self.render_live_bot_chat_tab(bot, cx).into_any_element(),
+            LiveDetailTab::Chat => self
+                .render_live_bot_chat_tab(bot, narrow, window, cx)
+                .into_any_element(),
             LiveDetailTab::Work => self
                 .render_live_bot_work_tab(
                     bot,

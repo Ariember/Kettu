@@ -69,6 +69,10 @@ export const IMAGE_PREVIEW_LIMIT = 4 * 1024 * 1024
 export const MAX_IMAGE_DIMENSION = 8_192
 export const MAX_IMAGE_PIXELS = 16_777_216
 const MEDIA_HEAD_BYTES = 64 * 1024
+// One reply must fit the 1 MiB web surface message after base64 encoding.
+const VIEWER_PART_BYTES = 512 * 1024
+// Only one in-memory player can be open in a Files workspace.
+const PLAYER_LIMIT = 128 * 1024 * 1024
 const SEARCH_QUERY_MAX_CHARS = 256
 const SEARCH_QUERY_MAX_BYTES = 512
 const SEARCH_RESPONSE_MAX_BYTES = 256 * 1024
@@ -1476,6 +1480,94 @@ function defaultReportUnwatchError(code: SafeErrorCode): void {
 }
 
 export class FilesService {
+  private viewer?: {
+    id: number
+    project: string
+    root: string
+    path: string
+    stream: string
+    mimeType: string
+    bytes: Buffer
+    offset: number
+    expiry: ReturnType<typeof setTimeout>
+  }
+
+  private clearViewer(): void {
+    clearTimeout(this.viewer?.expiry)
+    this.viewer = undefined
+  }
+
+  private async viewerPart(id: number, project: string, body: Record<string, unknown>) {
+    optionalFields(body, ['path', 'offset', 'stream'], ['root'])
+    const path = relative(body.path)
+    const root = await this.resolveTargetRoot(id, project, body.root)
+    if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+    if (body.offset === 0 && body.stream === null) {
+      this.clearViewer()
+      const file = await this.ctx.port.request('files.read', {
+        projectPath: root,
+        path,
+        asText: false,
+      })
+      if (file.path !== path || file.kind !== 'media')
+        throw new PreviewError('operation_restricted')
+      const { grant } = file
+      if (
+        !grant ||
+        !isMediaType(grant.mimeType) ||
+        !(
+          (grant.kind === 'document' && grant.mimeType === 'application/pdf') ||
+          (grant.kind === 'audio' && grant.mimeType.startsWith('audio/')) ||
+          (grant.kind === 'video' && grant.mimeType.startsWith('video/'))
+        )
+      )
+        throw new PreviewError('operation_restricted')
+      const size = validSize(grant.size)
+      const limit = grant.kind === 'document' ? PDF_PREVIEW_LIMIT : PLAYER_LIMIT
+      if (grant.tooLarge || size > limit) throw new PreviewError('text_too_long')
+      if (size === 0) throw new PreviewError('request_failed')
+      const loaded = await this.loadPreviewBytes(root, path, size, grant)
+      if (loaded.kind !== 'bytes' || !matchesGrantFingerprint(loaded.bytes, grant, loaded.mtimeMs))
+        throw new PreviewError('conflict')
+      if (this.closed || !this.rowMatchesWorkspace(id, project))
+        throw new PreviewError('session_closed')
+      const expiry = setTimeout(() => this.clearViewer(), 30_000)
+      expiry.unref()
+      this.viewer = {
+        id,
+        project,
+        root,
+        path,
+        stream: randomUUID(),
+        bytes: loaded.bytes,
+        mimeType: grant.mimeType,
+        offset: 0,
+        expiry,
+      }
+    }
+    const current = this.viewer
+    if (
+      !current ||
+      this.closed ||
+      current.id !== id ||
+      current.project !== project ||
+      current.root !== root ||
+      current.path !== path ||
+      current.offset !== body.offset ||
+      (current.offset === 0 ? body.stream !== null : body.stream !== current.stream) ||
+      !this.rowMatchesWorkspace(id, project)
+    ) {
+      throw new PreviewError('operation_restricted')
+    }
+    const { stream, offset, mimeType, bytes } = current
+    const end = Math.min(offset + VIEWER_PART_BYTES, bytes.length)
+    const data = bytes.toString('base64', offset, end)
+    current.offset = end
+    if (end === bytes.length) this.clearViewer()
+    else current.expiry.refresh()
+    return { stream, offset, size: bytes.length, mimeType, data, end }
+  }
+
   private readonly confirmations = new Map<number, Confirmation>()
   private readonly watches = new Map<string, Set<number>>()
   private readonly watchOwners = new Map<string, Map<number, string>>()
@@ -2358,6 +2450,8 @@ export class FilesService {
           }
           return result
         }
+        case 'viewerPart':
+          return await this.viewerPart(id, projectPath, body)
         case 'preview': {
           optionalFields(body, ['path'], ['root'])
           const targetRoot = await this.resolveTargetRoot(id, projectPath, body.root)
@@ -3422,6 +3516,7 @@ export class FilesService {
 
   async close(): Promise<void> {
     this.closed = true
+    this.clearViewer()
     this.confirmations.clear()
     const active = [...this.watches.keys()]
     this.watches.clear()

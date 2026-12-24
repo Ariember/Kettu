@@ -179,6 +179,49 @@ function makeFakeWorkerProcess({ failHotkeyVk = null, hangOnQuit = false } = {})
 
 export async function verifyLivePluginSystem(mod, osMod) {
   const { LivePluginSystem, answerUnboundPluginSystemCall } = mod
+  {
+    const desktop = new mod.PluginDesktopBridge()
+    const requests = []
+    desktop.bind((request) => requests.push(request))
+    const mac = desktop.options('darwin', {})
+    assert.equal(mac.supports.shortcuts(), true)
+    assert.equal(desktop.options('linux', { DISPLAY: ':0' }).supports.shortcuts(), true)
+    assert.equal(
+      desktop.options('linux', { DISPLAY: ':0', WAYLAND_DISPLAY: 'wl' }).supports.shortcuts(),
+      false,
+    )
+    const events = []
+    const registration = mac.registry.register('Cmd+Shift+K', () => events.push('key'))
+    const { key } = requests.shift()
+    assert.equal(desktop.receive({ key, event: 'pressed' }), false)
+    desktop.receive({ key, event: 'ready' })
+    assert.equal(desktop.receive({ key, event: 'closed' }), false)
+    assert.equal(await registration, true)
+    desktop.receive({ key, event: 'pressed' })
+    mac.registry.unregister('Cmd+Shift+K')
+    assert.deepEqual(requests.shift(), { op: 'release', key })
+    desktop.receive({ key, event: 'pressed' })
+    for (const event of ['clicked', 'closed']) {
+      const pending = mac.notify(
+        { title: 'Title', plugin: 'Example', body: 'Text' },
+        {
+          clicked: () => events.push('clicked'),
+          closed: () => events.push('closed'),
+        },
+      )
+      const request = requests.shift()
+      desktop.receive({ key: request.key, event: 'ready' })
+      assert.ok(await pending)
+      assert.equal(desktop.receive({ key: request.key, event: 'pressed' }), false)
+      desktop.receive({ key: request.key, event })
+      desktop.receive({ key: request.key, event: 'clicked' })
+    }
+    assert.deepEqual(events, ['key', 'clicked', 'closed'])
+    const pending = mac.registry.register('Cmd+Shift+L', () => assert.fail())
+    desktop.close()
+    assert.equal(await pending, false)
+    assert.equal(mac.supports.shortcuts(), false)
+  }
   const { acceleratorToWindowsHotKey, WindowsPluginSystemWorker } = osMod
 
   // 1. Windows accelerator -> Win32 RegisterHotKey mapping.

@@ -150,7 +150,9 @@ export function frameThemeFor(mode: PluginFrameThemeMode): FrameTheme {
 
 const PARENT_SHELL_CSP = [
   "default-src 'none'",
-  "script-src 'unsafe-inline'",
+  // srcdoc inherits this policy as well as PLUGIN_FRAME_CSP. Bundled data scripts
+  // must be allowed by both policies. Network scripts remain blocked.
+  "script-src 'unsafe-inline' data:",
   "style-src 'unsafe-inline'",
   'img-src data: blob:',
   'font-src data:',
@@ -461,7 +463,7 @@ var BURST=${PLUGIN_FRAME_LIMITS.burst};
 var CHARS_PER_SEC=${PLUGIN_FRAME_LIMITS.charsPerSecond};
 var LOG_LINES=20,LOG_WINDOW_SEC=60;
 var START_MS=15000,PING_MS=5000,MISSED_MAX=3;
-var LEAST_PX=80,MOST_PX=1200;
+var LEAST_PX=80,MOST_PX=1200,lastHeight=0;
 
 function makeBucket(perSec,most){
   var left=most,at=performance.now();
@@ -569,7 +571,11 @@ window.addEventListener('message',function(ev){
       if(said.t==='left')return stopFrame('left');
       if(said.t==='height'&&typeof said.px==='number'&&Number.isFinite(said.px)){
         var clamped=Math.min(MOST_PX,Math.max(LEAST_PX,Math.round(said.px)));
-        if(FIT_MODE&&frame)frame.style.height=clamped+'px';
+        if(FIT_MODE&&frame&&lastHeight!==clamped){
+          lastHeight=clamped;
+          frame.style.height=clamped+'px';
+          sendHost({t:'height',px:clamped});
+        }
         return;
       }
       if(said.t==='log'&&typeof said.text==='string'){

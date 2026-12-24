@@ -397,8 +397,8 @@ pub(super) fn audio_stage(
                             .text_size(px(11.))
                             .text_color(t.c("text-tertiary"))
                             .child(t.tr(
-                                "Inline playback is bounded to the first 2 minutes. Open with default app for full audio.",
-                                "内联播放最多预览前 2 分钟，完整音频请使用默认应用打开。",
+                                "The waveform covers the first two minutes. Open the player for the full track.",
+                                "波形预览仅包含前两分钟，打开播放器可收听完整音频。",
                             )),
                     )
                 })
@@ -576,10 +576,17 @@ pub(super) fn video_stage(
                     div()
                         .text_size(px(11.5))
                         .text_color(t.c("text-tertiary"))
-                        .child(t.tr(
-                            "Hardware video playback opens in your system player.",
-                            "视频播放将通过系统默认播放器打开。",
-                        )),
+                        .child(if video.size > crate::files_live::viewer::PLAYER_LIMIT {
+                            t.tr(
+                                "Videos over 128 MiB open in your system player.",
+                                "超过 128 MiB 的视频请使用系统播放器打开。",
+                            )
+                        } else {
+                            t.tr(
+                                "Open the player to seek, pause or adjust volume.",
+                                "打开播放器可拖动进度、暂停或调节音量。",
+                            )
+                        }),
                 )
                 .child(
                     row()

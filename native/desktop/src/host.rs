@@ -1021,6 +1021,13 @@ impl Workbench {
                 let tag = response.tag;
                 let _ = handle.update(cx, |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
+                        if this.handle_plugin_notice(
+                            tag.as_ref(),
+                            response.action_id.as_deref(),
+                            cx,
+                        ) {
+                            return;
+                        }
                         this.handle_system_notification_response(tag.as_ref(), window, cx);
                     });
                 });

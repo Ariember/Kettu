@@ -29,6 +29,8 @@ mod handoff_live;
 mod host;
 mod hosts_live;
 mod inbox_live;
+#[cfg(windows)]
+mod inline_surface;
 mod keys;
 mod layout;
 mod linkpreview_live;

@@ -4,20 +4,20 @@ pub(super) mod protocol;
 #[cfg(windows)]
 mod win;
 
-pub(super) use protocol::FrameWindowEvent;
+pub(crate) use protocol::FrameWindowEvent;
 
 pub(super) const fn supports_native_frame_window() -> bool {
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
 }
 
 #[cfg(windows)]
-pub(super) use win::{WindowGuard, open};
+pub(crate) use win::{WindowGuard, open};
 
 #[cfg(not(windows))]
-pub(super) use crate::web_surface::WindowGuard;
+pub(crate) use crate::web_surface::WindowGuard;
 
 #[cfg(not(windows))]
-pub(super) fn open(
+pub(crate) fn open(
     title: String,
     document: String,
     bridge_token: String,

@@ -4,6 +4,7 @@
 // open, and strictly validates every returned window result before host RPC dispatch.
 import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
+import { platform } from 'node:process'
 import {
   GENUI_KEY_PATTERN,
   GENUI_LIMITS,
@@ -350,6 +351,7 @@ export class LiveReviewHtmlManager {
       built = this.codec.buildGenUiWindow({
         html: htmlCheck.value,
         state: stateCheck.value,
+        ...(platform === 'win32' ? { inline: true } : {}),
         theme: req.theme,
         locale: req.locale,
         ...(isSettledReadOnly ? { readOnly: true } : {}),

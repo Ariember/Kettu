@@ -26,7 +26,7 @@ use super::components::{
     render_sort_popover, render_sort_trigger, render_theme_stack_tile,
 };
 use super::rail::{
-    AddMenuAction, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget, market_content_width,
+    AddMenuAction, MarketLayout, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget,
     render_add_menu_popover, render_market_rail, render_rail_toggle_button,
 };
 use super::{CARD_INSET, market_button};
@@ -663,7 +663,8 @@ impl Workbench {
         let searching = !query.trim().is_empty();
 
         let rail_mode = RailMode::for_width(width);
-        let (pane_w, col_w, top_pad) = market_content_width(width, rail_mode);
+        let layout = MarketLayout::new(width, rail_mode);
+        let pane_w = layout.pane;
         let space = self.live_market.current_space();
         let discover_kind = self.live_market.current_discover_kind();
         let counts = self.compute_live_installed_counts(self.live_market.overview.as_ref());
@@ -734,7 +735,7 @@ impl Workbench {
             && !self.is_market_views_open()
             && !self.is_market_servers_open();
         let right_pane: AnyElement = if let Some(page) =
-            self.render_extension_page(searching, rail_mode == RailMode::Hidden, window, cx)
+            self.render_extension_page(searching, rail_mode == RailMode::Hidden, layout, window, cx)
         {
             div()
                 .w(px(pane_w))
@@ -760,6 +761,13 @@ impl Workbench {
             let scroll = window.use_keyed_state(key, cx, |_, _| gpui::ScrollHandle::new());
             let scroll = scroll.read(cx).clone();
 
+            let multiple = self
+                .live_market
+                .computers
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.computers.len() > 1);
+            let col_w = layout.width(!searching && space == MarketSpace::Installed && !multiple);
             let body = self.render_live_market_body(
                 &query,
                 col_w,
@@ -771,8 +779,8 @@ impl Workbench {
             let page = col()
                 .w(px(col_w))
                 .mx_auto()
-                .pt(px(top_pad))
-                .pb(px(72.))
+                .pt(px(layout.top))
+                .pb(px(layout.bottom))
                 .child(body);
 
             div()
@@ -873,12 +881,13 @@ impl Workbench {
 
         // Sort popover menu for Kind pages
         if self.live_market.sort_menu_open && space == MarketSpace::Discover && !searching {
-            let right_inset = ((pane_w - SCROLLBAR_WIDTH - col_w) / 2. + SCROLLBAR_WIDTH).max(16.);
+            let right_inset =
+                ((pane_w - SCROLLBAR_WIDTH - layout.width(false)) / 2. + SCROLLBAR_WIDTH).max(16.);
             shell = shell.child(render_sort_popover(
                 "live-mkt",
                 self.live_market.sort,
                 right_inset,
-                top_pad + 36.,
+                layout.top + 36.,
                 t,
                 |this, sort, cx| {
                     this.live_market.sort = sort;

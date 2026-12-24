@@ -14,6 +14,8 @@ import type { SettingsFile } from '@shared/settings'
 import type { AgentHost } from '../../../src/agent-host/host'
 import {
   PluginSystem,
+  formatPluginNotificationTitle,
+  isWaylandSession,
   stopAccelerator,
   type GlobalShortcutRegistry,
   type PluginSystemClipboard,
@@ -49,6 +51,128 @@ export interface LivePluginSystemOptions extends Omit<LivePluginSystemOsOptions,
   openFile?: (path: string, root: string) => Promise<void>
   clipboard?: PluginSystemClipboard
   registry?: GlobalShortcutRegistry
+}
+
+type DesktopRequest =
+  | { op: 'register'; accelerator: string }
+  | { op: 'notify'; title: string; body: string }
+  | { op: 'release' }
+type DesktopEmitter = (request: DesktopRequest & { key: number }) => void
+
+// Only the local desktop owns the native event loop. Keys never identify plugins
+// on the wire and are never reused for replacements or timed-out registrations.
+export class PluginDesktopBridge {
+  private emit?: DesktopEmitter
+  private seq = 0
+  private readonly pending = new Map<number, (ok: boolean) => void>()
+  private readonly keys = new Map<string, number>()
+  private readonly callbacks = new Map<
+    number,
+    { op: 'register' | 'notify'; callback: (clicked: boolean) => void }
+  >()
+
+  bind(emit: DesktopEmitter): void {
+    this.emit = emit
+  }
+
+  close(): void {
+    for (const resolve of this.pending.values()) resolve(false)
+    for (const key of this.callbacks.keys()) this.release(key)
+    this.keys.clear()
+    this.emit = undefined
+  }
+
+  private release(key: number): void {
+    if (!this.callbacks.delete(key)) return
+    this.emit?.({ op: 'release', key })
+  }
+
+  private request(
+    key: number,
+    request: Exclude<DesktopRequest, { op: 'release' }>,
+    callback: (clicked: boolean) => void,
+  ): Promise<boolean> {
+    const emit = this.emit
+    if (!emit || this.callbacks.size >= 256) return Promise.resolve(false)
+    this.callbacks.set(key, { op: request.op, callback })
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => finish(false), 5000)
+      timer.unref()
+      const finish = (ok: boolean) => {
+        clearTimeout(timer)
+        this.pending.delete(key)
+        if (!ok) this.release(key)
+        resolve(ok)
+      }
+      this.pending.set(key, finish)
+      emit({ ...request, key })
+    })
+  }
+
+  receive(data: unknown): boolean {
+    if (!data || typeof data !== 'object') return false
+    const { key, event } = data as Record<string, unknown>
+    if (typeof key !== 'number' || !Number.isSafeInteger(key)) return false
+    if (event === 'ready' || event === 'failed') {
+      this.pending.get(key)?.(event === 'ready')
+    } else {
+      const entry = this.callbacks.get(key)
+      if (!entry || this.pending.has(key)) return false
+      if (entry.op === 'register' && event === 'pressed') {
+        entry.callback(true)
+      } else if (entry.op === 'notify' && (event === 'clicked' || event === 'closed')) {
+        this.callbacks.delete(key)
+        entry.callback(event === 'clicked')
+      } else return false
+    }
+    return true
+  }
+
+  readonly registry: GlobalShortcutRegistry = {
+    register: async (accelerator, callback) => {
+      if (this.keys.has(accelerator)) return false
+      const key = ++this.seq
+      this.keys.set(accelerator, key)
+      const ok = await this.request(key, { op: 'register', accelerator }, callback)
+      if (this.keys.get(accelerator) !== key) return false
+      if (!ok) this.keys.delete(accelerator)
+      return ok
+    },
+    unregister: (accelerator) => {
+      const key = this.keys.get(accelerator)
+      this.keys.delete(accelerator)
+      if (key !== undefined) {
+        this.pending.get(key)?.(false)
+        this.release(key)
+      }
+    },
+    isRegistered: (accelerator) => this.keys.has(accelerator),
+  }
+
+  options(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): LivePluginSystemOptions {
+    if (platform !== 'linux' && platform !== 'darwin') return {}
+    return {
+      registry: this.registry,
+      supports: {
+        shortcuts: () =>
+          Boolean(
+            this.emit &&
+            (platform === 'darwin' || (env.DISPLAY?.trim() && !isWaylandSession(platform, env))),
+          ),
+        notify: () =>
+          Boolean(this.emit && (platform === 'darwin' || env.DISPLAY || env.WAYLAND_DISPLAY)),
+      },
+      notify: async (words, done) => {
+        const key = ++this.seq
+        const title = formatPluginNotificationTitle(words.plugin, words.title)
+        const ok = await this.request(key, { op: 'notify', title, body: words.body }, (clicked) => {
+          if (clicked) done.clicked()
+          else done.closed()
+        })
+        return ok ? { close: () => this.release(key) } : null
+      },
+    }
+  }
 }
 
 function sendPluginSystemResult(
@@ -203,7 +327,7 @@ export class LivePluginSystem {
     return true
   }
 
-  /** Releases all plugin shortcuts when the bound AgentHost stops. */
+  /** Releases plugin shortcuts and notifications when the bound AgentHost stops. */
   async hostStopped(): Promise<void> {
     this.boundHost = null
     await this.system.hostStopped()

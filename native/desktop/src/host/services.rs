@@ -148,6 +148,15 @@ impl Workbench {
             Service::Hosts => self.receive_hosts(id, token, result, window, cx),
             Service::Inbox => self.receive_inbox(id, token, result, window, cx),
             Service::Linkpreview => self.receive_linkpreview(id, token, result, window, cx),
+            Service::Market
+                if id == 0
+                    && token == 0
+                    && result.as_ref().is_ok_and(|v| v["event"] == "pluginDesktop") =>
+            {
+                if let Ok(data) = result {
+                    self.receive_plugin_desktop(data, window, cx);
+                }
+            }
             Service::Market => self.receive_market(id, token, result, window, cx),
             Service::Memory => self.receive_memory(id, token, result, window, cx),
             Service::Options => self.receive_options(id, token, result, window, cx),

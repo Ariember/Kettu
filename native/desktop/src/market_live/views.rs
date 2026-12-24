@@ -6,7 +6,7 @@
 
 mod blocks;
 mod form;
-mod frame_window;
+pub(crate) mod frame_window;
 pub(crate) mod model;
 mod slots;
 #[cfg(test)]
@@ -180,6 +180,7 @@ struct ManagedCustomFrame {
     project_path: Option<String>,
     status: CustomFrameStatus,
     trouble: Option<PluginViewError>,
+    height: Option<u16>,
     guard: Option<frame_window::WindowGuard>,
     _task: Option<Task<()>>,
     last_dark: bool,
@@ -1101,6 +1102,7 @@ impl Workbench {
                     project_path: project_path.clone(),
                     status: CustomFrameStatus::Error("request_failed".to_owned()),
                     trouble: None,
+                    height: None,
                     guard: None,
                     _task: None,
                     last_dark: sent_dark,
@@ -1172,6 +1174,7 @@ impl Workbench {
                     project_path: project_path.clone(),
                     status: CustomFrameStatus::Opening,
                     trouble: None,
+                    height: None,
                     guard: None,
                     _task: None,
                     last_dark: sent_dark,
@@ -1182,6 +1185,7 @@ impl Workbench {
             entry.about = about;
             entry.session_id = session_id;
             entry.project_path = project_path;
+            entry.height = None;
             entry.status = CustomFrameStatus::Opening;
             entry.trouble = None;
             entry.last_dark = sent_dark;
@@ -1203,6 +1207,7 @@ impl Workbench {
                     project_path,
                     status: CustomFrameStatus::Error("request_failed".to_owned()),
                     trouble: None,
+                    height: None,
                     guard: None,
                     _task: None,
                     last_dark: sent_dark,
@@ -1354,6 +1359,14 @@ impl Workbench {
                 self.sync_custom_frame_appearance();
                 self.sync_active_custom_frame_mirror();
                 cx.notify();
+            }
+            FrameWindowEvent::Height(px) => {
+                if let Some(frame) = self.live_market.views.custom_frames.get_mut(&key)
+                    && frame.height != Some(px)
+                {
+                    frame.height = Some(px);
+                    cx.notify();
+                }
             }
             FrameWindowEvent::Say { json, clicked } => {
                 if let Some(frame_id) = self
@@ -4400,6 +4413,7 @@ impl Workbench {
                             &entry.view_id,
                             &plugin_title,
                             fb.as_deref(),
+                            window,
                             cx,
                         )
                     }
@@ -4496,6 +4510,10 @@ impl Workbench {
                         ),
                 ),
         )
+    }
+
+    pub(crate) fn plugin_confirmation_visible(&self) -> bool {
+        self.live_market.views.confirming_action.is_some()
     }
 
     fn render_destructive_confirm_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

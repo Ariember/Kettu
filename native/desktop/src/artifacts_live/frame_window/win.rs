@@ -1210,15 +1210,17 @@ fn install_security_guards(
                 let _ = args.IsRedirected(&mut is_redirect);
             }
             let uri = take_pwstr(uri_raw);
+            // WebView2 may mark a host Navigate call as user initiated. Only the
+            // exact target armed by the host can consume this one-shot permit.
+            let pending = nav_pending_for_start.replace(false);
+            let host_request = pending && uri.eq_ignore_ascii_case("about:blank");
             let allow = protocol::is_allowed_initial_top_navigation(
                 &uri,
-                nav_pending_for_start.get(),
-                is_user.as_bool(),
+                pending,
+                is_user.as_bool() && !host_request,
                 is_redirect.as_bool(),
             );
-            if allow {
-                nav_pending_for_start.set(false);
-            } else {
+            if !allow {
                 // SAFETY: Cancel disallowed top-level navigation.
                 unsafe {
                     let _ = args.SetCancel(true);

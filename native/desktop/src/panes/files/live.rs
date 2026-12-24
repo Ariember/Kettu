@@ -36,6 +36,35 @@ const SEARCH_QUERY_MAX_BYTES: usize = 512;
 pub(super) const LIVE_FILTER_LIMIT: usize = 500;
 
 impl Workbench {
+    pub(crate) fn sync_file_viewer(&mut self) {
+        let Some(viewer) = self.live_files.viewer.as_ref() else {
+            return;
+        };
+        let active = self.file_project_index().filter(|&index| {
+            let ui = &self.panes.files.per_project[index];
+            let Some(tab) = ui.active_tab.and_then(|i| ui.tabs.get(i)) else {
+                return false;
+            };
+            self.active == viewer.id
+                && self.pane == Some(Pane::Files)
+                && self.page == crate::Page::Chat
+                && self.panes.projects[index].key == viewer.project
+                && tab.path == viewer.path
+                && tab.view_mode != DocViewMode::Diff
+                && self.live_files.projects.get(&index).is_some_and(|ws| {
+                    !ws.stale_docs.contains(&tab.path)
+                        && ws
+                            .documents
+                            .get(&tab.path)
+                            .and_then(crate::files_live::viewer::Kind::for_document)
+                            == Some(viewer.kind)
+                })
+        });
+        if active.is_none() {
+            self.live_files.viewer = None
+        }
+    }
+
     pub(crate) fn open_live_file(&mut self, path: &str, pin: bool, cx: &mut Context<Self>) -> bool {
         let Some(session) = self.sessions.get(self.active) else {
             return false;
@@ -299,6 +328,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .live_files
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.accepts(id, token))
+        {
+            self.receive_viewer_part(result, cx);
+            return;
+        }
         let allow_local_window = self.live.is_some() && !self.is_remote_workspace();
         let Some(session) = self.sessions.get(id) else {
             return;

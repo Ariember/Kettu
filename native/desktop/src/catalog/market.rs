@@ -16,7 +16,7 @@ use self::components::{
     render_overview_cards_grid, render_sort_popover, render_sort_trigger, render_theme_stack_tile,
 };
 use self::rail::{
-    AddMenuAction, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget, market_content_width,
+    AddMenuAction, MarketLayout, MarketRailRenderArgs, RailCounts, RailMode, RailNavTarget,
     render_add_menu_popover, render_market_rail, render_rail_toggle_button,
 };
 use crate::Workbench;
@@ -414,7 +414,8 @@ impl Workbench {
             .unwrap_or_default();
         let searching = !query.trim().is_empty();
         let rail_mode = RailMode::for_width(width);
-        let (pane_w, col_w, top_pad) = market_content_width(width, rail_mode);
+        let layout = MarketLayout::new(width, rail_mode);
+        let pane_w = layout.pane;
         let space = match self.catalog.market_view {
             MarketSubView::BuiltinKettu => MarketSpace::Builtin,
             _ => self.catalog.market_space,
@@ -479,9 +480,7 @@ impl Workbench {
             }
             _ => self.render_market_directory_pane(
                 &query,
-                pane_w,
-                col_w,
-                top_pad,
+                layout,
                 height,
                 rail_mode == RailMode::Hidden,
                 window,
@@ -560,12 +559,13 @@ impl Workbench {
             && self.catalog.market_space == MarketSpace::Discover
             && !searching
         {
-            let right_inset = ((pane_w - SCROLLBAR_WIDTH - col_w) / 2. + SCROLLBAR_WIDTH).max(16.);
+            let right_inset =
+                ((pane_w - SCROLLBAR_WIDTH - layout.width(false)) / 2. + SCROLLBAR_WIDTH).max(16.);
             shell = shell.child(render_sort_popover(
                 "demo-mkt",
                 self.catalog.market_sort,
                 right_inset,
-                top_pad + 36.,
+                layout.top + 36.,
                 t,
                 |this, sort, cx| {
                     this.catalog.market_sort = sort;
@@ -592,13 +592,10 @@ impl Workbench {
         shell.into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_market_directory_pane(
         &mut self,
         query: &str,
-        pane_w: f32,
-        col_w: f32,
-        top_pad: f32,
+        layout: MarketLayout,
         height: f32,
         show_rail_toggle: bool,
         window: &mut gpui::Window,
@@ -606,6 +603,10 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let space = self.catalog.market_space;
+        let pane_w = layout.pane;
+        let col_w = layout.width(
+            query.trim().is_empty() && matches!(space, MarketSpace::Installed | MarketSpace::You),
+        );
         let scope = match space {
             MarketSpace::Discover => self.catalog.discover_kind as usize,
             MarketSpace::Installed => self.catalog.installed_filter as usize,
@@ -646,8 +647,8 @@ impl Workbench {
         let page = col()
             .w(px(col_w))
             .mx_auto()
-            .pt(px(top_pad))
-            .pb(px(72.))
+            .pt(px(layout.top))
+            .pb(px(layout.bottom))
             .children(publish_callout)
             .children(add_panel)
             .child(body);
@@ -2192,14 +2193,16 @@ mod tests {
         assert_eq!(RailMode::for_width(860.), RailMode::Compact);
         assert_eq!(RailMode::for_width(859.), RailMode::Hidden);
 
-        let (pane_w, col_w, top_pad) = market_content_width(1400., RailMode::Wide);
-        assert_eq!(pane_w, 1400. - 224.);
-        assert_eq!(col_w, 888.);
-        assert_eq!(top_pad, 30.);
+        let wide = MarketLayout::new(1400., RailMode::Wide);
+        assert_eq!(wide.pane, 1400. - 224.);
+        assert_eq!(wide.width(false), 888.);
+        assert_eq!(wide.width(true), 760.);
+        assert_eq!((wide.top, wide.bottom), (30., 72.));
 
-        let (_, narrow_col, narrow_top) = market_content_width(500., RailMode::Hidden);
-        assert_eq!(narrow_col, 500. - SCROLLBAR_WIDTH - 40.);
-        assert_eq!(narrow_top, 24.);
+        let narrow = MarketLayout::new(500., RailMode::Hidden);
+        assert_eq!(narrow.width(false), 500. - SCROLLBAR_WIDTH - 40.);
+        assert_eq!(narrow.width(true), narrow.width(false));
+        assert_eq!((narrow.top, narrow.bottom), (24., 56.));
     }
 
     #[test]

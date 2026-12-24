@@ -1851,11 +1851,8 @@ pub(crate) fn render_card(
                     && r.label == "Mode"
                     && r.value.contains("not executed in GPUI")
                 {
-                    t.tr(
-                        "HTML micro-app (isolated offline window)",
-                        "HTML 微应用（独立离线隔离窗口）",
-                    )
-                    .to_owned()
+                    t.tr("HTML micro-app (offline)", "HTML 微应用（离线）")
+                        .to_owned()
                 } else {
                     r.value.clone()
                 };
@@ -4754,18 +4751,30 @@ pub(crate) fn render_card(
     ) {
         let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
         let is_open = matches!(html_view, Some(HtmlCardView::WindowOpen));
-        let status_label = if is_open {
+        #[cfg(windows)]
+        if is_open && let Some((surface, height)) = state.html.surface() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .h(px(height))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(surface.element(t)),
+            );
+        }
+        let status_label = if cfg!(windows) && is_open {
+            t.tr("Offline interactive card", "离线交互卡片")
+        } else if is_open {
             t.tr(
                 "Isolated interactive window is open — submit, save, or close there.",
                 "独立交互窗口已打开 — 请在窗口中提交、保存或关闭。",
             )
         } else {
-            t.tr(
-                "Opening isolated interactive window…",
-                "正在打开独立交互窗口…",
-            )
+            t.tr("Opening interactive card…", "正在打开交互卡片…")
         };
-        let abort_label = if is_open {
+        let abort_label = if cfg!(windows) && is_open {
+            t.tr("Close card", "关闭卡片")
+        } else if is_open {
             t.tr("Close window", "关闭窗口")
         } else {
             t.tr("Cancel", "取消")
@@ -5198,12 +5207,20 @@ mod tests {
         let zh = test_theme(true);
 
         let en_open = genui::interaction_hint(&html_card, true, en).expect("en open hint");
-        assert!(en_open.contains("isolated offline window"));
+        assert!(en_open.contains(if cfg!(windows) {
+            "isolated offline card"
+        } else {
+            "isolated offline window"
+        }));
         assert!(en_open.contains("directly"));
         assert!(!en_open.contains("confirm here"));
 
         let zh_open = genui::interaction_hint(&html_card, true, zh).expect("zh open hint");
-        assert!(zh_open.contains("独立离线隔离窗口"));
+        assert!(zh_open.contains(if cfg!(windows) {
+            "离线隔离卡片"
+        } else {
+            "独立离线隔离窗口"
+        }));
         assert!(zh_open.contains("直接回传"));
         assert!(!zh_open.contains("由你确认"));
 

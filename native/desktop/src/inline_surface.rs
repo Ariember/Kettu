@@ -1,0 +1,407 @@
+//! The GPUI paint pass only publishes geometry. All changes to a WebView
+//! host HWND run on its owning STA, including clipping scrolled content.
+use gpui::{Bounds, Pixels, Window, canvas, prelude::*};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex, Weak},
+};
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler,
+    Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT,
+        ICoreWebView2Controller,
+    },
+    MoveFocusRequestedEventHandler,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_F6};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
+    UI::WindowsAndMessaging::*,
+};
+
+fn return_focus(hwnd: HWND) -> bool {
+    // SetParent associates the worker and GPUI input queues. A standalone or
+    // hidden WebView has no parent to focus.
+    unsafe {
+        let Ok(parent) = GetParent(hwnd) else {
+            return false;
+        };
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let _ = SetFocus(Some(parent));
+        GetFocus() == parent
+    }
+}
+
+pub(crate) fn install_focus_exit(
+    controller: &ICoreWebView2Controller,
+    hwnd: HWND,
+) -> Result<(), &'static str> {
+    let tab = MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args
+            && return_focus(hwnd)
+        {
+            unsafe {
+                args.SetHandled(true)?;
+            }
+        }
+        Ok(())
+    }));
+    let cycle = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            let mut key = 0;
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+            unsafe {
+                args.VirtualKey(&mut key)?;
+                args.KeyEventKind(&mut kind)?;
+                if key == u32::from(VK_F6.0)
+                    && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && return_focus(hwnd)
+                {
+                    args.SetHandled(true)?;
+                }
+            }
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    // Both callbacks run on the controller STA and are retired by Controller.Close.
+    unsafe {
+        controller
+            .add_MoveFocusRequested(&tab, &mut token)
+            .and_then(|_| controller.add_AcceleratorKeyPressed(&cycle, &mut token))
+            .map_err(|_| "request_failed")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Placement {
+    parent: isize,
+    rect: [i32; 4],
+    clip: [i32; 4],
+}
+
+fn placement(
+    parent: isize,
+    bounds: Bounds<Pixels>,
+    mask: Bounds<Pixels>,
+    scale: f32,
+) -> Option<Placement> {
+    let physical = |p: Pixels| (f32::from(p) * scale).round() as i32;
+    let x = physical(bounds.left());
+    let y = physical(bounds.top());
+    let w = physical(bounds.right()) - x;
+    let h = physical(bounds.bottom()) - y;
+    let clip = [
+        (physical(mask.left()) - x).max(0),
+        (physical(mask.top()) - y).max(0),
+        (physical(mask.right()) - x).min(w),
+        (physical(mask.bottom()) - y).min(h),
+    ];
+    (clip[2] > clip[0] && clip[3] > clip[1]).then_some(Placement {
+        parent,
+        rect: [x, y, w, h],
+        clip,
+    })
+}
+
+#[derive(Default)]
+struct State {
+    hwnd: isize,
+    desired: Option<Placement>,
+    focus_requested: bool,
+}
+
+impl State {
+    fn wake(&self) {
+        if self.hwnd != 0 {
+            // Wake the worker without sending geometry through a window message.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Surface(Arc<Mutex<State>>);
+
+struct Slot {
+    surface: Weak<Mutex<State>>,
+    parent: isize,
+    painted: Option<Placement>,
+}
+
+thread_local! {
+    static SLOTS: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Surface {
+    pub(crate) fn element(self, t: crate::ui::Theme) -> impl IntoElement {
+        let focus = self.clone();
+        gpui::div()
+            .id(("inline-webview", Arc::as_ptr(&self.0) as usize))
+            .size_full()
+            .role(gpui::Role::Group)
+            .aria_label(t.tr(
+                "Press Enter to focus this view and F6 to return",
+                "按回车进入此视图，按 F6 返回",
+            ))
+            .focusable()
+            .tab_stop(true)
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .focus_visible(move |s| s.border_color(t.c("focus")))
+            .on_key_down(move |event, _, cx| {
+                if event.keystroke.key.as_str() == "enter"
+                    && event.keystroke.modifiers == gpui::Modifiers::default()
+                {
+                    cx.stop_propagation();
+                    let mut state = focus.0.lock().unwrap();
+                    if state.desired.is_some() {
+                        state.focus_requested = true;
+                        state.wake();
+                    }
+                }
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let Some(parent) = crate::settings_live::native_hwnd(window) else {
+                            return;
+                        };
+                        let parent = parent as isize;
+                        let painted = placement(
+                            parent,
+                            bounds,
+                            window.content_mask().bounds,
+                            window.scale_factor(),
+                        );
+                        let surface = Arc::downgrade(&self.0);
+                        SLOTS.with_borrow_mut(|slots| {
+                            if let Some(slot) =
+                                slots.iter_mut().find(|s| s.surface.ptr_eq(&surface))
+                            {
+                                slot.painted = painted;
+                            } else {
+                                slots.push(Slot {
+                                    surface,
+                                    parent,
+                                    painted,
+                                });
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    pub(crate) fn attach(&self, hwnd: HWND) -> Worker {
+        self.0.lock().unwrap().hwnd = hwnd.0 as isize;
+        Worker {
+            surface: self.clone(),
+            hwnd,
+            applied: None,
+        }
+    }
+}
+
+// Last child of the workbench. Offscreen or virtualized rows do not paint,
+// so a surface left over from a previous frame must be hidden here.
+pub(crate) fn finish_frame(window: &Window, blocked: bool) -> impl IntoElement {
+    let parent = crate::settings_live::native_hwnd(window).map(|h| h as isize);
+    canvas(
+        |_, _, _| (),
+        move |_, _, _, _| {
+            SLOTS.with_borrow_mut(|slots| {
+                slots.retain_mut(|slot| {
+                    let Some(surface) = slot.surface.upgrade() else {
+                        return false;
+                    };
+                    if Some(slot.parent) != parent {
+                        return true;
+                    }
+                    let next = slot.painted.take().filter(|_| !blocked);
+                    let mut state = surface.lock().unwrap();
+                    if state.desired != next {
+                        state.desired = next;
+                        state.wake();
+                    }
+                    true
+                })
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+pub(crate) struct Worker {
+    surface: Surface,
+    hwnd: HWND,
+    applied: Option<Placement>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.surface.0.lock().unwrap().hwnd = 0;
+    }
+}
+
+impl Worker {
+    pub(crate) fn sync(
+        &mut self,
+        controller: Option<&ICoreWebView2Controller>,
+    ) -> Result<(), &'static str> {
+        let (next, focus) = {
+            let mut state = self.surface.0.lock().unwrap();
+            (state.desired, std::mem::take(&mut state.focus_requested))
+        };
+        let moved = self.applied != next;
+        self.position(next)?;
+        if let Some(controller) = controller
+            && next.is_some()
+        {
+            // WebView2 uses screen coordinates for IME candidate and popup placement.
+            unsafe {
+                if moved {
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                }
+                if focus {
+                    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn position(&mut self, next: Option<Placement>) -> Result<(), &'static str> {
+        if self.applied == next {
+            return Ok(());
+        }
+        let hwnd = self.hwnd;
+        // SAFETY: The worker owns this HWND until the message pump exits.
+        // Check the GPUI parent is still in our process before attaching.
+        unsafe {
+            let Some(p) = next else {
+                if IsChild(hwnd, GetFocus()).as_bool() || GetFocus() == hwnd {
+                    return_focus(hwnd);
+                }
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                self.applied = None;
+                return Ok(());
+            };
+            let parent = HWND(p.parent as _);
+            if GetParent(hwnd).ok() != Some(parent) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(parent, Some(&mut pid));
+                if pid != std::process::id() {
+                    return Err("request_failed");
+                }
+                let style = WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+                let _ = SetParent(hwnd, Some(parent));
+                if GetParent(hwnd).ok() != Some(parent) {
+                    return Err("request_failed");
+                }
+            }
+            let [left, top, right, bottom] = p.clip;
+            let region = CreateRectRgn(left, top, right, bottom);
+            if region.is_invalid() {
+                return Err("request_failed");
+            }
+            if SetWindowRgn(hwnd, Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+                return Err("request_failed");
+            }
+            let [x, y, w, h] = p.rect;
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+            .map_err(|_| "request_failed")?;
+        }
+        self.applied = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px, size};
+
+    #[test]
+    fn placement_parents_resizes_and_hides_an_actual_child_window() {
+        use windows::{Win32::Foundation::RECT, core::w};
+        // Both windows are owned by this test thread. The parent stays hidden.
+        unsafe {
+            let create = || {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    640,
+                    480,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let parent = create();
+            let child = create();
+            let surface = Surface::default();
+            let mut worker = surface.attach(child);
+            let mut pos = Placement {
+                parent: parent.0 as isize,
+                rect: [24, -16, 400, 240],
+                clip: [0, 16, 400, 240],
+            };
+            worker.position(Some(pos)).unwrap();
+            assert_eq!(GetParent(child).unwrap(), parent);
+            assert_ne!(GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+            pos.rect[2] = 320;
+            pos.clip[2] = 320;
+            worker.position(Some(pos)).unwrap();
+            let mut bounds = RECT::default();
+            GetClientRect(child, &mut bounds).unwrap();
+            assert_eq!((bounds.right, bounds.bottom), (320, 240));
+            worker.position(None).unwrap();
+            assert_eq!(GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0, 0);
+            drop(worker);
+            DestroyWindow(parent).unwrap();
+        }
+    }
+
+    #[test]
+    fn scrolled_content_keeps_its_full_size_and_clips_at_device_scale() {
+        let bounds = Bounds::new(point(px(10.), px(-40.)), size(px(100.), px(120.)));
+        let mask = Bounds::new(point(px(0.), px(0.)), size(px(80.), px(100.)));
+        let p = placement(1, bounds, mask, 1.5).unwrap();
+        assert_eq!(p.rect, [15, -60, 150, 180]);
+        assert_eq!(p.clip, [0, 60, 105, 180]);
+        assert!(
+            placement(
+                1,
+                bounds,
+                Bounds::new(point(px(0.), px(80.)), mask.size),
+                1.
+            )
+            .is_none()
+        );
+    }
+}

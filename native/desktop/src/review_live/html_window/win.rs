@@ -245,6 +245,7 @@ impl Default for OpenOptions {
 
 #[derive(Default)]
 struct ShutdownTarget {
+    surface: crate::inline_surface::Surface,
     thread_id: u32,
     hwnd: isize,
 }
@@ -256,6 +257,10 @@ pub struct WindowGuard {
 }
 
 impl WindowGuard {
+    pub(crate) fn surface(&self) -> crate::inline_surface::Surface {
+        self.target.lock().unwrap().surface.clone()
+    }
+
     fn request_stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let (thread_id, hwnd_raw) = match self.target.lock() {
@@ -329,6 +334,22 @@ impl Drop for WindowGuard {
 type EventRx = Receiver<Result<String, &'static str>>;
 type EventTx = Sender<Result<String, &'static str>>;
 
+pub fn open_inline(
+    document: String,
+    bridge_token: String,
+    zh: bool,
+) -> Result<(WindowGuard, EventRx), &'static str> {
+    open_with_options(
+        document,
+        bridge_token,
+        zh,
+        OpenOptions {
+            show_window: false,
+            ..OpenOptions::default()
+        },
+    )
+}
+
 pub fn open(
     document: String,
     bridge_token: String,
@@ -345,7 +366,7 @@ pub(super) fn open_with_options(
 ) -> Result<(WindowGuard, EventRx), &'static str> {
     protocol::validate_open_inputs(&document, &bridge_token)?;
 
-    let (tx, rx) = async_channel::bounded(1);
+    let (tx, rx) = async_channel::bounded(2);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let target = Arc::new(Mutex::new(ShutdownTarget::default()));
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
@@ -568,7 +589,12 @@ fn run_webview_session(
         options,
         Rc::clone(&state),
         stop_flag,
-    );
+    )
+    .and_then(|_| {
+        let surface = target.lock().unwrap().surface.clone();
+        let mut worker = surface.attach(hwnd);
+        pump_until_exit(stop_flag, &state, &mut worker)
+    });
 
     // Close WebView2 controller BEFORE destroying the host HWND.
     if let Some(controller) = state.controller.borrow_mut().take() {
@@ -627,6 +653,7 @@ fn run_with_hwnd(
     *state.controller.borrow_mut() = Some(controller.clone());
 
     harden_controller(&controller, hwnd)?;
+    crate::inline_surface::install_focus_exit(&controller, hwnd)?;
     // SAFETY: `controller` is a valid STA-bound COM pointer.
     let webview = unsafe { controller.CoreWebView2() }.map_err(|_| ERR_OPERATION_RESTRICTED)?;
     harden_settings(&webview)?;
@@ -685,8 +712,6 @@ fn run_with_hwnd(
         PumpOutcome::TimedOut => return Err(ERR_REQUEST_FAILED),
     }
 
-    // Main message pump until terminal WebMessageReceived, window close, or Drop.
-    pump_until_exit(stop_flag, &state);
     Ok(())
 }
 
@@ -1068,15 +1093,17 @@ fn install_security_guards(
                 let _ = args.IsRedirected(&mut is_redirect);
             }
             let uri = take_pwstr(uri_raw);
+            // WebView2 may mark a host Navigate call as user initiated. Only the
+            // exact target armed by the host can consume this one-shot permit.
+            let pending = nav_pending_for_start.replace(false);
+            let host_request = pending && uri.eq_ignore_ascii_case("about:blank");
             let allow = protocol::is_allowed_initial_top_navigation(
                 &uri,
-                nav_pending_for_start.get(),
-                is_user.as_bool(),
+                pending,
+                is_user.as_bool() && !host_request,
                 is_redirect.as_bool(),
             );
-            if allow {
-                nav_pending_for_start.set(false);
-            } else {
+            if !allow {
                 // SAFETY: Cancel disallowed top-level navigation.
                 unsafe {
                     let _ = args.SetCancel(true);
@@ -1421,7 +1448,18 @@ fn install_security_guards(
 
         let outcome =
             protocol::parse_web_message(&msg_source, &wv_source, &raw_message, &expected_token);
-        state_for_msg.finish(outcome);
+        if let Ok(message) = &outcome
+            && super::resize_height(message).is_some()
+        {
+            // Keep one slot available for the terminal result even during a resize storm.
+            if let Some(tx) = state_for_msg.emitter.borrow().as_ref()
+                && tx.is_empty()
+            {
+                let _ = tx.try_send(outcome);
+            }
+        } else {
+            state_for_msg.finish(outcome);
+        }
         Ok(())
     }));
     // SAFETY: Registering COM event handler on STA-owned `webview`.
@@ -1551,7 +1589,11 @@ fn pump_until(
     }
 }
 
-fn pump_until_exit(stop_flag: &AtomicBool, state: &WindowState) {
+fn pump_until_exit(
+    stop_flag: &AtomicBool,
+    state: &WindowState,
+    worker: &mut crate::inline_surface::Worker,
+) -> Result<(), &'static str> {
     loop {
         if drain_pending_messages(stop_flag, state) {
             break;
@@ -1559,11 +1601,13 @@ fn pump_until_exit(stop_flag: &AtomicBool, state: &WindowState) {
         if state.should_exit.get() || stop_flag.load(Ordering::Acquire) {
             break;
         }
+        worker.sync(state.controller.borrow().as_ref())?;
         // SAFETY: Waits on this thread's Win32 message queue with bounded timeout.
         unsafe {
             let _ = MsgWaitForMultipleObjects(None, false, 250, QS_ALLINPUT);
         }
     }
+    Ok(())
 }
 
 /// Returns `true` if cancellation/exit was requested while draining messages.
@@ -1710,7 +1754,9 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
-        WM_GETMINMAXINFO => {
+        WM_GETMINMAXINFO
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd) }.is_err() =>
+        {
             if let Some(state) = unsafe { state_ptr.as_ref() } {
                 // SAFETY: Win32 guarantees `lparam` points to a valid `MINMAXINFO`.
                 if let Some(mmi) = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() } {

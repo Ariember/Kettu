@@ -86,6 +86,7 @@ function bootParentShell(doc, options = {}) {
     TextEncoder,
     document: {
       getElementById(id) {
+        if (id === 'controls') return { offsetHeight: 52 }
         return elements[id] ?? null
       },
       write() {
@@ -109,6 +110,7 @@ function bootParentShell(doc, options = {}) {
   }
 
   const win = {
+    requestAnimationFrame: (fn) => fn(),
     addEventListener(type, fn) {
       if (type === 'message') listeners.message.push(fn)
     },
@@ -364,6 +366,36 @@ export function verifyReviewGenUiWindow(
     }),
   })
   assert.equal(rt.posted.length, 0)
+
+  const inline = bootParentShell(
+    buildGenUiWindow({
+      html: '<div>test</div>',
+      theme: 'light',
+      locale: 'en',
+      state: {},
+      inline: true,
+    }).document,
+  )
+  for (const height of ['300', 0, 0, 500, 99999]) {
+    inline.dispatchMessage({
+      dataJson: JSON.stringify({
+        channel: 'kettu-genui',
+        token: inline.cfg.childToken,
+        type: 'resize',
+        height,
+      }),
+    })
+  }
+  inline.clickCancel()
+  assert.deepEqual(
+    inline.posted.map((s) => JSON.parse(s).data),
+    [
+      { kind: 'resize', height: 212 },
+      { kind: 'resize', height: 552 },
+      { kind: 'resize', height: 732 },
+      { kind: 'cancel' },
+    ],
+  )
 
   // Valid saveState ONLY caches draft in parent memory; does NOT post to bridge yet.
   rt.dispatchMessage({

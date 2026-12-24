@@ -88,6 +88,7 @@ impl Workbench {
         &mut self,
         searching: bool,
         narrow: bool,
+        layout: crate::catalog::MarketLayout,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Option<AnyElement> {
@@ -116,7 +117,7 @@ impl Workbench {
             && self.live_market.active_detail.is_none()
             && self.live_market.current_space() == MarketSpace::You
         {
-            self.render_market_publish(window, cx)
+            self.render_market_publish(layout, window, cx)
         } else {
             return None;
         };

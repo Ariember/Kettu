@@ -42,6 +42,7 @@ pub(crate) enum WebResourceKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FrameWindowEvent {
     Live,
+    Height(u16),
     Say { json: String, clicked: bool },
     Log { text: String },
     Reload,
@@ -101,8 +102,6 @@ pub(crate) fn is_allowed_initial_top_navigation(
         return false;
     }
     uri.eq_ignore_ascii_case(SHELL_VIRTUAL_URL)
-        || uri.eq_ignore_ascii_case("about:blank")
-        || has_ascii_prefix_ignore_case(uri, "data:text/html")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -186,6 +185,14 @@ pub(crate) fn parse_frame_web_message(
 
     match kind {
         "live" => Ok(FrameWindowEvent::Live),
+        "height" => {
+            let height = data
+                .get("px")
+                .and_then(Value::as_u64)
+                .filter(|height| (80..=1200).contains(height))
+                .ok_or(ERR_REQUEST_FAILED)?;
+            Ok(FrameWindowEvent::Height(height as u16))
+        }
         "reload" => Ok(FrameWindowEvent::Reload),
         "closed" => Ok(FrameWindowEvent::Closed),
         "message" => {
@@ -303,6 +310,16 @@ mod tests {
             true
         ));
 
+        for other in [
+            "about:blank",
+            "data:text/html,hello",
+            "https://kettu-plugin.invalid/other",
+        ] {
+            assert!(!is_allowed_initial_top_navigation(
+                other, true, false, false
+            ));
+        }
+
         // 4 MiB document passes validation (exceeds old ~2 MiB NavigateToString IPC cap).
         let large_doc = format!(
             "<!doctype html><html><body>{}</body></html>",
@@ -380,6 +397,19 @@ mod tests {
             "data:text/plain,hi",
             WebResourceKind::BlockedNetwork
         ));
+    }
+
+    #[test]
+    fn bounds_frame_height_from_virtual_shell() {
+        let parse = |value: Value| {
+            let msg = json!({ "token": TOKEN, "data": { "t": "height", "px": value } }).to_string();
+            parse_frame_web_message(SHELL_VIRTUAL_URL, SHELL_VIRTUAL_URL, &msg, TOKEN)
+        };
+        assert_eq!(parse(json!(80)), Ok(FrameWindowEvent::Height(80)));
+        assert_eq!(parse(json!(1200)), Ok(FrameWindowEvent::Height(1200)));
+        for invalid in [json!(79), json!(1201), json!(200.5), json!("200")] {
+            assert_eq!(parse(invalid), Err(ERR_REQUEST_FAILED));
+        }
     }
 
     #[test]

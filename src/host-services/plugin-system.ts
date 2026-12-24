@@ -269,6 +269,9 @@ export class PluginSystem {
 
   /** The host is gone, and every script with it. */
   hostStopped(): Promise<void> {
+    // Retire pending and displayed callbacks before another host can reuse a plugin id.
+    this.noticeTokens.clear()
+    for (const key of [...this.shown.keys()]) this.close(key)
     this.shortcutEpoch += 1
     for (const pending of this.pendingShortcuts.values()) pending.cancelled = true
     const accelerators = [...this.held.keys()]
@@ -281,11 +284,7 @@ export class PluginSystem {
 
   async dispose(): Promise<void> {
     this.disposed = true
-    const stopped = this.hostStopped()
-    for (const key of [...this.shown.keys()]) this.close(key)
-    this.shown.clear()
-    this.noticeTokens.clear()
-    await stopped
+    await this.hostStopped()
   }
 
   private async answer(
@@ -370,7 +369,7 @@ export class PluginSystem {
       { title: call.title, body: call.body, plugin: call.plugin },
       {
         clicked: () => {
-          if (settled || this.disposed) return
+          if (settled || this.disposed || this.noticeTokens.get(key) !== token) return
           settled = true
           forget()
           if (call.answers) this.deps.tell({ kind: 'notification-clicked', pluginId, id })

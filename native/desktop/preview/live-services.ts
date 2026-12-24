@@ -112,6 +112,7 @@ export interface DesktopRuntime {
   artifactRuntime?: import('./live-artifacts').ArtifactsServiceOptions['runtimeRequest']
   artifactImporter?: import('./live-artifacts').ArtifactsServiceOptions['importPath']
   decisionRenderer?: import('./live-genui-render').LiveDecisionRenderBridge
+  pluginDesktop?: import('./live-plugin-system').PluginDesktopBridge
   publishingHost?: import('../../../src/host-services/sharing').SharingHost
   deviceHost?: LiveDeviceHost
   hostingHost?: Pick<AgentHost, 'connect'>
@@ -236,6 +237,17 @@ export class LiveServices {
     this.runtime = this.remote ? undefined : runtime
     this.remoteTerminal = this.remote ? remoteTerminal : undefined
     const localRuntime = this.runtime
+    localRuntime?.pluginDesktop?.bind((request) => {
+      if (!this.closing)
+        this.emit({
+          v: 1,
+          op: 'service',
+          service: 'market',
+          id: 0,
+          token: 0,
+          data: { event: 'pluginDesktop', ...request },
+        })
+    })
     localRuntime?.decisionRenderer?.bindEmitter((request) => {
       if (!this.closing)
         this.emit({
@@ -832,6 +844,7 @@ export class LiveServices {
         ? (data as { action?: unknown }).action
         : undefined
     const decisionAnswer = service === 'review' && ownAction === 'decisionRenderAnswer'
+    const pluginEvent = service === 'market' && ownAction === 'pluginDesktopEvent'
     const sessionBrowserCall = service === 'settings' && ownAction === 'sessionBrowser'
     const archiveSearch =
       service === 'search' &&
@@ -855,6 +868,7 @@ export class LiveServices {
     const key =
       archiveCancel ||
       decisionAnswer ||
+      pluginEvent ||
       service === 'computer' ||
       (service === 'devices' &&
         (ownAction === 'ack' || ownAction === 'unwatch' || ownAction === 'unwatchList')) ||
@@ -922,6 +936,12 @@ export class LiveServices {
         if (this.closing) return
         if (this.remote && !ALLOWED_REMOTE_SERVICES.has(service)) {
           throw new PreviewError('operation_restricted')
+        }
+        if (pluginEvent) {
+          if (id !== 0 || !this.runtime?.pluginDesktop?.receive(data))
+            throw new PreviewError('operation_restricted')
+          if (!this.closing) this.emit({ ...header, data: { ok: true } })
+          return
         }
         if (decisionAnswer) {
           const renderer = this.runtime?.decisionRenderer
@@ -1045,6 +1065,7 @@ export class LiveServices {
     this.runtime?.hostingNotifications?.setPresent(false)
     this.sessionBrowser?.close()
     this.runtime?.decisionRenderer?.unbindEmitter()
+    this.runtime?.pluginDesktop?.close()
     const unbindRemoteAccountContext = this.unbindRemoteAccountContext
     this.unbindRemoteAccountContext = undefined
     unbindRemoteAccountContext?.()

@@ -457,6 +457,8 @@ enum HtmlPhase<G> {
         target: HtmlTarget,
         handle: String,
         read_only: bool,
+        #[cfg(windows)]
+        height: u16,
         _guard: G,
         _task: Option<Task<()>>,
     },
@@ -472,6 +474,33 @@ pub(super) struct HtmlState<G = super::html_window::WindowGuard> {
     phase: Option<HtmlPhase<G>>,
     cancelled_open_tokens: HashSet<u32>,
     cancel_tokens: HashSet<u32>,
+}
+
+#[cfg(windows)]
+impl HtmlState {
+    pub(super) fn resize(&mut self, generation: u64, value: u16) -> bool {
+        if let Some(HtmlPhase::WindowOpen {
+            generation: g,
+            height,
+            ..
+        }) = self.phase.as_mut()
+            && *g == generation
+            && *height != value
+        {
+            *height = value;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn surface(&self) -> Option<(crate::inline_surface::Surface, f32)> {
+        match self.phase.as_ref()? {
+            HtmlPhase::WindowOpen { _guard, height, .. } => {
+                Some((_guard.surface(), f32::from(*height)))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl<G> Default for HtmlState<G> {
@@ -598,6 +627,8 @@ impl<G> HtmlState<G> {
             target,
             handle,
             read_only,
+            #[cfg(windows)]
+            height: 412,
             _guard: guard,
             _task: task,
         });

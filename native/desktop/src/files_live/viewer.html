@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="{{lang}}">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:; img-src data: blob:; font-src data: blob:; base-uri 'none'; form-action 'none'"
+    />
+    <style>
+      :root { color-scheme: {{theme}}; font: 13px system-ui, sans-serif; }
+      body { margin: 0; background: light-dark(#f3f4f6, #1c1d20); display: grid; height: 100vh; grid-template-rows: auto minmax(0, 1fr); }
+      [hidden] { display: none !important; }
+      nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; padding: 6px; background: Canvas; }
+      button, input { color: inherit; font: inherit; border: 1px solid light-dark(#d6d7da, #484a50); border-radius: 6px; background: Canvas; height: 28px; box-sizing: border-box; }
+      button { min-width: 30px; cursor: pointer; }
+      button:disabled { opacity: .45; cursor: default; }
+      button:hover:enabled { background: light-dark(#e8e9ec, #36373c); }
+      input { width: 5em; text-align: center; }
+      main { grid-row: 2; overflow: auto; min-width: 0; min-height: 0; }
+      main:not(.pdf) { display: grid; place-items: center; }
+      canvas { display: block; margin: 8px auto; background: white; box-shadow: 0 1px 6px #0003; }
+      video { width: 100%; height: 100%; min-height: 0; background: #111; }
+      audio { width: min(92%, 640px); }
+      #status { text-align: center; padding: 12px; }
+    </style>
+  </head>
+  <body>
+    <nav hidden>
+      <button id="prev">‹</button>
+      <input id="page" type="number" min="1" value="1" />
+      <span id="total"></span>
+      <button id="next">›</button>
+      <button id="smaller">−</button>
+      <button id="fit"></button>
+      <button id="larger">+</button>
+    </nav>
+    <main><div id="status" role="status" aria-live="polite"></div></main>
+    <script>
+      'use strict'
+      const token = '{{token}}'
+      const zh = document.documentElement.lang === 'zh-CN'
+      const tr = (en, zhCN) => (zh ? zhCN : en)
+      const element = (id) => document.getElementById(id)
+      const main = document.querySelector('main')
+      const statusLine = element('status')
+      const bridge = window.chrome.webview
+      const send = (t) => bridge.postMessage(JSON.stringify({ token, data: { t } }))
+      const loading = tr('Loading…', '加载中…')
+      statusLine.textContent = loading
+      let timeout
+      function failed() {
+        clearTimeout(timeout)
+        document.querySelector('nav').hidden = true
+        main.className = ''
+        main.replaceChildren(statusLine)
+        statusLine.textContent = tr(
+          'Unable to display this file. Check the format or open it in another app.',
+          '无法显示此文件，请检查文件格式或使用其他应用打开。',
+        )
+      }
+      function play(bytes, mime) {
+        const player = document.createElement(mime.startsWith('audio/') ? 'audio' : 'video')
+        player.controls = true
+        player.controlsList = 'nodownload noremoteplayback'
+        player.disablePictureInPicture = true
+        player.playsInline = true
+        player.addEventListener('error', failed, { once: true })
+        const url = URL.createObjectURL(new Blob([bytes], { type: mime }))
+        window.addEventListener('pagehide', () => URL.revokeObjectURL(url), { once: true })
+        main.replaceChildren(player)
+        player.src = url
+      }
+      async function showPdf(bytes) {
+        const task = globalThis.pdfjsLib.getDocument({
+          data: bytes,
+          isEvalSupported: false,
+          useWasm: false,
+          enableXfa: false,
+          maxImageSize: 32 * 1024 * 1024,
+          useSystemFonts: true,
+          verbosity: 0,
+        })
+        const pdf = await task.promise
+        const input = element('page')
+        input.max = pdf.numPages
+        element('total').textContent = '/ ' + pdf.numPages
+        element('fit').textContent = tr('Fit width', '适合宽度')
+        for (const [id, en, cn] of [
+          ['prev', 'Previous page', '上一页'],
+          ['page', 'Page number', '页码'],
+          ['next', 'Next page', '下一页'],
+          ['smaller', 'Zoom out', '缩小'],
+          ['larger', 'Zoom in', '放大'],
+        ]) {
+          element(id).title = tr(en, cn)
+          element(id).setAttribute('aria-label', tr(en, cn))
+        }
+        document.querySelector('nav').hidden = false
+        main.className = 'pdf'
+        let number = 1,
+          zoom = 1,
+          generation = 0,
+          rendering,
+          current
+        async function draw() {
+          const serial = ++generation
+          rendering?.cancel()
+          input.value = number
+          element('prev').disabled = number === 1
+          element('next').disabled = number === pdf.numPages
+          element('smaller').disabled = zoom <= 0.5
+          element('larger').disabled = zoom >= 4
+          const page = await pdf.getPage(number)
+          if (serial !== generation) return
+          if (current && current !== page) current.cleanup()
+          current = page
+          const unit = page.getViewport({ scale: 1 })
+          const width = Math.max(80, main.clientWidth - 24) * zoom
+          const scale = Math.min(
+            (width * devicePixelRatio) / unit.width,
+            8192 / Math.max(unit.width, unit.height),
+            Math.sqrt(12000000 / (unit.width * unit.height)),
+          )
+          if (!(scale > 0) || !Number.isFinite(scale)) throw Error()
+          const viewport = page.getViewport({ scale })
+          const canvas = document.createElement('canvas')
+          canvas.width = Math.ceil(viewport.width)
+          canvas.height = Math.ceil(viewport.height)
+          canvas.style.width = width + 'px'
+          canvas.setAttribute('aria-label', tr('Page ', '第 ') + number + (zh ? ' 页' : ''))
+          rendering = page.render({ canvas, viewport, annotationMode: 0 })
+          try {
+            await rendering.promise
+          } catch (error) {
+            if (serial === generation) throw error
+            return
+          }
+          if (serial === generation) main.replaceChildren(canvas)
+        }
+        const refresh = () => draw().catch(failed)
+        function go(value) {
+          number = Number.isInteger(value) ? Math.min(pdf.numPages, Math.max(1, value)) : number
+          main.scrollTo(0, 0)
+          refresh()
+        }
+        element('prev').onclick = () => go(number - 1)
+        element('next').onclick = () => go(number + 1)
+        input.onchange = () => go(input.valueAsNumber)
+        element('smaller').onclick = () => {
+          zoom = Math.max(0.5, zoom - 0.25)
+          refresh()
+        }
+        element('larger').onclick = () => {
+          zoom = Math.min(4, zoom + 0.25)
+          refresh()
+        }
+        element('fit').onclick = () => {
+          zoom = 1
+          refresh()
+        }
+        window.addEventListener('keydown', (e) => {
+          if (e.target === input) return
+          if (e.key === 'ArrowRight') go(number + 1)
+          if (e.key === 'ArrowLeft') go(number - 1)
+        })
+        let resize
+        window.addEventListener('resize', () => {
+          clearTimeout(resize)
+          resize = setTimeout(refresh, 100)
+        })
+        await draw()
+      }
+      function startViewer() {
+        let bytes,
+          offset = 0,
+          done = false
+        function request() {
+          timeout = setTimeout(failed, 30000)
+          send('live')
+        }
+        bridge.addEventListener('message', async (e) => {
+          try {
+            const message = typeof e.data === 'string' ? JSON.parse(e.data) : e.data
+            if (done || message.token !== token) return
+            clearTimeout(timeout)
+            const part = message.data
+            if (!bytes) bytes = new Uint8Array(part.size)
+            const raw = atob(part.data)
+            if (
+              part.offset !== offset ||
+              part.size !== bytes.length ||
+              part.end !== offset + raw.length
+            )
+              throw Error()
+            for (let i = 0; i < raw.length; i++) bytes[offset++] = raw.charCodeAt(i)
+            if (offset < part.size) {
+              statusLine.textContent = loading + ' ' + Math.floor((offset * 100) / part.size) + '%'
+              request()
+              return
+            }
+            done = true
+            statusLine.textContent = loading
+            if (part.mime === 'application/pdf') await showPdf(bytes)
+            else play(bytes, part.mime)
+            bytes = undefined
+          } catch {
+            done = true
+            failed()
+          }
+        })
+        request()
+      }
+    </script>
+  </body>
+</html>

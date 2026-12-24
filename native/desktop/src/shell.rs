@@ -67,6 +67,7 @@ impl Render for Workbench {
         self.theme.reduce_motion = !self.settings.allows_motion(window.is_window_active());
         self.sync_desktop_indicators(window, cx);
         self.sync_global_shortcuts(window, cx);
+        self.sync_file_viewer();
         self.maybe_refresh_expired_plan_ring(cx);
         if self.onboarding.is_none() && self.services_ready() {
             self.ensure_live_inbox_loaded(cx);
@@ -132,6 +133,10 @@ impl Render for Workbench {
             )
             .on_drop(cx.listener(Self::finish_bottom_terminal_drag));
 
+        let mut block_surfaces = self.overlay.is_some()
+            || self.onboarding.is_some()
+            || self.layout.drawer
+            || self.plugin_confirmation_visible();
         if self.onboarding.is_some() {
             root = root.child(self.render_onboarding(w, h, window, cx));
             if BAND > 0. {
@@ -420,13 +425,16 @@ impl Render for Workbench {
                     );
             }
             if let Some(branch) = self.branch_tray_popup(w, h, window, cx) {
+                block_surfaces = true;
                 root = root.child(branch);
             }
             if let Some(panel) = self.render_session_browser_panel(w, h, window, cx) {
+                block_surfaces = true;
                 root = root.child(panel);
             }
             // Interactive notices stay behind dialogs and confirmation surfaces.
             if let Some(panel) = self.render_tray_panel(w, h, cx) {
+                block_surfaces = true;
                 root = root.child(panel);
             }
             if let Some(notice) = self.render_foreground_notice(w, cx) {
@@ -439,6 +447,7 @@ impl Render for Workbench {
                 root = root.child(self.render_overlay(overlay, w, h, window, cx));
             }
             if let Some(prompt) = self.render_ui_view_prompt_banner(cx) {
+                block_surfaces = true;
                 root = root.child(
                     div()
                         .absolute()
@@ -450,49 +459,61 @@ impl Render for Workbench {
                 );
             }
             if let Some(ask) = self.render_project_add_overlay(cx) {
+                block_surfaces = true;
                 root = root.child(ask);
             }
             if self.overlay != Some(crate::actions::Overlay::Settings)
                 && let Some(import) = self.migration_dialog_overlay(window, cx)
             {
+                block_surfaces = true;
                 root = root.child(import);
             }
 
             if let Some(dialog) =
                 crate::settings::themes::secure_dialog(|| self.theme_package_dialog(w, h, cx))
             {
+                block_surfaces = true;
                 root = root.child(dialog);
             }
             if let Some(dialog) = crate::settings::themes::protected(|| {
                 self.render_session_delete_dialog(w, h, window, cx)
             }) {
+                block_surfaces = true;
                 root = root.child(dialog);
             }
             if let Some(dialog) = self.render_session_controls_dialog(cx) {
+                block_surfaces = true;
                 root = root.child(dialog);
             }
             if let Some(dialog) = self.render_turn_undo_dialog(w, h, cx) {
+                block_surfaces = true;
                 root = root.child(dialog);
             }
             if let Some(prompt) = crate::settings::themes::protected(|| self.link_dialog(cx)) {
+                block_surfaces = true;
                 root = root.child(prompt);
             }
             if let Some(dialog) = self.render_edit_project_dialog(w, h, window, cx) {
+                block_surfaces = true;
                 root = root.child(dialog);
             }
             if let Some(picker) = self.render_remote_folder_picker(w, h, cx) {
+                block_surfaces = true;
                 root = root.child(picker);
             }
             if let Some(prompt) =
                 crate::settings::themes::protected(|| self.render_hosting_prompt(w, h, window, cx))
             {
+                block_surfaces = true;
                 root = root.child(prompt);
             }
         }
         if let Some(dialog) = self.render_ssh_sign_in_modal(cx) {
+            block_surfaces = true;
             root = root.child(dialog);
         }
         if let Some(modal) = self.render_live_bot_avatar_crop_modal(cx) {
+            block_surfaces = true;
             root = root.child(modal);
         }
         if let Some(bar) = self.render_computer_control_bar(w, cx) {
@@ -528,6 +549,12 @@ impl Render for Workbench {
         #[cfg(feature = "visual-tests")]
         if let Some(sample) = crate::visual_tests::paint_sample(self, cx) {
             root = root.child(sample);
+        }
+        #[cfg(not(windows))]
+        let _ = block_surfaces;
+        #[cfg(windows)]
+        {
+            root = root.child(crate::inline_surface::finish_frame(window, block_surfaces));
         }
         if let Some((banner, _)) = recovery {
             col()
