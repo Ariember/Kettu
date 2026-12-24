@@ -159,16 +159,28 @@ export function resetDaemonProcessProxyForTests(): void {
 }
 
 /**
- * A fetch through the proxy `proxy()` sets. Node's fetch takes its proxy from the whole process,
- * so each request first sets it there when the setting changed since the last one.
+ * A fetch through the proxy `proxy()` sets. Updates the process proxy when settings change and
+ * routes proxied requests through `proxyFetch` so HTTP, HTTPS, and SOCKS5 proxies behave
+ * consistently across Node 22 and Node 24 without relying on worker-global fetch dispatchers.
  */
 export function proxiedFetch(
   proxy: () => ProxySettings,
   env: NodeJS.ProcessEnv,
   ownRelayUrl?: () => OwnRelayBypassInput,
 ): (url: string, init: RequestInit) => Promise<Response> {
+  const resolvedPlatform = daemonPlatform()
+  let latestVariables: Env = env
+  const routedFetch = proxyFetch(() => latestVariables, resolvedPlatform)
   return (url, init) => {
-    applyDaemonProcessProxy(proxy(), env, ownRelayUrl?.() ?? null)
-    return fetch(url, init)
+    latestVariables = applyDaemonProcessProxy(
+      proxy(),
+      env,
+      ownRelayUrl?.() ?? null,
+      resolvedPlatform,
+    )
+    if (!hasActiveProxyEnv(latestVariables)) {
+      return fetch(url, init)
+    }
+    return bypassFallbackProxy.run(true, () => routedFetch(url, init))
   }
 }

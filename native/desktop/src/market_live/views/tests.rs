@@ -8,10 +8,10 @@ use super::{
     LoadedViewState, State, ViewEntry,
     form::FormRuntimeState,
     frame_window::protocol::{
-        ERR_OPERATION_RESTRICTED, ERR_REQUEST_FAILED, FrameWindowEvent, WebResourceKind,
-        encode_host_tell, is_allowed_initial_top_navigation, is_allowed_subframe_navigation,
-        is_allowed_web_resource, is_valid_bridge_token, parse_frame_web_message,
-        validate_open_inputs,
+        ERR_OPERATION_RESTRICTED, ERR_REQUEST_FAILED, FrameWindowEvent, SHELL_VIRTUAL_URL,
+        WebResourceKind, encode_host_tell, is_allowed_initial_top_navigation,
+        is_allowed_subframe_navigation, is_allowed_web_resource, is_valid_bridge_token,
+        parse_frame_web_message, validate_open_inputs,
     },
     model::{
         FormProblem, FormValue, PluginChartSeries, PluginFormField, PluginPageBlock,
@@ -655,6 +655,12 @@ fn frame_window_protocol_validates_security_boundaries() {
     );
 
     assert!(is_allowed_initial_top_navigation(
+        SHELL_VIRTUAL_URL,
+        true,
+        false,
+        false
+    ));
+    assert!(!is_allowed_initial_top_navigation(
         "about:blank",
         true,
         false,
@@ -667,7 +673,7 @@ fn frame_window_protocol_validates_security_boundaries() {
         false
     ));
     assert!(!is_allowed_initial_top_navigation(
-        "about:blank",
+        SHELL_VIRTUAL_URL,
         false,
         false,
         false
