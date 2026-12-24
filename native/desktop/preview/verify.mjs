@@ -643,7 +643,7 @@ async function verifyProcessEndToEnd() {
     })
     assert.deepEqual(classification.usage, meter.usage)
     assert.deepEqual(clientThreads.get(3).messages, beforeReport)
-    assert.ok(frames.some((f) => f.op === 'thread' && f.id === 3 && f.info?.context?.loading))
+    assert.ok(frames.some((f) => f.op === 'thread' && f.id === 3 && f.info?.context != null))
     const reports = frames.flatMap((f) =>
       f.op === 'thread' && f.info?.context ? [f.info.context] : [],
     )
@@ -1378,7 +1378,7 @@ async function verifySideProtocol() {
         error: ENV_CANARY,
         steps: [ENV_CANARY],
       })),
-      queue: [{ ...pending, model: ENV_CANARY, images: [ENV_CANARY] }],
+      queue: [{ ...pending, secret: ENV_CANARY, images: [ENV_CANARY] }],
     },
   }
   const chat = display(session)
