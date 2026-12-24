@@ -4,9 +4,6 @@ use serde_json::{Value, json};
 
 pub(super) struct Notice {
     key: u64,
-    #[cfg(target_os = "linux")]
-    _cancel: async_channel::Sender<()>,
-    #[cfg(not(target_os = "linux"))]
     _expiry: gpui::Task<()>,
 }
 
@@ -106,7 +103,6 @@ impl Workbench {
         true
     }
 
-    #[cfg(not(target_os = "linux"))]
     fn show_plugin_notice(
         &mut self,
         key: u64,
@@ -117,8 +113,6 @@ impl Workbench {
         ensure_app_identity(cx);
         let tag = notification_tag();
         let expiry_tag = tag.clone();
-        // macOS may silently remove a banner without delivering a response.
-        // Retire both the notification and its callback after five minutes.
         let expiry = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(300))
@@ -145,80 +139,5 @@ impl Workbench {
             }],
         });
         self.plugin_desktop_event(key, "ready", cx);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn show_plugin_notice(
-        &mut self,
-        key: u64,
-        title: String,
-        body: String,
-        cx: &mut Context<Self>,
-    ) {
-        use notify_rust::{Notification, NotificationResponse};
-        let Some(host) = &mut self.host else { return };
-        let tag = notification_tag();
-        let (cancel, cancelled) = async_channel::bounded::<()>(1);
-        host.notifications.plugin_notices.insert(
-            tag.clone(),
-            Notice {
-                key,
-                _cancel: cancel,
-            },
-        );
-        let (tx, rx) = async_channel::bounded(2);
-        // GPUI omits the freedesktop close signal. Keep the handle for revocation
-        // when the host disconnects or replaces a notice while it is visible.
-        cx.background_executor()
-            .spawn(async move {
-                let body = body
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;");
-                let Ok(handle) = Notification::new()
-                    .appname("Kettu")
-                    .summary(&title)
-                    .body(&body)
-                    .action("default", "")
-                    .show_async()
-                    .await
-                else {
-                    let _ = tx.try_send("failed");
-                    return;
-                };
-                let _ = tx.try_send("ready");
-                futures_lite::future::race(
-                    async {
-                        let mut clicked = false;
-                        handle
-                            .wait_for_action_async(|r| {
-                                clicked = matches!(r, NotificationResponse::Default)
-                            })
-                            .await;
-                        let _ = tx.try_send(if clicked { "clicked" } else { "closed" });
-                    },
-                    async {
-                        let _ = cancelled.recv().await;
-                        handle.close_async().await;
-                    },
-                )
-                .await;
-            })
-            .detach();
-        cx.spawn(async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
-                    let Some(host) = &mut this.host else { return };
-                    if !host.notifications.plugin_notices.contains_key(&tag) {
-                        return;
-                    }
-                    if event != "ready" {
-                        host.notifications.plugin_notices.remove(&tag);
-                    }
-                    this.plugin_desktop_event(key, event, cx);
-                });
-            }
-        })
-        .detach();
     }
 }

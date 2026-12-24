@@ -352,7 +352,6 @@ dependencies = [
  "bzip2",
  "crc32fast",
  "flate2",
- "libc",
  "memchr",
  "napi",
  "napi-build",

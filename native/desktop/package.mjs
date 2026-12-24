@@ -10,7 +10,6 @@ import { copyDevices } from './preview/package-devices.mjs'
 import { copyCuaDriver } from './preview/package-cua-driver.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
 import { copyInstalledWeb } from './preview/package-web.mjs'
-import { buildWebSurface } from './web-surface/build.mjs'
 
 const desktop = import.meta.dirname
 const root = resolve(desktop, '../..')
@@ -80,7 +79,6 @@ async function assemble(dir) {
   }
   const runtime = join(dir, 'runtime')
   await mkdir(runtime)
-  buildWebSurface(runtime)
   await Promise.all([
     buildHostKernel(runtime),
     build({
@@ -120,7 +118,6 @@ async function assemble(dir) {
     'kettu-host.node',
     'LICENSE-Pinara',
     'kettu-browser-host' + suffix,
-    ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
     'thread-worker.cjs',
     'usage-worker.cjs',
     'session-router.cjs',

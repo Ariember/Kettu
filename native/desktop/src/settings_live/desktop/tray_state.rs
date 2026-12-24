@@ -221,8 +221,6 @@ impl Workbench {
             _ => {
                 #[cfg(windows)]
                 super::windows::show_native_window(window);
-                #[cfg(target_os = "linux")]
-                super::linux::show_native_window(window);
                 cx.activate(true);
                 window.activate_window();
                 match action {

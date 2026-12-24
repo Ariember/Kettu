@@ -14,13 +14,15 @@ const env = {
 const desktop = releasePlan({ ...env, VERSION: '' })
 assert.deepEqual(desktop.include, [{ target: 'win32-x64', os: 'windows-latest' }])
 const all = releasePlan({ ...env, TARGET: 'all' })
-assert.equal(all.include.length, 6)
+assert.equal(all.include.length, 2)
 for (const entry of all.include) {
   assert.deepEqual(releasePlan({ ...env, TARGET: entry.target }).include, [entry])
 }
 assert.throws(() => releasePlan({ ...env, TARGET: 'full-signed' }), /UPDATE_SIGNING_KEY/)
 assert.deepEqual(releasePlan({ ...env, TARGET: 'full-signed', HAS_SIGNING_KEY: 'true' }), all)
 assert.throws(() => releasePlan({ ...env, GITHUB_REF: 'refs/heads/rust' }), /main/)
+assert.throws(() => releasePlan({ ...env, TARGET: 'darwin-arm64' }), /target/)
+assert.throws(() => releasePlan({ ...env, TARGET: 'linux-x64' }), /target/)
 assert.throws(() => releasePlan({ ...env, TARGET: 'invalid' }), /target/)
 assert.throws(() => releasePlan({ ...env, VERSION: '', PUBLISH: 'true' }), /version/)
 for (const VERSION of ['v1.2.3', '1.2', '01.2.3', '1.2.3\nextra']) {
@@ -33,10 +35,6 @@ assert.deepEqual(
   [
     ['win32-x64', 'Kettu-1.2.3-x64-setup.exe'],
     ['win32-arm64', 'Kettu-1.2.3-arm64-setup.exe'],
-    ['darwin-arm64', 'Kettu-1.2.3-arm64.dmg'],
-    ['darwin-x64', 'Kettu-1.2.3-x64.dmg'],
-    ['linux-x64', 'Kettu-1.2.3-amd64.deb'],
-    ['linux-arm64', 'Kettu-1.2.3-arm64.deb'],
   ],
 )
 assert.throws(() => installerArtifact('invalid', '1.2.3'), /target/)

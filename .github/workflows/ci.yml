@@ -15,6 +15,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # A push to a draft and marking it ready a moment later start two runs in no fixed order, and
   # the later one cancels the other and gives the commit its CI result. So a run whose event saw a
@@ -22,9 +26,9 @@ jobs:
   # also classify changed files here once so docs-only or style-only PRs skip unneeded jobs.
   prepare:
     name: Prepare
-    # Trusted repository branches (push to main or non-fork PRs) may use CI_LINUX_RUNNER (or
-    # LINUX_RUNNER). Fork pull requests always run on GitHub-hosted ubuntu-24.04.
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNNER || vars.LINUX_RUNNER) || 'ubuntu-24.04' }}
+    # Trusted repository branches (push to main or non-fork PRs) may use CI_WINDOWS_RUNNER (or
+    # WINDOWS_RUNNER). Fork pull requests always run on GitHub-hosted windows-latest.
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
     permissions:
       contents: read
       pull-requests: read
@@ -67,7 +71,7 @@ jobs:
           else
             echo "go=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^(native/desktop/.*\.(rs|toml|lock|rc)|tools/workflow/gpui-linux-deps\.sh|build/icon\.ico|native/desktop/(assets/.*|assets\.mjs))$' <<< "$changed"; then
+          if grep -qE '^(native/desktop/.*\.(rs|toml|lock|rc)|build/icon\.ico|native/desktop/(assets/.*|assets\.mjs))$' <<< "$changed"; then
             echo "gpui=true" >> "$GITHUB_OUTPUT"
           else
             echo "gpui=false" >> "$GITHUB_OUTPUT"
@@ -87,16 +91,14 @@ jobs:
     name: Typecheck
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && needs.prepare.outputs.code == 'true' }}
-    # Trusted repository branches may use CI_LINUX_RUNNER (kept separate from release workflows'
-    # LINUX_RUNNER). Fork pull requests always stay on GitHub-hosted ubuntu-24.04.
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNNER || vars.LINUX_RUNNER) || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '' || 'pnpm' }}
+          cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_WINDOWS_RUNNER != '' && '' || 'pnpm' }}
       # Type checking only reads declarations.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - uses: actions/cache@v6
@@ -145,14 +147,14 @@ jobs:
     name: Lint
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && needs.prepare.outputs.lint == 'true' }}
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNNER || vars.LINUX_RUNNER) || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '' || 'pnpm' }}
+          cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_WINDOWS_RUNNER != '' && '' || 'pnpm' }}
       # Linting needs no native rebuilds.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - uses: actions/cache@v6
@@ -184,27 +186,27 @@ jobs:
     name: Test
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && needs.prepare.outputs.code == 'true' }}
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNNER || vars.LINUX_RUNNER) || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '' || 'pnpm' }}
+          cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_WINDOWS_RUNNER != '' && '' || 'pnpm' }}
       # Vitest builds and loads the same Rust kernel as the desktop and daemon.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - name: Run tests
         run: >-
           pnpm exec vitest run
-          ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '--maxWorkers=6' || '' }}
+          ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_WINDOWS_RUNNER != '' && '--maxWorkers=6' || '' }}
 
   gpui:
     name: GPUI desktop
     needs: prepare
     # The adapter and its workers share the Node host, so code changes also run the desktop tests.
     if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && (needs.prepare.outputs.gpui == 'true' || needs.prepare.outputs.code == 'true') }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -212,7 +214,6 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - run: bash tools/workflow/gpui-linux-deps.sh
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - run: pnpm test:gpui
 
@@ -220,7 +221,7 @@ jobs:
     name: Protocol bridge
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && needs.prepare.outputs.go == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -239,7 +240,7 @@ jobs:
     needs: [prepare, typecheck, lint, test, gpui, bridge]
     name: ${{ github.event.pull_request.draft && needs.prepare.outputs.draft != 'false' && 'CI (draft)' || 'CI' }}
     if: ${{ always() && !cancelled() && (!github.event.pull_request.draft || needs.prepare.outputs.draft == 'false') }}
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNNER || vars.LINUX_RUNNER) || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
     steps:
       - name: Verify checks
         env:

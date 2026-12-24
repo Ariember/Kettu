@@ -24,7 +24,7 @@ pub(super) const MAX_LIST_ITEMS: usize = 200;
 pub(super) const MAX_LIST_ITEM_CHARS: usize = 4000;
 
 pub(super) fn supports_html_window_platform() -> bool {
-    cfg!(any(windows, target_os = "linux", target_os = "macos"))
+    cfg!(windows)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

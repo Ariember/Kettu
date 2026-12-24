@@ -98,108 +98,12 @@ pub(super) fn apply(enabled: bool) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn autostart(exe: &str) -> String {
-    let quoted = exe
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('$', "\\$")
-        .replace('\u{0060}', "\\\u{0060}")
-        .replace('%', "%%");
-    format!(
-        "[Desktop Entry]\nType=Application\nName=Kettu\nExec=\"{quoted}\" {}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-        ARGS.join(" "),
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn launch_agent(exe: &str) -> String {
-    let binary = exe
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let [live, login] = ARGS;
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
-        <key>Label</key><string>sh.kettu.gpui</string>\
-        <key>ProgramArguments</key><array><string>{binary}</string>\
-        <string>{live}</string><string>{login}</string></array>\
-        <key>RunAtLoad</key><true/></dict></plist>\n"
-    )
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn entry_path() -> io::Result<std::path::PathBuf> {
-    use std::path::PathBuf;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or(io::ErrorKind::NotFound)?;
-    #[cfg(target_os = "linux")]
-    let entry = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".config"))
-        .join("autostart/kettu-gpui.desktop");
-    #[cfg(target_os = "macos")]
-    let entry = home.join("Library/LaunchAgents/sh.kettu.gpui.plist");
-    Ok(entry)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn entry_content() -> io::Result<String> {
-    #[cfg(target_os = "linux")]
-    let exe = std::env::var_os("APPIMAGE")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map_or_else(std::env::current_exe, Ok)?;
-    #[cfg(target_os = "macos")]
-    let exe = std::env::current_exe()?;
-    let path = exe
-        .to_str()
-        .filter(|s| !s.contains(['\n', '\r', '\0']))
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    #[cfg(target_os = "linux")]
-    let data = autostart(path);
-    #[cfg(target_os = "macos")]
-    let data = launch_agent(path);
-    Ok(data)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn registered() -> io::Result<bool> {
-    match std::fs::read_to_string(entry_path()?) {
-        Ok(stored) => Ok(stored == entry_content()?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn apply(enabled: bool) -> io::Result<()> {
-    use std::{fs, io::Write as _};
-    let entry = entry_path()?;
-    if !enabled {
-        return match fs::remove_file(entry) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        };
-    }
-    let data = entry_content()?;
-    let dir = entry.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(data.as_bytes())?;
-    file.persist(entry).map_err(|e| e.error)?;
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(windows))]
 pub(super) fn registered() -> io::Result<bool> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(windows))]
 fn apply(_: bool) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -226,20 +130,5 @@ mod tests {
             "\"C:\\Program Files\\Kettu\\Kettu.exe\" --live --opened-at-login\0"
         );
         assert!(login_command(std::path::Path::new("Kettu.exe")).is_err());
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn linux_exec_escapes_reserved_desktop_entry_characters() {
-        let data = autostart("/opt/Space $100%/Kettu");
-        assert!(data.contains("Exec=\"/opt/Space \\$100%%/Kettu\" --live --opened-at-login\n"));
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn login_arguments_are_distinct_escaped_plist_strings() {
-        let data = launch_agent("/Applications/Kettu & tools/Kettu");
-        assert!(data.contains("Kettu &amp; tools"));
-        assert!(data.contains("<string>--live</string><string>--opened-at-login</string>"));
     }
 }

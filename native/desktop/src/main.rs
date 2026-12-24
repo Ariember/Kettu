@@ -72,8 +72,6 @@ mod ui;
 mod usage_live;
 #[cfg(feature = "visual-tests")]
 mod visual_tests;
-#[cfg(any(not(windows), test))]
-mod web_surface;
 mod window_bounds;
 mod workflows_live;
 mod worktrees_live;

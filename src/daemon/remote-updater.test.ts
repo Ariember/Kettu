@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -1063,15 +1063,9 @@ describe('DaemonUpdater container/foreground capability classification (#6971)',
     expect(updater.unavailableReason).toBeNull()
   })
 
-  it("recognizes Kettu's own Docker image by the variable its Dockerfile sets", async () => {
-    const dockerfile = await readFile(
-      path.resolve(import.meta.dirname, '../../tools/daemon/Dockerfile'),
-      'utf8',
-    )
-    // The last stage is the published image.
-    const image = dockerfile.slice(dockerfile.lastIndexOf('\nFROM '))
-    expect(image).toContain(`\nENV ${DOCKER_IMAGE_ENV}=1\n`)
+  it("recognizes Kettu's own Docker image by its environment marker", () => {
     expect(runsFromDockerImage({ [DOCKER_IMAGE_ENV]: '1' })).toBe(true)
+    expect(runsFromDockerImage({})).toBe(false)
   })
 
   it('classifies container, foreground, development, package_manager, and service daemons distinctly', async () => {

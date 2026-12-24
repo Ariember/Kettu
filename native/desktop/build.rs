@@ -26,7 +26,6 @@ fn main() {
     for path in [
         "src",
         "assets.mjs",
-        "web-surface",
         "badge-image.mjs",
         "settings-assets.mjs",
         "settings-rows.mjs",

@@ -18,10 +18,6 @@ export function releasePlan(env) {
   const runners = {
     'win32-x64': env.WINDOWS_RUNNER || 'windows-latest',
     'win32-arm64': 'windows-11-arm',
-    'darwin-arm64': env.MACOS_RUNNER || 'macos-latest',
-    'darwin-x64': 'macos-15-intel',
-    'linux-x64': env.LINUX_RUNNER || 'ubuntu-24.04',
-    'linux-arm64': env.LINUX_ARM_RUNNER || 'ubuntu-24.04-arm',
   }
   const full = TARGET === 'full-signed'
   if (full && env.HAS_SIGNING_KEY !== 'true') {
@@ -48,14 +44,6 @@ export function installerArtifact(target, version) {
       return `Kettu-${version}-x64-setup.exe`
     case 'win32-arm64':
       return `Kettu-${version}-arm64-setup.exe`
-    case 'darwin-arm64':
-      return `Kettu-${version}-arm64.dmg`
-    case 'darwin-x64':
-      return `Kettu-${version}-x64.dmg`
-    case 'linux-x64':
-      return `Kettu-${version}-amd64.deb`
-    case 'linux-arm64':
-      return `Kettu-${version}-arm64.deb`
     default:
       throw new Error(`Unknown desktop target: ${target}`)
   }

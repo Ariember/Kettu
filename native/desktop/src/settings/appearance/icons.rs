@@ -1,5 +1,4 @@
 //! In-app branding uses vector artwork. The OS taskbar and tray use the packaged PNGs.
-mod macos;
 mod tray;
 #[cfg(windows)]
 mod windows;
@@ -31,11 +30,6 @@ macro_rules! app_icons {
 
             fn png(self) -> &'static [u8] {
                 match self { $(Self::$variant => include_bytes!(concat!("../../../../../resources/app-icons/", $name, ".png"))),+ }
-            }
-
-            #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-            pub(super) fn wire_name(self) -> &'static str {
-                match self { $(Self::$variant => $name),+ }
             }
 
             fn svg(self) -> &'static [u8] {
@@ -192,8 +186,6 @@ fn hex(value: &str) -> Option<u32> {
 pub(super) struct IconState {
     #[cfg(windows)]
     window: windows::Icons,
-    #[cfg(target_os = "macos")]
-    macos: macos::Icons,
     scene: usize,
     color: Option<tray::ColorControls>,
     tint: Option<(String, Arc<Image>)>,
@@ -203,8 +195,6 @@ impl Workbench {
     pub(super) fn apply_app_icon(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         #[cfg(windows)]
         windows::apply(self, _window, _cx);
-        #[cfg(target_os = "macos")]
-        macos::apply(self, _window, _cx);
     }
 }
 
@@ -276,80 +266,6 @@ pub(super) fn icon_groups(
         .settings
         .row_state()
         .apply(groups, "appearance-app-icon", t, true, name);
-    let mac_sync_visible = cfg!(target_os = "macos")
-        && (this.settings.app_icon_style != AppIcon::Kettu
-            || this.settings.has_theme_app(this.theme.dark)
-            || this.settings.mac_sync_app_bundle_icon);
-    let mac_sync_row = mac_sync_visible.then(|| {
-        card(t, false).child(setting_row(
-            t,
-            "appearance-mac-sync-app-bundle-icon",
-            this.settings.row_state(),
-            true,
-            t.setting("appearance.appIcon.syncBundleTitle"),
-            Some(t.setting("appearance.appIcon.syncBundleDescription")),
-            switch_btn(
-                t,
-                "sw-mac-sync-app-bundle-icon",
-                this.settings.mac_sync_app_bundle_icon,
-                false,
-                cx,
-                |this, window, cx| {
-                    this.settings.mac_sync_app_bundle_icon =
-                        !this.settings.mac_sync_app_bundle_icon;
-                    this.apply_app_icon(window, cx);
-                    this.sync_live_settings(cx);
-                    cx.notify();
-                },
-            ),
-        ))
-    });
-    #[cfg(target_os = "macos")]
-    let mac_bundle_notice = match this.settings.appearance.icons.macos.status() {
-        macos::BundleStatus::Unwritable => Some((
-            t.setting("appearance.appIcon.bundleUnwritableTitle"),
-            t.setting("appearance.appIcon.bundleUnwritableHint"),
-        )),
-        macos::BundleStatus::Failed => Some((
-            t.setting("appearance.appIcon.bundleFailedTitle"),
-            t.setting("appearance.appIcon.bundleFailedHint"),
-        )),
-        _ => None,
-    }
-    .map(|(title, hint)| {
-        row()
-            .mt(px(10.))
-            .p(px(12.))
-            .gap(px(10.))
-            .items_start()
-            .rounded(px(10.))
-            .bg(t.c("settings-warn-bg"))
-            .border(px(0.5))
-            .border_color(t.c("tone-amber-edge"))
-            .child(icon("Alert02Icon", 16., t.c("settings-warn-ink")))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(t.ui))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("settings-warn-ink"))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(t.ui - 1.))
-                            .line_height(px(16.))
-                            .text_color(t.c("shell-muted"))
-                            .child(hint),
-                    ),
-            )
-    });
-    #[cfg(not(target_os = "macos"))]
-    let mac_bundle_notice: Option<Div> = None;
     let tray_name = t.setting(&format!("appearance.groups.trayIcon{platform}"));
     let tray_desc = t.setting(&format!("appearance.trayIcon.description{platform}"));
     let label = t.setting(&format!("general.trayIcon.name{platform}"));
@@ -376,8 +292,6 @@ pub(super) fn icon_groups(
             Some(description),
         ))
         .child(groups)
-        .children(mac_sync_row)
-        .children(mac_bundle_notice)
         .child(group_head(t, tray_name, None, None, Some(tray_desc)))
         .child(card(t, false).child(setting_row(
             t,

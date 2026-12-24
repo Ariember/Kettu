@@ -12,7 +12,6 @@ import {
   synthesizeNotificationSoundWav,
 } from '../../src/shared/notification-sounds.ts'
 import { compileSettings } from './settings-assets.mjs'
-import { buildWebSurface } from './web-surface/build.mjs'
 import Folder01Icon from '@hugeicons/core-free-icons/Folder01Icon'
 
 const output = process.argv[2]
@@ -44,10 +43,7 @@ const shortcuts = CUSTOMIZABLE_SHORTCUTS.map(({ id, group, defaultKeys }) => {
 writeFileSync(join(output, 'shortcuts.rs'), '[\n' + shortcuts.join(',\n') + '\n]\n')
 // Cargo's target can differ from the Node process running this build script.
 const target = process.env.CARGO_CFG_TARGET_OS
-const platform = target === 'macos' ? 'darwin' : target === 'windows' ? 'win32' : target
-if (!process.env.CARGO_FEATURE_BUNDLED_HOST && platform === process.platform) {
-  buildWebSurface(output, platform)
-}
+const platform = target === 'windows' ? 'win32' : target
 const reserved = builtinReservedShortcuts(platform ?? process.platform, true).map(
   ({ id, keys }) => '(' + JSON.stringify(id) + ', ' + JSON.stringify(keys) + ')',
 )

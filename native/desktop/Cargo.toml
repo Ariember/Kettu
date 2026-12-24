@@ -16,7 +16,7 @@ async-channel = "2.5"
 fastrand = "2.5"
 getrandom = "0.3.4"
 gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["x11", "wayland", "font-kit"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
 gpui-component = "=0.13.0"
 gpui-kit-assets = "=0.13.0"
 kettu-markdown = { path = "../markdown" }
@@ -73,42 +73,6 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = [
-  "NSData",
-  "NSGeometry",
-  "NSObjCRuntime",
-  "NSObject",
-  "NSString",
-  "std",
-] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-  "NSApplication",
-  "NSButton",
-  "NSControl",
-  "NSDockTile",
-  "NSEvent",
-  "NSImage",
-  "NSMenu",
-  "NSMenuItem",
-  "NSResponder",
-  "NSStatusBar",
-  "NSStatusBarButton",
-  "NSStatusItem",
-  "NSView",
-] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-notify-rust = "4.19"
-futures-lite = "2.7"
-raw-window-handle = "0.6"
-x11rb = "0.13.2"
-zbus = "5.19.0"
-
-[target.'cfg(not(windows))'.dependencies]
-tempfile = "3.27"
 
 [build-dependencies]
 embed-resource = "3"
