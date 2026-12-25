@@ -1,17 +1,13 @@
 // Shared system encryption cipher for GPUI live services (Account, MarketKeys, RemoteHub).
-// Windows has no POSIX 0600. Use current-user DPAPI, with the input on a private
-// pipe, never in the command line or environment. Never fall back to clear text.
-import { execFile } from 'node:child_process'
-import { join } from 'node:path'
+// Windows has no POSIX 0600. Use current-user DPAPI in-process through the Rust host kernel
+// (`CryptProtectData`/`CryptUnprotectData`), wire-compatible with .NET `ProtectedData`.
+// Never fall back to clear text.
+import { hostKernel } from '../../../src/agent-host/native-kernel'
 import { NO_SYSTEM_ENCRYPTION } from '../../../src/daemon/key'
 import type { IdentityCipher } from '../../../src/host-services/remote-identity'
 import { PreviewError } from './protocol'
 
-const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
-const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
-const DPAPI_TIMEOUT_MS = 45_000
 const DPAPI_ENVELOPE_OVERHEAD_BYTES = 64 * 1024
-const MAX_DPAPI_STDOUT_BYTES = 24 * 1024 * 1024
 
 // MarketKeys encrypts all stored secrets and OAuth states (up to 64 KiB each) in one JSON blob.
 // Separate plaintext and ciphertext limits so DPAPI envelope overhead on a max-size plaintext
@@ -22,45 +18,15 @@ export const MAX_DPAPI_CIPHERTEXT_BYTES = MAX_DPAPI_PLAINTEXT_BYTES + DPAPI_ENVE
 export type DpapiMethod = 'Protect' | 'Unprotect'
 export type DpapiRunner = (method: DpapiMethod, input: Buffer) => Promise<Buffer>
 
-function runWindowsDpapi(method: DpapiMethod, input: Buffer): Promise<Buffer> {
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "$ProgressPreference = 'SilentlyContinue'",
-    'Add-Type -AssemblyName System.Security',
-    '$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())',
-    `$result = [System.Security.Cryptography.ProtectedData]::${method}($bytes, $null, 'CurrentUser')`,
-    '[Console]::Out.Write([Convert]::ToBase64String($result))',
-  ].join('; ')
-  return new Promise((resolve, reject) => {
-    let settled = false
-    const failed = (): void => {
-      if (settled) return
-      settled = true
-      reject(new PreviewError('request_failed'))
-    }
-    const child = execFile(
-      join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, timeout: DPAPI_TIMEOUT_MS, maxBuffer: MAX_DPAPI_STDOUT_BYTES },
-      (error, output) => {
-        if (settled) return
-        if (error || typeof output !== 'string') return failed()
-        const trimmed = output.trim()
-        if (method === 'Protect' && trimmed.length === 0) return failed()
-        if (trimmed.length > 0 && (trimmed.length % 4 !== 0 || !BASE64_RE.test(trimmed))) {
-          return failed()
-        }
-        settled = true
-        resolve(Buffer.from(trimmed, 'base64'))
-      },
-    )
-    child.on('error', failed)
-    if (!child.stdin) {
-      failed()
-      return
-    }
-    child.stdin.on('error', failed).end(input.toString('base64'))
-  })
+async function runWindowsDpapi(method: DpapiMethod, input: Buffer): Promise<Buffer> {
+  try {
+    const kernel = hostKernel()
+    return method === 'Protect'
+      ? await kernel.dpapiProtect(input)
+      : await kernel.dpapiUnprotect(input)
+  } catch {
+    throw new PreviewError('request_failed')
+  }
 }
 
 export function createWindowsDpapiCipher(runner: DpapiRunner = runWindowsDpapi): IdentityCipher {

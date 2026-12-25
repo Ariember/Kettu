@@ -90,6 +90,8 @@ export interface HostKernel
   windowsCodePages(): number[]
   monitorPower(listener: (state: 'suspend' | 'resume') => void): { close(): void }
   setIdleSleepBlocked(active: boolean): void
+  dpapiProtect(data: Buffer): Promise<Buffer>
+  dpapiUnprotect(data: Buffer): Promise<Buffer>
   encodeEntryJson(json: string): string | null
   decodeEntryJson(raw: string): string | null
   compactEdit(before: string, after: string): Promise<string | null>

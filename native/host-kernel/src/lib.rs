@@ -3,6 +3,8 @@ mod archive;
 mod detect;
 mod diff;
 mod digest;
+#[cfg(windows)]
+mod dpapi;
 mod edits;
 mod entry_codec;
 mod exec;
@@ -52,6 +54,8 @@ mod zip_write;
 
 pub use archive::{NativeTarReader, open_tar_buffer, open_tar_file};
 pub use digest::{crc32_update, sha256};
+#[cfg(windows)]
+pub use dpapi::{dpapi_protect, dpapi_unprotect};
 pub use edits::{compact_edit, compact_edit_sync, diff_counts};
 pub use entry_codec::{decode_entry_json, encode_entry_json};
 pub use exec::{create_exec_cancel, windows_code_pages};
