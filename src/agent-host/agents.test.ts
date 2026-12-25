@@ -3,7 +3,7 @@
 import type { ChildProcess } from 'node:child_process'
 import type { Platform } from '@shared/platform'
 import { EventEmitter } from 'node:events'
-import { chmod, mkdir, realpath, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, realpath, symlink, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -1883,7 +1883,10 @@ describe('AgentManager Hermes model discovery from config.yaml (#5219)', () => {
     const h = await createHermesHarness({ initiallyKnown: true })
     try {
       await mkdir(path.join(h.root, '.hermes'), { recursive: true })
-      await writeFile(path.join(h.root, '.hermes', 'config.yaml'), 'model: fallback-only\n', 'utf8')
+      const configPath = path.join(h.root, '.hermes', 'config.yaml')
+      await writeFile(configPath, 'model: fallback-only\n', 'utf8')
+      const past = new Date(Date.now() - 60_000)
+      await utimes(configPath, past, past)
       await h.agents.readFirstOptions('hermes')
       await h.agents.readOptions('hermes')
       // By hand the file is looked at again, and what is kept is of the file as it is.

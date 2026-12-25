@@ -741,7 +741,13 @@ async function verifyProcessEndToEnd() {
         frames.some((f) => f.op === 'queued' && f.id === 4 && f.token === 4001) &&
         frames.some((f) => f.op === 'queued' && f.id === 5 && f.token === 5001) &&
         clientThreads.get(4)?.running === true &&
-        clientThreads.get(5)?.running === true,
+        clientThreads.get(5)?.running === true &&
+        clientThreads
+          .get(4)
+          ?.messages.some((m) => m.kind === 'assistant' && m.text.includes('Working on step')) &&
+        clientThreads
+          .get(5)
+          ?.messages.some((m) => m.kind === 'assistant' && m.text.includes('Working on step')),
       'id=4 and id=5 started long turns via op:queue',
     )
     assert.deepEqual(clientThreads.get(4).queue, [])
