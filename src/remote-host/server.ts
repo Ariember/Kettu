@@ -1623,7 +1623,7 @@ class DeviceSession {
   /** 已解密、尚待写出回答最后一帧的设备请求，按请求 ID 记录方法名、会话 ID 与解密时刻。 */
   private readonly pendingRequests = new Map<
     number,
-    { method: string; sessionId?: string; decryptedAt: number }
+    { method: string; sessionId?: string; terminalId?: string; decryptedAt: number }
   >()
   private readonly now: () => number
   private port: PortChannel | null
@@ -2246,9 +2246,13 @@ class DeviceSession {
           typeof (reqParams as { sessionId?: unknown }).sessionId === 'string'
             ? (reqParams as { sessionId: string }).sessionId
             : undefined
+        const terminalId = isTerminalMethod(method)
+          ? (reqParams as { id?: unknown } | null)?.id
+          : null
         this.pendingRequests.set(id, {
           method: typeof method === 'string' ? method : 'unknown',
           ...(reqSessionId ? { sessionId: reqSessionId } : {}),
+          ...(typeof terminalId === 'string' ? { terminalId } : {}),
           decryptedAt: this.now(),
         })
       }
@@ -3155,6 +3159,7 @@ class DeviceSession {
         kind: 'answer',
         method: pending.method,
         ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
+        ...(pending.terminalId ? { terminalId: pending.terminalId } : {}),
         startedAt: pending.decryptedAt,
         ...(errorCode ? { error: errorCode } : {}),
       }

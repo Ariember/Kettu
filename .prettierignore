@@ -9,3 +9,4 @@ native/host-kernel/target
 native/browser-host/target
 packages/plugin-api/capabilities.json
 docs/theme-components.md
+src/agent-host/providers/model-facts.json

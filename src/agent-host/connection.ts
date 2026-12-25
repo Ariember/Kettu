@@ -215,6 +215,8 @@ export interface ConnectionHooks {
    * Returns whether that was done; a report nothing acted on is made again.
    */
   unresponsive?(reason: string): boolean
+  /** Codex refused to resume a thread that another process has loaded; who does is only logged. */
+  threadHeld?(threadId: string, codexHome: string): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -731,6 +733,12 @@ export interface SessionOptions {
   skillRoots?: readonly string[]
   /** Plugin folders Kettu adds, for an agent that loads local plugins. */
   localPlugins?: readonly string[]
+  /**
+   * The session's Bot takes nothing the user installed on the computer: the agent leaves out the
+   * skills and servers of the user's own configuration, as far as its harness can. The project's
+   * own stay.
+   */
+  leaveOwnOut?: true
   /** Set for a session Kettu opens for itself, which no thread shows and nobody sees. */
   hidden?: HiddenPurpose
   /**
@@ -911,6 +919,9 @@ export interface CollectOptions {
   onActivity?: () => void
 }
 
+/** `missing`: the agent has nothing of the session left, so only Kettu's own copy changes. */
+export type UpstreamSync = void | 'missing'
+
 export interface AgentConnection {
   /** Settles once the connection has closed, from either side. */
   readonly closed: Promise<void>
@@ -1000,11 +1011,11 @@ export interface AgentConnection {
   ): Promise<OpenedSession>
   /** `waitExit`: settles only once a process of the session's own has exited, or rejects. */
   closeSession(sessionId: string, options?: { waitExit?: boolean }): Promise<void>
-  deleteSession(sessionId: string): Promise<void>
+  deleteSession(sessionId: string): Promise<UpstreamSync>
   /** Marks a session archived upstream when `capabilities.archiveSession` is true. */
-  archiveSession?(sessionId: string): Promise<void>
+  archiveSession?(sessionId: string): Promise<UpstreamSync>
   /** Restores an archived session upstream when `capabilities.archiveSession` is true. */
-  unarchiveSession?(sessionId: string): Promise<void>
+  unarchiveSession?(sessionId: string): Promise<UpstreamSync>
   /** Syncs a session's display title upstream when `capabilities.renameSession` is true. */
   renameSession?(sessionId: string, title: string): Promise<void>
   listSessions(

@@ -581,6 +581,8 @@ describe('GitService.status probe failure vs confirmed non-Git / unborn distinct
     const unborn = await unbornService.status(REPO)
     expect(unborn.repo).not.toBeNull()
     expect(unborn.head.oid).toBeNull()
+    expect(unborn.head.branch).toBe('main')
+    expect(unborn.push).toBeNull()
     expect(unborn.stale).toBe(false)
     expect(unborn.error).toBeUndefined()
     await unbornService.dispose()

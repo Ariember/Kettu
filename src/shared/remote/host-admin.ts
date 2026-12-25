@@ -149,7 +149,7 @@ export const HOST_SETTING_KEYS = {
   diagnostics: 'all',
   computerUse: ['enabled', 'allowedApps', 'pauseOnUse', 'stopShortcut'],
   remoteDesktop: 'all',
-  notifications: ['botWork'],
+  notifications: ['subSessions', 'botWork'],
   usage: ['fromComputer', 'disabledLogAgents', 'customLogPaths'],
   remote: ['name', 'relayRegions', 'allowUserForwards', 'allowLanForwards', 'inbox'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
@@ -336,7 +336,7 @@ export interface HostSettingsPart {
   /** Remote desktop host settings; absent from older hosts or headless daemons without desktop support. */
   remoteDesktop?: SettingsFile['remoteDesktop']
   /** Host-side notification filtering switches; absent from older hosts (defaults to false). */
-  notifications?: Partial<Pick<SettingsFile['notifications'], 'botWork'>>
+  notifications?: Partial<Pick<SettingsFile['notifications'], 'subSessions' | 'botWork'>>
   /** Local CLI opt-in settings; read-only for paired devices, off by default. */
   cli?: CliSettings
 }
@@ -734,6 +734,7 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       const hostNotifications = (value as HostSettingsPart['notifications'] | undefined) ?? {}
       next.notifications = {
         ...own,
+        subSessions: hostNotifications.subSessions ?? DEFAULT_SETTINGS.notifications.subSessions,
         botWork: hostNotifications.botWork ?? DEFAULT_SETTINGS.notifications.botWork,
       }
       continue

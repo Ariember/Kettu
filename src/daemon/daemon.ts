@@ -774,6 +774,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       return { until: settings.get().diagnostics.verboseUntil }
     },
     'account.reload': async () => {
+      if (accountProblem !== null) {
+        throw new ControlError('unavailable', `The daemon cannot use an account: ${accountProblem}`)
+      }
       await account?.reload()
       return null
     },
@@ -872,6 +875,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   let sshPort: number | null
   let runtimeRecordPath: string | null = null
   let account: Account | null = null
+  /** Why no account can be used in this run, which then goes on without one. */
+  let accountProblem: string | null = null
   let relayToken: RelayToken | null = null
   let marketKeysToFlush: MarketKeys | null = null
   let sshAuditToFlush: SshAuditLog | null = null
@@ -1023,7 +1028,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     try {
       accountBase = accountBaseUrl(options.env)
     } catch (error) {
-      log.error(`The account cannot be used: ${(error as Error).message}`)
+      accountProblem = (error as Error).message
+      log.error(`The account cannot be used: ${accountProblem}`)
     }
     // `kettu login` writes the sign-in; the daemon refreshes its tokens for the relay from it.
     const hostName = (): string => settings.get().remote.name?.trim() || os.hostname()
@@ -1299,6 +1305,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       relayUrl,
       pushUrl,
       signedIn,
+      accountProblem,
       accountId: () => {
         const status = account?.status()
         return status?.state === 'signed-in' ? status.account.id : null
@@ -1537,6 +1544,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       isCloudEnabled: () => settings.get().cloud.enabled,
       getAccessToken: configSyncAccessToken,
       ...(accountBase ? { accountBaseUrl: accountBase } : {}),
+      ...(accountProblem !== null
+        ? { officialUnavailable: `The daemon cannot use an account: ${accountProblem}` }
+        : {}),
       identityCipher: NO_SYSTEM_ENCRYPTION,
       adapter: new DesktopLocalSyncAdapter({
         userDataPath: options.dataPath,
@@ -1816,6 +1826,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         ),
       submitReport: async (ref) => {
         const shelved = reportShelf.get(ref)
+        if (accountProblem !== null) {
+          log.warn(`Could not submit a report: the account cannot be used: ${accountProblem}`)
+        }
         if (!shelved?.request || !account) return { ok: false, reason: 'failed' }
         // Reuse the daemon's single Account instance so report submission shares its single-flight
         // refresh lock and never races with relay/market token rotations.

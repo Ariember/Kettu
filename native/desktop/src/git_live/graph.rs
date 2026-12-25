@@ -12,11 +12,23 @@ pub(crate) enum GraphRefKind {
     Tag,
 }
 
+#[allow(dead_code)] // Exposed for UI pane wiring.
 #[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct GraphRef {
     pub name: String,
     pub kind: GraphRefKind,
     pub current: bool,
+    #[serde(default)]
+    pub covered_by_local: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GraphCoAuthor {
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
 }
 
 #[allow(dead_code)] // Exposed for UI pane wiring.
@@ -35,6 +47,14 @@ pub(crate) struct GraphCommit {
     pub author_palette: usize,
     #[serde(default)]
     pub avatar_key: Option<String>,
+    #[serde(default)]
+    pub co_authors: Vec<GraphCoAuthor>,
+    #[serde(default)]
+    pub insertions: Option<usize>,
+    #[serde(default)]
+    pub deletions: Option<usize>,
+    #[serde(default)]
+    pub local_only: bool,
     #[serde(default)]
     pub authored_at: u64,
     #[serde(default)]
@@ -282,6 +302,10 @@ mod tests {
             author_initials: "D".to_owned(),
             author_palette: 0,
             avatar_key: None,
+            co_authors: Vec::new(),
+            insertions: None,
+            deletions: None,
+            local_only: false,
             authored_at: 0,
             refs: Vec::new(),
         }

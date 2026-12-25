@@ -38,7 +38,8 @@ pub(crate) use repositories::{
 use crate::Workbench;
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, Image, ListAlignment, ListState,
-    PathPromptOptions, Pixels, Point, Subscription, Window, px,
+    PathPromptOptions, Pixels, Point, ScrollStrategy, Subscription, UniformListScrollHandle,
+    Window, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use serde::{Deserialize, Serialize};
@@ -304,6 +305,9 @@ pub(crate) struct Details {
     pub author_palette: usize,
     #[serde(default)]
     pub avatar_key: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // Exposed for UI pane wiring.
+    pub co_authors: Vec<graph::GraphCoAuthor>,
     pub subject: String,
     #[serde(default)]
     pub body: String,
@@ -932,6 +936,9 @@ pub(crate) struct State {
     pub diff_encoding: Option<DiffEncoding>,
     pub encoding_menu_open: bool,
     pub preview_encoding_menu_open: bool,
+    pub diff_split_mode: bool,
+    pub diff_preview_scroll: UniformListScrollHandle,
+    diff_change_cursor: Option<usize>,
     encoding_for_preview: bool,
     pub diff_preview: Option<DiffPreview>,
     diff_preview_seq: u64,
@@ -1481,6 +1488,56 @@ impl State {
 
     pub fn toggle_preview_encoding_menu(&mut self) {
         self.preview_encoding_menu_open = !self.preview_encoding_menu_open;
+    }
+
+    pub fn toggle_diff_split_mode(&mut self) {
+        self.diff_split_mode = !self.diff_split_mode;
+        self.diff_change_cursor = None;
+    }
+
+    /// Steps to the previous or next changed block in the active Diff preview pane.
+    pub fn step_diff_change(&mut self, delta: isize) {
+        let Some(Diff::Text { rows, .. }) =
+            self.diff_preview.as_ref().and_then(|p| p.diff.as_ref())
+        else {
+            return;
+        };
+        let starts: Vec<usize> = if self.diff_split_mode {
+            split_change_starts(rows)
+        } else {
+            unified_change_starts(rows)
+        };
+        if starts.is_empty() {
+            return;
+        }
+        let next = match self.diff_change_cursor {
+            Some(current) => {
+                if delta >= 0 {
+                    starts
+                        .iter()
+                        .copied()
+                        .find(|&idx| idx > current)
+                        .unwrap_or(starts[0])
+                } else {
+                    starts
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&idx| idx < current)
+                        .unwrap_or(*starts.last().unwrap())
+                }
+            }
+            None => {
+                if delta >= 0 {
+                    starts[0]
+                } else {
+                    *starts.last().unwrap()
+                }
+            }
+        };
+        self.diff_change_cursor = Some(next);
+        self.diff_preview_scroll
+            .scroll_to_item(next, ScrollStrategy::Center);
     }
 
     pub fn set_diff_encoding(&mut self, encoding: Option<&str>, for_preview: bool) {
@@ -7261,9 +7318,129 @@ impl Workbench {
     }
 }
 
+pub(crate) struct SplitDiffRow<'a> {
+    pub left: Option<(usize, &'a str)>,
+    pub right: Option<(usize, &'a str)>,
+    pub paired_edit: bool,
+    pub marker: Option<&'a str>,
+}
+
+/// Pairs consecutive deleted and added diff rows into aligned side-by-side rows.
+pub(crate) fn build_split_diff_rows(
+    rows: &[(Option<usize>, Option<usize>, String)],
+) -> Vec<SplitDiffRow<'_>> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let (a, b, line) = &rows[i];
+        match (a, b) {
+            (Some(_), None) | (None, Some(_)) => {
+                let mut dels: Vec<(usize, &str)> = Vec::new();
+                let mut adds: Vec<(usize, &str)> = Vec::new();
+                while i < rows.len() {
+                    match &rows[i] {
+                        (Some(old_ln), None, text) => {
+                            dels.push((*old_ln, text.as_str()));
+                            i += 1;
+                        }
+                        (None, Some(new_ln), text) => {
+                            adds.push((*new_ln, text.as_str()));
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let paired = !dels.is_empty() && !adds.is_empty();
+                let count = dels.len().max(adds.len());
+                for idx in 0..count {
+                    out.push(SplitDiffRow {
+                        left: dels.get(idx).copied(),
+                        right: adds.get(idx).copied(),
+                        paired_edit: paired && idx < dels.len() && idx < adds.len(),
+                        marker: None,
+                    });
+                }
+            }
+            (Some(old_ln), Some(new_ln)) => {
+                out.push(SplitDiffRow {
+                    left: Some((*old_ln, line.as_str())),
+                    right: Some((*new_ln, line.as_str())),
+                    paired_edit: false,
+                    marker: None,
+                });
+                i += 1;
+            }
+            (None, None) => {
+                out.push(SplitDiffRow {
+                    left: None,
+                    right: None,
+                    paired_edit: false,
+                    marker: Some(line.as_str()),
+                });
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn unified_change_starts(rows: &[(Option<usize>, Option<usize>, String)]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut in_change = false;
+    for (idx, (a, b, _)) in rows.iter().enumerate() {
+        let changed = a.is_some() != b.is_some();
+        if changed && !in_change {
+            starts.push(idx);
+        }
+        in_change = changed;
+    }
+    starts
+}
+
+fn split_change_starts(rows: &[(Option<usize>, Option<usize>, String)]) -> Vec<usize> {
+    let paired = build_split_diff_rows(rows);
+    let mut starts = Vec::new();
+    let mut in_change = false;
+    for (idx, row) in paired.iter().enumerate() {
+        let changed = row.paired_edit || (row.left.is_some() != row.right.is_some());
+        if changed && !in_change {
+            starts.push(idx);
+        }
+        in_change = changed;
+    }
+    starts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_diff_pairs_deletions_and_additions_and_tracks_change_starts() {
+        let rows = vec![
+            (Some(1), Some(1), "ctx".to_owned()),
+            (Some(2), None, "old a".to_owned()),
+            (Some(3), None, "old b".to_owned()),
+            (None, Some(2), "new a".to_owned()),
+            (Some(4), Some(3), "ctx2".to_owned()),
+            (None, Some(4), "added".to_owned()),
+        ];
+        let paired = build_split_diff_rows(&rows);
+        assert_eq!(paired.len(), 5);
+        assert_eq!(paired[0].left, Some((1, "ctx")));
+        assert_eq!(paired[0].right, Some((1, "ctx")));
+        assert!(!paired[0].paired_edit);
+        assert_eq!(paired[1].left, Some((2, "old a")));
+        assert_eq!(paired[1].right, Some((2, "new a")));
+        assert!(paired[1].paired_edit);
+        assert_eq!(paired[2].left, Some((3, "old b")));
+        assert_eq!(paired[2].right, None);
+        assert!(!paired[2].paired_edit);
+        assert_eq!(paired[4].left, None);
+        assert_eq!(paired[4].right, Some((4, "added")));
+        assert_eq!(unified_change_starts(&rows), vec![1, 5]);
+        assert_eq!(split_change_starts(&rows), vec![1, 4]);
+    }
 
     fn load(state: &mut State, version: u32, files: &[&str]) {
         let changes: Vec<_> = files

@@ -383,6 +383,99 @@ pub(crate) fn read_dot_git_pointer(dir: &str, is_windows: bool) -> Option<String
     parse_dot_git_pointer(&content)
 }
 
+/// Verifies that `worktree_path`, `worktree_path/.git`, `git_dir`, and `git_dir/gitdir`
+/// are real non-symlink filesystem entries whose pointers reference each other directly.
+pub(crate) fn verify_mutual_worktree_links(
+    worktree_path: &str,
+    git_dir: &str,
+    common_dir: &str,
+    is_windows: bool,
+) -> Result<(), String> {
+    let wt_path = Path::new(worktree_path);
+    let Ok(wt_info) = fs::symlink_metadata(wt_path) else {
+        return Err("The linked worktree directory does not exist.".to_owned());
+    };
+    if !wt_info.is_dir() || is_symlink_or_junction(wt_path, &wt_info) {
+        return Err("The linked worktree path must be a real directory.".to_owned());
+    }
+
+    let dot_git = join_path(worktree_path, ".git", is_windows);
+    let dot_git_path = Path::new(&dot_git);
+    let Ok(dot_git_info) = fs::symlink_metadata(dot_git_path) else {
+        return Err("The linked worktree is missing its .git pointer file.".to_owned());
+    };
+    if !dot_git_info.is_file() || is_symlink_or_junction(dot_git_path, &dot_git_info) {
+        return Err("The linked worktree .git entry must be a regular file.".to_owned());
+    }
+
+    let forward_raw = read_regular_dot_git_text(dot_git_path).unwrap_or_default();
+    let Some(forward_pointer) = parse_dot_git_pointer(&forward_raw) else {
+        return Err("The linked worktree .git file has no valid gitdir pointer.".to_owned());
+    };
+    let forward_resolved = resolve_git_path(worktree_path, &forward_pointer, is_windows);
+    let forward_path = Path::new(&forward_resolved);
+    let Ok(forward_dir_info) = fs::symlink_metadata(forward_path) else {
+        return Err("The linked worktree gitdir target does not exist.".to_owned());
+    };
+    if !forward_dir_info.is_dir() || is_symlink_or_junction(forward_path, &forward_dir_info) {
+        return Err("The linked worktree gitdir target must be a real directory.".to_owned());
+    }
+    let Some(forward_canonical) = canonicalize_path(&forward_resolved, is_windows) else {
+        return Err("The linked worktree .git pointer does not match its gitdir.".to_owned());
+    };
+    if !same_path(&forward_canonical, git_dir, is_windows) {
+        return Err("The linked worktree .git pointer does not match its gitdir.".to_owned());
+    }
+    let worktrees_dir = join_path(common_dir, "worktrees", is_windows);
+    if !same_path(
+        &dirname_for_platform(git_dir, is_windows),
+        &worktrees_dir,
+        is_windows,
+    ) {
+        return Err(
+            "The linked worktree gitdir is not registered under the repository worktrees folder."
+                .to_owned(),
+        );
+    }
+
+    let back_file = join_path(git_dir, "gitdir", is_windows);
+    let back_file_path = Path::new(&back_file);
+    let Ok(back_file_info) = fs::symlink_metadata(back_file_path) else {
+        return Err("The repository worktree metadata is missing its gitdir file.".to_owned());
+    };
+    if !back_file_info.is_file() || is_symlink_or_junction(back_file_path, &back_file_info) {
+        return Err("The repository worktree gitdir entry must be a regular file.".to_owned());
+    }
+    let back_text = read_regular_dot_git_text(back_file_path).unwrap_or_default();
+    let back_first_line = back_text
+        .trim_start_matches('\u{feff}')
+        .split(['\r', '\n'])
+        .next()
+        .map(trim_js)
+        .unwrap_or("");
+    if back_first_line.is_empty() {
+        return Err("The repository worktree gitdir file is empty.".to_owned());
+    }
+    let back_resolved = resolve_git_path(git_dir, back_first_line, is_windows);
+    let back_target_path = Path::new(&back_resolved);
+    let Ok(back_target_info) = fs::symlink_metadata(back_target_path) else {
+        return Err("The repository worktree gitdir target does not exist.".to_owned());
+    };
+    if !back_target_info.is_file() || is_symlink_or_junction(back_target_path, &back_target_info) {
+        return Err(
+            "The repository worktree gitdir target must be a regular .git file.".to_owned(),
+        );
+    }
+    let back_canonical = canonicalize_path(&back_resolved, is_windows);
+    let dot_git_canonical = canonicalize_path(&dot_git, is_windows);
+    match (back_canonical, dot_git_canonical) {
+        (Some(back_c), Some(dot_c)) if same_path(&back_c, &dot_c, is_windows) => Ok(()),
+        _ => {
+            Err("The repository worktree metadata does not point back to this worktree.".to_owned())
+        }
+    }
+}
+
 pub(crate) fn is_directory(path: &str) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }

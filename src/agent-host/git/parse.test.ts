@@ -54,7 +54,13 @@ describe('native git history parsers', () => {
     expect(refs.get(OID_1)).toEqual([
       { name: 'main', kind: 'local', current: true },
       ...expectedLocals.map((name) => ({ name, kind: 'local' as const, current: false })),
-      { name: 'origin/main', kind: 'remote', current: false },
+      {
+        name: 'origin/main',
+        kind: 'remote',
+        current: false,
+        remote: 'origin',
+        coveredByLocal: true,
+      },
       { name: 'v1.0.0', kind: 'tag', current: false },
     ])
     expect(refs.get(OID_2)).toEqual([{ name: 'light', kind: 'tag', current: false }])
@@ -79,14 +85,16 @@ describe('native git history parsers', () => {
         parents: [OID_2, SHA256_OID],
         authorName: 'Alice',
         authorEmail: 'alice@example.com',
+        coAuthors: [],
         time: 1700000010,
-        subject: 'Merge\0part',
+        subject: 'Merge',
       },
       {
         oid: OID_2,
         parents: [],
         authorName: 'Bob',
         authorEmail: 'bob@example.com',
+        coAuthors: [],
         time: 0,
         subject: 'Initial',
       },
@@ -100,6 +108,7 @@ describe('native git history parsers', () => {
       parents: [OID_2, OID_3],
       authorName: 'Ada',
       authorEmail: 'ada@example.com',
+      coAuthors: [],
       time: 1700000100,
       subject: 'Title',
       body: 'Line 1\nLine\0two',
@@ -252,6 +261,7 @@ describe('git history readers orchestration with native parsers', () => {
     const exec: Exec = async (_file, args) => {
       if (args[0] === 'rev-parse') return ok(`${OID_1}\n`)
       if (args[0] === 'symbolic-ref') return ok('refs/heads/main\n')
+      if (args[0] === 'remote') return ok('')
       if (args[0] === 'for-each-ref') return ok(`refs/heads/main\0${OID_1}\0\0\0\n`)
       if (args[0] === 'log') {
         return ok(
@@ -272,8 +282,10 @@ describe('git history readers orchestration with native parsers', () => {
           subject: 'Head',
           authorName: 'Alice',
           authorEmail: 'a@example.com',
+          coAuthors: [],
           authoredAt: 100_000,
           refs: [{ name: 'main', kind: 'local', current: true }],
+          onRemote: false,
         },
       ],
       headOid: OID_1,
@@ -281,6 +293,7 @@ describe('git history readers orchestration with native parsers', () => {
       detached: false,
       hasMore: true,
       nextSkip: 1,
+      remotes: [],
     })
   })
 

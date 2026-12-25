@@ -1726,6 +1726,12 @@ export class ProjectsService {
           return await this.handleDeleteGroup(raw)
         case 'reorderGroups':
           return await this.handleReorderGroups(raw)
+        case 'pinGroup':
+          return await this.handlePinGroup(raw)
+        case 'setPinnedProjectSort':
+          return await this.handleSetPinnedProjectSort(raw)
+        case 'setPinnedBotOrder':
+          return await this.handleSetPinnedBotOrder(raw)
         case 'move':
           return await this.handleMove(raw)
         case 'update':
@@ -1818,6 +1824,43 @@ export class ProjectsService {
       throw new PreviewError('conflict')
     row.pinnedAt = after
     return { action: 'pin', project: liveProject(row) }
+  }
+
+  private async handlePinGroup(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'id', 'pinned'])
+    if (typeof raw.id !== 'string' || !raw.id || typeof raw.pinned !== 'boolean') {
+      throw new PreviewError('invalid_request')
+    }
+    const groupRaw = await this.ctx.port.request('projects.pinGroup', {
+      id: raw.id,
+      pinned: raw.pinned,
+    })
+    const snapshot = await this.readSnapshot()
+    return { action: 'pinGroup', group: projectGroup(groupRaw), ...snapshot }
+  }
+
+  private async handleSetPinnedProjectSort(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'sort'])
+    if (raw.sort !== 'custom' && raw.sort !== 'activity' && raw.sort !== 'name') {
+      throw new PreviewError('invalid_request')
+    }
+    await this.ctx.port.request('projects.setPinnedProjectSort', { sort: raw.sort })
+    const snapshot = await this.readSnapshot()
+    return { action: 'setPinnedProjectSort', ...snapshot }
+  }
+
+  private async handleSetPinnedBotOrder(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'order'])
+    if (
+      !Array.isArray(raw.order) ||
+      raw.order.length > 200 ||
+      !raw.order.every((item): item is string => typeof item === 'string' && item.length > 0)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    await this.ctx.port.request('projects.setPinnedBotOrder', { order: raw.order })
+    const snapshot = await this.readSnapshot()
+    return { action: 'setPinnedBotOrder', ...snapshot }
   }
 
   private async handleList(raw: Record<string, unknown>): Promise<unknown> {

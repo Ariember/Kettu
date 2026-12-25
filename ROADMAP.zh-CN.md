@@ -46,15 +46,15 @@ Kettu 现在有什么、接下来做什么。版本没有固定的发布日期�
 - [ ] 对照工作台参考图微调字体、间距和动效。在 Windows 上比较输入、滚动、输入法和辅助功能的表现。
 - [ ] 侧边浏览器仍不在原生 Windows 桌面端范围内。
 
-#### 对照[上游 857d36c14](https://github.com/KettuAI/Kettu/commit/857d36c148957a8791a02d75b25c246f7b1fb5db) 的桌面集成进度
+#### 对照[上游 0519d4c9b](https://github.com/KettuAI/Kettu/commit/0519d4c9b) 的桌面集成进度
 
 更新于 2026-12-25。桌面端构建与验证专注 Windows（`win32-x64` / `win32-arm64`），同时保留 iOS 设备、WSL 与 SSH 远端支持。
 
-宿主已接入会话提醒、项目目录变更、机器人分组、工作流提问和逐请求速度统计。Windows 客户端沿用原生工作树、用量统计、搜索和 ZIP64 实现。
+宿主已接入会话提醒、项目目录变更、机器人分组、工作流提问、逐请求速度统计、Bot 专属技能与 MCP、外部 Bot 账号、模型公开元数据刷新、全局侧边栏置顶、子会话静默通知，以及完整的 Git/Diff 宿主操作（局部提交、Amend、多提交 cherry-pick/revert 与续跑中止、PR 讨论读写、单条 Diff 改动撤销与还原、提交历史筛选和工作树双向指针安全校验）。Windows 客户端沿用原生工作树、用量统计、搜索和 ZIP64 实现。
 
 - [x] 在回合运行时展示思考量估算和实测生成速度。思考量估算不计入计费用量。
 - [x] 使用深浅两套主题预览图表页面，支持按页批注/跳转并将所选页面导出为 SVG 或 Mermaid。
-- [x] 完成会话提醒、移动项目、机器人分组、交互式工作流提问与新同步 Windows 设置项（`close-window`、`effort-translated`、`plugin-kinds`、`toolbar-pin`、`remoteDesktop.shareClipboard`）的原生操作入口。
+- [x] 完成会话提醒、移动项目、机器人分组、交互式工作流提问、Diff 面板左右分栏与上下处改动步进、Windows 默认系统字体（`Segoe UI`，可切回 `Inter`）、Git 快捷键组与新同步 Windows 设置项（`close-window`、`effort-translated`、`plugin-kinds`、`toolbar-pin`、`notifications.subSessions`、`remoteDesktop.shareClipboard`）的原生操作入口。
 
 **桌面集成**
 

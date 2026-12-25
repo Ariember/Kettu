@@ -299,13 +299,31 @@ type ParsedRequest =
   | { action: 'removeModel'; providerId: string; modelId: string }
   | { action: 'removeProvider'; providerId: string }
 
+export interface WireProviderModelPrice {
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+}
+
+export interface WireModelMakerFacts {
+  price?: WireProviderModelPrice
+  maxOutputTokens?: number
+  reasoning?: boolean
+  reasoningLevels?: string[]
+  images?: boolean
+}
+
 export interface WireProviderModel {
   id: string
   name?: string
   enabled: boolean
   recommended?: boolean
   reasoning?: boolean
+  reasoningLevels?: string[]
   contextWindow: number | null
+  price?: WireProviderModelPrice
+  makerFacts?: WireModelMakerFacts
   source: ProviderModelSource
   missingUpstream?: boolean
   protocols?: ProviderProtocol[]
@@ -1237,6 +1255,22 @@ function projectRoute(route: ProviderRoute): WireProviderRoute {
   }
 }
 
+function projectModelPrice(raw: unknown): WireProviderModelPrice | undefined {
+  if (!isRecord(raw)) return undefined
+  const out: WireProviderModelPrice = {}
+  const num = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+  const input = num(raw.input)
+  const output = num(raw.output)
+  const cacheRead = num(raw.cacheRead)
+  const cacheWrite = num(raw.cacheWrite)
+  if (input !== undefined) out.input = input
+  if (output !== undefined) out.output = output
+  if (cacheRead !== undefined) out.cacheRead = cacheRead
+  if (cacheWrite !== undefined) out.cacheWrite = cacheWrite
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function projectModel(raw: ProviderModel): WireProviderModel | null {
   if (!isRecord(raw)) return null
   const id = sanitizeLine(raw.id, PROVIDER_MAX_MODEL_ID_CHARS)
@@ -1249,13 +1283,37 @@ function projectModel(raw: ProviderModel): WireProviderModel | null {
   const protocols = Array.isArray(raw.protocols)
     ? raw.protocols.filter((item): item is ProviderProtocol => isProviderProtocol(item))
     : undefined
+  const reasoningLevels = Array.isArray(raw.reasoningLevels)
+    ? raw.reasoningLevels.filter((item): item is string => typeof item === 'string')
+    : undefined
+  const price = projectModelPrice(raw.price)
+  let makerFacts: WireModelMakerFacts | undefined
+  if (isRecord(raw.makerFacts)) {
+    const facts: WireModelMakerFacts = {}
+    const factsPrice = projectModelPrice(raw.makerFacts.price)
+    if (factsPrice) facts.price = factsPrice
+    const maxOut = safePositiveInt(raw.makerFacts.maxOutputTokens)
+    if (maxOut !== undefined) facts.maxOutputTokens = maxOut
+    if (typeof raw.makerFacts.reasoning === 'boolean') facts.reasoning = raw.makerFacts.reasoning
+    if (Array.isArray(raw.makerFacts.reasoningLevels)) {
+      const lvls = raw.makerFacts.reasoningLevels.filter(
+        (item): item is string => typeof item === 'string',
+      )
+      if (lvls.length > 0) facts.reasoningLevels = lvls
+    }
+    if (typeof raw.makerFacts.images === 'boolean') facts.images = raw.makerFacts.images
+    if (Object.keys(facts).length > 0) makerFacts = facts
+  }
   return {
     id,
     ...(name && name !== id ? { name } : {}),
     enabled: raw.enabled === true,
     ...(raw.recommended === true ? { recommended: true } : {}),
     ...(typeof raw.reasoning === 'boolean' ? { reasoning: raw.reasoning } : {}),
+    ...(reasoningLevels && reasoningLevels.length > 0 ? { reasoningLevels } : {}),
     contextWindow: safePositiveInt(raw.contextWindow) ?? null,
+    ...(price ? { price } : {}),
+    ...(makerFacts ? { makerFacts } : {}),
     source,
     ...(raw.missingUpstream === true ? { missingUpstream: true } : {}),
     ...(protocols && protocols.length > 0 ? { protocols } : {}),

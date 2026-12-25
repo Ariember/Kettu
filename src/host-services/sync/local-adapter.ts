@@ -92,6 +92,7 @@ import {
 } from './provider'
 import { splitSetting } from './split-settings'
 import { mergeSyncedRelayOrder, portableRelayOrder } from './relay-order'
+import { withoutLocalChoices } from './local-agents'
 
 const FILE_MODE = 0o600
 const SAFE_NAME_RE = /^[a-zA-Z0-9._-]+$/
@@ -838,13 +839,15 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     ]
   }
 
-  async applyRemoteChanges(batch: SyncApplyBatch): Promise<SyncApplyResult> {
+  async applyRemoteChanges(batch: SyncApplyBatch, restoring = false): Promise<SyncApplyResult> {
     const upsertOutcomes: SyncApplyItemOutcome[] = []
     const deleteOutcomes: SyncApplyItemOutcome[] = []
     const current = this.deps.settings.get()
-    const settingsPatch: Record<string, unknown> = buildPortableSettingsPatch(
-      current as unknown as Record<string, unknown>,
-      batch.settings,
+    const local = current as unknown as Record<string, unknown>
+    // A snapshot the user restores also takes the place of an account chosen here.
+    const settingsPatch = buildPortableSettingsPatch(
+      local,
+      restoring ? batch.settings : withoutLocalChoices(local, batch.settings),
     ) as Record<string, unknown>
 
     let nextMcpServers: MarketServer[] | null = null
@@ -1428,8 +1431,8 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         const prefs = upsert.value as PortableClientPrefsItem
         if (prefs && prefs.kind === 'client_prefs' && isRecord(prefs.fields)) {
           const merged = buildPortableSettingsPatch(
-            current as unknown as Record<string, unknown>,
-            prefs.fields,
+            local,
+            restoring ? prefs.fields : withoutLocalChoices(local, prefs.fields),
           ) as Record<string, unknown>
           mergeMissingSettingsPatch(settingsPatch, merged)
         }
@@ -2981,7 +2984,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       return
     }
 
-    const applyResult = await this.applyRemoteChanges(batch)
+    const applyResult = await this.applyRemoteChanges(batch, true)
     assertSyncRollbackSucceeded(applyResult, { batch })
   }
 }

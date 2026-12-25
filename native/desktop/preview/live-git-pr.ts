@@ -4,6 +4,7 @@ import {
   GITHUB_PULL_REQUEST_URL,
   MERGE_METHODS,
   defaultBranchPendingWork,
+  gitlabFullPath,
   gitlabHostKey,
   gitlabLoginCommand,
   isRepositoryName,
@@ -215,14 +216,11 @@ export function canonicalPrUrl(pr: PullRequest, status: GitStatus): string | nul
   if (!Number.isInteger(pr.number) || pr.number <= 0) return null
   if (pr.provider === 'gitlab') {
     const gitlab = status.remote?.gitlab
-    if (
-      !gitlab ||
-      !GITLAB_ORIGIN_RE.test(gitlab.webOrigin) ||
-      !GITLAB_PATH_RE.test(gitlab.projectPath)
-    ) {
+    const fullPath = gitlab ? gitlabFullPath(gitlab) : ''
+    if (!gitlab || !GITLAB_ORIGIN_RE.test(gitlab.webOrigin) || !GITLAB_PATH_RE.test(fullPath)) {
       return null
     }
-    const url = `${gitlab.webOrigin}/${gitlab.projectPath}/-/merge_requests/${pr.number}`
+    const url = `${gitlab.webOrigin}/${fullPath}/-/merge_requests/${pr.number}`
     if (/[@?#\s]/.test(url) || redact(url) !== url) return null
     return url
   }
@@ -240,12 +238,9 @@ export function canonicalRepoWebUrl(status: GitStatus): string | null {
     return redact(url) === url ? url : null
   }
   const gitlab = status.remote?.gitlab
-  if (
-    gitlab &&
-    GITLAB_ORIGIN_RE.test(gitlab.webOrigin) &&
-    GITLAB_PATH_RE.test(gitlab.projectPath)
-  ) {
-    const url = `${gitlab.webOrigin}/${gitlab.projectPath}`
+  const fullPath = gitlab ? gitlabFullPath(gitlab) : ''
+  if (gitlab && GITLAB_ORIGIN_RE.test(gitlab.webOrigin) && GITLAB_PATH_RE.test(fullPath)) {
+    const url = `${gitlab.webOrigin}/${fullPath}`
     if (!/[@?#\s]/.test(url) && redact(url) === url) return url
   }
   return null

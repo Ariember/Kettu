@@ -1,6 +1,8 @@
 // Runs git, gh, glab, and related child processes through the Rust host kernel:
 // never through a shell, always with a timeout and bounded output.
 
+import { execFile as runFile, type ChildProcess } from 'node:child_process'
+import { access } from 'node:fs/promises'
 import { getEnv as getEnvVariable } from '../find-command'
 import { t, tEnglish } from '../i18n'
 import { hostKernel } from '../native-kernel'
@@ -44,6 +46,8 @@ export interface ExecOptions {
   maxBuffer?: number
   /** Also keeps the output's bytes, for a file's contents, which may not be UTF-8. */
   bytes?: boolean
+  /** Optional input bytes written to stdin before closing it (e.g. `git hash-object --stdin`). */
+  stdin?: Buffer | string
   /** Optional abort signal respected while queued and while running. */
   signal?: AbortSignal
 }
@@ -448,6 +452,21 @@ export function createExec(
         )
       }
 
+      if (options.stdin !== undefined) {
+        return await runWithStdin(
+          command,
+          args,
+          options.cwd,
+          env,
+          execTimeoutMs,
+          options.timeoutMs,
+          options.maxBuffer ?? DEFAULT_MAX_BUFFER,
+          options.bytes === true,
+          options.stdin,
+          options.signal,
+        )
+      }
+
       return await runNative(
         command,
         args,
@@ -462,6 +481,179 @@ export function createExec(
     } finally {
       slot.release()
     }
+  }
+
+  async function runWithStdin(
+    command: string,
+    args: readonly string[],
+    cwd: string | undefined,
+    env: Record<string, string>,
+    execTimeoutMs: number,
+    messageTimeoutMs: number,
+    maxBuffer: number,
+    keepBytes: boolean,
+    stdinPayload: Buffer | string,
+    signal: AbortSignal | undefined,
+  ): Promise<ExecResult> {
+    const execStartedAt = Date.now()
+    let resolveDone!: () => void
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+    return await new Promise<ExecResult>((resolve) => {
+      const elapsedMs = (): number => Math.max(0, Date.now() - execStartedAt)
+      let child: ChildProcess | null = null
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let timedOut = false
+      let aborted = false
+      let registered: ActiveNativeExecution | null = null
+      const finish = (result: ExecResult): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        signal?.removeEventListener('abort', onAbort)
+        if (registered) {
+          activeNative.delete(registered)
+          registered = null
+        }
+        resolveDone()
+        resolve(result)
+      }
+      const killChild = (): void => {
+        try {
+          child?.kill()
+        } catch {
+          // ignore
+        }
+      }
+      const onAbort = (): void => {
+        aborted = true
+        killChild()
+      }
+      if (stopped) {
+        finish(failed('killed', 'The git service was disposed', elapsedMs()))
+        return
+      }
+      if (signal?.aborted) {
+        finish(failed('killed', 'The command was aborted', elapsedMs()))
+        return
+      }
+      try {
+        child = runFile(
+          command,
+          [...args],
+          {
+            cwd,
+            env,
+            maxBuffer,
+            windowsHide: true,
+            encoding: keepBytes ? 'buffer' : 'utf8',
+          },
+          (error, out, err) => {
+            const stdout = out.toString()
+            const stderr = err.toString()
+            const kept = typeof out === 'string' ? {} : { stdoutBytes: out }
+            const durationMs = elapsedMs()
+            if (aborted) {
+              finish({
+                code: null,
+                stdout,
+                stderr,
+                failure: 'killed',
+                message: 'The command was aborted',
+                durationMs,
+              })
+              return
+            }
+            if (stopped) {
+              finish({
+                code: null,
+                stdout,
+                stderr,
+                failure: 'killed',
+                message: 'The git service was disposed',
+                durationMs,
+              })
+              return
+            }
+            if (!error) {
+              finish({
+                code: 0,
+                stdout,
+                stderr,
+                ...kept,
+                failure: null,
+                message: '',
+                durationMs,
+              })
+              return
+            }
+            if (timedOut) {
+              finish({
+                code: null,
+                stdout,
+                stderr,
+                failure: 'timeout',
+                message: `timed out after ${messageTimeoutMs} ms`,
+                durationMs,
+              })
+              return
+            }
+            const code: unknown = (error as NodeJS.ErrnoException & { code?: unknown }).code
+            if (typeof code === 'number') {
+              finish({ code, stdout, stderr, failure: null, message: error.message, durationMs })
+              return
+            }
+            if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+              finish({
+                code: null,
+                stdout,
+                stderr,
+                ...kept,
+                failure: 'max-buffer',
+                message: error.message,
+                durationMs,
+              })
+              return
+            }
+            const checkCwd =
+              code === 'ENOENT' && cwd
+                ? access(cwd)
+                    .then(() => 'not-found' as const)
+                    .catch(() => 'cwd-missing' as const)
+                : Promise.resolve(code === 'ENOENT' ? ('not-found' as const) : ('spawn' as const))
+            void checkCwd.then((failure) => {
+              if (failure === 'not-found') resolved.clear()
+              finish({
+                code: null,
+                stdout,
+                stderr,
+                ...kept,
+                failure,
+                message: error.message,
+                durationMs,
+              })
+            })
+          },
+        )
+      } catch (error) {
+        finish(failed('spawn', error instanceof Error ? error.message : String(error), elapsedMs()))
+        return
+      }
+      registered = { cancel: killChild, done }
+      activeNative.add(registered)
+      if (signal) {
+        if (signal.aborted) onAbort()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }
+      timer = setTimeout(() => {
+        timedOut = true
+        killChild()
+      }, execTimeoutMs)
+      child.stdin?.on('error', () => {})
+      child.stdin?.end(stdinPayload)
+    })
   }
 
   // One native worktree operation may issue several independent local Git

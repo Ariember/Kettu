@@ -39,6 +39,13 @@ import {
   normalizeBotGrants,
 } from '@shared/bot-grants'
 import { resolveToolAgentStatus, toHostTargetProject } from '@shared/host-dispatch'
+import {
+  APP_PAUSED,
+  hostReachable,
+  hostsUnansweredText,
+  staleHost,
+  unreachableText,
+} from '@shared/host-reach'
 import type { Platform } from '@shared/platform'
 import { HostError, invalidParams, notFound } from '../errors'
 import { canonicalizePath } from '../paths'
@@ -48,6 +55,17 @@ import type { BotManagerDeps, BotTargetAccessCardDraft } from './manager-deps'
 import { REMOTE_TARGETS_TTL_MS } from './manager-timings'
 import { targetPolicy } from './grants'
 import { botChangeError } from './agent-checks'
+
+/** Why work waits on: its computer is offline, or gave no answer, which does not say it is. */
+export function stillAway(hostName: string, message: string): HostError {
+  if (message.includes(APP_PAUSED)) {
+    return new HostError('conflict', `${hostName} cannot be asked. ${APP_PAUSED}`)
+  }
+  const reason = /timed out/i.test(message)
+    ? 'did not answer. It may still be online; try again in a moment.'
+    : 'is still offline.'
+  return new HostError('conflict', `${hostName} ${reason}`)
+}
 
 /** What it needs of the Bot manager. */
 export interface BotTargetsHost {
@@ -68,6 +86,8 @@ export interface BotTargetsHost {
   getTemporaryGrants(botId: string, sessionId?: string | null): BotTemporaryGrant[]
   callRemote(call: BotRemoteCall): Promise<BotRemoteAnswer>
   startWaitingFor(hostId: string): Promise<void>
+  /** Tells the clients and the open chats that the computers read otherwise now. */
+  targetsChanged(): void
 }
 
 /** The computers, projects and folders a Bot may work in, and granting them. */
@@ -79,6 +99,10 @@ export class BotTargets {
   remoteTargetsInFlight: { epoch: number; promise: Promise<BotRemoteAnswer> } | null = null
   /** Monotonic invalidation epoch bumped on remote host lifecycle/rename events so stale probes never poison freshness. */
   remoteTargetsEpoch = 0
+  /** The epoch in which the last list got no answer; null once one did. */
+  private unansweredEpoch: number | null = null
+  /** Whether it got none because macOS paused the app. */
+  private appPaused = false
 
   constructor(private readonly host: BotTargetsHost) {}
 
@@ -99,9 +123,13 @@ export class BotTargets {
     })
     this.remoteTargetsCache = remotes
     this.remoteTargetsCacheAt = markFresh ? this.host.now() : 0
+    if (this.unansweredEpoch !== null) {
+      this.unansweredEpoch = null
+      this.host.targetsChanged()
+    }
     if (markFresh && !options?.skipWaitingTrigger && !this.host.disposed()) {
       for (const remote of remotes) {
-        if (!remote.online || !remote.hostId) continue
+        if (!hostReachable(remote) || !remote.hostId) continue
         if (this.hasReconcilableWaitingForHost(remote.hostId)) {
           void this.host.startWaitingFor(remote.hostId).catch((error: unknown) => {
             this.host.deps.log(
@@ -116,19 +144,30 @@ export class BotTargets {
   }
 
   /**
-   * Preserves previously discovered paired hosts on bridge discovery timeout/error (marked offline
-   * with cleared load and stale cache timestamp) so callers distinguish temporarily unreachable
-   * paired hosts from unpaired hosts.
+   * Keeps the paired hosts known from before when the bridge does not answer, marked stale, so
+   * callers tell a computer that cannot be asked now from one that is offline or not paired.
    */
-  private degradeCachedRemoteTargets(): BotHostTarget[] {
-    const degraded = this.remoteTargetsCache.map((target) => ({
-      ...target,
-      online: false,
-      load: null,
-    }))
-    this.remoteTargetsCache = degraded
+  private degradeCachedRemoteTargets(answer: BotRemoteAnswer): BotHostTarget[] {
+    const paused = !answer.ok && answer.paused === true
+    this.appPaused = paused
+    this.remoteTargetsCache = this.remoteTargetsCache.map((host) => staleHost(host, paused))
     this.remoteTargetsCacheAt = 0
-    return degraded
+    this.unansweredEpoch = this.remoteTargetsEpoch
+    return this.remoteTargetsCache
+  }
+
+  /** The bridge's answer to a list that had timed out: it is there again, and so are the hosts. */
+  lateTargets(data: unknown): void {
+    if (this.host.disposed() || !Array.isArray(data)) return
+    if (this.unansweredEpoch !== this.remoteTargetsEpoch) return
+    this.applyRemoteTargets(data as BotHostTarget[])
+  }
+
+  /** Why a computer is not among the targets. */
+  private missingReason(hostId: string): string {
+    return this.unansweredEpoch !== null
+      ? hostsUnansweredText(this.appPaused)
+      : `Remote computer "${hostId}" is not a paired host.`
   }
 
   /** Discovers the local Home Host and every paired remote host. */
@@ -224,9 +263,10 @@ export class BotTargets {
         // and no invalidation event superseded it meanwhile.
         void remoteCall
           .then((late) => {
-            if (this.remoteTargetsEpoch === epoch && late.ok && Array.isArray(late.data)) {
+            if (this.remoteTargetsEpoch !== epoch) return
+            if (late.ok && Array.isArray(late.data)) {
               this.applyRemoteTargets(late.data as BotHostTarget[], true)
-            }
+            } else this.degradeCachedRemoteTargets(late)
           })
           .catch(() => {})
         return { targets: [selfTarget, ...this.remoteTargetsCache], remoteOk: false }
@@ -237,7 +277,7 @@ export class BotTargets {
     if (!remoteRes.ok || !Array.isArray(remoteRes.data)) {
       const remotes =
         this.remoteTargetsEpoch === epoch
-          ? this.degradeCachedRemoteTargets()
+          ? this.degradeCachedRemoteTargets(remoteRes)
           : this.remoteTargetsCache
       return { targets: [selfTarget, ...remotes], remoteOk: false }
     }
@@ -320,6 +360,9 @@ export class BotTargets {
       allTargets,
       grants,
     )
+    if (!verdict.ok && verdict.code === 'host_not_found' && params.targetHostId !== null) {
+      verdict.reason = this.missingReason(params.targetHostId)
+    }
     return { bot, allTargets, verdict }
   }
 
@@ -830,7 +873,7 @@ export class BotTargets {
     }
 
     // 显式指定了未注册路径时，整机授权并不覆盖普通文件夹；若目标为安全存在的普通文件夹则走文件夹授权卡片
-    if (cleanReq && !matchedRequested && (host.hostId === null || host.online)) {
+    if (cleanReq && !matchedRequested && (host.hostId === null || hostReachable(host))) {
       const preAuth = await this.authorizeTarget(bot, host.hostId, cleanReq, [host], grants)
       if (!preAuth.ok && preAuth.code === 'dangerous_path') {
         return { kind: 'denied', reason: preAuth.reason }
@@ -2126,14 +2169,15 @@ export class BotTargets {
       return {
         ok: false,
         code: 'host_not_found',
-        reason: `Remote computer "${params.hostId}" is not a paired host.`,
+        reason: this.missingReason(params.hostId),
       }
     }
-    if (!remoteHost.online) {
+    if (!hostReachable(remoteHost)) {
+      const offline = `Remote computer "${remoteHost.name}" is offline. Wait until it comes back online to verify the folder.`
       return {
         ok: false,
-        code: 'host_offline',
-        reason: `Remote computer "${remoteHost.name}" is offline. Wait until it comes back online to verify the folder.`,
+        code: remoteHost.stale ? 'check_failed' : 'host_offline',
+        reason: unreachableText(remoteHost, offline),
       }
     }
 

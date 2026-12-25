@@ -4205,6 +4205,34 @@ async fn resolve_linked_worktree(bridge: &HostBridge, target_path: &str) -> Link
             reason: "This linked worktree is marked prunable in Git metadata.".to_owned(),
         };
     }
+    if !bridge.has_custom_read_dot_git_pointer {
+        if let Err(reason) = super::verify::verify_mutual_worktree_links(
+            &toplevel,
+            &git_dir,
+            &common_dir,
+            is_windows,
+        ) {
+            return LinkedWorktreeOutput::Invalid { reason };
+        }
+        if !main_entry.bare {
+            let main_matched =
+                bridge
+                    .list_worktrees(&main_entry.path)
+                    .await
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .skip(1)
+                            .find(|entry| bridge.same_path(&entry.path, &toplevel))
+                    });
+            if main_matched.is_none_or(|entry| entry.prunable) {
+                return LinkedWorktreeOutput::Invalid {
+                    reason: "This folder is not registered as an active linked worktree in its main repository."
+                        .to_owned(),
+                };
+            }
+        }
+    }
 
     let branch = if matched.detached {
         None

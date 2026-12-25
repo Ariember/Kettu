@@ -124,6 +124,9 @@ export type MapperEffect =
       title?: string | null
       description?: string | null
       canCancel?: boolean
+      /** The model it runs on and the effort it runs at, when the agent tells. */
+      model?: string
+      effort?: string
       state?: SubagentState
       /** A worktree the agent made for the subagent itself, which Kettu only shows. */
       worktree?: AgentWorktree
@@ -195,6 +198,8 @@ export type MapperEffect =
   // The session's own thread sent a request to its model, which renews its prompt cache, with what
   // it read from and wrote to that cache when the agent says.
   | { kind: 'request'; cache?: RequestCache }
+  // A subagent got a response, whose effort and speed only the agent's own record of it tells.
+  | { kind: 'subagentRequest' }
   // A write to an artifact whose arguments stream: `json` is all of them that arrived so far.
   // `failed` when the call was refused or failed.
   | {
@@ -278,10 +283,10 @@ export function repeatsFirstMessage(title: string, message: string | null): bool
 
 /**
  * One Kettu internal preamble block sent ahead of a prompt (guide, memory index, role, workspace,
- * Bot main context, a plan or MCP note, or mid-message Bot mention guidance) and any blank lines the host added after it.
+ * Bot main context, a plan or MCP note, a reminder of the tools, or mid-message Bot mention guidance) and any blank lines the host added after it.
  */
 const AHEAD_BLOCK =
-  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|diagram-note>[\s\S]*?<\/diagram-note>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>|kettu-plan>[\s\S]*?<\/kettu-plan>|kettu-mcp>[\s\S]*?<\/kettu-mcp>)(?:[ \t]*\r?\n)*/
+  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|diagram-note>[\s\S]*?<\/diagram-note>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>|kettu-plan>[\s\S]*?<\/kettu-plan>|kettu-mcp>[\s\S]*?<\/kettu-mcp>|kettu-tools>[\s\S]*?<\/kettu-tools>)(?:[ \t]*\r?\n)*/
 
 /** A replayed user message's text without any internal Kettu preamble blocks sent ahead of it. */
 export function withoutAhead(text: string): string {
@@ -302,7 +307,7 @@ export function isAheadOnly(text: string): boolean {
 }
 
 const AHEAD_TAG =
-  /^\s*(?:<diagram-note>|<kettu-(?:guide|memory|workspace|bot-context|bot-mention|plan)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
+  /^\s*(?:<diagram-note>|<kettu-(?:guide|memory|workspace|bot-context|bot-mention|plan|tools)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
 
 /**
  * A title an agent made from the first prompt, without what Kettu sent ahead of it. Empty when

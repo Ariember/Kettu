@@ -533,6 +533,7 @@ pub(crate) struct Settings {
     pub(crate) notify_permission: bool,
     pub(crate) notify_routines: bool,
     pub(crate) notify_failure: bool,
+    pub(crate) notify_sub_sessions: bool,
     pub(crate) notify_bot_work: bool,
     pub(crate) notify_updates: bool,
     pub(crate) notify_plan_limits: bool,
@@ -738,6 +739,7 @@ impl Default for Settings {
             notify_permission: true,
             notify_routines: true,
             notify_failure: true,
+            notify_sub_sessions: false,
             notify_bot_work: false,
             notify_updates: true,
             notify_plan_limits: true,
@@ -1098,11 +1100,19 @@ impl Settings {
     }
 
     pub(crate) fn ui_family(&self) -> &'static str {
-        self.font_family("ui", "Inter")
+        #[cfg(target_os = "windows")]
+        const DEFAULT_UI_FONT: &str = "Segoe UI";
+        #[cfg(not(target_os = "windows"))]
+        const DEFAULT_UI_FONT: &str = "Inter";
+        self.font_family("ui", DEFAULT_UI_FONT)
     }
 
     pub(crate) fn prose_family(&self) -> &'static str {
-        self.font_family("prose", "Inter")
+        #[cfg(target_os = "windows")]
+        const DEFAULT_PROSE_FONT: &str = "Segoe UI";
+        #[cfg(not(target_os = "windows"))]
+        const DEFAULT_PROSE_FONT: &str = "Inter";
+        self.font_family("prose", DEFAULT_PROSE_FONT)
     }
 
     pub(crate) fn code_family(&self) -> &'static str {

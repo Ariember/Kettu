@@ -363,6 +363,8 @@ struct Notifications {
     #[serde(default = "default_true")]
     routines: bool,
     #[serde(default)]
+    sub_sessions: bool,
+    #[serde(default)]
     bot_work: bool,
     #[serde(default = "default_true")]
     updates: bool,
@@ -644,6 +646,7 @@ impl Snapshot {
         s.notify_turn_done = n.turn_ended;
         s.notify_failure = n.error;
         s.notify_routines = n.routines;
+        s.notify_sub_sessions = n.sub_sessions;
         s.notify_bot_work = n.bot_work;
         s.notify_updates = n.updates;
         s.notify_plan_limits = n.plan_limits;
@@ -875,6 +878,7 @@ fn capture_notifications(s: &Settings) -> Value {
         "turnEnded": s.notify_turn_done,
         "error": s.notify_failure,
         "routines": s.notify_routines,
+        "subSessions": s.notify_sub_sessions,
         "botWork": s.notify_bot_work,
         "updates": s.notify_updates,
         "planLimits": s.notify_plan_limits,

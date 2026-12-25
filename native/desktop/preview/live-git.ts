@@ -520,9 +520,20 @@ function graphForPane(
       ) {
         continue
       }
-      refs.push({ name: redact(ref.name), kind: ref.kind, current: Boolean(ref.current) })
+      refs.push({
+        name: redact(ref.name),
+        kind: ref.kind,
+        current: Boolean(ref.current),
+        ...(ref.coveredByLocal ? { coveredByLocal: true } : {}),
+      })
     }
     const parents = commit.parents.filter((oid) => OID_RE.test(oid))
+    const coAuthors = Array.isArray(commit.coAuthors)
+      ? commit.coAuthors.slice(0, 8).map((co) => ({
+          name: redact(co.name),
+          email: redact(co.email),
+        }))
+      : []
     budget -= subject.length + author.length + parents.length * 44 + refs.length * 48 + 160
     if (budget < 0) break
     if (graphOids.size < MAX_GRAPH_OIDS) graphOids.add(commit.oid)
@@ -535,6 +546,10 @@ function graphForPane(
       authorInitials,
       authorPalette,
       avatarKey,
+      ...(coAuthors.length > 0 ? { coAuthors } : {}),
+      ...(typeof commit.insertions === 'number' ? { insertions: commit.insertions } : {}),
+      ...(typeof commit.deletions === 'number' ? { deletions: commit.deletions } : {}),
+      ...(commit.onRemote === false ? { localOnly: true } : {}),
       authoredAt: typeof commit.authoredAt === 'number' ? commit.authoredAt : 0,
       refs,
     })
@@ -1144,13 +1159,25 @@ export class GitService {
             authorInitials: meta.authorInitials,
             authorPalette: meta.authorPalette,
             avatarKey: meta.avatarKey,
+            ...(Array.isArray(details.coAuthors) && details.coAuthors.length > 0
+              ? {
+                  coAuthors: details.coAuthors.slice(0, 8).map((co) => ({
+                    name: redact(co.name),
+                    email: redact(co.email),
+                  })),
+                }
+              : {}),
             subject: redact(details.subject),
             body: typeof details.body === 'string' ? redact(details.body) : '',
             authoredAt: typeof details.authoredAt === 'number' ? details.authoredAt : null,
           }
         }
         case 'graph': {
-          fieldsOpt(req, ['version', 'limit', 'skip'], ['handle'])
+          fieldsOpt(
+            req,
+            ['version', 'limit', 'skip'],
+            ['handle', 'head', 'ref', 'stats', 'filter', 'requestId'],
+          )
           const limit = req.limit === null ? GIT_GRAPH_DEFAULT_LIMIT : req.limit
           const skip = req.skip === null ? 0 : req.skip
           requireValid(
@@ -1163,10 +1190,28 @@ export class GitService {
               skip >= 0 &&
               skip <= GIT_GRAPH_MAX_SKIP,
           )
+          const head = typeof req.head === 'boolean' ? req.head : undefined
+          const ref = typeof req.ref === 'string' ? req.ref : undefined
+          const stats = typeof req.stats === 'boolean' ? req.stats : undefined
+          const requestId =
+            typeof req.requestId === 'string' && req.requestId.length <= 128
+              ? req.requestId
+              : undefined
+          const filter =
+            req.filter !== undefined && req.filter !== null && typeof req.filter === 'object'
+              ? (req.filter as Parameters<ServiceContext['port']['request']>[1] extends never
+                  ? never
+                  : Record<string, unknown>)
+              : undefined
           const page = await this.ctx.port.request('git.graph', {
             projectPath: repoPath,
             limit,
             skip,
+            ...(head !== undefined ? { head } : {}),
+            ...(ref !== undefined ? { ref } : {}),
+            ...(stats !== undefined ? { stats } : {}),
+            ...(filter !== undefined ? { filter: filter as never } : {}),
+            ...(requestId !== undefined ? { requestId } : {}),
           })
           const result = graphForPane(page, state.graphOids, state.commitAvatarUrls)
           for (const commit of page.commits) {
@@ -1878,6 +1923,223 @@ export class GitService {
                 fresh.upstream === null,
             },
           )
+        }
+        case 'cancelGraph': {
+          fieldsOpt(req, ['version', 'requestId'], ['handle'])
+          requireValid(typeof req.requestId === 'string' && req.requestId.length > 0)
+          return await this.ctx.port.request('git.cancelGraph', {
+            projectPath: repoPath,
+            requestId: req.requestId as string,
+          })
+        }
+        case 'init': {
+          fieldsOpt(req, ['version'], ['confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          return await this.writeTarget(
+            target,
+            null,
+            () => this.ctx.port.request('git.init', { projectPath: repoPath }),
+            { operation: 'init' },
+          )
+        }
+        case 'amend': {
+          fieldsOpt(req, ['version', 'expectedHead', 'message', 'paths'], ['confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          const { expectedHead, message, paths } = req
+          requireValid(
+            typeof expectedHead === 'string' &&
+              OID_RE.test(expectedHead) &&
+              typeof message === 'string' &&
+              message.trim() &&
+              message.length <= 65_536 &&
+              !/[\0\ud800-\udfff]/u.test(message) &&
+              redact(message) === message,
+          )
+          requireValid(Array.isArray(paths) && paths.length <= MAX_PATHS)
+          const selected = [...(paths as string[])]
+          requireValid(
+            new Set(selected).size === selected.length && selected.every((p) => validPath(p)),
+          )
+          return await this.writeTarget(
+            target,
+            selected.length > 0 ? selected : null,
+            () =>
+              this.ctx.port.request('git.amendCommit', {
+                projectPath: repoPath,
+                expectedHead: expectedHead as string,
+                message: (message as string).trim(),
+                paths: selected,
+              }),
+            { operation: 'amend' },
+          )
+        }
+        case 'createBranch': {
+          fieldsOpt(req, ['version', 'branch', 'from'], ['checkout', 'confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          requireValid(
+            typeof req.branch === 'string' &&
+              branchProblem(req.branch) === null &&
+              typeof req.from === 'string' &&
+              OID_RE.test(req.from),
+          )
+          return await this.writeTarget(
+            target,
+            null,
+            () =>
+              this.ctx.port.request('git.createBranch', {
+                projectPath: repoPath,
+                branch: req.branch as string,
+                from: req.from as string,
+                ...(typeof req.checkout === 'boolean' ? { checkout: req.checkout } : {}),
+              }),
+            { operation: 'createBranch' },
+          )
+        }
+        case 'createTag': {
+          fieldsOpt(req, ['version', 'name', 'oid'], ['message', 'confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          requireValid(
+            typeof req.name === 'string' &&
+              isValidTagName(req.name) &&
+              typeof req.oid === 'string' &&
+              OID_RE.test(req.oid),
+          )
+          const message = typeof req.message === 'string' ? req.message : undefined
+          return await this.writeTarget(
+            target,
+            null,
+            () =>
+              this.ctx.port.request('git.createTag', {
+                projectPath: repoPath,
+                name: req.name as string,
+                oid: req.oid as string,
+                ...(message !== undefined ? { message } : {}),
+              }),
+            { operation: 'createTag' },
+          )
+        }
+        case 'cherryPick': {
+          fieldsOpt(req, ['version'], ['oid', 'oids', 'confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          const oid = typeof req.oid === 'string' && OID_RE.test(req.oid) ? req.oid : undefined
+          const oids =
+            Array.isArray(req.oids) &&
+            req.oids.length > 0 &&
+            req.oids.every((item): item is string => typeof item === 'string' && OID_RE.test(item))
+              ? req.oids
+              : undefined
+          requireValid(oid !== undefined || oids !== undefined)
+          return await this.writeTarget(
+            target,
+            null,
+            () =>
+              this.ctx.port.request('git.cherryPick', {
+                projectPath: repoPath,
+                ...(oid !== undefined ? { oid } : {}),
+                ...(oids !== undefined ? { oids } : {}),
+              }),
+            { operation: 'cherryPick' },
+          )
+        }
+        case 'revert': {
+          fieldsOpt(req, ['version'], ['oid', 'oids', 'confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          const oid = typeof req.oid === 'string' && OID_RE.test(req.oid) ? req.oid : undefined
+          const oids =
+            Array.isArray(req.oids) &&
+            req.oids.length > 0 &&
+            req.oids.every((item): item is string => typeof item === 'string' && OID_RE.test(item))
+              ? req.oids
+              : undefined
+          requireValid(oid !== undefined || oids !== undefined)
+          return await this.writeTarget(
+            target,
+            null,
+            () =>
+              this.ctx.port.request('git.revert', {
+                projectPath: repoPath,
+                ...(oid !== undefined ? { oid } : {}),
+                ...(oids !== undefined ? { oids } : {}),
+              }),
+            { operation: 'revert' },
+          )
+        }
+        case 'continueOperation': {
+          fieldsOpt(req, ['version', 'kind'], ['confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          requireValid(req.kind === 'cherry-pick' || req.kind === 'revert')
+          return await this.writeTarget(
+            target,
+            null,
+            () =>
+              this.ctx.port.request('git.continueOperation', {
+                projectPath: repoPath,
+                kind: req.kind as 'cherry-pick' | 'revert',
+              }),
+            { operation: 'continueOperation' },
+          )
+        }
+        case 'abortOperation': {
+          fieldsOpt(req, ['version', 'kind'], ['confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          requireValid(req.kind === 'cherry-pick' || req.kind === 'revert')
+          return await this.writeTarget(
+            target,
+            null,
+            () =>
+              this.ctx.port.request('git.abortOperation', {
+                projectPath: repoPath,
+                kind: req.kind as 'cherry-pick' | 'revert',
+              }),
+            { operation: 'abortOperation' },
+          )
+        }
+        case 'prDiscussions': {
+          fieldsOpt(req, ['version', 'url'], ['handle'])
+          requireValid(typeof req.url === 'string' && req.url.length > 0)
+          return await this.ctx.port.request('git.pullRequestDiscussions', {
+            projectPath: repoPath,
+            url: req.url as string,
+          })
+        }
+        case 'replyPrDiscussion': {
+          fieldsOpt(req, ['version', 'url', 'threadId', 'body'], ['confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          requireValid(
+            typeof req.url === 'string' &&
+              typeof req.threadId === 'string' &&
+              typeof req.body === 'string' &&
+              req.body.trim().length > 0,
+          )
+          return await this.ctx.port.request('git.replyPullRequestDiscussion', {
+            projectPath: repoPath,
+            url: req.url as string,
+            threadId: req.threadId as string,
+            body: req.body as string,
+          })
+        }
+        case 'resolvePrDiscussion': {
+          fieldsOpt(req, ['version', 'url', 'threadId', 'resolved'], ['confirmed', 'handle'])
+          requireOptionalConfirmed(req.confirmed)
+          requireValid(
+            typeof req.url === 'string' &&
+              typeof req.threadId === 'string' &&
+              typeof req.resolved === 'boolean',
+          )
+          return await this.ctx.port.request('git.resolvePullRequestDiscussion', {
+            projectPath: repoPath,
+            url: req.url as string,
+            threadId: req.threadId as string,
+            resolved: req.resolved as boolean,
+          })
+        }
+        case 'prFiles': {
+          fieldsOpt(req, ['version', 'url'], ['handle'])
+          requireValid(typeof req.url === 'string' && req.url.length > 0)
+          return await this.ctx.port.request('git.pullRequestFiles', {
+            projectPath: repoPath,
+            url: req.url as string,
+          })
         }
         case 'publishRepo': {
           // Upstream PublishRepoForm confirmation.

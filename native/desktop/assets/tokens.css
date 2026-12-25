@@ -480,8 +480,12 @@
   --diff-add-word: rgb(26 127 75 / 22%);
   --diff-del: rgb(207 34 46 / 7%);
   --diff-del-word: rgb(207 34 46 / 20%);
-  /* Success and failure inside code, in GitHub's own green and red: diff markers and counts, a
-     passing or failing test, a command's exit code. */
+  --diff-mod: rgb(0 114 226 / 7.5%);
+  --diff-mod-word: rgb(0 114 226 / 18%);
+  --diff-mod-accent: #2f7fd6;
+  --diff-gone: rgb(98 109 124 / 13%);
+  --diff-gone-word: rgb(98 109 124 / 24%);
+  /* Success and failure inside code, in GitHub's own green and red: diffs, tests, exit codes. */
   --code-success: #1a7f4b;
   --code-danger: #cf222e;
 
@@ -494,6 +498,11 @@
   --brand-opencode-frame: #17181c;
   /* Cloudflare's orange, on the account's tile in Settings › Sharing. */
   --brand-cloudflare: #f48120;
+  /* A partner's strip in the provider catalog: a night sky with northern lights in both themes. */
+  --brand-aurora: #04161d;
+  --brand-aurora-ink: #ffffff;
+  --brand-aurora-ticket: #00cc77;
+  --brand-aurora-ticket-ink: #04150d;
   --brand-opencode-fill: #e6e5e6;
   /* Pi keeps its three colors in both variants. */
   --brand-pi-coral: #f09082;
@@ -504,6 +513,9 @@
   --brand-omp-2: #9b4dff;
   --brand-omp-3: #5ad8e6;
   --brand-muse: #5b45e0;
+  --brand-muse-chat-1: #0082fb;
+  --brand-muse-chat-2: #0064e0;
+  --brand-muse-chat-3: #0040dc;
   --brand-codewhale-1: #1e8fd8;
   --brand-codewhale-2: #0b48bb;
   --brand-deepseek: #4d6bfe;
@@ -1096,7 +1108,7 @@
   --diff-modified: #009fff;
   --diff-gutter-fg: var(--syntax-comment);
   --diff-separator-bg: var(--bg-subtle);
-  --diff-selection-bg: var(--selection);
+  --diff-selection-bg: rgb(0 96 226 / 28%);
 
   /* Component slot color token defaults for the built-in light theme. */
   --message-user-fg: rgb(0 0 0 / 88%);
@@ -1452,11 +1464,22 @@
     --diff-add-word: rgb(63 185 120 / 28%);
     --diff-del: rgb(248 81 73 / 10%);
     --diff-del-word: rgb(248 81 73 / 28%);
+    --diff-mod: rgb(91 154 255 / 11%);
+    --diff-mod-word: rgb(91 154 255 / 27%);
+    --diff-mod-accent: #69a6f8;
+    --diff-gone: rgb(154 164 178 / 14%);
+    --diff-gone-word: rgb(154 164 178 / 26%);
+    --diff-selection-bg: rgb(91 154 255 / 38%);
     --code-success: #5cc08e;
     --code-danger: #ff7b72;
 
     --brand-opencode-frame: #ffffff;
     --brand-cloudflare: #f48120;
+    /* A partner's strip in the provider catalog: a night sky with northern lights in both themes. */
+    --brand-aurora: #04161d;
+    --brand-aurora-ink: #ffffff;
+    --brand-aurora-ticket: #00cc77;
+    --brand-aurora-ticket-ink: #04150d;
     --brand-opencode-fill: #5a5858;
     --brand-bob-violet: #bc93fd;
     --brand-bob-blue: #4587fd;
@@ -2200,11 +2223,22 @@
   --diff-add-word: rgb(63 185 120 / 28%);
   --diff-del: rgb(248 81 73 / 10%);
   --diff-del-word: rgb(248 81 73 / 28%);
+  --diff-mod: rgb(91 154 255 / 11%);
+  --diff-mod-word: rgb(91 154 255 / 27%);
+  --diff-mod-accent: #69a6f8;
+  --diff-gone: rgb(154 164 178 / 14%);
+  --diff-gone-word: rgb(154 164 178 / 26%);
+  --diff-selection-bg: rgb(91 154 255 / 38%);
   --code-success: #5cc08e;
   --code-danger: #ff7b72;
 
   --brand-opencode-frame: #ffffff;
   --brand-cloudflare: #f48120;
+  /* A partner's strip in the provider catalog: a night sky with northern lights in both themes. */
+  --brand-aurora: #04161d;
+  --brand-aurora-ink: #ffffff;
+  --brand-aurora-ticket: #00cc77;
+  --brand-aurora-ticket-ink: #04150d;
   --brand-opencode-fill: #5a5858;
   --brand-bob-violet: #bc93fd;
   --brand-bob-blue: #4587fd;
@@ -2840,6 +2874,26 @@
   --diff-del-word: light-dark(
     color-mix(in srgb, var(--code-danger) 22%, transparent),
     color-mix(in srgb, var(--code-danger) 28%, transparent)
+  );
+  --diff-mod: light-dark(
+    color-mix(in srgb, var(--diff-mod-accent) 8.5%, transparent),
+    color-mix(in srgb, var(--diff-mod-accent) 12%, transparent)
+  );
+  --diff-mod-word: light-dark(
+    color-mix(in srgb, var(--diff-mod-accent) 20%, transparent),
+    color-mix(in srgb, var(--diff-mod-accent) 27%, transparent)
+  );
+  --diff-gone: light-dark(
+    color-mix(in srgb, var(--syntax-comment) 13%, transparent),
+    color-mix(in srgb, var(--syntax-comment) 14%, transparent)
+  );
+  --diff-gone-word: light-dark(
+    color-mix(in srgb, var(--syntax-comment) 24%, transparent),
+    color-mix(in srgb, var(--syntax-comment) 26%, transparent)
+  );
+  --diff-selection-bg: light-dark(
+    color-mix(in srgb, var(--focus) 28%, transparent),
+    color-mix(in srgb, var(--focus) 38%, transparent)
   );
   --terminal-selection-inactive: color-mix(in srgb, var(--terminal-selection) 45%, transparent);
   --terminal-scrollbar: color-mix(in srgb, var(--terminal-foreground) 18%, transparent);

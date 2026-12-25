@@ -19,6 +19,7 @@ pub(crate) enum ShortcutGroup {
     Sessions,
     Composer,
     Terminal,
+    Git,
 }
 
 impl ShortcutGroup {
@@ -27,6 +28,7 @@ impl ShortcutGroup {
         Self::Sessions,
         Self::Composer,
         Self::Terminal,
+        Self::Git,
     ];
 
     fn title(self, t: Theme) -> &'static str {
@@ -35,6 +37,7 @@ impl ShortcutGroup {
             Self::Sessions => t.setting("shortcuts.groups.sessions"),
             Self::Composer => t.setting("shortcuts.groups.composer"),
             Self::Terminal => t.setting("shortcuts.groups.terminal"),
+            Self::Git => t.setting("shortcuts.groups.git"),
         }
     }
 }
@@ -50,7 +53,7 @@ pub(crate) struct ShortcutDef {
     pub default_combo: &'static str,
 }
 
-pub(crate) const SHORTCUT_COUNT: usize = 16;
+pub(crate) const SHORTCUT_COUNT: usize = 20;
 
 pub(crate) const SHORTCUT_DEFS: [ShortcutDef; SHORTCUT_COUNT] =
     include!(concat!(env!("OUT_DIR"), "/shortcuts.rs"));

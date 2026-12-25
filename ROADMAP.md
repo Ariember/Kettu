@@ -46,15 +46,15 @@ The [GPUI desktop](./native/desktop/README.md) is developed and released directl
 - [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows.
 - [ ] Side browser remains out of scope for the native Windows desktop.
 
-#### Desktop integration with [upstream 857d36c14](https://github.com/KettuAI/Kettu/commit/857d36c148957a8791a02d75b25c246f7b1fb5db)
+#### Desktop integration with [upstream 0519d4c9b](https://github.com/KettuAI/Kettu/commit/0519d4c9b)
 
 Updated 2026-12-25. Desktop builds and checks target Windows (`win32-x64` / `win32-arm64`), while keeping iOS device, WSL and SSH remote support.
 
-The host includes session reminders, project folder changes, bot groups, workflow questions and per-request speed measurements. The Windows client uses the native worktree, usage, search and ZIP64 implementations.
+The host includes session reminders, project folder changes, bot groups, workflow questions, per-request speed measurements, Bot-owned skills/MCP, external bot accounts, daily model maker-facts, global sidebar pins, quiet sub-session notifications, and the expanded Git/Diff host operations (partial commits, amend, cherry-pick/revert with sequencer recovery, PR discussions, single-change revert/undo, graph search filtering, and mutual worktree link verification). The Windows client uses the native worktree, usage, search and ZIP64 implementations.
 
 - [x] Show thinking estimates and measured generation speed while a turn runs. Keep estimates out of billed usage.
 - [x] Preview diagram pages in both themes, support page-scoped comments/jumps and export the selected page to SVG or Mermaid.
-- [x] Complete the native controls for reminders, moving projects, bot groups, interactive workflow questions and synced Windows settings (`close-window`, `effort-translated`, `plugin-kinds`, `toolbar-pin`, `remoteDesktop.shareClipboard`).
+- [x] Complete the native controls for reminders, moving projects, bot groups, interactive workflow questions, side-by-side Diff preview with change stepping, Windows system UI font default (`Segoe UI`, with `Inter` selectable), Git shortcut customization, and synced Windows settings (`close-window`, `effort-translated`, `plugin-kinds`, `toolbar-pin`, `notifications.subSessions`, `remoteDesktop.shareClipboard`).
 
 **Desktop integration**
 

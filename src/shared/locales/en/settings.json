@@ -977,6 +977,11 @@
       "name": "Errors",
       "description": "A session failed or an agent stopped."
     },
+    "subSessions": {
+      "name": "Sub-sessions",
+      "description": "A sub-session an agent started finished a turn or failed. Off by default, as its main session gets the result; approvals still notify you.",
+      "keywords": "sub-session subagent child session main silent mute subtask"
+    },
     "botWork": {
       "name": "Bot work sessions",
       "description": "A Bot’s background work session finished a turn or failed. Off by default; Bot chats still notify as usual.",
@@ -3136,7 +3141,6 @@
     },
     "hostname": "Hostname: {{hostname}}",
     "version": "Kettu {{version}}",
-    "versionOlder": "Kettu {{version}} (older)",
     "via": {
       "direct": "Direct",
       "directAt": "Direct · {{address}}",
@@ -3163,7 +3167,6 @@
       "communityAt": "Sponsor Relay Pool · {{region}}",
       "communityShort": "Sponsor Pool · {{region}}",
       "ownRelayShort": "Self-hosted · {{name}}",
-      "multiRelayBadge": "{{count}} relays",
       "multiRelayCount": "{{count}} relays configured"
     },
     "relayNodes": {
@@ -3270,7 +3273,7 @@
         "stopped_externally": "Stopped externally"
       }
     },
-    "note": "To reach this computer from a phone or another computer, click “Connect phone…” above or open <link>Remote control</link>. “Add computer…” is for pairing links and SSH.",
+    "note": "To reach this computer from a phone or another computer, open <link>Remote control</link>. “Add computer…” is for pairing links and SSH.",
     "plainTextKey": "The key this computer connects to other hosts with is kept in a file only you can read, because the system has no keyring.",
     "otherAccount": {
       "title_one": "{{count}} computer of another account",
@@ -3450,7 +3453,6 @@
         "name": "Relay preference",
         "description": "This computer has both the Kettu relay and its own relay. Choose how to route connections.",
         "auto": "Auto",
-        "own": "Prefer own",
         "official": "Kettu relay only",
         "noteAuto": "Direct LAN is always tried first. Otherwise Kettu picks the fastest path between Kettu relay and own relays with automatic failover.",
         "noteOwn": "Prefer {{name}}’s own relay; automatically falls back to the Kettu relay if unreachable (direct LAN always comes first).",
@@ -3459,7 +3461,6 @@
         "follow": "Follow host",
         "prefer": "Prefer",
         "preferList": "Preferred relay for this computer",
-        "preferTarget": "Prefer {{target}}",
         "noteFollow": "Follows {{name}}’s configured relay priority and failover order (Direct LAN always comes first).",
         "notePrefer": "Prioritizes {{target}} when relaying to {{name}}, automatically failing over to other configured relays if unavailable (Direct LAN always comes first)."
       },
@@ -5681,12 +5682,23 @@
       "gone": "No longer offered",
       "show": "Show",
       "showPrice": "Price",
-      "showPriceHint": "Input / output, per million tokens",
+      "showPriceHint": "Input / output, per million tokens; ≈ is the maker’s list price",
       "showContext": "Context length",
-      "perMillion": "{{amount}} / 1M tokens",
       "context": "Context",
       "inputPrice": "Input",
       "outputPrice": "Output",
+      "maxOutput": "Max output",
+      "reasoning": "Reasoning",
+      "levelSeparator": ", ",
+      "images": "Image input",
+      "supported": "Yes",
+      "notSupported": "No",
+      "price": "Price",
+      "listPrice": "Maker’s list price",
+      "perMillionTokens": "per 1M tokens",
+      "listPriceHint": "This provider may charge a different price.",
+      "cacheReadPrice": "Cache read",
+      "cacheWritePrice": "Cache write",
       "editNamed": "Edit {{model}}",
       "otherMakers": "Other",
       "matches_one": "{{count}} match",
@@ -6452,6 +6464,7 @@
       "sessions": "Sessions",
       "composer": "Composer",
       "terminal": "Terminal",
+      "git": "Git",
       "inApp": "In app"
     },
     "global": {
@@ -6550,6 +6563,22 @@
       "toggleTerminal": {
         "name": "Show or hide terminal",
         "description": "Toggle the built-in terminal for the current workspace."
+      },
+      "gitCommit": {
+        "name": "Commit",
+        "description": "Commit ticked changes while the Git pane has focus."
+      },
+      "gitCommitAndPush": {
+        "name": "Commit and push",
+        "description": "Commit ticked changes and push while the Git pane has focus."
+      },
+      "gitNextChange": {
+        "name": "Next change",
+        "description": "Jump to the next change in the open diff tab, continuing to the next file at the end."
+      },
+      "gitPreviousChange": {
+        "name": "Previous change",
+        "description": "Jump to the previous change in the open diff tab, continuing to the previous file at the start."
       }
     },
     "builtin": {

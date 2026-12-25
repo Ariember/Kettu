@@ -87,6 +87,7 @@ export const rows = [
   ['notifications.turn-ended', 'notify-events'],
   ['notifications.routines', 'notify-routines'],
   ['notifications.error', 'notify-failures'],
+  ['notifications.sub-sessions', 'notify-sub-sessions'],
   ['notifications.bot-work', 'notify-bot-work'],
   ['notifications.updates', 'notify-updates'],
   ['notifications.plan-limits', 'notify-plan-limits'],

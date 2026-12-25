@@ -282,6 +282,50 @@ fn render_header(
             meta.counts.filter(|_| width >= 300.),
             |d, (added, deleted)| d.child(line_counts(added, deleted, t)),
         )
+        .when(matches!(preview.diff, Some(Diff::Text { .. })), |d| {
+            let split_mode = state.diff_split_mode;
+            d.child(
+                icon_tool_btn("live-diff-prev-change", "ArrowUp01Icon", false, false, t)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t.tr("Previous change", "上一处改动")).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.live_git.step_diff_change(-1);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_tool_btn("live-diff-next-change", "ArrowDown01Icon", false, false, t)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t.tr("Next change", "下一处改动")).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.live_git.step_diff_change(1);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_tool_btn(
+                    "live-diff-split-toggle",
+                    "Layout2ColumnIcon",
+                    split_mode,
+                    false,
+                    t,
+                )
+                .tooltip(move |window, cx| {
+                    let label = if split_mode {
+                        t.tr("Switch to unified diff", "切换为合并差异")
+                    } else {
+                        t.tr("Switch to side-by-side diff", "切换为左右分栏差异")
+                    };
+                    Tooltip::new(label).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.live_git.toggle_diff_split_mode();
+                    cx.notify();
+                })),
+            )
+        })
         .when_some(preview.diff_encoding.as_ref(), |d, enc| {
             let label = enc
                 .active_label()
@@ -434,7 +478,7 @@ fn render_body(
                     )
                     .child(open_git_btn("live-diff-subrepo-missing-git", t, cx)),
                     DiffPreviewResolution::Matched { status, .. } => {
-                        render_matched_diff(preview, *status, t, cx)
+                        render_matched_diff(state, preview, *status, t, cx)
                     }
                 }
             }
@@ -516,7 +560,7 @@ fn render_body(
                         .child(open_git_btn("live-diff-missing-git", t, cx)),
                 ),
                 DiffPreviewResolution::Matched { status, .. } => {
-                    render_matched_diff(preview, *status, t, cx)
+                    render_matched_diff(state, preview, *status, t, cx)
                 }
             }
         }
@@ -524,6 +568,7 @@ fn render_body(
 }
 
 fn render_matched_diff(
+    state: &State,
     preview: &DiffPreview,
     status: Change,
     t: Theme,
@@ -667,41 +712,77 @@ fn render_matched_diff(
             _,
         ) => {
             let revision = preview.revision;
-            let widest = rows
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, r)| r.2.len())
-                .map(|(i, _)| i);
-            let lines = uniform_list(
-                ("git-live-preview-diff", revision as usize),
-                rows.len(),
-                cx.processor(move |this, range: Range<usize>, _, _| {
-                    let Some(Diff::Text { rows, .. }) = this
-                        .live_git
-                        .diff_preview
-                        .as_ref()
-                        .filter(|p| p.revision == revision)
-                        .and_then(|p| p.diff.as_ref())
-                    else {
-                        return Vec::new();
-                    };
-                    range
-                        .filter_map(|i| rows.get(i))
-                        .map(|(a, b, line)| render_diff_row(*a, *b, line, t))
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .with_width_from_item(widest)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .bg(t.c("bg-code-block"))
-            .font_family(MONO_FONT)
-            .text_size(px(11.5))
-            .line_height(px(21.))
-            .whitespace_nowrap();
+            let split_mode = state.diff_split_mode;
+            let lines = if split_mode {
+                let paired_count = crate::git_live::build_split_diff_rows(rows).len();
+                uniform_list(
+                    ("git-live-preview-diff-split", revision as usize),
+                    paired_count,
+                    cx.processor(move |this, range: Range<usize>, _, _| {
+                        let Some(Diff::Text { rows, .. }) = this
+                            .live_git
+                            .diff_preview
+                            .as_ref()
+                            .filter(|p| p.revision == revision)
+                            .and_then(|p| p.diff.as_ref())
+                        else {
+                            return Vec::new();
+                        };
+                        let paired = crate::git_live::build_split_diff_rows(rows);
+                        range
+                            .filter_map(|i| paired.get(i))
+                            .map(|pair| render_split_diff_row(pair, t))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&state.diff_preview_scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .bg(t.c("bg-code-block"))
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .line_height(px(21.))
+                .whitespace_nowrap()
+            } else {
+                let widest = rows
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, r)| r.2.len())
+                    .map(|(i, _)| i);
+                uniform_list(
+                    ("git-live-preview-diff", revision as usize),
+                    rows.len(),
+                    cx.processor(move |this, range: Range<usize>, _, _| {
+                        let Some(Diff::Text { rows, .. }) = this
+                            .live_git
+                            .diff_preview
+                            .as_ref()
+                            .filter(|p| p.revision == revision)
+                            .and_then(|p| p.diff.as_ref())
+                        else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|i| rows.get(i))
+                            .map(|(a, b, line)| render_diff_row(*a, *b, line, t))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&state.diff_preview_scroll)
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(widest)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .bg(t.c("bg-code-block"))
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .line_height(px(21.))
+                .whitespace_nowrap()
+            };
 
             col()
                 .flex_1()
@@ -734,6 +815,100 @@ fn render_matched_diff(
         }
     };
     container.child(content)
+}
+
+fn render_split_diff_row(pair: &crate::git_live::SplitDiffRow<'_>, t: Theme) -> Div {
+    if pair.marker.is_some() {
+        return row()
+            .w_full()
+            .px(px(10.))
+            .bg(t.c("diff-separator-bg"))
+            .text_color(t.c("text-tertiary"))
+            .child(t.tr("No newline at end of file", "文件末尾没有换行符"));
+    }
+    let left_changed = pair.paired_edit || (pair.left.is_some() && pair.right.is_none());
+    let right_changed = pair.paired_edit || (pair.right.is_some() && pair.left.is_none());
+    let left_bg = if pair.paired_edit {
+        t.c("diff-mod")
+    } else if left_changed {
+        t.c("diff-del")
+    } else {
+        t.c("bg-code-block")
+    };
+    let right_bg = if pair.paired_edit {
+        t.c("diff-mod")
+    } else if right_changed {
+        t.c("diff-add")
+    } else {
+        t.c("bg-code-block")
+    };
+    let side = |cell: Option<(usize, &str)>, sign: &'static str, ink: &'static str, bg| {
+        let (ln_text, text) = match cell {
+            Some((ln, line)) => (ln.to_string(), line.to_owned()),
+            None => (String::new(), String::new()),
+        };
+        row()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .px(px(6.))
+            .gap(px(6.))
+            .bg(bg)
+            .child(
+                div()
+                    .w(px(34.))
+                    .flex_none()
+                    .text_right()
+                    .text_color(t.c("diff-gutter-fg"))
+                    .child(ln_text),
+            )
+            .child(
+                div()
+                    .w(px(10.))
+                    .flex_none()
+                    .text_color(t.c(ink))
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.c("text-primary"))
+                    .child(text),
+            )
+    };
+    row()
+        .w_full()
+        .min_w_0()
+        .child(
+            side(
+                pair.left,
+                if left_changed { "−" } else { " " },
+                if pair.paired_edit {
+                    "diff-mod-accent"
+                } else if left_changed {
+                    "code-danger"
+                } else {
+                    "text-tertiary"
+                },
+                left_bg,
+            )
+            .border_r_1()
+            .border_color(t.c("border-subtle")),
+        )
+        .child(side(
+            pair.right,
+            if right_changed { "+" } else { " " },
+            if pair.paired_edit {
+                "diff-mod-accent"
+            } else if right_changed {
+                "code-success"
+            } else {
+                "text-tertiary"
+            },
+            right_bg,
+        ))
 }
 
 fn loading_skeleton(label: &'static str, t: Theme) -> Div {

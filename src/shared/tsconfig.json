@@ -24,9 +24,10 @@
   "exclude": [
     "node_modules",
     "**/*.test.ts",
-    // Node.js only: process logs, host sockets and the Antigravity config link.
+    // Node.js only: process logs, host sockets, the Antigravity config link and process control.
     "log/**",
     "socket-port.ts",
+    "process-control.ts",
     "antigravity-config-link.ts",
     // Runs inside an artifact's page.
     "artifact-runtime/runtime.ts"

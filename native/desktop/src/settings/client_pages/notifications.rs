@@ -600,6 +600,26 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                 ))
                 .child(setting_row(
                     t,
+                    "notify-sub-sessions",
+                    flashed,
+                    false,
+                    t.setting("notifications.subSessions.name"),
+                    Some(t.setting("notifications.subSessions.description")),
+                    switch_btn(
+                        t,
+                        "sw-notify-sub-sessions",
+                        this.settings.notify_sub_sessions,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.notify_sub_sessions = !this.settings.notify_sub_sessions;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(setting_row(
+                    t,
                     "notify-bot-work",
                     flashed,
                     false,

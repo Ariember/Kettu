@@ -345,6 +345,8 @@ const RENAME_GROUP_KEYS = new Set(['action', 'id', 'name'])
 const DELETE_GROUP_KEYS = new Set(['action', 'id'])
 const REORDER_GROUPS_KEYS = new Set(['action', 'ids'])
 const SET_GROUP_KEYS = new Set(['action', 'botId', 'groupId'])
+const PIN_BOT_KEYS = new Set(['action', 'botId', 'pinned'])
+const PIN_GROUP_KEYS = new Set(['action', 'id', 'pinned'])
 const UNKNOWN_METHOD_RE = /unknown method|not implemented|unsupported method/i
 const CREATED_BY_KEYS = new Set([
   'kind',
@@ -520,6 +522,19 @@ export interface WireBotChannelStatus {
   conflict: boolean
 }
 
+export interface WireBotToolSummary {
+  kind: 'skill' | 'mcp'
+  id: string
+  name: string
+  title?: string
+}
+
+export interface WireBotExternalSummary {
+  provider: string
+  color?: string
+  receiveOff?: boolean
+}
+
 export interface WireBot {
   id: string
   name: string
@@ -565,6 +580,10 @@ export interface WireBot {
   collab: BotCollab
   showWorkInProjects: boolean
   syncMode: BotSyncMode
+  pinned?: boolean
+  ownTools?: WireBotToolSummary[]
+  useInstalledTools?: boolean
+  external?: WireBotExternalSummary | null
   lastActivityAt: number | null
   createdAt: number
   updatedAt: number
@@ -1004,6 +1023,8 @@ type ParsedRequest =
   | { action: 'deleteGroup'; id: string }
   | { action: 'reorderGroups'; ids: string[] }
   | { action: 'setGroup'; botId: string; groupId: string | null }
+  | { action: 'pin'; botId: string; pinned: boolean }
+  | { action: 'pinGroup'; id: string; pinned: boolean }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -2202,6 +2223,24 @@ function projectBot(
     }
   }
 
+  const ownTools: WireBotToolSummary[] = Array.isArray(bot.ownTools)
+    ? bot.ownTools.slice(0, 200).map((item) => ({
+        kind: item.kind,
+        id: item.id,
+        name: cleanSingleLine(item.name, 120) || item.id,
+        ...(typeof item.title === 'string' && item.title && item.title !== item.name
+          ? { title: cleanSingleLine(item.title, 120) }
+          : {}),
+      }))
+    : []
+  const external: WireBotExternalSummary | null = bot.external
+    ? {
+        provider: cleanSingleLine(bot.external.provider, 60),
+        ...(bot.external.color ? { color: cleanSingleLine(bot.external.color, 40) } : {}),
+        ...(bot.external.receiveOff ? { receiveOff: true } : {}),
+      }
+    : null
+
   return {
     id: bot.id,
     name,
@@ -2257,6 +2296,9 @@ function projectBot(
     collab: normalizeBotCollab(bot.collab),
     showWorkInProjects: botShowsWorkInProjects(bot),
     syncMode: botSyncMode(bot),
+    ...(ownTools.length > 0 ? { ownTools } : {}),
+    ...(bot.installedTools === false ? { useInstalledTools: false } : {}),
+    ...(external ? { external } : {}),
     lastActivityAt: optNonNegInt(bot.lastActivityAt),
     createdAt: nonNegInt(bot.createdAt),
     updatedAt: nonNegInt(bot.updatedAt),
@@ -4349,6 +4391,22 @@ export class BotsService {
           action: 'setGroup',
           botId: safeId(data.botId),
           groupId: data.groupId === null ? null : parseBotGroupId(data.groupId),
+        }
+      case 'pin':
+        assertAllowedKeys(data, PIN_BOT_KEYS)
+        if (typeof data.pinned !== 'boolean') throw new PreviewError('invalid_request')
+        return {
+          action: 'pin',
+          botId: safeId(data.botId),
+          pinned: data.pinned,
+        }
+      case 'pinGroup':
+        assertAllowedKeys(data, PIN_GROUP_KEYS)
+        if (typeof data.pinned !== 'boolean') throw new PreviewError('invalid_request')
+        return {
+          action: 'pinGroup',
+          id: parseBotGroupId(data.id),
+          pinned: data.pinned,
         }
       default:
         throw new PreviewError('unsupported_op')
@@ -6622,6 +6680,16 @@ export class BotsService {
         return this.handleReorderGroups(req.ids)
       case 'setGroup':
         return this.handleSetGroup(req.botId, req.groupId)
+      case 'pin':
+        await this.ctx.port.request('bots.pin', { botId: req.botId, pinned: req.pinned })
+        return { action: 'pin', botId: req.botId, pinned: req.pinned }
+      case 'pinGroup': {
+        const group = await this.ctx.port.request('bots.pinGroup', {
+          id: req.id,
+          pinned: req.pinned,
+        })
+        return { action: 'pinGroup', group }
+      }
     }
   }
 

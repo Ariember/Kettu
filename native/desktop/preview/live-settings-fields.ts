@@ -101,6 +101,7 @@ export const desktopFields = {
     'turnEnded',
     'error',
     'routines',
+    'subSessions',
     'botWork',
     'plugins',
     'pluginKinds',

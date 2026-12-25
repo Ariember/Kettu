@@ -536,6 +536,8 @@ export interface HostClientOptions {
   networkInterfaces?: () => NodeJS.Dict<NetworkInterfaceInfo[]>
   /** Delay before comparing alternate paths after a relay or address update. */
   compareAfterMs?: number
+  /** How long a known host has to welcome this computer; 15 s when absent. */
+  welcomeTimeoutMs?: number
   /** Anti-flap cooldown (ms) before failing back to a recovered higher-priority relay tier; defaults to 60s. */
   failbackCooldownMs?: number
   /** Minimum interval (ms) between automatic background relay-discovery heals; null disables it. */
@@ -625,7 +627,10 @@ class HostSession {
     this.takenOver = takenOver
     if (welcomeTimeoutMs !== null) {
       this.timer = setTimeout(() => {
-        if (!this.welcome) this.channel.close()
+        if (this.welcome) return
+        // Ended now, as when a host goes silent later: a stopped one never finishes the close.
+        this.channel.close()
+        this.end()
       }, welcomeTimeoutMs)
     }
     this.channel.onMessage((value) => this.receive(value))
@@ -1443,7 +1448,7 @@ class HostLink {
     this.times.sample(pathKey(result.via), result.channel.handshakeMs)
     const session = this.newSession(result.channel, result.via)
     this.session = session
-    session.start(this.handlersFor(session, resume !== null), WELCOME_TIMEOUT_MS)
+    session.start(this.handlersFor(session, resume !== null), this.client.welcomeTimeoutMs)
   }
 
   /** A connection past its handshake, whose pings time its path. */
@@ -1924,7 +1929,7 @@ class HostLink {
     const session = this.newSession(channel, via)
     this.session = session
     this.taking = session
-    session.start(this.handlersFor(session, true), WELCOME_TIMEOUT_MS)
+    session.start(this.handlersFor(session, true), this.client.welcomeTimeoutMs)
     session.send({
       ...this.client.hello(),
       resume: { token, received: this.acks.received },
@@ -4543,6 +4548,7 @@ interface LiveHostRelayState {
 export class HostClient {
   readonly connect: Connect
   readonly timeoutMs: number
+  readonly welcomeTimeoutMs: number
   readonly sshTimeoutMs: number
   readonly wslTimeoutMs: number
   readonly wslKeepaliveStopTimeoutMs: number
@@ -4595,6 +4601,7 @@ export class HostClient {
   constructor(readonly options: HostClientOptions) {
     this.connect = options.connect ?? connectTransport
     this.timeoutMs = options.timeoutMs ?? PAIR_HOST_TIMEOUT_MS
+    this.welcomeTimeoutMs = options.welcomeTimeoutMs ?? WELCOME_TIMEOUT_MS
     this.sshTimeoutMs = options.sshTimeoutMs ?? SSH_TIMEOUT_MS
     this.wslTimeoutMs = options.wslTimeoutMs ?? SSH_TIMEOUT_MS
     this.wslKeepaliveStopTimeoutMs =

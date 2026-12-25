@@ -28,8 +28,15 @@ import {
 import type { BotChatPage, BotPageCursor } from './bot-paging'
 import type { BotRelocationInfo } from './bot-relocation'
 import type { BotWorker } from './bot-worker'
+import {
+  parseExternalChatRef,
+  type ExternalBotAccount,
+  type ExternalBotState,
+  type ExternalChatRef,
+} from './external-bots'
 import type { WorktreeInspection } from './git'
 import type { HostTargetProject } from './host-dispatch'
+import { hostReachable, type HostReach } from './host-reach'
 import type { MediaFile, MediaGrant } from './media'
 import {
   botModeAllowedByCeiling,
@@ -53,7 +60,6 @@ import {
 import type { PluginSetting, PluginTexts } from './plugins'
 import {
   askingModeForScope,
-  isPermissionScope,
   isTimeLimit,
   type PermissionScope,
   type RoutineRequestSource,
@@ -69,6 +75,8 @@ import type {
 } from './thread'
 
 export { normalizeBotRelocation, type BotRelocationInfo } from './bot-relocation'
+export type { BotCardFields } from './bot-card-fields'
+import type { BotToolFields, BotToolsEdit, BotToolSet } from './bot-tools'
 import { cutText } from './whole-text'
 
 /** The twelve flat origami animals a preset avatar draws (never an agent vendor's logo). */
@@ -1075,6 +1083,8 @@ export interface BotHandoffView {
   status: BotHandoffStatus
   createdAt: number
   endedAt: number | null
+  /** The chat of an external Bot the job was sent in. */
+  chatId?: string
 }
 
 /** The most characters of a hand-off's title. */
@@ -1209,6 +1219,8 @@ export interface BotChat {
   /** The level this chat runs at; absent uses the Bot's `chatLevel`. */
   level?: BotGrantLevel
   channel?: BotChatChannel
+  /** The conversation it is at the service, for an external Bot. */
+  external?: ExternalChatRef
 }
 
 export const BOT_CHAT_TITLE_CHARS = 120
@@ -1680,6 +1692,7 @@ export function parseBotChat(raw: unknown): BotChat | null {
     typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
   const channel = o.kind === 'channel' ? parseBotChatChannel(o.channel) : null
   if (o.kind === 'channel' && !channel) return null
+  const external = parseExternalChatRef(o.external)
   const createdAt = time(o.createdAt)
   return {
     id: o.id,
@@ -1692,6 +1705,7 @@ export function parseBotChat(raw: unknown): BotChat | null {
     updatedAt: Math.max(createdAt, time(o.updatedAt)),
     ...(isBotGrantLevel(o.level) ? { level: o.level } : {}),
     ...(channel ? { channel } : {}),
+    ...(external ? { external } : {}),
   }
 }
 
@@ -1753,7 +1767,7 @@ export function normalizeBotChats(
 }
 
 /** Bot configuration persisted in <userData>/bots/<botId>/bot.json. */
-export interface Bot {
+export interface Bot extends BotToolFields {
   id: string
   name: string
   /** Unique lowercase handle used for @mentions and external channel routing. */
@@ -1764,6 +1778,8 @@ export interface Bot {
   avatar: BotAvatar
   /** Harness / Agent driving the Bot's isolated main conversation. */
   agentId: AgentId
+  /** The account at another service whose assistant answers instead of an agent. */
+  external?: ExternalBotAccount
   model: string | null
   effort: string | null
   /** What the Bot may touch: projects, folders, whole computers and SSH servers, each at a level. */
@@ -1817,6 +1833,8 @@ export interface Bot {
 
 /** Full Bot view sent to clients, combining bot.json, ROLE.md and live aggregate counts. */
 export interface BotView extends Bot {
+  /** For an external Bot, how its account does. */
+  externalState?: ExternalBotState
   roleMarkdown: string
   /** ROLE.md 磁盘内容的 SHA-256 十六进制哈希，供客户端与工具写回时进行冲突保护。 */
   roleHash?: string
@@ -1938,7 +1956,7 @@ export interface BotChannelReplyWait {
 }
 
 /** Payload for creating a new Bot. */
-export interface BotDraft {
+export interface BotDraft extends BotToolFields {
   name: string
   handle?: string
   description?: string
@@ -1968,6 +1986,10 @@ export interface BotDraft {
 
 /** Partial update payload for an existing Bot. */
 export interface BotChanges {
+  /** What it carries of its own, changed item by item. */
+  toolsEdit?: BotToolsEdit
+  /** Whether it also takes what is installed on the computer for all sessions. */
+  installedTools?: boolean
   name?: string
   handle?: string
   description?: string
@@ -2158,6 +2180,8 @@ export function appendIgnoredRemoteSessionId(
 /** Single work dispatch / offline pending item recorded in the Home Host ledger. */
 export interface BotRequest {
   id: string
+  /** The Bot's skills and servers the target computer does not have, so the work went without. */
+  missingTools?: string[]
   botId: string
   title: string
   prompt: string
@@ -2497,12 +2521,11 @@ export function groupBotAttempts<T extends BotRequest>(
 }
 
 /** Live snapshot of a target host's online state, projects, agents and load. */
-export interface BotHostTarget {
+export interface BotHostTarget extends HostReach {
   /** null for this local Home Host. */
   hostId: string | null
   name: string
   platform: Platform
-  online: boolean
   self: boolean
   projects: HostTargetProject[]
   /** Extra non-project folders authorized for the Bot on this computer (populated when filtered for a Bot). */
@@ -2572,29 +2595,6 @@ export function botSessionTitle(
 
 /** Controlled MCP self-management actions (always require user confirmation card). */
 export type BotChangeAction = 'create' | 'update' | 'delete' | 'role_edit'
-
-/** Snapshot of Bot fields shown on a confirmation card. */
-export interface BotCardFields {
-  name: string
-  handle: string
-  description: string
-  avatar: BotAvatar
-  agentId: AgentId
-  model: string | null
-  effort: string | null
-  grants?: BotGrant[]
-  authorizedHosts?: BotAuthorizedHost[]
-  unassignedTargetPolicy?: BotUnassignedTargetPolicy
-  targetMode?: BotTargetMode
-  targets: BotTargetRef[]
-  scope: PermissionScope
-  limits: BotLimits
-  /** Whether this Bot's new project work sessions default to appearing in outer Projects. */
-  showWorkInProjects?: boolean
-  roleMarkdown?: string
-  /** Delete action only: keep historical work sessions as normal project sessions (default true). */
-  keepSessions?: boolean
-}
 
 /** Why the host refused a Bot change, when it is one a card can word itself. */
 export type BotChangeFailReason =
@@ -2819,6 +2819,8 @@ export type BotRemoteCall =
       from?: FromSession
       /** How the work delivers its change, which the session there is told as on the home computer. */
       context?: string
+      /** The Bot's skills and servers; a computer too old to read it gives the session all of its own. */
+      tools?: BotToolSet
     }
   | { kind: 'check_folder'; hostId: string; path: string }
   | ({
@@ -2910,6 +2912,8 @@ export type BotRemoteAnswer =
       /** `unsure`: a message sent again did not go, since its computer cannot tell a repeat. */
       code: 'offline' | 'timeout' | 'not_found' | 'outdated' | 'unsure' | 'failed'
       message: string
+      /** No answer came because macOS paused the app that holds the connections. */
+      paused?: true
       /** The computer was not connected, so the call never left this one. */
       unsent?: true
     }
@@ -4437,7 +4441,7 @@ export function filterAuthorizedTargets(
     const allowedKeys = new Set(
       rule.projects.map((proj) => normalizeBotProjectPath(proj.path, host.platform)),
     )
-    if (host.hostId === null || host.online || host.projects.length > 0) {
+    if (host.hostId === null || hostReachable(host) || host.projects.length > 0) {
       const projects = host.projects.filter((proj) =>
         allowedKeys.has(normalizeBotProjectPath(proj.path, host.platform)),
       )
@@ -4629,7 +4633,7 @@ export function resolveAuthorizedTarget(
       const enclosing = findDeepestStrictEnclosing(hostInfo.projects)
       return enclosing ? { kind: 'authorized', project: enclosing } : { kind: 'none' }
     }
-    if (targetHostId === null || hostInfo.online || hostInfo.projects.length > 0) {
+    if (targetHostId === null || hostReachable(hostInfo) || hostInfo.projects.length > 0) {
       const enclosing = findDeepestStrictEnclosing(hostInfo.projects)
       if (!enclosing) return { kind: 'none' }
       const enclosingKey = normalizeBotProjectPath(enclosing.path, hostInfo.platform)
@@ -4707,11 +4711,11 @@ export function resolveAuthorizedTarget(
     if (enclosingProject.kind === 'authorized') {
       return matchInheritedProjectSubdir(enclosingProject.project)
     }
-    if (targetHostId !== null && !hostInfo.online && hostInfo.projects.length === 0) {
+    if (targetHostId !== null && !hostReachable(hostInfo) && !hostInfo.projects.length) {
       return {
         ok: false,
         code: 'host_offline_unknown',
-        reason: `Remote computer "${hostInfo.name}" is offline and its registered project list is unavailable.`,
+        reason: `Remote computer "${hostInfo.name}" ${hostInfo.stale ? 'cannot be asked right now' : 'is offline'} and its registered project list is unavailable.`,
         host: hostInfo,
       }
     }
@@ -4742,7 +4746,8 @@ export function resolveAuthorizedTarget(
         matchedRegisteredProject: enclosingProject.project,
       }
     }
-    if ((targetHostId === null || hostInfo.online || hostInfo.projects.length > 0) && !matched) {
+    const listed = targetHostId === null || hostReachable(hostInfo) || hostInfo.projects.length > 0
+    if (listed && !matched) {
       return {
         ok: false,
         code: 'project_unregistered',
@@ -4759,7 +4764,7 @@ export function resolveAuthorizedTarget(
     }
   }
 
-  if (targetHostId === null || hostInfo.online || hostInfo.projects.length > 0) {
+  if (targetHostId === null || hostReachable(hostInfo) || hostInfo.projects.length > 0) {
     if (!matched) {
       const extraVerdict = matchExtraFolder()
       if (extraVerdict) return extraVerdict
@@ -5050,42 +5055,6 @@ export function normalizeBotLimits(partial?: Partial<BotLimits>): BotLimits {
     ),
     ...(inactivityLimitMinutes !== null ? { inactivityLimitMinutes } : {}),
   }
-}
-
-/** Validates a BotCardFields snapshot used by thread entries and MCP tools. */
-export function isBotCardFields(value: unknown): value is BotCardFields {
-  if (typeof value !== 'object' || value === null) return false
-  const o = value as Record<string, unknown>
-  return (
-    typeof o.name === 'string' &&
-    o.name.length > 0 &&
-    o.name.length <= BOT_NAME_CHARS &&
-    isBotHandle(o.handle) &&
-    typeof o.description === 'string' &&
-    o.description.length <= BOT_DESCRIPTION_CHARS &&
-    isBotAvatar(o.avatar) &&
-    isAgentId(o.agentId) &&
-    (o.model === null || typeof o.model === 'string') &&
-    (o.effort === null || typeof o.effort === 'string') &&
-    (o.grants === undefined ||
-      (Array.isArray(o.grants) &&
-        o.grants.length <= BOT_MAX_GRANTS &&
-        o.grants.every(isBotGrant))) &&
-    (o.authorizedHosts === undefined ||
-      (Array.isArray(o.authorizedHosts) &&
-        o.authorizedHosts.length <= BOT_MAX_AUTHORIZED_HOSTS &&
-        o.authorizedHosts.every(isBotAuthorizedHost))) &&
-    (o.unassignedTargetPolicy === undefined ||
-      isBotUnassignedTargetPolicy(o.unassignedTargetPolicy)) &&
-    (o.targetMode === undefined || isBotTargetMode(o.targetMode)) &&
-    Array.isArray(o.targets) &&
-    o.targets.length <= BOT_MAX_TARGETS &&
-    o.targets.every(isBotTargetRef) &&
-    isPermissionScope(o.scope) &&
-    isBotLimits(o.limits) &&
-    (o.roleMarkdown === undefined || typeof o.roleMarkdown === 'string') &&
-    (o.keepSessions === undefined || typeof o.keepSessions === 'boolean')
-  )
 }
 
 /** Extracts the target Bot handle and remaining text from a leading `@handle` message. */
