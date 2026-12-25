@@ -14,7 +14,7 @@ use gpui_component::{
 
 use crate::{
     Page, Workbench,
-    layout::{BAND, GAP, HEADER},
+    layout::{GAP, HEADER},
     ui::{Theme, col, icon, row},
 };
 
@@ -421,7 +421,7 @@ impl Workbench {
         };
         let left = raw_left.clamp(16., (w - card_w - 16.).max(16.));
         let top = if self.page == Page::Chat && frame.content > 0. {
-            BAND + GAP + cell.map_or(0., |r| r.top().as_f32()) + HEADER + 10.
+            cell.map_or(0., |r| r.top().as_f32()) + HEADER + 10.
         } else {
             (h * 0.14).clamp(16., 100.)
         };
@@ -506,7 +506,7 @@ impl Workbench {
 
         let status_strip =
             self.build_outline_status_strip(active, &locator, live_notice, truncated, cx);
-        let bottom = cell.map_or(h, |r| BAND + GAP + r.bottom().as_f32());
+        let bottom = cell.map_or(h - GAP, |r| r.bottom().as_f32());
         let chrome_h = if status_strip.is_some() { 122. } else { 88. };
         let max_body_h = (bottom - top - chrome_h).clamp(80., 400.);
 

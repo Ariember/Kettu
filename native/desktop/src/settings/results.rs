@@ -190,14 +190,16 @@ impl Workbench {
     ) {
         if self.live.is_none() {
             self.prepare_hosting_preview();
-        } else if results.per_section[SectionId::Remote.index()] > 0 {
+        } else if results.per_section[SectionId::Remote.index()] > 0
+            || results.per_section[SectionId::Hosts.index()] > 0
+        {
             self.load_live_hosting(cx);
         }
         let t = self.theme;
         let status = self.live_hosts.incoming.snapshot.as_ref();
         let hosts = self.live_hosts.snapshot.as_ref();
         results.retain(|hit| {
-            hit.section != SectionId::Remote
+            !matches!(hit.section, SectionId::Remote | SectionId::Hosts)
                 || match hit.key {
                     "hosts.this-computer" => status.is_none(),
                     "remote.devices" => false,
@@ -269,6 +271,9 @@ impl Workbench {
             return;
         }
         self.settings.subpage = hit.subpage();
+        if hit.section == SectionId::Storage {
+            self.open_migration(window, cx);
+        }
         if let Some(item) = &hit.item {
             let id = &item.id;
             match hit.section {
@@ -307,7 +312,7 @@ impl Workbench {
                         self.open_live_memory_detail(scope, entry, cx);
                     }
                 }
-                SectionId::Remote if hit.key == "hosts.this-computer" => {
+                SectionId::Hosts | SectionId::Remote if hit.key == "hosts.this-computer" => {
                     self.flash_setting(hit.row_id, cx)
                 }
                 SectionId::Permissions => {

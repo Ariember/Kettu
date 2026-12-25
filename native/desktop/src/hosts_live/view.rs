@@ -1837,9 +1837,6 @@ impl Workbench {
         if let Some(relay_block) = render_relay_discovery_block(self, &snapshot, cx) {
             section = section.child(relay_block);
         }
-        if let Some(summary) = self.client_relay_summary(&snapshot, cx) {
-            section = section.child(summary);
-        }
         section = section
             .child(controls::group_head(
                 t,

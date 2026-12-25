@@ -6,10 +6,10 @@ mod model;
 use crate::{
     Page, Workbench,
     keys::matches_binding,
-    layout::HEADER,
+    layout::{CAPTION_ROOM, HAS_CAPTION_BUTTONS, HEADER},
     session::Session,
     sidebar,
-    ui::{self, Theme, icon, row},
+    ui::{self, Theme, col, icon, row},
 };
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DragMoveEvent, Empty, FontWeight, KeyDownEvent,
@@ -905,8 +905,7 @@ impl Workbench {
                 .layout
                 .frame(size.width.as_f32(), size.height.as_f32(), self.pane);
             (
-                window.mouse_position()
-                    - gpui::point(px(f.left), px(crate::layout::BAND + crate::layout::GAP)),
+                window.mouse_position() - gpui::point(px(f.left), px(0.)),
                 f.content,
                 f.height,
             )
@@ -931,9 +930,14 @@ impl Workbench {
         index: usize,
         pane_number: usize,
         width: f32,
+        edges: crate::shell::HeaderEdges,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let crate::shell::HeaderEdges {
+            cornered,
+            captioned,
+        } = edges;
         let t = self.theme;
         let focused = index == self.active;
         let pane = focused.then_some(self.pane).flatten();
@@ -944,12 +948,13 @@ impl Workbench {
             .map(str::to_owned);
         let can_right = self.can_open_new_session_in_split(false, window);
         let can_below = self.can_open_new_session_in_split(true, window);
+        let left_pad = self.header_left_padding(cornered, if width < 480. { 12. } else { 16. });
 
         let mut head = row()
             .h(px(HEADER))
             .flex_shrink_0()
             .gap(px(6.))
-            .pl(px(if width < 480. { 12. } else { 16. }))
+            .pl(px(left_pad))
             .pr(px(10.))
             .child(
                 row()
@@ -1097,6 +1102,9 @@ impl Workbench {
                     .child(icon("SidebarRightIcon", 14., t.c("text-secondary"))),
             );
         }
+        if captioned {
+            head = head.child(div().w(px(CAPTION_ROOM)).flex_shrink_0());
+        }
         head.into_any_element()
     }
 
@@ -1122,11 +1130,17 @@ impl Workbench {
             .on_drop(cx.listener(Self::drop_session))
             .on_drag_move::<Resize>(cx.listener(Self::drag_session_edge))
             .on_drop(cx.listener(Self::finish_resize_edge));
+        let window_cornered = self.layout.collapsed || self.layout.narrow;
+        let main_at_right_edge = self.pane.is_none() && HAS_CAPTION_BUTTONS;
         for leaf in leaves {
             let index = leaf.session;
             let active = self.active == index;
+            let top_row = leaf.y <= 0.5;
+            let cornered = top_row && leaf.x <= 1. && window_cornered;
+            let captioned = top_row && leaf.x + leaf.w >= w - 1. && main_at_right_edge;
             let width = (leaf.w - 2.).max(1.);
             let content_h = (leaf.h - HEADER - 2.).max(1.);
+            let header_w = if top_row { leaf.w } else { width };
             let pane_number = order
                 .iter()
                 .position(|&id| id == index)
@@ -1135,9 +1149,19 @@ impl Workbench {
                 && leaf.item.is_new_chat()
                 && self.sessions.get(index).is_some_and(Session::is_draft)
             {
-                self.new_chat_pane_header(index, pane_number, width, window, cx)
+                self.new_chat_pane_header(
+                    index,
+                    pane_number,
+                    header_w,
+                    crate::shell::HeaderEdges {
+                        cornered,
+                        captioned,
+                    },
+                    window,
+                    cx,
+                )
             } else {
-                self.session_header(index, width, cx)
+                self.session_header(index, header_w, cornered, captioned, cx)
             };
             let chat = self.chat(index, width, content_h, window, cx);
             let body = div()
@@ -1166,10 +1190,19 @@ impl Workbench {
                             ),
                     )
                 });
-            let sheet = ui::sheet(t)
-                .when(active && is_split, |s| s.border_color(t.c("border-strong")))
-                .child(header)
-                .child(body);
+            let sheet = if top_row {
+                col().size_full().min_w_0().min_h_0().child(header).child(
+                    ui::sheet(t)
+                        .flex_1()
+                        .when(active && is_split, |s| s.border_color(t.c("border-strong")))
+                        .child(body),
+                )
+            } else {
+                ui::sheet(t)
+                    .when(active && is_split, |s| s.border_color(t.c("border-strong")))
+                    .child(header)
+                    .child(body)
+            };
             container = container.child(
                 div()
                     .id(("session-pane", index))
@@ -1248,6 +1281,11 @@ impl Workbench {
             .when(vertical, |line| line.h_full().w(px(1.)))
             .when(!vertical, |line| line.w_full().h(px(1.)))
             .group_hover(group.clone(), move |style| style.bg(ink));
+        let (bar_top, bar_h) = if vertical && bar.y <= 0.5 {
+            (bar.y + HEADER, (bar.h - HEADER).max(0.))
+        } else {
+            (bar.y, bar.h)
+        };
         div()
             .id(("split-handle", index))
             .group(group)
@@ -1256,9 +1294,9 @@ impl Workbench {
             .items_center()
             .justify_center()
             .left(px(bar.x))
-            .top(px(bar.y))
+            .top(px(bar_top))
             .w(px(bar.w))
-            .h(px(bar.h))
+            .h(px(bar_h))
             .cursor(if vertical {
                 CursorStyle::ResizeColumn
             } else {

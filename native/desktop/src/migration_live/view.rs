@@ -7,8 +7,8 @@ use gpui::{AnyElement, Div, FontWeight, MouseButton, SharedString, Stateful, Win
 use crate::Workbench;
 use crate::settings::SectionId;
 use crate::settings::controls::{
-    PillTone, card, disabled_secondary_btn_small, first_group_head, group_head, page_header,
-    primary_btn_small, secondary_btn_small, status_pill,
+    PillTone, card, disabled_secondary_btn_small, group_head, primary_btn_small,
+    secondary_btn_small, status_pill,
 };
 use crate::ui::{Theme, col, icon, row};
 
@@ -140,73 +140,53 @@ struct WorkbenchRowProps {
 }
 
 impl Workbench {
-    pub(super) fn render_migration_page_body(
-        &mut self,
-        window: &mut Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
+    /// Renders the Import group embedded in Settings > Storage without the migrator cache row.
+    pub(crate) fn render_storage_import_group(&mut self, cx: &mut gpui::Context<Self>) -> Div {
+        if self.live.is_some() && self.services_ready() {
+            self.live_migration.rebind_row(self.active);
+            if !self.live_migration.loaded
+                && !self.live_migration.detecting
+                && self.live_migration.detect_error.is_none()
+            {
+                self.request_migration_detect(cx);
+            }
+        }
         let t = self.theme;
-        let narrow = window.viewport_size().width < px(720.);
+        let narrow = self.settings.narrow_page;
         let detecting = self.live_migration.detecting;
         let picking = self.live_migration.picking;
         let remote = self.is_remote_workspace();
 
-        let refresh_btn = secondary_btn_small(
-            t,
-            "migration-refresh-btn",
-            if detecting {
-                t.tr("Scanning…", "检测中…")
-            } else {
-                t.tr("Refresh", "刷新")
-            },
-            Some("RefreshIcon"),
-            cx,
-            |this, _, cx| {
-                if !this.live_migration.detecting {
-                    this.refresh_migration(cx);
-                }
-            },
-        );
-
-        let mut body = col()
-            .w_full()
-            .child(
-                row()
-                    .w_full()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(div().flex_1().min_w_0().child(page_header(
-                        t,
-                        t.tr("Import & Migration", "导入与迁移"),
-                        t.tr(
-                            "Bring projects, CLI sessions, and Bots into Kettu in read-only mode without modifying original folders.",
-                            "以只读方式将项目、CLI 历史会话与 Bot 迁入 Kettu，不改动原目录与原配置。",
-                        ),
-                    )))
-                    .child(refresh_btn),
-            );
-
-        if let Some(err) = self.live_migration.detect_error.clone() {
-            body = body.child(div().mt(px(16.)).child(notice_banner(
-                true,
-                t.tr("Detection failed", "目录检测失败"),
-                migration_error_label(&err, t),
+        let refresh_btn = self.live.is_some().then(|| {
+            secondary_btn_small(
                 t,
-            )));
-        }
+                "migration-refresh-btn",
+                if detecting {
+                    t.tr("Scanning…", "检测中…")
+                } else {
+                    t.tr("Refresh", "刷新")
+                },
+                Some("RefreshIcon"),
+                cx,
+                |this, _, cx| {
+                    if !this.live_migration.detecting {
+                        this.refresh_migration(cx);
+                    }
+                },
+            )
+            .into_any_element()
+        });
 
-        // Group 1: Migrate from other coding workbenches (Orca / T3 Code / Paseo)
         let primary = self.live_migration.primary_detected_source();
         let focused_source = self.live_migration.focused_source.clone();
-        let mut workbenches_card = card(t, false);
+        let mut import_card = card(t, false);
         for (idx, source_id) in ["orca", "t3", "paseo"].iter().enumerate() {
             let detected_item = self.live_migration.detected_source(source_id).cloned();
             let detected = detected_item.as_ref().is_some_and(|s| s.detected);
             let is_primary = primary == Some(*source_id);
             let focused = focused_source.as_deref() == Some(*source_id);
             let hint = detected_item.and_then(|s| s.summary_hint);
-            workbenches_card = workbenches_card.child(self.render_workbench_row(
+            import_card = import_card.child(self.render_workbench_row(
                 WorkbenchRowProps {
                     first: idx == 0,
                     source_id,
@@ -221,60 +201,36 @@ impl Workbench {
                 cx,
             ));
         }
-
-        body = body
-            .child(first_group_head(
-                t,
-                t.tr(
-                    "Migrate from other coding workbenches",
-                    "从其他编码工作台迁移",
-                ),
-                None,
-                None,
-                None,
-            ))
-            .child(workbenches_card);
-
-        // Group 2: Offline packages & standard folders
-        let offline_card =
-            card(t, false).child(self.render_offline_row(narrow, picking, remote, cx));
-        body = body
-            .child(group_head(
-                t,
-                t.tr("Offline packages & standard folders", "离线包与标准目录"),
-                None,
-                None,
-                None,
-            ))
-            .child(offline_card);
-
-        // Group 3: Local CLI sessions & other settings
-        let cli_and_other_card = card(t, false)
-            .child(self.render_cli_sessions_nav_row(narrow, cx))
+        import_card = import_card
+            .child(self.render_offline_row(false, narrow, picking, remote, cx))
+            .child(self.render_cli_sessions_nav_row(false, narrow, cx))
             .child(self.render_other_settings_row(narrow, cx));
-        body = body
-            .child(group_head(
-                t,
-                t.tr(
-                    "Local CLI sessions & other settings",
-                    "本机 CLI 会话与其他配置",
-                ),
-                None,
-                None,
-                None,
-            ))
-            .child(cli_and_other_card);
 
-        // Group 4: On-demand migrator cache
-        let cache_card = card(t, false).child(self.render_cache_row(narrow, cx));
-        body.child(group_head(
+        let mut section = col().child(group_head(
             t,
-            t.tr("On-demand migrator cache", "按需迁移器缓存"),
+            t.setting("storage.groups.import"),
             None,
-            None,
-            None,
-        ))
-        .child(cache_card)
+            refresh_btn,
+            Some(t.setting("storage.import.description")),
+        ));
+        if let Some(err) = self.live_migration.detect_error.clone() {
+            section = section.child(div().mt(px(12.)).child(notice_banner(
+                true,
+                t.tr("Detection failed", "目录检测失败"),
+                migration_error_label(&err, t),
+                t,
+            )));
+        }
+        section.child(import_card)
+    }
+
+    /// Renders the on-demand migrator cache row for Settings > Storage's space section.
+    pub(crate) fn render_storage_migration_cache_row(
+        &self,
+        first: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Stateful<Div> {
+        self.render_cache_row(first, self.settings.narrow_page, cx)
     }
 
     fn render_workbench_row(
@@ -450,6 +406,7 @@ impl Workbench {
 
     fn render_offline_row(
         &self,
+        first: bool,
         narrow: bool,
         picking: bool,
         remote: bool,
@@ -578,7 +535,7 @@ impl Workbench {
             inner.id("migration-offline"),
             "migration-offline",
             t,
-            true,
+            first,
             t.tr(
                 "Import standard migration folder or Bot export (.zip)",
                 "导入标准迁移目录或 Bot 导出包",
@@ -588,6 +545,7 @@ impl Workbench {
 
     fn render_cli_sessions_nav_row(
         &self,
+        first: bool,
         narrow: bool,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
@@ -649,7 +607,7 @@ impl Workbench {
                 item,
                 "migration-cli-sessions",
                 t,
-                true,
+                first,
                 t.tr("Import local CLI sessions", "导入本机 CLI 会话"),
             )
             .into_any_element()
@@ -777,7 +735,12 @@ impl Workbench {
         )
     }
 
-    fn render_cache_row(&self, narrow: bool, cx: &mut gpui::Context<Self>) -> Stateful<Div> {
+    fn render_cache_row(
+        &self,
+        first: bool,
+        narrow: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Stateful<Div> {
         let t = self.theme;
         let cache = &self.live_migration.cache;
         let checking = self.live_migration.checking_cache;
@@ -914,7 +877,7 @@ impl Workbench {
             inner.id("migration-cache"),
             "migration-cache",
             t,
-            true,
+            first,
             t.tr("On-demand migrator cache", "按需迁移器缓存"),
         )
     }

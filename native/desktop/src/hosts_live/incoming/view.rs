@@ -937,8 +937,15 @@ impl Workbench {
             section = section.child(render_devices(self, s, cx));
         }
         if s.enabled {
+            section = section.child(self.render_hosting_pools(s, cx));
+        }
+        if let Some(hosts_snapshot) = self.live_hosts.snapshot.clone()
+            && let Some(summary) = self.client_relay_summary(&hosts_snapshot, cx)
+        {
+            section = section.child(summary);
+        }
+        if s.enabled {
             section = section
-                .child(self.render_hosting_pools(s, cx))
                 .child(self.render_direct(s, cx))
                 .child(self.render_hosted_data(s, cx))
                 .child(self.render_remote_permissions(s, cx));

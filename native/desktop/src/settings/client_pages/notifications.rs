@@ -701,6 +701,58 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
         )
         .child(group_head(
             t,
+            t.setting("notifications.groups.inSession"),
+            None,
+            None,
+            None,
+        ))
+        .child(
+            card(t, false)
+                .child(setting_row(
+                    t,
+                    "conv-cache-drop",
+                    flashed,
+                    true,
+                    t.setting("general.promptCacheDropNotice.name"),
+                    Some(t.setting("general.promptCacheDropNotice.description")),
+                    switch_btn(
+                        t,
+                        "sw-cache-drop",
+                        this.settings.prompt_cache_drop_notice,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.prompt_cache_drop_notice =
+                                !this.settings.prompt_cache_drop_notice;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(setting_row(
+                    t,
+                    "conv-cache-notice",
+                    flashed,
+                    false,
+                    t.setting("conversation.promptCacheExpiryNotice.name"),
+                    Some(t.setting("conversation.promptCacheExpiryNotice.description")),
+                    switch_btn(
+                        t,
+                        "sw-cache-notice",
+                        this.settings.prompt_cache_notices,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.prompt_cache_notices =
+                                !this.settings.prompt_cache_notices;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                )),
+        )
+        .child(group_head(
+            t,
             t.setting("notifications.groups.how"),
             None,
             None,

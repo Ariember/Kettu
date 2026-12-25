@@ -20,7 +20,7 @@ mod select;
 mod shortcuts_page;
 pub(crate) mod sounds;
 pub(crate) mod update_preferences;
-mod usage;
+pub(crate) mod usage;
 pub(crate) mod workflows;
 
 use gpui::{
@@ -37,7 +37,7 @@ use crate::{
 pub(crate) use appearance::themes;
 pub(crate) use appearance::{
     AppIcon, EffortOptions, SidebarPage, Toolbar, ToolbarItem, TrayStyle, effort_control,
-    effort_glow, font_picker,
+    effort_glow,
 };
 pub(crate) use bots::BotPolicy;
 use catalog::{
@@ -1291,7 +1291,7 @@ impl Workbench {
         }
 
         let t = self.theme;
-        let layout = SettingsLayout::new(width, height, crate::layout::BAND);
+        let layout = SettingsLayout::new(width, height, crate::layout::TITLE_ROW);
         let right_w = layout.content_width;
         let narrow_page = right_w <= 600.;
         self.settings.narrow_page = narrow_page;
@@ -1382,7 +1382,9 @@ impl Workbench {
             && matches!(
                 current,
                 SectionId::Account
+                    | SectionId::Hosts
                     | SectionId::Remote
+                    | SectionId::SshServers
                     | SectionId::Providers
                     | SectionId::Permissions
                     | SectionId::Updates
@@ -2064,7 +2066,7 @@ impl Workbench {
                 this.live_ssh.close_page();
                 this.leave_settings_archives(cx);
                 this.settings.open_section(sec);
-                if sec == SectionId::Migration {
+                if sec == SectionId::Storage && this.settings.host_scope.is_none() {
                     this.open_migration(window, cx);
                 }
                 cx.notify();
@@ -2127,15 +2129,18 @@ impl Workbench {
         match self.settings.section {
             SectionId::General => client_pages::render_general_page(self, cx),
             SectionId::Appearance => client_pages::render_appearance_page(self, window, cx),
-            SectionId::Conversation => client_pages::render_conversation_page(self, cx),
+            SectionId::Layout => appearance::render_layout_page(self, window, cx),
+            SectionId::Conversation => {
+                client_pages::render_conversation_page(self, title_input, window, cx)
+            }
             SectionId::Notifications => client_pages::render_notifications_page(self, cx),
             SectionId::Shortcuts => render_shortcuts_page(self, window, cx),
+            SectionId::Browser => local::browser(self, cx),
             SectionId::Account if self.settings.subpage == Some(SubPage::CloudSync) => {
                 self.render_live_cloud_sync(cx)
             }
             SectionId::Account => self.render_live_account(cx),
-            SectionId::Browser => local::browser(self, cx),
-            SectionId::Remote => self.render_live_access_settings(window, cx),
+            SectionId::Hosts => self.render_live_hosts_settings(window, cx),
             SectionId::Agents => {
                 agents_page::render_preview_agents_page(self, title_input, window, cx)
             }
@@ -2144,13 +2149,12 @@ impl Workbench {
             SectionId::Providers => self.render_live_providers_settings(window, cx),
             SectionId::Memory => self.render_live_memory_settings(window, cx),
             SectionId::Workflows => workflows::render(self, window, cx),
-            SectionId::Bots => bots::render(self, window, cx),
             SectionId::Devtools => local::devtools::render(self, window, cx),
-            SectionId::Permissions => host_pages::render_permissions_page(self, cx),
             SectionId::Artifacts => host_pages::render_artifacts_page(self, cx),
-            SectionId::Usage => usage::render(self, cx),
-            SectionId::Migration => self.render_migration_settings_section(window, cx),
-            SectionId::Storage => host_pages::render_storage_page(self, cx),
+            SectionId::Remote => self.render_live_access_settings(window, cx),
+            SectionId::SshServers => self.render_live_ssh_section(window, cx),
+            SectionId::Permissions => host_pages::render_permissions_page(self, cx),
+            SectionId::Storage => host_pages::render_storage_page(self, window, cx),
             SectionId::Advanced => local::system::advanced(self, window, cx),
             SectionId::Updates => local::system::updates(self, cx),
             SectionId::About => local::system::about(self, cx),
@@ -2269,7 +2273,7 @@ mod tests {
     #[test]
     fn escape_returns_to_the_host_button_without_leaving_the_section() {
         let mut settings = Settings {
-            section: SectionId::Remote,
+            section: SectionId::Agents,
             host_picker_open: true,
             ..Settings::default()
         };
@@ -2278,8 +2282,8 @@ mod tests {
             SettingsEscape::FocusHostPicker
         );
         assert!(!settings.host_picker_open);
-        assert_eq!(settings.section, SectionId::Remote);
-        assert_eq!(nav_index(SectionId::Remote), HOST_PICKER_INDEX + 1);
+        assert_eq!(settings.section, SectionId::Agents);
+        assert_eq!(nav_index(SectionId::Agents), HOST_PICKER_INDEX + 1);
         assert_eq!(settings.escape_action(false), SettingsEscape::Dismiss);
     }
 

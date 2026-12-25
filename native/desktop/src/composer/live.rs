@@ -131,7 +131,7 @@ impl Workbench {
         } else {
             (vp_w - crate::layout::GAP).max(left)
         };
-        let top = crate::layout::BAND + crate::layout::GAP;
+        let top = crate::layout::TITLE_ROW;
         let bottom = (vp_h - crate::layout::GAP).max(top);
         model::RectF::new(left, top, right, bottom)
     }

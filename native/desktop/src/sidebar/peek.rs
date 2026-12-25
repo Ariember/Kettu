@@ -1,6 +1,6 @@
 //! Matches features/shell/sidebar-peek.ts. Peeking never changes the layout
 //! columns, so the conversation stays anchored while the pointer is moving.
-use crate::{Workbench, layout::BAND};
+use crate::Workbench;
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Task, Window, div, prelude::*, px,
 };
@@ -196,7 +196,7 @@ impl Workbench {
         let panel = div()
             .id("sidebar-peek")
             .absolute()
-            .top(px(BAND))
+            .top_0()
             .left_0()
             .bottom_0()
             .occlude()

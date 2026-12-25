@@ -1712,23 +1712,6 @@ impl Workbench {
         }
     }
 
-    /// Renders Settings › Import & Migration page body for embedding inside `settings.rs`'s
-    /// scrolling container (without nested scrollbars).
-    pub(crate) fn render_migration_settings_section(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        self.live_migration.rebind_row(self.active);
-        if !self.live_migration.loaded
-            && !self.live_migration.detecting
-            && self.live_migration.detect_error.is_none()
-        {
-            self.request_migration_detect(cx);
-        }
-        self.render_migration_page_body(window, cx)
-    }
-
     /// Renders active Migration Wizard, Import Bot, or CLI Session Import 2.0 modal overlay
     /// full-bleed inside the Settings window.
     pub(crate) fn migration_dialog_overlay(

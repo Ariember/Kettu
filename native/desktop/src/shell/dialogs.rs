@@ -2,7 +2,7 @@ mod history;
 mod menu;
 mod shortcuts;
 
-use crate::{Session, Workbench, actions::Overlay, layout::BAND, search::Mode, ui::row};
+use crate::{Session, Workbench, actions::Overlay, search::Mode, ui::row};
 use gpui::{
     AnyElement, Context, Empty, FontWeight, KeyDownEvent, MouseButton, Window, div, prelude::*, px,
 };
@@ -44,7 +44,7 @@ impl Workbench {
             .id("overlay-shade")
             .occlude()
             .when(!is_menu, |s| {
-                s.top(px(BAND)).bg(if overlay == Overlay::Settings {
+                s.bg(if overlay == Overlay::Settings {
                     t.c("scrim")
                 } else {
                     t.c("shell-scrim")

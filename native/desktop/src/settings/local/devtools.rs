@@ -9,14 +9,9 @@ use gpui_component::{
 use super::controls::{GITHUB_CLI_URL, open_public_url};
 use crate::{
     Workbench,
-    settings::{
-        SubPage,
-        controls::{
-            PillTone, card, first_group_head, ghost_btn, group_head, inline_select_menu,
-            page_header, secondary_btn, segmented, select_trigger, setting_block_row, setting_row,
-            status_pill, switch_btn,
-        },
-        font_picker,
+    settings::controls::{
+        PillTone, card, first_group_head, ghost_btn, group_head, inline_select_menu, page_header,
+        secondary_btn, select_trigger, setting_row, status_pill, switch_btn,
     },
     settings_live::developer::{CliState, GitTools, PathKind},
     ui::{col, row},
@@ -27,18 +22,11 @@ pub(in crate::settings) fn render(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    if matches!(
-        this.settings.subpage,
-        Some(SubPage::SshServers | SubPage::SshCredentials | SubPage::SshAudit)
-    ) {
-        return this.render_live_ssh_section(window, cx);
-    }
-
     this.ensure_developer_loaded(cx);
     let t = this.theme;
-    let git = git_group(this, cx);
-    let worktrees = worktree_group(this, window, cx);
-    let terminal = terminal_group(this, window, cx);
+    let git = git_group(this, window, cx);
+    let worktrees = worktree_group(this, cx);
+    let terminal = terminal_group(this, cx);
     col()
         .child(page_header(
             t,
@@ -47,7 +35,7 @@ pub(in crate::settings) fn render(
         ))
         .child(first_group_head(
             t,
-            t.setting("sections.git"),
+            t.setting("git.groups.gitAndGithub"),
             None,
             None,
             Some(t.setting("pages.git")),
@@ -62,12 +50,48 @@ pub(in crate::settings) fn render(
         ))
         .child(worktrees)
         .child(terminal)
-        .child(this.render_live_ssh_section(window, cx))
 }
 
-fn git_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+fn git_group(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
+    let input = autofix_input(this, window, cx);
     let state = this.settings.row_state();
+    let invalid = this.settings.autofix_invalid;
+    let autofix = row()
+        .gap(px(8.))
+        .when(invalid, |el| {
+            el.child(
+                crate::ui::test_target(div(), "developer-autofix-invalid")
+                    .max_w(px(160.))
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("danger"))
+                    .child(
+                        t.setting("git.autoFixMaxFailures.invalid")
+                            .replace("{{min}}", "1")
+                            .replace("{{max}}", "20"),
+                    ),
+            )
+        })
+        .child(
+            crate::ui::test_target(row(), "developer-autofix-input")
+                .w(px(90.))
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .bg(t.c("bg-surface"))
+                .border_1()
+                .border_color(t.c(if invalid { "danger" } else { "border-default" }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Input::new(&input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .px_0()
+                        .py_0()
+                        .w_full(),
+                ),
+        );
     let dev = &this.live_settings.developer;
     let pending = |id, cx: &mut Context<Workbench>| {
         if this.live.is_none() {
@@ -166,6 +190,15 @@ fn git_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     cx.notify();
                 },
             ),
+        ))
+        .child(setting_row(
+            t,
+            "devtools-autofix",
+            state,
+            false,
+            t.setting("git.autoFixMaxFailures.name"),
+            Some(t.setting("git.autoFixMaxFailures.description")),
+            autofix,
         ))
 }
 
@@ -419,9 +452,8 @@ fn autofix_input(
     input
 }
 
-fn worktree_group(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Div {
+fn worktree_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
-    let input = autofix_input(this, window, cx);
     let state = this.settings.row_state();
     let options = [
         (
@@ -442,42 +474,6 @@ fn worktree_group(this: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
     ];
     let current = this.settings.new_session_workspace;
     let menu = "select-devtools-workspace";
-    let invalid = this.settings.autofix_invalid;
-    let editor = row()
-        .gap(px(8.))
-        .when(invalid, |el| {
-            el.child(
-                crate::ui::test_target(div(), "developer-autofix-invalid")
-                    .max_w(px(160.))
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("danger"))
-                    .child(
-                        t.setting("git.autoFixMaxFailures.invalid")
-                            .replace("{{min}}", "1")
-                            .replace("{{max}}", "20"),
-                    ),
-            )
-        })
-        .child(
-            crate::ui::test_target(row(), "developer-autofix-input")
-                .w(px(90.))
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .bg(t.c("bg-surface"))
-                .border_1()
-                .border_color(t.c(if invalid { "danger" } else { "border-default" }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Input::new(&input)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .px_0()
-                        .py_0()
-                        .w_full(),
-                ),
-        );
     card(t, false)
         .child(setting_row(
             t,
@@ -517,85 +513,11 @@ fn worktree_group(this: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
             Some(t.setting("git.worktreeRoot.description")),
             path_picker(this, PathKind::Worktree, cx),
         ))
-        .child(setting_row(
-            t,
-            "devtools-autofix",
-            state,
-            false,
-            t.setting("git.autoFixMaxFailures.name"),
-            Some(t.setting("git.autoFixMaxFailures.description")),
-            editor,
-        ))
 }
 
-fn terminal_group(this: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Div {
+fn terminal_group(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
-    let family = font_picker(
-        this,
-        "terminal-font-picker",
-        this.settings.terminal_font_family.clone(),
-        t.setting("terminal.fontFamily.default"),
-        window,
-        cx,
-        |this, font, _, cx| {
-            this.settings.terminal_font_family = font;
-            this.sync_live_settings(cx);
-            cx.notify();
-        },
-    );
     let state = this.settings.row_state();
-    let font_size = this.settings.terminal_font_size;
-    let size = segmented(
-        t,
-        "seg-term-size",
-        font_size,
-        &[(12u8, "12"), (13, "13"), (14, "14")],
-        cx,
-        |this, size, _, cx| {
-            this.settings.terminal_font_size = size;
-            this.sync_live_settings(cx);
-            cx.notify();
-        },
-    );
-    let preview = col()
-        .py(px(10.))
-        .px(px(12.))
-        .rounded(px(8.))
-        .overflow_hidden()
-        .bg(t.c("settings-term-bg"))
-        .font_family(this.settings.terminal_family())
-        .text_color(t.c("settings-term-ink"))
-        .text_size(px(font_size.into()))
-        .line_height(px(f32::from(font_size) * 1.6))
-        .child(
-            row()
-                .whitespace_nowrap()
-                .child(
-                    div()
-                        .text_color(t.c("settings-term-path"))
-                        .child("~/code/kettu "),
-                )
-                .child(div().text_color(t.c("settings-term-branch")).child("main "))
-                .child("$ pnpm vitest run src/usage"),
-        )
-        .child(
-            row()
-                .whitespace_nowrap()
-                .child(div().text_color(t.c("settings-term-ok")).child("✓ "))
-                .child("29 passed ")
-                .child(
-                    div()
-                        .text_color(t.c("settings-term-faint"))
-                        .child("(1.18s)"),
-                ),
-        )
-        .when(this.settings.terminal_font_family.is_some(), |el| {
-            el.child(
-                div()
-                    .text_color(t.c("settings-term-faint"))
-                    .child("\u{e0a0} \u{f07b} \u{f121}"),
-            )
-        });
     col()
         .child(group_head(
             t,
@@ -617,35 +539,6 @@ fn terminal_group(this: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
             }),
             path_picker(this, PathKind::Shell, cx),
         )))
-        .child(group_head(
-            t,
-            t.setting("terminal.groups.display"),
-            None,
-            None,
-            None,
-        ))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "devtools-font",
-                    state,
-                    true,
-                    t.setting("terminal.fontFamily.name"),
-                    Some(t.setting("terminal.fontFamily.description")),
-                    family,
-                ))
-                .child(setting_block_row(
-                    t,
-                    ("devtools-terminal", state, false),
-                    (
-                        t.setting("terminal.fontSize.name"),
-                        Some(t.setting("terminal.fontSize.description")),
-                    ),
-                    Some(size.into_any_element()),
-                    preview,
-                )),
-        )
         .when(!cfg!(target_os = "macos"), |el| {
             el.child(group_head(
                 t,

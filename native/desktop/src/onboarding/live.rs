@@ -169,8 +169,8 @@ fn onboarding_migration_copy(sources: &[&str], t: Theme) -> Option<(String, &'st
         format!("{tools} detected on this computer")
     };
     let description = t.tr(
-        "Bring projects, sessions and Bots read-only now or later in Settings › Import & Migration.",
-        "可现在或稍后在「设置 › 导入与迁移」里只读带入项目、历史会话与 Bot。",
+        "Bring projects, sessions and Bots read-only now or later in Settings › Storage.",
+        "可现在或稍后在「设置 › 存储」里只读带入项目、历史会话与 Bot。",
     );
     Some((title, description))
 }
@@ -319,7 +319,7 @@ impl Workbench {
         self.live_settings.onboarding.completed_locally = true;
         self.finish_onboarding(window, cx);
         self.settings
-            .open_section(crate::settings::SectionId::Migration);
+            .open_section(crate::settings::SectionId::Storage);
         self.navigate(crate::Page::Settings, window, cx);
         self.open_migration(window, cx);
         self.live_migration.focus_source(primary_source);

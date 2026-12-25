@@ -1,18 +1,25 @@
-use gpui::{AnyElement, Context, Div, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Div, Entity, KeyDownEvent, Role, Stateful, Window, div, prelude::*, px,
+};
+use gpui_component::input::{Input, InputState};
 
 use crate::{
     Workbench,
     session_controls::IDLE_ARCHIVE_DAYS,
+    settings_live::{LightAgentModels, LightModelChoice, LiveSettingsChoice},
     ui::{Theme, col, icon, row},
 };
 
 use super::{
-    CloseBehavior, LanguagePref,
+    CloseBehavior, LanguagePref, ThinkingModelPref,
+    agents_page::{agent_mark, preview_models_for},
     controls::{
         card, cn_flag, first_group_head, group_head, inline_select_menu,
         inline_select_menu_enabled, inline_select_menu_lead, page_header, secondary_btn_small,
-        segmented, select_trigger, select_trigger_lead, setting_row, switch_btn, us_flag,
+        segmented, select_trigger, select_trigger_lead, setting_block_row, setting_row, switch_btn,
+        us_flag,
     },
+    select,
 };
 
 fn language_lead_mark(t: Theme, pref: LanguagePref) -> AnyElement {
@@ -75,6 +82,12 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
             None,
         ),
     ];
+
+    let pinned = this.sidebar.window_pinned;
+    let pin_description = t.setting("appearance.alwaysOnTop.description").replace(
+        "{{shortcut}}",
+        &this.settings.shortcuts.label("toggleAlwaysOnTop"),
+    );
 
     let startup_card = card(t, false)
         .child(setting_row(
@@ -149,8 +162,20 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
                 },
             ),
         ));
-    let startup_card = if cfg!(target_os = "macos") {
-        startup_card.child(setting_row(
+
+    let window_card = card(t, false).child(setting_row(
+        t,
+        "appearance-always-on-top",
+        flashed,
+        true,
+        t.setting("appearance.alwaysOnTop.name"),
+        Some(&pin_description),
+        switch_btn(t, "sw-always-top", pinned, false, cx, |this, window, cx| {
+            this.toggle_pin(window, cx)
+        }),
+    ));
+    let window_card = if cfg!(target_os = "macos") {
+        window_card.child(setting_row(
             t,
             "general-keep-tray",
             flashed,
@@ -170,7 +195,7 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
             ),
         ))
     } else {
-        startup_card
+        window_card
             .child(setting_row(
                 t,
                 "general-close-window",
@@ -208,7 +233,7 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
                 ))
             })
     };
-    let startup_card = startup_card.child(setting_row(
+    let window_card = window_card.child(setting_row(
         t,
         "general-confirm-quit",
         flashed,
@@ -287,6 +312,14 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
             None,
         ))
         .child(startup_card)
+        .child(group_head(
+            t,
+            t.setting("general.groups.window"),
+            None,
+            None,
+            None,
+        ))
+        .child(window_card)
         .when(remote_locks_tray, |page| {
             page.child(
                 div()
@@ -312,6 +345,8 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
 }
 
 pub(crate) use super::appearance::render_appearance_page;
+#[allow(unused_imports)]
+pub(crate) use super::appearance::render_layout_page;
 
 pub(super) fn sidebar_page_pill_visible(idx: usize, live: bool) -> bool {
     let page = crate::sidebar::SIDEBAR_PAGES[idx];
@@ -330,9 +365,656 @@ fn thinking_mode_options(t: Theme) -> [(usize, &'static str); 2] {
     ]
 }
 
-pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
+struct ThinkingAgent {
+    id: String,
+    name: String,
+    disabled: bool,
+    can_be_light_task: bool,
+    models: Vec<LiveSettingsChoice>,
+}
+
+fn thinking_agents(this: &Workbench) -> Vec<ThinkingAgent> {
+    if this.live.is_some() {
+        this.live_settings
+            .agents_overview
+            .as_ref()
+            .map(|overview| {
+                overview
+                    .agents
+                    .iter()
+                    .map(|a| ThinkingAgent {
+                        id: a.id.clone(),
+                        name: a.name.clone(),
+                        disabled: a.disabled,
+                        can_be_light_task: a.can_be_light_task,
+                        models: a.models.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        this.settings
+            .preview_agents
+            .iter()
+            .map(|p| ThinkingAgent {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                disabled: p.disabled,
+                can_be_light_task: !p.disabled,
+                models: preview_models_for(p.harness_id),
+            })
+            .collect()
+    }
+}
+
+fn prepare_thinking_models(this: &mut Workbench, live: bool, cx: &mut Context<Workbench>) {
+    if live
+        && this.live_settings.agents_overview.is_none()
+        && this.live_settings.agents_overview_token.is_none()
+        && !this.live_settings.agents_overview_failed
+    {
+        this.refresh_live_agents_overview(cx);
+    }
+    let open = this
+        .settings
+        .open_menu
+        .filter(|id| *id == "menu-thinking-model");
+    let pinned = matches!(
+        this.settings.thinking_translation_model,
+        ThinkingModelPref::Pinned { .. }
+    );
+    let state = &mut this.live_settings.agents_extra.light;
+    let changed = state.menu != open;
+    if changed {
+        state.menu = open;
+        state.agent = None;
+        state.items.clear();
+        state.owner = None;
+    }
+    let read = changed && open.is_some();
+    let initial =
+        pinned && state.sources.is_none() && state.pending.is_none() && state.error.is_none();
+    if live && (read || initial) {
+        this.read_light_models(read, cx);
+    }
+}
+
+fn thinking_pinned(this: &Workbench) -> Option<(&str, &str)> {
+    match &this.settings.thinking_translation_model {
+        ThinkingModelPref::Pinned { agent_id, model } => Some((agent_id, model)),
+        ThinkingModelPref::Follow => None,
+    }
+}
+
+fn choose_thinking_model(
+    this: &mut Workbench,
+    pinned: Option<(String, String)>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    this.settings.thinking_translation_model = match pinned {
+        Some((agent_id, model)) => ThinkingModelPref::Pinned { agent_id, model },
+        None => ThinkingModelPref::Follow,
+    };
+    this.settings.open_menu = None;
+    this.settings.select_anchor.restore_focus(window, cx);
+    this.sync_live_settings(cx);
+    cx.notify();
+}
+
+fn show_thinking_agent(
+    this: &mut Workbench,
+    id: &str,
+    count: usize,
+    focus: Option<usize>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let state = &mut this.live_settings.agents_extra.light;
+    if state.agent.as_deref() != Some(id) || state.items.len() != count {
+        state.owner = window.focused(cx);
+        state.agent = Some(id.to_owned());
+        state.items = (0..count).map(|_| cx.focus_handle()).collect();
+        state.scroll = gpui::ScrollHandle::new();
+        cx.notify();
+    }
+    if let Some(item) = focus
+        && let Some(handle) = state.items.get(item)
+    {
+        handle.focus(window, cx);
+        let scroll = state.scroll.clone();
+        window.on_next_frame(move |window, _| {
+            scroll.scroll_to_item(item);
+            window.refresh();
+        });
+    }
+}
+
+fn thinking_model_option(
+    t: Theme,
+    id: (&'static str, usize),
+    label: &str,
+    active: bool,
+) -> Stateful<Div> {
+    let base = row();
+    #[cfg(feature = "visual-tests")]
+    let base = crate::ui::test_target(base, &format!("{}-{}", id.0, id.1));
+    base.id(id)
+        .role(Role::MenuItem)
+        .aria_label(label.to_owned())
+        .aria_selected(active)
+        .flex_shrink_0()
+        .min_h(px(30.))
+        .px(px(8.))
+        .py(px(5.))
+        .gap(px(8.))
+        .rounded(px(6.))
+        .text_size(px(t.ui))
+        .text_color(t.c("shell-ink"))
+}
+
+fn thinking_tick(t: Theme, active: bool) -> Div {
+    div().w(px(14.)).flex_shrink_0().when(active, |el| {
+        el.child(icon("Tick02Icon", 14., t.c("control-on")))
+    })
+}
+
+fn thinking_label(value: &str) -> Div {
+    div().flex_1().min_w_0().truncate().child(value.to_owned())
+}
+
+fn thinking_hint(t: Theme, value: &str) -> Div {
+    div()
+        .text_size(px(t.ui - 1.5))
+        .line_height(px((t.ui - 1.5) * 1.4))
+        .text_color(t.c("shell-faint"))
+        .child(value.to_owned())
+}
+
+fn thinking_section(t: Theme, name: &str) -> Div {
+    thinking_hint(t, name)
+        .flex_shrink_0()
+        .px(px(8.))
+        .py(px(4.))
+        .truncate()
+}
+
+fn thinking_model_title(model: &LightModelChoice) -> String {
+    if model.provider
+        && let Some(group) = &model.group
+    {
+        return format!("{group} · {}", model.name);
+    }
+    model.name.clone()
+}
+
+fn thinking_menu_title(model: &LightModelChoice, show_group: bool) -> String {
+    if show_group
+        && let Some(group) = &model.group
+        && let Some(short) = model.name.strip_prefix(&format!("{group}/"))
+        && !short.is_empty()
+    {
+        return short.to_owned();
+    }
+    model.name.clone()
+}
+
+fn thinking_model_trigger(
+    this: &Workbench,
+    agents: &[ThinkingAgent],
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let mut warning = None;
+    let (lead, text) = if let Some((agent_id, model)) = thinking_pinned(this) {
+        let info = agents.iter().find(|a| a.id == agent_id);
+        let name = info.map_or(agent_id, |a| &a.name);
+        let state = &this.live_settings.agents_extra.light;
+        let source = state
+            .sources
+            .as_ref()
+            .and_then(|list| list.iter().find(|a| a.id == agent_id));
+        let found = source.and_then(|a| a.models.iter().find(|m| m.id == model));
+        let title = found
+            .map(thinking_model_title)
+            .or_else(|| {
+                info?
+                    .models
+                    .iter()
+                    .find(|m| m.id == model)
+                    .map(|m| m.name.clone())
+            })
+            .unwrap_or_else(|| model.to_owned());
+        let listed = if state.sources.is_some() {
+            source.is_some()
+        } else {
+            info.is_some_and(|a| a.can_be_light_task)
+        };
+        if !listed && (this.live.is_none() || this.live_settings.agents_overview.is_some()) {
+            warning = Some(
+                t.setting("general.thinkingTranslationModel.unavailableAgent")
+                    .replace("{{agent}}", name),
+            );
+        } else if found.is_none() && source.is_some_and(|a| !a.models.is_empty()) {
+            warning = Some(
+                t.setting("general.thinkingTranslationModel.unavailableModel")
+                    .replace("{{agent}}", name)
+                    .replace("{{model}}", &title),
+            );
+        }
+        (
+            Some(agent_mark(agent_id, 15., t)),
+            format!("{name} · {title}"),
+        )
+    } else {
+        (
+            None,
+            t.setting("general.thinkingTranslationModel.follow")
+                .to_owned(),
+        )
+    };
+    col()
+        .items_end()
+        .gap(px(4.))
+        .max_w_full()
+        .when_some(warning, |el, msg| {
+            el.child(
+                thinking_hint(t, &msg)
+                    .max_w(px(210.))
+                    .text_color(t.c("danger")),
+            )
+        })
+        .child(select_trigger_lead(
+            t,
+            "menu-thinking-model",
+            this.settings.open_menu,
+            lead,
+            &text,
+            cx,
+        ))
+}
+
+fn thinking_model_sources(this: &Workbench, agents: &[ThinkingAgent]) -> Vec<LightAgentModels> {
+    if this.live.is_some() {
+        return this
+            .live_settings
+            .agents_extra
+            .light
+            .sources
+            .clone()
+            .unwrap_or_default();
+    }
+    agents
+        .iter()
+        .filter(|a| a.can_be_light_task && !a.disabled)
+        .map(|a| LightAgentModels {
+            id: a.id.clone(),
+            failed: false,
+            models: a
+                .models
+                .iter()
+                .map(|model| LightModelChoice {
+                    id: model.id.clone(),
+                    name: model.name.clone(),
+                    group: None,
+                    provider: false,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn thinking_model_panel(
+    this: &Workbench,
+    source: &LightAgentModels,
+    name: &str,
+    narrow: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let current = thinking_pinned(this);
+    let state = &this.live_settings.agents_extra.light;
+    let multiple = source
+        .models
+        .windows(2)
+        .any(|pair| pair[0].group != pair[1].group || pair[0].provider != pair[1].provider);
+    let mut previous = None;
+    let mut offset = usize::from(narrow);
+    let positions = source
+        .models
+        .iter()
+        .enumerate()
+        .map(|(i, model)| {
+            let group = model
+                .group
+                .as_deref()
+                .filter(|_| multiple || model.provider)
+                .map(|g| (g, model.provider));
+            if group.is_some() && group != previous {
+                offset += 1;
+            }
+            previous = group;
+            i + offset
+        })
+        .collect::<Vec<_>>();
+    let mut body = col()
+        .id("agent-model-panel")
+        .role(Role::Menu)
+        .occlude()
+        .overflow_y_scroll()
+        .track_scroll(&state.scroll)
+        .max_h(px(340.))
+        .p(px(4.))
+        .gap(px(2.))
+        .rounded(px(10.))
+        .bg(t.c("popover"))
+        .shadow(crate::ui::elevated_card_shadow(t, t.c("shell-line-strong")))
+        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+            if matches!(e.keystroke.key.as_str(), "left" | "escape") {
+                this.dismiss_model_panel(window, cx);
+            } else {
+                let state = &this.live_settings.agents_extra.light;
+                let count = state.items.len();
+                if count == 0 {
+                    return;
+                }
+                let current = state
+                    .items
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                    .unwrap_or_default();
+                let next = match e.keystroke.key.as_str() {
+                    "down" => (current + 1) % count,
+                    "up" => (current + count - 1) % count,
+                    "home" => 0,
+                    "end" => count - 1,
+                    _ => return,
+                };
+                if let Some(pos) = positions.get(next) {
+                    state.scroll.scroll_to_item(*pos);
+                }
+                state.items[next].focus(window, cx);
+                window.refresh();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        }));
+    if narrow {
+        body = body.child(
+            thinking_model_option(t, ("agent-model-back", 0), name, false)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("shell-hover")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_model_panel(window, cx);
+                }))
+                .child(icon("ArrowLeft01Icon", 14., t.c("shell-muted")))
+                .child(thinking_label(name)),
+        );
+    }
+    let mut previous = None;
+    for (i, model) in source.models.iter().enumerate() {
+        let group = model
+            .group
+            .as_deref()
+            .filter(|_| multiple || model.provider);
+        let key = group.map(|g| (g, model.provider));
+        if key != previous
+            && let Some(group) = group
+        {
+            body = body.child(thinking_section(t, group));
+        }
+        previous = key;
+        let active = current == Some((&source.id, &model.id));
+        let pick = (source.id.clone(), model.id.clone());
+        let title = thinking_menu_title(model, group.is_some());
+        body = body.child(
+            thinking_model_option(t, ("agent-model-choice", i), &title, active)
+                .when_some(state.items.get(i), |el, handle| el.track_focus(handle))
+                .tab_stop(true)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("shell-hover")))
+                .focus_visible(|s| s.bg(t.c("shell-hover")))
+                .child(thinking_tick(t, active))
+                .child(thinking_label(&title))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    choose_thinking_model(this, Some(pick.clone()), window, cx)
+                })),
+        );
+    }
+    div().child(body)
+}
+
+fn thinking_model_menu(
+    this: &Workbench,
+    agents: &[ThinkingAgent],
+    window: &Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let state = &this.live_settings.agents_extra.light;
+    let narrow = window.viewport_size().width < px(256. + 308. + 16.);
+    let current = thinking_pinned(this);
+    let mut selected = 0usize;
+    let follow_name = t.setting("general.thinkingTranslationModel.follow");
+    let follow_hint = t.setting("general.thinkingTranslationModel.followHint");
+    let follow_active = current.is_none();
+    let mut items = vec![
+        thinking_model_option(t, ("agent-model-mode", 0), follow_name, follow_active)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("shell-hover")))
+            .on_hover(cx.listener(|this, over, window, cx| {
+                if *over {
+                    this.dismiss_model_panel(window, cx);
+                }
+            }))
+            .on_click(
+                cx.listener(|this, _, window, cx| choose_thinking_model(this, None, window, cx)),
+            )
+            .child(thinking_tick(t, follow_active))
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .child(follow_name)
+                    .child(thinking_hint(t, follow_hint)),
+            ),
+    ];
+    let list = thinking_model_sources(this, agents);
+    let waiting = state.pending.is_some();
+    let hidden = if this.live.is_some() && state.sources.is_none() {
+        Vec::new()
+    } else {
+        agents
+            .iter()
+            .filter(|a| !a.disabled && !list.iter().any(|s| s.id == a.id))
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    let mut panel = None;
+    if !list.is_empty() || !hidden.is_empty() || waiting || state.error.is_some() {
+        let title = t.setting("general.lightModel.pinned");
+        items.push(
+            col()
+                .id("agent-model-pinned")
+                .border_t(px(1.))
+                .border_color(t.c("border-subtle"))
+                .mt(px(4.))
+                .pt(px(4.))
+                .child(thinking_section(t, title)),
+        );
+        if waiting || state.error.is_some() {
+            let text = state
+                .error
+                .as_deref()
+                .unwrap_or(t.setting("general.lightModel.reading"));
+            items.push(
+                div().id("agent-model-wait").px(px(8.)).py(px(4.)).child(
+                    thinking_hint(t, text)
+                        .when(state.error.is_some(), |el| el.text_color(t.c("danger"))),
+                ),
+            );
+        } else {
+            for (i, source) in list.iter().enumerate() {
+                let Some(agent) = agents.iter().find(|a| a.id == source.id && !a.disabled) else {
+                    continue;
+                };
+                let active = current.is_some_and(|(id, _)| id == agent.id);
+                let open = state.agent.as_ref() == Some(&agent.id) && !source.models.is_empty();
+                if open {
+                    panel = Some(thinking_model_panel(this, source, &agent.name, narrow, cx));
+                }
+                if active {
+                    selected = items.len();
+                }
+                let entry =
+                    thinking_model_option(t, ("agent-model-source", i), &agent.name, active)
+                        .child(agent_mark(&agent.id, 15., t))
+                        .child(thinking_label(&agent.name));
+                if source.models.is_empty() {
+                    let text = if source.failed {
+                        t.tr("Read failed", "读取失败")
+                    } else {
+                        t.setting("general.lightModel.noModels")
+                    };
+                    items.push(entry.opacity(0.6).child(thinking_hint(t, text)).on_hover(
+                        cx.listener(|this, over, window, cx| {
+                            if *over {
+                                this.dismiss_model_panel(window, cx);
+                            }
+                        }),
+                    ));
+                    continue;
+                }
+                let id = agent.id.clone();
+                let hover = id.clone();
+                let key = id.clone();
+                let count = source.models.len();
+                let initial = source
+                    .models
+                    .iter()
+                    .position(|m| current == Some((&id, &m.id)))
+                    .unwrap_or(0);
+                items.push(
+                    entry
+                        .aria_expanded(open)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("shell-hover")))
+                        .when(open, |s| s.bg(t.c("shell-hover")))
+                        .on_hover(cx.listener(move |this, over, window, cx| {
+                            if *over && !narrow {
+                                show_thinking_agent(this, &hover, count, None, window, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            show_thinking_agent(this, &id, count, Some(initial), window, cx)
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "right" {
+                                show_thinking_agent(this, &key, count, Some(initial), window, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(icon("ArrowRight01Icon", 14., t.c("shell-faint"))),
+                );
+            }
+            if !hidden.is_empty() {
+                let note = t.setting("general.lightModel.hiddenAgentsNote");
+                let names = hidden.join(if t.zh { "、" } else { ", " });
+                let summary = t
+                    .setting("general.lightModel.hiddenAgentsList")
+                    .replace("{{agents}}", &names);
+                items.push(
+                    col()
+                        .id("agent-model-hidden")
+                        .p(px(8.))
+                        .gap(px(2.))
+                        .child(thinking_hint(t, note))
+                        .child(thinking_hint(t, &summary).truncate()),
+                );
+            }
+        }
+    }
+    select::menu_with_panel(t, "agent-thinking-model-opt", items, selected, panel, cx)
+}
+
+fn usage_indicators(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let mut options = row().flex_wrap().gap(px(6.));
+    // Preserve the old reset preference on disk. The tray now decides when
+    // to display the reset time from the plan's exhausted state.
+    for (i, label) in [
+        t.setting("usage:settings.indicators.context"),
+        t.setting("usage:settings.indicators.quota"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let on = this.settings.usage_composer_pills[i];
+        options = options.child(
+            row()
+                .id(("usage-indicator", i))
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_toggled(on.into())
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                .cursor_pointer()
+                .rounded_full()
+                .px(px(10.))
+                .h(px(28.))
+                .gap(px(5.))
+                .text_size(px(t.ui - 1.))
+                .border(px(0.5))
+                .border_color(t.c(if on { "control-on" } else { "border-default" }))
+                .bg(t.c(if on { "control-on-tint" } else { "shell-card" }))
+                .text_color(t.c(if on { "control-on" } else { "shell-ink" }))
+                .hover(|s| s.border_color(t.c("control-on")))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.settings.usage_composer_pills[i] = !on;
+                    app.sync_live_settings(cx);
+                    cx.notify();
+                }))
+                .when(on, |s| s.child(icon("Tick02Icon", 13., t.c("control-on"))))
+                .child(label),
+        );
+    }
+    options
+}
+
+pub(crate) fn render_conversation_page(
+    this: &mut Workbench,
+    title_input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    prepare_thinking_models(this, this.live.is_some(), cx);
+    let thinking_agents = thinking_agents(this);
     let t = this.theme;
     let flashed = this.settings.row_state();
+    let open_menu = this.settings.open_menu;
+
+    let title_input_box = row()
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .bg(t.c("bg-app"))
+        .border_1()
+        .border_color(t.c("border-default"))
+        .child(
+            Input::new(title_input)
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false)
+                .px_0()
+                .py_0()
+                .w_full()
+                .text_size(px(t.ui))
+                .text_color(t.c("shell-ink")),
+        );
 
     let mod_enter = if cfg!(target_os = "macos") {
         "⌘ Enter"
@@ -660,7 +1342,36 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                             },
                         ))
                     },
-                ),
+                )
+                .child(setting_row(
+                    t,
+                    "usage-indicators",
+                    flashed,
+                    false,
+                    t.setting("usage:settings.indicators.name"),
+                    Some(t.setting("usage:settings.indicators.description")),
+                    usage_indicators(this, cx),
+                ))
+                .child(setting_row(
+                    t,
+                    "agents-prompt-suggestions",
+                    flashed,
+                    false,
+                    t.setting("general.promptSuggestions.name"),
+                    Some(t.setting("general.promptSuggestions.description")),
+                    switch_btn(
+                        t,
+                        "sw-prompt-suggest",
+                        this.settings.prompt_suggestions,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.prompt_suggestions = !this.settings.prompt_suggestions;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                )),
         )
         .child(group_head(
             t,
@@ -680,6 +1391,18 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                     Some(t.setting("general.thoughtExpand.description")),
                     thinking_seg,
                 ))
+                .child(setting_row(
+                    t,
+                    "agents-thinking-model",
+                    flashed,
+                    false,
+                    t.setting("general.thinkingTranslationModel.name"),
+                    Some(t.setting("general.thinkingTranslationModel.description")),
+                    thinking_model_trigger(this, &thinking_agents, cx),
+                ))
+                .when(open_menu == Some("menu-thinking-model"), |el| {
+                    el.child(thinking_model_menu(this, &thinking_agents, window, cx))
+                })
                 .child(setting_row(
                     t,
                     "conv-auto-translate-thoughts",
@@ -832,6 +1555,71 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
         )
         .child(group_head(
             t,
+            t.setting("conversation.groups.sessionTitles"),
+            None,
+            None,
+            None,
+        ))
+        .child(
+            card(t, false)
+                .child(setting_row(
+                    t,
+                    "agents-auto-title",
+                    flashed,
+                    true,
+                    t.setting("general.sessionTitles.name"),
+                    Some(t.setting("general.sessionTitles.description")),
+                    switch_btn(
+                        t,
+                        "sw-auto-titles",
+                        this.settings.auto_session_titles,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.auto_session_titles = !this.settings.auto_session_titles;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(setting_block_row(
+                    t,
+                    ("agents-title-rules", flashed, false),
+                    (
+                        t.setting("general.sessionTitleConstraints.name"),
+                        Some(t.setting("general.sessionTitleConstraints.description")),
+                    ),
+                    None,
+                    title_input_box,
+                ))
+                .child(setting_row(
+                    t,
+                    "agents-localize-titles",
+                    flashed,
+                    false,
+                    t.setting("general.localizeUpstreamTitles.name"),
+                    Some(if this.settings.auto_session_titles {
+                        t.setting("general.localizeUpstreamTitles.description")
+                    } else {
+                        t.setting("general.localizeUpstreamTitles.descriptionDisabled")
+                    }),
+                    switch_btn(
+                        t,
+                        "sw-localize-titles",
+                        this.settings.localize_upstream_titles,
+                        !this.settings.auto_session_titles,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.localize_upstream_titles =
+                                !this.settings.localize_upstream_titles;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
+                )),
+        )
+        .child(group_head(
+            t,
             t.setting("conversation.groups.board"),
             None,
             None,
@@ -910,56 +1698,6 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                 },
             ),
         )))
-        .child(group_head(
-            t,
-            t.setting("conversation.groups.promptCache"),
-            None,
-            None,
-            None,
-        ))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "conv-cache-drop",
-                    flashed,
-                    true,
-                    t.setting("general.promptCacheDropNotice.name"),
-                    Some(t.setting("general.promptCacheDropNotice.description")),
-                    switch_btn(
-                        t,
-                        "sw-cache-drop",
-                        this.settings.prompt_cache_drop_notice,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.prompt_cache_drop_notice =
-                                !this.settings.prompt_cache_drop_notice;
-                            cx.notify();
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "conv-cache-notice",
-                    flashed,
-                    false,
-                    t.setting("conversation.promptCacheExpiryNotice.name"),
-                    Some(t.setting("conversation.promptCacheExpiryNotice.description")),
-                    switch_btn(
-                        t,
-                        "sw-cache-notice",
-                        this.settings.prompt_cache_notices,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.prompt_cache_notices =
-                                !this.settings.prompt_cache_notices;
-                            cx.notify();
-                        },
-                    ),
-                )),
-        )
         .child(group_head(
             t,
             t.setting("conversation.groups.archive"),

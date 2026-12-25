@@ -369,7 +369,7 @@ pub(super) fn render_unavailable(this: &Workbench, cx: &mut Context<Workbench>) 
     )
 }
 
-pub(super) fn render_section(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+pub(super) fn render_section(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     if !this.services_ready() {
         return render_unavailable(this, cx);
     }
@@ -392,16 +392,14 @@ fn render_harnesses(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     crate::settings::harnesses::render(this, detected, cx)
 }
 
-fn render_permissions(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+fn render_permissions(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     this.permission_preferences(cx)
 }
 
 pub(super) fn empty_consent(t: Theme, title: &str, detail: &str) -> Div {
-    card(t, false)
-        .mt(px(40.))
-        .child(row().min_h(px(60.)).px(px(16.)).py(px(10.)).child(
-            crate::settings::controls::row_label(t, t.setting(title), Some(t.setting(detail))),
-        ))
+    card(t, true).child(row().min_h(px(60.)).px(px(16.)).py(px(10.)).child(
+        crate::settings::controls::row_label(t, t.setting(title), Some(t.setting(detail))),
+    ))
 }
 
 fn consent_loading(t: Theme, label: &str) -> Div {
@@ -413,7 +411,7 @@ fn consent_loading(t: Theme, label: &str) -> Div {
             .bg(t.c("shell-hover"))
             .rounded(px(4.))
     };
-    card(t, false).mt(px(40.)).child(
+    card(t, true).child(
         row()
             .min_h(px(60.))
             .px(px(16.))
@@ -438,7 +436,7 @@ fn consent_loading(t: Theme, label: &str) -> Div {
 
 fn consent_failure(t: Theme, message: &str, retry: impl IntoElement) -> Div {
     row()
-        .mt(px(40.))
+        .mt(px(24.))
         .min_h(px(48.))
         .px(px(14.))
         .py(px(10.))
@@ -473,7 +471,7 @@ pub(super) fn render_project_consents_section(
         |el, items| {
             el.child(group_head(
                 t,
-                false,
+                true,
                 t.setting("projectConfig.group"),
                 Some(items.len()),
                 None,
@@ -1035,7 +1033,7 @@ fn render_artifacts(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     this.artifact_preferences(cx)
 }
 
-fn render_storage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+fn render_storage(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     if this.settings.subpage == Some(SubPage::ArchivedSessions) {
         if this.is_remote_workspace() {
             render_archived_subpage(this, cx)

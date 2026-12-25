@@ -7,8 +7,8 @@ mod ordering;
 pub(crate) mod themes;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, FontWeight, Role, Stateful, Window, WindowAppearance, div,
-    prelude::*, px,
+    BoxShadow, Context, Div, FontWeight, Role, Stateful, Window, WindowAppearance, div, prelude::*,
+    px,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -26,7 +26,6 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 pub(crate) use effort::{EffortOptions, effort_control, effort_glow};
-pub(crate) use fonts::font_picker;
 pub(crate) use icons::{AppIcon, TrayStyle, render_icon};
 pub(crate) use layout::{SidebarPage, Toolbar, ToolbarItem};
 
@@ -199,28 +198,13 @@ pub(crate) fn render_appearance_page(
     let width = SettingsLayout::new(
         viewport.width.as_f32(),
         viewport.height.as_f32(),
-        crate::layout::BAND,
+        crate::layout::TITLE_ROW,
     )
     .content_width;
     let theme = theme_card(this, cx);
+    let text = fonts::card_content(this, width, window, cx);
     let effort = effort::preview(this, if width <= 440. { 2 } else { 3 }, cx);
     let brand = icons::icon_groups(this, width, window, cx);
-    let fonts = fonts::card_content(this, width, window, cx);
-    let pinned = this.sidebar.window_pinned;
-    let pin_description = t.setting("appearance.alwaysOnTop.description").replace(
-        "{{shortcut}}",
-        &this.settings.shortcuts.label("toggleAlwaysOnTop"),
-    );
-    let toolbar_desc = if cfg!(target_os = "macos") {
-        t.setting("appearance.toolbar.description")
-    } else {
-        t.setting("appearance.toolbar.descriptionBand")
-    };
-    let motion_desc = if cfg!(target_os = "macos") {
-        t.setting("appearance.reduceMotion.description")
-    } else {
-        t.setting("appearance.reduceMotion.descriptionOther")
-    };
     col()
         .child(page_header(
             t,
@@ -237,6 +221,14 @@ pub(crate) fn render_appearance_page(
         .child(theme)
         .child(group_head(
             t,
+            t.setting("appearance.groups.text"),
+            None,
+            None,
+            None,
+        ))
+        .child(text)
+        .child(group_head(
+            t,
             t.setting("appearance.groups.modelPicker"),
             None,
             None,
@@ -244,50 +236,21 @@ pub(crate) fn render_appearance_page(
         ))
         .child(effort)
         .child(brand)
-        .child(group_head(
+}
+
+pub(crate) fn render_layout_page(
+    this: &mut Workbench,
+    _window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    col()
+        .child(page_header(
             t,
-            t.setting("appearance.groups.scale"),
-            None,
-            None,
-            None,
+            t.setting("sections.layout"),
+            t.setting("pages.layout"),
         ))
-        .child(scale(this, cx))
-        .child(group_head(
-            t,
-            t.setting("appearance.groups.fonts"),
-            None,
-            None,
-            None,
-        ))
-        .child(fonts)
-        .child(group_head(
-            t,
-            t.setting("appearance.groups.window"),
-            None,
-            None,
-            None,
-        ))
-        .child(card(t, false).child(setting_row(
-            t,
-            "appearance-always-on-top",
-            this.settings.row_state(),
-            true,
-            t.setting("appearance.alwaysOnTop.name"),
-            Some(&pin_description),
-            switch_btn(t, "sw-always-top", pinned, false, cx, |this, window, cx| {
-                this.toggle_pin(window, cx)
-            }),
-        )))
-        .child(group_head(
-            t,
-            t.setting("appearance.groups.toolbar"),
-            None,
-            None,
-            Some(toolbar_desc),
-        ))
-        .child(ordering::toolbar(this, cx))
-        .children(this.plugin_slot_preferences("topbar.action", cx))
-        .child(group_head(
+        .child(first_group_head(
             t,
             t.setting("appearance.groups.sidebar"),
             None,
@@ -298,58 +261,13 @@ pub(crate) fn render_appearance_page(
         .children(this.plugin_slot_preferences("sidebar.page", cx))
         .child(group_head(
             t,
-            t.setting("appearance.groups.motion"),
+            t.setting("appearance.groups.toolbar"),
             None,
             None,
-            None,
+            Some(t.setting("appearance.toolbar.description")),
         ))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "appearance-reduce-motion",
-                    this.settings.row_state(),
-                    true,
-                    t.setting("appearance.reduceMotion.name"),
-                    Some(motion_desc),
-                    segmented(
-                        t,
-                        "seg-reduce-motion",
-                        this.settings.always_reduce_motion,
-                        &[
-                            (false, t.setting("appearance.reduceMotion.system")),
-                            (true, t.setting("appearance.reduceMotion.always")),
-                        ],
-                        cx,
-                        |this, always, window, cx| {
-                            this.settings.always_reduce_motion = always;
-                            this.theme.reduce_motion = this.settings.reduce_motion();
-                            this.apply_theme(window, cx);
-                            this.sync_live_settings(cx);
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "appearance-background-motion",
-                    this.settings.row_state(),
-                    false,
-                    t.setting("appearance.backgroundMotion.name"),
-                    Some(t.setting("appearance.backgroundMotion.description")),
-                    switch_btn(
-                        t,
-                        "sw-background-motion",
-                        this.settings.background_motion,
-                        this.settings.always_reduce_motion,
-                        cx,
-                        |this, window, cx| {
-                            this.settings.background_motion = !this.settings.background_motion;
-                            this.apply_theme(window, cx);
-                            this.sync_live_settings(cx);
-                        },
-                    ),
-                )),
-        )
+        .child(ordering::toolbar(this, cx))
+        .children(this.plugin_slot_preferences("topbar.action", cx))
 }
 
 fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
@@ -363,6 +281,11 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             .replace("{{id}}", &this.settings.color_theme)
     } else {
         t.setting("appearance.theme.manageInMarketplace").to_owned()
+    };
+    let motion_desc = if cfg!(target_os = "macos") {
+        t.setting("appearance.reduceMotion.description")
+    } else {
+        t.setting("appearance.reduceMotion.descriptionOther")
     };
     let theme = setting_row(
         t,
@@ -415,6 +338,50 @@ fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 |this, value, window, cx| {
                     this.settings.color_mode = value;
                     this.apply_color_mode(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-reduce-motion",
+            state,
+            false,
+            t.setting("appearance.reduceMotion.name"),
+            Some(motion_desc),
+            segmented(
+                t,
+                "seg-reduce-motion",
+                this.settings.always_reduce_motion,
+                &[
+                    (false, t.setting("appearance.reduceMotion.system")),
+                    (true, t.setting("appearance.reduceMotion.always")),
+                ],
+                cx,
+                |this, always, window, cx| {
+                    this.settings.always_reduce_motion = always;
+                    this.theme.reduce_motion = this.settings.reduce_motion();
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-background-motion",
+            state,
+            false,
+            t.setting("appearance.backgroundMotion.name"),
+            Some(t.setting("appearance.backgroundMotion.description")),
+            switch_btn(
+                t,
+                "sw-background-motion",
+                this.settings.background_motion,
+                this.settings.always_reduce_motion,
+                cx,
+                |this, window, cx| {
+                    this.settings.background_motion = !this.settings.background_motion;
+                    this.apply_theme(window, cx);
                     this.sync_live_settings(cx);
                 },
             ),
@@ -630,149 +597,7 @@ fn px_stepper(
         )
 }
 
-fn scale(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
-    let state = this.settings.row_state();
-    let mod_key = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl"
-    };
-    let desc = t
-        .setting("appearance.zoom.description")
-        .replace("{{zoomIn}}", &zoom_shortcut("="))
-        .replace("{{zoomOut}}", &zoom_shortcut("-"))
-        .replace("{{mod}}", mod_key);
-    let mut sheet = card(t, false)
-        .child(setting_row(
-            t,
-            "appearance-zoom",
-            state,
-            true,
-            t.setting("appearance.zoom.name"),
-            Some(&desc),
-            zoom_controls(this, cx),
-        ))
-        .child(setting_row(
-            t,
-            "appearance-ui-size",
-            state,
-            false,
-            t.setting("appearance.uiSize.name"),
-            Some(t.setting("appearance.uiSize.description")),
-            px_stepper(
-                t,
-                SizeStepper {
-                    id_prefix: "btn-ui-size",
-                    label: t.setting("appearance.uiSize.name"),
-                    value: this.settings.ui_size,
-                    min: UI_SIZE_MIN,
-                    max: UI_SIZE_MAX,
-                    default: DEFAULT_UI_SIZE,
-                },
-                cx,
-                |this, value, window, cx| {
-                    this.settings.ui_size = value;
-                    this.settings.sync_typography_to_theme(&mut this.theme);
-                    this.apply_theme(window, cx);
-                    this.sync_live_settings(cx);
-                },
-            ),
-        ));
-    for code in [false, true] {
-        let (slot, key, spec) = if code {
-            (
-                "appearance-code-size",
-                "appearance.codeSize",
-                SizeStepper {
-                    id_prefix: "btn-code-size",
-                    label: t.setting("appearance.codeSize.name"),
-                    value: this.settings.code_size,
-                    min: CODE_SIZE_MIN,
-                    max: CODE_SIZE_MAX,
-                    default: DEFAULT_CODE_SIZE,
-                },
-            )
-        } else {
-            (
-                "appearance-text-size",
-                "appearance.textSize",
-                SizeStepper {
-                    id_prefix: "btn-text-size",
-                    label: t.setting("appearance.textSize.name"),
-                    value: this.settings.text_size,
-                    min: TEXT_SIZE_MIN,
-                    max: TEXT_SIZE_MAX,
-                    default: DEFAULT_TEXT_SIZE,
-                },
-            )
-        };
-        let text = |name: &str| t.setting(&format!("{key}.{name}"));
-        let selector = px_stepper(t, spec, cx, move |this, value, window, cx| {
-            if code {
-                this.settings.code_size = value;
-            } else {
-                this.settings.text_size = value;
-            }
-            this.settings.sync_typography_to_theme(&mut this.theme);
-            this.apply_theme(window, cx);
-            this.sync_live_settings(cx);
-        });
-        let preview = if code {
-            div()
-                .font(this.settings.code_font())
-                .text_size(px(this.settings.code_px()))
-                .line_height(px(this.settings.code_px() * 1.6))
-                .child(text("preview"))
-                .into_any_element()
-        } else {
-            prose_sample(&this.settings, t, text("preview"))
-        };
-        sheet = sheet.child(setting_block_row(
-            t,
-            (slot, state, false),
-            (text("name"), Some(text("description"))),
-            Some(selector.into_any_element()),
-            col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.c("shell-faint"))
-                        .child(text("previewLabel")),
-                )
-                .child(
-                    div()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(t.c("bg-subtle"))
-                        .text_color(t.c("shell-ink"))
-                        .child(preview),
-                ),
-        ));
-    }
-    sheet.child(setting_row(
-        t,
-        "appearance-code-ligatures",
-        state,
-        false,
-        t.setting("appearance.codeLigatures.name"),
-        Some(t.setting("appearance.codeLigatures.description")),
-        switch_btn(
-            t,
-            "sw-code-ligatures",
-            this.settings.code_ligatures,
-            false,
-            cx,
-            |this, window, cx| {
-                this.settings.code_ligatures = !this.settings.code_ligatures;
-                this.apply_theme(window, cx);
-                this.sync_live_settings(cx);
-            },
-        ),
-    ))
-}
-
+#[cfg(test)]
 fn prose_sample_runs(
     settings: &Settings,
     t: Theme,
@@ -805,16 +630,6 @@ fn prose_sample_runs(
         run(after.len(), settings.prose_font(), ink, None),
     ];
     (text, runs)
-}
-
-fn prose_sample(settings: &Settings, t: Theme, text: &'static str) -> AnyElement {
-    let (text, runs) = prose_sample_runs(settings, t, text);
-    let preview = gpui::StyledText::new(text).with_runs(runs);
-    div()
-        .text_size(px(t.prose))
-        .line_height(px(t.prose * 1.6))
-        .child(preview)
-        .into_any_element()
 }
 
 #[cfg(test)]

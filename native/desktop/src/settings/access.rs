@@ -1,6 +1,6 @@
-//! Live Settings > Remote control page combining remote computer management
-//! (`hosts_live::State`) with local device & SSH access management (`access_live::State`).
-//! Remote computers load and operate independently of the local device/SSH access snapshot.
+//! Live Settings > Computers (`hosts_live::State`) and Remote control
+//! (`hosts_live::incoming` + local device & SSH access in `access_live::State`).
+//! Outbound computer management and inbound remote access load independently.
 use gpui::{AnyElement, Context, Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 
 use super::controls::{
@@ -801,7 +801,7 @@ impl Workbench {
         ))
     }
 
-    pub(crate) fn render_live_access_settings(
+    pub(crate) fn render_live_hosts_settings(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -809,6 +809,57 @@ impl Workbench {
         if let Some(crate::settings::SubPage::HostDetail(id)) = self.settings.subpage.clone() {
             return self.render_computer_detail(&id, cx);
         }
+        let t = self.theme;
+        if self.live.is_none() {
+            self.prepare_hosting_preview();
+            return col()
+                .child(page_header(
+                    t,
+                    t.setting("sections.hosts"),
+                    t.setting("pages.hosts"),
+                ))
+                .child(self.render_live_hosts_section(window, cx))
+                .child(self.render_host_workspaces_section(window, cx));
+        }
+
+        let ready = self.services_ready();
+        let page = col().child(page_header(
+            t,
+            t.setting("sections.hosts"),
+            t.setting("pages.hosts"),
+        ));
+        if !ready {
+            return page.child(empty_state_card(
+                t,
+                "ComputerIcon",
+                t.tr("Local service disconnected", "本机服务未连接"),
+                t.tr(
+                    "Reconnect to manage connected computers and workspaces.",
+                    "重新连接后可管理已连接的电脑与工作区。",
+                ),
+                Some(
+                    secondary_btn(
+                        t,
+                        "live-hosts-reconnect",
+                        t.tr("Retry", "重试"),
+                        Some("RefreshIcon"),
+                        cx,
+                        |this, window, cx| this.retry_live(this.active, window, cx),
+                    )
+                    .into_any_element(),
+                ),
+            ));
+        }
+
+        page.child(self.render_live_hosts_section(window, cx))
+            .child(self.render_host_workspaces_section(window, cx))
+    }
+
+    pub(crate) fn render_live_access_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if let Some(crate::settings::SubPage::DeviceDetail(id)) = self.settings.subpage.clone() {
             return self.render_device_detail(&id, cx);
         }
@@ -822,8 +873,7 @@ impl Workbench {
                     t.setting("pages.remote"),
                 ))
                 .child(self.render_live_hosting_section(window, cx))
-                .children(self.relay_sync_preferences(cx))
-                .child(self.render_live_hosts_section(window, cx));
+                .children(self.relay_sync_preferences(cx));
         }
         self.sync_live_access_row();
         let ready = self.services_ready();
@@ -838,7 +888,7 @@ impl Workbench {
 
         let mut page = col().child(page_header(
             t,
-            t.tr("Remote control", "远程控制"),
+            t.setting("sections.remote"),
             t.setting("pages.remote"),
         ));
 
@@ -848,8 +898,8 @@ impl Workbench {
                 "ComputerPhoneSyncIcon",
                 t.tr("Local service disconnected", "本机服务未连接"),
                 t.tr(
-                    "Reconnect to manage remote computers, device access, SSH leases, and active port forwards.",
-                    "重新连接后可管理远程电脑、设备授权、SSH 租约与活跃端口转发。",
+                    "Reconnect to manage remote control, paired devices, SSH leases, and active port forwards.",
+                    "重新连接后可管理远程控制、已配对设备、SSH 租约与活跃端口转发。",
                 ),
                 Some(
                     secondary_btn(
@@ -865,12 +915,10 @@ impl Workbench {
             ));
         }
 
-        // Hosting and outbound connections work independently of session permissions.
+        // Hosting and relay preferences operate independently of session permissions.
         page = page
             .child(self.render_live_hosting_section(window, cx))
-            .children(self.relay_sync_preferences(cx))
-            .child(self.render_live_hosts_section(window, cx))
-            .child(self.render_host_workspaces_section(window, cx));
+            .children(self.relay_sync_preferences(cx));
 
         let snapshot = self.live_access.snapshot.clone();
         let failed = self.live_access.failed;

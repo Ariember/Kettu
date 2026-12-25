@@ -209,6 +209,9 @@ impl Workbench {
                 },
             ),
         );
+        if !policy.enabled {
+            return card(t, false).child(first);
+        }
         let suggest = if let Some(settings) = choices {
             let enabled = settings.suggest;
             switch_btn(
@@ -399,39 +402,8 @@ pub(in crate::settings) fn render(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
-    this.workflow_inputs(window, cx);
-    let agents = this.workflow_agents(cx);
-    let editor = &mut this.settings.workflow_editor;
-    if this.settings.open_menu != Some("wf-default") {
-        editor.pin_agent = None;
-        editor.pin_error = None;
-    }
-    if !agents
-        .iter()
-        .any(|a| Some(&a.id) == editor.selected.as_ref())
-    {
-        editor.selected = agents.first().map(|a| a.id.clone());
-    }
-    custom::refresh_suggestions(editor, &this.settings.workflow, &agents, cx);
-    this.prepare_workflow_models(cx);
-    let choices = if this.live.is_some() {
-        this.live_settings.workflow_choices.saved.as_ref()
-    } else {
-        this.settings.workflow_editor.preview.as_ref()
-    };
-    let reset: Option<AnyElement> = choices.filter(|c| c.changed()).map(|_| {
-        ghost_btn(
-            t,
-            "wf-reset",
-            t.setting("agents.workflow.auto.reset"),
-            cx,
-            |this, _, cx| {
-                this.request_workflow_choices(Some(Change::Reset), cx);
-            },
-        )
-        .into_any_element()
-    });
-    col()
+    let enabled = this.settings.workflow.enabled;
+    let mut page = col()
         .child(page_header(
             t,
             t.setting("sections.workflows"),
@@ -443,16 +415,54 @@ pub(in crate::settings) fn render(
             None,
             None,
             None,
-        ))
-        .child(this.render_workflow_defaults(&agents, choices, cx))
-        .child(group_head(
-            t,
-            t.setting("agents.workflow.auto.group"),
-            None,
-            reset,
-            None,
-        ))
-        .child(pool::render(this, &agents, choices, cx))
-        .child(message(t, t.setting("agents.workflow.auto.note").into(), false).mt(px(8.)))
-        .child(message(t, t.setting("agents.workflow.auto.apiKeys").into(), false).mt(px(4.)))
+        ));
+    if enabled {
+        this.workflow_inputs(window, cx);
+        let agents = this.workflow_agents(cx);
+        let editor = &mut this.settings.workflow_editor;
+        if this.settings.open_menu != Some("wf-default") {
+            editor.pin_agent = None;
+            editor.pin_error = None;
+        }
+        if !agents
+            .iter()
+            .any(|a| Some(&a.id) == editor.selected.as_ref())
+        {
+            editor.selected = agents.first().map(|a| a.id.clone());
+        }
+        custom::refresh_suggestions(editor, &this.settings.workflow, &agents, cx);
+        this.prepare_workflow_models(cx);
+        let choices = if this.live.is_some() {
+            this.live_settings.workflow_choices.saved.as_ref()
+        } else {
+            this.settings.workflow_editor.preview.as_ref()
+        };
+        let reset: Option<AnyElement> = choices.filter(|c| c.changed()).map(|_| {
+            ghost_btn(
+                t,
+                "wf-reset",
+                t.setting("agents.workflow.auto.reset"),
+                cx,
+                |this, _, cx| {
+                    this.request_workflow_choices(Some(Change::Reset), cx);
+                },
+            )
+            .into_any_element()
+        });
+        page = page
+            .child(this.render_workflow_defaults(&agents, choices, cx))
+            .child(group_head(
+                t,
+                t.setting("agents.workflow.auto.group"),
+                None,
+                reset,
+                None,
+            ))
+            .child(pool::render(this, &agents, choices, cx))
+            .child(message(t, t.setting("agents.workflow.auto.note").into(), false).mt(px(8.)))
+            .child(message(t, t.setting("agents.workflow.auto.apiKeys").into(), false).mt(px(4.)));
+    } else {
+        page = page.child(this.render_workflow_defaults(&[], None, cx));
+    }
+    page.child(super::super::bots::render_bots_group(this, window, cx))
 }

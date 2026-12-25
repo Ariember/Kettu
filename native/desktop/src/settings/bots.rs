@@ -1,12 +1,14 @@
-use gpui::{App, Context, Div, Entity, Focusable, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, Div, Entity, Focusable, FontWeight, Subscription, Window, div, prelude::*, px,
+};
 use gpui_component::input::{Input, InputEvent, InputState};
 use serde::{Deserialize, Serialize};
 
 use super::{
     Settings,
     controls::{
-        card, first_group_head, group_head, page_header, primary_btn, secondary_btn,
-        setting_block_row, setting_content, setting_row, switch_btn,
+        card, ghost_btn, group_head, page_header, primary_btn, secondary_btn, setting_block_row,
+        setting_content, setting_row, switch_btn,
     },
 };
 use crate::{
@@ -172,9 +174,102 @@ impl Workbench {
         slot.last = Some(last);
         field
     }
+
+    pub(crate) fn render_bot_mcp_tools_group(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        if self.live.is_some() {
+            self.ensure_live_bots_list(cx);
+        }
+        let state = self.settings.row_state();
+        let mcp_rows: Vec<(String, String, String, String)> = self
+            .live_bots
+            .sorted_bots()
+            .into_iter()
+            .flat_map(|bot| {
+                bot.mcp_tool_grants.iter().map(move |g| {
+                    (
+                        bot.id.clone(),
+                        bot.name.clone(),
+                        g.server.clone(),
+                        g.tool.clone(),
+                    )
+                })
+            })
+            .collect();
+        let mut mcp_card = card(t, false);
+        if mcp_rows.is_empty() {
+            let empty = col()
+                .id("settings-bot-mcp-empty")
+                .gap(px(2.))
+                .px(px(16.))
+                .py(px(14.))
+                .child(
+                    div()
+                        .text_size(px(t.ui))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-strong"))
+                        .child(t.setting("botMcpTools.empty")),
+                )
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .line_height(px(18.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("botMcpTools.emptyHint")),
+                );
+            mcp_card = mcp_card.child(state.apply(
+                empty,
+                "bots-mcp-tools",
+                t,
+                true,
+                t.setting("botMcpTools.name"),
+            ));
+        } else {
+            for (mi, (bot_id, bot_name, server, tool)) in mcp_rows.iter().enumerate() {
+                let title = format!("{server} · {tool}");
+                let sub = t.setting("botMcpTools.line").replace("{{name}}", bot_name);
+                let bid = bot_id.clone();
+                let srv = server.clone();
+                let tl = tool.clone();
+                let row = setting_content(
+                    t,
+                    state,
+                    &title,
+                    Some(sub.as_str()),
+                    ghost_btn(
+                        t,
+                        ("settings-bot-mcp-revoke", mi),
+                        t.setting("botMcpTools.revoke"),
+                        cx,
+                        move |this, _, cx| {
+                            let mut patch = serde_json::Map::new();
+                            patch.insert(
+                                "grantChanges".into(),
+                                serde_json::json!({
+                                    "removeMcpTools": [{ "server": srv, "tool": tl }]
+                                }),
+                            );
+                            this.patch_live_bot(bid.clone(), patch, cx);
+                        },
+                    ),
+                )
+                .id(("settings-bot-mcp", mi));
+                mcp_card = mcp_card.child(state.apply(row, "bots-mcp-tools", t, mi == 0, &title));
+            }
+        }
+        col()
+            .child(group_head(
+                t,
+                t.setting("botMcpTools.group"),
+                None,
+                None,
+                None,
+            ))
+            .child(mcp_card)
+    }
 }
 
-pub(super) fn render(
+pub(super) fn render_bots_group(
     this: &mut Workbench,
     window: &mut Window,
     cx: &mut Context<Workbench>,
@@ -186,7 +281,6 @@ pub(super) fn render(
     let input = this.bot_limit_input(window, cx);
     let state = this.settings.row_state();
     let invalid = this.settings.bot_limit.invalid;
-    let can_import = this.services_ready() && !this.is_remote_workspace();
     let manage = row()
         .gap(px(8.))
         .flex_wrap()
@@ -198,19 +292,6 @@ pub(super) fn render(
             cx,
             |this, window, cx| this.open_channel_plugins(window, cx),
         ))
-        .when(can_import, |el| {
-            el.child(secondary_btn(
-                t,
-                "settings-bot-import",
-                t.tr("Import Bot…", "导入 Bot…"),
-                Some("InboxDownloadIcon"),
-                cx,
-                |this, window, cx| {
-                    this.close_settings(window, cx);
-                    this.open_migration_bot_import_entry(window, cx);
-                },
-            ))
-        })
         .child(
             primary_btn(
                 t,
@@ -337,66 +418,9 @@ pub(super) fn render(
                     ),
             )
         });
-    let mcp_rows: Vec<(String, String, String, String)> = this
-        .live_bots
-        .sorted_bots()
-        .into_iter()
-        .flat_map(|bot| {
-            bot.mcp_tool_grants.iter().map(move |g| {
-                (
-                    bot.id.clone(),
-                    bot.name.clone(),
-                    g.server.clone(),
-                    g.tool.clone(),
-                )
-            })
-        })
-        .collect();
-    let mut mcp_card = card(t, false);
-    for (mi, (bot_id, bot_name, server, tool)) in mcp_rows.iter().enumerate() {
-        let title = format!("{server} · {tool}");
-        let sub = if t.zh {
-            format!("Bot：{bot_name}")
-        } else {
-            format!("Bot: {bot_name}")
-        };
-        let bid = bot_id.clone();
-        let srv = server.clone();
-        let tl = tool.clone();
-        let row = setting_content(
-            t,
-            state,
-            &title,
-            Some(sub.as_str()),
-            secondary_btn(
-                t,
-                ("settings-bot-mcp-revoke", mi),
-                t.tr("Revoke", "撤销"),
-                None,
-                cx,
-                move |this, _, cx| {
-                    let mut patch = serde_json::Map::new();
-                    patch.insert(
-                        "grantChanges".into(),
-                        serde_json::json!({
-                            "removeMcpTools": [{ "server": srv, "tool": tl }]
-                        }),
-                    );
-                    this.patch_live_bot(bid.clone(), patch, cx);
-                },
-            ),
-        )
-        .id(("settings-bot-mcp", mi));
-        mcp_card = mcp_card.child(state.apply(row, "bots-mcp-tools", t, mi == 0, &title));
-    }
 
     col()
-        .child(page_header(
-            t,
-            t.setting("sections.bots"),
-            t.setting("pages.bots"),
-        ))
-        .child(first_group_head(
+        .child(group_head(
             t,
             t.setting("agents.bots.group"),
             None,
@@ -435,6 +459,26 @@ pub(super) fn render(
                             cx.notify();
                         },
                     ),
+                ))
+                .child(setting_row(
+                    t,
+                    "bots-auto-archive",
+                    state,
+                    false,
+                    t.setting("conversation.autoArchiveFinishedBotWork.name"),
+                    Some(t.setting("conversation.autoArchiveFinishedBotWork.description")),
+                    switch_btn(
+                        t,
+                        "sw-bot-archive",
+                        this.settings.bot_auto_archive,
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.settings.bot_auto_archive = !this.settings.bot_auto_archive;
+                            this.sync_live_settings(cx);
+                            cx.notify();
+                        },
+                    ),
                 )),
         )
         .child(
@@ -446,43 +490,22 @@ pub(super) fn render(
                 .text_color(t.c("shell-muted"))
                 .child(t.setting("agents.bots.note")),
         )
-        .child(group_head(
+}
+
+#[allow(dead_code)]
+pub(super) fn render(
+    this: &mut Workbench,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    col()
+        .child(page_header(
             t,
-            t.setting("bots.groups.work"),
-            None,
-            None,
-            None,
+            t.setting("sections.bots"),
+            t.setting("pages.bots"),
         ))
-        .child(card(t, false).child(setting_row(
-            t,
-            "bots-auto-archive",
-            state,
-            true,
-            t.setting("conversation.autoArchiveFinishedBotWork.name"),
-            Some(t.setting("conversation.autoArchiveFinishedBotWork.description")),
-            switch_btn(
-                t,
-                "sw-bot-archive",
-                this.settings.bot_auto_archive,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.bot_auto_archive = !this.settings.bot_auto_archive;
-                    this.sync_live_settings(cx);
-                    cx.notify();
-                },
-            ),
-        )))
-        .when(!mcp_rows.is_empty(), |el| {
-            el.child(group_head(
-                t,
-                t.tr("Bot MCP tool grants", "Bot 持久 MCP 工具授权"),
-                None,
-                None,
-                None,
-            ))
-            .child(mcp_card)
-        })
+        .child(render_bots_group(this, window, cx))
 }
 
 #[cfg(test)]

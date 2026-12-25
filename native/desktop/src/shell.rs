@@ -1,6 +1,9 @@
 use crate::{
     Page, Pane, Workbench,
-    layout::{BAND, ColumnEdge, Divider, GAP, HEADER, NARROW},
+    layout::{
+        BAND, CAPTION_ROOM, ColumnEdge, Divider, GAP, HAS_CAPTION_BUTTONS, HEADER, NARROW,
+        TITLE_ROW,
+    },
     sidebar,
     ui::{self, Theme, col, icon, row},
 };
@@ -18,6 +21,12 @@ pub(crate) mod narrow;
 mod start_list;
 pub(crate) mod tabs;
 pub(crate) mod terminal_dock;
+
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderEdges {
+    pub(crate) cornered: bool,
+    pub(crate) captioned: bool,
+}
 
 pub(super) fn button(
     id: &'static str,
@@ -139,8 +148,8 @@ impl Render for Workbench {
             || self.plugin_confirmation_visible();
         if self.onboarding.is_some() {
             root = root.child(self.render_onboarding(w, h, window, cx));
-            if BAND > 0. {
-                root = root.child(self.title_bar(0., true, window, cx));
+            if HAS_CAPTION_BUTTONS {
+                root = root.child(self.onboarding_title_bar(window, cx));
             }
         } else {
             let narrow = w < NARROW;
@@ -218,71 +227,42 @@ impl Render for Workbench {
             let sidebar_settled_open = sidebar_surface.visible && !sidebar_surface.moving;
             if sidebar_surface.visible {
                 let slide_x = -16. * (1. - sidebar_surface.progress);
-                if BAND > 0. && sidebar_surface.moving {
-                    root =
-                        root.child(
-                            div()
-                                .absolute()
-                                .top(px(BAND))
-                                .bottom_0()
-                                .left_0()
-                                .w(px(visible_left))
-                                .overflow_hidden()
-                                .opacity(sidebar_surface.opacity)
-                                .child(div().ml(px(slide_x)).w(px(sidebar_w)).h_full().child(
-                                    self.render_sidebar_with_chrome(true, false, window, cx),
-                                ))
-                                .when(sidebar_surface.closing, |d| {
-                                    d.child(div().absolute().inset_0().occlude())
-                                }),
-                        );
-                } else {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(px(visible_left))
-                            .when(sidebar_surface.moving, |d| {
-                                d.overflow_hidden().opacity(sidebar_surface.opacity)
-                            })
-                            .child(
-                                div()
-                                    .when(sidebar_surface.moving, |d| d.ml(px(slide_x)))
-                                    .w(px(sidebar_w))
-                                    .h_full()
-                                    .child(self.render_sidebar_with_chrome(
-                                        false,
-                                        sidebar_surface.moving,
-                                        window,
-                                        cx,
-                                    )),
-                            )
-                            .when(sidebar_surface.closing, |d| {
-                                d.child(div().absolute().inset_0().occlude())
-                            }),
-                    );
-                }
-            } else if self.settings.activity_sidebar && !drawer_surface.visible {
-                let top_inset = if BAND > 0. { 0. } else { HEADER };
                 root = root.child(
                     div()
                         .absolute()
-                        .top(px(BAND))
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(visible_left))
+                        .when(sidebar_surface.moving, |d| {
+                            d.overflow_hidden().opacity(sidebar_surface.opacity)
+                        })
+                        .child(
+                            div()
+                                .when(sidebar_surface.moving, |d| d.ml(px(slide_x)))
+                                .w(px(sidebar_w))
+                                .h_full()
+                                .child(self.render_sidebar_with_chrome(
+                                    false,
+                                    sidebar_surface.moving,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .when(sidebar_surface.closing, |d| {
+                            d.child(div().absolute().inset_0().occlude())
+                        }),
+                );
+            } else if self.settings.activity_sidebar && !drawer_surface.visible {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top_0()
                         .bottom_0()
                         .left_0()
                         .w(px(sidebar::activity_bar::ACTIVITY_BAR_COLUMN_WIDTH))
-                        .child(self.render_collapsed_activity_bar(top_inset, window, cx)),
+                        .child(self.render_collapsed_activity_bar(TITLE_ROW, window, cx)),
                 );
-            }
-            if BAND > 0. {
-                root = root.child(self.title_bar(
-                    if sidebar_settled_open { f.left } else { 0. },
-                    false,
-                    window,
-                    cx,
-                ));
             }
             if f.content > 0. {
                 let sidebar_delta = visible_left - f.left;
@@ -293,9 +273,9 @@ impl Render for Workbench {
                     root = root.child(
                         div()
                             .absolute()
-                            .top(px(BAND + GAP))
+                            .top(px(HEADER))
                             .left(px(wing_left))
-                            .h(px(f.height))
+                            .h(px((f.height - HEADER).max(0.)))
                             .w(px(right_wing + 18.))
                             .bg(t.c("bg-app"))
                             .border_1()
@@ -309,16 +289,27 @@ impl Render for Workbench {
                     div()
                         .absolute()
                         .left(px(visible_left))
-                        .top(px(BAND + GAP))
+                        .top_0()
                         .w(px(main_clip_w))
                         .h(px(f.height))
                         .overflow_hidden()
-                        .rounded(px(12.))
                         .child(div().w(px(f.content)).h_full().child(main)),
                 );
             }
             if let Some(pane) = surface.pane {
-                let panel = self.side_sheet(pane, held.panel, f.height, window, cx);
+                let cornered_panel =
+                    (self.layout.collapsed || self.layout.narrow) && f.content == 0.;
+                let panel = self.side_sheet(
+                    pane,
+                    held.panel,
+                    f.height,
+                    HeaderEdges {
+                        cornered: cornered_panel,
+                        captioned: HAS_CAPTION_BUTTONS,
+                    },
+                    window,
+                    cx,
+                );
                 let panel_w = if f.content == 0. && sidebar_surface.moving {
                     (w - visible_left - GAP).max(0.)
                 } else {
@@ -327,7 +318,7 @@ impl Render for Workbench {
                 root = root.child(
                     div()
                         .absolute()
-                        .top(px(BAND + GAP))
+                        .top_0()
                         .right(px(GAP - surface.offset))
                         .w(px(panel_w))
                         .h(px(f.height))
@@ -345,18 +336,14 @@ impl Render for Workbench {
             if sidebar_settled_open {
                 root = root.child(self.divider(Divider::Sidebar, f.left, cx));
             }
-            if BAND == 0.
-                && !sidebar_settled_open
-                && !self.sidebar.peek.visible()
-                && !drawer_surface.visible
-            {
+            if !sidebar_settled_open && !self.sidebar.peek.visible() && !drawer_surface.visible {
                 root = root.child(
                     row()
                         .absolute()
                         .top_0()
                         .left_0()
-                        .h(px(HEADER))
-                        .pl(px(92.))
+                        .h(px(TITLE_ROW))
+                        .pl(px(if cfg!(target_os = "macos") { 92. } else { 8. }))
                         .child(self.render_corner(cx)),
                 );
             }
@@ -516,6 +503,12 @@ impl Render for Workbench {
             block_surfaces = true;
             root = root.child(modal);
         }
+        if HAS_CAPTION_BUTTONS
+            && self.onboarding.is_none()
+            && self.overlay != Some(crate::actions::Overlay::ImagePreview)
+        {
+            root = root.child(self.window_caption_controls(window, cx));
+        }
         if let Some(bar) = self.render_computer_control_bar(w, cx) {
             root = root.child(bar);
         }
@@ -605,51 +598,36 @@ impl Workbench {
         }
     }
 
-    fn title_bar(
-        &self,
-        left: f32,
-        welcome: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = self.theme;
-        let mut band = row()
+    fn onboarding_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        row()
+            .id("onboarding-title-bar")
             .absolute()
             .top_0()
-            .left(px(left))
+            .left_0()
             .right_0()
-            .h(px(BAND.max(40.)));
-        if !welcome && left == 0. {
-            band = band.child(
-                row()
-                    .pl(px(if cfg!(target_os = "macos") { 92. } else { 8. }))
-                    .child(self.render_corner(cx)),
-            );
-        }
-        band = band.child(
-            div()
-                .flex_1()
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        );
-        if BAND == 0. {
-            return band;
-        }
-        if !welcome {
-            let pinned = self.sidebar.window_pinned;
-            let label = if pinned {
-                t.tr("Unpin window", "取消窗口置顶")
-            } else {
-                t.tr("Keep window on top", "窗口置顶")
-            };
-            band = band.child(
-                button("always-on-top", "PinIcon", label, t)
-                    .mr(px(6.))
-                    .when(pinned, |s| s.bg(t.c("control-on-tint")))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_pin(window, cx))),
-            );
-        }
-        for (id, area, mark, label) in [
+            .h(px(TITLE_ROW))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .children(self.caption_button_elements(window, cx))
+    }
+
+    fn window_caption_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        row()
+            .id("window-caption-controls")
+            .absolute()
+            .top_0()
+            .right_0()
+            .h(px(TITLE_ROW))
+            .children(self.caption_button_elements(window, cx))
+    }
+
+    fn caption_button_elements(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = self.theme;
+        [
             (
                 "min",
                 WindowControlArea::Min,
@@ -672,39 +650,108 @@ impl Workbench {
                 IconName::WindowClose,
                 t.tr("Close", "关闭"),
             ),
-        ] {
-            band = band.child(
-                row()
-                    .id(id)
-                    .h_full()
-                    .w(px(46.))
-                    .justify_center()
-                    .role(gpui::Role::Button)
-                    .aria_label(label)
-                    .hover(move |s| {
-                        if area == WindowControlArea::Close {
-                            s.bg(t.c("shell-danger")).text_color(t.c("shell-on-ink"))
-                        } else {
-                            s.bg(t.c("shell-select"))
-                        }
-                    })
-                    .when(cfg!(target_os = "windows"), |s| s.window_control_area(area))
-                    .when(!cfg!(target_os = "windows"), |s| {
-                        s.on_click(cx.listener(move |this, _, window, cx| match area {
-                            WindowControlArea::Min => window.minimize_window(),
-                            WindowControlArea::Max => window.zoom_window(),
-                            WindowControlArea::Close => {
-                                if this.can_close_window(window, cx) {
-                                    window.remove_window();
-                                }
+        ]
+        .into_iter()
+        .map(|(id, area, mark, label)| {
+            row()
+                .id(id)
+                .h_full()
+                .w(px(46.))
+                .justify_center()
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .hover(move |s| {
+                    if area == WindowControlArea::Close {
+                        s.bg(t.c("shell-danger")).text_color(t.c("shell-on-ink"))
+                    } else {
+                        s.bg(t.c("shell-select"))
+                    }
+                })
+                .when(cfg!(target_os = "windows"), |s| s.window_control_area(area))
+                .when(!cfg!(target_os = "windows"), |s| {
+                    s.on_click(cx.listener(move |this, _, window, cx| match area {
+                        WindowControlArea::Min => window.minimize_window(),
+                        WindowControlArea::Max => window.zoom_window(),
+                        WindowControlArea::Close => {
+                            if this.can_close_window(window, cx) {
+                                window.remove_window();
                             }
-                            WindowControlArea::Drag => unreachable!(),
-                        }))
-                    })
-                    .child(Icon::new(mark).with_size(px(12.))),
-            );
+                        }
+                        WindowControlArea::Drag => unreachable!(),
+                    }))
+                })
+                .child(Icon::new(mark).with_size(px(12.)))
+                .into_any_element()
+        })
+        .collect()
+    }
+
+    pub(crate) fn header_left_padding(&self, cornered: bool, base: f32) -> f32 {
+        if !cornered {
+            return base;
         }
-        band
+        let sheet_left =
+            sidebar::activity_bar::collapsed_left_inset(self.settings.activity_sidebar, GAP);
+        (self.corner_controls_right_x() + 12. - sheet_left).max(base)
+    }
+
+    fn page_head(&self, cornered: bool, captioned: bool) -> AnyElement {
+        let t = self.theme;
+        let (glyph, title): (&'static str, gpui::SharedString) = if self.page == Page::PluginView {
+            let active = self
+                .sidebar
+                .plugins
+                .active_page_key
+                .as_deref()
+                .and_then(|key| {
+                    self.plugin_slots("sidebar.page")
+                        .find(|entry| entry.key == key)
+                });
+            match active {
+                Some(entry) => (
+                    sidebar::plugins::plugin_icon_glyph(entry.icon.as_deref()),
+                    entry.title.clone().into(),
+                ),
+                None => (
+                    sidebar::page_icon(self.page),
+                    sidebar::page_label(self.page, t).into(),
+                ),
+            }
+        } else {
+            (
+                sidebar::page_icon(self.page),
+                sidebar::page_label(self.page, t).into(),
+            )
+        };
+        row()
+            .id("page-head")
+            .h(px(HEADER))
+            .flex_shrink_0()
+            .w_full()
+            .gap(px(8.))
+            .pl(px(self.header_left_padding(cornered, 20.)))
+            .pr(px(12.))
+            .child(
+                row()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .text_size(px(t.ui))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-primary"))
+                    .child(icon(glyph, 16., t.c("text-primary")))
+                    .child(div().min_w_0().truncate().child(title)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(12.))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .when(captioned, |el| {
+                el.child(div().w(px(CAPTION_ROOM)).flex_shrink_0())
+            })
+            .into_any_element()
     }
 
     #[cfg(windows)]
@@ -778,7 +825,9 @@ impl Workbench {
             }
             return self.session_area(width, height, window, cx);
         }
-        let (width, height) = (width - 2., height - 2.);
+        let cornered = self.layout.collapsed || self.layout.narrow;
+        let head = self.page_head(cornered, HAS_CAPTION_BUTTONS);
+        let (width, height) = ((width - 2.).max(0.), (height - HEADER - 2.).max(0.));
         let t = self.theme;
         let kind = match self.page {
             Page::Marketplace => "plugins",
@@ -806,7 +855,13 @@ impl Workbench {
                 .p(px(12.))
                 .child(items);
             if !local {
-                return ui::sheet(t).child(panel).into_any_element();
+                return col()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(head)
+                    .child(ui::sheet(t).flex_1().child(panel))
+                    .into_any_element();
             }
             (Some(panel), height - space)
         } else {
@@ -819,9 +874,17 @@ impl Workbench {
             Page::PluginView => self.render_standalone_plugin_view_page(width, height, window, cx),
             _ => self.render_page(self.page, width, height, window, cx),
         };
-        ui::sheet(t)
-            .children(members)
-            .child(div().relative().flex_1().min_h_0().w_full().child(content))
+        col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .child(head)
+            .child(
+                ui::sheet(t)
+                    .flex_1()
+                    .children(members)
+                    .child(div().relative().flex_1().min_h_0().w_full().child(content)),
+            )
             .into_any_element()
     }
 
@@ -829,6 +892,8 @@ impl Workbench {
         &self,
         index: usize,
         width: f32,
+        cornered: bool,
+        captioned: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
@@ -836,11 +901,12 @@ impl Workbench {
         let renaming = self.overlay == Some(crate::actions::Overlay::Rename(index, true));
         let session = &self.sessions[index];
         let pane = focused.then_some(self.pane).flatten();
+        let left_pad = self.header_left_padding(cornered, if width < 480. { 12. } else { 20. });
         let mut head = row()
             .h(px(HEADER))
             .flex_shrink_0()
             .gap(px(6.))
-            .pl(px(if width < 480. { 12. } else { 20. }))
+            .pl(px(left_pad))
             .pr(px(12.));
         if let Some(live) = &self.live {
             if let Some(code) = self.live_reason(index) {
@@ -1016,6 +1082,9 @@ impl Workbench {
                     }
                 })),
             );
+        }
+        if captioned {
+            head = head.child(div().w(px(CAPTION_ROOM)).flex_shrink_0());
         }
         #[cfg(feature = "visual-tests")]
         let head = if focused && !session.messages.is_empty() {
@@ -1361,33 +1430,39 @@ impl Workbench {
         pane: Pane,
         width: f32,
         height: f32,
+        edges: HeaderEdges,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let (w, h) = (width - 2., height - HEADER - 2.);
+        let (w, h) = ((width - 2.).max(1.), (height - HEADER - 2.).max(1.));
         let content = self.render_pane_content(pane, w, h, window, cx);
         let focus = self
             .tab_strip
             .focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
-        ui::sheet(t)
+        col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
             .relative()
             .track_focus(&focus)
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.tab_strip.used = true;
                 this.layout.bottom_terminal_used = false;
             }))
-            .child(self.tabs(pane, w, h, window, cx))
+            .child(self.tabs(pane, width, h, edges, window, cx))
             .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(content),
+                ui::sheet(t).flex_1().child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_h_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(content),
+                ),
             )
             .into_any_element()
     }

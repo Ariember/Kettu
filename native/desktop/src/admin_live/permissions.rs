@@ -2,9 +2,12 @@
 use crate::{
     Page, Workbench,
     catalog::MarketSubView,
-    settings::controls::{
-        card, first_group_head, ghost_btn, group_head, kbd_combo, page_header, secondary_btn,
-        setting_row, switch_btn,
+    settings::{
+        SubPage,
+        controls::{
+            card, first_group_head, ghost_btn, group_head, kbd_combo, nav_row, page_header,
+            secondary_btn, setting_row, subpage_header, switch_btn,
+        },
     },
     settings_live::preferences::Permission,
     ui::{Theme, col, icon, row},
@@ -354,6 +357,13 @@ fn computer(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             ))
             .child(card(t, false).child(platform));
     }
+    section
+}
+
+fn computer_allowed_apps(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let state = this.settings.row_state();
+    let status = this.live_settings.preferences.permissions.as_ref();
     let apps = status
         .map(|s| s.allowed_apps.as_slice())
         .unwrap_or_default();
@@ -454,8 +464,8 @@ fn computer(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             t.setting("computer.groups.allowedApps"),
         ));
     }
-    section
-        .child(group_head(
+    col()
+        .child(first_group_head(
             t,
             t.setting("computer.groups.allowedApps"),
             Some(apps.len()),
@@ -694,16 +704,138 @@ fn browser_sites(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 ),
         );
     }
+    let state = this.settings.row_state();
+    col()
+        .child(first_group_head(
+            t,
+            t.setting("browser.allowedSites.name"),
+            entries.filter(|list| !list.is_empty()).map(<[_]>::len),
+            None,
+            Some(t.setting("browser.allowedSites.description")),
+        ))
+        .child(state.apply(
+            body.id("permissions-browser-sites"),
+            "permissions-browser-sites",
+            t,
+            true,
+            t.setting("browser.allowedSites.name"),
+        ))
+}
+
+fn always_allow_section(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let state = this.settings.row_state();
+    let allowed_sites_count = if this.is_remote_workspace() {
+        0
+    } else {
+        this.live_settings
+            .preferences
+            .browser_sites
+            .as_ref()
+            .map_or(0, |list| list.sites.len())
+    } + this.settings.browser_sites.entries().count();
+    let allowed_devices_count = this
+        .live_access
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.devices.count())
+        .unwrap_or(0);
+    let allowed_apps_count = this
+        .live_settings
+        .preferences
+        .permissions
+        .as_ref()
+        .map_or(0, |s| s.allowed_apps.len());
+    let artifact_consents_count = this
+        .live_admin
+        .artifact_consents
+        .data
+        .as_ref()
+        .map_or(0, Vec::len);
+    let project_config_count = this
+        .live_admin
+        .project_consents
+        .data
+        .as_ref()
+        .map_or(0, Vec::len);
+
+    let items = [
+        (
+            "permissions-browser-sites",
+            SubPage::AlwaysAllowSites,
+            "Globe02Icon",
+            "permissions.alwaysAllow.sites.name",
+            "permissions.alwaysAllow.sites.description",
+            allowed_sites_count,
+        ),
+        (
+            "permissions-devices",
+            SubPage::AlwaysAllowDevices,
+            "SmartPhone01Icon",
+            "permissions.alwaysAllow.devices.name",
+            "permissions.alwaysAllow.devices.description",
+            allowed_devices_count,
+        ),
+        (
+            "perm-cua-apps",
+            SubPage::AlwaysAllowApps,
+            "Cursor01Icon",
+            "permissions.alwaysAllow.apps.name",
+            "permissions.alwaysAllow.apps.description",
+            allowed_apps_count,
+        ),
+        (
+            "permissions-artifacts",
+            SubPage::AlwaysAllowArtifacts,
+            "StackStarIcon",
+            "permissions.alwaysAllow.artifacts.name",
+            "permissions.alwaysAllow.artifacts.description",
+            artifact_consents_count,
+        ),
+        (
+            "permissions-projects",
+            SubPage::AlwaysAllowProjectConfig,
+            "Shield01Icon",
+            "permissions.alwaysAllow.projectConfig.name",
+            "permissions.alwaysAllow.projectConfig.description",
+            project_config_count,
+        ),
+    ];
+
+    let mut list = card(t, false);
+    for (idx, (id, target, glyph, name_key, desc_key, count)) in items.into_iter().enumerate() {
+        let title = t.setting(name_key);
+        let desc = t.setting(desc_key);
+        let meta = if count > 0 {
+            count.to_string()
+        } else {
+            t.setting("permissions.alwaysAllow.none").to_owned()
+        };
+        let link = nav_row(
+            t,
+            (id, true, state.narrow),
+            Some(icon(glyph, 18., t.c("shell-muted")).into_any_element()),
+            (title, Some(desc)),
+            Some(&meta),
+            cx,
+            move |this, _, cx| {
+                this.settings.subpage = Some(target.clone());
+                this.settings.scroll_epoch += 1;
+                cx.notify();
+            },
+        );
+        list = list.child(state.apply(link, id, t, idx == 0, title));
+    }
+
     col()
         .child(group_head(
             t,
-            t.setting("browser.groups.allowedSites"),
-            entries.map(<[_]>::len),
+            t.setting("permissions.groups.alwaysAllow"),
+            None,
             None,
             None,
         ))
-        .child(body)
-        .child(note(t, t.setting("browser.allowedSites.note")))
+        .child(list)
 }
 
 impl Workbench {
@@ -782,10 +914,127 @@ impl Workbench {
         self.permission_preferences(cx)
     }
 
-    pub(super) fn permission_preferences(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn permission_preferences(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        if let Some(subpage) = self.settings.subpage.clone() {
+            let back =
+                |this: &mut Workbench, _window: &mut gpui::Window, cx: &mut Context<Self>| {
+                    this.settings.subpage = None;
+                    this.settings.scroll_epoch += 1;
+                    cx.notify();
+                };
+            match subpage {
+                SubPage::AlwaysAllowSites => {
+                    return col()
+                        .child(subpage_header(
+                            t,
+                            "back-from-always-allow-sites",
+                            t.setting("sections.permissions"),
+                            t.setting("permissions.alwaysAllow.sites.name"),
+                            t.setting("permissions.alwaysAllow.sites.description"),
+                            cx,
+                            back,
+                        ))
+                        .child(browser_sites(self, cx))
+                        .child(self.render_always_allow_sites_content(cx));
+                }
+                SubPage::AlwaysAllowDevices => {
+                    let state = self.settings.row_state();
+                    return col()
+                        .child(subpage_header(
+                            t,
+                            "back-from-always-allow-devices",
+                            t.setting("sections.permissions"),
+                            t.setting("permissions.alwaysAllow.devices.name"),
+                            t.setting("permissions.alwaysAllow.devices.description"),
+                            cx,
+                            back,
+                        ))
+                        .child(state.apply(
+                            self.render_allowed_devices(cx).id("permissions-devices"),
+                            "permissions-devices",
+                            t,
+                            true,
+                            t.setting("devices.groups.allowed"),
+                        ));
+                }
+                SubPage::AlwaysAllowApps => {
+                    return col()
+                        .child(subpage_header(
+                            t,
+                            "back-from-always-allow-apps",
+                            t.setting("sections.permissions"),
+                            t.setting("permissions.alwaysAllow.apps.name"),
+                            t.setting("permissions.alwaysAllow.apps.description"),
+                            cx,
+                            back,
+                        ))
+                        .child(retry(self, cx))
+                        .child(computer_allowed_apps(self, cx));
+                }
+                SubPage::AlwaysAllowArtifacts => {
+                    let state = self.settings.row_state();
+                    let artifacts = if self.live.is_some() {
+                        super::view::render_artifact_consents_section(self, true, 0, cx)
+                    } else {
+                        super::view::empty_consent(t, "artifacts.emptyTitle", "artifacts.emptyHint")
+                    };
+                    return col()
+                        .child(subpage_header(
+                            t,
+                            "back-from-always-allow-artifacts",
+                            t.setting("sections.permissions"),
+                            t.setting("permissions.alwaysAllow.artifacts.name"),
+                            t.setting("permissions.alwaysAllow.artifacts.description"),
+                            cx,
+                            back,
+                        ))
+                        .child(state.apply(
+                            artifacts.id("permissions-artifacts"),
+                            "permissions-artifacts",
+                            t,
+                            true,
+                            t.setting("artifacts.group"),
+                        ));
+                }
+                SubPage::AlwaysAllowProjectConfig => {
+                    let state = self.settings.row_state();
+                    let projects = if self.live.is_some() {
+                        super::view::render_project_consents_section(self, cx)
+                    } else {
+                        super::view::empty_consent(
+                            t,
+                            "projectConfig.emptyTitle",
+                            "projectConfig.emptyHint",
+                        )
+                    };
+                    return col()
+                        .child(subpage_header(
+                            t,
+                            "back-from-always-allow-project-config",
+                            t.setting("sections.permissions"),
+                            t.setting("permissions.alwaysAllow.projectConfig.name"),
+                            t.setting("permissions.alwaysAllow.projectConfig.description"),
+                            cx,
+                            back,
+                        ))
+                        .child(state.apply(
+                            projects.id("permissions-projects"),
+                            "permissions-projects",
+                            t,
+                            true,
+                            t.setting("projectConfig.group"),
+                        ));
+                }
+                _ => {}
+            }
+        }
+        if self.live.is_some() {
+            self.ensure_live_bots_list(cx);
+        }
+        let bot_mcp_tools = self.render_bot_mcp_tools_group(cx);
         let state = self.settings.row_state();
-        let mut page = col()
+        let page = col()
             .child(page_header(
                 t,
                 t.setting("sections.permissions"),
@@ -825,8 +1074,7 @@ impl Workbench {
         {
             page = page.child(system(self, cx));
         }
-        page = page
-            .child(retry(self, cx))
+        page.child(retry(self, cx))
             .child(computer(self, cx))
             .child(group_head(
                 t,
@@ -841,34 +1089,9 @@ impl Workbench {
                 Permission::Passwords,
                 true,
                 cx,
-            )));
-        let projects = if self.live.is_some() {
-            super::view::render_project_consents_section(self, cx)
-        } else {
-            super::view::empty_consent(t, "projectConfig.emptyTitle", "projectConfig.emptyHint")
-        };
-        let artifacts = if self.live.is_some() {
-            super::view::render_artifact_consents_section(self, false, 0, cx)
-        } else {
-            super::view::empty_consent(t, "artifacts.emptyTitle", "artifacts.emptyHint")
-        };
-        for (id, title, content) in [
-            ("permissions-projects", "projectConfig.group", projects),
-            (
-                "permissions-browser-sites",
-                "browser.groups.allowedSites",
-                browser_sites(self, cx),
-            ),
-            (
-                "permissions-devices",
-                "devices.groups.allowed",
-                self.render_allowed_devices(cx),
-            ),
-            ("permissions-artifacts", "artifacts.group", artifacts),
-        ] {
-            page = page.child(state.apply(content.id(id), id, t, true, t.setting(title)));
-        }
-        page
+            )))
+            .child(bot_mcp_tools)
+            .child(always_allow_section(self, cx))
     }
 
     pub(crate) fn artifact_preferences(&self, cx: &mut Context<Self>) -> Div {

@@ -796,7 +796,7 @@ fn limits_reason_text(reason: &str, t: Theme) -> &'static str {
 
 pub(super) fn render_live_agents_page(
     this: &mut Workbench,
-    title_input: &Entity<InputState>,
+    _title_input: &Entity<InputState>,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -833,7 +833,6 @@ pub(super) fn render_live_agents_page(
 
     render_agents_common(
         this,
-        title_input,
         true,
         loading,
         failed,
@@ -847,7 +846,7 @@ pub(super) fn render_live_agents_page(
 
 pub(super) fn render_preview_agents_page(
     this: &mut Workbench,
-    title_input: &Entity<InputState>,
+    _title_input: &Entity<InputState>,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -879,7 +878,6 @@ pub(super) fn render_preview_agents_page(
     };
     render_agents_common(
         this,
-        title_input,
         false,
         false,
         false,
@@ -929,7 +927,6 @@ fn agents_hint_height(this: &Workbench, window: &Window) -> Option<gpui::Pixels>
 #[allow(clippy::too_many_arguments)]
 fn render_agents_common(
     this: &mut Workbench,
-    title_input: &Entity<InputState>,
     live: bool,
     loading: bool,
     failed: bool,
@@ -1351,25 +1348,6 @@ fn render_agents_common(
         });
     let default_agent_lead = default_agent_found.map(|a| agent_mark(&a.id, 15., t));
 
-    let title_input_box = row()
-        .h(px(34.))
-        .px(px(10.))
-        .rounded(px(8.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"))
-        .child(
-            Input::new(title_input)
-                .appearance(false)
-                .bordered(false)
-                .focus_bordered(false)
-                .px_0()
-                .py_0()
-                .w_full()
-                .text_size(px(t.ui))
-                .text_color(t.c("shell-ink")),
-        );
-
     let sessions_card = card(t, false)
         .child(setting_row(
             t,
@@ -1398,44 +1376,6 @@ fn render_agents_common(
         })
         .child(setting_row(
             t,
-            "agents-auto-title",
-            flashed,
-            false,
-            t.setting("general.sessionTitles.name"),
-            Some(t.setting("general.sessionTitles.description")),
-            switch_btn(
-                t,
-                "sw-auto-titles",
-                this.settings.auto_session_titles,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.auto_session_titles = !this.settings.auto_session_titles;
-                    cx.notify();
-                },
-            ),
-        ))
-        .child(setting_row(
-            t,
-            "agents-prompt-suggestions",
-            flashed,
-            false,
-            t.setting("general.promptSuggestions.name"),
-            Some(t.setting("general.promptSuggestions.description")),
-            switch_btn(
-                t,
-                "sw-prompt-suggest",
-                this.settings.prompt_suggestions,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.prompt_suggestions = !this.settings.prompt_suggestions;
-                    cx.notify();
-                },
-            ),
-        ))
-        .child(setting_row(
-            t,
             "agents-light-model",
             flashed,
             false,
@@ -1447,54 +1387,6 @@ fn render_agents_common(
             el.child(models::menu(
                 this,
                 models::Target::Light,
-                agents,
-                window,
-                cx,
-            ))
-        })
-        .child(setting_row(
-            t,
-            "agents-localize-titles",
-            flashed,
-            false,
-            t.setting("general.localizeUpstreamTitles.name"),
-            Some(t.setting("general.localizeUpstreamTitles.description")),
-            switch_btn(
-                t,
-                "sw-localize-titles",
-                this.settings.localize_upstream_titles,
-                false,
-                cx,
-                |this, _, cx| {
-                    this.settings.localize_upstream_titles =
-                        !this.settings.localize_upstream_titles;
-                    cx.notify();
-                },
-            ),
-        ))
-        .child(setting_block_row(
-            t,
-            ("agents-title-rules", flashed, false),
-            (
-                t.setting("general.sessionTitleConstraints.name"),
-                Some(t.setting("general.sessionTitleConstraints.description")),
-            ),
-            None,
-            title_input_box,
-        ))
-        .child(setting_row(
-            t,
-            "agents-thinking-model",
-            flashed,
-            false,
-            t.setting("general.thinkingTranslationModel.name"),
-            Some(t.setting("general.thinkingTranslationModel.description")),
-            models::trigger(this, models::Target::Thinking, agents, cx),
-        ))
-        .when(open_menu == Some("menu-thinking-model"), |el| {
-            el.child(models::menu(
-                this,
-                models::Target::Thinking,
                 agents,
                 window,
                 cx,
@@ -1599,20 +1491,12 @@ fn render_agents_common(
         .child(footer)
         .child(group_head(
             t,
-            t.setting("agents.groups.sessions"),
+            t.setting("agents.groups.default"),
             None,
             None,
             None,
         ))
         .child(sessions_card)
-        .child(group_head(
-            t,
-            t.setting("agents.idle.group"),
-            None,
-            None,
-            None,
-        ))
-        .child(idle_card)
         .child(group_head(
             t,
             t.setting("agents.started.group"),
@@ -1632,20 +1516,28 @@ fn render_agents_common(
         )
         .child(group_head(
             t,
-            t.setting("agents.groups.commandsAndRoles"),
-            None,
-            None,
-            None,
-        ))
-        .child(user_commands(this, cx))
-        .child(group_head(
-            t,
             t.setting("agents.groups.limits"),
             None,
             None,
             None,
         ))
         .child(limits_card)
+        .child(group_head(
+            t,
+            t.setting("agents.idle.group"),
+            None,
+            None,
+            None,
+        ))
+        .child(idle_card)
+        .child(group_head(
+            t,
+            t.setting("agents.groups.commandsAndRoles"),
+            None,
+            None,
+            None,
+        ))
+        .child(user_commands(this, cx))
 }
 
 fn user_commands(this: &Workbench, cx: &mut Context<Workbench>) -> Div {

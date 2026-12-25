@@ -4,7 +4,7 @@ use crate::{
     Workbench,
     actions::Overlay,
     keys::matches_binding,
-    layout::BAND,
+    layout::{HAS_CAPTION_BUTTONS, TITLE_ROW},
     ui::{col, icon, row, test_target},
 };
 use gpui::{
@@ -283,7 +283,7 @@ impl Workbench {
             return gpui::Empty.into_any_element();
         };
 
-        let top_h = BAND.max(40.);
+        let top_h = TITLE_ROW;
         let avail_w = (w - 64.).max(120.);
         let avail_h = (h - top_h - 92.).max(120.);
         let (disp_w, disp_h) =
@@ -371,13 +371,13 @@ impl Workbench {
                         )
                     }),
             )
-            .child(div().flex_1().h_full().when(BAND > 0., |d| {
+            .child(div().flex_1().h_full().when(HAS_CAPTION_BUTTONS, |d| {
                 d.window_control_area(WindowControlArea::Drag)
             }))
             .child(
                 row()
                     .gap(px(4.))
-                    .mr(px(if BAND > 0. { 6. } else { 12. }))
+                    .mr(px(if HAS_CAPTION_BUTTONS { 6. } else { 12. }))
                     .child(
                         top_btn(
                             "lightbox-copy",
@@ -408,7 +408,7 @@ impl Workbench {
                     ),
             );
 
-        if BAND > 0. {
+        if HAS_CAPTION_BUTTONS {
             for (id, area, mark, label) in [
                 (
                     "lightbox-win-min",

@@ -6,7 +6,7 @@ use crate::{
     artifacts_live::{
         ArtifactContent, ArtifactDetail, ArtifactSummary, LiveKind, deck::session_slides,
     },
-    layout::HEADER,
+    layout::{CAPTION_ROOM, HEADER},
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
@@ -456,27 +456,35 @@ impl Workbench {
         active: Pane,
         width: f32,
         height: f32,
+        edges: super::HeaderEdges,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let super::HeaderEdges {
+            cornered,
+            captioned,
+        } = edges;
         let t = self.theme;
         let owner = self.active;
         let open = self.visible_side_tabs();
+        let left_pad = self.header_left_padding(cornered, 10.);
         let mut header = row()
             .h(px(HEADER))
             .flex_shrink_0()
             .w_full()
-            .px(px(10.))
-            .gap(px(2.))
-            .border_b_1()
-            .border_color(t.c("border-subtle"));
+            .pl(px(left_pad))
+            .pr(px(10.))
+            .gap(px(2.));
         let show_move_bottom =
             !self.layout.narrow && !self.terminal_in_bottom() && active == Pane::Terminal;
         let show_expand = self
             .layout
             .show_expand_pane(window.viewport_size().width.as_f32());
-        let tools_w =
-            if show_expand { 114. } else { 84. } + if show_move_bottom { 30. } else { 0. };
+        let caption_room = if captioned { CAPTION_ROOM } else { 0. };
+        let tools_w = if show_expand { 114. } else { 84. }
+            + if show_move_bottom { 30. } else { 0. }
+            + (left_pad - 10.).max(0.)
+            + caption_room;
         let available = (width - tools_w).max(0.);
         let selected = open.iter().position(|&p| p == active).unwrap_or(0);
         let labels: Vec<_> = open.iter().map(|&p| self.label_for_tab(p)).collect();
@@ -809,6 +817,9 @@ impl Workbench {
                 )
                 .on_click(cx.listener(|app, _, window, cx| app.toggle_panel(window, cx))),
             )
+            .when(captioned, |el| {
+                el.child(div().w(px(CAPTION_ROOM)).flex_shrink_0())
+            })
     }
 }
 

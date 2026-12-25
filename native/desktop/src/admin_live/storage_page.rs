@@ -10,7 +10,7 @@ use crate::{
     },
     ui::{Theme, col, icon, row},
 };
-use gpui::{ClipboardItem, Context, Div, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, Div, Stateful, div, prelude::*, px};
 use serde_json::json;
 
 fn file_manager(t: Theme) -> String {
@@ -186,7 +186,7 @@ fn session_folders(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         })
 }
 
-fn data_folder(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+fn data_folder_row(this: &Workbench, cx: &mut Context<Workbench>) -> Stateful<Div> {
     let t = this.theme;
     let profile = this
         .live_settings
@@ -223,7 +223,7 @@ fn data_folder(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             t.setting("advanced.dataFolder.description")
         }
     });
-    card(t, true).child(setting_row(
+    setting_row(
         t,
         "storage-data-folder",
         this.settings.row_state(),
@@ -231,12 +231,20 @@ fn data_folder(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         t.setting("advanced.dataFolder.name"),
         this.live.is_some().then_some(details),
         controls,
-    ))
+    )
+}
+
+fn space_extras(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    card(t, true)
+        .child(data_folder_row(this, cx))
+        .child(this.render_storage_migration_cache_row(false, cx))
 }
 
 impl Workbench {
-    pub(crate) fn storage_preferences(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn storage_preferences(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        let import_group = self.render_storage_import_group(cx);
         let state = self.settings.row_state();
         let prefs = &self.live_settings.preferences;
         let scan = super::storage::render_storage_cleanup_section(self, cx);
@@ -249,6 +257,10 @@ impl Workbench {
                 t.setting("pages.storage"),
             ))
             .child(session_folders(self, cx))
+            .child(import_group)
+            .child(crate::settings::usage::render_storage_usage_section(
+                self, cx,
+            ))
             .child(state.apply(
                 scan.id("storage-scan"),
                 "storage-scan",
@@ -265,7 +277,7 @@ impl Workbench {
                     .text_color(t.c("shell-muted"))
                     .child(t.setting("advanced.storage.safetyNote")),
             )
-            .child(data_folder(self, cx))
+            .child(space_extras(self, cx))
             .child(group_head(
                 t,
                 t.setting("advanced.groups.danger"),
@@ -274,23 +286,27 @@ impl Workbench {
                 None,
             ))
             .child(
-                card(t, false).child(setting_row(
-                    t,
-                    "storage-remove-sessions",
-                    state,
-                    true,
-                    t.setting("advanced.removeSessions.name"),
-                    Some(t.setting("advanced.removeSessions.description")),
-                    danger_btn(
+                card(t, false)
+                    .child(crate::settings::usage::render_clear_record_row(
+                        self, true, cx,
+                    ))
+                    .child(setting_row(
                         t,
-                        "storage-remove-all",
-                        t.setting("advanced.removeSessions.button"),
+                        "storage-remove-sessions",
+                        state,
                         false,
-                        cx,
-                        |this, _, cx| this.review_remove_all_sessions(cx),
-                    )
-                    .when(disabled, |s| s.opacity(0.45)),
-                )),
+                        t.setting("advanced.removeSessions.name"),
+                        Some(t.setting("advanced.removeSessions.description")),
+                        danger_btn(
+                            t,
+                            "storage-remove-all",
+                            t.setting("advanced.removeSessions.button"),
+                            false,
+                            cx,
+                            |this, _, cx| this.review_remove_all_sessions(cx),
+                        )
+                        .when(disabled, |s| s.opacity(0.45)),
+                    )),
             )
     }
 

@@ -41,7 +41,7 @@ impl Workbench {
         }
         results.retain(|hit| match hit.section {
             SectionId::Account => self.account_setting_visible(hit.row_id),
-            SectionId::Browser if hit.row_id == "remembered-sites" => {
+            SectionId::Permissions if hit.row_id == "remembered-sites" => {
                 !self.settings.browser_sites.is_empty()
             }
             SectionId::Notifications => match hit.row_id {

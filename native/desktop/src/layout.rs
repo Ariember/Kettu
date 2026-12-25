@@ -9,8 +9,16 @@ use gpui::{
 };
 
 pub const GAP: f32 = 8.;
-pub const HEADER: f32 = 52.;
-pub const BAND: f32 = if cfg!(target_os = "macos") { 0. } else { 40. };
+pub const TITLE_ROW: f32 = 44.;
+pub const HEADER: f32 = TITLE_ROW;
+pub const BAND: f32 = 0.;
+pub const HAS_CAPTION_BUTTONS: bool = !cfg!(target_os = "macos");
+pub const CAPTION_WIDTH: f32 = 138.;
+pub const CAPTION_ROOM: f32 = if HAS_CAPTION_BUTTONS {
+    CAPTION_WIDTH - GAP
+} else {
+    0.
+};
 pub(crate) const MIN_FLOATING_BOARD_STAGE_PX: f32 = 720.;
 pub(crate) const WIDE_BOARD_WINDOW_PX: f32 = 1100.;
 pub(crate) const NARROW: f32 = 760.;
@@ -523,7 +531,7 @@ impl Layout {
             left,
             content,
             panel,
-            height: (h - BAND - 2. * GAP).max(0.),
+            height: (h - GAP).max(0.),
         }
     }
 
@@ -1046,7 +1054,7 @@ impl Workbench {
         div()
             .id(id)
             .absolute()
-            .top(px(BAND + GAP))
+            .top(px(TITLE_ROW))
             .bottom(px(GAP))
             .left(px(x - RESIZER_HIT / 2.))
             .w(px(RESIZER_HIT))
@@ -1196,6 +1204,18 @@ mod tests {
         panel.close(Pane::Git, false);
         assert_eq!(panel.current, Some(Pane::Files));
     }
+    #[test]
+    fn title_row_and_sheet_height_match_unified_chrome() {
+        assert_eq!(TITLE_ROW, 44.);
+        assert_eq!(HEADER, 44.);
+        assert_eq!(BAND, 0.);
+        assert_eq!(CAPTION_WIDTH, 138.);
+        assert_eq!(CAPTION_ROOM, if HAS_CAPTION_BUTTONS { 130. } else { 0. });
+        let mut layout = Layout::default();
+        let f = layout.frame(1280., 820., None);
+        assert_eq!(f.height, 820. - GAP);
+    }
+
     #[test]
     fn workbench_matches_sheet_gaps_and_minimum_width() {
         let mut layout = Layout::default();

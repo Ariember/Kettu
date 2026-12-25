@@ -12,7 +12,7 @@ use gpui_component::{
 use crate::{
     Page, Workbench,
     actions::Overlay,
-    layout::{BAND, GAP, HEADER},
+    layout::HEADER,
     ui::{Theme, col, icon, row},
 };
 
@@ -499,9 +499,9 @@ impl Workbench {
         };
         let left = (right_anchor - card_w).clamp(16., (w - card_w - 16.).max(16.));
         let top = if self.page == Page::Chat && frame.content > 0. {
-            BAND + GAP + cell.map_or(0., |r| r.top().as_f32()) + HEADER + 10.
+            cell.map_or(0., |r| r.top().as_f32()) + HEADER + 10.
         } else {
-            BAND + GAP + 16.
+            HEADER + 10.
         };
 
         let total = self.finder.find.total_occurrences;

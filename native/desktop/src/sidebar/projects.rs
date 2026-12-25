@@ -1798,7 +1798,7 @@ impl Workbench {
                         cx.listener(move |this, _, window, cx| {
                             this.sidebar.close_popups();
                             this.settings
-                                .open_section(crate::settings::SectionId::Migration);
+                                .open_section(crate::settings::SectionId::Storage);
                             this.navigate(crate::Page::Settings, window, cx);
                             this.open_migration_cli_sessions(
                                 import_proj.clone(),

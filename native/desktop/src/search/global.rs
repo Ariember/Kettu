@@ -37,24 +37,24 @@ const SCOPE_QUERY_LIMIT: usize = 50;
 const ALL_SETTINGS_SECTIONS: &[SectionId] = &[
     SectionId::General,
     SectionId::Appearance,
+    SectionId::Layout,
     SectionId::Conversation,
     SectionId::Notifications,
     SectionId::Shortcuts,
-    SectionId::Account,
     SectionId::Browser,
-    SectionId::Remote,
+    SectionId::Account,
+    SectionId::Hosts,
     SectionId::Agents,
     SectionId::Roles,
     SectionId::Harnesses,
     SectionId::Providers,
     SectionId::Memory,
     SectionId::Workflows,
-    SectionId::Bots,
     SectionId::Devtools,
-    SectionId::Permissions,
     SectionId::Artifacts,
-    SectionId::Usage,
-    SectionId::Migration,
+    SectionId::Remote,
+    SectionId::SshServers,
+    SectionId::Permissions,
     SectionId::Storage,
     SectionId::Advanced,
     SectionId::Updates,
@@ -843,27 +843,24 @@ fn section_description(sec: SectionId, t: Theme) -> &'static str {
     match sec {
         SectionId::General => t.setting("pages.general"),
         SectionId::Appearance => t.setting("pages.appearance"),
+        SectionId::Layout => t.setting("pages.layout"),
         SectionId::Conversation => t.setting("pages.conversation"),
         SectionId::Notifications => t.setting("pages.notifications"),
         SectionId::Shortcuts => t.setting("pages.shortcuts"),
-        SectionId::Account => t.setting("pages.account"),
         SectionId::Browser => t.setting("pages.browser"),
-        SectionId::Remote => t.setting("pages.remote"),
+        SectionId::Account => t.setting("pages.account"),
+        SectionId::Hosts => t.setting("pages.hosts"),
         SectionId::Agents => t.setting("pages.agents"),
         SectionId::Roles => t.setting("pages.roles"),
         SectionId::Harnesses => t.setting("pages.harnesses"),
         SectionId::Providers => t.setting("pages.providers"),
         SectionId::Memory => t.setting("pages.memory"),
         SectionId::Workflows => t.setting("pages.workflows"),
-        SectionId::Bots => t.setting("pages.bots"),
         SectionId::Devtools => t.setting("pages.devtools"),
-        SectionId::Permissions => t.setting("pages.permissions"),
         SectionId::Artifacts => t.setting("pages.artifactsSection"),
-        SectionId::Usage => t.tr(
-            "Token usage, cost tracking and plan quotas.",
-            "Token 用量、费用统计与套餐额度。",
-        ),
-        SectionId::Migration => t.setting("pages.migration"),
+        SectionId::Remote => t.setting("pages.remote"),
+        SectionId::SshServers => t.setting("pages.ssh-servers"),
+        SectionId::Permissions => t.setting("pages.permissions"),
         SectionId::Storage => t.setting("pages.storage"),
         SectionId::Advanced => t.setting("pages.advanced"),
         SectionId::Updates => t.setting("pages.updates"),
@@ -875,29 +872,27 @@ fn section_keywords(sec: SectionId) -> &'static str {
     match sec {
         SectionId::General => "general language startup tray 通用 语言 启动 托盘",
         SectionId::Appearance => "appearance theme dark light font zoom 外观 主题 字体 缩放",
+        SectionId::Layout => "layout sidebar toolbar 布局 侧边栏 工具栏",
         SectionId::Conversation => "conversation composer thinking code 对话 输入框 思考 代码",
         SectionId::Notifications => "notifications sound badge alerts 通知 提示音 角标",
         SectionId::Shortcuts => "shortcuts hotkeys keybindings 快捷键 热键",
-        SectionId::Account => "account cloud sync login 账号 账户 同步 登录",
         SectionId::Browser => "browser links cookies tabs 浏览器 链接 标签",
-        SectionId::Remote => {
-            "hosts add host pair ssh remote control access devices qr 电脑 添加电脑 配对 远程控制 远程访问 设备"
-        }
+        SectionId::Account => "account cloud sync login 账号 账户 同步 登录",
+        SectionId::Hosts => "hosts computers add host pair ssh 电脑 添加电脑 配对",
         SectionId::Agents => "agents claude codex model 智能体 模型",
         SectionId::Roles => "roles persona system prompt 角色 提示词",
         SectionId::Harnesses => "harnesses sdk acp cli 驱动器",
         SectionId::Providers => "model providers api key endpoint 模型 服务商 密钥",
         SectionId::Memory => "memory facts context 记忆 上下文",
-        SectionId::Workflows => "workflows steps yaml 工作流 流程",
-        SectionId::Bots => "bots automation handles 机器人 自动化",
-        SectionId::Devtools => "developer tools git terminal ssh 开发工具 终端",
-        SectionId::Permissions => "permissions security sandbox 权限 安全",
+        SectionId::Workflows => "workflows steps yaml bots automation 工作流 流程 机器人 自动化",
+        SectionId::Devtools => "developer tools git terminal 开发工具 终端",
         SectionId::Artifacts => "artifacts preview slides canvas 产物 作品 预览",
-        SectionId::Usage => "usage tokens quota cost 用量 额度",
-        SectionId::Migration => {
-            "import migrate migration orca t3 paseo cli sessions bot zip 导入 迁移"
+        SectionId::Remote => "remote control access devices qr relay 远程控制 远程访问 设备 中继",
+        SectionId::SshServers => "ssh servers credentials audit 服务器 凭据 审计",
+        SectionId::Permissions => "permissions security sandbox 权限 安全",
+        SectionId::Storage => {
+            "storage archived cache usage tokens quota import migrate migration orca t3 paseo cli sessions bot zip 存储 归档 缓存 用量 额度 导入 迁移"
         }
-        SectionId::Storage => "storage archived cache 存储 归档 缓存",
         SectionId::Advanced => "advanced proxy diagnostics debug 高级 代理 调试",
         SectionId::Updates => "updates version channel 更新 版本",
         SectionId::About => "about license kettu 关于 许可证",
@@ -2008,11 +2003,14 @@ impl Workbench {
                     self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
                     return;
                 }
-                if live && section == SectionId::Remote {
+                if live && section == SectionId::Hosts {
                     self.open_host_settings(window, cx);
                 } else {
                     self.settings.open_section(section);
                     self.navigate(Page::Settings, window, cx);
+                    if live && section == SectionId::Storage {
+                        self.open_migration(window, cx);
+                    }
                 }
             }
             GlobalTarget::PluginSetting {
@@ -3339,6 +3337,18 @@ mod tests {
                 );
             }
             for query in ["hosts", "add host", "添加电脑", "电脑"] {
+                let hay = fold_str(&format!(
+                    "{} {}",
+                    SectionId::Hosts.title(t),
+                    section_keywords(SectionId::Hosts)
+                ));
+                let words = query_words(query);
+                assert!(
+                    matches_all_words(&hay, &words),
+                    "SectionId::Hosts should match {query:?} (zh={zh})"
+                );
+            }
+            for query in ["remote", "远程控制"] {
                 let hay = fold_str(&format!(
                     "{} {}",
                     SectionId::Remote.title(t),

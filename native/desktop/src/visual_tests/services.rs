@@ -286,6 +286,104 @@ pub(super) async fn exercise(
                         assert_eq!(data, json!({"action": "systemName"}));
                         app.receive_settings(id, token, Ok(json!({"system": "Windows 11 · x64"})), window, cx);
                     }
+                    ("settings", "desktopFolders") => {
+                        assert_eq!(data, json!({"action": "desktopFolders"}));
+                        let profile = if cfg!(windows) {
+                            r"C:\Kettu\Profile"
+                        } else {
+                            "/workspace/Kettu/Profile"
+                        };
+                        app.receive_settings(
+                            id,
+                            token,
+                            Ok(json!({
+                                "profile": profile,
+                                "scratchRoot": null,
+                                "scratchSessionSubdirs": true
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
+                    ("admin", "storageStats") => {
+                        assert_eq!(data, json!({"action": "storageStats"}));
+                        app.receive_admin(
+                            id,
+                            token,
+                            Ok(json!({
+                                "action": "storageStats",
+                                "stats": {
+                                    "total": 0,
+                                    "topLevel": 0,
+                                    "lastUserStartedAt": null,
+                                    "projectCount": 0,
+                                    "projects": [],
+                                    "botMainChats": 0,
+                                    "botWorkSessions": 0
+                                }
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
+                    ("admin", "storageScan") => {
+                        assert_eq!(data, json!({"action": "storageScan"}));
+                        app.receive_admin(
+                            id,
+                            token,
+                            Ok(json!({
+                                "action": "storageScan",
+                                "revision": 1,
+                                "scan": {
+                                    "scannedAt": 1_700_000_000_000u64,
+                                    "totalBytes": 0,
+                                    "cleanableBytes": 0,
+                                    "protectedBytes": 0,
+                                    "unavailableBytes": 0,
+                                    "categories": []
+                                }
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
+                    ("migration", "migration.detect") => {
+                        assert_eq!(data, json!({"action": "migration.detect"}));
+                        app.receive_migration(
+                            id,
+                            token,
+                            &Ok(json!({
+                                "action": "migration.detect",
+                                "sources": [],
+                                "cache": {
+                                    "cached": false,
+                                    "version": null,
+                                    "sizeBytes": 0,
+                                    "verified": false
+                                }
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
+                    ("migration", "migration.cacheStatus") => {
+                        assert_eq!(data, json!({"action": "migration.cacheStatus"}));
+                        app.receive_migration(
+                            id,
+                            token,
+                            &Ok(json!({
+                                "action": "migration.cacheStatus",
+                                "cache": {
+                                    "cached": false,
+                                    "version": null,
+                                    "sizeBytes": 0,
+                                    "verified": false
+                                }
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
                     ("admin", "projectConsents") => {
                         assert_eq!(data, json!({"action":"projectConsents"}));
                         app.receive_admin(id, token, Ok(project_consents()), window, cx);
@@ -638,7 +736,7 @@ pub(super) async fn exercise(
         ("account", SectionId::Account),
         ("browser", SectionId::Browser),
         ("developer", SectionId::Devtools),
-        ("usage-settings", SectionId::Usage),
+        ("usage-settings", SectionId::Storage),
         ("advanced", SectionId::Advanced),
         ("about", SectionId::About),
     ] {

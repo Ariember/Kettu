@@ -415,24 +415,38 @@ fn localize_remote_program_error(code: &str, op: &str, t: crate::ui::Theme) -> S
     localize_agent_error(code, Some(kind), t)
 }
 
-fn section_code(section: SectionId) -> String {
-    format!("{section:?}").to_ascii_lowercase()
+fn section_code(section: SectionId) -> &'static str {
+    match section {
+        SectionId::Agents => "agents",
+        SectionId::Roles => "roles",
+        SectionId::Harnesses => "harnesses",
+        SectionId::Providers => "providers",
+        SectionId::Memory => "memory",
+        SectionId::Workflows => "workflows",
+        SectionId::Devtools => "devtools",
+        SectionId::Artifacts => "artifacts",
+        SectionId::Remote => "remote",
+        SectionId::SshServers => "ssh-servers",
+        SectionId::Permissions => "permissions",
+        SectionId::Storage => "storage",
+        SectionId::Advanced => "advanced",
+        _ => "",
+    }
 }
 
 fn page_description(t: crate::ui::Theme, section: SectionId, name: &str) -> String {
     let text = match section {
-        SectionId::Remote => t.setting("pages.remote_web"),
         SectionId::Agents => t.setting("pages.agents_web"),
         SectionId::Roles => t.setting("pages.roles_web"),
         SectionId::Harnesses => t.setting("pages.harnesses"),
         SectionId::Providers => t.setting("pages.providers_web"),
         SectionId::Memory => t.setting("pages.memory_web"),
         SectionId::Workflows => t.setting("pages.workflows_web"),
-        SectionId::Bots => t.setting("pages.bots_web"),
         SectionId::Devtools => t.setting("pages.devtools_web"),
-        SectionId::Permissions => t.setting("pages.permissions_web"),
         SectionId::Artifacts => t.setting("pages.artifactsSection"),
-        SectionId::Usage => t.setting("usage:settings.description"),
+        SectionId::Remote => t.setting("pages.remote_web"),
+        SectionId::SshServers => t.setting("pages.ssh-servers"),
+        SectionId::Permissions => t.setting("pages.permissions_web"),
         SectionId::Storage => t.setting("pages.storage_web"),
         SectionId::Advanced => t.setting("pages.advanced_web"),
         _ => return name.to_owned(),
@@ -1301,7 +1315,11 @@ mod tests {
             request,
             json!({"action":"hostSettings","hostId":"A","section":"workflows","edit":{"key":"agents.workflow-enabled","generation":3,"before":true,"value":false}})
         );
-        assert!(s.data(SectionId::Bots, Some((0, json!(false)))).is_none());
+        assert_eq!(section_code(SectionId::SshServers), "ssh-servers");
+        assert!(
+            s.data(SectionId::Devtools, Some((0, json!(false))))
+                .is_none()
+        );
         s.disconnected();
         assert!(
             s.data(SectionId::Workflows, Some((0, json!(false))))

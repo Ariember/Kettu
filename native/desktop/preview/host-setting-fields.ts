@@ -21,9 +21,6 @@ export const hostSettingFields: Record<string, readonly SettingId[]> = {
   agents: [
     'agents.agents',
     'general.default-agent',
-    'general.session-titles',
-    'general.localize-upstream-titles',
-    'general.prompt-suggestions',
     'agents.idle-release',
     'agents.started-working',
     'agents.started-reports',
@@ -41,8 +38,6 @@ export const hostSettingFields: Record<string, readonly SettingId[]> = {
     'agents.workflow-suggest',
     'agents.workflow-steps',
     'agents.workflow-auto',
-  ],
-  bots: [
     'agents.bots-manage',
     'agents.bots-max-concurrent',
     'agents.bots-allow-handoff',
@@ -65,7 +60,6 @@ export const hostSettingFields: Record<string, readonly SettingId[]> = {
     'computer-use.allowed-apps',
   ],
   artifacts: ['artifacts.document-project-files'],
-  usage: ['usage.from-computer', 'usage.logs'],
-  storage: ['storage.archived'],
+  storage: ['storage.archived', 'usage.from-computer', 'usage.logs'],
   advanced: ['advanced.detailed-records'],
 }

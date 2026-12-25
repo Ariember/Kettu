@@ -384,8 +384,7 @@ fn links(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .default_browser_name()
         .unwrap_or(t.setting("browser.openLinksIn.defaultBrowser"));
     let rows = this.settings.row_state();
-    let sites = &this.settings.browser_sites;
-    let mut block = card(t, false)
+    card(t, false)
         .child(setting_row(
             t, "open-links-in", rows, true,
             t.setting("browser.openLinksIn.name"),
@@ -421,9 +420,24 @@ fn links(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     cx.notify();
                 },
             ),
-        ));
-    if !sites.is_empty() {
-        let busy = this.live_settings.removing_link_site.is_some();
+        ))
+}
+
+impl Workbench {
+    #[allow(dead_code)]
+    pub(crate) fn render_always_allow_sites_content(&mut self, cx: &mut Context<Self>) -> Div {
+        self.load_default_browser(cx);
+        let t = self.theme;
+        let sites = &self.settings.browser_sites;
+        if sites.is_empty() {
+            return div();
+        }
+        let browser = self
+            .links
+            .default_browser_name()
+            .unwrap_or(t.setting("browser.openLinksIn.defaultBrowser"));
+        let rows = self.settings.row_state();
+        let busy = self.live_settings.removing_link_site.is_some();
         let mut list = col()
             .w_full()
             .rounded(px(8.))
@@ -486,18 +500,25 @@ fn links(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     }),
             );
         }
-        block = block.child(setting_block_row(
-            t,
-            ("remembered-sites", rows, false),
-            (
+        col()
+            .child(group_head(
+                t,
                 t.setting("browser.rememberedSites.name"),
-                Some(t.setting("browser.rememberedSites.description")),
-            ),
-            None,
-            list,
-        ));
+                Some(sites.entries().count()),
+                None,
+                None,
+            ))
+            .child(card(t, false).child(setting_block_row(
+                t,
+                ("remembered-sites", rows, true),
+                (
+                    t.setting("browser.rememberedSites.name"),
+                    Some(t.setting("browser.rememberedSites.description")),
+                ),
+                None,
+                list,
+            )))
     }
-    block
 }
 
 fn clear_browsing_data(this: &Workbench, cx: &mut Context<Workbench>) -> Stateful<Div> {

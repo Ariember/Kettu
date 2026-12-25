@@ -312,7 +312,8 @@ impl Workbench {
             controls::select_button(t, select::HOST_PICKER, t.setting("hostPicker.label"), open)
                 .track_focus(focus)
                 .w_full()
-                .min_w_0(),
+                .min_w_0()
+                .shadow(controls::card_shadows(t, open)),
             select::HOST_PICKER,
             open,
             cx,
@@ -322,7 +323,16 @@ impl Workbench {
                 .flex_1()
                 .min_w_0()
                 .gap(px(8.))
-                .when_some(mark, |el, mark| el.child(icon(mark, 14., t.c("shell-row"))))
+                .when_some(mark, |el, mark| {
+                    el.child(
+                        row()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .child(icon(mark, 14., t.c("shell-muted"))),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -348,7 +358,7 @@ impl Workbench {
                     .px(px(6.))
                     .text_size(px(t.ui - 1.))
                     .line_height(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("shell-faint"))
                     .child(t.setting("hostPicker.label")),
             )

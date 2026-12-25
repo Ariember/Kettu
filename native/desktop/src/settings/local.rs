@@ -56,16 +56,15 @@ enum LiveRoute {
     Account,
     CloudSync,
     Browser,
-    Usage,
+    Hosts,
     Agents,
     Roles,
     Admin,
     Memory,
-    Migration,
     Providers,
     Remote,
+    SshServers,
     Workflows,
-    Bots,
     Devtools,
     Advanced,
     Updates,
@@ -79,21 +78,22 @@ fn route_for(section: SectionId, subpage: Option<&SubPage>) -> LiveRoute {
         Account if subpage == Some(&SubPage::CloudSync) => LiveRoute::CloudSync,
         Account => LiveRoute::Account,
         Browser => LiveRoute::Browser,
-        Usage => LiveRoute::Usage,
+        Hosts => LiveRoute::Hosts,
         Agents => LiveRoute::Agents,
         Roles => LiveRoute::Roles,
         Harnesses | Permissions | Storage | Artifacts => LiveRoute::Admin,
         Memory => LiveRoute::Memory,
-        Migration => LiveRoute::Migration,
         Providers => LiveRoute::Providers,
         Remote => LiveRoute::Remote,
+        SshServers => LiveRoute::SshServers,
         Workflows => LiveRoute::Workflows,
-        Bots => LiveRoute::Bots,
         Devtools => LiveRoute::Devtools,
         Advanced => LiveRoute::Advanced,
         Updates => LiveRoute::Updates,
         About => LiveRoute::About,
-        General | Appearance | Conversation | Notifications | Shortcuts => LiveRoute::SharedPage,
+        General | Appearance | Layout | Conversation | Notifications | Shortcuts => {
+            LiveRoute::SharedPage
+        }
     }
 }
 
@@ -107,7 +107,7 @@ pub(super) fn section(
         LiveRoute::Account => Some(this.render_live_account(cx)),
         LiveRoute::CloudSync => Some(client::cloud_sync(this, cx)),
         LiveRoute::Browser => Some(client::browser(this, cx)),
-        LiveRoute::Usage => Some(super::usage::render(this, cx)),
+        LiveRoute::Hosts => Some(this.render_live_hosts_settings(window, cx)),
         LiveRoute::Agents => Some(super::agents_page::render_live_agents_page(
             this,
             title_input,
@@ -117,11 +117,10 @@ pub(super) fn section(
         LiveRoute::Roles => Some(this.render_live_roles_settings(window, cx)),
         LiveRoute::Admin => Some(this.render_live_admin_settings(window, cx)),
         LiveRoute::Memory => Some(this.render_live_memory_settings(window, cx)),
-        LiveRoute::Migration => Some(this.render_migration_settings_section(window, cx)),
         LiveRoute::Providers => Some(this.render_live_providers_settings(window, cx)),
         LiveRoute::Remote => Some(this.render_live_access_settings(window, cx)),
+        LiveRoute::SshServers => Some(this.render_live_ssh_section(window, cx)),
         LiveRoute::Workflows => Some(super::workflows::render(this, window, cx)),
-        LiveRoute::Bots => Some(super::bots::render(this, window, cx)),
         LiveRoute::Devtools => Some(devtools::render(this, window, cx)),
         LiveRoute::Advanced => Some(system::advanced(this, window, cx)),
         LiveRoute::Updates => Some(system::updates(this, cx)),
@@ -144,7 +143,7 @@ mod tests {
                 Harnesses | Permissions | Storage | Artifacts => {
                     assert_eq!(route, LiveRoute::Admin);
                 }
-                General | Appearance | Conversation | Notifications | Shortcuts => {
+                General | Appearance | Layout | Conversation | Notifications | Shortcuts => {
                     assert_eq!(route, LiveRoute::SharedPage);
                 }
                 _ => {
@@ -162,6 +161,8 @@ mod tests {
             LiveRoute::CloudSync
         );
         assert_eq!(route_for(Browser, None), LiveRoute::Browser);
+        assert_eq!(route_for(Hosts, None), LiveRoute::Hosts);
+        assert_eq!(route_for(SshServers, None), LiveRoute::SshServers);
         assert_eq!(route_for(Devtools, None), LiveRoute::Devtools);
         assert_eq!(route_for(Advanced, None), LiveRoute::Advanced);
         assert_eq!(route_for(Updates, None), LiveRoute::Updates);

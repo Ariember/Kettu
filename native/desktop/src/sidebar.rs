@@ -36,7 +36,7 @@ use crate::{
 };
 
 const IS_MAC: bool = cfg!(target_os = "macos");
-const TOP_BAR_H: f32 = if IS_MAC { 52.0 } else { 40.0 };
+const TOP_BAR_H: f32 = crate::layout::TITLE_ROW;
 const ROW_H: f32 = 30.0;
 const ROW_RADIUS: f32 = 8.0;
 const ROW_PAD: f32 = 6.0;
@@ -1061,6 +1061,22 @@ impl Workbench {
         crate::shell::narrow::CollapsedNotice::new(waiting, unread)
     }
 
+    pub(crate) fn corner_controls_right_x(&self) -> f32 {
+        let layout = self.resolve_folded_toolbar(0., None);
+        let corner_start = if IS_MAC { 92. } else { 8. };
+        let history_w = if self
+            .settings
+            .toolbar
+            .visible(crate::settings::ToolbarItem::History)
+        {
+            48.
+        } else {
+            0.
+        };
+        let left_items_w = layout.left.len() as f32 * 26.;
+        corner_start + 30. + history_w + left_items_w
+    }
+
     pub(crate) fn render_corner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = self.resolve_folded_toolbar(0., None);
         self.render_toolbar_corner(layout.left, None, cx)
@@ -1287,7 +1303,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        self.render_sidebar_with_chrome(self.sidebar.peek.visible() && !IS_MAC, false, window, cx)
+        self.render_sidebar_with_chrome(false, false, window, cx)
     }
 
     pub(crate) fn render_sidebar_with_chrome(
@@ -1667,7 +1683,8 @@ impl Workbench {
             .then_some(dot_color)
             .flatten();
         let show_corner = !hide_corner
-            && (!self.layout.drawer || crate::shell::narrow::drawer_shows_corner(IS_MAC));
+            && (!self.layout.drawer
+                || crate::shell::narrow::drawer_shows_corner(crate::layout::BAND));
         row()
             .w_full()
             .h(m.snap(TOP_BAR_H))

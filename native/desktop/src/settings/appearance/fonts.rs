@@ -232,28 +232,6 @@ struct Picker {
     full: bool,
 }
 
-pub(crate) fn font_picker(
-    this: &mut Workbench,
-    id: &'static str,
-    family: Option<String>,
-    default_label: &'static str,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-    on_pick: impl Fn(&mut Workbench, Option<String>, &mut Window, &mut Context<Workbench>)
-    + Copy
-    + 'static,
-) -> Div {
-    let options = Picker {
-        id,
-        label: this.theme.setting("terminal.fontFamily.name"),
-        default_label,
-        mono: true,
-        cjk: false,
-        full: false,
-    };
-    picker(this, options, family, window, cx, on_pick)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Choice {
     value: Option<String>,
@@ -575,6 +553,10 @@ const ROLES: [RoleDef; 3] = [
     },
 ];
 
+const TERMINAL_SIZE_MIN: u8 = 9;
+const TERMINAL_SIZE_MAX: u8 = 24;
+const DEFAULT_TERMINAL_FONT_SIZE: u8 = 13;
+
 pub(super) fn card_content(
     this: &mut Workbench,
     width: f32,
@@ -591,6 +573,83 @@ pub(super) fn card_content(
         .bg(t.c("bg-subtle"));
     for (index, role) in ROLES.iter().enumerate() {
         let name = |suffix: &str| t.setting(&format!("appearance.fonts.{}.{}", role.key, suffix));
+        let (size_row, size_spec) = match role.key {
+            "ui" => (
+                "appearance-ui-size",
+                SizeStepper {
+                    id_prefix: "btn-ui-size",
+                    label: t.setting("appearance.uiSize.name"),
+                    value: this.settings.ui_size,
+                    min: UI_SIZE_MIN,
+                    max: UI_SIZE_MAX,
+                    default: DEFAULT_UI_SIZE,
+                },
+            ),
+            "prose" => (
+                "appearance-text-size",
+                SizeStepper {
+                    id_prefix: "btn-text-size",
+                    label: t.setting("appearance.textSize.name"),
+                    value: this.settings.text_size,
+                    min: TEXT_SIZE_MIN,
+                    max: TEXT_SIZE_MAX,
+                    default: DEFAULT_TEXT_SIZE,
+                },
+            ),
+            _ => (
+                "appearance-code-size",
+                SizeStepper {
+                    id_prefix: "btn-code-size",
+                    label: t.setting("appearance.codeSize.name"),
+                    value: this.settings.code_size,
+                    min: CODE_SIZE_MIN,
+                    max: CODE_SIZE_MAX,
+                    default: DEFAULT_CODE_SIZE,
+                },
+            ),
+        };
+        let role_key = role.key;
+        let size_control = this.settings.row_state().apply(
+            div().id(size_row).flex_none().child(px_stepper(
+                t,
+                size_spec,
+                cx,
+                move |this, value, window, cx| {
+                    match role_key {
+                        "ui" => this.settings.ui_size = value,
+                        "prose" => this.settings.text_size = value,
+                        _ => this.settings.code_size = value,
+                    }
+                    this.settings.sync_typography_to_theme(&mut this.theme);
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            )),
+            size_row,
+            t,
+            true,
+            size_spec.label,
+        );
+        let header = if narrow {
+            col()
+                .gap(px(8.))
+                .child(
+                    super::super::controls::row_label(t, name("name"), Some(name("description")))
+                        .flex_none(),
+                )
+                .child(size_control)
+        } else {
+            row()
+                .justify_between()
+                .items_start()
+                .gap(px(12.))
+                .child(super::super::controls::row_label(
+                    t,
+                    name("name"),
+                    Some(name("description")),
+                ))
+                .child(size_control)
+        };
         let mut pair = if narrow { col() } else { row().items_start() }.gap(px(12.));
         for cjk in [false, true] {
             let (key, id, label, default_label, reset_key, field_label) = if cjk {
@@ -677,10 +736,7 @@ pub(super) fn card_content(
             .pt(px(12.))
             .pb(px(14.))
             .gap(px(12.))
-            .child(
-                super::super::controls::row_label(t, name("name"), Some(name("description")))
-                    .flex_none(),
-            )
+            .child(header)
             .child(pair);
         result = result.child(this.settings.row_state().apply(
             content,
@@ -719,6 +775,219 @@ pub(super) fn card_content(
             ),
         );
     }
+
+    let term_size_label = t.setting("terminal.fontSize.name");
+    let term_size_control = this.settings.row_state().apply(
+        div().id("devtools-terminal").flex_none().child(px_stepper(
+            t,
+            SizeStepper {
+                id_prefix: "btn-terminal-size",
+                label: term_size_label,
+                value: this.settings.terminal_font_size,
+                min: TERMINAL_SIZE_MIN,
+                max: TERMINAL_SIZE_MAX,
+                default: DEFAULT_TERMINAL_FONT_SIZE,
+            },
+            cx,
+            |this, value, _, cx| {
+                this.settings.terminal_font_size = value;
+                this.sync_live_settings(cx);
+                cx.notify();
+            },
+        )),
+        "devtools-terminal",
+        t,
+        true,
+        term_size_label,
+    );
+    let term_label = t.setting("appearance.text.terminalLabel");
+    let term_desc = t.setting("terminal.fontFamily.description");
+    let term_header = if narrow {
+        col()
+            .gap(px(8.))
+            .child(super::super::controls::row_label(t, term_label, Some(term_desc)).flex_none())
+            .child(term_size_control)
+    } else {
+        row()
+            .justify_between()
+            .items_start()
+            .gap(px(12.))
+            .child(super::super::controls::row_label(
+                t,
+                term_label,
+                Some(term_desc),
+            ))
+            .child(term_size_control)
+    };
+    let term_family = this.settings.terminal_font_family.clone();
+    let term_picker = picker(
+        this,
+        Picker {
+            id: "terminal-font-picker",
+            label: t.setting("terminal.fontFamily.name"),
+            default_label: t.setting("terminal.fontFamily.default"),
+            mono: true,
+            cjk: false,
+            full: true,
+        },
+        term_family.clone(),
+        window,
+        cx,
+        |this, value, _, cx| {
+            this.settings.terminal_font_family = value;
+            this.sync_live_settings(cx);
+            cx.notify();
+        },
+    );
+    let term_primary = col()
+        .min_w_0()
+        .gap(px(6.))
+        .when(narrow, |el| el.w_full())
+        .when(!narrow, |el| el.flex_1())
+        .child(
+            row()
+                .justify_between()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(t.c("shell-muted"))
+                .child(t.setting("appearance.fonts.primaryLabel"))
+                .when(term_family.is_some(), |el| {
+                    el.child(
+                        div()
+                            .id(("reset-font", 6usize))
+                            .role(Role::Button)
+                            .aria_label(
+                                t.setting("appearance.fonts.resetPrimary")
+                                    .replace("{{role}}", term_label),
+                            )
+                            .focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(t.c("shell-ink")))
+                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.terminal_font_family = None;
+                                this.sync_live_settings(cx);
+                                cx.notify();
+                            }))
+                            .child(t.setting("appearance.fonts.reset")),
+                    )
+                }),
+        )
+        .child(term_picker);
+    let term_cjk = col()
+        .min_w_0()
+        .gap(px(6.))
+        .when(narrow, |el| el.w_full())
+        .when(!narrow, |el| el.flex_1())
+        .child(
+            div()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(t.c("shell-muted"))
+                .child(t.setting("appearance.fonts.cjkLabel")),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .bg(t.c("bg-subtle"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .text_size(px(12.5))
+                .text_color(t.c("shell-muted"))
+                .child(t.setting("appearance.text.sameAsCode")),
+        );
+    let term_pair = if narrow { col() } else { row().items_start() }
+        .gap(px(12.))
+        .child(term_primary)
+        .child(term_cjk);
+    let term_content = col()
+        .id("devtools-font")
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .gap(px(12.))
+        .child(term_header)
+        .child(term_pair);
+    result = result.child(this.settings.row_state().apply(
+        term_content,
+        "devtools-font",
+        t,
+        false,
+        term_label,
+    ));
+
+    let state = this.settings.row_state();
+    let mod_key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    };
+    let zoom_desc = t
+        .setting("appearance.zoom.description")
+        .replace("{{zoomIn}}", &zoom_shortcut("="))
+        .replace("{{zoomOut}}", &zoom_shortcut("-"))
+        .replace("{{mod}}", mod_key);
+    result = result
+        .child(setting_row(
+            t,
+            "appearance-zoom",
+            state,
+            false,
+            t.setting("appearance.zoom.name"),
+            Some(&zoom_desc),
+            zoom_controls(this, cx),
+        ))
+        .child(setting_row(
+            t,
+            "appearance-code-ligatures",
+            state,
+            false,
+            t.setting("appearance.codeLigatures.name"),
+            Some(t.setting("appearance.codeLigatures.description")),
+            switch_btn(
+                t,
+                "sw-code-ligatures",
+                this.settings.code_ligatures,
+                false,
+                cx,
+                |this, window, cx| {
+                    this.settings.code_ligatures = !this.settings.code_ligatures;
+                    this.apply_theme(window, cx);
+                    this.sync_live_settings(cx);
+                },
+            ),
+        ));
+
+    let term_px = f32::from(this.settings.terminal_font_size);
+    preview = preview.child(
+        (if narrow {
+            col().gap(px(2.))
+        } else {
+            row().gap(px(10.))
+        })
+        .child(
+            div()
+                .w(px(60.))
+                .flex_none()
+                .text_color(t.c("shell-muted"))
+                .text_size(px(11.5))
+                .child(term_label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .font_family(this.settings.terminal_family())
+                .text_size(px(term_px))
+                .line_height(px(term_px + 7.))
+                .text_color(t.c("shell-ink"))
+                .child("~/code/kettu main $ pnpm test · ✓ 29 passed"),
+        ),
+    );
+
     result.child(
         col()
             .p(px(14.))

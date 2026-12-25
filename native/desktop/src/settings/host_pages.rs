@@ -18,7 +18,11 @@ pub(crate) fn render_artifacts_page(this: &mut Workbench, cx: &mut Context<Workb
     this.artifact_preferences(cx)
 }
 
-pub(crate) fn render_storage_page(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
+pub(crate) fn render_storage_page(
+    this: &mut Workbench,
+    _window: &mut gpui::Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let t = this.theme;
     if this.settings.subpage != Some(SubPage::ArchivedSessions) {
         return this.storage_preferences(cx);

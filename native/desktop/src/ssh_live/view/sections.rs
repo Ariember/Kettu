@@ -169,37 +169,41 @@ impl Workbench {
             })
         };
         let page = self.settings.subpage.clone();
-        let header = match page {
-            Some(SubPage::SshServers) => Some((
-                t.setting("sections.ssh-servers"),
-                super::status::Counts::new(snapshot.as_ref().map_or(&[], |s| s.servers.as_slice()))
-                    .subtitle(t),
-            )),
-            Some(SubPage::SshCredentials) => Some((
-                t.setting("sshServers.credentials.title"),
-                t.setting("sshServers.credentials.subtitle").to_owned(),
-            )),
-            Some(SubPage::SshAudit) => Some((
-                t.setting("sshServers.audit.title"),
-                t.setting("sshServers.audit.subtitle").to_owned(),
-            )),
-            _ => None,
-        };
-        let mut root = col().child(match header {
-            Some((title, desc)) => subpage_header(
+        let root_subtitle =
+            super::status::Counts::new(snapshot.as_ref().map_or(&[], |s| s.servers.as_slice()))
+                .subtitle(t);
+        let mut root = col().child(match page {
+            Some(SubPage::SshCredentials) => subpage_header(
                 t,
                 "back-from-ssh-subpage",
-                t.setting("sections.devtools"),
-                title,
-                &desc,
+                t.setting("sections.ssh-servers"),
+                t.setting("sshServers.credentials.title"),
+                t.setting("sshServers.credentials.subtitle"),
                 cx,
                 |this, _, cx| {
                     this.live_ssh.close_page();
-                    this.settings.open_section(SectionId::Devtools);
+                    this.settings.subpage = None;
                     cx.notify();
                 },
             ),
-            None => group_head(t, t.setting("sections.ssh-servers"), None, None, None),
+            Some(SubPage::SshAudit) => subpage_header(
+                t,
+                "back-from-ssh-subpage",
+                t.setting("sections.ssh-servers"),
+                t.setting("sshServers.audit.title"),
+                t.setting("sshServers.audit.subtitle"),
+                cx,
+                |this, _, cx| {
+                    this.live_ssh.close_page();
+                    this.settings.subpage = None;
+                    cx.notify();
+                },
+            ),
+            _ => crate::settings::controls::page_header(
+                t,
+                t.setting("sections.ssh-servers"),
+                &root_subtitle,
+            ),
         });
         if let Some((ok, code)) = &ssh.notice {
             root = root.child(

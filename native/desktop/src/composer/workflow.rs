@@ -10,7 +10,7 @@ use crate::{
         MarketKindFilter, MarketSpace, MarketSubView, WorkflowEntryOrigin,
         data::{MarketItem, MarketKind, StepMode, WorkflowDoc},
     },
-    layout::{BAND, GAP, HEADER},
+    layout::{GAP, HEADER},
     ui::{Theme, col, icon, row},
     workflows_live::{WireWorkflowItem, step_mode_label as live_step_mode_label},
 };
@@ -93,7 +93,7 @@ fn sort_live_workflow_indices(
 }
 
 pub(super) fn workflow_below_budget(viewport_h: f32, has_cap: bool, has_attachments: bool) -> f32 {
-    let sheet_h = (viewport_h - BAND - GAP - HEADER - 2.).max(260.);
+    let sheet_h = (viewport_h - GAP - HEADER - 2.).max(260.);
     let stage_top = (viewport_h * 0.22 - 8.).max(56.);
     let greeting_and_gap = 64.;
     let composer_h =

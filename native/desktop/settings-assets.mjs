@@ -73,37 +73,14 @@ export async function compileSettings(output, sources, platform) {
   const { CATALOG, keywordKeys, platformKey, sectionOfPart } = module
   // Search opens the section that actually renders the GPUI control.
   const desktopSection = (id, part) => {
-    const section = sectionOfPart(part)
-    if (section === 'layout' || id === 'appearance.always-on-top') return 'appearance'
-    if (section === 'hosts') return 'remote'
-    if (section === 'ssh-servers' || id.startsWith('terminal.font-')) return 'devtools'
-    if (id.startsWith('migration.')) return 'migration'
-    if (id.startsWith('usage.')) return 'usage'
-    if (
-      id === 'bots.mcp-tools' ||
-      id.startsWith('agents.bots-') ||
-      id === 'conversation.auto-archive-finished-bot-work'
-    )
-      return 'bots'
     if (id === 'agents.workflow-custom-models') return 'workflows'
-    if (id === 'browser.remembered-sites') return 'browser'
-    if (
-      id === 'general.prompt-cache-drop-notice' ||
-      id === 'conversation.prompt-cache-expiry-notice'
-    )
-      return 'conversation'
-    if (
-      [
-        'general.session-titles',
-        'general.localize-upstream-titles',
-        'general.session-title-constraints',
-        'general.prompt-suggestions',
-        'general.thinking-translation-model',
-      ].includes(id)
-    )
-      return 'agents'
-    return section
+    return sectionOfPart(part)
   }
+  const sectionVariant = (scope) =>
+    scope
+      .split('-')
+      .map((part) => part[0].toUpperCase() + part.slice(1))
+      .join('')
   const hostTable = await runnerImport('./preview/host-setting-fields.ts', { configFile: false })
   for (const path of hostTable.dependencies) console.log('cargo:rerun-if-changed=' + path)
   const scoped = new Set()
@@ -131,7 +108,7 @@ export async function compileSettings(output, sources, platform) {
     // desktop targets because GPUI renders the floating in-window activity island on Windows too.
     if (item.systems && !item.systems.includes(system) && id !== 'notifications.island') continue
     const scope = desktopSection(id, item.section)
-    const section = scope[0].toUpperCase() + scope.slice(1)
+    const section = sectionVariant(scope)
     const params = item.params?.(platform) ?? {}
     const words = (dict, key) => {
       if (!key) return ''

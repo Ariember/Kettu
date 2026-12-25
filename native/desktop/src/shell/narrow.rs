@@ -20,19 +20,18 @@ pub(crate) fn drawer_width(viewport_width: f32, sidebar_width: f32) -> f32 {
 }
 
 /// Top offset for both the narrow drawer panel and its backdrop scrim.
-/// On Windows/Linux (`BAND > 0`) this leaves the title bar and window controls
-/// uncovered and clickable; on macOS (`BAND == 0`) the drawer starts at y=0
-/// and reserves the traffic-light corner inside its own top bar.
+/// With the unified title row (`BAND == 0`), the drawer starts at y=0 and
+/// renders the corner controls in its own top bar while Windows caption
+/// buttons remain overlaid at the top-right.
 pub(crate) fn drawer_top(band: f32) -> f32 {
     band.max(0.)
 }
 
 /// Whether the sidebar top bar inside the narrow drawer should render the
-/// corner toggle/history group. On Windows/Linux (`!is_mac`) the window title
-/// bar right above the drawer already renders `render_corner`, so omitting it
-/// inside the drawer avoids duplicating those controls.
-pub(crate) fn drawer_shows_corner(is_mac: bool) -> bool {
-    is_mac
+/// corner toggle/history group. When `band == 0` there is no separate band
+/// above the drawer, so the drawer owns the corner controls.
+pub(crate) fn drawer_shows_corner(band: f32) -> bool {
+    band <= 0.
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,8 +153,8 @@ mod tests {
     fn drawer_top_and_corner_respect_titlebar_band() {
         assert_eq!(drawer_top(40.), 40.);
         assert_eq!(drawer_top(0.), 0.);
-        assert!(!drawer_shows_corner(false));
-        assert!(drawer_shows_corner(true));
+        assert!(!drawer_shows_corner(40.));
+        assert!(drawer_shows_corner(0.));
     }
 
     #[test]
