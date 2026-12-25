@@ -16,7 +16,7 @@ use crate::{Workbench, host::live};
 
 pub(crate) use self::lifecycle::{
     ClosePrompt, DispatchPermissionMode, DispatchRemoteModal, DispatchRemoteOutcome,
-    LifecycleState, PreparedPhase, StreamingDraftRow,
+    LifecycleState, PreparedPhase,
 };
 use self::lifecycle::{
     WireAttachEarlyReply, WireDispatchRemoteReply, WireInspectCloseReply,
@@ -290,6 +290,7 @@ enum PendingOp {
         id: usize,
         explicit: bool,
     },
+    #[allow(dead_code)]
     ListDispatchTargets {
         id: usize,
     },
@@ -297,6 +298,7 @@ enum PendingOp {
         origin_id: usize,
         target_host_label: String,
     },
+    #[allow(dead_code)]
     InspectClose {
         id: usize,
         handle: String,
@@ -843,6 +845,7 @@ impl Workbench {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prompt_gemini_folder_trust(
         &mut self,
         id: usize,
@@ -980,6 +983,7 @@ impl Workbench {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn report_session_drafts(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.services_ready() {
             return false;
@@ -1011,6 +1015,7 @@ impl Workbench {
 
     /// Opens Settings > Conversation so the user can configure or review
     /// automatic inactive-session archiving without a hardcoded threshold.
+    #[allow(dead_code)]
     pub(crate) fn open_idle_archive_settings(
         &mut self,
         window: &mut Window,

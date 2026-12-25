@@ -179,10 +179,7 @@ impl Workbench {
         self.live.as_ref()?;
         let session = self.sessions.get(id)?;
         let narrow = width < NARROW_WIDTH;
-        if session.live.is_draft() {
-            return self.render_prepared_strip(id, narrow, cx);
-        }
-        if !session.session_available() {
+        if session.live.is_draft() || !session.session_available() {
             return None;
         }
         let busy = self.session_controls.is_busy(id);
@@ -192,12 +189,6 @@ impl Workbench {
 
         let mut items: Vec<Div> = Vec::new();
 
-        if let Some(draft) = self.session_controls.lifecycle.streaming_drafts.get(&id)
-            && let Some(banner) =
-                self.render_streaming_draft_banner(id, draft, narrow, interactive, cx)
-        {
-            items.push(banner);
-        }
         if let Some(outcome) = self.session_controls.lifecycle.dispatch_outcome.as_ref()
             && let Some(banner) = self.render_dispatch_outcome_banner(id, outcome, narrow, cx)
         {
@@ -248,11 +239,6 @@ impl Workbench {
                 interactive,
                 cx,
             ));
-        }
-
-        if let Some(action_strip) = self.render_lifecycle_action_strip(id, narrow, interactive, cx)
-        {
-            items.push(action_strip);
         }
 
         if let Some(thought_bar) = self.render_live_thought_translations_bar(id, width, cx) {

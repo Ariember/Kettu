@@ -1,5 +1,6 @@
 //! External navigation from chat and the board. First-visit markers are kept
 //! in the local profile separately from the user's explicit site choices.
+pub(crate) mod autolink;
 mod browser;
 mod dialog;
 pub(crate) mod local;

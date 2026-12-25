@@ -466,6 +466,7 @@ impl Workbench {
     }
 
     /// Retries preparing after a failed prepare.
+    #[allow(dead_code)]
     pub(crate) fn retry_prepare_session(&mut self, cx: &mut Context<Self>) -> bool {
         let target = match &self.session_controls.lifecycle.prepared {
             PreparedPhase::Failed {
@@ -587,6 +588,7 @@ impl Workbench {
     }
 
     /// Opens the manual cross-host / cross-project delegation dialog (`sessions.dispatchRemote`).
+    #[allow(dead_code)]
     pub(crate) fn open_dispatch_remote_dialog(
         &mut self,
         id: usize,
@@ -929,6 +931,7 @@ impl Workbench {
 
     /// Guarded `sessions.close` flow: inspects `sessions.runningWork` first; confirms if a turn
     /// or background tasks are active (or inspection failed), otherwise closes directly.
+    #[allow(dead_code)]
     pub(crate) fn request_close_session(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let Some(handle) = self.active_session_handle(id) else {
             return false;

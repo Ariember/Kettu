@@ -3,7 +3,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 use gpui::{
     App, Bounds, Corners, CursorStyle, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, Pixels, Point, SharedString, StyledText,
-    TextLayout, Window, fill, point, px, size,
+    TextLayout, TransformationMatrix, Window, fill, point, px, size,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -24,10 +24,44 @@ pub(super) struct InlinePill {
     pub bg: Hsla,
 }
 
+/// Reserved invisible prefix inside `raw_text` where `SelectableText` paints the inline globe icon.
+/// `\u{2003}` (EM SPACE, 1em) reserves the icon box, `\u{2060}` (WORD JOINER) glues it to
+/// `\u{00A0}` (NO-BREAK SPACE) which supplies the gap and glues to the first link character.
+const WEB_LINK_ICON_PREFIX: &str = "\u{2003}\u{2060}\u{00A0}";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LinkIcon {
+    #[default]
+    None,
+    Web,
+    LocalWeb,
+}
+
+pub(super) fn link_icon_for_url(url: &str) -> LinkIcon {
+    if crate::links::autolink::is_local_web_url(url) {
+        LinkIcon::LocalWeb
+    } else if crate::links::autolink::is_web_url(url) {
+        LinkIcon::Web
+    } else {
+        LinkIcon::None
+    }
+}
+
+pub(super) fn push_link_icon_pad(buf: &mut String, pad_bytes: &mut Vec<usize>) -> Range<usize> {
+    let start = buf.len();
+    for ch in WEB_LINK_ICON_PREFIX.chars() {
+        pad_bytes.push(buf.len());
+        buf.push(ch);
+    }
+    start..buf.len()
+}
+
 #[derive(Clone)]
 pub(super) struct LinkSpan {
     pub range: Range<usize>,
     pub url: SharedString,
+    pub icon_range: Option<Range<usize>>,
+    pub icon: LinkIcon,
 }
 
 #[derive(Clone)]
@@ -659,6 +693,8 @@ pub(super) struct SelectableText {
     links: Arc<[LinkSpan]>,
     link_line_color: Hsla,
     link_hover_line_color: Hsla,
+    link_icon_color: Hsla,
+    link_local_icon_color: Hsla,
     selection_color: Hsla,
     selection: Rc<RefCell<SelectionState>>,
 }
@@ -690,11 +726,14 @@ impl SelectableText {
             links: Arc::from([]),
             link_line_color: gpui::transparent_black(),
             link_hover_line_color: gpui::transparent_black(),
+            link_icon_color: gpui::transparent_black(),
+            link_local_icon_color: gpui::transparent_black(),
             selection_color,
             selection,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_inline_meta(
         mut self,
         pad_bytes: Arc<[usize]>,
@@ -702,12 +741,16 @@ impl SelectableText {
         links: Arc<[LinkSpan]>,
         link_line_color: Hsla,
         link_hover_line_color: Hsla,
+        link_icon_color: Hsla,
+        link_local_icon_color: Hsla,
     ) -> Self {
         self.pad_bytes = pad_bytes;
         self.pills = pills;
         self.links = links;
         self.link_line_color = link_line_color;
         self.link_hover_line_color = link_hover_line_color;
+        self.link_icon_color = link_icon_color;
+        self.link_local_icon_color = link_local_icon_color;
         self
     }
 }
@@ -922,6 +965,106 @@ impl Element for SelectableText {
         }
 
         let _ = layout.paint_foreground(window, cx);
+
+        for (link_ix, link) in self.links.iter().enumerate() {
+            if let Some(icon_range) = &link.icon_range {
+                let glyph_color = if hovered_link_ix == Some(link_ix) {
+                    self.link_hover_line_color
+                } else {
+                    self.link_icon_color
+                };
+                paint_link_icon(
+                    layout,
+                    &self.raw_text,
+                    bounds,
+                    icon_range.clone(),
+                    link.icon,
+                    glyph_color,
+                    self.link_local_icon_color,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_link_icon(
+    layout: &TextLayout,
+    text: &str,
+    bounds: Bounds<Pixels>,
+    icon_range: Range<usize>,
+    kind: LinkIcon,
+    color: Hsla,
+    local_color: Hsla,
+    window: &mut Window,
+    cx: &App,
+) {
+    if kind == LinkIcon::None {
+        return;
+    }
+    let start = clamp_char_boundary(text, icon_range.start);
+    let end = clamp_char_boundary(text, icon_range.end);
+    if start >= end {
+        return;
+    }
+    let line_h = layout.line_height();
+    if line_h <= px(0.0) {
+        return;
+    }
+    let Some(start_pos) = layout.position_for_index(start) else {
+        return;
+    };
+    let end_pos = layout
+        .position_for_index(end)
+        .unwrap_or_else(|| point(bounds.right(), start_pos.y));
+    let same_line = (end_pos.y - start_pos.y).abs() < line_h * 0.5;
+    let slot_w = if same_line {
+        (end_pos.x - start_pos.x).max(px(0.0))
+    } else {
+        line_h
+    };
+    if slot_w < px(8.0) {
+        return;
+    }
+    match kind {
+        LinkIcon::None => {}
+        LinkIcon::Web => {
+            let icon_size = (line_h * 0.64).clamp(px(11.5), px(14.5)).min(slot_w);
+            let top = start_pos.y + (line_h - icon_size) * 0.5;
+            let rect = Bounds::new(point(start_pos.x, top), size(icon_size, icon_size));
+            let _ = window.paint_svg(
+                rect,
+                SharedString::from("Globe02Icon"),
+                None,
+                TransformationMatrix::unit(),
+                color,
+                cx,
+            );
+        }
+        LinkIcon::LocalWeb => {
+            let tile_size = (line_h * 0.72).clamp(px(12.5), px(16.0)).min(slot_w);
+            let tile_top = start_pos.y + (line_h - tile_size) * 0.5;
+            let tile_rect = Bounds::new(point(start_pos.x, tile_top), size(tile_size, tile_size));
+            window.paint_quad(
+                fill(tile_rect, local_color.opacity(0.14)).corner_radii(Corners::all(px(4.0))),
+            );
+            let icon_size = (tile_size * 0.72).max(px(9.0));
+            let inset = (tile_size - icon_size) * 0.5;
+            let icon_rect = Bounds::new(
+                point(start_pos.x + inset, tile_top + inset),
+                size(icon_size, icon_size),
+            );
+            let _ = window.paint_svg(
+                icon_rect,
+                SharedString::from("Globe02Icon"),
+                None,
+                TransformationMatrix::unit(),
+                local_color,
+                cx,
+            );
+        }
     }
 }
 

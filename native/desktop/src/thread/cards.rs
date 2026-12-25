@@ -16,7 +16,10 @@ use crate::{
 use super::{
     CopiedTarget,
     markdown::highlight_code_tokens,
-    selection::{SelectableId, SelectableText, SelectionState, SourceSegment},
+    selection::{
+        LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState, SourceSegment,
+        link_icon_for_url, push_link_icon_pad,
+    },
 };
 
 mod edit;
@@ -154,16 +157,210 @@ fn split_user_segments(text: &str) -> Vec<UserSegment> {
     out
 }
 
+struct UserRichSegment {
+    raw_text: SharedString,
+    pad_bytes: Arc<[usize]>,
+    links: Arc<[LinkSpan]>,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+fn build_user_rich_segment(
+    text: &str,
+    command: Option<&str>,
+    theme: Option<Theme>,
+) -> UserRichSegment {
+    let command_end = command.map_or(0, str::len);
+    let mut mention_ranges: Vec<Range<usize>> = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = command_end;
+    while i < len {
+        if bytes[i] == b'@'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && i + 1 < len
+            && !bytes[i + 1].is_ascii_whitespace()
+        {
+            let start = i;
+            i += 1;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            mention_ranges.push(start..i);
+            continue;
+        }
+        let step = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+
+    let autolinks: Vec<_> = crate::links::autolink::find_autolinks(text)
+        .into_iter()
+        .filter(|l| {
+            l.range.start >= command_end
+                && !mention_ranges
+                    .iter()
+                    .any(|m| l.range.start < m.end && m.start < l.range.end)
+        })
+        .collect();
+
+    if autolinks.is_empty() {
+        let highlights = theme
+            .map(|t| user_chip_highlights_from_ranges(command, &mention_ranges, t))
+            .unwrap_or_default();
+        return UserRichSegment {
+            raw_text: text.to_owned().into(),
+            pad_bytes: Arc::from([]),
+            links: Arc::from([]),
+            highlights,
+        };
+    }
+
+    let mut buf = String::with_capacity(text.len() + autolinks.len() * 8);
+    let mut pad_bytes = Vec::new();
+    let mut links = Vec::with_capacity(autolinks.len());
+    let mut highlights = Vec::new();
+
+    // Map original byte ranges (command + mentions) after inserting link icon pads.
+    let mut shifts: Vec<(usize, usize)> = Vec::with_capacity(autolinks.len());
+    let mut cursor = 0;
+    for link in autolinks {
+        if link.range.start > cursor {
+            buf.push_str(&text[cursor..link.range.start]);
+        }
+        let icon = link_icon_for_url(&link.url);
+        let icon_range = if icon != LinkIcon::None {
+            let r = push_link_icon_pad(&mut buf, &mut pad_bytes);
+            shifts.push((link.range.start, r.len()));
+            Some(r)
+        } else {
+            None
+        };
+        let link_start = icon_range.as_ref().map_or(buf.len(), |r| r.start);
+        let text_start = buf.len();
+        buf.push_str(&text[link.range.clone()]);
+        let end = buf.len();
+        links.push(LinkSpan {
+            range: link_start..end,
+            url: link.url.into(),
+            icon_range,
+            icon,
+        });
+        if let Some(t) = theme {
+            highlights.push((
+                text_start..end,
+                HighlightStyle {
+                    color: Some(t.c("link")),
+                    ..Default::default()
+                },
+            ));
+        }
+        cursor = link.range.end;
+    }
+    if cursor < text.len() {
+        buf.push_str(&text[cursor..]);
+    }
+
+    if let Some(t) = theme {
+        let map_pos = |orig: usize| -> usize {
+            let delta: usize = shifts
+                .iter()
+                .filter(|(at, _)| *at <= orig)
+                .map(|(_, added)| *added)
+                .sum();
+            orig + delta
+        };
+        let mut chip_hl = Vec::new();
+        if let Some(cmd) = command {
+            let accent = t.c("control-on");
+            let end = cmd.len();
+            for (range, color) in [(0..1, accent.opacity(0.55)), (1..end, accent)] {
+                chip_hl.push((
+                    range,
+                    HighlightStyle {
+                        color: Some(color),
+                        font_weight: Some(FontWeight::MEDIUM),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        for m in &mention_ranges {
+            chip_hl.push((
+                map_pos(m.start)..map_pos(m.end),
+                HighlightStyle {
+                    color: Some(t.c("control-on")),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+            ));
+        }
+        chip_hl.extend(highlights);
+        chip_hl.sort_by_key(|(r, _)| r.start);
+        highlights = chip_hl;
+    }
+
+    UserRichSegment {
+        raw_text: buf.into(),
+        pad_bytes: pad_bytes.into(),
+        links: links.into(),
+        highlights,
+    }
+}
+
+fn user_chip_highlights_from_ranges(
+    command: Option<&str>,
+    mention_ranges: &[Range<usize>],
+    t: Theme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut highlights = Vec::new();
+    if let Some(command) = command {
+        let accent = t.c("control-on");
+        let end = command.len();
+        for (range, color) in [(0..1, accent.opacity(0.55)), (1..end, accent)] {
+            highlights.push((
+                range,
+                HighlightStyle {
+                    color: Some(color),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    for m in mention_ranges {
+        highlights.push((
+            m.clone(),
+            HighlightStyle {
+                color: Some(t.c("control-on")),
+                font_weight: Some(FontWeight::MEDIUM),
+                ..Default::default()
+            },
+        ));
+    }
+    highlights
+}
+
 pub(super) fn collect_user_segments(text: &str, msg_ix: usize, out: &mut Vec<SourceSegment>) {
     for (seg_ix, seg) in split_user_segments(text).into_iter().enumerate() {
-        let raw = match seg {
-            UserSegment::Text(s) | UserSegment::Quote(s) => s,
-            UserSegment::Code { code, .. } => code,
+        let (raw_text, pad_bytes) = match seg {
+            UserSegment::Text(s) => {
+                let cmd = if seg_ix == 0 {
+                    leading_command(&s)
+                } else {
+                    None
+                };
+                let rich = build_user_rich_segment(&s, cmd, None);
+                (rich.raw_text, rich.pad_bytes)
+            }
+            UserSegment::Quote(q) => {
+                let rich = build_user_rich_segment(&q, None, None);
+                (rich.raw_text, rich.pad_bytes)
+            }
+            UserSegment::Code { code, .. } => (code.into(), Arc::from([])),
         };
         out.push(SourceSegment {
             node: SelectableId { msg_ix, seg_ix },
-            raw_text: raw.into(),
-            pad_bytes: Arc::from([]),
+            raw_text,
+            pad_bytes,
         });
     }
 }
@@ -185,56 +382,13 @@ fn draft_with_command(command: &str, draft: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn user_chip_highlights(
     text: &str,
     command: Option<&str>,
     t: Theme,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let mut highlights = Vec::new();
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    if let Some(command) = command {
-        let accent = t.c("control-on");
-        i = command.len();
-        for (range, color) in [(0..1, accent.opacity(0.55)), (1..i, accent)] {
-            highlights.push((
-                range,
-                HighlightStyle {
-                    color: Some(color),
-                    font_weight: Some(FontWeight::MEDIUM),
-                    ..Default::default()
-                },
-            ));
-        }
-    }
-
-    while i < len {
-        if bytes[i] == b'@'
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-            && i + 1 < len
-            && !bytes[i + 1].is_ascii_whitespace()
-        {
-            let start = i;
-            i += 1;
-            while i < len && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            highlights.push((
-                start..i,
-                HighlightStyle {
-                    color: Some(t.c("control-on")),
-                    font_weight: Some(FontWeight::MEDIUM),
-                    ..Default::default()
-                },
-            ));
-            continue;
-        }
-        let step = text[i..].chars().next().map_or(1, char::len_utf8);
-        i += step;
-    }
-    highlights
+    build_user_rich_segment(text, command, Some(t)).highlights
 }
 
 fn command_button(
@@ -372,31 +526,50 @@ pub(super) fn render_user_message(
                 } else {
                     None
                 };
-                let hl = user_chip_highlights(&s, command, t);
+                let rich = build_user_rich_segment(&s, command, Some(t));
                 let button = command.filter(|_| card.focused).map(|command| {
                     command_button(command.to_owned().into(), full_copy.clone(), card, cx)
                 });
                 let el = SelectableText::new(
                     ("usr-txt", ((msg_ix as u64) << 16) | (seg_ix as u64)),
                     node,
-                    s.into(),
-                    hl,
+                    rich.raw_text,
+                    rich.highlights,
                     Vec::new(),
                     t.c("selection"),
                     selection.clone(),
+                )
+                .with_inline_meta(
+                    rich.pad_bytes,
+                    Arc::from([]),
+                    rich.links,
+                    t.c("border-strong"),
+                    t.c("link-hover"),
+                    t.c("text-tertiary"),
+                    t.c("thread-fox"),
                 );
                 bubble_body =
                     bubble_body.child(div().relative().min_w_0().child(el).children(button));
             }
             UserSegment::Quote(q) => {
+                let rich = build_user_rich_segment(&q, None, Some(t));
                 let el = SelectableText::new(
                     ("usr-qt", ((msg_ix as u64) << 16) | (seg_ix as u64)),
                     node,
-                    q.into(),
-                    Vec::new(),
+                    rich.raw_text,
+                    rich.highlights,
                     Vec::new(),
                     t.c("selection"),
                     selection.clone(),
+                )
+                .with_inline_meta(
+                    rich.pad_bytes,
+                    Arc::from([]),
+                    rich.links,
+                    t.c("border-strong"),
+                    t.c("link-hover"),
+                    t.c("text-tertiary"),
+                    t.c("thread-fox"),
                 );
                 bubble_body = bubble_body.child(
                     div()
@@ -4279,6 +4452,43 @@ mod message_card_tests {
                     .all(|(_, style)| style.background_color.is_none())
             );
         }
+
+        // Autolinks in user messages keep chips intact and copy without icon pads.
+        let with_url =
+            "/check @docs 请看 https://artex.ariember.com/api/health 和 localhost:3000。";
+        let cmd = leading_command(with_url);
+        let rich = build_user_rich_segment(with_url, cmd, Some(THEME));
+        let urls: Vec<&str> = rich.links.iter().map(|l| l.url.as_ref()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://artex.ariember.com/api/health",
+                "http://localhost:3000/",
+            ]
+        );
+        let mut segs = Vec::new();
+        collect_user_segments(with_url, 0, &mut segs);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].raw_text, rich.raw_text);
+        assert_eq!(segs[0].pad_bytes, rich.pad_bytes);
+        let sel = SelectionState {
+            anchor: Some(crate::thread::selection::TextPoint {
+                node: SelectableId {
+                    msg_ix: 0,
+                    seg_ix: 0,
+                },
+                byte_ix: 0,
+            }),
+            head: Some(crate::thread::selection::TextPoint {
+                node: SelectableId {
+                    msg_ix: 0,
+                    seg_ix: 0,
+                },
+                byte_ix: segs[0].raw_text.len(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(sel.extract_selected_text(&segs), with_url);
     }
 
     #[test]

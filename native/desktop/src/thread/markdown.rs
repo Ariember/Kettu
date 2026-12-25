@@ -18,7 +18,8 @@ use crate::{
 use super::{
     CopiedTarget,
     selection::{
-        InlinePill, LinkSpan, SelectableId, SelectableText, SelectionState, SourceSegment,
+        InlinePill, LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState,
+        SourceSegment, link_icon_for_url, push_link_icon_pad,
     },
 };
 
@@ -200,6 +201,8 @@ impl RichTextData {
             self.links.clone(),
             t.c("border-strong"),
             t.c("link-hover"),
+            t.c("text-tertiary"),
+            t.c("thread-fox"),
         )
     }
 }
@@ -477,7 +480,7 @@ struct InlineAcc {
     bold_depth: usize,
     italic_depth: usize,
     strike_depth: usize,
-    link_stack: Vec<SharedString>,
+    link_stack: Vec<(SharedString, bool)>,
     image_stack: Vec<(usize, SharedString)>,
 }
 
@@ -515,6 +518,21 @@ impl InlineAcc {
         if s.is_empty() {
             return;
         }
+        let (active_link_url, icon_kind, icon_range) =
+            if let Some((url, icon_emitted)) = self.link_stack.last_mut() {
+                let kind = link_icon_for_url(url.as_ref());
+                let range = if !*icon_emitted && kind != LinkIcon::None {
+                    *icon_emitted = true;
+                    Some(push_link_icon_pad(&mut self.buf, &mut self.pad_bytes))
+                } else {
+                    None
+                };
+                (Some(url.clone()), kind, range)
+            } else {
+                (None, LinkIcon::None, None)
+            };
+
+        let link_start = icon_range.as_ref().map_or(self.buf.len(), |r| r.start);
         let start = self.buf.len();
         let (code_start, code_end) = if is_code {
             let pad_left = self.buf.len();
@@ -534,16 +552,19 @@ impl InlineAcc {
         if is_code {
             self.code_pills.push(start..end);
         }
-        if let Some(url) = self.link_stack.last() {
-            if let Some(last_link) = self.links.last_mut()
+        if let Some(url) = active_link_url {
+            if icon_range.is_none()
+                && let Some(last_link) = self.links.last_mut()
                 && last_link.range.end == start
-                && &last_link.url == url
+                && last_link.url == url
             {
                 last_link.range.end = end;
             } else {
                 self.links.push(LinkSpan {
-                    range: start..end,
-                    url: url.clone(),
+                    range: link_start..end,
+                    url,
+                    icon_range,
+                    icon: icon_kind,
                 });
             }
         }
@@ -555,6 +576,41 @@ impl InlineAcc {
         } else {
             self.push_span(start..end, false);
         }
+    }
+
+    fn push_text_with_autolinks(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if !self.link_stack.is_empty() {
+            self.push_styled(s, false);
+            return;
+        }
+        let found = crate::links::autolink::find_autolinks(s);
+        if found.is_empty() {
+            self.push_styled(s, false);
+            return;
+        }
+        let mut cursor = 0;
+        for link in found {
+            if link.range.start > cursor {
+                self.push_styled(&s[cursor..link.range.start], false);
+            }
+            self.push_autolink(&s[link.range.clone()], link.url);
+            cursor = link.range.end;
+        }
+        if cursor < s.len() {
+            self.push_styled(&s[cursor..], false);
+        }
+    }
+
+    fn push_autolink(&mut self, label: &str, url: String) {
+        if label.is_empty() {
+            return;
+        }
+        self.link_stack.push((url.into(), false));
+        self.push_styled(label, false);
+        self.link_stack.pop();
     }
 
     fn finish(&mut self) -> RichTextData {
@@ -571,6 +627,9 @@ impl InlineAcc {
             });
             self.links.retain_mut(|l| {
                 l.range.end = l.range.end.min(trimmed_len);
+                if l.icon_range.as_ref().is_some_and(|ir| ir.end > trimmed_len) {
+                    l.icon_range = None;
+                }
                 l.range.start < l.range.end
             });
             self.pad_bytes.retain(|ix| *ix < trimmed_len);
@@ -795,16 +854,19 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                 }
                 Tag::Link { dest_url, .. } => {
                     if let Some(inline) = active_inline(&mut stack) {
-                        inline.link_stack.push(dest_url.to_string().into());
+                        let normalized =
+                            crate::links::autolink::normalize_markdown_link_url(&dest_url);
+                        inline.link_stack.push((normalized.into(), false));
                     }
                 }
                 Tag::Image {
                     dest_url, title, ..
                 } => {
                     if let Some(inline) = active_inline(&mut stack) {
-                        let url: SharedString = dest_url.to_string().into();
+                        let url: SharedString =
+                            crate::links::autolink::normalize_markdown_link_url(&dest_url).into();
                         let start = inline.buf.len();
-                        inline.link_stack.push(url.clone());
+                        inline.link_stack.push((url.clone(), false));
                         inline.image_stack.push((start, url));
                         if !title.is_empty() {
                             inline.push_styled(&format!("[Image: {title}]"), false);
@@ -1016,12 +1078,19 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                 if let Some((_, ContainerFrame::CodeBlock { buf, .. })) = stack.last_mut() {
                     buf.push_str(&txt);
                 } else if let Some(inline) = active_inline(&mut stack) {
-                    inline.push_styled(&txt, false);
+                    inline.push_text_with_autolinks(&txt);
                 }
             }
             Event::Code(code) => {
                 if let Some(inline) = active_inline(&mut stack) {
-                    inline.push_styled(&code, true);
+                    if inline.link_stack.is_empty()
+                        && let Some(web_url) =
+                            crate::links::autolink::parse_inline_code_web_url(&code)
+                    {
+                        inline.push_autolink(code.trim(), web_url);
+                    } else {
+                        inline.push_styled(&code, true);
+                    }
                 }
             }
             Event::InlineMath(math) => {
@@ -2400,5 +2469,72 @@ mod tests {
         assert_eq!(rich.raw_text.as_ref(), "Diagram");
         assert_eq!(rich.links.len(), 1);
         assert_eq!(rich.links[0].url.as_ref(), "docs/arch.png");
+    }
+
+    #[test]
+    fn autolinks_bare_urls_inline_code_urls_and_bare_hosts_with_clean_copy() {
+        let md = "外部访问：`https://artex.ariember.com/api/health` 返回 `HTTP 200`；https://artex.ariember.com/ 与 localhost:3000/status。";
+        let blocks = parse_markdown_slice(md, 0);
+        assert_eq!(blocks.len(), 1);
+        let MdBlockKind::Paragraph(rich) = &blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        let urls: Vec<&str> = rich.links.iter().map(|l| l.url.as_ref()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://artex.ariember.com/api/health",
+                "https://artex.ariember.com/",
+                "http://localhost:3000/status",
+            ]
+        );
+        // Backticked URL became a hyperlink rather than an inline-code pill; `HTTP 200` stayed a pill.
+        assert_eq!(rich.code_pills.len(), 1);
+        assert!(rich.links.iter().all(|l| l.icon_range.is_some()));
+        assert_eq!(rich.links[0].icon, super::LinkIcon::Web);
+        assert_eq!(rich.links[2].icon, super::LinkIcon::LocalWeb);
+
+        // Selecting and copying strips all icon and inline-code pad bytes cleanly.
+        let mut sel = super::SelectionState {
+            anchor: Some(crate::thread::selection::TextPoint {
+                node: super::SelectableId {
+                    msg_ix: 0,
+                    seg_ix: 0,
+                },
+                byte_ix: 0,
+            }),
+            head: Some(crate::thread::selection::TextPoint {
+                node: super::SelectableId {
+                    msg_ix: 0,
+                    seg_ix: 0,
+                },
+                byte_ix: rich.raw_text.len(),
+            }),
+            ..Default::default()
+        };
+        let segs = vec![super::SourceSegment {
+            node: super::SelectableId {
+                msg_ix: 0,
+                seg_ix: 0,
+            },
+            raw_text: rich.raw_text.clone(),
+            pad_bytes: rich.pad_bytes.clone(),
+        }];
+        assert_eq!(
+            sel.extract_selected_text(&segs),
+            "外部访问：https://artex.ariember.com/api/health 返回 HTTP 200；https://artex.ariember.com/ 与 localhost:3000/status。"
+        );
+        sel.clear();
+    }
+
+    #[test]
+    fn explicit_markdown_bare_host_link_normalizes_to_http() {
+        let blocks = parse_markdown_slice("Open [dev](localhost:4173/app) now.", 0);
+        let MdBlockKind::Paragraph(rich) = &blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(rich.links.len(), 1);
+        assert_eq!(rich.links[0].url.as_ref(), "http://localhost:4173/app");
+        assert_eq!(rich.links[0].icon, super::LinkIcon::LocalWeb);
     }
 }
