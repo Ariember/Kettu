@@ -9,7 +9,7 @@ import { PreviewError } from './protocol'
 
 const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
-const DPAPI_TIMEOUT_MS = 15_000
+const DPAPI_TIMEOUT_MS = 45_000
 const DPAPI_ENVELOPE_OVERHEAD_BYTES = 64 * 1024
 const MAX_DPAPI_STDOUT_BYTES = 24 * 1024 * 1024
 
@@ -25,8 +25,9 @@ export type DpapiRunner = (method: DpapiMethod, input: Buffer) => Promise<Buffer
 function runWindowsDpapi(method: DpapiMethod, input: Buffer): Promise<Buffer> {
   const script = [
     "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
     'Add-Type -AssemblyName System.Security',
-    '$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())',
+    '$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())',
     `$result = [System.Security.Cryptography.ProtectedData]::${method}($bytes, $null, 'CurrentUser')`,
     '[Console]::Out.Write([Convert]::ToBase64String($result))',
   ].join('; ')

@@ -178,6 +178,7 @@ async function projectSource(
   const target = path.resolve(projectPath, item.path)
   if (!isInside(target, projectPath, platform)) throw new PreviewError('operation_restricted')
   try {
+    const canonicalProject = await realpath(projectPath)
     let current = projectPath
     let info = await lstat(current)
     const device = info.dev
@@ -192,7 +193,11 @@ async function projectSource(
       }
     }
     const canonical = await realpath(target)
-    if (!samePath(canonical, target, platform) || !isInside(canonical, projectPath, platform)) {
+    const expectedTarget = path.resolve(canonicalProject, item.path)
+    if (
+      !samePath(canonical, expectedTarget, platform) ||
+      !isInside(canonical, canonicalProject, platform)
+    ) {
       throw new PreviewError('operation_restricted')
     }
     const valid =

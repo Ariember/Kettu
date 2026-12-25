@@ -86,7 +86,12 @@ if (
     const unpacked = join(work, 'unpacked')
     await mkdir(unpacked)
     // bsdtar, which macOS and Windows ship as tar, reads the Windows zip too.
-    run('tar', ['-xf', archive, '-C', unpacked, name])
+    // Under Git Bash on Windows, PATH puts GNU tar ahead of System32\tar.exe.
+    const tar =
+      process.platform === 'win32'
+        ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+        : 'tar'
+    run(tar, ['-xf', archive, '-C', unpacked, name])
     const extracted = join(unpacked, name)
     if (!(await exists(extracted))) throw new Error(`${program.asset} holds no ${name}`)
     await rm(out, { recursive: true, force: true })

@@ -79,7 +79,14 @@ function setup() {
           (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
         CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
       `)
-      change(db)
+      db.exec('BEGIN')
+      try {
+        change(db)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
     } finally {
       db.close()
     }

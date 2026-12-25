@@ -56,7 +56,7 @@ export class ScriptRegions {
     const noted = await readFile(p.join(dataFolder, regions.file), 'utf8').catch(() => '')
     const chosen =
       regions.scripts[noted.trim()] ?? (await this.reachable(Object.values(regions.scripts), ctx))
-    const folder = p.dirname(p.dirname(await realOf(program)))
+    const folder = await realOf(p.dirname(p.dirname(await realOf(program))))
     const [variable] = installs.scriptFolderVariables ?? []
     const target =
       (variable && getEnv(env, variable, platform)?.trim()) || p.join(home, ...regions.home)

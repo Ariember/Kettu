@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -888,7 +889,7 @@ describe('zip-stream', () => {
     }
 
     it('gives a file collected at the limit a ZIP64 local header, also when it shrank since', async () => {
-      const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-zip-large-'))
+      const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-zip-large-')))
       temps.push(root)
       const src = path.join(root, 'src')
       await mkdir(src)

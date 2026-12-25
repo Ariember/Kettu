@@ -365,7 +365,12 @@ it('puts older records right that were switched before', async () => {
   await first.settled(sessionId, 'codex')
   for (const stop of stops.splice(0).reverse()) await stop()
   const old = stored({ id, botId, sessionId, projectPath: path.join(dir, 'app') })
-  await new BotStorage(dir, () => {}).saveRequests([old])
+  const tempStorage = new BotStorage(dir, () => {})
+  try {
+    await tempStorage.saveRequests([old])
+  } finally {
+    await tempStorage.close()
+  }
 
   const second = await start()
   const now = { agentId: 'codex', model: 'gpt-b', effort: 'low' }
@@ -389,10 +394,15 @@ it('follows work on another computer, and asks it about older records', async ()
   })
   const elsewhere = { botId: bot.id, targetHostId: REMOTE, targetHostName: 'Laptop' }
   for (const stop of stops.splice(0).reverse()) await stop()
-  await new BotStorage(dir, () => {}).saveRequests([
-    stored({ ...elsewhere, id: 'req_asked', sessionId: 'far-1' }),
-    stored({ ...elsewhere, id: 'req_told', sessionId: 'far-2' }),
-  ])
+  const tempStorage = new BotStorage(dir, () => {})
+  try {
+    await tempStorage.saveRequests([
+      stored({ ...elsewhere, id: 'req_asked', sessionId: 'far-1' }),
+      stored({ ...elsewhere, id: 'req_told', sessionId: 'far-2' }),
+    ])
+  } finally {
+    await tempStorage.close()
+  }
 
   const offline = await start()
   await offline.bots.onRemoteEvent({

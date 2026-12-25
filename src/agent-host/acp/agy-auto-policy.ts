@@ -1386,7 +1386,10 @@ function folderTarget(
   return canonical === null || physical ? canonical : normalizePath(raw, ctx.cwd, platform, home)
 }
 
-function isExistingFolder(dir: string): boolean {
+function isExistingFolder(dir: string, platform: Platform): boolean {
+  if ((platform === 'win32') !== (process.platform === 'win32')) {
+    return platform !== 'win32' && dir === '/tmp'
+  }
   try {
     return statSync(dir).isDirectory()
   } catch {
@@ -1469,7 +1472,9 @@ function trackFolders(
           targets.add(from)
         } else {
           targets.add(at(dir))
-          if (!isExistingFolder(dir)) certain = false
+          if (!isExistingFolder(dir, from.platform ?? (process.platform as Platform))) {
+            certain = false
+          }
         }
       }
     }

@@ -19,6 +19,10 @@ export async function verifyCuaPackaging() {
   const name = 'cua-driver.exe'
   const bytes = 'inert packaging fixture'
   const fixture = async (name, value) => writeFile(file(name), value)
+  const tar =
+    process.platform === 'win32'
+      ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+      : 'tar'
   try {
     assert.equal(await copyCuaDriver(runtime, { root }), false)
     assert.equal(await verifyInstalledDriver(folder), false)
@@ -33,7 +37,7 @@ export async function verifyCuaPackaging() {
     await fixture('version', stamp)
     await fixture(name, bytes)
     await fixture('binary.sha256', hash(bytes) + '\n')
-    const result = spawnSync('tar', ['-cf', file('source-archive'), '-C', folder, name], {
+    const result = spawnSync(tar, ['-cf', file('source-archive'), '-C', folder, name], {
       windowsHide: true,
     })
     assert.equal(result.status, 0)
@@ -46,7 +50,7 @@ export async function verifyCuaPackaging() {
     assert.equal(files.get(name).toString(), bytes)
     assert.equal(files.has('source-archive'), false)
     // Verify gzipped tar streams as shipped for Linux and macOS.
-    const gz = spawnSync('tar', ['-czf', file('source-archive'), '-C', folder, name], {
+    const gz = spawnSync(tar, ['-czf', file('source-archive'), '-C', folder, name], {
       windowsHide: true,
     })
     assert.equal(gz.status, 0)
@@ -56,7 +60,7 @@ export async function verifyCuaPackaging() {
     if (process.platform === 'win32') {
       // Verify .zip archives as shipped for Windows (bsdtar requires a seekable file).
       const zipPath = file('source-archive.zip')
-      const zip = spawnSync('tar', ['-acf', zipPath, '-C', folder, name], { windowsHide: true })
+      const zip = spawnSync(tar, ['-acf', zipPath, '-C', folder, name], { windowsHide: true })
       assert.equal(zip.status, 0)
       const zipBytes = await readFile(zipPath)
       await writeFile(file('source-archive'), zipBytes)
@@ -65,7 +69,7 @@ export async function verifyCuaPackaging() {
       const zipFiles = await verifiedDistribution(folder, zipRelease)
       assert.equal(zipFiles.get(name).toString(), bytes)
     }
-    const restore = spawnSync('tar', ['-cf', file('source-archive'), '-C', folder, name], {
+    const restore = spawnSync(tar, ['-cf', file('source-archive'), '-C', folder, name], {
       windowsHide: true,
     })
     assert.equal(restore.status, 0)
